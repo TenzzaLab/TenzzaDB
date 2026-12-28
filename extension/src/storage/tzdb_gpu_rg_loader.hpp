@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -161,7 +162,23 @@ bool TryExtractVerifiedColMinMaxMetadata(ClientContext &client, const ExecNode &
                                          const LogicalType &val_logical_type, int64_t &min_out,
                                          int64_t &max_out, bool &is_signed_out);
 
-// Reusable RG-slice GPU loader helpers (ready for scan-limit / SIP RG-batch callers).
+// Reusable RG-slice GPU loader & resident-VRAM RG span helpers (scan-limit / SIP RG-batch callers).
+bool VerifyTableStoreRefsResidentStorage(const DeviceTable &tbl);
+bool CheckTzdbColsResidentStorage(const TenzzaColumnStoreAPI *store, uint64_t table_hash,
+                                  uint64_t total_rows, const std::vector<TzdbGpuColSpec> &specs,
+                                  std::vector<TenzzaColumnStorageKind> &kinds_out);
+uint64_t EstimateTzdbRgsColdGpuBytes(const TzdbTableHandle &tz,
+                                     const std::vector<TzdbGpuColSpec> &specs,
+                                     const std::vector<uint32_t> &rg_ids,
+                                     uint64_t surviving_rows);
+bool SliceResidentTzdbRgsToDeviceCols(const TzdbTableHandle &tz, const TenzzaColumnStoreAPI *store,
+                                      uint64_t table_hash, uint64_t table_rows,
+                                      const std::vector<TzdbGpuColSpec> &specs,
+                                      const std::vector<uint32_t> &rg_ids, uint64_t surviving_rows,
+                                      int32_t device_id, bool allow_lazy_bitmask,
+                                      uint64_t live_headroom_bytes,
+                                      std::vector<DeviceColumn> &cols_out,
+                                      bool &used_lazy_bitmask_out, DeviceBuffer &bitmask_out);
 void CopyTzdbRgValidityBitsRange(const uint64_t *src_bits_or_null, uint64_t src_rows,
                                  uint64_t dst_row_offset, std::vector<uint64_t> &dst_bits,
                                  bool &any_null_out);

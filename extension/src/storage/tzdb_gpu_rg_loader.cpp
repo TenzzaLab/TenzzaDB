@@ -14,6 +14,7 @@
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "storage/row_group_pruner.hpp"
+#include "storage/tzdb_store_internal.hpp"
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -32,6 +33,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -2033,6 +2035,210 @@ bool TryExtractVerifiedColMinMaxMetadata(ClientContext &client, const ExecNode &
     return false;
 }
 
+bool VerifyTableStoreRefsResidentStorage(const DeviceTable &tbl) {
+#ifdef TENZZA_PACKED_VARCHAR_130
+    const TenzzaColumnStoreAPI *st = nullptr;
+    for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+        const DeviceColumn &col = tbl.columns[c];
+        if (!col.IsGpuColumnStoreRef() && !(col.IsTransientDict() && col.ref_table_hash != 0ULL)) continue;
+        if (!st) { st = NativeEngineBackend::FastGpuColumnStoreAPI(); if (!st || !st->has_col) return false; }
+        if (!IsStoreColResidentStorage(st, col.ref_table_hash, col.ref_table_rows, col.ref_col_idx, col.dtype == TENZZA_DTYPE_VARCHAR)) return false;
+    }
+#else
+    (void)tbl;
+#endif
+    return true;
+}
+bool CheckTzdbColsResidentStorage(const TenzzaColumnStoreAPI *store, uint64_t table_hash,
+                                  uint64_t total_rows, const std::vector<TzdbGpuColSpec> &specs,
+                                  std::vector<TenzzaColumnStorageKind> &kinds_out) {
+    kinds_out.clear();
+    if (!store || !store->has_col || total_rows == 0ULL ||
+        total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+    kinds_out.assign(specs.size(), TENZZA_STORAGE_FLAT);
+    for (size_t c = 0u; c < specs.size(); ++c) {
+        if (specs[c].is_row_id) continue;
+        if (!IsStoreColResidentStorage(store, table_hash, total_rows, specs[c].cidx, specs[c].is_varchar, &kinds_out[c])) { kinds_out.clear(); return false; }
+    }
+    return true;
+}
+
+uint64_t EstimateTzdbRgsColdGpuBytes(const TzdbTableHandle &tz,
+                                     const std::vector<TzdbGpuColSpec> &specs,
+                                     const std::vector<uint32_t> &rg_ids,
+                                     uint64_t surviving_rows) {
+    if (surviving_rows == 0ULL) return 0ULL;
+    const uint64_t vb = SatMulU64(BitmaskWordCount(surviving_rows), sizeof(uint64_t));
+    uint64_t total = 0ULL;
+    for (size_t c = 0u; c < specs.size(); ++c) {
+        const TzdbGpuColSpec &sp = specs[c];
+        uint64_t cb = 0ULL;
+        if (sp.is_row_id) {
+            cb = SatMulU64(surviving_rows, sizeof(int64_t));
+        } else if (!sp.is_varchar) {
+            cb = SatAddU64(SatMulU64(surviving_rows, DTypeElementBytes(sp.dtype)), vb);
+        } else {
+            uint64_t ubytes = 0ULL;
+            if (sp.cidx < tz.num_cols()) {
+                for (size_t i = 0u; i < rg_ids.size(); ++i) {
+                    if (rg_ids[i] < tz.rg_count()) {
+                        ubytes = SatAddU64(ubytes, tz.chunk(sp.cidx, rg_ids[i]).uncompressed_bytes);
+                    }
+                }
+            }
+            const uint64_t str_b = std::max<uint64_t>(SatMulU64(surviving_rows, 32ULL), ubytes);
+            cb = SatAddU64(SatAddU64(SatMulU64(surviving_rows, 8ULL), vb), str_b);
+        }
+        total = SatAddU64(total, cb);
+    }
+    return total;
+}
+
+namespace {
+DeviceBuffer BuildTzdbRgSpanBitmaskOnGpu(const std::vector<std::pair<uint64_t, uint64_t>> &spans,
+                                         uint64_t table_rows, int32_t device_id) {
+    const uint64_t words = BitmaskWordCount(table_rows);
+    DeviceBuffer bits(SatMulU64(words, sizeof(uint64_t)), device_id);
+    if (table_rows == 0ULL || words == 0ULL) return bits;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (spans.size() <= 8u && papi.HasDeviceMemoryApi()) {
+        bits.Memset(0, words * sizeof(uint64_t));
+        uint64_t *d_words = bits.As<uint64_t>();
+        std::unordered_map<uint64_t, uint64_t> bwords;
+        for (size_t s = 0u; s < spans.size(); ++s) {
+            const uint64_t lo = spans[s].first, len = spans[s].second;
+            if (len == 0ULL || lo >= table_rows) continue;
+            const uint64_t hi = std::min<uint64_t>(table_rows, lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
+            const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL), b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
+            if (w_lo == w_hi) { const uint32_t w = b_hi - b_lo + 1u; bwords[w_lo] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo); }
+            else {
+                bwords[w_lo] |= (~0ULL) << b_lo; bwords[w_hi] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
+                if (w_hi > w_lo + 1ULL)
+                    CheckPrimStatus(papi.device_memset(d_words + (w_lo + 1ULL), 0xFF, (w_hi - w_lo - 1ULL) * sizeof(uint64_t), device_id), "BuildTzdbRgSpanBitmaskOnGpu:memset");
+            }
+        }
+        for (auto it = bwords.begin(); it != bwords.end(); ++it) {
+            const uint64_t wv = it->second;
+            CheckPrimStatus(papi.memcpy_h2d(d_words + it->first, &wv, sizeof(uint64_t), device_id), "BuildTzdbRgSpanBitmaskOnGpu:h2d");
+        }
+        return bits;
+    }
+    std::vector<uint64_t> h_bits(static_cast<size_t>(words), 0ULL);
+    for (size_t s = 0u; s < spans.size(); ++s) {
+        const uint64_t lo = spans[s].first, len = spans[s].second;
+        if (len == 0ULL || lo >= table_rows) continue;
+        const uint64_t hi = std::min<uint64_t>(table_rows, lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
+        const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL), b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
+        if (w_lo == w_hi) { const uint32_t w = b_hi - b_lo + 1u; h_bits[static_cast<size_t>(w_lo)] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo); }
+        else {
+            h_bits[static_cast<size_t>(w_lo)] |= (~0ULL) << b_lo; h_bits[static_cast<size_t>(w_hi)] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
+            if (w_hi > w_lo + 1ULL) std::memset(&h_bits[static_cast<size_t>(w_lo + 1ULL)], 0xFF, static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t));
+        }
+    }
+    bits.CopyFromHost(&h_bits[0], words * sizeof(uint64_t));
+    return bits;
+}
+
+bool BuildTzdbRgRowIdsOnGpu(const std::vector<std::pair<uint64_t, uint64_t>> &mspans,
+                            uint64_t total_rows, int32_t device_id, DeviceBuffer &d_ids_out) {
+    d_ids_out.Reset();
+    if (total_rows == 0ULL || total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || mspans.empty()) return false;
+    if (mspans.size() == 1u) { d_ids_out = MakeArangeI32OnGpu(static_cast<int64_t>(mspans[0].first), mspans[0].second, device_id); return true; }
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (papi.fill_spans_u32 != nullptr && mspans.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        std::vector<uint32_t> hs(mspans.size()), ho(mspans.size()), hl(mspans.size()); uint64_t run = 0ULL;
+        for (size_t s = 0u; s < mspans.size(); ++s) { hs[s] = static_cast<uint32_t>(mspans[s].first); ho[s] = static_cast<uint32_t>(run); hl[s] = static_cast<uint32_t>(mspans[s].second); run += mspans[s].second; }
+        d_ids_out.Allocate(SatMulU64(run, sizeof(uint32_t)), device_id);
+        CheckPrimStatus(papi.fill_spans_u32(&hs[0], &ho[0], &hl[0], static_cast<uint32_t>(mspans.size()), run, d_ids_out.As<uint32_t>(), device_id), "BuildTzdbRgRowIdsOnGpu:fill_spans_u32");
+        return run == total_rows;
+    }
+    std::vector<uint32_t> h_ids; h_ids.reserve(static_cast<size_t>(total_rows));
+    for (size_t s = 0u; s < mspans.size(); ++s) for (uint32_t k = 0u; k < static_cast<uint32_t>(mspans[s].second); ++k) h_ids.push_back(static_cast<uint32_t>(mspans[s].first) + k);
+    d_ids_out.Allocate(SatMulU64(h_ids.size(), sizeof(uint32_t)), device_id);
+    d_ids_out.CopyFromHost(&h_ids[0], static_cast<uint64_t>(h_ids.size()) * sizeof(uint32_t));
+    return h_ids.size() == total_rows;
+}
+} // namespace
+
+bool SliceResidentTzdbRgsToDeviceCols(const TzdbTableHandle &tz, const TenzzaColumnStoreAPI *store,
+                                      uint64_t table_hash, uint64_t table_rows,
+                                      const std::vector<TzdbGpuColSpec> &specs,
+                                      const std::vector<uint32_t> &rg_ids, uint64_t surviving_rows,
+                                      int32_t device_id, bool allow_lazy_bitmask,
+                                      uint64_t live_headroom_bytes,
+                                      std::vector<DeviceColumn> &cols_out,
+                                      bool &used_lazy_bitmask_out, DeviceBuffer &bitmask_out) {
+    cols_out.clear(); used_lazy_bitmask_out = false; bitmask_out.Reset();
+    if (device_id != 0 || tz.total_rows() != table_rows) return false;
+    std::vector<TenzzaColumnStorageKind> kinds;
+    if (!CheckTzdbColsResidentStorage(store, table_hash, table_rows, specs, kinds) || surviving_rows == 0ULL) return false;
+    std::vector<std::pair<uint64_t, uint64_t>> spans, mspans; spans.reserve(rg_ids.size());
+    uint64_t sum_rows = 0ULL;
+    for (size_t i = 0u; i < rg_ids.size(); ++i) {
+        if (rg_ids[i] >= tz.rg_count()) return false;
+        const uint32_t rc = tz.row_count(rg_ids[i]);
+        const uint64_t lo = tz.row_start(rg_ids[i]);
+        if (lo > table_rows || static_cast<uint64_t>(rc) > table_rows - lo) return false;
+        if (rc > 0u) { spans.push_back(std::make_pair(lo, static_cast<uint64_t>(rc))); sum_rows += rc; }
+    }
+    if (sum_rows != surviving_rows || spans.empty()) return false;
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 0u; i < spans.size(); ++i) {
+        if (!mspans.empty() && spans[i].first < mspans.back().first + mspans.back().second) return false;
+        if (!mspans.empty() && mspans.back().first + mspans.back().second == spans[i].first) mspans.back().second += spans[i].second;
+        else mspans.push_back(spans[i]);
+    }
+    bool has_rid = false;
+    const uint64_t vb = SatMulU64(BitmaskWordCount(surviving_rows), sizeof(uint64_t));
+    const uint64_t v_bpr = (GetPrimitivesApi().compose_row_ids != nullptr) ? 4ULL : 32ULL;
+    uint64_t gbytes = SatMulU64(surviving_rows, sizeof(uint32_t));
+    for (size_t c = 0u; c < specs.size(); ++c) {
+        if (specs[c].is_row_id) { has_rid = true; gbytes = SatAddU64(gbytes, SatMulU64(surviving_rows, sizeof(int64_t))); }
+        else gbytes = SatAddU64(gbytes, specs[c].is_varchar ? SatMulU64(surviving_rows, v_bpr) : SatAddU64(SatMulU64(surviving_rows, DTypeElementBytes(specs[c].dtype)), vb));
+    }
+    const bool hr_known = (live_headroom_bytes != std::numeric_limits<uint64_t>::max());
+    const uint64_t bm_bytes = SatMulU64(BitmaskWordCount(table_rows), sizeof(uint64_t));
+    const bool gfits = !hr_known || (live_headroom_bytes > 0ULL && gbytes <= live_headroom_bytes / 4ULL);
+    const bool bfits = !hr_known || (live_headroom_bytes > 0ULL && bm_bytes <= live_headroom_bytes / 2ULL);
+    const bool use_lazy = allow_lazy_bitmask && !has_rid && bfits &&
+                          (!gfits || surviving_rows > 16000000ULL || (surviving_rows * 4ULL > table_rows && mspans.size() <= 8u));
+    if (!use_lazy && !gfits) return false;
+    ScopedColdUploadPinGuard pin_guard(store);
+    for (size_t c = 0u; c < specs.size(); ++c) {
+        if (specs[c].is_row_id) continue;
+        if (pin_guard.Pin(table_hash, table_rows, specs[c].cidx, specs[c].is_varchar) != ColdUploadPinStatus::Pinned) return false;
+        if (!IsStoreColResidentStorage(store, table_hash, table_rows, specs[c].cidx, specs[c].is_varchar, &kinds[c])) return false;
+    }
+    if (use_lazy) {
+        cols_out.reserve(specs.size());
+        for (size_t c = 0u; c < specs.size(); ++c)
+            cols_out.push_back(MakeStoreRefColumn(specs[c].logical_type, specs[c].dtype, kinds[c], table_hash, table_rows, specs[c].cidx, true, device_id));
+        bitmask_out = BuildTzdbRgSpanBitmaskOnGpu(mspans, table_rows, device_id);
+        used_lazy_bitmask_out = true;
+        return true;
+    }
+    DeviceBuffer d_ids;
+    if (!BuildTzdbRgRowIdsOnGpu(mspans, surviving_rows, device_id, d_ids)) return false;
+    cols_out.reserve(specs.size());
+    for (size_t c = 0u; c < specs.size(); ++c) {
+        if (specs[c].is_row_id) {
+            std::vector<int64_t> rids(static_cast<size_t>(surviving_rows));
+            uint64_t dst = 0ULL;
+            for (size_t s = 0u; s < mspans.size(); ++s) {
+                const uint64_t lo = mspans[s].first, len = mspans[s].second;
+                for (uint64_t r = 0ULL; r < len; ++r) rids[static_cast<size_t>(dst++)] = static_cast<int64_t>(lo + r);
+            }
+            DeviceColumn col = AllocateDeviceColumn(specs[c].logical_type, TENZZA_DTYPE_I64, surviving_rows, 0ULL, false, device_id);
+            col.has_nulls = false; col.data.CopyFromHost(&rids[0], surviving_rows * sizeof(int64_t));
+            cols_out.push_back(std::move(col));
+        } else {
+            DeviceColumn sref = MakeStoreRefColumn(specs[c].logical_type, specs[c].dtype, kinds[c], table_hash, table_rows, specs[c].cidx, true, device_id);
+            cols_out.push_back(GatherColumn(sref, d_ids.As<int32_t>(), surviving_rows, false, device_id));
+        }
+    }
+    return true;
+}
+
 void CopyTzdbRgValidityBitsRange(const uint64_t *src_bits_or_null, uint64_t src_rows,
                                  uint64_t dst_row_offset, std::vector<uint64_t> &dst_bits,
                                  bool &any_null_out) {
@@ -2054,8 +2260,12 @@ bool LoadTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const TzdbGpuColSpec &spe
                             int32_t device_id, DeviceColumn &col_out) {
     uint64_t sum_rows = 0ULL;
     const uint32_t nrgs = tz.rg_count();
-    for (size_t i = 0u; i < rg_ids.size(); ++i) {
+    const size_t n_req = rg_ids.size();
+    if (n_req > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) return false;
+    std::vector<uint64_t> rg_row_offs(n_req, 0ULL);
+    for (size_t i = 0u; i < n_req; ++i) {
         if (rg_ids[i] >= nrgs) return false;
+        rg_row_offs[i] = sum_rows;
         const uint64_t rc = static_cast<uint64_t>(tz.row_count(rg_ids[i]));
         if (rc > std::numeric_limits<uint64_t>::max() - sum_rows) return false;
         sum_rows += rc;
@@ -2064,63 +2274,159 @@ bool LoadTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const TzdbGpuColSpec &spe
     if (total_rows == 0ULL) { col_out = AllocateDeviceColumn(spec.logical_type, spec.dtype, 0ULL, 0ULL, true, device_id); return true; }
     if (spec.is_row_id) {
         if (total_rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(int64_t))) return false;
-        std::vector<int64_t> rids(static_cast<size_t>(total_rows)); uint64_t dst = 0ULL;
-        for (size_t i = 0u; i < rg_ids.size(); ++i) {
-            const uint64_t start = tz.row_start(rg_ids[i]); const uint32_t cnt = tz.row_count(rg_ids[i]);
-            for (uint32_t r = 0u; r < cnt; ++r) rids[static_cast<size_t>(dst++)] = static_cast<int64_t>(start + r);
+        std::vector<int64_t> rids(static_cast<size_t>(total_rows));
+        for (size_t i = 0u; i < n_req; ++i) {
+            const uint64_t start = tz.row_start(rg_ids[i]), dst = rg_row_offs[i];
+            const uint32_t cnt = tz.row_count(rg_ids[i]);
+            for (uint32_t r = 0u; r < cnt; ++r) rids[static_cast<size_t>(dst + r)] = static_cast<int64_t>(start + r);
         }
         col_out = AllocateDeviceColumn(spec.logical_type, TENZZA_DTYPE_I64, total_rows, 0ULL, false, device_id);
         col_out.has_nulls = false; col_out.data.CopyFromHost(&rids[0], total_rows * sizeof(int64_t));
         return true;
     }
-    if (total_rows > std::numeric_limits<uint64_t>::max() - 63ULL) return false;
+    if (total_rows > std::numeric_limits<uint64_t>::max() - 63ULL || spec.cidx >= tz.num_cols()) return false;
     const uint64_t valid_words = BitmaskWordCount(total_rows);
     if (valid_words > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint64_t))) return false;
-    std::vector<uint64_t> h_valid(static_cast<size_t>(valid_words), 0ULL);
-    bool any_null = false; std::string err;
+    std::vector<uint8_t> comp_buf;
+    std::vector<uint64_t> comp_offs;
+    std::string err;
+    if (!tz.ReadColumnChunks(spec.cidx, &rg_ids[0], static_cast<uint32_t>(n_req), comp_buf, comp_offs, err, false) ||
+        comp_offs.size() < n_req) return false;
+    const bool parallel_rgs = (n_req >= 4u);
+    const bool allow_inner_par = !parallel_rgs;
+    std::atomic<bool> failed(false);
+    bool any_null = false;
     if (!spec.is_varchar) {
         const uint64_t elem_w = DTypeElementBytes(spec.dtype);
-        if (elem_w == 0ULL || spec.cidx >= tz.num_cols() ||
+        if (elem_w == 0ULL ||
             static_cast<uint64_t>(tz.col_schema(spec.cidx).type_width) != elem_w ||
             total_rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / elem_w)) return false;
+        const TzdbColSchema &sc = tz.col_schema(spec.cidx);
         std::vector<uint8_t> h_vals(static_cast<size_t>(total_rows * elem_w), 0u);
-        uint64_t row_off = 0ULL;
-        for (size_t i = 0u; i < rg_ids.size(); ++i) {
+        std::vector<std::vector<uint64_t>> rg_valids(n_req);
+        std::vector<uint8_t> rg_all_valid(n_req, 1u);
+        auto decode_fixed = [&](size_t i) {
+            if (failed.load(std::memory_order_acquire)) return;
             const uint32_t rg = rg_ids[i], cnt = tz.row_count(rg);
-            if (cnt == 0u) continue;
-            std::vector<uint64_t> rg_valid(static_cast<size_t>(BitmaskWordCount(cnt)), ~0ULL);
-            if (!tz.DecodeFixedRgCpu(spec.cidx, rg, &h_vals[static_cast<size_t>(row_off * elem_w)],
-                                     &rg_valid[0], err, false, true)) return false;
-            const bool all_valid = (tz.chunk(spec.cidx, rg).validity_mode == TZDB_VAL_ALL_VALID);
-            CopyTzdbRgValidityBitsRange(all_valid ? nullptr : &rg_valid[0], cnt, row_off, h_valid, any_null);
-            row_off += cnt;
+            if (cnt == 0u) return;
+            const TzdbChunkDesc &cd = tz.chunk(spec.cidx, rg);
+            uint8_t *dst_ptr = &h_vals[static_cast<size_t>(rg_row_offs[i] * elem_w)];
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL) {
+                std::memset(dst_ptr, 0, static_cast<size_t>(cnt) * static_cast<size_t>(elem_w));
+                rg_valids[i].assign(static_cast<size_t>(BitmaskWordCount(cnt)), 0ULL);
+                rg_all_valid[i] = 0u;
+                return;
+            }
+            rg_valids[i].assign(static_cast<size_t>(BitmaskWordCount(cnt)), ~0ULL);
+            std::string lerr;
+            bool ok = false;
+            if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+                ok = tz.DecodeFixedRgCpu(spec.cidx, rg, dst_ptr, &rg_valids[i][0], lerr, false, allow_inner_par);
+            } else {
+                if (cd.compressed_bytes > 0u &&
+                    (comp_offs[i] > comp_buf.size() || cd.compressed_bytes > comp_buf.size() - comp_offs[i])) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                const uint8_t *csrc = (cd.compressed_bytes > 0u) ? (&comp_buf[static_cast<size_t>(comp_offs[i])]) : nullptr;
+                ok = DecodeTzdbFixedChunkCpu(cd, sc, csrc, dst_ptr, &rg_valids[i][0], lerr, allow_inner_par);
+            }
+            if (!ok) { failed.store(true, std::memory_order_release); return; }
+            rg_all_valid[i] = (cd.validity_mode == TZDB_VAL_ALL_VALID) ? 1u : 0u;
+        };
+        if (parallel_rgs) tzdb_detail::TzdbDecompPool().ParallelFor(n_req, decode_fixed);
+        else for (size_t i = 0u; i < n_req; ++i) decode_fixed(i);
+        if (failed.load(std::memory_order_acquire)) return false;
+        bool all_rgs_valid = true;
+        for (size_t i = 0u; i < n_req; ++i) if (rg_all_valid[i] == 0u) { all_rgs_valid = false; break; }
+        std::vector<uint64_t> h_valid;
+        if (!all_rgs_valid) {
+            h_valid.assign(static_cast<size_t>(valid_words), 0ULL);
+            for (size_t i = 0u; i < n_req; ++i) {
+                const uint32_t cnt = tz.row_count(rg_ids[i]);
+                if (cnt == 0u) continue;
+                CopyTzdbRgValidityBitsRange(rg_all_valid[i] ? nullptr : &rg_valids[i][0], cnt, rg_row_offs[i], h_valid, any_null);
+            }
         }
         col_out = AllocateDeviceColumn(spec.logical_type, spec.dtype, total_rows, 0ULL, any_null, device_id);
         col_out.has_nulls = any_null; col_out.data.CopyFromHost(&h_vals[0], total_rows * elem_w);
         if (any_null) col_out.valid_bits.CopyFromHost(&h_valid[0], valid_words * sizeof(uint64_t));
         return true;
     }
-    if (spec.cidx >= tz.num_cols() ||
-        total_rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint32_t))) return false;
-    std::vector<uint32_t> h_offs(1u, 0u), h_lens; std::vector<uint8_t> h_bytes;
-    h_offs.reserve(static_cast<size_t>(total_rows) + 1u); h_lens.reserve(static_cast<size_t>(total_rows));
-    uint64_t row_off = 0ULL, byte_off = 0ULL;
-    for (size_t i = 0u; i < rg_ids.size(); ++i) {
+    if (total_rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint32_t))) return false;
+    std::vector<std::vector<uint32_t>> rg_offs(n_req);
+    std::vector<std::vector<uint8_t>> rg_bytes(n_req);
+    std::vector<std::vector<uint64_t>> rg_valids(n_req);
+    auto decode_varchar = [&](size_t i) {
+        if (failed.load(std::memory_order_acquire)) return;
         const uint32_t rg = rg_ids[i], cnt = tz.row_count(rg);
+        if (cnt == 0u) return;
+        const TzdbChunkDesc &cd = tz.chunk(spec.cidx, rg);
+        if (cd.validity_mode == TZDB_VAL_ALL_NULL) {
+            rg_offs[i].assign(static_cast<size_t>(cnt) + 1u, 0u);
+            rg_valids[i].assign(static_cast<size_t>(BitmaskWordCount(cnt)), 0ULL);
+            return;
+        }
+        std::string lerr;
+        bool ok = false;
+        if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+            ok = tz.DecodeVarcharRgCpu(spec.cidx, rg, rg_offs[i], rg_bytes[i], rg_valids[i], lerr, false, allow_inner_par);
+        } else {
+            if (cd.compressed_bytes > 0u &&
+                (comp_offs[i] > comp_buf.size() || cd.compressed_bytes > comp_buf.size() - comp_offs[i])) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            const uint8_t *csrc = (cd.compressed_bytes > 0u) ? (&comp_buf[static_cast<size_t>(comp_offs[i])]) : nullptr;
+            ok = DecodeTzdbVarcharChunkCpu(cd, csrc, rg_offs[i], rg_bytes[i], rg_valids[i], lerr, allow_inner_par);
+        }
+        if (!ok || rg_offs[i].size() < static_cast<size_t>(cnt) + 1u) failed.store(true, std::memory_order_release);
+    };
+    if (parallel_rgs) tzdb_detail::TzdbDecompPool().ParallelFor(n_req, decode_varchar);
+    else for (size_t i = 0u; i < n_req; ++i) decode_varchar(i);
+    if (failed.load(std::memory_order_acquire)) return false;
+    std::vector<uint64_t> rg_byte_offs(n_req, 0ULL);
+    uint64_t total_bytes = 0ULL;
+    bool all_rgs_valid = true;
+    for (size_t i = 0u; i < n_req; ++i) {
+        rg_byte_offs[i] = total_bytes;
+        const uint32_t cnt = tz.row_count(rg_ids[i]);
         if (cnt == 0u) continue;
-        std::vector<uint32_t> rg_offs; std::vector<uint8_t> rg_bytes; std::vector<uint64_t> rg_valid;
-        if (!tz.DecodeVarcharRgCpu(spec.cidx, rg, rg_offs, rg_bytes, rg_valid, err, false, true) ||
-            rg_offs.size() < static_cast<size_t>(cnt) + 1u ||
-            byte_off + rg_bytes.size() > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return false;
-        const uint32_t base_b = static_cast<uint32_t>(byte_off);
-        for (uint32_t r = 0u; r < cnt; ++r) { h_lens.push_back(rg_offs[r + 1u] - rg_offs[r]); h_offs.push_back(base_b + rg_offs[r + 1u]); }
-        if (!rg_bytes.empty()) { h_bytes.insert(h_bytes.end(), rg_bytes.begin(), rg_bytes.end()); byte_off += rg_bytes.size(); }
-        CopyTzdbRgValidityBitsRange(rg_valid.empty() ? nullptr : &rg_valid[0], cnt, row_off, h_valid, any_null);
-        row_off += cnt;
+        if (rg_bytes[i].size() > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - total_bytes) return false;
+        total_bytes += rg_bytes[i].size();
+        if (!rg_valids[i].empty()) all_rgs_valid = false;
     }
-    col_out = AllocateDeviceColumn(spec.logical_type, TENZZA_DTYPE_VARCHAR, total_rows, byte_off, any_null, device_id);
-    col_out.has_nulls = any_null; col_out.byte_count = byte_off;
-    if (byte_off > 0ULL) col_out.data.CopyFromHost(&h_bytes[0], byte_off);
+    std::vector<uint32_t> h_offs(static_cast<size_t>(total_rows) + 1u, 0u);
+    std::vector<uint32_t> h_lens(static_cast<size_t>(total_rows), 0u);
+    std::vector<uint8_t> h_bytes(static_cast<size_t>(total_bytes));
+    auto stitch_varchar = [&](size_t i) {
+        const uint32_t cnt = tz.row_count(rg_ids[i]);
+        if (cnt == 0u) return;
+        const uint64_t row_off = rg_row_offs[i];
+        const uint32_t base_b = static_cast<uint32_t>(rg_byte_offs[i]);
+        const std::vector<uint32_t> &ro = rg_offs[i];
+        for (uint32_t r = 0u; r < cnt; ++r) {
+            h_lens[static_cast<size_t>(row_off + r)] = ro[r + 1u] - ro[r];
+            h_offs[static_cast<size_t>(row_off + r + 1u)] = base_b + ro[r + 1u];
+        }
+        if (!rg_bytes[i].empty()) {
+            std::memcpy(&h_bytes[static_cast<size_t>(rg_byte_offs[i])], &rg_bytes[i][0], rg_bytes[i].size());
+        }
+    };
+    if (parallel_rgs) tzdb_detail::TzdbDecompPool().ParallelFor(n_req, stitch_varchar);
+    else for (size_t i = 0u; i < n_req; ++i) stitch_varchar(i);
+    std::vector<uint64_t> h_valid;
+    if (!all_rgs_valid) {
+        h_valid.assign(static_cast<size_t>(valid_words), 0ULL);
+        for (size_t i = 0u; i < n_req; ++i) {
+            const uint32_t cnt = tz.row_count(rg_ids[i]);
+            if (cnt == 0u) continue;
+            CopyTzdbRgValidityBitsRange(rg_valids[i].empty() ? nullptr : &rg_valids[i][0], cnt, rg_row_offs[i], h_valid, any_null);
+        }
+    }
+    col_out = AllocateDeviceColumn(spec.logical_type, TENZZA_DTYPE_VARCHAR, total_rows, total_bytes, any_null, device_id);
+    col_out.has_nulls = any_null; col_out.byte_count = total_bytes;
+    if (total_bytes > 0ULL) col_out.data.CopyFromHost(&h_bytes[0], total_bytes);
     col_out.offsets.CopyFromHost(&h_offs[0], (total_rows + 1ULL) * sizeof(uint32_t));
     col_out.lengths.CopyFromHost(&h_lens[0], total_rows * sizeof(uint32_t));
     if (any_null) col_out.valid_bits.CopyFromHost(&h_valid[0], valid_words * sizeof(uint64_t));

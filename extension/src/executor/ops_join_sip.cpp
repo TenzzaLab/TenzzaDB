@@ -7,6 +7,7 @@
 #include "executor/join_runtime_aqe.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "executor/table_cache_invalidation.hpp"
 
 #include "abi/engine_loader.hpp"
@@ -88,6 +89,7 @@ DeviceTable ApplyGpuProjectionOnVram(ExecRuntimeState &state, const ExecNode &pr
     if (stage.row_count == 0ULL) return MakeEmptyTableFromSchema(proj.output_types, proj.output_bindings, state.device_id);
     DeviceTable next_stage; next_stage.row_count = stage.row_count; next_stage.device_id = state.device_id;
     next_stage.bindings = proj.output_bindings; next_stage.columns.reserve(proj.expressions.size());
+    bool all_shared = true;
     for (size_t e = 0u; e < proj.expressions.size(); ++e) {
         CheckNonBinaryCollationOrThrow(*proj.expressions[e]); const Expression &expr = *proj.expressions[e]; idx_t pass_slot = 0;
         bool shared = false;
@@ -103,10 +105,13 @@ DeviceTable ApplyGpuProjectionOnVram(ExecRuntimeState &state, const ExecNode &pr
             next_stage.columns.push_back(ShareColumn(stage.columns[pass_slot]));
             continue;
         }
+            if (stage.has_filter_bitmask) { DeviceTable c = CompactFilteredTableOnGpu(stage, state.device_id); return ApplyGpuProjectionOnVram(state, proj, c); }
+        all_shared = false;
         DeviceColumn ec = EvaluateExprOnGpu(state, stage, expr, ExprLoweringSite::PROJECTION);
         if (e < proj.output_types.size() && ec.logical_type != proj.output_types[e]) ec = CastColumnOnGpu(state, ec, proj.output_types[e]);
         next_stage.columns.push_back(std::move(ec));
     }
+    if (all_shared && stage.has_filter_bitmask) ShareFilterBitmaskMeta(stage, next_stage);
     return next_stage;
 }
 void AppendSideProjectedCols(const DeviceTable &src, const vector<idx_t> &proj_map, DeviceTable &dst) {
@@ -117,6 +122,11 @@ namespace {
 
 TzdbGpuColSpec ToGpuColSpec(const SipTzdbColSpec &s) {
     return TzdbGpuColSpec(StorageIndex(s.is_row_id ? 0u : s.tzdb_col_idx), s.tzdb_col_idx, s.logical_type, s.dtype, s.is_varchar, s.is_row_id);
+}
+std::vector<TzdbGpuColSpec> ToGpuColSpecs(const std::vector<SipTzdbColSpec> &cols) {
+    std::vector<TzdbGpuColSpec> out; out.reserve(cols.size());
+    for (size_t i = 0u; i < cols.size(); ++i) out.push_back(ToGpuColSpec(cols[i]));
+    return out;
 }
 void ApplyGpuFilterCompactSip(ExecRuntimeState &state, DeviceTable &tbl, const vector<unique_ptr<Expression>> &preds) {
     ScopedJoinActivePlanGuard flt_plan(state, nullptr);
@@ -131,6 +141,39 @@ void RecordPrunedAllTzdbRgs(const SipProbeTzdbPlan *active_tz) {
     if (active_tz == nullptr) return;
     SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(active_tz->tz->transport_kind()));
     if (active_tz->tz->rg_count() > 0u) AddStorageRgPruned(static_cast<int64_t>(active_tz->tz->rg_count()));
+}
+
+bool CanColdLoadPrunedRgs(ExecRuntimeState &state, const TzdbTableHandle &tz, const std::vector<TzdbGpuColSpec> &gspecs,
+                          const std::vector<uint32_t> &rgs, uint64_t rows) {
+    if (!(rows <= 250000ULL || rgs.size() * 4u <= static_cast<size_t>(tz.rg_count()))) return false;
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    return (hr == std::numeric_limits<uint64_t>::max()) || (hr > 0ULL && EstimateTzdbRgsColdGpuBytes(tz, gspecs, rgs, rows) <= hr / 2ULL);
+}
+#ifdef TENZZA_PACKED_VARCHAR_130
+bool ResolveResidentSipSource(ExecRuntimeState &state, const SipProbeTzdbPlan &plan, const std::vector<TzdbGpuColSpec> &gspecs,
+                              StoreScanSource &rsrc, std::vector<TenzzaColumnStorageKind> &rkinds) {
+    return plan.scan_node && plan.tz && ResolveStoreScanSource(state, *plan.scan_node, rsrc) &&
+           rsrc.tz && rsrc.table_hash == plan.tz->table_hash() && rsrc.total_rows == plan.tz->total_rows() &&
+           CheckTzdbColsResidentStorage(rsrc.store, rsrc.table_hash, rsrc.total_rows, gspecs, rkinds);
+}
+#endif
+bool IsPurePassthroughProjChain(const SipProbeTzdbPlan &plan, const ExecNode &scan_node) {
+    vector<ColumnBinding> cb = scan_node.output_bindings; vector<LogicalType> ct = scan_node.output_types;
+    for (size_t p = plan.proj_chain.size(); p > 0u; --p) {
+        const ExecNode &proj = *plan.proj_chain[p - 1u];
+        for (size_t e = 0u; e < proj.expressions.size(); ++e) {
+            if (!proj.expressions[e]) return false;
+            const Expression &ex = *proj.expressions[e]; idx_t sl = ct.size();
+            if (ex.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const auto &cr = ex.Cast<BoundColumnRefExpression>(); if (cr.depth != 0) return false;
+                for (size_t b = 0u; b < cb.size(); ++b) if (cb[b] == cr.binding) { sl = b; break; }
+            } else if (ex.GetExpressionClass() == ExpressionClass::BOUND_REF) sl = ex.Cast<BoundReferenceExpression>().index;
+            else return false;
+            if (sl >= ct.size() || ct[sl] != ex.return_type || (e < proj.output_types.size() && ct[sl] != proj.output_types[e])) return false;
+        }
+        cb = proj.output_bindings; ct = proj.output_types;
+    }
+    return true;
 }
 
 // Pure structural & storage-metadata probe/build side selection for build-first SIP
@@ -235,14 +278,42 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
         probe_out = MakeEmptyTableFromSchema(root.output_types, root.output_bindings, state.device_id);
         return true;
     }
-    DeviceTable batch_raw; batch_raw.row_count = total_rows; batch_raw.device_id = state.device_id;
-    batch_raw.columns.reserve(plan.batch_cols.size());
-    for (size_t c = 0u; c < plan.batch_cols.size(); ++c) {
-        DeviceColumn col;
-        if (!LoadTzdbColumnRgsToGpu(*plan.tz, ToGpuColSpec(plan.batch_cols[c]), surviving_rgs, total_rows, state.device_id, col)) return false;
-        batch_raw.columns.push_back(std::move(col));
+    DeviceTable batch_raw; const ExecNode &scan_node = *plan.scan_node;
+    const std::vector<TzdbGpuColSpec> gspecs = ToGpuColSpecs(plan.batch_cols);
+    std::unique_ptr<ScopedStoreRefPinGuard> res_pin;
+    bool loaded_resident = false;
+#ifdef TENZZA_PACKED_VARCHAR_130
+    StoreScanSource rsrc; std::vector<TenzzaColumnStorageKind> rkinds;
+    if (ResolveResidentSipSource(state, plan, gspecs, rsrc, rkinds)) {
+        const bool has_flt = (scan_node.table_filters && !scan_node.table_filters->filters.empty()) ||
+                             !scan_node.expressions.empty() || !plan.filter_chain.empty();
+        bool has_cast = false;
+        for (size_t i = 0u; !has_cast && i < plan.scan_out_rel_cols.size() && i < scan_node.output_types.size(); ++i)
+            has_cast = (plan.batch_cols[plan.rel_to_batch_slot.at(plan.scan_out_rel_cols[i])].logical_type != scan_node.output_types[i]);
+        const bool can_lazy = !has_flt && !has_cast && IsPurePassthroughProjChain(plan, scan_node);
+        bool used_lazy = false; DeviceBuffer span_bm;
+        if (!SliceResidentTzdbRgsToDeviceCols(*plan.tz, rsrc.store, rsrc.table_hash, rsrc.total_rows, gspecs,
+                surviving_rgs, total_rows, state.device_id, can_lazy, QueryLiveArbitratorHeadroomBytes(state.device_id),
+                batch_raw.columns, used_lazy, span_bm)) return false;
+        batch_raw.device_id = state.device_id; batch_raw.row_count = used_lazy ? rsrc.total_rows : total_rows;
+        if (used_lazy) {
+            batch_raw.has_filter_bitmask = batch_raw.has_filter_surviving_count = true;
+            batch_raw.filter_bitmask = std::move(span_bm); batch_raw.filter_surviving_count = total_rows;
+        }
+        res_pin.reset(new ScopedStoreRefPinGuard(batch_raw, nullptr));
+        if (!CheckTzdbColsResidentStorage(rsrc.store, rsrc.table_hash, rsrc.total_rows, gspecs, rkinds)) return false;
+        state.RecordKernelLaunch(1ULL); loaded_resident = true;
     }
-    AddStorageRgLoaded(static_cast<int64_t>(surviving_rgs.size())); state.RecordKernelLaunch(1ULL); const ExecNode &scan_node = *plan.scan_node;
+#endif
+    if (!loaded_resident) {
+        if (!CanColdLoadPrunedRgs(state, *plan.tz, gspecs, surviving_rgs, total_rows)) return false;
+        batch_raw.row_count = total_rows; batch_raw.device_id = state.device_id; batch_raw.columns.reserve(gspecs.size());
+        for (size_t c = 0u; c < gspecs.size(); ++c) {
+            DeviceColumn col; if (!LoadTzdbColumnRgsToGpu(*plan.tz, gspecs[c], surviving_rgs, total_rows, state.device_id, col)) return false;
+            batch_raw.columns.push_back(std::move(col));
+        }
+        AddStorageRgLoaded(static_cast<int64_t>(surviving_rgs.size())); state.RecordKernelLaunch(1ULL);
+    }
     if (scan_node.table_filters && !scan_node.table_filters->filters.empty()) {
         vector<unique_ptr<Expression>> tf_exprs;
         for (const auto &entry : scan_node.table_filters->filters) {
@@ -254,6 +325,7 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
         ApplyGpuFilterCompactSip(state, batch_raw, tf_exprs);
     }
     DeviceTable stage; stage.row_count = batch_raw.row_count; stage.device_id = state.device_id; stage.bindings = scan_node.output_bindings;
+    ShareFilterBitmaskMeta(batch_raw, stage);
     const size_t n_scan_out = plan.scan_out_rel_cols.size(); stage.columns.reserve(n_scan_out);
     for (size_t i = 0u; i < n_scan_out; ++i) {
         const size_t bslot = plan.rel_to_batch_slot.at(plan.scan_out_rel_cols[i]); DeviceColumn c = ShareColumn(batch_raw.columns[bslot]);
@@ -292,18 +364,28 @@ bool PruneTzdbProbeWithBuildBounds(ExecRuntimeState &state, const SipProbeTzdbPl
         chk.min_val = key_bounds[e].min_val; chk.max_val = key_bounds[e].max_val; checks.push_back(std::move(chk));
     }
     if (checks.empty()) return false;
-    std::vector<TzdbGpuColSpec> gspecs; gspecs.reserve(active_tz.batch_cols.size());
-    for (size_t i = 0u; i < active_tz.batch_cols.size(); ++i) gspecs.push_back(ToGpuColSpec(active_tz.batch_cols[i]));
+    const std::vector<TzdbGpuColSpec> gspecs = ToGpuColSpecs(active_tz.batch_cols);
     const uint32_t total_rgs = active_tz.tz->rg_count(); std::vector<uint32_t> surviving_rgs; uint32_t pruned_rgs = 0u;
     ast_analysis::PruneTzdbRgsWithBuildRanges(*active_tz.tz, *active_tz.scan_node, gspecs, active_tz.rel_to_batch_slot, checks, surviving_rgs, pruned_rgs);
     if (pruned_rgs == 0u) return false;
-    SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(active_tz.tz->transport_kind()));
-    AddStorageRgPruned(static_cast<int64_t>(pruned_rgs));
-    if (surviving_rgs.empty()) { all_pruned_out = true; return true; }
+    if (surviving_rgs.empty()) {
+        SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(active_tz.tz->transport_kind()));
+        AddStorageRgPruned(static_cast<int64_t>(pruned_rgs)); all_pruned_out = true; return true;
+    }
     uint64_t surviving_rows = 0ULL;
     for (size_t i = 0u; i < surviving_rgs.size(); ++i) surviving_rows += static_cast<uint64_t>(active_tz.tz->row_count(surviving_rgs[i]));
-    return (surviving_rows <= 250000ULL || (surviving_rgs.size() * 8u <= static_cast<size_t>(total_rgs) && surviving_rows <= 4000000ULL)) &&
-           LoadPrunedTzdbProbeTable(state, active_tz, surviving_rgs, probe_out);
+    bool all_res = false;
+#ifdef TENZZA_PACKED_VARCHAR_130
+    StoreScanSource rsrc; std::vector<TenzzaColumnStorageKind> rkinds;
+    all_res = ResolveResidentSipSource(state, active_tz, gspecs, rsrc, rkinds);
+#endif
+    const bool allow_prune = all_res
+        ? (surviving_rgs.size() < static_cast<size_t>(total_rgs) && surviving_rows * 4ULL < active_tz.tz->total_rows() * 3ULL)
+        : CanColdLoadPrunedRgs(state, *active_tz.tz, gspecs, surviving_rgs, surviving_rows);
+    if (!allow_prune || !LoadPrunedTzdbProbeTable(state, active_tz, surviving_rgs, probe_out)) return false;
+    SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(active_tz.tz->transport_kind()));
+    AddStorageRgPruned(static_cast<int64_t>(pruned_rgs));
+    return true;
 }
 
 bool CanDirectCoreProbeFilterMask(const ExecNode &node, size_t probe_side, const std::string &forced_variant) {
@@ -535,7 +617,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
     }
     // 4. Execute probe side with `.tzdb` ZoneMap RG pruning or live Mode F0 SIP Bloom pushdown.
-    DeviceTable probe_table; bool loaded_via_pruned_tzdb = false;
+    DeviceTable probe_table; std::unique_ptr<ScopedStoreRefPinGuard> probe_pin; bool loaded_via_pruned_tzdb = false;
     if (can_prune_probe_rows && active_tz != nullptr && active_tz->tz->rg_count() >= 1u) {
         std::vector<const Expression *> rg_pexprs(equi_cond_idxs.size(), nullptr); std::vector<uint8_t> rg_ndf(equi_cond_idxs.size(), 0u);
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
@@ -544,13 +626,17 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
         bool all_pruned = false;
         if (PruneTzdbProbeWithBuildBounds(state, *active_tz, rg_pexprs, rg_ndf, key_bounds, probe_table, all_pruned)) {
-            if (node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
+            if (!all_pruned) {
+                probe_pin.reset(new ScopedStoreRefPinGuard(probe_table, nullptr));
+                if (!VerifyTableStoreRefsResidentStorage(probe_table)) { probe_pin.reset(); probe_table = DeviceTable(); }
+                else loaded_via_pruned_tzdb = true;
+            }
+            if ((all_pruned || loaded_via_pruned_tzdb) && node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
                 EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
                                    "HashJoinMaterialized", "HashJoinSipPushdown", build_table.row_count,
                                    "build_side_measured_tzdb_zonemap_pruning");
             }
             if (all_pruned) return finish_no_probe_matches(build_table, false);
-            loaded_via_pruned_tzdb = true;
         }
     }
     bool live_sip_applied = false;
@@ -562,6 +648,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
         probe_table = ExecuteJoinChildNode(state, *node.children[probe_side]); live_sip_applied = live_sip_guard.WasApplied(); live_sip_guard.Pop();
         EnsureHostTableUploadedToGpu(state, probe_table);
+        probe_pin.reset(new ScopedStoreRefPinGuard(probe_table, nullptr));
         if (live_sip_applied && node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
             EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
                                "HashJoinMaterialized", "HashJoinSipPushdown", build_table.row_count,
