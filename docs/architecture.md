@@ -1,5 +1,13 @@
 # Architecture
 
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+  <img alt="TenzzaDB execution pipeline inside DuckDB" src="assets/architecture-light.svg" width="860">
+</picture>
+</div>
+
 **TenzzaDB** is a general-purpose, in-process single-GPU analytical SQL engine built as a native **DuckDB 1.3.0** extension (`tenzza.duckdb_extension`) paired with a pure-native C++20 / CUDA / AMD ROCm HIP / Apple Silicon Metal 4 compute engine (`libtenzza_engine.so` on Linux, `libtenzza_engine.dylib` on macOS — zero third-party tensor runtime dependencies / zero runtime Python / zero TVM).
 
 TenzzaDB v2 is structured around five engineering moats:

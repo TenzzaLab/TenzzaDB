@@ -203,37 +203,6 @@ Speed only matters if the answer is right, so most of our engineering goes into 
 
 SQL coverage includes scans and filters, `LIKE` and regex, `GROUP BY` with up to 16 keys, `COUNT(DISTINCT)`, quantiles, all standard join types, `ORDER BY ... LIMIT`, window functions, set operations, exact 128-bit `DECIMAL`, and direct `read_parquet` / `read_vortex` scans. The full list is in the [operator support matrix](docs/operator-support-matrix.md).
 
-## How it works
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="TenzzaDB execution pipeline inside DuckDB" src="docs/assets/architecture-light.svg" width="860">
-</picture>
-</div>
-
-1. **DuckDB plans the query.** DuckDB parses, binds, and optimizes as usual. TenzzaDB then sends the whole plan, or its heaviest subtrees, to the GPU and leaves everything else on DuckDB's CPU engine.
-2. **Plan once, then execute.** The physical plan is fixed before execution starts. At runtime, adaptation uses only measured facts such as free GPU memory, actual row counts, and skew. There is no trial-and-error routing.
-3. **General operators first.** Fast general GPU operators set the baseline for any query. Fused and encoding-aware kernels speed up common patterns, and every one of them must return exactly what the general operators return.
-4. **A GPU-resident column cache.** Compressed columns stay in GPU memory with zone maps, LRU eviction, and optional pinning, so repeated queries skip the transfer entirely.
-
-Go deeper: [architecture](docs/architecture.md) · [writing a new kernel](docs/extending-kernels.md).
-
-<details>
-<summary>Self-evolving kernels with coding agents</summary>
-<br>
-
-TenzzaDB includes an agent skill, [`.agents/skills/tenzza-evolve`](.agents/skills/tenzza-evolve/SKILL.md), that lets coding agents profile your workload, write portable GPU kernels in isolated worktrees, and promote a kernel only after it passes lint, DuckDB result parity, tests on unseen renamed SQL, and a measured speedup.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/self-evo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/self-evo-light.svg">
-  <img alt="TenzzaDB self-evolving GPU kernel optimization loop" src="docs/assets/self-evo-light.svg" width="860">
-</picture>
-
-</details>
-
 ## FAQ
 
 **Will TenzzaDB ever give me a different answer than DuckDB?**
@@ -267,7 +236,7 @@ make lint           # anti-benchmark-tuning, portability, code hygiene, codegen 
 make verify-quick   # unit, C ABI, differential, and plan-fuzz tests (about 2 minutes)
 ```
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the design rules and [SUPPORT.md](SUPPORT.md) for where to ask questions. Report security issues privately as described in [SECURITY.md](SECURITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the design rules, [docs/architecture.md](docs/architecture.md) for engine internals, [docs/extending-kernels.md](docs/extending-kernels.md) for writing new GPU kernels, and [SUPPORT.md](SUPPORT.md) for where to ask questions. Report security issues privately as described in [SECURITY.md](SECURITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 <details>
 <summary>Citation</summary>

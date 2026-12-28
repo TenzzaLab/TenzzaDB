@@ -117,10 +117,10 @@ def test_english_readme_is_source_of_truth_and_preserves_v2_content():
     assert "libtenzza_engine.so" in readme
     assert "docs/assets/tenzzadb-hero-dark.svg" in readme
     assert "docs/assets/tenzzadb-hero-light.svg" in readme
-    assert "docs/assets/architecture-dark.svg" in readme
-    assert "docs/assets/architecture-light.svg" in readme
-    assert "docs/assets/self-evo-dark.svg" in readme
-    assert "docs/assets/self-evo-light.svg" in readme
+    assert "assets/architecture-dark.svg" in architecture
+    assert "assets/architecture-light.svg" in architecture
+    assert "assets/self-evo-dark.svg" in extending
+    assert "assets/self-evo-light.svg" in extending
     assert "docs/operator-support-matrix.md" in readme
     assert "docs/extending-kernels.md" in readme
     assert "docs/architecture.md" in readme

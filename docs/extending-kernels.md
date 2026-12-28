@@ -60,6 +60,14 @@ make verify-full
 
 ## Step 4: Autonomous Kernel Evolution (`tenzza-evolve` SkySynth 5-Role Loop)
 
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/self-evo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/self-evo-light.svg">
+  <img alt="TenzzaDB self-evolving GPU kernel optimization loop" src="assets/self-evo-light.svg" width="860">
+</picture>
+</div>
+
 TenzzaDB ships the **SkySynth 5-Role Autonomous Kernel Evolution Skill** at [`.agents/skills/tenzza-evolve/SKILL.md`](../.agents/skills/tenzza-evolve/SKILL.md) backed by trusted-base tooling in `scripts/evolve/`:
 
 1. **`Profiler` (`scripts/evolve/profile_workload.py`)**: Profiles SQL workloads via `tenzza_status()` and `tenzza_storage_stats()`, emitting a leakage-free JSON hotspot dossier grouped by `(logical_op_class, physical_variant, operator_family, fallback_reason)`.

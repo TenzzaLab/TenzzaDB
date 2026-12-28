@@ -169,37 +169,6 @@ ClickBench 的题目早已公开，所以我们还跑 [`ClickBench/random/`](htt
 
 SQL 覆盖扫描与过滤、`LIKE` 与正则、最多 16 列的 `GROUP BY`、`COUNT(DISTINCT)`、分位数、所有标准连接类型、`ORDER BY ... LIMIT`、窗口函数、集合运算、精确的 128 位 `DECIMAL`，以及直接扫描 `read_parquet` / `read_vortex`。完整清单见[算子支持矩阵](docs/operator-support-matrix.md)。
 
-## 工作原理
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="TenzzaDB 在 DuckDB 内部的执行流程" src="docs/assets/architecture-light.svg" width="860">
-</picture>
-</div>
-
-1. **由 DuckDB 规划查询。** DuckDB 照常完成解析、绑定和优化。TenzzaDB 再把整个计划或其中最重的子树交给 GPU，其余部分留在 DuckDB 的 CPU 引擎上。
-2. **先定计划，再执行。** 物理计划在执行开始前就已确定。运行时只根据实测数据调整，比如剩余显存、实际行数和数据倾斜，不会边跑边试路线。
-3. **通用算子优先。** 快速的通用 GPU 算子为任意查询提供性能底线。融合算子和针对编码的算子加速常见模式，但它们的结果都必须与通用算子完全相同。
-4. **常驻显存的列缓存。** 压缩后的列留在显存里，配合 Zone Map、LRU 淘汰和可选的常驻固定，重复查询完全跳过数据传输。
-
-深入了解：[架构文档](docs/architecture.md) · [如何编写新算子](docs/extending-kernels.md)。
-
-<details>
-<summary>借助编码 Agent 自进化算子</summary>
-<br>
-
-仓库内置 Agent 技能 [`.agents/skills/tenzza-evolve`](.agents/skills/tenzza-evolve/SKILL.md)。编码 Agent 可以用它分析你的负载，在隔离的工作树里编写可移植的 GPU 算子；只有通过代码检查、与 DuckDB 结果一致、在改名后的陌生 SQL 上验证通过，并且实测确实更快的算子才会被采纳。
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/self-evo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/self-evo-light.svg">
-  <img alt="TenzzaDB 自进化 GPU 算子优化流程" src="docs/assets/self-evo-light.svg" width="860">
-</picture>
-
-</details>
-
 ## 常见问题
 
 **TenzzaDB 会不会给出和 DuckDB 不一样的答案？**
@@ -233,7 +202,7 @@ make lint           # 防跑分作弊、可移植性、代码规范、代码生�
 make verify-quick   # 单元、C ABI、差分和计划模糊测试（约 2 分钟）
 ```
 
-设计规则见 [CONTRIBUTING.md](CONTRIBUTING.md)，提问渠道见 [SUPPORT.md](SUPPORT.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+设计规则见 [CONTRIBUTING.md](CONTRIBUTING.md)，引擎架构见 [docs/architecture.md](docs/architecture.md)，编写新 GPU 算子见 [docs/extending-kernels.md](docs/extending-kernels.md)，提问渠道见 [SUPPORT.md](SUPPORT.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 
