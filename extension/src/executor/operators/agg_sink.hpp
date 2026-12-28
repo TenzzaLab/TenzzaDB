@@ -299,6 +299,11 @@ DeviceTable ExecuteAggregateViaGpuAggSink(ExecRuntimeState &state, const ExecNod
 DeviceTable ExecuteAggregateNodeOnTableAtDepth(ExecRuntimeState &state, const ExecNode &node, DeviceTable input, int partition_depth);
 bool ExecuteStreamingMorselAggDirect(ExecRuntimeState &state, const ExecNode &agg_node, AqeRuntimeDriver *aqe_driver_opt, const ops_detail::GroupedAggExecOptions *override_opts, DeviceTable &out_table);
 bool ExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out, const ops_detail::GroupedAggExecOptions *override_opts = nullptr, bool require_streaming = false);
+struct DeferredHavingPlan {
+    vector<unique_ptr<Expression>> composed_preds; const PhysicalNodePlan *filter_plan; uint64_t pre_having_groups; bool applied;
+    DeferredHavingPlan() : filter_plan(nullptr), pre_having_groups(0ULL), applied(false) {}
+};
+bool ExecuteHavingDeferredKeyMatFilter(ExecRuntimeState &state, const ExecNode &filter_node, DeviceTable &out_table);
 bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out);
 
 } // namespace agg_sink_detail
@@ -310,7 +315,7 @@ public:
                TenzzaStream stream = nullptr,
                const ops_detail::GroupedAggExecOptions *override_opts = nullptr,
                AqeRuntimeDriver *aqe_driver_opt = nullptr,
-               int partition_depth = 0);
+               int partition_depth = 0, agg_sink_detail::DeferredHavingPlan *deferred_having_opt = nullptr);
     ~GpuAggSink() override;
     GpuAggSink(const GpuAggSink &) = delete;
     GpuAggSink &operator=(const GpuAggSink &) = delete;
@@ -377,6 +382,7 @@ private:
     TenzzaStream stream_;
     const ops_detail::GroupedAggExecOptions *override_opts_;
     AqeRuntimeDriver *aqe_driver_opt_;
+    agg_sink_detail::DeferredHavingPlan *deferred_having_opt_;
     int partition_depth_;
     uint64_t total_rows_seen_;
     uint32_t morsels_consumed_, last_stream_slot_, publish_buffer_id_, publish_ref_count_;

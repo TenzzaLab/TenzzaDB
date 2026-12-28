@@ -242,7 +242,8 @@ DeviceTable ExecutePipelineNode(ExecRuntimeState &state, const ExecNode &node) {
         case ExecNodeKind::EXPRESSION_GET:
             res = scan_source_detail::ExecuteUnifiedScanNode(state, node); break;
         case ExecNodeKind::FILTER:
-            res = scan_source_detail::ExecuteUnifiedFilterNodeWithCb(state, node, &child_cb); break;
+            if (!agg_sink_detail::ExecuteHavingDeferredKeyMatFilter(state, node, res)) res = scan_source_detail::ExecuteUnifiedFilterNodeWithCb(state, node, &child_cb);
+            break;
         case ExecNodeKind::PROJECTION:
             res = scan_source_detail::ExecuteUnifiedProjectionNodeWithCb(state, node, &child_cb); break;
         case ExecNodeKind::AGGREGATE: {

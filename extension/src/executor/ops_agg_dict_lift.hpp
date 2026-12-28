@@ -52,6 +52,8 @@ bool LiftDictGroupKeyFastOnGpu(ExecRuntimeState &state, const ExecNode &agg_node
                                   const DeviceTable &input, const Expression &ke,
                                   DeviceColumn &key_col_out, DeviceColumn &dict_values_out,
                                   uint32_t &dict_card_out, bool &has_restore_out);
+bool AreAllVarcharGroupKeysDictLiftable(ExecRuntimeState &state, const ExecNode &agg_node, const DeviceTable &input,
+                                        const std::vector<uint8_t> *has_pre_opt, const std::vector<DeviceColumn> *pre_opt, const std::vector<int32_t> *lifted_opt);
 
 // Peels 0..4 PROJECTION layers below `agg_node` to lift low-cardinality VARCHAR group keys
 // directly from compressed resident store columns BEFORE chunked VARCHAR fallback or eager
