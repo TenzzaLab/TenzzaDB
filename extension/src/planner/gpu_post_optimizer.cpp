@@ -404,6 +404,17 @@ void ClearPrebuiltAggRewritesRecursive(ExecNode &node, int depth) {
     node.phys_plan.prebuilt_case_enum_plan.reset();
     node.phys_plan.prebuilt_fd_stripped_plan.reset();
     node.phys_plan.prebuilt_scalar_dict_plan.reset();
+    if (node.kind == ExecNodeKind::AGGREGATE &&
+        (node.phys_plan.agg_dispatch == AggDispatchKind::CaseEnumAgg ||
+         node.phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg ||
+         node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg)) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+        if (node.groups.empty() &&
+            node.phys_plan.agg_strategy == AggStrategy::TwoStageCompressed) {
+            node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
+        }
+        node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+    }
     for (size_t i = 0u; i < node.children.size(); ++i) {
         if (node.children[i]) {
             ClearPrebuiltAggRewritesRecursive(*node.children[i], depth + 1);
@@ -415,6 +426,7 @@ void InitDerivedRewriteNodePlan(ExecNode &derived, const ExecNode &orig) {
     derived.phys_plan.execution_tier = orig.phys_plan.execution_tier;
     derived.phys_plan.aqe_fallback = orig.phys_plan.aqe_fallback;
     derived.phys_plan.pipeline_stage_id = orig.phys_plan.pipeline_stage_id;
+    derived.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
     derived.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
     derived.phys_plan.cost_selected = false;
     derived.phys_plan.prebuilt_case_enum_plan.reset();
@@ -488,7 +500,23 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
     }
     node.phys_plan.prebuilt_case_enum_plan.reset();
     node.phys_plan.prebuilt_fd_stripped_plan.reset();
-    node.phys_plan.prebuilt_scalar_dict_plan.reset();
+    const bool keep_bound_scalar_dict =
+        node.kind == ExecNodeKind::AGGREGATE && eff_tier == ExecutionTier::Tier2Spec &&
+        (forced_variant.empty() || forced_variant == "agg.a3_compressed_preagg") &&
+        node.groups.empty() && !node.has_grouping_sets && !node.is_two_stage_gpu_agg &&
+        node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg &&
+        node.phys_plan.prebuilt_scalar_dict_plan != nullptr;
+    if (!keep_bound_scalar_dict) {
+        node.phys_plan.prebuilt_scalar_dict_plan.reset();
+        if (node.kind == ExecNodeKind::AGGREGATE && node.groups.empty() &&
+            node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+            if (node.phys_plan.agg_strategy == AggStrategy::TwoStageCompressed) {
+                node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
+            }
+            node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+        }
+    }
     if (node.kind != ExecNodeKind::AGGREGATE || eff_tier != ExecutionTier::Tier2Spec ||
         !forced_variant.empty()) {
         if (node.kind == ExecNodeKind::AGGREGATE &&
@@ -498,12 +526,6 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
             node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
         }
         return;
-    }
-
-    if (node.groups.empty() && !node.has_grouping_sets && !node.is_two_stage_gpu_agg) {
-        auto dict = std::make_shared<ast_analysis::LocalDictPreAggPlanAst>();
-        if (ast_analysis::AnalyzeLocalDictPreAggPlanAst(node, false, *dict))
-            node.phys_plan.prebuilt_scalar_dict_plan = std::move(dict);
     }
 
     auto reset_dispatch_to_fallback = [&]() {

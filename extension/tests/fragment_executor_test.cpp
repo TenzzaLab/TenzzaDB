@@ -58,6 +58,14 @@
 #include <string>
 #include <vector>
 
+// Scalar dictionary plan-once, contract, and live AQE tests are licensed under
+// LicenseRef-MITNAR-1.0, TenzzaLab 2026.
+#include "abi/column_bridge.hpp"
+#include "executor/operators/agg_sink.hpp"
+#include "planner/expr_ast_analysis.hpp"
+#include "storage/tzdb_store.hpp"
+#include "tenzza_extension.hpp"
+
 namespace {
 
 int g_failures = 0;
@@ -1518,6 +1526,8 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
 
 } // namespace
 
+#include "scalar_dictionary_plan_test.hpp"
+
 int main() {
     if (!duckdb::tenzza::GetPrimitivesApi().HasCorePrimitives() ||
         !duckdb::tenzza::GetNativeAnalyticalApi().HasAllNativeAnalyticalSymbols()) {
@@ -1561,6 +1571,7 @@ int main() {
 
     RunZt09OwnerTagAqeAndExprPlanUnitTests();
     RunPrebuiltFdStripOverSubtreeTopNTest();
+    RunScalarDictPlanOnceAndContractTests();
     RunWindowSetOpSingleAndForcedSuite();
     RunTpch22Suite();
     VerifyEngineProcessMaps();

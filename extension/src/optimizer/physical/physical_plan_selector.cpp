@@ -11,6 +11,7 @@
 #include "optimizer/physical/physical_plan_selector.hpp"
 
 #include "plan/func_alias_canonical.hpp"
+#include "planner/expr_ast_analysis.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -446,6 +447,18 @@ DataFeatureTrust ResolveDataFeatureTrust(const ExecNode &node, uint64_t *proven_
 
     if (node.kind == ExecNodeKind::AGGREGATE) {
         if (node.groups.empty() && !node.has_grouping_sets) {
+            if (node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg) {
+                const auto compiled =
+                    std::static_pointer_cast<const ast_analysis::LocalDictPreAggPlanAst>(
+                        node.phys_plan.prebuilt_scalar_dict_plan);
+                if (compiled && compiled->scalar_bound_verified) {
+                    if (proven_bound_out != nullptr) {
+                        *proven_bound_out = compiled->bound_upper_entries;
+                    }
+                    return DataFeatureTrust::StorageMetadataExact;
+                }
+                return DataFeatureTrust::UnverifiedEstimate;
+            }
             if (proven_bound_out != nullptr) *proven_bound_out = 1ULL;
             return DataFeatureTrust::HardDomainBound;
         }
@@ -638,7 +651,8 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
         physical_selectors::RunSelector1JoinOrderAndResidualGroup(root, hw, eff_tier, out);
         physical_selectors::RunSelector2JoinStrategyAndSip(root, hw, eff_tier, in.forced_variant,
                                                            out);
-        physical_selectors::RunSelector3AggStrategyAndAqe(root, hw, eff_tier, in.forced_variant,
+        physical_selectors::RunSelector3AggStrategyAndAqe(in.client_ctx, in.device_id, root, hw,
+                                                          eff_tier, in.forced_variant,
                                                           out.dag_summary, out);
         if (!physical_selectors::RunSelector4ExecTierAndAot(root, hw, eff_tier, in.forced_variant,
                                                             out)) {

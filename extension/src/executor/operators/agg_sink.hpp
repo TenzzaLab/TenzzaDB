@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Scalar dictionary route execution changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet Push-Based GPU Aggregate Sink (`GpuAggSink` / `GpuAggSinkOperator`) with Single
 // `switch (agg_dispatch)`, `IAqeAdaptable`, zero `Try*`, and zero static estimates (ZT-05).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO mutable statics;
@@ -50,6 +51,10 @@ struct AggAqeBreakerDecision {
     bool aqe_replan_applied = false, use_radix_partition = false;
 };
 
+namespace ast_analysis {
+struct LocalDictPreAggPlanAst;
+} // namespace ast_analysis
+
 namespace ops_detail {
 bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
 #ifdef TENZZA_PACKED_VARCHAR_130
@@ -59,6 +64,7 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
 bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out, std::vector<DeviceColumn> &pre_eval_keys_out, std::vector<uint8_t> &has_pre_eval_key_out, bool &empty_result_out);
 #endif
 bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &agg_node, const LocalDictPreAggPlan &plan, const DeviceTable &base_input, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
+DeviceTable ExecuteScalarDictPreAgg(ExecRuntimeState &state, const ExecNode &agg_node, const ast_analysis::LocalDictPreAggPlanAst &compiled, const DeviceTable &base_input);
 bool CountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out);
 bool ExecuteAggregateWithStrippedGroupKeys(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
@@ -69,6 +75,24 @@ namespace agg_sink_detail {
 inline uint64_t SaturatingMulU64(uint64_t a, uint64_t b) { return (a == 0ULL || b == 0ULL) ? 0ULL : ((a > std::numeric_limits<uint64_t>::max() / b) ? std::numeric_limits<uint64_t>::max() : (a * b)); }
 inline uint64_t SaturatingAddU64(uint64_t a, uint64_t b) { return (a > std::numeric_limits<uint64_t>::max() - b) ? std::numeric_limits<uint64_t>::max() : (a + b); }
 inline bool IsHeadroomKnown(uint64_t hr) { return hr != plan::MemoryBoundedPolicy::kHeadroomUnknown; }
+
+struct ScalarDictLiveVramPreflight {
+    uint64_t cold_bytes;
+    uint64_t prepare_peak_bytes;
+    uint64_t expr_work_bytes;
+    uint64_t required_bytes;
+    uint64_t avail_at_prepare_check;
+    uint64_t prep_max_flat_bytes;
+    bool under_live_pressure;
+    ScalarDictLiveVramPreflight()
+        : cold_bytes(0ULL), prepare_peak_bytes(0ULL), expr_work_bytes(0ULL),
+          required_bytes(0ULL), avail_at_prepare_check(0ULL), prep_max_flat_bytes(0ULL),
+          under_live_pressure(false) {}
+};
+ScalarDictLiveVramPreflight EvaluateScalarDictLiveVramPreflight(
+    const ast_analysis::LocalDictPreAggPlanAst &compiled,
+    uint64_t live_headroom_bytes,
+    uint64_t cold_col_bytes);
 
 inline ExecutionTier EffectiveAggTier(const ExecRuntimeState &state, const PhysicalNodePlan *plan_opt = nullptr) {
     return (plan_opt != nullptr && plan_opt->execution_tier == ExecutionTier::Tier1Base) ? ExecutionTier::Tier1Base : state.EffectiveExecutionTier();
@@ -375,6 +399,7 @@ private:
     DeviceTable ExecuteSingleShotCore(DeviceTable &&input, ops_detail::CapturedAggWorkTable *captured_work_out);
     DeviceTable ExecuteDirectByDispatch(uint32_t tried_mask, const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
     DeviceTable ExecuteStandardAggDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
+    DeviceTable ExecuteStampedScalarDictDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
     DeviceTable ExecuteLocalDictOrFallback(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
 
     ExecRuntimeState &state_;

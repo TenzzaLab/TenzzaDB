@@ -7,6 +7,7 @@
 #include "planner/expr_ast_analysis.hpp"
 
 #include "abi/column_bridge.hpp"
+#include "abi/engine_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/substring_slice.hpp"
 #include "plan/gpu_capability_contract.hpp"
@@ -15,6 +16,7 @@
 #include "planner/expr_compiler/condition_policy.hpp"
 #include "planner/fragment_expr_validation.hpp"
 #include "planner/subtree_multi_agg_internal.hpp"
+#include "storage/gpu_column_store_loader.hpp"
 #include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -27,6 +29,7 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/string_type.hpp"
 #include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -42,6 +45,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <utility>
@@ -1340,7 +1344,11 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
     out = LocalDictPreAggPlanAst();
     if (agg_node.groups.size() > TENZZA_AGG_MAX_KEYS || agg_node.children.size() != 1u || !agg_node.children[0] || (agg_node.groups.empty() && agg_node.expressions.empty())) return false;
     const bool scalar = agg_node.groups.empty();
-    bool scalar_safe = !agg_node.has_grouping_sets && !agg_node.is_two_stage_gpu_agg;
+    bool scalar_safe = !agg_node.has_grouping_sets && !agg_node.is_two_stage_gpu_agg && !agg_node.has_extended_aggs;
+    for (size_t i = 0u; scalar && scalar_safe && i < agg_node.extended_agg_specs.size(); ++i) {
+        const ExecExtendedAggSpec &sp = agg_node.extended_agg_specs[i];
+        if (sp.is_extended_op || sp.is_quantile || sp.is_m4_general_agg) scalar_safe = false;
+    }
     bool has_filter = false;
     auto pure = [&](const Expression &e) {
         if (scalar && !ScalarDictOperandSafe(e)) scalar_safe = false;
@@ -1383,6 +1391,12 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
                     // order, and 128-bit products may overflow before SUM.
                     const auto &t = agg.children[0]->return_type;
                     if (kind == 4 || kind == 5 || t.IsNested()) scalar_safe = false;
+                    TenzzaDType bridge_dt = TENZZA_DTYPE_I64;
+                    if ((kind == 1 && t.id() != LogicalTypeId::SQLNULL &&
+                         !TryMapLogicalTypeToBridgeDType(t, bridge_dt)) ||
+                        (kind == 2 && !TryMapLogicalTypeToBridgeDType(t, bridge_dt))) {
+                        scalar_safe = false;
+                    }
                     // DISTINCT in these domains needs the normal executor's
                     // temporal comparison key instead of raw physical values.
                     if (kind == 2 && (t.id() == LogicalTypeId::INTERVAL || t.id() == LogicalTypeId::TIME_TZ))
@@ -1402,15 +1416,29 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
     const ExecNode *cur = agg_node.children[0].get();
     while (cur && cur->kind == ExecNodeKind::PROJECTION) {
         if (cur->children.size() != 1u || !cur->children[0] || cur->expressions.size() != cur->output_bindings.size()) return false;
+        if (scalar && (cur->is_scalar_subquery_error_guard || cur->output_types.size() != cur->expressions.size() || !cur->projection_map.empty())) {
+            scalar_safe = false;
+        }
         std::vector<size_t> slots;
+        std::vector<uint8_t> mk(cur->expressions.size(), 0u);
         if (!cr.empty()) {
-            slots.reserve(cur->expressions.size()); for (size_t i = 0u; i < cur->expressions.size(); ++i) slots.push_back(i);
+            slots.reserve(cur->expressions.size());
+            for (size_t i = 0u; i < cur->expressions.size(); ++i) { slots.push_back(i); mk[i] = 1u; }
             for (auto it = cr.begin(); it != cr.end(); ++it) if (*it >= cur->expressions.size()) return false;
         } else {
             std::unordered_map<uint64_t, size_t> b2i; for (size_t i = 0u; i < cur->output_bindings.size(); ++i) b2i[PackBindingKey(cur->output_bindings[i])] = i;
-            std::vector<uint8_t> mk(cur->expressions.size(), 0u);
             for (auto it = cb.begin(); it != cb.end(); ++it) { auto bit = b2i.find(*it); if (bit == b2i.end()) return false; mk[bit->second] = 1u; }
             for (size_t i = 0u; i < cur->expressions.size(); ++i) if (mk[i] != 0u) slots.push_back(i);
+        }
+        if (scalar) {
+            for (size_t i = 0u; i < cur->expressions.size(); ++i) {
+                if (mk[i] == 0u &&
+                    (!cur->expressions[i] || cur->expressions[i]->CanThrow() ||
+                     cur->expressions[i]->IsVolatile() || cur->expressions[i]->HasSubquery() ||
+                     ExprContainsErrorFunc(*cur->expressions[i]))) {
+                    scalar_safe = false;
+                }
+            }
         }
         std::unordered_set<uint64_t> nb; std::unordered_set<idx_t> nr;
         for (size_t si = 0u; si < slots.size(); ++si) {
@@ -1428,7 +1456,8 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
     }
     if (!cur || (has_filter && out.below_filter)) return false;
     if (scalar && !out.below_filter &&
-        (!scalar_safe || !out.has_computed_expr || cur->kind != ExecNodeKind::SEQ_SCAN)) return false;
+        (!scalar_safe || (!forced_a3 && !out.has_computed_expr) || cur->kind != ExecNodeKind::SEQ_SCAN ||
+         !cur->expressions.empty() || (cur->table_filters && !cur->table_filters->filters.empty()))) return false;
     std::unordered_map<uint64_t, size_t> bb2i; for (size_t i = 0u; i < cur->output_bindings.size(); ++i) bb2i[PackBindingKey(cur->output_bindings[i])] = i;
     std::unordered_set<size_t> bcols;
     for (auto it = cb.begin(); it != cb.end(); ++it) { auto bit = bb2i.find(*it); if (bit == bb2i.end()) return false; bcols.insert(bit->second); }
@@ -1437,6 +1466,340 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
     const size_t tidx = *bcols.begin();
     if ((!cr.empty() && tidx != 0u) || tidx >= cur->output_types.size() || cur->output_types[tidx].id() != LogicalTypeId::VARCHAR || (!forced_a3 && !out.has_computed_expr)) return false;
     out.base_child = cur; out.target_base_col_idx = tidx; return true;
+}
+
+bool PlanBoundScalarDictPreAgg(ClientContext *client_ctx, int32_t device_id,
+                               uint64_t total_vram_bytes, const ExecNode &agg_node,
+                               bool forced_a3, LocalDictPreAggPlanAst &plan_out) {
+    plan_out = LocalDictPreAggPlanAst();
+#ifndef TENZZA_PACKED_VARCHAR_130
+    (void)client_ctx; (void)device_id; (void)total_vram_bytes; (void)agg_node; (void)forced_a3;
+    return false;
+#else
+    if (!client_ctx || device_id != 0 || !agg_node.groups.empty() || agg_node.has_grouping_sets ||
+        agg_node.is_two_stage_gpu_agg || agg_node.has_extended_aggs || agg_node.expressions.empty()) {
+        return false;
+    }
+    if (!TenzzaGpuStoreEnabled()) {
+        return false;
+    }
+    // Honor explicit morsel-streaming overrides (tenzza_morsel_rows / TENZZA_MORSEL_ROWS).
+    {
+        Value sv;
+        if (client_ctx->TryGetCurrentSetting("tenzza_morsel_rows", sv) && !sv.IsNull() &&
+            sv.GetValue<int64_t>() > 0LL) {
+            return false;
+        }
+        if (const char *ev = std::getenv("TENZZA_MORSEL_ROWS")) {
+            if (ev[0] != '\0') {
+                char *ep = nullptr;
+                const unsigned long long parsed = std::strtoull(ev, &ep, 10);
+                if (ep && ep != ev && *ep == '\0' && parsed > 0ULL) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (!AnalyzeLocalDictPreAggPlanAst(agg_node, forced_a3, plan_out)) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    if (!plan_out.base_child || plan_out.below_filter != nullptr || plan_out.synthetic_count ||
+        plan_out.agg_kinds.size() != agg_node.expressions.size()) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+
+    // Reject non-binary VARCHAR collations at plan time so the ordinary path reports them uniformly.
+    std::string non_bin_coll;
+    for (size_t p = 0u; p < plan_out.below_projs.size(); ++p) {
+        const ExecNode *pn = plan_out.below_projs[p];
+        const std::vector<size_t> &slots = plan_out.needed_proj_slots[p];
+        for (size_t si = 0u; si < slots.size(); ++si) {
+            if (WalkNonBinaryCollation(*pn->expressions[slots[si]], non_bin_coll)) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+        }
+    }
+    for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
+        const BoundAggregateExpression &ba = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
+        if (WalkNonBinaryCollation(*agg_node.expressions[a], non_bin_coll) ||
+            (ba.filter && WalkNonBinaryCollation(*ba.filter, non_bin_coll))) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        for (size_t c = 0u; c < ba.children.size(); ++c) {
+            if (ba.children[c] && WalkNonBinaryCollation(*ba.children[c], non_bin_coll)) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+        }
+    }
+
+    const ExecNode &scan = *plan_out.base_child;
+    if (scan.kind != ExecNodeKind::SEQ_SCAN || !scan.bind_data || !scan.table_function.function ||
+        !scan.expressions.empty() || (scan.table_filters && !scan.table_filters->filters.empty())) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    std::shared_ptr<TzdbTableHandle> tz = ResolveTzdbHandleForScan(*client_ctx, scan);
+    if (!tz) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+
+    static const uint64_t kMinScalarDictRows = 100000ULL;
+    static const uint64_t kMaxStoreScanRows = (1ULL << 30);
+    static const uint32_t kMaxVNativeSegs = (1u << 20);
+    static const uint32_t kMaxVNativeLocalId = (1u << 28);
+    static const uint64_t kMaxEntriesCapCeil = 48000000ULL;
+
+    const uint64_t total_rows = tz->total_rows();
+    const uint32_t num_rgs = tz->rg_count();
+    if (total_rows == 0ULL || total_rows > kMaxStoreScanRows ||
+        num_rgs == 0u || num_rgs >= kMaxVNativeSegs) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    if (!forced_a3 && total_rows < kMinScalarDictRows) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+
+    // Exact physical column mapping matching ResolveScanOutputSpecs + ResolveStoreColSpec
+    // across ALL projected scan output columns (any incompatible sibling forces flat MVCC scan).
+    const size_t n_out = scan.output_bindings.size();
+    if (n_out == 0u || plan_out.target_base_col_idx >= n_out) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    const bool use_proj = (scan.table_function.projection_pushdown && !scan.projection_ids.empty());
+    uint32_t target_cidx = 0u;
+    bool found_target = false;
+    std::vector<std::pair<uint32_t, bool>> unique_cols;
+    std::unordered_set<uint32_t> seen_cidxs;
+    for (size_t i = 0u; i < n_out; ++i) {
+        if (use_proj && i >= scan.projection_ids.size()) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        const idx_t rel = use_proj ? scan.projection_ids[i] : static_cast<idx_t>(i);
+        if (rel >= scan.column_ids.size()) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        const ColumnIndex &ci = scan.column_ids[rel];
+        if (ci.IsRowIdColumn()) {
+            if (i == plan_out.target_base_col_idx) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+            continue;
+        }
+        if (ci.IsVirtualColumn() || !ci.GetChildIndexes().empty()) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        const uint32_t cidx = static_cast<uint32_t>(ci.GetPrimaryIndex());
+        if (cidx >= tz->num_cols() || cidx >= tz->duckdb_types().size() ||
+            tz->col_schema(cidx).logical_type == TZDB_TYPE_HUGEINT) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        const LogicalType &lt = tz->duckdb_types()[cidx];
+        TenzzaDType dt = TENZZA_DTYPE_I64;
+        if (plan::HasNonBinaryVarcharCollationInType(lt, non_bin_coll) ||
+            (i < scan.output_types.size() &&
+             plan::HasNonBinaryVarcharCollationInType(scan.output_types[i], non_bin_coll)) ||
+            !TryMapLogicalTypeToBridgeDType(lt, dt) || dt == TENZZA_DTYPE_I128) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        const bool is_varchar =
+            (tz->col_schema(cidx).logical_type == TZDB_TYPE_VARCHAR || dt == TENZZA_DTYPE_VARCHAR);
+        if (i == plan_out.target_base_col_idx) {
+            if (!is_varchar || tz->col_schema(cidx).logical_type != TZDB_TYPE_VARCHAR ||
+                dt != TENZZA_DTYPE_VARCHAR) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+            target_cidx = cidx;
+            found_target = true;
+        }
+        if (seen_cidxs.insert(cidx).second) {
+            unique_cols.push_back(std::make_pair(cidx, is_varchar));
+        }
+    }
+    if (!found_target) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+
+    // Honor exact tenzza_storage_local_dict_weights_prepare bounds:
+    //   - max_cap = forced ? min(max(rows, 1024), 48M) : min(rows / 2, 48M)
+    //   - effective_entries_cap = (!is_forced && rows >= 16) ? min(max_cap, rows / 4) : max_cap
+    //   - possible NULL slot (+1) included in upper_entries
+    //   - per-RG codec eligibility (CONSTANT / SORTED_FC_DICT / DICT_SUBSTREAM / ALL_NULL only)
+    //   - contiguous RG row_start coverage and hard flat VARCHAR byte cap.
+    const uint64_t max_cap = forced_a3
+        ? std::min<uint64_t>(std::max<uint64_t>(total_rows, 1024ULL), kMaxEntriesCapCeil)
+        : std::min<uint64_t>(total_rows / 2ULL, kMaxEntriesCapCeil);
+    if (max_cap == 0ULL) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    const bool is_forced_cap = (max_cap > total_rows / 2ULL);
+    const uint64_t effective_entries_cap =
+        (!is_forced_cap && total_rows >= 16ULL)
+            ? std::min<uint64_t>(max_cap, total_rows / 4ULL)
+            : max_cap;
+    const uint64_t count_slots_cap =
+        std::min<uint64_t>(0x7FFFFFFFULL, std::max<uint64_t>(max_cap, kMaxEntriesCapCeil));
+    uint64_t hard_flat_cap = (total_vram_bytes >= (40ULL << 30))
+        ? (2560ULL << 20)
+        : (1536ULL << 20);
+#ifdef __APPLE__
+    hard_flat_cap = std::min<uint64_t>(hard_flat_cap, 0x7FFFFFFFULL);
+#endif
+
+    uint64_t covered_rows = 0ULL;
+    uint64_t sum_seg_slots = 0ULL;
+    uint64_t sum_dict_bytes = 0ULL;
+    bool may_have_null = false;
+    bool any_nonnull_rg = false;
+    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+        const TzdbChunkDesc &cd = tz->chunk(target_cidx, rg);
+        if (cd.row_count == 0u) continue;
+        if (cd.row_start != covered_rows || cd.row_count >= kMaxVNativeLocalId) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        covered_rows += static_cast<uint64_t>(cd.row_count);
+        if (cd.validity_mode == TZDB_VAL_ALL_NULL) {
+            may_have_null = true;
+            continue;
+        }
+        if (cd.validity_mode != TZDB_VAL_ALL_VALID || cd.zone_map.null_count > 0ULL) {
+            may_have_null = true;
+        }
+        if (cd.inner_codec != TZDB_INNER_VARCHAR_CONSTANT &&
+            cd.inner_codec != TZDB_INNER_VARCHAR_SORTED_FC_DICT &&
+            cd.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        uint64_t seg_slots = 0ULL;
+        uint64_t rg_bytes = 0ULL;
+        if (cd.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+            seg_slots = 1ULL;
+            rg_bytes = (cd.extra_u32_0 >= 2u)
+                           ? static_cast<uint64_t>(cd.extra_u32_1)
+                           : static_cast<uint64_t>(cd.uncompressed_bytes);
+        } else if (cd.extra_u32_0 > 0u) {
+            if (cd.extra_u32_0 >= kMaxVNativeLocalId) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+            seg_slots = static_cast<uint64_t>(cd.extra_u32_0 - 1u);
+            rg_bytes = static_cast<uint64_t>(cd.extra_u32_1);
+        } else {
+            seg_slots = static_cast<uint64_t>(cd.row_count);
+            rg_bytes = static_cast<uint64_t>(cd.uncompressed_bytes);
+        }
+        if (seg_slots > 0ULL) any_nonnull_rg = true;
+        if (!forced_a3) {
+            const uint64_t de = (cd.zone_map.distinct_count > 0ULL)
+                                    ? std::max<uint64_t>(cd.zone_map.distinct_count, seg_slots)
+                                    : seg_slots;
+            if (de > static_cast<uint64_t>(kMaxDictLiftCard) ||
+                (de > static_cast<uint64_t>(kMaxDictLiftCardBase) && de * 16ULL > total_rows)) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+        }
+        if (seg_slots > count_slots_cap || sum_seg_slots > count_slots_cap - seg_slots ||
+            rg_bytes > hard_flat_cap || sum_dict_bytes > hard_flat_cap - rg_bytes) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        sum_seg_slots += seg_slots;
+        sum_dict_bytes += rg_bytes;
+    }
+    if (covered_rows != total_rows || !any_nonnull_rg) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    const uint64_t null_slot = may_have_null ? 1ULL : 0ULL;
+    if (sum_seg_slots > std::numeric_limits<uint64_t>::max() - null_slot) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    const uint64_t upper_entries = sum_seg_slots + null_slot;
+    if (upper_entries == 0ULL || upper_entries > effective_entries_cap ||
+        (!forced_a3 && upper_entries > kMaxLocalDictSumComputed)) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+
+    const TenzzaColumnStoreAPI *store = NativeEngineBackend::FastGpuColumnStoreAPI();
+    if (!store || !store->has_col ||
+        (!store->upload_tzdb_varchar_stream && !store->upload_tzdb_varchar_col) ||
+        !NativeEngineBackend::HasLocalDictWeightsApi()) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+
+    const uint64_t thash = tz->table_hash();
+    const int32_t cur_layout = store->has_col(TenzzaColKey{thash, total_rows, target_cidx, 0u});
+    if (cur_layout != TENZZA_COL_ABSENT && cur_layout != TENZZA_COL_VARCHAR_NATIVE_COMP) {
+        plan_out = LocalDictPreAggPlanAst();
+        return false;
+    }
+    uint64_t cold_col_bytes = 0ULL;
+    std::vector<BoundScalarDictScanCol> scan_cols;
+    scan_cols.reserve(unique_cols.size());
+    for (size_t u = 0u; u < unique_cols.size(); ++u) {
+        const uint32_t uc = unique_cols[u].first;
+        const bool uv = unique_cols[u].second;
+        if (!uv && !store->upload_tzdb_fixed_stream && !store->upload_tzdb_fixed_col) {
+            plan_out = LocalDictPreAggPlanAst();
+            return false;
+        }
+        const int32_t ul = (uc == target_cidx)
+            ? cur_layout
+            : store->has_col(TenzzaColKey{thash, total_rows, uc, 0u});
+        const uint64_t est = EstimateTzdbFullColGpuBytesStorage(*tz, uc, uv, false);
+        scan_cols.push_back(BoundScalarDictScanCol(uc, est, uv));
+        if (ul == TENZZA_COL_ABSENT) {
+            cold_col_bytes = (cold_col_bytes > std::numeric_limits<uint64_t>::max() - est)
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : (cold_col_bytes + est);
+        } else {
+            TenzzaColumnStorageKind sk = TENZZA_STORAGE_FLAT;
+            if (!MapTzdbStoreLayoutToStorageKind(ul, uv, sk)) {
+                plan_out = LocalDictPreAggPlanAst();
+                return false;
+            }
+        }
+    }
+
+    plan_out.scalar_bound_verified = true;
+    plan_out.forced_a3 = forced_a3;
+    plan_out.bound_may_have_null = may_have_null;
+    plan_out.bound_table_hash = thash;
+    plan_out.bound_total_rows = total_rows;
+    plan_out.bound_col_idx = target_cidx;
+    plan_out.bound_rg_count = num_rgs;
+    plan_out.bound_upper_entries = upper_entries;
+    plan_out.bound_upper_dict_bytes = sum_dict_bytes;
+    plan_out.bound_cold_col_bytes = cold_col_bytes;
+    plan_out.bound_hard_flat_cap = hard_flat_cap;
+    plan_out.bound_device_id = device_id;
+    plan_out.bound_scan_cols = std::move(scan_cols);
+    return true;
+#endif
 }
 void CheckLocalDictPlanCollationOrThrow(const ExecNode &agg_node, const std::vector<const ExecNode *> &below_projs,
                                         const std::vector<std::vector<size_t>> &needed_proj_slots, const ExecNode *below_filter) {

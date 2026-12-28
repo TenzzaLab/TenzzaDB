@@ -14,6 +14,7 @@
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "planner/expr_ast_analysis.hpp"
+#include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "tenzza_storage_api.h"
@@ -176,9 +177,46 @@ bool EvalInListAndSelectIds(ExecRuntimeState &state, const DeviceColumn &probe, 
     return papi.select_nonzero(mask.data.As<uint8_t>(), nullptr, probe.row_count, d_ids_out.As<uint32_t>(), &cnt_out, state.device_id) == TENZZA_PRIM_OK;
 }
 
-DeviceTable MakeZeroScalarCountTable(ExecRuntimeState &state, const ExecNode &agg_node) {
-    DeviceTable z; z.row_count = 1ULL; z.device_id = state.device_id; z.bindings = agg_node.output_bindings;
-    z.columns.push_back(MakeConstantColumnOnGpu(Value::BIGINT(0LL), agg_node.output_types[0], 1ULL, state.device_id)); return z;
+DeviceColumn EvalExprWithNodePlan(ExecRuntimeState &state, const DeviceTable &tbl,
+                                  const ExecNode &owner_node, const Expression &expr,
+                                  ExprLoweringSite site) {
+    const CompiledExprNode *compiled =
+        owner_node.phys_plan.expr_plan
+            ? FindCompiledExpr(*owner_node.phys_plan.expr_plan, &expr)
+            : nullptr;
+    ScopedActivePlanGuard guard(state, &owner_node.phys_plan);
+    return EvaluateExprOnGpu(state, tbl, expr, site, compiled);
+}
+
+DeviceColumn EvalStampedExprRequired(ExecRuntimeState &state, const DeviceTable &tbl,
+                                     const ExecNode &owner_node, const Expression &expr,
+                                     ExprLoweringSite site) {
+    if (!owner_node.phys_plan.expr_plan || !owner_node.phys_plan.expr_plan->compiled) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg missing compiled PhysicalExprPlan");
+    }
+    const CompiledExprNode *compiled =
+        FindCompiledExpr(*owner_node.phys_plan.expr_plan, &expr);
+    if (!compiled || compiled->source_expr != &expr || CompiledExprTreeHasUnset(*compiled)) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg missing precompiled expression node");
+    }
+    ScopedActivePlanGuard guard(state, &owner_node.phys_plan);
+    return EvaluateExprOnGpu(state, tbl, expr, site, compiled);
+}
+
+GpuVramBudgetExceeded MakeScalarDictVramBudgetExceeded(int32_t device_id, const std::string &msg) {
+    uint64_t budget = 0ULL, live = 0ULL;
+    if (IsPrimitivesEngineLoadedNow() && GetPrimitivesApi().mem_arbitrator_stats) {
+        TenzzaMemoryArbitratorStats st;
+        std::memset(&st, 0, sizeof(st));
+        if (GetPrimitivesApi().mem_arbitrator_stats(device_id, &st) == TENZZA_PRIM_OK) {
+            budget = st.effective_budget_bytes;
+            live = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
+        }
+    }
+    return GpuVramBudgetExceeded(std::max<uint64_t>(live + 1ULL, budget + 1ULL), budget,
+                                 "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + msg);
 }
 
 } // namespace
@@ -216,32 +254,13 @@ DeviceColumn BuildLocalDictWeightedAvgDivF64OnGpu(ExecRuntimeState &state, const
 
 bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_node, LocalDictPreAggPlan &plan_out) {
     plan_out = LocalDictPreAggPlan();
+    // All scalar (ungrouped) aggregates are planned once in planner/optimizer; never probe
+    // AST or route unstamped scalar nodes (including below_filter scalars) into legacy A3.
+    if (agg_node.groups.empty()) return false;
     const bool forced_a3 = (state.forced_variant == "agg.a3_compressed_preagg");
     if (agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan) || (!state.forced_variant.empty() && !forced_a3) || !GetLocalDictWeightsApi().Available()) return false;
     ast_analysis::LocalDictPreAggPlanAst ast;
-    if (agg_node.groups.empty() && !forced_a3) {
-        const auto compiled = std::static_pointer_cast<const ast_analysis::LocalDictPreAggPlanAst>(
-            agg_node.phys_plan.prebuilt_scalar_dict_plan);
-        if (!compiled || agg_node.children.size() != 1u || compiled->agg_kinds.size() != agg_node.expressions.size())
-            return false;
-        const auto *child = compiled->below_projs.empty()
-            ? (compiled->below_filter ? compiled->below_filter : compiled->base_child) : compiled->below_projs.front();
-        if (agg_node.children[0].get() != child) return false;
-        ast = *compiled;
-    } else if (!ast_analysis::AnalyzeLocalDictPreAggPlanAst(agg_node, forced_a3, ast)) return false;
-    if (agg_node.groups.empty() && !ast.below_filter) {
-#ifdef TENZZA_PACKED_VARCHAR_130
-        StoreScanSource src;
-        std::vector<StoreColSpec> specs;
-        if (!ResolveStoreScanSource(state, *ast.base_child, src) || !src.tz ||
-            (!forced_a3 && src.total_rows < kMinLocalDictRows) || !ResolveScanOutputSpecs(src, *ast.base_child, specs) || ast.target_base_col_idx >= specs.size()) return false;
-        const auto &col = specs[ast.target_base_col_idx];
-        if (col.is_row_id || !col.is_varchar ||
-            !ast_analysis::IsTzdbVarcharColLowCardLocalDict(*src.tz, col.cidx, false)) return false;
-#else
-        return false;
-#endif
-    }
+    if (!ast_analysis::AnalyzeLocalDictPreAggPlanAst(agg_node, forced_a3, ast)) return false;
     plan_out.base_child = ast.base_child; plan_out.below_filter = ast.below_filter;
     plan_out.below_projs = std::move(ast.below_projs); plan_out.needed_proj_slots = std::move(ast.needed_proj_slots);
     plan_out.target_base_col_idx = ast.target_base_col_idx; plan_out.total_rewritten_aggs = ast.total_rewritten_aggs;
@@ -252,11 +271,272 @@ bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_nod
     return true;
 }
 
+DeviceTable ExecuteScalarDictPreAgg(ExecRuntimeState &state, const ExecNode &agg_node,
+                                    const ast_analysis::LocalDictPreAggPlanAst &compiled,
+                                    const DeviceTable &base_input) {
+    if (base_input.has_filter_bitmask) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg received unexpected scan filter_bitmask");
+    }
+    if (compiled.target_base_col_idx >= base_input.columns.size() ||
+        compiled.target_base_col_idx >= base_input.bindings.size()) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg target column out of bounds");
+    }
+    const DeviceColumn &base_col = base_input.columns[compiled.target_base_col_idx];
+    if (!base_col.IsDirectStoreRef() ||
+        base_col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+        base_col.dtype != TENZZA_DTYPE_VARCHAR) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg expected direct VARCHAR_NATIVE_REF store column");
+    }
+    if (base_col.device_id != state.device_id ||
+        base_col.ref_table_hash != compiled.bound_table_hash ||
+        base_col.ref_table_rows != compiled.bound_total_rows ||
+        base_col.ref_col_idx != compiled.bound_col_idx ||
+        base_col.row_count != base_input.row_count ||
+        base_input.row_count != compiled.bound_total_rows) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg bound storage column identity mismatch");
+    }
+
+    CheckNonBinaryCollationInTypeOrThrow(base_col.logical_type);
+    ast_analysis::CheckLocalDictPlanCollationOrThrow(agg_node, compiled.below_projs,
+                                                     compiled.needed_proj_slots, nullptr);
+
+    const LocalDictWeightsApi &ld_api = GetLocalDictWeightsApi();
+    if (!ld_api.Available()) {
+        throw NotImplementedException(
+            "[OWNER:PLAN_ADMIT] LocalDictWeights engine API unavailable for stamped scalar route");
+    }
+
+    const uint64_t max_cap = compiled.forced_a3
+        ? std::min<uint64_t>(std::max<uint64_t>(base_input.row_count, 1024ULL), 48000000ULL)
+        : std::min<uint64_t>(base_input.row_count / 2ULL, 48000000ULL);
+    if (max_cap == 0ULL) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped scalar LocalDictPreAgg computed zero max_entries_cap");
+    }
+
+    TenzzaLocalDictWeightsPlan ld_plan;
+    std::memset(&ld_plan, 0, sizeof(ld_plan));
+    void *raw_handle = nullptr;
+    const int32_t prep_rc = ld_api.prepare(base_col.ref_table_hash, base_col.ref_table_rows,
+                                           base_col.ref_col_idx, nullptr, base_input.row_count,
+                                           max_cap, &ld_plan, &raw_handle, state.device_id);
+    LocalDictWeightsHandleGuard handle_guard(raw_handle, ld_api.destroy);
+    if (prep_rc < 0) {
+        if (prep_rc == TENZZA_ERR_DEVICE_ALLOC) {
+            throw MakeScalarDictVramBudgetExceeded(
+                state.device_id,
+                "[OWNER:ENGINE_KERNEL] tenzza_storage_local_dict_weights_prepare allocation failed");
+        }
+        throw InternalException(
+            std::string("[OWNER:ENGINE_KERNEL] tenzza_storage_local_dict_weights_prepare failed with rc=") +
+            std::to_string(static_cast<int>(prep_rc)));
+    }
+    if (prep_rc > 0) {
+        throw NotImplementedException(
+            std::string("[OWNER:PLAN_ADMIT] Stamped scalar LocalDictPreAgg rejected as unsupported by prepare (rc=") +
+            std::to_string(static_cast<int>(prep_rc)) + ")");
+    }
+    if (ld_plan.out_rows == 0ULL) {
+        throw InternalException(
+            "[OWNER:ENGINE_KERNEL] Stamped scalar LocalDictPreAgg prepare returned 0 dictionary rows");
+    }
+
+    const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const uint64_t slots = static_cast<uint64_t>(compiled.total_rewritten_aggs) + 1ULL;
+    const uint64_t est_bytes = agg_sink_detail::SaturatingMulU64(
+        agg_sink_detail::SaturatingAddU64(
+            ld_plan.out_bytes, agg_sink_detail::SaturatingMulU64(ld_plan.out_rows, 32ULL)),
+        slots);
+    if (agg_sink_detail::IsHeadroomKnown(headroom) && est_bytes > headroom / 2ULL) {
+        throw MakeScalarDictVramBudgetExceeded(
+            state.device_id,
+            "[OWNER:AQE_RUNTIME] Stamped scalar LocalDictPreAgg post-prepare buffer exceeds live VRAM headroom");
+    }
+
+    DeviceColumn dict_str, weights_col;
+    const bool mat_ok = MaterializeLocalDictBuffer(
+        ld_api, handle_guard.handle, base_col.logical_type, ld_plan.out_rows, ld_plan.out_bytes,
+        ld_plan.out_has_nulls != 0u, state.device_id, dict_str, weights_col);
+    handle_guard.Reset();
+    if (!mat_ok) {
+        throw InternalException(
+            "[OWNER:ENGINE_KERNEL] tenzza_storage_local_dict_weights_materialize failed");
+    }
+    state.RecordKernelLaunch(2ULL);
+    // Record the completed dictionary reduction before the downstream scalar combiner
+    // records its own physical aggregate variant.
+    state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
+
+    DeviceTable cur_dict;
+    cur_dict.row_count = dict_str.row_count;
+    cur_dict.device_id = state.device_id;
+    cur_dict.bindings.push_back(base_input.bindings[compiled.target_base_col_idx]);
+    cur_dict.columns.push_back(std::move(dict_str));
+
+    for (size_t p = compiled.below_projs.size(); p > 0u; --p) {
+        const ExecNode *pn = compiled.below_projs[p - 1u];
+        const std::vector<size_t> &pslots = compiled.needed_proj_slots[p - 1u];
+        DeviceTable nxt;
+        nxt.row_count = cur_dict.row_count;
+        nxt.device_id = state.device_id;
+        nxt.bindings.reserve(pslots.size());
+        nxt.columns.reserve(pslots.size());
+        for (size_t si = 0u; si < pslots.size(); ++si) {
+            nxt.bindings.push_back(pn->output_bindings[pslots[si]]);
+            nxt.columns.push_back(EvalStampedExprRequired(
+                state, cur_dict, *pn, *pn->expressions[pslots[si]], ExprLoweringSite::PROJECTION));
+        }
+        cur_dict = std::move(nxt);
+    }
+
+    const size_t num_aggs = agg_node.expressions.size();
+    DeviceTable wt;
+    wt.row_count = cur_dict.row_count;
+    wt.device_id = state.device_id;
+    const uint32_t widx0 = 0u;
+    wt.columns.push_back(std::move(weights_col));
+
+    struct ScalarAggMap {
+        uint32_t slot;
+        LocalDictAggKind kind;
+        LogicalType rt;
+        ScalarAggMap() : slot(0u), kind(LD_AGG_COUNT_STAR), rt(LogicalType::BIGINT) {}
+    };
+    std::vector<TenzzaAggKeySpec> no_keys;
+    std::vector<TenzzaAggSpec> aspecs;
+    std::vector<LogicalType> oat;
+    std::vector<TenzzaDType> oad;
+    std::vector<uint64_t> oav;
+    std::vector<DeviceBuffer> kept_fm;
+    std::vector<ScalarAggMap> amaps;
+    aspecs.reserve(num_aggs);
+    oat.reserve(num_aggs);
+    oad.reserve(num_aggs);
+    oav.reserve(num_aggs);
+    amaps.reserve(num_aggs);
+
+    auto push_as = [&](TenzzaAggOpKind op, uint32_t vc, const LogicalType &lt, TenzzaDType dt,
+                       uint64_t vcap, const uint64_t *fm) -> uint32_t {
+        TenzzaAggSpec as;
+        std::memset(&as, 0, sizeof(as));
+        as.agg_op = static_cast<int32_t>(op);
+        as.value_col_idx = vc;
+        as.distinct_tier_hint = TENZZA_AGG_DISTINCT_AUTO;
+        as.has_filter_mask = fm ? 1u : 0u;
+        as.d_filter_bitmask_or_null = fm;
+        const uint32_t slot = static_cast<uint32_t>(aspecs.size());
+        aspecs.push_back(as);
+        oat.push_back(lt);
+        oad.push_back(dt);
+        oav.push_back(vcap);
+        return slot;
+    };
+
+    {
+        ScopedActivePlanGuard agg_guard(state, &agg_node.phys_plan);
+        for (size_t a = 0u; a < num_aggs; ++a) {
+            const auto &agg = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
+            const LocalDictAggKind kind = static_cast<LocalDictAggKind>(compiled.agg_kinds[a]);
+            ScalarAggMap sm;
+            sm.kind = kind;
+            sm.rt = compiled.agg_return_types[a];
+            const uint64_t *filter = nullptr;
+            if (agg.filter) {
+                DeviceColumn pred = EvalStampedExprRequired(state, cur_dict, agg_node, *agg.filter,
+                                                            ExprLoweringSite::AGG_FILTER);
+                if (pred.dtype != TENZZA_DTYPE_BOOL) {
+                    pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
+                }
+                EnsureFlatOnGpu(pred, state.device_id);
+                kept_fm.push_back(PackBoolColumnToBitmaskOnGpu(pred, state.device_id));
+                filter = kept_fm.back().As<uint64_t>();
+            }
+            if (kind == LD_AGG_COUNT_STAR) {
+                sm.slot = push_as(TENZZA_AGG_OP_SUM_I128, widx0, LogicalType::HUGEINT,
+                                  TENZZA_DTYPE_I128, 0ULL, filter);
+            } else {
+                DeviceColumn vcol = EvalStampedExprRequired(state, cur_dict, agg_node, *agg.children[0],
+                                                            ExprLoweringSite::AGG_INPUT);
+                if (kind == LD_AGG_COUNT) {
+                    uint32_t wi = widx0;
+                    if (vcol.has_nulls || vcol.logical_type.id() == LogicalTypeId::SQLNULL) {
+                        wi = static_cast<uint32_t>(wt.columns.size());
+                        wt.columns.push_back(
+                            BuildLocalDictMaskedWeightI64OnGpu(state, vcol, wt.columns[widx0]));
+                    }
+                    sm.slot = push_as(TENZZA_AGG_OP_SUM_I128, wi, LogicalType::HUGEINT,
+                                      TENZZA_DTYPE_I128, 0ULL, filter);
+                } else if (kind == LD_AGG_COUNT_DISTINCT) {
+                    const uint32_t vi = static_cast<uint32_t>(wt.columns.size());
+                    wt.columns.push_back(std::move(vcol));
+                    sm.slot = push_as(TENZZA_AGG_OP_COUNT_DISTINCT, vi, LogicalType::BIGINT,
+                                      TENZZA_DTYPE_I64, 0ULL, filter);
+                } else if (kind == LD_AGG_SUM_I128) {
+                    const uint32_t pi = static_cast<uint32_t>(wt.columns.size());
+                    wt.columns.push_back(
+                        BuildLocalDictWeightedProductI128OnGpu(state, vcol, wt.columns[widx0]));
+                    sm.slot = push_as(TENZZA_AGG_OP_SUM_I128, pi, sm.rt, TENZZA_DTYPE_I128, 0ULL,
+                                      filter);
+                } else if (kind == LD_AGG_MIN || kind == LD_AGG_MAX) {
+                    const uint64_t vcap = (vcol.dtype == TENZZA_DTYPE_VARCHAR && !vcol.IsStoreRef())
+                                              ? std::max<uint64_t>(16ULL, vcol.byte_count)
+                                              : 0ULL;
+                    const uint32_t vi = static_cast<uint32_t>(wt.columns.size());
+                    wt.columns.push_back(std::move(vcol));
+                    sm.slot = push_as((kind == LD_AGG_MIN) ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX,
+                                      vi, sm.rt, compiled.agg_minmax_dtypes[a], vcap, filter);
+                } else {
+                    throw InternalException(
+                        "[OWNER:PLANNER_LOWER] Unsupported scalar LocalDictPreAgg kind=%d",
+                        static_cast<int>(kind));
+                }
+            }
+            amaps.push_back(std::move(sm));
+        }
+    }
+    cur_dict = DeviceTable();
+
+    GroupedAggExecOptions eff_opts;
+    eff_opts.estimated_ndv = 1ULL;
+    DeviceBuffer d_rep;
+    std::vector<DeviceColumn> okc, oac;
+    TenzzaAggResultDesc rd;
+    std::memset(&rd, 0, sizeof(rd));
+    RunGroupedAggWithRetry(state, wt, no_keys, aspecs, oat, oad, oav, TENZZA_AGG_VARIANT_AUTO,
+                           true, &eff_opts, d_rep, okc, oac, rd);
+
+    DeviceTable out;
+    out.row_count = rd.out_num_groups;
+    out.device_id = state.device_id;
+    out.bindings = agg_node.output_bindings;
+    out.columns.reserve(num_aggs);
+    for (size_t a = 0u; a < amaps.size(); ++a) {
+        const ScalarAggMap &sm = amaps[a];
+        DeviceColumn col = agg_sink_detail::CastAggColToReturnType(state, std::move(oac[sm.slot]),
+                                                                   sm.rt);
+        // Weighted COUNT uses SUM, which is NULL when its FILTER rejected all dictionary
+        // entries. SQL COUNT must emit zero.
+        if (col.has_nulls &&
+            (sm.kind == LD_AGG_COUNT || sm.kind == LD_AGG_COUNT_STAR ||
+             sm.kind == LD_AGG_COUNT_DISTINCT)) {
+            col = gpu_micro::EvalConstOrCastOp(state, col, TENZZA_EOP_COALESCE, TENZZA_DTYPE_I64,
+                                               0, TENZZA_DTYPE_I64, LogicalType::BIGINT, true);
+        }
+        out.columns.push_back(std::move(col));
+    }
+    return out;
+}
+
 bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &agg_node,
                                          const LocalDictPreAggPlan &plan,
                                          const DeviceTable &base_input,
                                          const GroupedAggExecOptions *override_opts,
                                          DeviceTable &out_table) {
+    if (agg_node.groups.empty()) return false;
     if (agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan)) return false;
     const bool forced_a3 = (state.forced_variant == "agg.a3_compressed_preagg");
     const bool is_a8 = (override_opts && override_opts->has_limit && override_opts->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
@@ -276,10 +556,8 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                                        : std::min<uint64_t>(base_input.row_count / 2ULL, 48000000ULL);
     if (max_cap == 0ULL) return false;
 
-    const bool scalar_domain = agg_node.groups.empty() && !plan.below_filter;
-    bool stream_ok = !plan.synthetic_count && !scalar_domain;
+    bool stream_ok = !plan.synthetic_count;
     for (size_t a = 0u; stream_ok && a < plan.agg_kinds.size(); ++a) if (plan.agg_kinds[a] == LD_AGG_COUNT_DISTINCT) stream_ok = false;
-    if (agg_node.groups.empty() && plan.below_filter && (plan.agg_kinds.size() != 1u || plan.agg_kinds[0] != LD_AGG_COUNT_STAR)) return false;
 
     TenzzaLocalDictWeightsPlan ld_plan; std::memset(&ld_plan, 0, sizeof(ld_plan));
     if (stream_ok) { ld_plan._pad[0] = 1u; ld_plan.out_bytes = 384ULL << 20; }
@@ -292,22 +570,10 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
 
     auto ret_empty_a3 = [&]() -> bool {
         state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
-        out_table = agg_node.groups.empty() ? MakeZeroScalarCountTable(state, agg_node)
-                                            : MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
+        out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
         return true;
     };
-    if (ld_plan.out_rows == 0ULL) {
-        if (scalar_domain) return false;
-        state.RecordKernelLaunch(1ULL); return ret_empty_a3();
-    }
-    if (scalar_domain) {
-        // Reserve room for each materialized expression, its weight and
-        // the dictionary entries before replaying the projected operands.
-        const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-        const uint64_t slots = plan.total_rewritten_aggs + 1u;
-        const uint64_t bytes = agg_sink_detail::SaturatingMulU64(ld_plan.out_bytes + ld_plan.out_rows * 32u, slots);
-        if (!agg_sink_detail::IsHeadroomKnown(headroom) || bytes > headroom / 2u) return false;
-    }
+    if (ld_plan.out_rows == 0ULL) { state.RecordKernelLaunch(1ULL); return ret_empty_a3(); }
 
     auto wrap_dict_tbl = [&](DeviceColumn &&dstr) -> DeviceTable {
         DeviceTable t; t.row_count = dstr.row_count; t.device_id = state.device_id;
@@ -319,7 +585,9 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
         for (size_t fi = 0u; fi < plan.below_filter->expressions.size(); ++fi) {
             if (cdict.row_count == 0ULL) return true;
             if (!plan.below_filter->expressions[fi]) continue;
-            DeviceColumn fcol = EvaluateExprOnGpu(state, cdict, *plan.below_filter->expressions[fi], ExprLoweringSite::WHERE_FILTER);
+            DeviceColumn fcol = EvalExprWithNodePlan(state, cdict, *plan.below_filter,
+                                                     *plan.below_filter->expressions[fi],
+                                                     ExprLoweringSite::WHERE_FILTER);
             DeviceBuffer dids(cdict.row_count * sizeof(uint32_t), state.device_id); uint64_t sc = 0ULL;
             if (papi.select_nonzero(fcol.data.As<uint8_t>(), fcol.has_nulls ? fcol.valid_bits.As<uint64_t>() : nullptr, cdict.row_count, dids.As<uint32_t>(), &sc, state.device_id) != TENZZA_PRIM_OK) return false;
             if (sc == 0ULL) {
@@ -336,7 +604,9 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
             DeviceTable nxt; nxt.row_count = cdict.row_count; nxt.device_id = state.device_id; nxt.bindings.reserve(slots.size()); nxt.columns.reserve(slots.size());
             for (size_t si = 0u; si < slots.size(); ++si) {
                 nxt.bindings.push_back(pn->output_bindings[slots[si]]);
-                nxt.columns.push_back(EvaluateExprOnGpu(state, cdict, *pn->expressions[slots[si]], ExprLoweringSite::PROJECTION));
+                nxt.columns.push_back(EvalExprWithNodePlan(state, cdict, *pn,
+                                                           *pn->expressions[slots[si]],
+                                                           ExprLoweringSite::PROJECTION));
             }
             cdict = std::move(nxt);
         }
@@ -353,20 +623,6 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
     if (ld_plan._pad[0] == 1u) {
         if (!forced_a3 && plan.below_filter && ast_analysis::AllFilterExprsDirectCompressed(plan.below_filter->expressions)) { handle_guard.Reset(); return false; }
         const size_t nks = agg_node.groups.size(), nas = agg_node.expressions.size();
-        if (nks == 0u && nas == 1u && plan.agg_kinds[0] == LD_AGG_COUNT_STAR) {
-            int64_t total_cnt = 0LL;
-            while (true) {
-                DeviceTable cdict; DeviceColumn dw; const int32_t st = fetch_filtered_chunk(cdict, dw);
-                if (st == 1) break;
-                if (st < 0) return false;
-                int64_t psum = 0LL; if (!SumI64WeightsScalarOnGpu(state, std::move(dw), psum)) return false;
-                total_cnt += psum;
-            }
-            handle_guard.Reset(); state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
-            DeviceTable out; out.row_count = 1ULL; out.device_id = state.device_id; out.bindings = agg_node.output_bindings;
-            out.columns.push_back(MakeConstantColumnOnGpu(Value::BIGINT(total_cnt), agg_node.output_types[0], 1ULL, state.device_id));
-            out_table = std::move(out); return true;
-        }
         if (nks == 1u && nas == 1u && plan.agg_kinds[0] == LD_AGG_COUNT_STAR) {
             auto run_wsum = [&](DeviceColumn &&kcol, DeviceColumn &&wcol, DeviceTable &op, const GroupedAggExecOptions *oo) {
                 DeviceTable wt; wt.row_count = kcol.row_count; wt.device_id = state.device_id; wt.columns.push_back(std::move(kcol)); wt.columns.push_back(std::move(wcol));
@@ -407,7 +663,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                 DeviceTable cdict; DeviceColumn dw; const int32_t st = fetch_filtered_chunk(cdict, dw);
                 if (st == 1) break;
                 if (st < 0) return false;
-                replay_projs(cdict); DeviceColumn kcol = EvaluateExprOnGpu(state, cdict, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); cdict = DeviceTable();
+                replay_projs(cdict); DeviceColumn kcol = EvalExprWithNodePlan(state, cdict, agg_node, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); cdict = DeviceTable();
                 if (cidx == 0ULL && can_htopk && kcol.row_count >= 131072ULL && kcol.byte_count >= (64ULL << 20)) {
                     const uint64_t nk = override_opts->limit_k + override_opts->offset_m;
                     GroupedAggExecOptions c0o; c0o.has_limit = true; c0o.limit_k = nk; c0o.order_by_agg_idx = 0u; c0o.order_desc = true;
@@ -473,7 +729,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                             DeviceColumn gdstr, gdw;
                             if (MaterializeLocalDictBuffer(ld_api, handle_guard.handle, base_col.logical_type, hcnt, gcmd[1], gcmd[2] != 0ULL, state.device_id, gdstr, gdw)) {
                                 handle_guard.Reset(); DeviceTable gdict = wrap_dict_tbl(std::move(gdstr)); replay_projs(gdict);
-                                DeviceColumn gk = EvaluateExprOnGpu(state, gdict, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); gdict = DeviceTable();
+                                DeviceColumn gk = EvalExprWithNodePlan(state, gdict, agg_node, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); gdict = DeviceTable();
                                 DeviceColumn gh; DeviceBuffer deids; uint64_t ecnt = 0ULL;
                                 if (!HashVarcharColU64(state, gk, gh) || !EvalInListAndSelectIds(state, gh, set_v, deids, ecnt)) return false;
                                 if (ecnt == 0ULL) return ret_empty_a3();
@@ -492,7 +748,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                     DeviceTable cdict; DeviceColumn dw; const int32_t st = fetch_filtered_chunk(cdict, dw);
                     if (st == 1) break;
                     if (st < 0) return false;
-                    replay_projs(cdict); DeviceColumn kc = EvaluateExprOnGpu(state, cdict, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); cdict = DeviceTable();
+                    replay_projs(cdict); DeviceColumn kc = EvalExprWithNodePlan(state, cdict, agg_node, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); cdict = DeviceTable();
                     DeviceColumn hc; DeviceBuffer dcids; uint64_t ccnt = 0ULL;
                     if (!HashVarcharColU64(state, kc, hc) || !EvalInListAndSelectIds(state, hc, set_v, dcids, ccnt)) return false;
                     if (ccnt > 0ULL) {
@@ -521,16 +777,13 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
     DeviceTable cur_dict = wrap_dict_tbl(std::move(dict_str));
     if (!apply_below_filter(cur_dict, weights_col)) return false;
     if (cur_dict.row_count == 0ULL) return ret_empty_a3();
-    // Record the completed dictionary reduction before the downstream
-    // scalar combiner records its own physical aggregate variant.
-    if (scalar_domain) state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
     const uint64_t eff_m_rows = cur_dict.row_count; replay_projs(cur_dict);
     const size_t num_keys = agg_node.groups.size(), num_aggs = agg_node.expressions.size();
     DeviceTable wt; wt.row_count = eff_m_rows; wt.device_id = state.device_id;
     std::vector<TenzzaAggKeySpec> kspecs; kspecs.reserve(num_keys);
     for (size_t k = 0u; k < num_keys; ++k) {
         TenzzaAggKeySpec ks; std::memset(&ks, 0, sizeof(ks)); ks.col_idx = static_cast<uint32_t>(wt.columns.size());
-        wt.columns.push_back(EvaluateExprOnGpu(state, cur_dict, *agg_node.groups[k], ExprLoweringSite::GROUP_BY_KEY)); kspecs.push_back(ks);
+        wt.columns.push_back(EvalExprWithNodePlan(state, cur_dict, agg_node, *agg_node.groups[k], ExprLoweringSite::GROUP_BY_KEY)); kspecs.push_back(ks);
     }
     const uint32_t widx0 = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(std::move(weights_col));
     struct RewrittenAggMap { bool is_avg; uint32_t s0, s1; uint8_t dec_scale; LogicalType rt; RewrittenAggMap() : is_avg(false), s0(0u), s1(0u), dec_scale(0u), rt(LogicalType::BIGINT) {} };
@@ -549,7 +802,10 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
             RewrittenAggMap rm; rm.rt = plan.agg_return_types[a];
             const uint64_t *filter = nullptr;
             if (agg.filter) {
-                auto predicate = EvaluateExprOnGpu(state, cur_dict, *agg.filter, ExprLoweringSite::AGG_FILTER);
+                auto predicate = EvalExprWithNodePlan(state, cur_dict, agg_node, *agg.filter, ExprLoweringSite::AGG_FILTER);
+                if (predicate.dtype != TENZZA_DTYPE_BOOL) {
+                    predicate = CastColumnOnGpu(state, predicate, LogicalType::BOOLEAN);
+                }
                 EnsureFlatOnGpu(predicate, state.device_id);
                 kept_fm.push_back(PackBoolColumnToBitmaskOnGpu(predicate, state.device_id));
                 filter = kept_fm.back().As<uint64_t>();
@@ -557,7 +813,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
             if (kind == LD_AGG_COUNT_STAR) {
                 rm.s0 = push_as(TENZZA_AGG_OP_SUM_I128, widx0, LogicalType::HUGEINT, TENZZA_DTYPE_I128, 0ULL, filter);
             } else {
-                DeviceColumn vcol = EvaluateExprOnGpu(state, cur_dict, *agg.children[0], ExprLoweringSite::AGG_INPUT);
+                DeviceColumn vcol = EvalExprWithNodePlan(state, cur_dict, agg_node, *agg.children[0], ExprLoweringSite::AGG_INPUT);
                 if (kind == LD_AGG_COUNT) {
                     uint32_t wi = widx0;
                     if (vcol.has_nulls || vcol.logical_type.id() == LogicalTypeId::SQLNULL) { wi = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(BuildLocalDictMaskedWeightI64OnGpu(state, vcol, wt.columns[widx0])); }
@@ -606,7 +862,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
     try { RunGroupedAggWithRetry(state, wt, kspecs, aspecs, oat, oad, oav, TENZZA_AGG_VARIANT_AUTO, true, &eff_opts, d_rep, okc, oac, rd); }
     catch (const FlatVarcharOverflowException &) { return false; }
 
-    if (!scalar_domain) state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
+    state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
     DeviceTable out; out.row_count = rd.out_num_groups; out.device_id = state.device_id; out.bindings = agg_node.output_bindings; out.columns.reserve(num_keys + num_aggs);
     for (size_t k = 0u; k < okc.size(); ++k) out.columns.push_back(std::move(okc[k]));
     if (!plan.synthetic_count) {
@@ -617,12 +873,6 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                 if (rm.dec_scale > 0u) col = ScaleDecimalF64OnGpu(state, col, rm.dec_scale);
                 col.logical_type = rm.rt;
             } else col = agg_sink_detail::CastAggColToReturnType(state, std::move(oac[rm.s0]), rm.rt);
-            // Weighted COUNT uses SUM, which is NULL when its FILTER
-            // rejected all dictionary entries. COUNT must emit zero.
-            if (scalar_domain && col.has_nulls &&
-                (plan.agg_kinds[a] == LD_AGG_COUNT || plan.agg_kinds[a] == LD_AGG_COUNT_STAR))
-                col = gpu_micro::EvalConstOrCastOp(state, col, TENZZA_EOP_COALESCE, TENZZA_DTYPE_I64, 0,
-                                                    TENZZA_DTYPE_I64, LogicalType::BIGINT, true);
             out.columns.push_back(std::move(col));
         }
     }

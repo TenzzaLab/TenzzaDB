@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Scalar dictionary route selection changes: MITNAR-1.0, TenzzaLab 2026.
 // Phase-2 Cost-Based Selectors 3 & 5 (strict -std=c++11; ZERO executor/ includes):
 //   - Selector 3: AggStrategy, Star-ZeroMat hint, & AqeFallbackPolicy agg candidates
 //   - Selector 5: Top-down Pipeline Stage slicing & FusionBoundary classification
@@ -10,6 +11,7 @@
 #include "optimizer/cost/gpu_cost_profile.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -1079,7 +1081,9 @@ void ApplyForcedGroupedAggVariant(ExecNode &node,
     }
 }
 
-void RunSelector3Recursive(ExecNode &node,
+void RunSelector3Recursive(ClientContext *client_ctx,
+                           int32_t device_id,
+                           ExecNode &node,
                            const GpuHardwareCostProfile &hw,
                            ExecutionTier tier,
                            const std::string &forced_variant,
@@ -1092,12 +1096,13 @@ void RunSelector3Recursive(ExecNode &node,
     }
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
-            RunSelector3Recursive(*node.children[c], hw, tier, forced_variant, dag_summary,
-                                  vram_budget, report, depth + 1);
+            RunSelector3Recursive(client_ctx, device_id, *node.children[c], hw, tier,
+                                  forced_variant, dag_summary, vram_budget, report, depth + 1);
         }
     }
 
     node.opt_prefer_zeromat_star = false;
+    node.phys_plan.prebuilt_scalar_dict_plan.reset();
 
     if (node.kind != ExecNodeKind::AGGREGATE && node.kind != ExecNodeKind::DISTINCT) {
         return;
@@ -1287,6 +1292,30 @@ void RunSelector3Recursive(ExecNode &node,
                                     DataFeatureTrust::HardDomainBound);
             return;
         }
+        const bool forced_a3 = (forced_variant == "agg.a3_compressed_preagg");
+        if (!has_m4_general && !has_extended_agg && !node.is_two_stage_gpu_agg &&
+            (forced_variant.empty() || forced_a3)) {
+            std::shared_ptr<ast_analysis::LocalDictPreAggPlanAst> scalar_dict(
+                new ast_analysis::LocalDictPreAggPlanAst());
+            if (ast_analysis::PlanBoundScalarDictPreAgg(client_ctx, device_id, hw.total_vram_bytes,
+                                                        node, forced_a3, *scalar_dict)) {
+                node.phys_plan.prebuilt_scalar_dict_plan = std::move(scalar_dict);
+                node.phys_plan.agg_strategy = AggStrategy::TwoStageCompressed;
+                node.phys_plan.agg_dispatch = AggDispatchKind::LocalDictPreAgg;
+                node.phys_plan.selected_variant = "agg.a3_compressed_preagg";
+                node.phys_plan.shape_encoding_policy = "local_dict";
+                node.phys_plan.distribution_policy = "storage_exact_local_dict";
+                node.phys_plan.data_feature_trust = DataFeatureTrust::StorageMetadataExact;
+                node.phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+                node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+                aqe.allowed_agg_strategies.push_back(AggStrategy::TwoStageCompressed);
+                if (!forced_a3) {
+                    aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
+                    aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
+                }
+                return;
+            }
+        }
         node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
         if (forced_variant == "agg.u4_ungrouped") {
             node.phys_plan.selected_variant = "agg.u4_ungrouped";
@@ -1295,7 +1324,7 @@ void RunSelector3Recursive(ExecNode &node,
             node.phys_plan.selected_variant = "agg.a4_global_hash";
         } else if (forced_variant == "agg.a0_tree_rle") {
             node.phys_plan.selected_variant = "agg.a0_tree_rle";
-        } else if (!has_m4_general && !has_distinct && !has_extended_agg &&
+        } else if (!forced_a3 && !has_m4_general && !has_distinct && !has_extended_agg &&
                    !has_varchar_agg_input && ChildIsCompressedScanHint(node)) {
             node.phys_plan.selected_variant = "agg.a0_tree_rle";
         } else {
@@ -1807,7 +1836,9 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
 
 } // namespace
 
-void RunSelector3AggStrategyAndAqe(ExecNode &root,
+void RunSelector3AggStrategyAndAqe(ClientContext *client_ctx,
+                                   int32_t device_id,
+                                   ExecNode &root,
                                    const GpuHardwareCostProfile &hw,
                                    ExecutionTier tier,
                                    const std::string &forced_variant,
@@ -1815,7 +1846,8 @@ void RunSelector3AggStrategyAndAqe(ExecNode &root,
                                    PhysicalPlanSelectionReport &report) {
     const uint64_t vram_budget =
         EffectiveQueryVramBudgetBytes(hw, report.effective_vram_budget_bytes);
-    RunSelector3Recursive(root, hw, tier, forced_variant, dag_summary, vram_budget, report, 0);
+    RunSelector3Recursive(client_ctx, device_id, root, hw, tier, forced_variant, dag_summary,
+                          vram_budget, report, 0);
 }
 
 void RunSelector5FusionBoundary(ExecNode &root,
