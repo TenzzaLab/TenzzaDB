@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-// Direct Parquet / Vortex GPU-assisted scan bridge wiring StorageSourceFactory,
-// metadata-only ZoneMap row-group pruning, and gpu_codec.hip (tenzza_codec_decompress_batch)
-// into live SQL execution without touching libtenzza_engine.so (strict -std=c++11).
+// Direct Parquet / Vortex / Iceberg storage scan bridge ([OWNER:STORAGE_IO]) wiring
+// StorageSourceFactory, metadata-only ZoneMap/Bloom row-group pruning, and gpu_codec.hip
+// (tenzza_codec_decompress_batch) into live SQL execution without touching libtenzza_engine.so.
+// Strict -std=c++11; ZERO executor/, optimizer/, or planner/ includes (SC-12).
 
-#include "executor/direct_storage_gpu_scan.hpp"
+#include "storage/direct_storage_scan.hpp"
 
 #include "storage/direct_storage_cpu_decode.hpp"
+#include "storage/duckdb_storage_stats.hpp"
 #include "storage/parquet_direct_adapter.hpp"
+#include "storage/parquet_gpu_page_decoder.hpp"
 #include "storage/parquet_multi_file_adapter.hpp"
 #include "storage/parquet_vortex_lakehouse.hpp"
 #include "storage/storage_source_factory.hpp"
 #include "storage/vortex_direct_adapter.hpp"
-#include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_optimizer_hook.hpp"
 #include "parquet_reader.hpp"
 
@@ -422,6 +424,14 @@ unique_ptr<CompressedStorageSource> OpenSourceFromSpec(ClientContext &context,
 bool EvalDirectTableFilterOnBlockStats(const TableFilter &tf, const StorageBlockStats &st,
                                        const LogicalType &col_type) {
     return EvalStorageTableFilterOnBlockStats(tf, st, col_type);
+}
+
+bool EvalDirectParquetBloomOnTableFilter(const OpenedDirectStorageSource &opened, uint32_t blk,
+                                         uint32_t phys_col, const TableFilter &tf,
+                                         const LogicalType &col_type) {
+    return EvalParquetBloomOnTableFilter(
+        ParquetGpuSourceRef(opened.parquet_single.get(), opened.parquet_multi.get()), blk, phys_col,
+        tf, col_type);
 }
 
 bool OpenDirectStorageAdapters(ClientContext &context, const DirectStorageScanSpec &spec,
