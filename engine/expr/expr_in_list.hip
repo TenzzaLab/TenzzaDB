@@ -155,10 +155,32 @@ struct BumpAlloc {
 
 struct VarcharDictInMeta {
     bool eligible = false;
+    bool col_known_non_null = false;
     uint8_t is_global_dict = 0u;
     uint32_t total_entries = 0u;
     std::vector<uint32_t> h_seg_entry_base;
 };
+
+__global__ __launch_bounds__(kBlockThreads) void ScanDictInAnyMatchKernel(
+    const uint8_t *__restrict__ d_entry_res, uint32_t total_entries,
+    uint32_t *__restrict__ d_any_match) {
+    __shared__ uint32_t s_match;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s_match = 0u;
+    __syncthreads();
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_match = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid;
+         i < static_cast<uint64_t>(total_entries); i += stride) {
+        if (d_entry_res[i] == 1u) {
+            local_match = 1u;
+            break;
+        }
+    }
+    if (local_match != 0u) atomicOr(&s_match, 1u);
+    __syncthreads();
+    if (tid == 0u && s_match != 0u) atomicOr(d_any_match, 1u);
+}
 
 inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                                  std::vector<std::shared_ptr<void>> &pins, VarcharSrcDev &out,
@@ -197,6 +219,10 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                 const uint64_t ents = static_cast<uint64_t>(entry->vdict->num_unique) + 1ULL;
                 if (ents > 0ULL && ents < v.row_count && ents <= (1ULL << 25)) {
                     dict_meta->eligible = true;
+                    dict_meta->col_known_non_null =
+                        (entry->vdict->null_rows == 0ULL && v.has_nulls == 0u &&
+                         v.d_indexed_row_ids == nullptr &&
+                         entry->vdict->total_rows >= v.row_count);
                     dict_meta->is_global_dict = 1u;
                     dict_meta->total_entries = static_cast<uint32_t>(ents);
                 }
@@ -204,11 +230,17 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                        entry->vnative->h_segs.size() == entry->vnative->num_segs) {
                 uint64_t total_ents = 0ULL;
                 bool all_ld = true;
+                bool no_nulls = (!entry->vnative->has_null && entry->vnative->null_rows == 0ULL &&
+                                 v.has_nulls == 0u && v.d_indexed_row_ids == nullptr &&
+                                 entry->vnative->total_rows >= v.row_count);
                 for (const auto &seg : entry->vnative->h_segs) {
                     if (!tenzza::storage::IsDecodableDictSeg(
                             seg, entry->vnative->d_fsst_syms, entry->vnative->d_fsst_slens, true)) {
                         all_ld = false;
                         break;
+                    }
+                    if (seg.seg_has_null != 0u || seg.valid_kind != TENZZA_VALID_ALL_VALID) {
+                        no_nulls = false;
                     }
                     total_ents += static_cast<uint64_t>(seg.num_entries);
                     if (total_ents > (1ULL << 25)) {
@@ -225,6 +257,7 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                     }
                     dict_meta->h_seg_entry_base[entry->vnative->num_segs] = acc;
                     dict_meta->eligible = true;
+                    dict_meta->col_known_non_null = no_nulls;
                     dict_meta->is_global_dict = 0u;
                     dict_meta->total_entries = acc;
                 }
@@ -806,6 +839,35 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
                 col_src, dict_meta.is_global_dict, dict_meta.total_entries, d_seg_base,
                 static_cast<const uint8_t *>(list_col->d_data), list_col->d_offs, list_col->d_lens,
                 d_ht_idx, d_ht_hash, cap - 1u, d_entry_res);
+            // O(|dict|) zero-match short-circuit (100% SQL 3VL NULL-safe):
+            // - If eff_null != 0: both NULL rows and non-matching non-NULL rows yield NULL.
+            // - If eff_null == 0 && col_known_non_null: every row yields (is_not_in ? TRUE : FALSE).
+            // - Otherwise (column may have NULLs and eff_null == 0): BroadcastDictInListKernel
+            //   must preserve NULL validity on NULL input rows.
+            if (dict_meta.col_known_non_null || eff_null != 0u) {
+                ScanDictInAnyMatchKernel<<<GridBlocksFor(dict_meta.total_entries), kBlockThreads, 0,
+                                           stream>>>(d_entry_res, dict_meta.total_entries,
+                                                     &d_meta[3]);
+                if (HipFail(hipGetLastError()) ||
+                    HipFail(hipMemcpyAsync(&h_meta[3], &d_meta[3], sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream)) ||
+                    HipFail(hipStreamSynchronize(stream))) {
+                    return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                }
+                if (h_meta[3] == 0u) {
+                    const uint8_t val = (eff_null != 0u) ? 0u : ((is_not_in != 0u) ? 1u : 0u);
+                    const uint8_t vf = (eff_null != 0u) ? 0u : 1u;
+                    FillConstBoolKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
+                        row_count, val, vf, static_cast<uint8_t *>(dst_out->d_data),
+                        dst_out->d_valid_bits);
+                    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    dst_out->row_count = row_count;
+                    dst_out->has_nulls = eff_null;
+                    return TENZZA_EXPR_OK;
+                }
+            }
             BroadcastDictInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 col_src, dict_meta.is_global_dict, dict_meta.total_entries, d_seg_base, d_entry_res,
                 row_count, eff_null, is_not_in, static_cast<uint8_t *>(dst_out->d_data),

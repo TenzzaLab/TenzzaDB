@@ -476,13 +476,14 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
 
     struct StageUnit {
         int tier, sub_rank;
-        bool touches_varchar, has_compressed_varchar, has_fused_str_ops, may_throw;
+        bool touches_varchar, has_compressed_varchar, has_fused_str_ops, has_bitmask_tree, may_throw;
         size_t str_slot;
         std::vector<LoweredStringOp> str_ops;
+        bitmask_filter::BitmaskFilterNode bitmask_tree;
         std::vector<const Expression *> preds;
         std::vector<size_t> ref_slots;
         StageUnit() : tier(2), sub_rank(0), touches_varchar(false), has_compressed_varchar(false),
-                      has_fused_str_ops(false), may_throw(false), str_slot(0u) {}
+                      has_fused_str_ops(false), has_bitmask_tree(false), may_throw(false), str_slot(0u) {}
     };
     auto merge_slots = [](std::vector<size_t> &dst, const std::vector<size_t> &src) {
         for (size_t i = 0u; i < src.size(); ++i)
@@ -529,12 +530,13 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         vu.touches_varchar = rp.may_throw ? rp.touches_varchar : true;
         vu.has_compressed_varchar = rp.has_compressed_varchar; vu.may_throw = rp.may_throw;
         vu.preds.push_back(rp.expr); vu.ref_slots = rp.ref_slots;
+        if (!rp.may_throw) vu.has_bitmask_tree = pruner_helpers::BuildBitmaskFilterTreeForTable(*rp.expr, input, bind_to_slot, site, vu.bitmask_tree);
         units.push_back(std::move(vu));
     }
 
     bool single_direct_ok = false;
     if (units.size() == 1u && !units[0].may_throw) {
-        if (units[0].has_fused_str_ops) single_direct_ok = true;
+        if (units[0].has_fused_str_ops || units[0].has_bitmask_tree) single_direct_ok = true;
         else if (!units[0].touches_varchar && !units[0].preds.empty()) {
             single_direct_ok = true;
             for (size_t i = 0u; i < units[0].preds.size(); ++i)
@@ -667,7 +669,8 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
             DeviceBuffer dbits; uint64_t dpop = 0ULL; bool hdpop = false;
             const bool want_pop = !(is_last && skip_final_popcnt);
             if (eval_empty_bits(u, dbits) ||
-                (u.has_fused_str_ops && pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, false)) ||
+                (u.has_fused_str_ops && pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, 0u)) ||
+                (u.has_bitmask_tree && pruner_helpers::EvalBitmaskFilterTreeOnGpu(state, input, u.bitmask_tree, site, nullptr, dbits, want_pop ? &dpop : nullptr, want_pop ? &hdpop : nullptr)) ||
                 (!u.touches_varchar && pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(
                                            state, input, u.preds, site, dbits, nullptr, want_pop ? &dpop : nullptr, want_pop ? &hdpop : nullptr))) {
                 cur_bits = std::move(dbits);
@@ -721,9 +724,16 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
                 goto mode_row_ids_eval;
             }
             if (u.has_fused_str_ops &&
-                pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, true)) {
+                pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, 1u)) {
                 const int act = finish_bits(is_last, false, 0ULL, false);
                 if (act == 2) return make_empty(); else if (act == 1) break; else continue;
+            }
+            if (u.has_bitmask_tree) {
+                DeviceBuffer obits; uint64_t opop = 0ULL; bool hopop = false; const bool wp = !(is_last && skip_final_popcnt);
+                if (pruner_helpers::EvalBitmaskFilterTreeOnGpu(state, input, u.bitmask_tree, site, &cur_bits, obits, wp ? &opop : nullptr, wp ? &hopop : nullptr)) {
+                    cur_bits = std::move(obits); const int act = finish_bits(is_last, hopop, opop, false);
+                    if (act == 2) return make_empty(); else if (act == 1) break; else continue;
+                }
             }
             StoreVarcharZeroLenPredSpec svz;
             const bool allow_svz = have_cur_surv && can_svz(u, cur_surv, svz) &&
