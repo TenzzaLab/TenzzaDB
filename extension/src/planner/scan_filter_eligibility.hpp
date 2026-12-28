@@ -10,6 +10,7 @@
 #include "plan/exec_ir.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_ast_analysis.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
 
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -169,15 +170,99 @@ inline bool ResolveScanFilterColTypeStatic(const ExecNode &node,
     return false;
 }
 
+inline bool TableFilterNeedsActiveRowsStatic(const TableFilter &tf, int depth) {
+    if (depth > kMaxScanTableFilterDepth) {
+        return true;
+    }
+    switch (tf.filter_type) {
+    case TableFilterType::OPTIONAL_FILTER:
+    case TableFilterType::DYNAMIC_FILTER:
+    case TableFilterType::IS_NULL:
+    case TableFilterType::IS_NOT_NULL:
+    case TableFilterType::CONSTANT_COMPARISON:
+    case TableFilterType::IN_FILTER:
+        return false;
+    case TableFilterType::CONJUNCTION_AND: {
+        const ConjunctionAndFilter &cf = tf.Cast<ConjunctionAndFilter>();
+        for (size_t i = 0u; i < cf.child_filters.size(); ++i) {
+            if (cf.child_filters[i] &&
+                TableFilterNeedsActiveRowsStatic(*cf.child_filters[i], depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case TableFilterType::CONJUNCTION_OR: {
+        if (IsTableFilterNoOpOptionalStatic(tf, depth)) {
+            return false;
+        }
+        const ConjunctionOrFilter &cf = tf.Cast<ConjunctionOrFilter>();
+        for (size_t i = 0u; i < cf.child_filters.size(); ++i) {
+            if (cf.child_filters[i] &&
+                TableFilterNeedsActiveRowsStatic(*cf.child_filters[i], depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case TableFilterType::EXPRESSION_FILTER: {
+        const ExpressionFilter &ef = tf.Cast<ExpressionFilter>();
+        return !ef.expr || ef.expr->HasSubquery() || condition_policy::NeedsActiveRows(*ef.expr);
+    }
+    default:
+        return true;
+    }
+}
+
+inline bool ExprListNeedsActiveRowsStatic(const vector<unique_ptr<Expression>> &exprs) {
+    for (size_t i = 0u; i < exprs.size(); ++i) {
+        if (!exprs[i] || exprs[i]->HasSubquery() || condition_policy::NeedsActiveRows(*exprs[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool ScanFiltersNeedActiveRowsStatic(const ExecNode &node) {
+    if (node.table_filters && !node.table_filters->filters.empty()) {
+        for (map<idx_t, unique_ptr<TableFilter>>::const_iterator it =
+                 node.table_filters->filters.begin();
+             it != node.table_filters->filters.end(); ++it) {
+            if (!it->second || IsTableFilterNoOpOptionalStatic(*it->second, 0)) {
+                continue;
+            }
+            if (TableFilterNeedsActiveRowsStatic(*it->second, 0)) {
+                return true;
+            }
+        }
+    }
+    return ExprListNeedsActiveRowsStatic(node.expressions);
+}
+
+inline void PopulateFilterLoweringEligibility(const ExecNode &node, FilterLoweringDesc &desc) {
+    desc = FilterLoweringDesc();
+    if (node.kind != ExecNodeKind::FILTER) {
+        return;
+    }
+    desc.populated = true;
+    desc.predicates_need_active_rows = ExprListNeedsActiveRowsStatic(node.expressions);
+}
+
 inline void PopulateScanFilterEligibility(const ExecNode &node, ScanLoweringDesc &desc) {
     desc.has_bound_pushed_predicates = false;
     desc.scan_filters_gpu_eligible = false;
     desc.has_virtual_or_rowid_filter = false;
+    desc.scan_filters_need_active_rows = true;
     desc.filter_column_ids.clear();
 
-    if (!desc.populated || !desc.has_scan_filters) {
+    if (!desc.populated) {
         return;
     }
+    if (!desc.has_scan_filters) {
+        desc.scan_filters_need_active_rows = false;
+        return;
+    }
+    desc.scan_filters_need_active_rows = ScanFiltersNeedActiveRowsStatic(node);
 
     const size_t n_out = node.output_bindings.size();
     const bool use_proj =

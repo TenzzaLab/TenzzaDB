@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
-// Scan/window lowering metadata and resident-passthrough AQE policy changes are licensed under LicenseRef-MITNAR-1.0.
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Scan/filter/window lowering metadata and resident-passthrough AQE policy changes are licensed under LicenseRef-MITNAR-1.0.
 // Phase-2 Cost-Based Selectors 4 & 6 (strict -std=c++11; ZERO executor/ includes):
 //   - SINGLE centralized `ExecutionTier` (`Tier1Base` / `Tier2Spec`) planning gate
 //     with fail-closed `forced_variant` validation against `KernelRegistry`
@@ -916,6 +916,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
         case ExecNodeKind::FILTER:
         case ExecNodeKind::PROJECTION:
         case ExecNodeKind::EXPRESSION_GET:
+            if (node.kind == ExecNodeKind::FILTER) {
+                PopulateFilterLoweringDesc(node);
+            }
             node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant =
                 (forced_variant == "expr.e4_microtile") ? "expr.e4_microtile"
@@ -1347,6 +1350,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
 
     if (node.kind == ExecNodeKind::FILTER || node.kind == ExecNodeKind::PROJECTION ||
         node.kind == ExecNodeKind::EXPRESSION_GET) {
+        if (node.kind == ExecNodeKind::FILTER) {
+            PopulateFilterLoweringDesc(node);
+        }
         ExprCostShape shape;
         for (size_t i = 0u; i < node.expressions.size(); ++i) {
             if (node.expressions[i]) {

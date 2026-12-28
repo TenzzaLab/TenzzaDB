@@ -760,8 +760,9 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
                 }
                 DeviceTable mi = ShareTable(input);
                 mi.has_filter_bitmask = true; mi.filter_bitmask = cur_bits.Share();
-                mi.has_filter_surviving_count = have_cur_surv; mi.filter_surviving_count = cur_surv;
+                mi.has_filter_surviving_count = have_cur_surv; mi.filter_surviving_count = have_cur_surv ? cur_surv : 0ULL;
                 if (avail_cached_ids && have_cur_surv) mi.filter_surviving_row_ids = avail_cached_ids->Share();
+                else mi.filter_surviving_row_ids.Reset();
                 DeviceColumn mask;
                 if (RunCatchingOverflowOrConv([&]() { mask = eval_unit(mi, u); return true; })) {
                     cur_bits = PackAndIntersectBoolWithBitmaskOnGpu(state, mask, cur_bits);

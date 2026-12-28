@@ -65,7 +65,7 @@ struct DirectStorageScanSpec {
     DirectStorageScanSpec() : expected_backend(StorageBackendKind::DUCKDB) {}
 };
 
-// Scan/window lowering metadata and AQE scan-policy changes are licensed under LicenseRef-MITNAR-1.0.
+// Scan/filter/window lowering metadata and AQE scan-policy changes are licensed under LicenseRef-MITNAR-1.0.
 // Static plan-time SEQ_SCAN lowering facts computed once by planner/ (zero runtime AST inspection).
 struct ScanLoweringDesc {
     bool populated;
@@ -75,6 +75,7 @@ struct ScanLoweringDesc {
     bool has_virtual_or_rowid_output;
     bool has_virtual_or_rowid_filter;
     bool has_outputs;
+    bool scan_filters_need_active_rows;
     uint32_t est_output_row_bytes;
     std::vector<ColumnIndex> filter_column_ids;
 
@@ -86,6 +87,7 @@ struct ScanLoweringDesc {
           has_virtual_or_rowid_output(false),
           has_virtual_or_rowid_filter(false),
           has_outputs(false),
+          scan_filters_need_active_rows(true),
           est_output_row_bytes(8u) {}
 
     bool CanPassThroughResidentRefs() const {
@@ -100,6 +102,24 @@ struct ScanLoweringDesc {
         return populated && has_scan_filters && has_bound_pushed_predicates &&
                scan_filters_gpu_eligible && !has_virtual_or_rowid_output &&
                !has_virtual_or_rowid_filter && has_outputs;
+    }
+
+    bool CanSplitHotColdScanFilters() const {
+        return populated && !scan_filters_need_active_rows;
+    }
+};
+
+// Static plan-time FILTER lowering facts computed once by planner/ (zero runtime AST inspection).
+struct FilterLoweringDesc {
+    bool populated;
+    bool predicates_need_active_rows;
+
+    FilterLoweringDesc()
+        : populated(false),
+          predicates_need_active_rows(true) {}
+
+    bool CanSplitHotColdFilterPredicates() const {
+        return populated && !predicates_need_active_rows;
     }
 };
 
@@ -933,6 +953,7 @@ struct ExecNode {
     vector<LogicalType> scan_returned_types;
     unique_ptr<TableFilterSet> table_filters;
     ScanLoweringDesc scan_lowering;
+    FilterLoweringDesc filter_lowering;
 
     // DIRECT_STORAGE_SCAN payload (Parquet / Vortex via gpu_codec.hip)
     DirectStorageScanSpec direct_storage;
@@ -1247,6 +1268,7 @@ shared_ptr<ExecNode> LowerLogicalPlanToExecTree(ClientContext &context,
                                                 std::string &fail_reason);
 
 void PopulateScanLoweringDesc(ExecNode &node);
+void PopulateFilterLoweringDesc(ExecNode &node);
 void PopulateWindowScratchFacts(ExecNode &node);
 
 bool IsForcedVariantEligibleForExecTree(const ExecNode &root,

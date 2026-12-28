@@ -14,6 +14,7 @@
 #include "executor/aqe_runtime.hpp"
 #include "plan/memory_bounded_policy.hpp"
 
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
@@ -394,6 +395,108 @@ void TestFilteredScanStaticPlanEligibility() {
             CHECK_TRUE(PhysicalPlanSelector::Select(direct_scan, d_in, d_rep) &&
                            !direct_scan.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan,
                        "DIRECT_STORAGE_SCAN disables allow_whole_filtered_compressed_scan in both tiers");
+        }
+
+        // 1f. Plan-time hot/cold split safety facts (fail closed when absent or checked).
+        ScanLoweringDesc def_scan_desc;
+        FilterLoweringDesc def_filter_desc;
+        CHECK_TRUE(!def_scan_desc.CanSplitHotColdScanFilters() &&
+                       !def_filter_desc.CanSplitHotColdFilterPredicates(),
+                   "unpopulated scan/filter lowering facts fail closed for hot/cold split");
+
+        CHECK_TRUE(bound_expr.scan_lowering.CanSplitHotColdScanFilters() &&
+                       expr_in_flt.scan_lowering.CanSplitHotColdScanFilters() &&
+                       opt_only.scan_lowering.CanSplitHotColdScanFilters(),
+                   "safe scan predicates preserve hot/cold split eligibility");
+
+        ExecNode checked_tf_scan;
+        checked_tf_scan.kind = ExecNodeKind::SEQ_SCAN;
+        checked_tf_scan.output_bindings.push_back(ColumnBinding(0, 0));
+        checked_tf_scan.output_types.push_back(LogicalType::VARCHAR);
+        checked_tf_scan.column_ids.push_back(ColumnIndex(0));
+        checked_tf_scan.scan_returned_types.push_back(LogicalType::VARCHAR);
+        checked_tf_scan.table_filters = make_uniq<TableFilterSet>();
+        checked_tf_scan.table_filters->PushFilter(
+            ColumnIndex(0),
+            make_uniq<ExpressionFilter>(make_uniq<BoundComparisonExpression>(
+                ExpressionType::COMPARE_GREATERTHAN,
+                make_uniq<BoundCastExpression>(
+                    make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0),
+                    LogicalType::INTEGER, BoundCastInfo(nullptr), false),
+                make_uniq<BoundConstantExpression>(Value::INTEGER(0)))));
+        PopulateScanLoweringDesc(checked_tf_scan);
+        CHECK_TRUE(checked_tf_scan.scan_lowering.populated &&
+                       checked_tf_scan.scan_lowering.scan_filters_need_active_rows &&
+                       !checked_tf_scan.scan_lowering.CanSplitHotColdScanFilters(),
+                   "checked cast in SEQ_SCAN table_filters disables hot/cold split");
+
+        ExecNode checked_expr_scan;
+        checked_expr_scan.kind = ExecNodeKind::SEQ_SCAN;
+        checked_expr_scan.output_bindings.push_back(ColumnBinding(0, 0));
+        checked_expr_scan.output_types.push_back(LogicalType::VARCHAR);
+        checked_expr_scan.column_ids.push_back(ColumnIndex(0));
+        checked_expr_scan.scan_returned_types.push_back(LogicalType::VARCHAR);
+        checked_expr_scan.expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundCastExpression>(
+                make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0),
+                LogicalType::INTEGER, BoundCastInfo(nullptr), false),
+            make_uniq<BoundConstantExpression>(Value::INTEGER(0))));
+        PopulateScanLoweringDesc(checked_expr_scan);
+        CHECK_TRUE(checked_expr_scan.scan_lowering.populated &&
+                       checked_expr_scan.scan_lowering.scan_filters_need_active_rows &&
+                       !checked_expr_scan.scan_lowering.CanSplitHotColdScanFilters(),
+                   "checked cast in SEQ_SCAN expressions disables hot/cold split");
+
+        ExecNode safe_flt;
+        safe_flt.kind = ExecNodeKind::FILTER;
+        safe_flt.expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_EQUAL,
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(0, 0)),
+            make_uniq<BoundConstantExpression>(Value("x"))));
+        PopulateFilterLoweringDesc(safe_flt);
+        CHECK_TRUE(safe_flt.filter_lowering.populated &&
+                       !safe_flt.filter_lowering.predicates_need_active_rows &&
+                       safe_flt.filter_lowering.CanSplitHotColdFilterPredicates(),
+                   "safe stacked FILTER preserves hot/cold split eligibility");
+
+        ExecNode checked_flt;
+        checked_flt.kind = ExecNodeKind::FILTER;
+        checked_flt.expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundCastExpression>(
+                make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(0, 0)),
+                LogicalType::INTEGER, BoundCastInfo(nullptr), false),
+            make_uniq<BoundConstantExpression>(Value::INTEGER(0))));
+        PopulateFilterLoweringDesc(checked_flt);
+        CHECK_TRUE(checked_flt.filter_lowering.populated &&
+                       checked_flt.filter_lowering.predicates_need_active_rows &&
+                       !checked_flt.filter_lowering.CanSplitHotColdFilterPredicates(),
+                   "checked cast in stacked FILTER disables hot/cold split");
+
+        for (size_t t = 0u; t < 2u; ++t) {
+            shared_ptr<ExecNode> root;
+            PhysicalPlanSelectionReport rep;
+            CHECK_TRUE(lower_and_select(
+                           "SELECT entity_id FROM t_flt "
+                           "WHERE flag_a = 1 AND CAST(tag AS INTEGER) > 0",
+                           tiers[t], root, rep),
+                       "lower+select checked cast over scan/filter ok");
+            std::vector<const ExecNode *> scans;
+            std::vector<const ExecNode *> filters;
+            CollectExecNodesByKind(root.get(), ExecNodeKind::SEQ_SCAN, scans);
+            CollectExecNodesByKind(root.get(), ExecNodeKind::FILTER, filters);
+            CHECK_TRUE(scans.size() == 1u && scans[0]->scan_lowering.populated,
+                       "checked cast query populates SEQ_SCAN lowering desc");
+            bool split_allowed = scans[0]->scan_lowering.CanSplitHotColdScanFilters();
+            for (size_t fi = 0u; fi < filters.size(); ++fi) {
+                CHECK_TRUE(filters[fi]->filter_lowering.populated,
+                           "checked cast query populates FILTER lowering desc");
+                split_allowed = split_allowed &&
+                                filters[fi]->filter_lowering.CanSplitHotColdFilterPredicates();
+            }
+            CHECK_TRUE(!split_allowed,
+                       "lowered checked cast query disables hot/cold split in both tiers");
         }
     }
 

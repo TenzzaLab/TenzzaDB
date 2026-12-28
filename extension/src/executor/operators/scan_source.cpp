@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
-// Resident scan changes are licensed under LicenseRef-MITNAR-1.0.
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Resident scan and checked-filter-order changes: MITNAR-1.0, TenzzaLab 2026. Original Apache-2.0 terms retained.
 // 3-Facet Push-Based GPU Scan Source (`GpuScanSource`) & Single Exhaustive
 // `switch (ScanDispatchKind)` Linear Scan/Filter/Projection Execution:
 //   - Consolidates all 6 scan bridges (RESIDENT_STORE, DIRECT_LAKEHOUSE, DUCKDB_MVCC_STREAM,
@@ -1891,8 +1891,12 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
     BuildTzdbZoneMapSelection(state, src, fspecs, fbinds, preds, zm_ids, zm_bits, zm_s, hzi, hzb, zall);
     if (zall) return emit_ids(DeviceBuffer(), 0ULL);
 
+    const bool hot_cold_split_safe =
+        sn.scan_lowering.CanSplitHotColdScanFilters() &&
+        (!ef_opt || ef_opt->filter_lowering.CanSplitHotColdFilterPredicates());
     vector<unique_ptr<Expression>> s2_only_preds;
-    if (!is_whole_filtered && state.forced_variant.empty() && src.total_rows >= 100000ULL &&
+    if (hot_cold_split_safe && !is_whole_filtered && state.forced_variant.empty() &&
+        src.total_rows >= 100000ULL &&
         src.total_rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         const uint64_t bud = EstimateCoordinatedStoreBudgetBytes(), cres = GetStoreResidentBytesSafe(src);
         const bool zero_hr = (QueryLiveArbitratorHeadroomBytes(state.device_id) == 0ULL);

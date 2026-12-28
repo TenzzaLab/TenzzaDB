@@ -554,6 +554,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             PushFilterExpressionsToDirectStorageScan(*child, node->expressions);
         }
         node->children.push_back(std::move(child));
+        PopulateFilterLoweringDesc(*node);
         return node;
     }
 
@@ -1639,6 +1640,12 @@ void PopulateScanLoweringDesc(ExecNode &node) {
     desc.est_output_row_bytes = std::max<uint32_t>(8u, std::min<uint32_t>(1024u, bpr));
     scan_filter_detail::PopulateScanFilterEligibility(node, desc);
     node.scan_lowering = desc;
+}
+
+void PopulateFilterLoweringDesc(ExecNode &node) {
+    FilterLoweringDesc desc;
+    scan_filter_detail::PopulateFilterLoweringEligibility(node, desc);
+    node.filter_lowering = desc;
 }
 
 void PopulateWindowScratchFacts(ExecNode &node) {
