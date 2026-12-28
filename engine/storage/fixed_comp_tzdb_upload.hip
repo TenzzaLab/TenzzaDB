@@ -43,21 +43,49 @@ struct TzdbForBpEncodeJob {
     uint64_t src_row_off;
     uint64_t dst_payload_off;
     uint64_t frame_raw;
+    uint64_t valid_off;
     uint32_t row_count;
     uint32_t num_groups;
     uint32_t group_stride;
     uint32_t aux_off;
     uint32_t group_start_gid;
     uint8_t bit_width;
-    uint8_t _pad[3];
+    uint8_t has_valid;
+    uint8_t _pad[2];
 };
 
 struct TzdbNarrowFlatJob {
     uint64_t src_row_off;
     uint64_t dst_payload_off;
+    uint64_t valid_off;
     uint32_t row_count;
     uint32_t tile_start;
+    uint8_t has_valid;
+    uint8_t _pad[7];
 };
+
+struct TzdbValidCopyJob {
+    uint64_t src_byte_off;
+    uint64_t dst_valid_off;
+    uint32_t valid_bytes;
+    uint32_t _pad;
+};
+
+__global__ void CopyTzdbValidBitsBatchKernel(const TzdbValidCopyJob *__restrict__ jobs,
+                                             uint32_t num_jobs,
+                                             const uint8_t *__restrict__ d_inner,
+                                             uint64_t *__restrict__ d_valid_bits) {
+    const uint32_t tx = threadIdx.x;
+    for (uint32_t j = blockIdx.x; j < num_jobs; j += gridDim.x) {
+        const TzdbValidCopyJob job = jobs[j];
+        const uint8_t *src = d_inner + job.src_byte_off;
+        uint64_t *dst = d_valid_bits + (job.dst_valid_off >> 3u);
+        const uint32_t nwords = job.valid_bytes >> 3u;
+        for (uint32_t w = tx; w < nwords; w += 256u) {
+            dst[w] = ReadUnalignedU64(src + static_cast<size_t>(w) * 8u);
+        }
+    }
+}
 
 __device__ __forceinline__ uint32_t ReadU32UnalignedDev(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
@@ -224,9 +252,11 @@ __global__ void ConvertTzdbRleBatchKernel(
 
 // Single-pass GPU FOR BitPacking encoder producing bit-exact TENZZA_FIXED_SEG_BITPACKING
 // (TENZZA_BP_FOR, 2048-row groups, 32-element LSB-first sub-blocks) directly into d_payload.
+// Supports nullable segments via d_valid_bits: NULL row slots encode deterministic 0-delta.
 __global__ void EncodeForBpBatchKernel(const TzdbForBpEncodeJob *__restrict__ jobs,
                                        uint32_t num_jobs, uint32_t total_groups,
                                        const uint8_t *__restrict__ d_wave_wide,
+                                       const uint64_t *__restrict__ d_valid_bits,
                                        uint8_t *__restrict__ d_payload,
                                        uint8_t src_w, uint8_t src_sgn, uint8_t dst_w) {
     __shared__ uint32_t s_bp[512];
@@ -250,6 +280,10 @@ __global__ void EncodeForBpBatchKernel(const TzdbForBpEncodeJob *__restrict__ jo
         const uint32_t bw = static_cast<uint32_t>(job.bit_width);
         const uint32_t off_g = 8u + g * job.group_stride;
         uint8_t *seg_base = d_payload + job.dst_payload_off;
+        const uint64_t *vwords =
+            (job.has_valid != 0u && d_valid_bits != nullptr)
+                ? (d_valid_bits + (job.valid_off >> 3u))
+                : nullptr;
 
         if (tx == 0u) {
             if (g == 0u) {
@@ -274,22 +308,29 @@ __global__ void EncodeForBpBatchKernel(const TzdbForBpEncodeJob *__restrict__ jo
             __syncthreads();
 
             if (tx < t_rows) {
-                const uint64_t src_row =
-                    job.src_row_off + static_cast<uint64_t>(g_row0 + t0 + tx);
-                const uint64_t raw =
-                    ReadAlignedRawU(d_wave_wide + static_cast<size_t>(src_row) * src_w, src_w);
-                const int64_t sv = ExtendFixedRaw(raw, src_w, src_sgn);
-                const uint64_t u = (static_cast<uint64_t>(sv) - job.frame_raw) & mask;
-                const uint32_t bit_pos = lane * bw;
-                const uint32_t widx = bit_pos >> 5u;
-                const uint32_t shift = bit_pos & 31u;
-                uint32_t *words = s_bp + sb_loc * bw;
-                atomicOr(&words[widx], static_cast<uint32_t>(u << shift));
-                if (shift + bw > 32u) {
-                    atomicOr(&words[widx + 1u], static_cast<uint32_t>(u >> (32u - shift)));
+                const uint32_t local_row = g_row0 + t0 + tx;
+                uint64_t u = 0ULL;
+                if (vwords == nullptr ||
+                    (((vwords[local_row >> 6u] >> (local_row & 63u)) & 1ULL) != 0ULL)) {
+                    const uint64_t src_row =
+                        job.src_row_off + static_cast<uint64_t>(local_row);
+                    const uint64_t raw =
+                        ReadAlignedRawU(d_wave_wide + static_cast<size_t>(src_row) * src_w, src_w);
+                    const int64_t sv = ExtendFixedRaw(raw, src_w, src_sgn);
+                    u = (static_cast<uint64_t>(sv) - job.frame_raw) & mask;
                 }
-                if (shift + bw > 64u) {
-                    atomicOr(&words[widx + 2u], static_cast<uint32_t>(u >> (64u - shift)));
+                if (u != 0ULL) {
+                    const uint32_t bit_pos = lane * bw;
+                    const uint32_t widx = bit_pos >> 5u;
+                    const uint32_t shift = bit_pos & 31u;
+                    uint32_t *words = s_bp + sb_loc * bw;
+                    atomicOr(&words[widx], static_cast<uint32_t>(u << shift));
+                    if (shift + bw > 32u) {
+                        atomicOr(&words[widx + 1u], static_cast<uint32_t>(u >> (32u - shift)));
+                    }
+                    if (shift + bw > 64u) {
+                        atomicOr(&words[widx + 2u], static_cast<uint32_t>(u >> (64u - shift)));
+                    }
                 }
             }
             __syncthreads();
@@ -310,6 +351,7 @@ __global__ void EncodeForBpBatchKernel(const TzdbForBpEncodeJob *__restrict__ jo
 __global__ void NarrowFlatCopyBatchKernel(const TzdbNarrowFlatJob *__restrict__ jobs,
                                           uint32_t num_jobs, uint32_t total_tiles,
                                           const uint8_t *__restrict__ d_wave_wide,
+                                          const uint64_t *__restrict__ d_valid_bits,
                                           uint8_t *__restrict__ d_payload,
                                           uint8_t src_w, uint8_t src_sgn, uint8_t dst_w) {
     const uint32_t tx = threadIdx.x;
@@ -327,30 +369,58 @@ __global__ void NarrowFlatCopyBatchKernel(const TzdbNarrowFlatJob *__restrict__ 
         const uint8_t *src_base =
             d_wave_wide + static_cast<size_t>(job.src_row_off + off) * src_w;
         uint8_t *dst_base = d_payload + job.dst_payload_off + static_cast<size_t>(off) * dst_w;
+        const uint64_t *vwords =
+            (job.has_valid != 0u && d_valid_bits != nullptr)
+                ? (d_valid_bits + (job.valid_off >> 3u))
+                : nullptr;
 
         if (dst_w == 1u) {
             auto *dp = reinterpret_cast<int8_t *>(dst_base);
             for (uint32_t i = tx; i < take; i += 256u) {
-                const uint64_t raw = ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
-                dp[i] = static_cast<int8_t>(ExtendFixedRaw(raw, src_w, src_sgn));
+                const uint32_t lr = off + i;
+                if (vwords != nullptr && (((vwords[lr >> 6u] >> (lr & 63u)) & 1ULL) == 0ULL)) {
+                    dp[i] = 0;
+                } else {
+                    const uint64_t raw =
+                        ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
+                    dp[i] = static_cast<int8_t>(ExtendFixedRaw(raw, src_w, src_sgn));
+                }
             }
         } else if (dst_w == 2u) {
             auto *dp = reinterpret_cast<int16_t *>(dst_base);
             for (uint32_t i = tx; i < take; i += 256u) {
-                const uint64_t raw = ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
-                dp[i] = static_cast<int16_t>(ExtendFixedRaw(raw, src_w, src_sgn));
+                const uint32_t lr = off + i;
+                if (vwords != nullptr && (((vwords[lr >> 6u] >> (lr & 63u)) & 1ULL) == 0ULL)) {
+                    dp[i] = 0;
+                } else {
+                    const uint64_t raw =
+                        ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
+                    dp[i] = static_cast<int16_t>(ExtendFixedRaw(raw, src_w, src_sgn));
+                }
             }
         } else if (dst_w == 4u) {
             auto *dp = reinterpret_cast<int32_t *>(dst_base);
             for (uint32_t i = tx; i < take; i += 256u) {
-                const uint64_t raw = ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
-                dp[i] = static_cast<int32_t>(ExtendFixedRaw(raw, src_w, src_sgn));
+                const uint32_t lr = off + i;
+                if (vwords != nullptr && (((vwords[lr >> 6u] >> (lr & 63u)) & 1ULL) == 0ULL)) {
+                    dp[i] = 0;
+                } else {
+                    const uint64_t raw =
+                        ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
+                    dp[i] = static_cast<int32_t>(ExtendFixedRaw(raw, src_w, src_sgn));
+                }
             }
         } else {
             auto *dp = reinterpret_cast<uint64_t *>(dst_base);
             for (uint32_t i = tx; i < take; i += 256u) {
-                const uint64_t raw = ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
-                dp[i] = raw;
+                const uint32_t lr = off + i;
+                if (vwords != nullptr && (((vwords[lr >> 6u] >> (lr & 63u)) & 1ULL) == 0ULL)) {
+                    dp[i] = 0ULL;
+                } else {
+                    const uint64_t raw =
+                        ReadAlignedRawU(src_base + static_cast<size_t>(i) * src_w, src_w);
+                    dp[i] = raw;
+                }
             }
         }
     }
@@ -727,6 +797,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
 
     std::vector<int32_t> chunk_to_dec(num_chunks, -1);
     std::vector<int32_t> chunk_to_const_seg(num_chunks, -1);
+    std::vector<int32_t> chunk_to_valid_only_seg(num_chunks, -1);
     std::vector<int32_t> chunk_to_rle_seg(num_chunks, -1);
     std::vector<uint32_t> chunk_rle_max_runs(num_chunks, 0u);
 
@@ -741,17 +812,14 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     };
 
     const bool int_i64_safe = (!is_floating && (is_signed || src_width < 8u));
-    bool any_bitmask_pre = false;
     bool all_pre_minmax = int_i64_safe;
     int64_t pre_min = std::numeric_limits<int64_t>::max();
     int64_t pre_max = std::numeric_limits<int64_t>::min();
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
         if (c.row_count == 0u) continue;
-        if (c.validity_mode == TZDB_VAL_BITMASK) {
-            any_bitmask_pre = true;
-        }
         if (c.validity_mode != TZDB_VAL_ALL_NULL) {
+            // TZDB chunk ZoneMaps compute min_val/max_val strictly over valid non-NULL rows.
             if (int_i64_safe && c.has_minmax != 0u && c.min_val <= c.max_val) {
                 if (c.min_val < pre_min) pre_min = c.min_val;
                 if (c.max_val > pre_max) pre_max = c.max_val;
@@ -768,13 +836,14 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         else est_narrow_w = 8u;
     }
     const bool can_narrow =
-        (int_i64_safe && !any_bitmask_pre && all_pre_minmax && pre_min <= pre_max &&
-         est_narrow_w < src_width);
+        (int_i64_safe && all_pre_minmax && pre_min <= pre_max &&
+         (is_signed || pre_min >= 0LL) && est_narrow_w < src_width);
     const uint8_t eff_w = can_narrow ? est_narrow_w : src_width;
-    const bool eff_signed = can_narrow ? true : is_signed;
+    const bool eff_signed = is_signed;
 
     uint64_t accum_rows = 0ULL;
     uint64_t slot_row_off = 0ULL;
+    uint64_t valid_cursor = 0ULL;
     uint64_t rle_nonnull_rows = 0ULL;
     size_t total_bp_reserved = 0u;
     size_t total_rle_reserved = 0u;
@@ -782,11 +851,18 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     bool any_bitmask = false;
     bool any_seg_has_null = false;
     bool any_bp_seg = false;
+    bool any_valid_only_seg = false;
 
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
         if (c.row_count == 0u) continue;
         if (c.elem_bytes != static_cast<uint32_t>(src_width) || c.validity_mode > TZDB_VAL_BITMASK) {
+            return nullptr;
+        }
+        const bool chunk_has_bitmask = (c.validity_mode == TZDB_VAL_BITMASK);
+        const uint32_t chunk_vbytes =
+            chunk_has_bitmask ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
+        if (chunk_has_bitmask && c.uncompressed_bytes < chunk_vbytes) {
             return nullptr;
         }
         FixedCompSegDesc d{};
@@ -805,6 +881,21 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             d.has_minmax = 0u;
         }
 
+        auto assign_bitmask = [&](FixedCompSegDesc &seg) {
+            if (chunk_has_bitmask) {
+                seg.valid_kind = TENZZA_VALID_BITMASK;
+                seg.seg_has_null = 1u;
+                seg.valid_off = valid_cursor;
+                seg.valid_bytes = chunk_vbytes;
+                valid_cursor += static_cast<uint64_t>(chunk_vbytes);
+                any_bitmask = true;
+                any_seg_has_null = true;
+            } else {
+                seg.valid_kind = TENZZA_VALID_ALL_VALID;
+                seg.seg_has_null = 0u;
+            }
+        };
+
         const uint32_t seg_idx = static_cast<uint32_t>(col->h_segs.size());
         if (c.validity_mode == TZDB_VAL_ALL_NULL) {
             d.encoding = TENZZA_FIXED_SEG_CONST_ALL_NULL;
@@ -814,7 +905,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             d.max_val = std::numeric_limits<int64_t>::min();
             d.has_minmax = 0u;
             any_seg_has_null = true;
-        } else if (c.validity_mode == TZDB_VAL_ALL_VALID &&
+        } else if (!chunk_has_bitmask &&
                    (c.inner_codec == TZDB_INNER_CONSTANT ||
                     (seg_mm_ok && c.min_val == c.max_val))) {
             d.encoding = TENZZA_FIXED_SEG_CONST_VAL;
@@ -826,6 +917,12 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 chunk_to_const_seg[i] = static_cast<int32_t>(seg_idx);
             }
             rle_nonnull_rows += static_cast<uint64_t>(c.row_count);
+        } else if (chunk_has_bitmask && seg_mm_ok && c.min_val == c.max_val) {
+            d.encoding = TENZZA_FIXED_SEG_CONST_VAL;
+            assign_bitmask(d);
+            d.const_val = c.min_val;
+            chunk_to_valid_only_seg[i] = static_cast<int32_t>(seg_idx);
+            any_valid_only_seg = true;
         } else {
             const size_t chunk_flat_bytes =
                 static_cast<size_t>(c.row_count) * static_cast<size_t>(eff_w);
@@ -834,21 +931,22 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             size_t chunk_max_runs = 0u;
             size_t chunk_rle_bound = 0u;
             size_t chunk_rle_vram = 0u;
-            if (c.inner_codec == TZDB_INNER_RLE && c.validity_mode == TZDB_VAL_ALL_VALID &&
+            const uint32_t rle_inner_avail =
+                (c.uncompressed_bytes > chunk_vbytes) ? (c.uncompressed_bytes - chunk_vbytes) : 0u;
+            if (c.inner_codec == TZDB_INNER_RLE &&
                 !is_floating && (seg_mm_ok || (!eff_signed && eff_w == 8u)) &&
                 outer_supported_for_rle(c.outer_codec) &&
-                c.uncompressed_bytes >= sizeof(TzdbInnerRleHeader)) {
+                rle_inner_avail >= sizeof(TzdbInnerRleHeader)) {
                 const uint32_t body_bytes =
-                    c.uncompressed_bytes - static_cast<uint32_t>(sizeof(TzdbInnerRleHeader));
+                    rle_inner_avail - static_cast<uint32_t>(sizeof(TzdbInnerRleHeader));
                 chunk_max_runs =
                     static_cast<size_t>(body_bytes / (static_cast<uint32_t>(src_width) + 4u)) +
                     static_cast<size_t>(c.row_count / 65535u) + 4u;
                 chunk_rle_bound =
                     Align256(8u + chunk_max_runs * (static_cast<size_t>(eff_w) + 2u) + 4u);
                 chunk_rle_vram = chunk_rle_bound + (chunk_max_runs + 1u) * sizeof(uint32_t);
-                // Keep RLE on GPU across 1B/2B/4B/8B integer & temporal columns whenever it
-                // achieves substantial VRAM reduction (column-level compaction below still
-                // flattens any column whose overall savings fall below 20%).
+                // Keep RLE on GPU across 1B/2B/4B/8B integer & temporal columns (both all-valid
+                // and nullable) whenever it achieves substantial VRAM reduction.
                 const uint64_t rle_max_pct = (eff_w == 8u) ? 70u : 65u;
                 rle_eligible = (eff_w <= 8u) &&
                                (chunk_rle_vram * 100u < chunk_flat_bytes * rle_max_pct);
@@ -860,8 +958,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             uint32_t bp_stride = 0u;
             uint32_t bp_seg_bytes = 0u;
             size_t bp_vram = 0u;
-            if (!any_bitmask_pre && c.validity_mode == TZDB_VAL_ALL_VALID && seg_mm_ok &&
-                c.min_val < c.max_val) {
+            if (seg_mm_ok && c.min_val < c.max_val) {
                 const uint64_t span =
                     static_cast<uint64_t>(c.max_val) - static_cast<uint64_t>(c.min_val);
                 uint32_t bw = 0u;
@@ -887,10 +984,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     if (bp_seg_u64 < (15ULL << 20)) {
                         bp_seg_bytes = static_cast<uint32_t>(bp_seg_u64);
                         bp_vram = Align256(static_cast<size_t>(bp_seg_bytes));
-                        // Keep FOR BitPacking across 1B/2B/4B/8B integer & timestamp columns
-                        // whenever it delivers genuine VRAM savings (e.g. 41-bit timestamps
-                        // ~64% of 8B flat); direct compressed readers (TinyAlu/E3/Sort/Join)
-                        // decode in-register with zero unpack while lazy_flat stays capped.
+                        // Keep FOR BitPacking across 1B/2B/4B/8B integer & temporal columns
+                        // (both all-valid and nullable with independent validity bitmasks)
+                        // whenever it delivers genuine VRAM savings.
                         const uint64_t bp_max_pct = (eff_w == 8u) ? 72u : 65u;
                         bp_eligible =
                             (eff_w <= 8u) && (bp_vram * 100u < chunk_flat_bytes * bp_max_pct);
@@ -903,8 +999,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
 
             if (rle_eligible && (!bp_eligible || chunk_rle_vram <= bp_vram)) {
                 d.encoding = TENZZA_FIXED_SEG_RLE;
-                d.valid_kind = TENZZA_VALID_ALL_VALID;
-                d.seg_has_null = 0u;
+                assign_bitmask(d);
                 d.payload_off =
                     static_cast<uint64_t>(total_rle_reserved); // shifted by rle_payload_base below
                 d.rle_prefix_off = static_cast<uint32_t>(total_rle_max_prefix);
@@ -912,11 +1007,12 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 total_rle_max_prefix += chunk_max_runs + 1u;
                 chunk_to_rle_seg[i] = static_cast<int32_t>(seg_idx);
                 chunk_rle_max_runs[i] = static_cast<uint32_t>(chunk_max_runs);
-                rle_nonnull_rows += static_cast<uint64_t>(c.row_count);
+                if (!chunk_has_bitmask) {
+                    rle_nonnull_rows += static_cast<uint64_t>(c.row_count);
+                }
             } else if (bp_eligible) {
                 d.encoding = TENZZA_FIXED_SEG_BITPACKING;
-                d.valid_kind = TENZZA_VALID_ALL_VALID;
-                d.seg_has_null = 0u;
+                assign_bitmask(d);
                 d.payload_off =
                     static_cast<uint64_t>(total_bp_reserved); // shifted by bp_payload_base below
                 d.payload_bytes = bp_seg_bytes;
@@ -932,22 +1028,10 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 d.payload_off = slot_row_off * static_cast<uint64_t>(eff_w);
                 d.payload_bytes = static_cast<uint32_t>(
                     static_cast<uint64_t>(c.row_count) * static_cast<uint64_t>(eff_w));
-                if (c.validity_mode == TZDB_VAL_BITMASK) {
-                    d.valid_kind = TENZZA_VALID_BITMASK;
-                    d.seg_has_null = 1u;
-                    d.valid_off = (slot_row_off >> 6u) * 8ULL;
-                    d.valid_bytes = tzdb_valid_bitmask_bytes(c.row_count);
-                    any_bitmask = true;
-                    any_seg_has_null = true;
-                } else {
-                    d.valid_kind = TENZZA_VALID_ALL_VALID;
-                    d.seg_has_null = 0u;
-                }
+                assign_bitmask(d);
                 chunk_to_dec[i] = static_cast<int32_t>(dec_items.size());
                 dec_items.push_back(DecItem{i, seg_idx, slot_row_off, 0ULL, 0u, 0u, 0u, 0u, false});
-                slot_row_off += any_bitmask_pre
-                                    ? ((static_cast<uint64_t>(c.row_count) + 255ULL) & ~255ULL)
-                                    : static_cast<uint64_t>(c.row_count);
+                slot_row_off += static_cast<uint64_t>(c.row_count);
             }
         }
         col->h_segs.push_back(d);
@@ -983,7 +1067,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     const size_t alloc_payload =
         std::max<size_t>(256u, flat_payload_bytes + total_bp_reserved + total_rle_reserved);
     const size_t alloc_valid =
-        any_bitmask ? Align256(static_cast<size_t>(slot_row_off >> 6u) * 8u) : 0u;
+        any_bitmask ? Align256(static_cast<size_t>(valid_cursor)) : 0u;
     const size_t alloc_segs =
         Align256(static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc));
     const size_t alloc_rle_prefix =
@@ -1009,7 +1093,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     size_t est_uncomp_total = 0u;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         if (chunks[i].validity_mode != TZDB_VAL_ALL_NULL &&
-            (chunk_to_dec[i] >= 0 || chunk_to_rle_seg[i] >= 0 || chunk_to_const_seg[i] >= 0)) {
+            (chunk_to_dec[i] >= 0 || chunk_to_rle_seg[i] >= 0 ||
+             chunk_to_const_seg[i] >= 0 || chunk_to_valid_only_seg[i] >= 0)) {
             est_uncomp_total += static_cast<size_t>(tzdb_align_up_u64(
                 std::max<uint64_t>(chunks[i].uncompressed_bytes, chunks[i].compressed_bytes),
                 4096u));
@@ -1022,7 +1107,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     if (!slot.valid) return nullptr;
 
     const bool need_wave_stage = !dec_items.empty() && ((eff_w != src_width) || any_bp_seg);
-    bool any_wave_work = !dec_items.empty() || (total_rle_reserved > 0u);
+    bool any_wave_work = !dec_items.empty() || (total_rle_reserved > 0u) || any_valid_only_seg;
     if (!any_wave_work) {
         for (uint32_t i = 0u; i < num_chunks; ++i) {
             if (chunk_to_const_seg[i] >= 0) {
@@ -1069,7 +1154,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 const auto &c = chunks[c1];
                 const bool chunk_active =
                     (chunk_to_dec[c1] >= 0 || chunk_to_rle_seg[c1] >= 0 ||
-                     chunk_to_const_seg[c1] >= 0);
+                     chunk_to_const_seg[c1] >= 0 || chunk_to_valid_only_seg[c1] >= 0);
                 const size_t u = (c.validity_mode == TZDB_VAL_ALL_NULL)
                                      ? 0u
                                      : static_cast<size_t>(
@@ -1249,6 +1334,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         }
 
         FixedEvictStoreBuf d_post_jobs[kFixedPipeRingSlots];
+        std::vector<TzdbValidCopyJob> h_valid_jobs_slot[kFixedPipeRingSlots];
         std::vector<TzdbForBpEncodeJob> h_bp_jobs_slot[kFixedPipeRingSlots];
         std::vector<TzdbNarrowFlatJob> h_flat_jobs_slot[kFixedPipeRingSlots];
 
@@ -1259,17 +1345,10 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         bool slot_h2d_recorded[kFixedPipeRingSlots] = {false, false, false};
         bool any_async_fixed = false;
 
-        auto launch_wave_post_encode = [&](int s_slot, uint32_t total_bp_groups,
-                                           uint32_t total_flat_tiles) -> bool {
-            const auto &bp_jobs = h_bp_jobs_slot[s_slot];
-            const auto &flat_jobs = h_flat_jobs_slot[s_slot];
-            if (bp_jobs.empty() && flat_jobs.empty()) return true;
-            const size_t bp_bytes =
-                Align256(bp_jobs.size() * sizeof(TzdbForBpEncodeJob));
-            const size_t flat_bytes =
-                Align256(flat_jobs.size() * sizeof(TzdbNarrowFlatJob));
-            const size_t need_pj = std::max<size_t>(256u, bp_bytes + flat_bytes);
-            if (need_pj > d_post_jobs[s_slot].cap) {
+        auto ensure_post_jobs_slot = [&](int s_slot, size_t need_pj) -> bool {
+            if (need_pj == 0u) return true;
+            const size_t alloc_pj = std::max<size_t>(256u, need_pj);
+            if (alloc_pj > d_post_jobs[s_slot].cap) {
                 if (d_post_jobs[s_slot].ptr) {
                     if (hipStreamSynchronize(slot.stream) != hipSuccess) {
                         (void)hipGetLastError();
@@ -1277,10 +1356,20 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     }
                     for (int k = 0; k < kFixedPipeRingSlots; ++k) slot_compute_pending[k] = false;
                 }
-                if (!d_post_jobs[s_slot].Alloc(need_pj, nullptr)) return false;
+                if (!d_post_jobs[s_slot].Alloc(alloc_pj, nullptr)) return false;
             }
+            return true;
+        };
+
+        auto launch_wave_post_encode = [&](int s_slot, size_t bp_off, size_t flat_off,
+                                           uint32_t total_bp_groups,
+                                           uint32_t total_flat_tiles) -> bool {
+            const auto &bp_jobs = h_bp_jobs_slot[s_slot];
+            const auto &flat_jobs = h_flat_jobs_slot[s_slot];
+            if (bp_jobs.empty() && flat_jobs.empty()) return true;
             if (!bp_jobs.empty()) {
-                auto *d_bp = reinterpret_cast<TzdbForBpEncodeJob *>(d_post_jobs[s_slot].ptr);
+                auto *d_bp =
+                    reinterpret_cast<TzdbForBpEncodeJob *>(d_post_jobs[s_slot].ptr + bp_off);
                 if (hipMemcpyAsync(d_bp, bp_jobs.data(),
                                    bp_jobs.size() * sizeof(TzdbForBpEncodeJob),
                                    hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
@@ -1290,12 +1379,12 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 const uint32_t grid = std::min<uint32_t>(total_bp_groups, 65535u);
                 EncodeForBpBatchKernel<<<grid, 256, 0, slot.stream>>>(
                     d_bp, static_cast<uint32_t>(bp_jobs.size()), total_bp_groups, d_wave_wide,
-                    col->d_payload, src_width, is_signed ? 1u : 0u, eff_w);
+                    col->d_valid_bits, col->d_payload, src_width, is_signed ? 1u : 0u, eff_w);
                 if (hipGetLastError() != hipSuccess) return false;
             }
             if (!flat_jobs.empty()) {
                 auto *d_fl =
-                    reinterpret_cast<TzdbNarrowFlatJob *>(d_post_jobs[s_slot].ptr + bp_bytes);
+                    reinterpret_cast<TzdbNarrowFlatJob *>(d_post_jobs[s_slot].ptr + flat_off);
                 if (hipMemcpyAsync(d_fl, flat_jobs.data(),
                                    flat_jobs.size() * sizeof(TzdbNarrowFlatJob),
                                    hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
@@ -1305,7 +1394,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 const uint32_t grid = std::min<uint32_t>(total_flat_tiles, 65535u);
                 NarrowFlatCopyBatchKernel<<<grid, 256, 0, slot.stream>>>(
                     d_fl, static_cast<uint32_t>(flat_jobs.size()), total_flat_tiles, d_wave_wide,
-                    col->d_payload, src_width, is_signed ? 1u : 0u, eff_w);
+                    col->d_valid_bits, col->d_payload, src_width, is_signed ? 1u : 0u, eff_w);
                 if (hipGetLastError() != hipSuccess) return false;
             }
             return true;
@@ -1403,10 +1492,16 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 const WaveRange &wr = waves[wi];
                 std::vector<::TzdbFixedDecodeChunkDesc> dec_descs;
                 dec_descs.reserve(raw_descs.size());
+                std::vector<uint32_t> dec_seg_indices;
+                dec_seg_indices.reserve(raw_descs.size());
                 h_rle_jobs_slot[s].clear();
                 std::vector<TzdbAsyncOuterChunkReq> rle_outer_reqs;
+                std::vector<uint32_t> rle_seg_indices;
+                std::vector<TzdbAsyncOuterChunkReq> valid_only_outer_reqs;
+                std::vector<uint32_t> valid_only_seg_indices;
                 const uint32_t wave_rle_base = static_cast<uint32_t>(all_rle_finals.size());
 
+                h_valid_jobs_slot[s].clear();
                 h_bp_jobs_slot[s].clear();
                 h_flat_jobs_slot[s].clear();
                 uint64_t wave_dec_row_off = 0ULL;
@@ -1453,27 +1548,46 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         }
                         continue;
                     }
+                    const int32_t vseg = chunk_to_valid_only_seg[gi];
+                    if (vseg >= 0) {
+                        const auto &rc = raw_descs[k];
+                        const FixedCompSegDesc &seg = col->h_segs[static_cast<size_t>(vseg)];
+                        if (rc.src_offset > got_bytes ||
+                            static_cast<size_t>(rc.compressed_bytes) > got_bytes - rc.src_offset ||
+                            rc.uncompressed_bytes < seg.valid_bytes) {
+                            return nullptr;
+                        }
+                        valid_only_outer_reqs.push_back(TzdbAsyncOuterChunkReq{
+                            rc.src_offset, rc.compressed_bytes, rc.uncompressed_bytes,
+                            rc.outer_codec, rc.validity_mode});
+                        valid_only_seg_indices.push_back(static_cast<uint32_t>(vseg));
+                        continue;
+                    }
                     const int32_t rseg = chunk_to_rle_seg[gi];
                     if (rseg >= 0) {
                         const auto &rc = raw_descs[k];
+                        const FixedCompSegDesc &seg = col->h_segs[static_cast<size_t>(rseg)];
+                        const uint32_t rle_vbytes =
+                            (seg.valid_kind == TENZZA_VALID_BITMASK) ? seg.valid_bytes : 0u;
                         if (rc.src_offset > got_bytes ||
                             static_cast<size_t>(rc.compressed_bytes) > got_bytes - rc.src_offset ||
-                            rc.uncompressed_bytes < sizeof(TzdbInnerRleHeader)) {
+                            rc.uncompressed_bytes <
+                                static_cast<uint32_t>(sizeof(TzdbInnerRleHeader)) + rle_vbytes) {
                             return nullptr;
                         }
-                        const FixedCompSegDesc &seg = col->h_segs[static_cast<size_t>(rseg)];
                         TzdbRleGpuJob job{};
                         job.dst_payload_off = seg.payload_off;
                         job.dst_prefix_off = seg.rle_prefix_off;
                         job.max_runs = chunk_rle_max_runs[gi];
                         job.row_count = rc.row_count;
                         job.src_offset = rc.src_offset;
-                        job.src_bytes = rc.uncompressed_bytes;
+                        job.src_bytes = rc.uncompressed_bytes - rle_vbytes;
                         job.use_inner = 1u;
                         h_rle_jobs_slot[s].push_back(job);
                         rle_outer_reqs.push_back(TzdbAsyncOuterChunkReq{
                             rc.src_offset, rc.compressed_bytes, rc.uncompressed_bytes,
                             rc.outer_codec, rc.validity_mode});
+                        rle_seg_indices.push_back(static_cast<uint32_t>(rseg));
                         all_rle_finals.push_back(PendingRleFinal{
                             gi, static_cast<uint32_t>(rseg), chunk_rle_max_runs[gi], rc.row_count});
                         continue;
@@ -1482,19 +1596,22 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     if (di < 0) continue;
                     const DecItem &item = dec_items[static_cast<size_t>(di)];
                     ::TzdbFixedDecodeChunkDesc bd = raw_descs[k];
+                    const FixedCompSegDesc &seg = col->h_segs[item.seg_idx];
+                    const uint8_t seg_has_v = (seg.valid_kind == TENZZA_VALID_BITMASK) ? 1u : 0u;
                     if (need_wave_stage) {
                         bd.dst_row_offset = wave_dec_row_off;
-                        const FixedCompSegDesc &seg = col->h_segs[item.seg_idx];
                         if (item.is_bp) {
                             h_bp_jobs_slot[s].push_back(TzdbForBpEncodeJob{
                                 wave_dec_row_off, seg.payload_off, item.bp_frame_raw,
-                                bd.row_count, item.bp_num_groups, item.bp_group_stride,
-                                item.bp_aux_off, wave_bp_groups, item.bp_bit_width, {0u, 0u, 0u}});
+                                seg.valid_off, bd.row_count, item.bp_num_groups,
+                                item.bp_group_stride, item.bp_aux_off, wave_bp_groups,
+                                item.bp_bit_width, seg_has_v, {0u, 0u}});
                             wave_bp_groups += item.bp_num_groups;
                         } else {
                             const uint32_t tiles = (bd.row_count + 2047u) / 2048u;
                             h_flat_jobs_slot[s].push_back(TzdbNarrowFlatJob{
-                                wave_dec_row_off, seg.payload_off, bd.row_count, wave_flat_tiles});
+                                wave_dec_row_off, seg.payload_off, seg.valid_off, bd.row_count,
+                                wave_flat_tiles, seg_has_v, {0u, 0u, 0u, 0u, 0u, 0u, 0u}});
                             wave_flat_tiles += tiles;
                         }
                         wave_dec_row_off += static_cast<uint64_t>(bd.row_count);
@@ -1502,10 +1619,12 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         bd.dst_row_offset = item.slot_row_off;
                     }
                     dec_descs.push_back(bd);
+                    dec_seg_indices.push_back(item.seg_idx);
                 }
 
                 bool release_wait_h2d = false;
-                if (!dec_descs.empty() || !h_rle_jobs_slot[s].empty()) {
+                if (!dec_descs.empty() || !h_rle_jobs_slot[s].empty() ||
+                    !valid_only_outer_reqs.empty()) {
                     const size_t need_src = std::max<size_t>(256u, Align256(got_bytes));
                     if (need_src > d_src_slot_cap[s]) {
                         if (hipStreamSynchronize(pipe.copy_stream) != hipSuccess ||
@@ -1529,9 +1648,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         need_wave_stage ? wave_wide_bytes : flat_payload_bytes;
 
                     // Unified 4-stage zero-sync async pipeline for ALL outer codecs (NONE, LZ4,
-                    // RANS, LZ4_RANS, Snappy, Zstd) AND RLE chunks:
-                    //   NVMe N+2 || H2D N+1 (copy_stream) || GPU outer-decomp + inner-decode +
-                    //   RLE + FOR-BP/narrow N (slot.stream) || release N-1
+                    // RANS, LZ4_RANS, Snappy, Zstd), RLE, FOR-BP, narrow flat, and bitmasks:
+                    //   NVMe N+2 || H2D N+1 (copy_stream) || GPU outer-decomp + valid-copy +
+                    //   inner-decode + RLE + FOR-BP/narrow N (slot.stream) || release N-1
                     pipe.MarkDirty();
                     if (got_bytes > 0u) {
                         if (hipMemcpyAsync(d_src_use, ring.buf[s], got_bytes,
@@ -1547,8 +1666,10 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
 
                     const uint32_t n_rle = static_cast<uint32_t>(h_rle_jobs_slot[s].size());
                     const uint32_t n_dec = static_cast<uint32_t>(dec_descs.size());
+                    const uint32_t n_val_only = static_cast<uint32_t>(valid_only_outer_reqs.size());
                     std::vector<TzdbAsyncOuterChunkReq> all_outer_reqs;
-                    all_outer_reqs.reserve(static_cast<size_t>(n_rle) + static_cast<size_t>(n_dec));
+                    all_outer_reqs.reserve(static_cast<size_t>(n_rle) + static_cast<size_t>(n_dec) +
+                                           static_cast<size_t>(n_val_only));
                     for (uint32_t j = 0u; j < n_rle; ++j) {
                         all_outer_reqs.push_back(rle_outer_reqs[j]);
                     }
@@ -1557,6 +1678,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         all_outer_reqs.push_back(TzdbAsyncOuterChunkReq{
                             bd.src_offset, bd.compressed_bytes, bd.uncompressed_bytes,
                             bd.outer_codec, bd.validity_mode});
+                    }
+                    for (uint32_t j = 0u; j < n_val_only; ++j) {
+                        all_outer_reqs.push_back(valid_only_outer_reqs[j]);
                     }
 
                     std::vector<uint64_t> inner_offs(all_outer_reqs.size(), 0ULL);
@@ -1586,10 +1710,80 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     }
                     if (orc != TENZZA_CODEC_OK) return nullptr;
 
+                    // Collect exact validity bitmask copy jobs for ALL bitmask segments in this
+                    // wave (RLE, FOR-BP, narrow/uncompressed, and nullable CONST_VAL) and copy
+                    // BEFORE post-encode kernels read col->d_valid_bits.
+                    for (uint32_t j = 0u; j < n_rle; ++j) {
+                        const FixedCompSegDesc &seg = col->h_segs[rle_seg_indices[j]];
+                        if (seg.valid_kind == TENZZA_VALID_BITMASK && seg.valid_bytes > 0u) {
+                            h_valid_jobs_slot[s].push_back(TzdbValidCopyJob{
+                                inner_offs[j] +
+                                    static_cast<uint64_t>(rle_outer_reqs[j].uncompressed_bytes -
+                                                          seg.valid_bytes),
+                                seg.valid_off, seg.valid_bytes, 0u});
+                        }
+                    }
+                    for (uint32_t j = 0u; j < n_dec; ++j) {
+                        const FixedCompSegDesc &seg = col->h_segs[dec_seg_indices[j]];
+                        if (seg.valid_kind == TENZZA_VALID_BITMASK && seg.valid_bytes > 0u) {
+                            h_valid_jobs_slot[s].push_back(TzdbValidCopyJob{
+                                inner_offs[static_cast<size_t>(n_rle) + j] +
+                                    static_cast<uint64_t>(dec_descs[j].uncompressed_bytes -
+                                                          seg.valid_bytes),
+                                seg.valid_off, seg.valid_bytes, 0u});
+                        }
+                    }
+                    for (uint32_t j = 0u; j < n_val_only; ++j) {
+                        const FixedCompSegDesc &seg = col->h_segs[valid_only_seg_indices[j]];
+                        if (seg.valid_kind == TENZZA_VALID_BITMASK && seg.valid_bytes > 0u) {
+                            h_valid_jobs_slot[s].push_back(TzdbValidCopyJob{
+                                inner_offs[static_cast<size_t>(n_rle) + static_cast<size_t>(n_dec) +
+                                           j] +
+                                    static_cast<uint64_t>(
+                                        valid_only_outer_reqs[j].uncompressed_bytes -
+                                        seg.valid_bytes),
+                                seg.valid_off, seg.valid_bytes, 0u});
+                        }
+                    }
+
+                    const size_t vj_bytes =
+                        Align256(h_valid_jobs_slot[s].size() * sizeof(TzdbValidCopyJob));
+                    const size_t bp_bytes =
+                        need_wave_stage
+                            ? Align256(h_bp_jobs_slot[s].size() * sizeof(TzdbForBpEncodeJob))
+                            : 0u;
+                    const size_t flat_bytes =
+                        need_wave_stage
+                            ? Align256(h_flat_jobs_slot[s].size() * sizeof(TzdbNarrowFlatJob))
+                            : 0u;
+                    if (!ensure_post_jobs_slot(s, vj_bytes + bp_bytes + flat_bytes)) {
+                        return nullptr;
+                    }
+
+                    if (!h_valid_jobs_slot[s].empty()) {
+                        if (col->d_valid_bits == nullptr) return nullptr;
+                        auto *d_vj = reinterpret_cast<TzdbValidCopyJob *>(d_post_jobs[s].ptr);
+                        const uint32_t n_vj = static_cast<uint32_t>(h_valid_jobs_slot[s].size());
+                        if (hipMemcpyAsync(d_vj, h_valid_jobs_slot[s].data(),
+                                           static_cast<size_t>(n_vj) * sizeof(TzdbValidCopyJob),
+                                           hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
+                            (void)hipGetLastError();
+                            return nullptr;
+                        }
+                        const uint32_t vgrid = std::min<uint32_t>(n_vj, 4096u);
+                        CopyTzdbValidBitsBatchKernel<<<vgrid, 256, 0, slot.stream>>>(
+                            d_vj, n_vj, d_inner_use, col->d_valid_bits);
+                        if (hipGetLastError() != hipSuccess) return nullptr;
+                    }
+
                     if (n_rle > 0u) {
                         for (uint32_t j = 0u; j < n_rle; ++j) {
+                            const FixedCompSegDesc &seg = col->h_segs[rle_seg_indices[j]];
+                            const uint32_t rle_vbytes =
+                                (seg.valid_kind == TENZZA_VALID_BITMASK) ? seg.valid_bytes : 0u;
                             h_rle_jobs_slot[s][j].src_offset = inner_offs[j];
-                            h_rle_jobs_slot[s][j].src_bytes = rle_outer_reqs[j].uncompressed_bytes;
+                            h_rle_jobs_slot[s][j].src_bytes =
+                                rle_outer_reqs[j].uncompressed_bytes - rle_vbytes;
                             h_rle_jobs_slot[s][j].use_inner = 1u;
                         }
                         const size_t jobs_bytes =
@@ -1630,13 +1824,15 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                                 (bd.validity_mode == TZDB_VAL_ALL_NULL) ? 0u : bd.uncompressed_bytes;
                         }
                         bool did_sync = false;
+                        // Validity bitmasks are copied independently via CopyTzdbValidBitsBatchKernel
+                        // into seg.valid_off; decode values only into dec_dst_ptr.
                         const int32_t dec_rc = TzdbFixedAsyncEnqueueWave(
                             sess_guard.sess, s, dec_descs.data(), n_dec, d_inner_use, nullptr,
-                            inner_bytes, dec_dst_ptr, dec_dst_bytes, col->d_valid_bits, alloc_valid,
-                            &did_sync);
+                            inner_bytes, dec_dst_ptr, dec_dst_bytes, nullptr, 0u, &did_sync);
                         if (dec_rc != TENZZA_CODEC_OK) return nullptr;
                         if (need_wave_stage &&
-                            !launch_wave_post_encode(s, wave_bp_groups, wave_flat_tiles)) {
+                            !launch_wave_post_encode(s, vj_bytes, vj_bytes + bp_bytes,
+                                                     wave_bp_groups, wave_flat_tiles)) {
                             return nullptr;
                         }
                         any_async_fixed = true;
@@ -1737,8 +1933,22 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 in_p = decomp_inner.data();
             }
             TzdbInnerRleHeader rh{};
+            const uint32_t rle_vbytes =
+                (seg.valid_kind == TENZZA_VALID_BITMASK) ? seg.valid_bytes : 0u;
+            if (one_desc.uncompressed_bytes <
+                static_cast<uint32_t>(sizeof(rh)) + rle_vbytes) {
+                return nullptr;
+            }
             std::memcpy(&rh, in_p, sizeof(rh));
             const uint32_t vpadded = tzdb_align_up_u32(rh.num_runs * src_width, 4u);
+            const uint64_t rle_need = static_cast<uint64_t>(sizeof(rh)) +
+                                      static_cast<uint64_t>(vpadded) +
+                                      static_cast<uint64_t>(rh.num_runs) * 4ULL;
+            if (rh.num_runs == 0u || rh.elem_bytes != static_cast<uint32_t>(src_width) ||
+                rh.num_rows != pf.row_count ||
+                rle_need > static_cast<uint64_t>(one_desc.uncompressed_bytes - rle_vbytes)) {
+                return nullptr;
+            }
             const uint8_t *rv = in_p + sizeof(rh);
             const uint32_t *rl = reinterpret_cast<const uint32_t *>(rv + vpadded);
 

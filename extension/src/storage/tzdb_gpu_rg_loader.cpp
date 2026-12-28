@@ -1467,9 +1467,9 @@ uint64_t BoundTzdbFixedColGpuBytesUpper(const TzdbFixedDecodeChunkDesc *chunks, 
     if (num_segs == 0ULL) return 0ULL;
 
     uint64_t eff_w = src_w;
-    bool eff_signed = is_signed;
-    if (stream_upload_available && int_i64_safe && !any_bitmask_pre && all_pre_minmax &&
-        pre_min <= pre_max) {
+    const bool eff_signed = is_signed;
+    if (stream_upload_available && int_i64_safe && all_pre_minmax &&
+        pre_min <= pre_max && (is_signed || pre_min >= 0LL)) {
         uint64_t narrow_w = src_w;
         if (pre_min >= -128LL && pre_max <= 127LL) narrow_w = 1ULL;
         else if (pre_min >= -32768LL && pre_max <= 32767LL) narrow_w = 2ULL;
@@ -1478,33 +1478,46 @@ uint64_t BoundTzdbFixedColGpuBytesUpper(const TzdbFixedDecodeChunkDesc *chunks, 
         else narrow_w = 8ULL;
         if (narrow_w < src_w) {
             eff_w = narrow_w;
-            eff_signed = true;
         }
     }
 
     uint64_t slot_row_off = 0ULL;
+    uint64_t valid_cursor = 0ULL;
     uint64_t total_rle_reserved = 0ULL;
     uint64_t total_rle_max_prefix = 0ULL;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const TzdbFixedDecodeChunkDesc &c = chunks[i];
         if (c.row_count == 0u) continue;
         if (c.validity_mode == TZDB_VAL_ALL_NULL) continue;
+        const bool has_bitmask = (c.validity_mode == TZDB_VAL_BITMASK);
+        const uint64_t chunk_vbytes =
+            has_bitmask ? SatMulU64((static_cast<uint64_t>(c.row_count) + 63ULL) >> 6u, 8ULL)
+                        : 0ULL;
         const bool seg_mm_ok = (int_i64_safe && c.has_minmax != 0u && c.min_val <= c.max_val);
         if (c.validity_mode == TZDB_VAL_ALL_VALID &&
             (c.inner_codec == TZDB_INNER_CONSTANT ||
              (stream_upload_available && seg_mm_ok && c.min_val == c.max_val))) {
             continue;
         }
+        if (has_bitmask) {
+            valid_cursor = SatAddU64(valid_cursor, chunk_vbytes);
+            if (stream_upload_available && seg_mm_ok && c.min_val == c.max_val) {
+                continue;
+            }
+        }
 
         bool rle_guaranteed = false;
         uint64_t chunk_rle_bound = 0ULL;
         uint64_t chunk_max_runs = 0ULL;
-        if (stream_upload_available && c.inner_codec == TZDB_INNER_RLE &&
-            c.validity_mode == TZDB_VAL_ALL_VALID && !is_floating &&
+        const uint64_t rle_avail =
+            (static_cast<uint64_t>(c.uncompressed_bytes) > chunk_vbytes)
+                ? (static_cast<uint64_t>(c.uncompressed_bytes) - chunk_vbytes)
+                : 0ULL;
+        if (stream_upload_available && c.inner_codec == TZDB_INNER_RLE && !is_floating &&
             (seg_mm_ok || (!eff_signed && eff_w == 8ULL)) &&
             (c.outer_codec == TENZZA_CODEC_NONE || c.outer_codec == TENZZA_CODEC_ZSTD) &&
-            static_cast<uint64_t>(c.uncompressed_bytes) >= kRleHdrBytes && eff_w <= 8ULL) {
-            const uint64_t body_bytes = static_cast<uint64_t>(c.uncompressed_bytes) - kRleHdrBytes;
+            rle_avail >= kRleHdrBytes && eff_w <= 8ULL) {
+            const uint64_t body_bytes = rle_avail - kRleHdrBytes;
             chunk_max_runs = SatAddU64(
                 SatAddU64(body_bytes / (src_w + 4ULL), static_cast<uint64_t>(c.row_count) / 65535ULL),
                 4ULL);
@@ -1526,7 +1539,7 @@ uint64_t BoundTzdbFixedColGpuBytesUpper(const TzdbFixedDecodeChunkDesc *chunks, 
             total_rle_max_prefix =
                 SatAddU64(total_rle_max_prefix, SatAddU64(chunk_max_runs, 1ULL));
         } else {
-            const uint64_t step_rows = any_bitmask_pre
+            const uint64_t step_rows = (!stream_upload_available && any_bitmask_pre)
                                            ? SatAlign256U64(static_cast<uint64_t>(c.row_count))
                                            : static_cast<uint64_t>(c.row_count);
             slot_row_off = SatAddU64(slot_row_off, step_rows);
@@ -1541,7 +1554,9 @@ uint64_t BoundTzdbFixedColGpuBytesUpper(const TzdbFixedDecodeChunkDesc *chunks, 
     const uint64_t alloc_payload =
         std::max<uint64_t>(kMinBufBytes, SatAddU64(flat_payload, total_rle_reserved));
     const uint64_t alloc_valid =
-        any_bitmask_pre ? SatAlign256U64(SatMulU64(slot_row_off >> 6u, 8ULL)) : 0ULL;
+        stream_upload_available
+            ? ((valid_cursor > 0ULL) ? SatAlign256U64(valid_cursor) : 0ULL)
+            : (any_bitmask_pre ? SatAlign256U64(SatMulU64(slot_row_off >> 6u, 8ULL)) : 0ULL);
     const uint64_t alloc_segs =
         std::max<uint64_t>(kMinBufBytes,
                            SatAlign256U64(SatMulU64(num_segs, kFixedCompSegDescUpperBytes)));
