@@ -24,8 +24,11 @@ inline bool NeedsDeviceCheck(const Expression &expr) {
         const std::string n = CanonicalFuncName(fn);
         static const char *const checked[] = {
             "error", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "chr", "lpad",
-            "rpad", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "degrees", "radians",
-            "epoch_ms", "date_diff", "datediff", "date_sub", "datesub"};
+            "rpad", "hamming", "jaccard", "damerau_levenshtein", "decode", "from_hex", "from_base64",
+            "unbin", "url_decode", "to_base", "repeat", "log2", "sin", "cos", "tan", "asin", "acos",
+            "atan", "atan2", "degrees", "radians", "acosh", "atanh", "cot", "gamma", "lgamma",
+            "factorial", "gcd", "lcm", "make_date", "make_time", "make_timestamp", "make_timestamp_ns",
+            "make_timestamptz", "strptime", "epoch_ms", "date_diff", "datediff", "date_sub", "datesub"};
         for (const auto *name : checked) if (n == name) return true;
         if ((plan::detail::IsDatePartFuncName(n) || n == "date_trunc" || n == "datetrunc") &&
             (fn.children.empty() || !fn.children[0] ||

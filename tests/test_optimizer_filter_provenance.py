@@ -407,17 +407,18 @@ def test_duckdb_mode_never_applies_native_provenance_rejection(query_id):
 
 
 def test_unconfigured_oracle_stays_outside_database_wide_optimizer_hook():
-    oracle = duckdb.connect(
-        str(SF1_DATABASE),
-        read_only=True,
-        config={
-            "allow_unsigned_extensions": "true",
-            "threads": "4",
-            "memory_limit": "6GB",
-        },
-    )
     target = _connect_q19()
+    oracle = None
     try:
+        oracle = duckdb.connect(
+            str(SF1_DATABASE),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+            },
+        )
         queries = load_tpch_queries(TPCH_EXTENSION_PATH)
         target.execute("SET tenzza_execution_mode='duckdb'")
         target.execute("SET tenzza_required=true")
@@ -427,7 +428,8 @@ def test_unconfigured_oracle_stays_outside_database_wide_optimizer_hook():
         q22_rows = oracle.execute(queries[21].sql).fetchall()
     finally:
         target.close()
-        oracle.close()
+        if oracle is not None:
+            oracle.close()
     assert q16_rows
     assert q22_rows
 

@@ -151,7 +151,7 @@ def test_weighted_integer_average_ssot_invariants():
 
     # Verify Fraction high-precision reference matches live DuckDB 1.3.0 CPU bit-for-bit
     # across double-rounding witnesses, signs, cancellation, large 128-bit sums, and S1 affine AVG.
-    with duckdb.connect(":memory:") as cpu:
+    with duckdb.connect(":memory:", config={"threads": 2}) as cpu:
         cases = [
             # Exact toy repro: 196608 * (2^53 + 1) double-rounds up in naive float(s)/float(c).
             ("9007199254740992", "9007199254740994", 196608, True),

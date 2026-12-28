@@ -87,59 +87,114 @@ def test_resident_scan_aqe_passthrough_and_morsel_override(tmp_path, monkeypatch
         exp_table_filter = cpu.execute(q_table_filtered_rollup).fetchall()
         exp_rowid = cpu.execute(q_rowid_scan).fetchall()
 
-    with tenzza.connect(
-        db,
-        mode="gpu",
-        read_only=True,
-        require_native=True,
-        device=device,
-        cpu_threads=2,
-    ) as gpu:
-        gpu.execute("SET tenzza_profile = true")
-        gpu.execute(f"SET tenzza_disable_specializations = {str(disabled).lower()}")
-        gpu.execute("SELECT sum(hash(id)), sum(hash(grp)), sum(hash(val)) FROM items").fetchall()
-        live = gpu.execute(
-            "SELECT store_live_bytes + scratch_live_bytes FROM tenzza_memory_stats()"
-        ).fetchone()[0]
-        assert live > 0
-        budget_mb = (live + 26 * rows + (1 << 20) - 1) >> 20
-        monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", str(budget_mb))
+    # Run the TENZZA_VRAM_BUDGET_MB-sensitive GPU assertions in a clean subprocess so
+    # store_live_bytes reflects only `items` and is never inflated by prior tests in the
+    # same pytest process.
+    worker = """
+import json
+import os
+import sys
+import tenzza
 
-        # 1. Unfiltered resident scans (with and without post-scan filter) select WholeResident
-        #    via AQE with [OWNER:AQE_RUNTIME], exact parity, and zero evictions.
-        ev_before = tenzza.storage_stats(gpu)["eviction_count"]
-        for sql, expected in (
-            (q_unfiltered_rollup, exp_unfiltered),
-            (q_post_scan_filter_rollup, exp_post_filter),
-        ):
-            assert gpu.execute(sql).fetchall() == expected
-            st = tenzza.status(gpu)
-            prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
-            assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
-            assert tenzza.storage_stats(gpu)["eviction_count"] == ev_before
-            assert _has_resident_passthrough_trigger(prof), prof
+cfg = json.loads(sys.argv[1])
+db = cfg["db"]
+device = cfg["device"]
+disabled = cfg["disabled"]
+rows = cfg["rows"]
 
-        # 2. Explicit tenzza_morsel_rows override disables resident passthrough while preserving parity.
-        gpu.execute("SET tenzza_morsel_rows = 65536")
-        try:
-            assert gpu.execute(q_unfiltered_rollup).fetchall() == exp_unfiltered
-            st = tenzza.status(gpu)
-            prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
-            assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
-            assert not _has_resident_passthrough_trigger(prof), prof
-        finally:
-            gpu.execute("SET tenzza_morsel_rows = 0")
+def _norm_rows(rs):
+    return [[[type(v).__name__, str(v)] for v in r] for r in rs]
 
-        # 3. Pushed table-filter scan and rowid scan never authorize resident passthrough.
-        for sql, expected in (
-            (q_table_filtered_rollup, exp_table_filter),
-            (q_rowid_scan, exp_rowid),
-        ):
-            assert gpu.execute(sql).fetchall() == expected
-            st = tenzza.status(gpu)
-            prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
-            assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
-            assert not _has_resident_passthrough_trigger(prof), prof
+def _has_resident_passthrough_trigger(profile):
+    return any(
+        t.get("from_strategy") == "StreamingRowGroup"
+        and t.get("to_strategy") == "WholeResident"
+        and "[OWNER:AQE_RUNTIME]" in t.get("reason", "")
+        for t in profile.get("aqe_triggers", [])
+    )
+
+with tenzza.connect(
+    db,
+    mode="gpu",
+    read_only=True,
+    require_native=True,
+    device=device,
+    cpu_threads=2,
+) as gpu:
+    gpu.execute("SET tenzza_profile = true")
+    gpu.execute(f"SET tenzza_disable_specializations = {str(disabled).lower()}")
+    gpu.execute("SELECT sum(hash(id)), sum(hash(grp)), sum(hash(val)) FROM items").fetchall()
+    live = gpu.execute(
+        "SELECT store_live_bytes + scratch_live_bytes FROM tenzza_memory_stats()"
+    ).fetchone()[0]
+    assert live > 0
+    budget_mb = (live + 26 * rows + (1 << 20) - 1) >> 20
+    os.environ["TENZZA_VRAM_BUDGET_MB"] = str(budget_mb)
+
+    # 1. Unfiltered resident scans (with and without post-scan filter) select WholeResident
+    #    via AQE with [OWNER:AQE_RUNTIME], exact parity, and zero evictions.
+    ev_before = tenzza.storage_stats(gpu)["eviction_count"]
+    for sql, expected in cfg["passthrough_cases"]:
+        assert _norm_rows(gpu.execute(sql).fetchall()) == expected
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert tenzza.storage_stats(gpu)["eviction_count"] == ev_before
+        assert _has_resident_passthrough_trigger(prof), prof
+
+    # 2. Explicit tenzza_morsel_rows override disables resident passthrough while preserving parity.
+    gpu.execute("SET tenzza_morsel_rows = 65536")
+    try:
+        sql, expected = cfg["passthrough_cases"][0]
+        assert _norm_rows(gpu.execute(sql).fetchall()) == expected
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert not _has_resident_passthrough_trigger(prof), prof
+    finally:
+        gpu.execute("SET tenzza_morsel_rows = 0")
+
+    # 3. Pushed table-filter scan and rowid scan never authorize resident passthrough.
+    for sql, expected in cfg["no_passthrough_cases"]:
+        assert _norm_rows(gpu.execute(sql).fetchall()) == expected
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert not _has_resident_passthrough_trigger(prof), prof
+"""
+
+    def _norm(rs):
+        return [[[type(v).__name__, str(v)] for v in r] for r in rs]
+
+    sub_env = os.environ.copy()
+    sub_env.pop("TENZZA_VRAM_BUDGET_MB", None)
+    sub_env.pop("TENZZA_GPU_STORE_BUDGET_BYTES", None)
+    sub_env["TENZZA_DISABLE_SPECIALIZATIONS"] = str(int(disabled))
+    payload = {
+        "db": db,
+        "device": device,
+        "disabled": disabled,
+        "rows": rows,
+        "passthrough_cases": [
+            [q_unfiltered_rollup, _norm(exp_unfiltered)],
+            [q_post_scan_filter_rollup, _norm(exp_post_filter)],
+        ],
+        "no_passthrough_cases": [
+            [q_table_filtered_rollup, _norm(exp_table_filter)],
+            [q_rowid_scan, _norm(exp_rowid)],
+        ],
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", worker, json.dumps(payload)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Resident scan AQE subprocess failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="CUDA/HIP partitioned window AQE")

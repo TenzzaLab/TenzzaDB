@@ -538,6 +538,7 @@ def test_sip_resident_rg_pruning_cold_warm_and_ds_parity(tmp_path: Path) -> None
         str(shell_db), mode="gpu", device=device, read_only=True, require_native=True
     )
     try:
+        ev_cold_base = int(_storage_stats_dict(cold_con)["eviction_count"])
         for cold_label in ("cold_4rg_25pct_inner_agg", "multispan_selective_4rg_tail_agg"):
             actual_cold = cold_con.execute(sql_by_label[cold_label]).fetchall()
             _assert_rows_equal(actual_cold, expected[cold_label], f"cold:{cold_label}")
@@ -546,7 +547,7 @@ def test_sip_resident_rg_pruning_cold_warm_and_ds_parity(tmp_path: Path) -> None
             assert hs["selected_engine"] == "tenzza", (cold_label, hs)
             assert int(hs["cpu_fallback_executions"]) == 0, (cold_label, hs)
             assert st1["storage_backend"] == "tzdb", (cold_label, st1)
-            assert int(st1["eviction_count"]) == 0, (cold_label, st1)
+            assert int(st1["eviction_count"]) - ev_cold_base == 0, (cold_label, st1, ev_cold_base)
             assert int(st1["rg_pruned"]) >= 12, (cold_label, st1)
             assert 4 <= int(st1["rg_loaded"]) < NUM_RGS, (cold_label, st1)
     finally:
@@ -557,6 +558,7 @@ def test_sip_resident_rg_pruning_cold_warm_and_ds_parity(tmp_path: Path) -> None
         str(shell_db), mode="gpu", device=device, read_only=True, require_native=True
     )
     try:
+        ev_warm_base = int(_storage_stats_dict(warm_con)["eviction_count"])
         # Warm all 5 probe_events columns into GpuColumnStore (non-metadata grouped scan).
         warm_rows = warm_con.execute(
             """
@@ -570,7 +572,7 @@ def test_sip_resident_rg_pruning_cold_warm_and_ds_parity(tmp_path: Path) -> None
         assert sum(r[1] for r in warm_rows) == TOTAL_ROWS
         st_warm = _storage_stats_dict(warm_con)
         assert int(st_warm["resident_bytes"]) > 0, st_warm
-        assert int(st_warm["eviction_count"]) == 0, st_warm
+        assert int(st_warm["eviction_count"]) - ev_warm_base == 0, (st_warm, ev_warm_base)
 
         for disable_spec in (False, True):
             warm_con.execute(f"SET tenzza_disable_specializations = {str(disable_spec).lower()}")
@@ -583,7 +585,7 @@ def test_sip_resident_rg_pruning_cold_warm_and_ds_parity(tmp_path: Path) -> None
                 assert hs["selected_engine"] == "tenzza", (mode_tag, label, hs)
                 assert int(hs["cpu_fallback_executions"]) == 0, (mode_tag, label, hs)
                 assert after["storage_backend"] == "tzdb", (mode_tag, label, after)
-                assert int(after["eviction_count"]) == 0, (mode_tag, label, after)
+                assert int(after["eviction_count"]) - ev_warm_base == 0, (mode_tag, label, after, ev_warm_base)
                 if not disable_spec and expect_warm_prune:
                     assert int(after["rg_pruned"]) > 0, (mode_tag, label, after)
                     assert int(after["rg_loaded"]) == 0, (

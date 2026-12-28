@@ -542,6 +542,7 @@ def test_nullable_fixed_comp_full_parity_ds0_and_ds1(
             str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True, cpu_threads=2
         )
         try:
+            ev_baseline = int(tenzza.storage_stats(con)["eviction_count"])
             for name, sql in SINGLE_TABLE_PARITY_QUERIES:
                 st0 = tenzza.status(con)
                 got = con.execute(sql).fetchall()
@@ -557,8 +558,8 @@ def test_nullable_fixed_comp_full_parity_ds0_and_ds1(
                 assert sstats["storage_backend"] == "tzdb", (
                     f"[ds={disable_spec}] {name}: expected storage_backend='tzdb', got {sstats}"
                 )
-                assert int(sstats["eviction_count"]) == 0, (
-                    f"[ds={disable_spec}] {name}: unexpected store eviction: {sstats}"
+                assert int(sstats["eviction_count"]) - ev_baseline == 0, (
+                    f"[ds={disable_spec}] {name}: unexpected store eviction: {sstats} (baseline={ev_baseline})"
                 )
 
             for name, sql in JOIN_PARITY_QUERIES:
@@ -573,8 +574,8 @@ def test_nullable_fixed_comp_full_parity_ds0_and_ds1(
                 assert int(st1["cpu_fallback_executions"]) == 0, (
                     f"[ds={disable_spec}] {name}: unexpected CPU fallback: {st1}"
                 )
-                assert int(sstats["eviction_count"]) == 0, (
-                    f"[ds={disable_spec}] {name}: unexpected store eviction: {sstats}"
+                assert int(sstats["eviction_count"]) - ev_baseline == 0, (
+                    f"[ds={disable_spec}] {name}: unexpected store eviction: {sstats} (baseline={ev_baseline})"
                 )
         finally:
             con.close()

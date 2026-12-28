@@ -796,3 +796,102 @@ def test_extreme_timestamp_boundaries_inf_null_invalid_and_try(
             "ext_try_dyn_date_trunc_invalid" + sfx,
             sort_key=True,
         )
+
+
+@pytest.mark.parametrize("disable_spec", [False, True])
+def test_tstz_extract_non_gregorian_calendar_and_near_extremes_parity(
+    tmp_path: Path, disable_spec: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for TIMESTAMPTZ EXTRACT fallback:
+    1. Non-Gregorian Calendar (e.g. buddhist in UTC) must fall back to DuckDB ICU (year=2567, not 2024).
+    2. Near-+/-INT64_MAX finite TIMESTAMPTZ in fixed zones (Etc/GMT-5) must not throw OutOfRangeException,
+       both unmasked and masked in CASE WHEN / WHERE, while masked-out extreme rows keep host_scalar_rows == 0.
+    3. Finite + DST + +/-infinity + NULL TIMESTAMPTZ stay host_scalar_rows == 0 across UTC/Etc/IANA zones.
+    """
+    device = _gpu_device()
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1" if disable_spec else "0")
+    monkeypatch.delenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", raising=False)
+
+    db_path = tmp_path / f"tstz_cal_ext_ds{int(disable_spec)}.db"
+    with duckdb.connect(str(db_path), config={"threads": 2}) as init:
+        init.execute("SET TimeZone = 'UTC'")
+        init.execute("CREATE TABLE tstz_edge (id INTEGER, ts TIMESTAMPTZ)")
+        init.execute(
+            """
+            INSERT INTO tstz_edge VALUES
+              (1, TIMESTAMPTZ '2024-03-10 06:30:00+00'),
+              (2, TIMESTAMPTZ '2024-11-03 05:30:00+00'),
+              (3, TIMESTAMPTZ 'infinity'),
+              (4, TIMESTAMPTZ '-infinity'),
+              (5, NULL),
+              (9, TIMESTAMPTZ '294247-01-10 03:00:00+00'),
+              (10, TIMESTAMPTZ '-290308-12-22 00:00:00+00')
+            """
+        )
+        init.execute("CHECKPOINT")
+
+    def _run_pair(tz: str, cal: str, sql: str, *, require_zero_hsr: bool = False):
+        with duckdb.connect(str(db_path), read_only=True, config={"threads": 2}) as cpu:
+            cpu.execute(f"SET TimeZone = '{tz}'")
+            cpu.execute(f"SET Calendar = '{cal}'")
+            expected = cpu.execute(sql).fetchall()
+        with tenzza.connect(
+            str(db_path), mode="gpu", device=device, read_only=True, require_native=True, cpu_threads=2
+        ) as gpu:
+            gpu.execute(f"SET tenzza_disable_specializations = {str(disable_spec).lower()}")
+            gpu.execute(f"SET TimeZone = '{tz}'")
+            gpu.execute(f"SET Calendar = '{cal}'")
+            actual = gpu.execute(sql).fetchall()
+            st = tenzza.status(gpu)
+            assert actual == expected, (tz, cal, disable_spec, sql, actual, expected)
+            assert st["selected_engine"] == "tenzza", (tz, cal, st)
+            assert int(st["cpu_fallback_executions"]) == 0, (tz, cal, st)
+            if require_zero_hsr:
+                assert not _HOST_ROWS_RE.search(st["support_message"] or ""), (tz, cal, sql, st)
+        return actual
+
+    # 1. P0: Buddhist calendar in UTC must match DuckDB ICU (year 2567, not 2024).
+    buddhist_rows = _run_pair(
+        "UTC",
+        "buddhist",
+        "SELECT id, EXTRACT('year' FROM ts), EXTRACT('month' FROM ts), EXTRACT('day' FROM ts), "
+        "EXTRACT('hour' FROM ts), EXTRACT('epoch' FROM ts) FROM tstz_edge WHERE id <= 5 ORDER BY id",
+    )
+    assert buddhist_rows[1][1] == 2567, buddhist_rows
+
+    # 2. P1: Near-+/-INT64_MAX finite TIMESTAMPTZ in Etc/GMT-5 must not throw (unmasked & CASE WHEN).
+    ext_rows = _run_pair(
+        "Etc/GMT-5",
+        "gregorian",
+        "SELECT id, EXTRACT('year' FROM ts), EXTRACT('hour' FROM ts), EXTRACT('epoch' FROM ts) "
+        "FROM tstz_edge ORDER BY id",
+    )
+    assert ext_rows[5][1] == 294247, ext_rows
+    case_rows = _run_pair(
+        "Etc/GMT-5",
+        "gregorian",
+        "SELECT id, CASE WHEN id < 9 THEN EXTRACT('year' FROM ts) ELSE -1 END "
+        "FROM tstz_edge ORDER BY id",
+    )
+    assert case_rows[5] == (9, -1) and case_rows[6] == (10, -1), case_rows
+
+    # 3. Masked-out near-extreme rows via pushed and non-pushed WHERE must stay 100% GPU with host_scalar_rows == 0.
+    for pred in ("id < 9", "(id % 100) < 9"):
+        _run_pair(
+            "Etc/GMT-5",
+            "gregorian",
+            f"SELECT id, EXTRACT('year' FROM ts), EXTRACT('hour' FROM ts) "
+            f"FROM tstz_edge WHERE {pred} ORDER BY id",
+            require_zero_hsr=True,
+        )
+
+    # 4. Standard finite + DST + +/-infinity + NULL stay host_scalar_rows == 0 across UTC/Etc/IANA zones.
+    for tz in ("UTC", "Etc/GMT+5", "America/New_York", "Asia/Shanghai", "Australia/Sydney"):
+        _run_pair(
+            tz,
+            "gregorian",
+            "SELECT id, EXTRACT('year' FROM ts), EXTRACT('hour' FROM ts), EXTRACT('month' FROM ts), "
+            "EXTRACT('day' FROM ts), EXTRACT('dow' FROM ts), EXTRACT('doy' FROM ts), EXTRACT('epoch' FROM ts) "
+            "FROM tstz_edge WHERE id <= 5 ORDER BY id",
+            require_zero_hsr=True,
+        )

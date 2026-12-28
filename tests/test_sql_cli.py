@@ -706,7 +706,7 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         ),
         (
             "SELECT region_id, amount FROM events WHERE status = 1 ORDER BY amount DESC LIMIT 5",
-            {"sort_v2_topn", "hash_join_semi_bloom", "hash_join_smem_broadcast"},
+            {"sort_v2_topn", "sort_v2_multi_key", "hash_join_semi_bloom", "hash_join_smem_broadcast"},
         ),
         (
             "SELECT amount FROM events WHERE event_id = 42",

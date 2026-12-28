@@ -253,17 +253,55 @@ bool EvalExtractOrTruncFallbackOnGpu(ExecRuntimeState &state, const DeviceTable 
     if (fn.children.size() == 1u && ResolveExtractOp(lname, false, eop)) { earg = fn.children[0].get(); }
     else if ((lname == "date_part" || lname == "extract" || lname == "datepart") && fn.children.size() == 2u) {
         bool un = false; std::string u;
-        if (ExtractConstVarcharValue(*fn.children[0], un, u) && !un && ResolveExtractOp(StringUtil::Lower(u), true, eop)) {
+        if (ExtractConstVarcharValue(*fn.children[0], un, u, &state.exec_ctx.client) && !un &&
+            ResolveExtractOp(StringUtil::Lower(u), true, eop)) {
             earg = fn.children[1].get(); earg_idx = 1u;
         }
     }
     if (earg) {
         const LogicalTypeId cid = earg->return_type.id(), rid = fn.return_type.id();
         const bool src_ok = cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP ||
-                            (cid == LogicalTypeId::TIMESTAMP_TZ && eop == TENZZA_EOP_EXTRACT_EPOCH);
+                            cid == LogicalTypeId::TIMESTAMP_TZ;
         const bool dst_ok = (eop == TENZZA_EOP_EXTRACT_EPOCH) ? (rid == LogicalTypeId::DOUBLE || rid == LogicalTypeId::FLOAT)
                                                               : (rid == LogicalTypeId::BIGINT || rid == LogicalTypeId::INTEGER);
         if (src_ok && dst_ok) {
+            if (cid == LogicalTypeId::TIMESTAMP_TZ && eop != TENZZA_EOP_EXTRACT_EPOCH) {
+                Value cal_val;
+                if (state.exec_ctx.client.TryGetCurrentSetting("Calendar", cal_val) && !cal_val.IsNull()) {
+                    const std::string cal = StringUtil::Lower(cal_val.ToString());
+                    if (!cal.empty() && cal != "gregorian") return false;
+                }
+                std::string zone = "UTC";
+                Value tz_val;
+                if (state.exec_ctx.client.TryGetCurrentSetting("TimeZone", tz_val) && !tz_val.IsNull()) {
+                    const std::string raw = tz_val.ToString();
+                    if (!raw.empty()) zone = raw;
+                }
+                if (zone.find('\0') != std::string::npos) return false;
+                DeviceColumn ch = EvaluateExprOnGpu(state, input, *earg, site, GetChildCompiled(node, earg_idx, *earg));
+                TenzzaDType odt = TENZZA_DTYPE_I64; TryMapLogicalTypeToBridgeDType(fn.return_type, odt);
+                DeviceColumn local_ts;
+                if (dyn_dispatch::RunTzdbZoneEvalOnGpu(state, ch, TENZZA_TZ_TO_LOCAL_TS, zone, LogicalType::TIMESTAMP, local_ts, 0, false)) {
+                    state.RecordKernelLaunch(1ULL);
+                    out_col = EvalUnaryVmOp(state, eop, local_ts, fn.return_type, odt, 0u, static_cast<uint8_t>(local_ts.dtype));
+                    return true;
+                }
+                if (ch.row_count == input.row_count && input.has_filter_bitmask && !input.filter_bitmask.Empty()) {
+                    DeviceBuffer surv_ids; const uint32_t *surv_ptr = nullptr; uint64_t surv = input.row_count;
+                    if (ResolveFilterSurvivingRowsOnGpu(state, input, surv_ids, surv_ptr, surv) && surv < input.row_count) {
+                        if (surv == 0ULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
+                        DeviceColumn cch = GatherColumn(ch, reinterpret_cast<const int32_t *>(surv_ptr), surv, false, state.device_id);
+                        surv_ids.Reset();
+                        if (dyn_dispatch::RunTzdbZoneEvalOnGpu(state, cch, TENZZA_TZ_TO_LOCAL_TS, zone, LogicalType::TIMESTAMP, local_ts, 0, false)) {
+                            state.RecordKernelLaunch(1ULL);
+                            DeviceColumn cres = EvalUnaryVmOp(state, eop, local_ts, fn.return_type, odt, 0u, static_cast<uint8_t>(local_ts.dtype));
+                            out_col = ScatterCompactedColumnToMaskOnGpu(state, cres, input.filter_bitmask, input.row_count);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
             DeviceColumn ch = EvaluateExprOnGpu(state, input, *earg, site, GetChildCompiled(node, earg_idx, *earg));
             TenzzaDType odt = TENZZA_DTYPE_I64; TryMapLogicalTypeToBridgeDType(fn.return_type, odt);
             out_col = EvalUnaryVmOp(state, eop, ch, fn.return_type, odt, 0u, static_cast<uint8_t>(ch.dtype));

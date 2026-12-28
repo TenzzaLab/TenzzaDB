@@ -563,20 +563,49 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
                 }
                 return false;
             }
-            static bool Refine(ExecNode &n, bool under_limit, int depth) {
+            static bool Refine(ExecNode &n, bool under_limit, uint64_t agg_topn_cap,
+                               uint64_t vram_budget, int depth) {
                 if (depth > 48) return false;
-                const bool next_lim =
-                    under_limit ||
-                    ((n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) &&
-                     n.has_limit && n.limit_val >= 0);
+                const uint64_t kUnboundedCap = ~static_cast<uint64_t>(0ULL);
+                const bool is_bounded_lim =
+                    (n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) &&
+                    n.has_limit && n.limit_val >= 0 && n.expressions.empty();
+                const bool next_lim = under_limit || is_bounded_lim;
+                uint64_t next_agg_cap = kUnboundedCap;
+                if (is_bounded_lim && (!n.has_offset || n.offset_val >= 0)) {
+                    const uint64_t lim = static_cast<uint64_t>(n.limit_val);
+                    const uint64_t off =
+                        (n.has_offset && n.offset_val > 0) ? static_cast<uint64_t>(n.offset_val) : 0ULL;
+                    if (lim <= (1ULL << 20) && off <= (1ULL << 20)) {
+                        next_agg_cap = lim + off;
+                    }
+                } else if (n.kind == ExecNodeKind::PROJECTION || n.kind == ExecNodeKind::FILTER) {
+                    next_agg_cap = agg_topn_cap;
+                }
                 bool child_skip = false;
                 for (size_t i = 0u; i < n.children.size(); ++i) {
-                    if (n.children[i] && Refine(*n.children[i], next_lim, depth + 1)) {
+                    if (n.children[i] &&
+                        Refine(*n.children[i], next_lim, next_agg_cap, vram_budget, depth + 1)) {
                         child_skip = true;
                     }
                 }
                 if (n.phys_plan.skip_gpu_over_vram && !child_skip) {
                     bool reduced = (n.kind == ExecNodeKind::ORDER_BY && under_limit);
+                    if (!reduced && n.kind == ExecNodeKind::AGGREGATE &&
+                        agg_topn_cap != kUnboundedCap && !n.has_grouping_sets &&
+                        !n.has_extended_aggs &&
+                        n.phys_plan.aqe_fallback.allow_hash_partition_fallback &&
+                        n.phys_plan.aqe_fallback.allow_morsel_chunking) {
+                        const uint64_t row_bytes = std::max<uint64_t>(
+                            16ULL, static_cast<uint64_t>(n.est_stats.est_row_bytes));
+                        const uint64_t bounded_bytes =
+                            (agg_topn_cap > kUnboundedCap / row_bytes)
+                                ? kUnboundedCap
+                                : (agg_topn_cap * row_bytes);
+                        if (vram_budget == 0ULL || bounded_bytes <= vram_budget) {
+                            reduced = true;
+                        }
+                    }
                     for (size_t i = 0u; !reduced && i < n.children.size(); ++i) {
                         if (n.children[i] && HasSelectiveDescendant(*n.children[i], 0)) {
                             reduced = true;
@@ -589,7 +618,8 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
                 return n.phys_plan.skip_gpu_over_vram || child_skip;
             }
         };
-        if (!PrecheckRefiner::Refine(root, false, 0)) {
+        if (!PrecheckRefiner::Refine(root, false, ~static_cast<uint64_t>(0ULL),
+                                     report.effective_vram_budget_bytes, 0)) {
             root.phys_plan.skip_gpu_over_vram = false;
             report.skip_gpu_over_vram = false;
             report.telemetry.vram_precheck_skipped = false;
