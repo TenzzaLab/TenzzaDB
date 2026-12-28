@@ -379,14 +379,6 @@ inline VmValue vmTime(uint op, VmValue src, uint type) {
     return vmInt(type == 2 ? days : days * 86400000000l);
 }
 
-inline int vmDigits(device const uchar *str, uint count) {
-    int number = 0;
-    for (uint pos = 0; pos < count; ++pos) {
-        if (str[pos] < '0' || str[pos] > '9') return -1;
-        number = number * 10 + str[pos] - '0';
-    }
-    return number;
-}
 // Numeric DATE casts consume a prefix, including an optional BC marker.
 // The special names must consume the entire string except for whitespace.
 inline bool vmCastSpace(uchar ch) { return ch == ' ' || (ch >= 9 && ch <= 13); }
@@ -638,81 +630,7 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
     if (args.target < 8) return vmParseInteger(str, length, args.target);
     if (args.target == 11) return vmParseDatePrefix(str, length);
     if (args.target == 13) return vmParseDecimal(str, length, args);
-    while (length && str[0] <= 32) { ++str; --length; }
-    while (length && str[length - 1] <= 32) --length;
-    if (!length) return VmValue{};
-    if (args.target == 10) {
-        ulong word = 0;
-        if (length > 5) return VmValue{};
-        for (uint pos = 0; pos < length; ++pos) {
-            uchar ch = str[pos];
-            if (ch >= 'A' && ch <= 'Z') ch += 32;
-            word = (word << 8) | ch;
-        }
-        if (word == 't' || word == '1' || word == 0x74727565ul) return vmInt(1);
-        if (word == 'f' || word == '0' || word == 0x66616c7365ul) return vmInt(0);
-        return VmValue{};
-    }
-    if (args.target == 12) {
-        if (length < 10 || str[4] != '-' || str[7] != '-') return VmValue{};
-        int year = vmDigits(str, 4), month = vmDigits(str + 5, 2), day = vmDigits(str + 8, 2);
-        long days = vmDays(year, month, day);
-        VmDate civil = vmCivil(days);
-        if (year < 0 || civil.x != year || civil.y != month || civil.z != day) return VmValue{};
-        if (length == 10) return vmInt(days * 86400000000l);
-        if (length < 19 || (str[10] != ' ' && str[10] != 'T') || str[13] != ':' || str[16] != ':') return VmValue{};
-        int hour = vmDigits(str + 11, 2), minute = vmDigits(str + 14, 2), second = vmDigits(str + 17, 2);
-        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return VmValue{};
-        long micros = (days * 86400 + hour * 3600 + minute * 60 + second) * 1000000;
-        if (length > 19) {
-            if (str[19] != '.' || length < 21 || length > 26) return VmValue{};
-            int fraction = vmDigits(str + 20, length - 20);
-            if (fraction < 0) return VmValue{};
-            micros += fraction * long(vmPower(26 - length).lo);
-        }
-        return vmInt(micros);
-    }
-    bool negative = *str == '-';
-    if (negative || *str == '+') { ++str; --length; }
-    bool decimalPoint = false, seen = false, failed = false;
-    int delta = 0;
-    VmValue result = vmInt(0);
-    for (uint pos = 0; pos < length; ++pos) {
-        uchar digit = str[pos];
-        if (digit == '.' && !decimalPoint) { decimalPoint = true; continue; }
-        if ((digit | 32) == 'e' && seen) {
-            ++pos;
-            bool decrease = pos < length && str[pos] == '-';
-            if (pos < length && (decrease || str[pos] == '+')) ++pos;
-            if (pos >= length || length - pos > 3) return VmValue{};
-            int exponent = vmDigits(str + pos, length - pos);
-            if (exponent < 0) return VmValue{};
-            delta += decrease ? -exponent : exponent;
-            break;
-        }
-        if (digit < '0' || digit > '9') return VmValue{};
-        seen = true;
-        result.bits = i128_mul(result.bits, i128_from_i64(10), failed);
-        if (failed) return VmValue{};
-        result.bits = i128_add(result.bits, i128_from_i64(digit - '0'), failed);
-        if (failed) return VmValue{};
-        if (decimalPoint) --delta;
-    }
-    if (!seen) return VmValue{};
-    if (negative) result.bits = i128_neg(result.bits);
-    if (vmFloat(args.output)) {
-        SoftF64 number = vmDouble(result);
-        if (negative && !vmTruth(result)) number.bits |= 1ul << 63;
-        while (delta > 18 || delta < -18) {
-            SoftF64 factor = f64_from_u64(1000000000000000000ul);
-            number = delta > 0 ? f64_mul(number, factor) : f64_div(number, factor);
-            delta += delta > 0 ? -18 : 18;
-        }
-        result = vmReal(number);
-    } else if (delta < -38) return vmInt(0);
-    else if (delta > 38) return VmValue{};
-    result = vmCast(result, args.output, delta, 0u);
-    return result.error ? VmValue{} : result;
+    return VmValue{};
 }
 
 template<bool ExtTemporal>

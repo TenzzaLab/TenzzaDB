@@ -19,6 +19,7 @@
 #include "common/semantics/soft_f64_i128.hpp"
 #include "common/text_and_format/float_format.hpp"
 #include "common/text_and_format/printf_and_cast_rules.hpp"
+#include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
 #include "tenzza_string_api.h"
 
@@ -183,7 +184,7 @@ struct StrReader {
             pin = std::move(vp);
         }
         if (view.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
-            if (!view.d_dict_codes || !view.d_offs) return false;
+            if (!view.d_dict_codes || (view.dict_cardinality && !view.d_offs)) return false;
             isDict = true;
         } else if (view.storage_kind == TENZZA_STORAGE_FLAT) {
             if (view.row_count > 0 && !view.d_offs) return false;
@@ -1372,6 +1373,94 @@ int32_t evalIntervalTryCast(const TenzzaColumnView &src, TenzzaColumnView &dst) 
     }
     dst.row_count = rows;
     dst.byte_count = rows * (nullTest ? sizeof(uint8_t) : sizeof(TenzzaI128));
+    return TENZZA_EXPR_OK;
+}
+
+// Exact DuckDB 1.3.0 scalar text TRY_CAST for BOOL, FLOAT, DOUBLE, and
+// TIMESTAMP backed by single-source engine/common/ parsers over Metal UMA.
+int32_t evalScalarTextTryCast(const TenzzaColumnView &src, int32_t target, TenzzaColumnView &dst) {
+    const uint64_t rows = src.row_count;
+    int32_t expectedDt = -1;
+    switch (target) {
+    case TENZZA_TRYCAST_F32: expectedDt = TENZZA_DTYPE_F32; break;
+    case TENZZA_TRYCAST_F64: expectedDt = TENZZA_DTYPE_F64; break;
+    case TENZZA_TRYCAST_BOOL: expectedDt = TENZZA_DTYPE_BOOL; break;
+    case TENZZA_TRYCAST_TIMESTAMP: expectedDt = TENZZA_DTYPE_I64; break;
+    default: return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+    if (dst.dtype != expectedDt || dst.storage_kind != TENZZA_STORAGE_FLAT ||
+        (rows && !dst.d_data)) return TENZZA_EXPR_ERR_INVALID_ARG;
+    StrReader reader;
+    bool pending = false;
+    if (!reader.init(src, pending)) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    const auto *filter = reinterpret_cast<const uint64_t *>(src._reserved_m2);
+    if (!::m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    if (rows && dst.d_valid_bits) {
+        std::memset(dst.d_valid_bits, 0, ((rows + 63u) / 64u) * sizeof(uint64_t));
+    }
+    dst.has_nulls = 0u;
+    dst._reserved_m2 = 0ULL;
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint8_t *ptr = nullptr;
+        uint32_t size = 0u;
+        const bool active = bitValid(filter, r);
+        bool invalid = false;
+        const bool present = active && reader.read(r, ptr, size, &invalid);
+        if (invalid) return TENZZA_EXPR_ERR_INVALID_ARG;
+        bool parsed = false;
+        uint64_t bits = 0ULL;
+        if (present && size > 0u && ptr != nullptr) {
+            switch (target) {
+            case TENZZA_TRYCAST_BOOL:
+                parsed = pf::ParseBoolDuckDB(ptr, size, bits);
+                break;
+            case TENZZA_TRYCAST_F32:
+                parsed = pf::ParseFloatDuckDB(ptr, size, true, bits);
+                break;
+            case TENZZA_TRYCAST_F64:
+                parsed = pf::ParseFloatDuckDB(ptr, size, false, bits);
+                break;
+            case TENZZA_TRYCAST_TIMESTAMP: {
+                int64_t tsUs = 0LL;
+                int32_t dummyNs = 0;
+                int32_t special = 0;
+                parsed = time_parse::ParseTimestamp(ptr, size, false, tsUs, dummyNs, special);
+                bits = static_cast<uint64_t>(tsUs);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        switch (target) {
+        case TENZZA_TRYCAST_BOOL:
+            static_cast<uint8_t *>(dst.d_data)[r] =
+                parsed ? static_cast<uint8_t>(bits != 0ULL) : 0u;
+            break;
+        case TENZZA_TRYCAST_F32: {
+            const uint32_t u = parsed ? static_cast<uint32_t>(bits) : 0u;
+            std::memcpy(static_cast<uint8_t *>(dst.d_data) + r * sizeof(uint32_t), &u, sizeof(u));
+            break;
+        }
+        case TENZZA_TRYCAST_F64: {
+            const uint64_t u = parsed ? bits : 0ULL;
+            std::memcpy(static_cast<uint8_t *>(dst.d_data) + r * sizeof(uint64_t), &u, sizeof(u));
+            break;
+        }
+        case TENZZA_TRYCAST_TIMESTAMP:
+            static_cast<int64_t *>(dst.d_data)[r] = parsed ? static_cast<int64_t>(bits) : 0LL;
+            break;
+        default:
+            break;
+        }
+        if (parsed) {
+            if (dst.d_valid_bits) dst.d_valid_bits[r >> 6u] |= 1ULL << (r & 63u);
+        } else {
+            dst.has_nulls = 1u;
+        }
+    }
+    dst.row_count = rows;
+    dst.byte_count = rows * dtypeWidth(dst.dtype);
     return TENZZA_EXPR_OK;
 }
 
