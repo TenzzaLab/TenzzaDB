@@ -117,6 +117,453 @@ inline uint64_t ScalePctU64(uint64_t val, uint64_t pct) {
     return SatAddU64(SatMulU64(val / 100ULL, pct), ((val % 100ULL) * pct) / 100ULL);
 }
 
+#ifdef __APPLE__
+inline uint64_t SatAlignPow2U64(uint64_t x, uint64_t align) {
+    if (x == 0ULL) return 0ULL;
+    const uint64_t mask = align - 1ULL;
+    return (x > std::numeric_limits<uint64_t>::max() - mask)
+               ? std::numeric_limits<uint64_t>::max()
+               : ((x + mask) & ~mask);
+}
+
+// Mirrors engine/metal/metal_memory.mm STORE/QUERY pool rounding, Tier-B idle reuse slack,
+// and 16 KiB Apple Silicon UMA page alignment.
+inline uint64_t SatMetalStoreAllocU64(uint64_t bytes) {
+    if (bytes == 0ULL) return 0ULL;
+    const uint64_t min_cap = SatAlign256U64(bytes);
+    if (min_cap == std::numeric_limits<uint64_t>::max()) return min_cap;
+    return SatAlignPow2U64(SatAddU64(min_cap, SatAddU64(min_cap >> 4u, 4096ULL)), 16384ULL);
+}
+
+inline uint64_t SatMetalQueryAllocU64(uint64_t bytes) {
+    if (bytes == 0ULL) return 0ULL;
+    const uint64_t min_cap = SatAlign256U64(bytes);
+    if (min_cap == std::numeric_limits<uint64_t>::max()) return min_cap;
+    uint64_t rounded = min_cap;
+    if (min_cap <= 4096ULL) {
+        rounded = 4096ULL;
+    } else if (min_cap <= (4ULL << 20)) {
+        rounded = 4096ULL;
+        while (rounded < min_cap) rounded <<= 1u;
+    } else if (min_cap <= (512ULL << 20)) {
+        uint64_t fl = 4ULL << 20;
+        while ((fl << 1u) <= min_cap) fl <<= 1u;
+        rounded = SatAlignPow2U64(min_cap, fl >> 2u);
+    }
+    const uint64_t max_reuse = SatAddU64(min_cap, SatAddU64(min_cap >> 2u, 65536ULL));
+    return SatAlignPow2U64(std::max<uint64_t>(rounded, max_reuse), 16384ULL);
+}
+
+inline uint32_t MetalBitsForCardinalityU64(uint64_t card) {
+    if (card <= 1ULL) return 0u;
+    uint32_t bw = 0u;
+    for (uint64_t v = card - 1ULL; v > 0ULL && bw < 32u; v >>= 1u) ++bw;
+    return bw;
+}
+
+// Mirrors engine/metal/metal_fixed_comp.mm::decodeTzdbLogicalType.
+bool DecodeMetalTzdbFixedSchema(uint8_t logical_type, uint8_t type_width,
+                                uint64_t &width_out, bool &is_float_out) {
+    is_float_out = false;
+    uint64_t expected_w = 0ULL;
+    switch (logical_type) {
+    case TZDB_TYPE_BOOL: case TZDB_TYPE_UINT8: case TZDB_TYPE_INT8:
+        expected_w = 1ULL; break;
+    case TZDB_TYPE_UINT16: case TZDB_TYPE_INT16: case TZDB_TYPE_DECIMAL_16:
+        expected_w = 2ULL; break;
+    case TZDB_TYPE_UINT32: case TZDB_TYPE_INT32: case TZDB_TYPE_DATE: case TZDB_TYPE_DECIMAL_32:
+        expected_w = 4ULL; break;
+    case TZDB_TYPE_FLOAT:
+        expected_w = 4ULL; is_float_out = true; break;
+    case TZDB_TYPE_UINT64: case TZDB_TYPE_INT64: case TZDB_TYPE_TIMESTAMP:
+    case TZDB_TYPE_TIMESTAMP_S: case TZDB_TYPE_TIMESTAMP_MS: case TZDB_TYPE_TIMESTAMP_NS:
+    case TZDB_TYPE_DECIMAL_64:
+        expected_w = 8ULL; break;
+    case TZDB_TYPE_DOUBLE:
+        expected_w = 8ULL; is_float_out = true; break;
+    default: return false;
+    }
+    if (type_width != 0u && static_cast<uint64_t>(type_width) != expected_w) return false;
+    width_out = expected_w;
+    return true;
+}
+
+inline bool IsValidTzdbValidityModeMetal(uint8_t mode) {
+    return mode == TZDB_VAL_ALL_VALID || mode == TZDB_VAL_ALL_NULL || mode == TZDB_VAL_BITMASK;
+}
+
+inline bool IsValidTzdbOuterCodecMetal(uint8_t oc) {
+    return oc <= static_cast<uint8_t>(TENZZA_CODEC_LZ4_RANS);
+}
+
+inline uint64_t MetalChunkWaveRawBytesU64(uint8_t validity_mode, uint8_t outer_codec,
+                                          uint32_t compressed_bytes, uint32_t uncompressed_bytes) {
+    if (validity_mode == TZDB_VAL_ALL_NULL) return 0ULL;
+    return (outer_codec == static_cast<uint8_t>(TENZZA_CODEC_ZSTD))
+               ? static_cast<uint64_t>(std::max<uint32_t>(compressed_bytes, uncompressed_bytes))
+               : static_cast<uint64_t>(compressed_bytes);
+}
+
+inline uint64_t MetalComputeWaveCapU64(uint64_t max_chunk_bytes) {
+    const uint64_t default_wave_cap = 64ULL << 20;
+    const uint64_t aligned = SatAddU64(SatAlignPow2U64(max_chunk_bytes, 65536ULL), 4096ULL);
+    return std::max<uint64_t>(default_wave_cap, aligned);
+}
+
+inline uint64_t MetalChunkMicroBlocksU64(uint64_t ubytes) {
+    if (ubytes == 0ULL) return 0ULL;
+    const uint64_t blk = static_cast<uint64_t>(TZDB_MICROBLOCK_BYTES);
+    return SatAddU64(ubytes, blk - 1ULL) / blk;
+}
+
+inline uint64_t MetalLz4MidUpperU64(uint64_t ubytes, uint64_t blocks) {
+    return SatAddU64(ubytes, SatAddU64(ubytes / 255ULL, SatMulU64(blocks, 48ULL)));
+}
+
+// Conservative peak scratch inside engine/metal/metal_tzdb_codec.mm::tenzza_codec_decompress_batch.
+uint64_t BoundMetalOuterDecodeScratchU64(uint64_t outer_blocks, bool has_lz4_rans,
+                                         uint64_t lz4_rans_mid_bytes) {
+    if (outer_blocks == 0ULL) return 0ULL;
+    const uint64_t b_basic = SatAddU64(
+        SatMetalQueryAllocU64(
+            SatMulU64(outer_blocks, static_cast<uint64_t>(sizeof(TenzzaCodecPageDesc)))),
+        SatMetalQueryAllocU64(SatMulU64(outer_blocks, 4ULL)));
+    if (!has_lz4_rans) return b_basic;
+    const uint64_t b_mid = SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, lz4_rans_mid_bytes));
+    const uint64_t b_r = SatAddU64(SatMetalQueryAllocU64(SatMulU64(outer_blocks, 24ULL)),
+                                   SatMetalQueryAllocU64(SatMulU64(outer_blocks, 4ULL)));
+    return SatAddU64(SatAddU64(b_mid, b_basic), b_r);
+}
+
+// Mirrors the streaming wave grouping loop of metal_fixed_comp.mm and metal_varchar_native.mm.
+template <typename ChunkT, typename RangeFn>
+uint64_t ComputeMetalMaxWaveScratchU64(const ChunkT *chunks, uint32_t num_chunks,
+                                       uint64_t target_wave, RangeFn eval_range) {
+    uint64_t max_wave_scratch = 0ULL;
+    uint32_t rg = 0u;
+    while (rg < num_chunks) {
+        const uint32_t beg = rg;
+        uint64_t est = 0ULL;
+        while (rg < num_chunks) {
+            const uint64_t raw_b = MetalChunkWaveRawBytesU64(
+                chunks[rg].validity_mode, chunks[rg].outer_codec,
+                chunks[rg].compressed_bytes, chunks[rg].uncompressed_bytes);
+            const uint64_t cb = (chunks[rg].validity_mode == TZDB_VAL_ALL_NULL)
+                                    ? 0ULL
+                                    : SatAlignPow2U64(raw_b, 4096ULL);
+            if (rg > beg && SatAddU64(est, cb) > target_wave) break;
+            est = SatAddU64(est, cb);
+            ++rg;
+        }
+        const uint64_t ws = eval_range(beg, rg);
+        if (ws > max_wave_scratch) max_wave_scratch = ws;
+    }
+    return max_wave_scratch;
+}
+
+// Conservative peak GPU footprint for Apple Metal TZDB fixed uploaders
+// (metal_fixed_comp.mm::uploadTzdbFixedStream/Col + metal_tzdb_codec.mm +
+// metal_column_store.mm::installGpuFixedColumn).
+uint64_t BoundTzdbFixedColMetalPeakGpuBytesUpper(const TzdbFixedDecodeChunkDesc *chunks,
+                                                 uint32_t num_chunks, uint8_t logical_type,
+                                                 uint8_t type_width, uint64_t expected_total_rows,
+                                                 bool has_stream, bool has_col) {
+    const uint64_t fail_closed = std::numeric_limits<uint64_t>::max();
+    if (!chunks || num_chunks == 0u || (!has_stream && !has_col)) return fail_closed;
+    uint64_t width = 0ULL;
+    bool is_float = false;
+    if (!DecodeMetalTzdbFixedSchema(logical_type, type_width, width, is_float)) return fail_closed;
+
+    uint64_t total_rows = 0ULL, max_chunk_bytes = 0ULL, all_src_bytes = 0ULL;
+    bool any_null = false;
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        const TzdbFixedDecodeChunkDesc &c = chunks[i];
+        if (!IsValidTzdbValidityModeMetal(c.validity_mode)) return fail_closed;
+        if (c.validity_mode != TZDB_VAL_ALL_VALID) any_null = true;
+        total_rows = SatAddU64(total_rows, static_cast<uint64_t>(c.row_count));
+        if (c.row_count > 0u && c.validity_mode != TZDB_VAL_ALL_NULL) {
+            if (static_cast<uint64_t>(c.elem_bytes) != width ||
+                !IsValidTzdbOuterCodecMetal(c.outer_codec) ||
+                c.inner_codec > static_cast<uint8_t>(TZDB_INNER_DICT_BYTE_SPLIT) ||
+                c.uncompressed_bytes == 0u ||
+                (c.outer_codec == static_cast<uint8_t>(TENZZA_CODEC_NONE) &&
+                 c.compressed_bytes != c.uncompressed_bytes) ||
+                (c.inner_codec == TZDB_INNER_RAW_FIXED &&
+                 static_cast<uint64_t>(c.uncompressed_bytes) <
+                     SatMulU64(static_cast<uint64_t>(c.row_count), width))) {
+                return fail_closed;
+            }
+        }
+        const uint64_t raw_cb = MetalChunkWaveRawBytesU64(
+            c.validity_mode, c.outer_codec, c.compressed_bytes, c.uncompressed_bytes);
+        if (raw_cb > max_chunk_bytes) max_chunk_bytes = raw_cb;
+        if (c.validity_mode != TZDB_VAL_ALL_NULL) {
+            all_src_bytes = SatAddU64(all_src_bytes, static_cast<uint64_t>(c.compressed_bytes));
+        }
+    }
+    if (total_rows == 0ULL && expected_total_rows == 0ULL) return 0ULL;
+    if (total_rows != expected_total_rows ||
+        total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return fail_closed;
+    }
+
+    const uint64_t flat_bytes = SatMulU64(total_rows, width);
+    const uint64_t valid_bytes =
+        any_null ? SatMulU64((SatAddU64(total_rows, 63ULL)) >> 6u, 8ULL) : 0ULL;
+    if (flat_bytes == fail_closed || valid_bytes == fail_closed) return fail_closed;
+
+    // Metal decodes every chunk (including constants/RLE/all-null) into a flat QUERY buffer first;
+    // installGpuFixedColumn allocates either dPacked (+ dBounds) or a second flat STORE copy
+    // (dStoreFlat, always taken for floats and incompressible columns) BEFORE freeing dFlat.
+    const uint64_t d_flat_peak = SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, flat_bytes));
+    const uint64_t d_bits_peak = (valid_bytes > 0ULL) ? SatMetalStoreAllocU64(valid_bytes) : 0ULL;
+    const uint64_t d_store_final_peak =
+        (flat_bytes > 0ULL) ? SatMetalStoreAllocU64(flat_bytes) : 0ULL;
+    const uint64_t d_bounds_peak = (!is_float) ? SatMetalQueryAllocU64(256ULL * 24ULL) : 0ULL;
+
+    auto eval_fixed_range = [&](uint32_t beg, uint32_t end) -> uint64_t {
+        uint64_t inner_total = 16ULL, outer_blocks = 0ULL, lz4_mid = 0ULL;
+        uint64_t tiles = 0ULL, delta_jobs = 0ULL, rle_runs = 0ULL;
+        bool has_lz4_rans = false;
+        for (uint32_t k = beg; k < end; ++k) {
+            const TzdbFixedDecodeChunkDesc &c = chunks[k];
+            const uint64_t u = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                                   ? 0ULL : static_cast<uint64_t>(c.uncompressed_bytes);
+            inner_total = SatAddU64(SatAlignPow2U64(inner_total, 16ULL), u);
+            if (u > 0ULL && c.outer_codec != static_cast<uint8_t>(TENZZA_CODEC_NONE)) {
+                const uint64_t blks = MetalChunkMicroBlocksU64(u);
+                outer_blocks = SatAddU64(outer_blocks, blks);
+                if (c.outer_codec == static_cast<uint8_t>(TENZZA_CODEC_LZ4_RANS)) {
+                    has_lz4_rans = true;
+                    lz4_mid = SatAddU64(lz4_mid, MetalLz4MidUpperU64(u, blks));
+                }
+            }
+            if (c.row_count > 0u) {
+                if (c.validity_mode != TZDB_VAL_ALL_NULL &&
+                    (c.inner_codec == TZDB_INNER_DELTA_FOR_BP ||
+                     c.inner_codec == TZDB_INNER_BYTE_SPLIT)) {
+                    ++delta_jobs;
+                }
+                tiles = SatAddU64(
+                    tiles, SatAddU64(static_cast<uint64_t>(c.row_count), 1023ULL) / 1024ULL);
+                if (c.validity_mode != TZDB_VAL_ALL_NULL && c.inner_codec == TZDB_INNER_RLE) {
+                    const uint64_t max_r = std::min<uint64_t>(
+                        static_cast<uint64_t>(c.row_count), u / (width + 4ULL));
+                    rle_runs = SatAddU64(rle_runs, std::max<uint64_t>(1ULL, max_r));
+                }
+            }
+        }
+        const uint64_t d_inner = SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, inner_total));
+        const uint64_t outer_s = BoundMetalOuterDecodeScratchU64(outer_blocks, has_lz4_rans, lz4_mid);
+        const uint64_t d_jobs = SatMetalQueryAllocU64(SatMulU64(static_cast<uint64_t>(end - beg), 72ULL));
+        const uint64_t d_tiles = (tiles > 0ULL) ? SatMetalQueryAllocU64(SatMulU64(tiles, 16ULL)) : 0ULL;
+        const uint64_t d_delta = (delta_jobs > 0ULL) ? SatMetalQueryAllocU64(SatMulU64(delta_jobs, 4ULL)) : 0ULL;
+        const uint64_t d_rle = (rle_runs > 0ULL) ? SatMetalQueryAllocU64(SatMulU64(rle_runs, 4ULL)) : 0ULL;
+        const uint64_t inner_s = SatAddU64(SatAddU64(d_jobs, d_tiles), SatAddU64(d_delta, d_rle));
+        return SatAddU64(d_inner, std::max<uint64_t>(outer_s, inner_s));
+    };
+
+    uint64_t peak = 0ULL;
+    const uint64_t install_extra = SatAddU64(d_store_final_peak, d_bounds_peak);
+    if (has_stream) {
+        const uint64_t wave_cap = MetalComputeWaveCapU64(max_chunk_bytes);
+        if (wave_cap == fail_closed) return fail_closed;
+        const uint64_t target_wave =
+            (wave_cap >= (8ULL << 20)) ? (wave_cap - (4ULL << 20)) : wave_cap;
+        const uint64_t max_ws =
+            ComputeMetalMaxWaveScratchU64(chunks, num_chunks, target_wave, eval_fixed_range);
+        // waveBuf stays live through installGpuFixedColumn in uploadTzdbFixedStream.
+        const uint64_t base_live =
+            SatAddU64(SatMetalQueryAllocU64(wave_cap), SatAddU64(d_flat_peak, d_bits_peak));
+        peak = std::max<uint64_t>(peak, SatAddU64(base_live, std::max<uint64_t>(max_ws, install_extra)));
+    }
+    if (has_col) {
+        const uint64_t base_live = SatAddU64(d_flat_peak, d_bits_peak);
+        const uint64_t src_copy = (all_src_bytes > 0ULL) ? SatMetalQueryAllocU64(all_src_bytes) : 0ULL;
+        const uint64_t decode_extra = SatAddU64(src_copy, eval_fixed_range(0u, num_chunks));
+        peak = std::max<uint64_t>(peak, SatAddU64(base_live, std::max<uint64_t>(decode_extra, install_extra)));
+    }
+    return peak;
+}
+
+// Conservative peak GPU footprint for Apple Metal TZDB VARCHAR uploaders
+// (metal_varchar_native.mm::uploadTzdbVarcharStream/Col + installDecodedTzdbVarchar +
+// metal_tzdb_codec.mm::tenzza_tzdb_decode_varchar_batch).
+uint64_t BoundTzdbVarcharColMetalPeakGpuBytesUpper(const TzdbVarcharDecodeChunkDesc *chunks,
+                                                   uint32_t num_chunks, uint8_t logical_type,
+                                                   uint64_t expected_total_rows,
+                                                   bool has_stream, bool has_col) {
+    const uint64_t fail_closed = std::numeric_limits<uint64_t>::max();
+    if (!chunks || num_chunks == 0u || logical_type != TZDB_TYPE_VARCHAR ||
+        (!has_stream && !has_col)) {
+        return fail_closed;
+    }
+
+    uint64_t total_rows = 0ULL, max_chunk_bytes = 0ULL, all_src_bytes = 0ULL;
+    uint64_t est_entries_stream = 0ULL, est_bytes_stream = 0ULL;
+    uint64_t est_entries_col = 0ULL, est_bytes_col = 0ULL;
+    uint64_t ld_packed_stream = 16ULL, ld_packed_col = 16ULL;
+
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        const TzdbVarcharDecodeChunkDesc &c = chunks[i];
+        if (!IsValidTzdbValidityModeMetal(c.validity_mode)) return fail_closed;
+        total_rows = SatAddU64(total_rows, static_cast<uint64_t>(c.row_count));
+        if (c.row_count > 0u && c.validity_mode != TZDB_VAL_ALL_NULL) {
+            const bool codec_ok =
+                (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT ||
+                 c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
+                 c.inner_codec == TZDB_INNER_VARCHAR_RAW ||
+                 c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM);
+            const uint64_t raw_min_u = SatAddU64(
+                SatMulU64(SatAddU64(static_cast<uint64_t>(c.row_count), 1ULL), 4ULL),
+                static_cast<uint64_t>(c.total_dict_bytes));
+            if (!codec_ok || !IsValidTzdbOuterCodecMetal(c.outer_codec) ||
+                c.uncompressed_bytes == 0u ||
+                (c.outer_codec == static_cast<uint8_t>(TENZZA_CODEC_NONE) &&
+                 c.compressed_bytes != c.uncompressed_bytes) ||
+                (c.inner_codec == TZDB_INNER_VARCHAR_RAW &&
+                 static_cast<uint64_t>(c.uncompressed_bytes) < raw_min_u)) {
+                return fail_closed;
+            }
+        }
+        const uint64_t raw_cb = MetalChunkWaveRawBytesU64(
+            c.validity_mode, c.outer_codec, c.compressed_bytes, c.uncompressed_bytes);
+        if (raw_cb > max_chunk_bytes) max_chunk_bytes = raw_cb;
+        if (c.validity_mode != TZDB_VAL_ALL_NULL) {
+            all_src_bytes = SatAddU64(all_src_bytes, static_cast<uint64_t>(c.compressed_bytes));
+        }
+
+        // Exact staging capacity rules of metal_varchar_native.mm::uploadTzdbVarcharStream & Col.
+        const uint64_t rows_plus2 = SatAddU64(static_cast<uint64_t>(c.row_count), 2ULL);
+        const uint64_t uncomp_plus64 = SatAddU64(static_cast<uint64_t>(c.uncompressed_bytes), 64ULL);
+        const uint64_t ce_s = (c.dict_entries > 0u) ? static_cast<uint64_t>(c.dict_entries) : rows_plus2;
+        const uint64_t cby_s =
+            (c.total_dict_bytes > 0u) ? static_cast<uint64_t>(c.total_dict_bytes) : uncomp_plus64;
+        const uint64_t ce_c = std::max<uint64_t>(static_cast<uint64_t>(c.dict_entries), rows_plus2);
+        const uint64_t cby_c =
+            std::max<uint64_t>(static_cast<uint64_t>(c.total_dict_bytes), uncomp_plus64);
+        est_entries_stream = SatAddU64(est_entries_stream, ce_s);
+        est_bytes_stream = SatAddU64(est_bytes_stream, cby_s);
+        est_entries_col = SatAddU64(est_entries_col, ce_c);
+        est_bytes_col = SatAddU64(est_bytes_col, cby_c);
+
+        if (c.row_count > 0u && c.validity_mode != TZDB_VAL_ALL_NULL) {
+            const uint64_t n_blks = SatAddU64(static_cast<uint64_t>(c.row_count), 31ULL) >> 5u;
+            const uint32_t bw_s = MetalBitsForCardinalityU64(std::max<uint64_t>(ce_s, 2ULL));
+            const uint32_t bw_c = MetalBitsForCardinalityU64(std::max<uint64_t>(ce_c, 2ULL));
+            if (bw_s > 0u) {
+                const uint64_t nb = SatMulU64(SatMulU64(n_blks, static_cast<uint64_t>(bw_s)), 4ULL);
+                ld_packed_stream = SatAddU64(ld_packed_stream, SatAlignPow2U64(nb, 16ULL));
+            }
+            if (bw_c > 0u) {
+                const uint64_t nb = SatMulU64(SatMulU64(n_blks, static_cast<uint64_t>(bw_c)), 4ULL);
+                ld_packed_col = SatAddU64(ld_packed_col, SatAlignPow2U64(nb, 16ULL));
+            }
+        }
+    }
+    if (total_rows == 0ULL && expected_total_rows == 0ULL) return 0ULL;
+    if (total_rows != expected_total_rows ||
+        total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return fail_closed;
+    }
+
+    // Metal always stages >= 4B/row 32-bit codes (dCodes) live across decode and install.
+    const uint64_t d_codes_peak =
+        SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, SatMulU64(total_rows, 4ULL)));
+    const uint64_t valid_bytes = SatMulU64((SatAddU64(total_rows, 63ULL)) >> 6u, 8ULL);
+    const uint64_t d_valid_store_peak =
+        (valid_bytes > 0ULL) ? SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, valid_bytes)) : 0ULL;
+
+    auto eval_install = [&](uint64_t est_entries, uint64_t est_bytes, uint64_t ld_packed) -> uint64_t {
+        // Branch A: fitGlobal -> DictPacked or NativeFsst (both allocate 4B/row remappedCodes).
+        const uint64_t g_card = std::min<uint64_t>(65536ULL, SatAddU64(est_entries, 1ULL));
+        const uint64_t g_bytes = std::min<uint64_t>(est_bytes, 0x7FFFFFFFULL);
+        const uint32_t code_bw = MetalBitsForCardinalityU64(g_card);
+        const uint64_t packed_b = SatMulU64(
+            SatMulU64(SatAddU64(total_rows, 31ULL) >> 5u, static_cast<uint64_t>(code_bw)), 4ULL);
+        const uint64_t dict_store = SatAddU64(
+            SatAddU64(SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, g_bytes)),
+                      SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, SatMulU64(SatAddU64(g_card, 1ULL), 4ULL)))),
+            SatAddU64(SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, SatMulU64(g_card, 4ULL))),
+                      SatAddU64(d_valid_store_peak, (packed_b > 0ULL) ? SatMetalStoreAllocU64(packed_b) : 0ULL)));
+        // +128 KiB covers extra small STORE buffer page/reuse alignment if FSST wins.
+        const uint64_t branch_a = SatAddU64(d_codes_peak, SatAddU64(dict_store, 131072ULL));
+
+        // Branch B: high-cardinality NativeLocalDict (per-RG bitpacked codes + concatenated dict).
+        const uint64_t branch_b = SatAddU64(
+            SatAddU64(SatMetalStoreAllocU64(ld_packed),
+                      SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, est_bytes))),
+            SatAddU64(
+                SatAddU64(SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, SatMulU64(SatAddU64(est_entries, 1ULL), 4ULL))),
+                          SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, SatMulU64(est_entries, 4ULL)))),
+                SatAddU64(SatMetalStoreAllocU64(std::max<uint64_t>(16ULL, SatMulU64(static_cast<uint64_t>(num_chunks), 64ULL))),
+                          SatMetalStoreAllocU64(16ULL))));
+        return std::max<uint64_t>(branch_a, branch_b);
+    };
+
+    auto eval_varchar_range = [&](uint32_t beg, uint32_t end, bool use_col_est) -> uint64_t {
+        uint64_t inner_total = 16ULL, outer_blocks = 0ULL, lz4_mid = 0ULL, fc_groups = 0ULL;
+        bool has_lz4_rans = false;
+        for (uint32_t k = beg; k < end; ++k) {
+            const TzdbVarcharDecodeChunkDesc &c = chunks[k];
+            const uint64_t u = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                                   ? 0ULL : static_cast<uint64_t>(c.uncompressed_bytes);
+            inner_total = SatAddU64(SatAlignPow2U64(inner_total, 16ULL), u);
+            if (u > 0ULL && c.outer_codec != static_cast<uint8_t>(TENZZA_CODEC_NONE)) {
+                const uint64_t blks = MetalChunkMicroBlocksU64(u);
+                outer_blocks = SatAddU64(outer_blocks, blks);
+                if (c.outer_codec == static_cast<uint8_t>(TENZZA_CODEC_LZ4_RANS)) {
+                    has_lz4_rans = true;
+                    lz4_mid = SatAddU64(lz4_mid, MetalLz4MidUpperU64(u, blks));
+                }
+            }
+            if (c.row_count > 0u && c.validity_mode != TZDB_VAL_ALL_NULL &&
+                (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
+                 c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM)) {
+                const uint64_t rows_plus2 = SatAddU64(static_cast<uint64_t>(c.row_count), 2ULL);
+                const uint64_t ce = use_col_est
+                                        ? std::max<uint64_t>(static_cast<uint64_t>(c.dict_entries), rows_plus2)
+                                        : ((c.dict_entries > 0u) ? static_cast<uint64_t>(c.dict_entries) : rows_plus2);
+                fc_groups = SatAddU64(fc_groups, SatAddU64(ce, 15ULL) / 16ULL);
+            }
+        }
+        const uint64_t d_inner = SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, inner_total));
+        const uint64_t outer_s = BoundMetalOuterDecodeScratchU64(outer_blocks, has_lz4_rans, lz4_mid);
+        const uint64_t d_fc = (fc_groups > 0ULL) ? SatMetalQueryAllocU64(SatMulU64(fc_groups, 64ULL)) : 0ULL;
+        return SatAddU64(d_inner, std::max<uint64_t>(outer_s, d_fc));
+    };
+
+    uint64_t peak = 0ULL;
+    if (has_stream) {
+        const uint64_t wave_cap = MetalComputeWaveCapU64(max_chunk_bytes);
+        if (wave_cap == fail_closed) return fail_closed;
+        const uint64_t staging = SatAddU64(
+            SatAddU64(SatMetalQueryAllocU64(wave_cap),
+                      SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, est_bytes_stream))),
+            SatAddU64(SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, SatMulU64(est_entries_stream, 4ULL))),
+                      d_codes_peak));
+        const uint64_t target_wave =
+            (wave_cap >= (8ULL << 20)) ? (wave_cap - (4ULL << 20)) : wave_cap;
+        const uint64_t max_ws = ComputeMetalMaxWaveScratchU64(
+            chunks, num_chunks, target_wave,
+            [&](uint32_t beg, uint32_t end) { return eval_varchar_range(beg, end, false); });
+        const uint64_t install_extra = eval_install(est_entries_stream, est_bytes_stream, ld_packed_stream);
+        peak = std::max<uint64_t>(peak, SatAddU64(staging, std::max<uint64_t>(max_ws, install_extra)));
+    }
+    if (has_col) {
+        const uint64_t staging = SatAddU64(
+            SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, est_bytes_col)),
+            SatAddU64(SatMetalQueryAllocU64(std::max<uint64_t>(16ULL, SatMulU64(est_entries_col, 4ULL))),
+                      d_codes_peak));
+        const uint64_t src_copy = (all_src_bytes > 0ULL) ? SatMetalQueryAllocU64(all_src_bytes) : 0ULL;
+        const uint64_t decode_extra = SatAddU64(src_copy, eval_varchar_range(0u, num_chunks, true));
+        const uint64_t install_extra = eval_install(est_entries_col, est_bytes_col, ld_packed_col);
+        peak = std::max<uint64_t>(peak, SatAddU64(staging, std::max<uint64_t>(decode_extra, install_extra)));
+    }
+    return peak;
+}
+#endif // __APPLE__
+
 // Mirrors engine/runtime/workspace_policy.hpp::ComputeDynamicPoolLimits cold_upload_headroom.
 uint64_t ComputeColdUploadHeadroomBytesStorage(uint64_t phys_total_vram) {
     if (phys_total_vram == 0ULL) return 512ULL << 20;
@@ -1184,9 +1631,22 @@ uint64_t BoundTzdbVarcharColGpuBytesUpper(const TzdbVarcharDecodeChunkDesc *chun
 
 uint64_t EstimateTzdbFullColGpuBytesStorage(const TzdbTableHandle &tz, uint32_t cidx,
                                             bool is_varchar, bool is_row_id) {
-    if (is_row_id || cidx >= tz.num_cols()) return 0ULL;
+    if (is_row_id) return 0ULL;
+    if (cidx >= tz.num_cols()) {
+#ifdef __APPLE__
+        return std::numeric_limits<uint64_t>::max();
+#else
+        return 0ULL;
+#endif
+    }
     const uint32_t nrgs = tz.rg_count();
-    if (nrgs == 0u) return 0ULL;
+    if (nrgs == 0u) {
+#ifdef __APPLE__
+        return (tz.total_rows() > 0ULL) ? std::numeric_limits<uint64_t>::max() : 0ULL;
+#else
+        return 0ULL;
+#endif
+    }
     const TzdbColSchema &sc = tz.col_schema(cidx);
     const TenzzaColumnStoreAPI *store = NativeEngineBackend::IsFastScanReadyNow()
                                             ? NativeEngineBackend::FastGpuColumnStoreAPI()
@@ -1196,17 +1656,31 @@ uint64_t EstimateTzdbFullColGpuBytesStorage(const TzdbTableHandle &tz, uint32_t 
         for (uint32_t rg = 0u; rg < nrgs; ++rg) {
             tz.FillGpuFixedChunkDesc(cidx, rg, descs[rg]);
         }
+#ifdef __APPLE__
+        const bool has_stream = (!store || store->upload_tzdb_fixed_stream != nullptr);
+        const bool has_col = (!store || (!has_stream && store->upload_tzdb_fixed_col != nullptr));
+        return BoundTzdbFixedColMetalPeakGpuBytesUpper(
+            &descs[0], nrgs, sc.logical_type, sc.type_width, tz.total_rows(), has_stream, has_col);
+#else
         const bool stream_ok = (!store || store->upload_tzdb_fixed_stream != nullptr);
         return BoundTzdbFixedColGpuBytesUpper(
             &descs[0], nrgs, sc.type_width, IsTzdbFixedSigned(sc.logical_type),
             IsTzdbFixedFloating(sc.logical_type), stream_ok);
+#endif
     }
     std::vector<TzdbVarcharDecodeChunkDesc> descs(nrgs);
     for (uint32_t rg = 0u; rg < nrgs; ++rg) {
         tz.FillGpuVarcharChunkDesc(cidx, rg, descs[rg]);
     }
+#ifdef __APPLE__
+    const bool has_stream = (!store || store->upload_tzdb_varchar_stream != nullptr);
+    const bool has_col = (!store || (!has_stream && store->upload_tzdb_varchar_col != nullptr));
+    return BoundTzdbVarcharColMetalPeakGpuBytesUpper(
+        &descs[0], nrgs, sc.logical_type, tz.total_rows(), has_stream, has_col);
+#else
     const bool stream_ok = (!store || store->upload_tzdb_varchar_stream != nullptr);
     return BoundTzdbVarcharColGpuBytesUpper(&descs[0], nrgs, stream_ok);
+#endif
 }
 
 bool ShouldSelectiveFetchColdTzdbColStorage(const TzdbTableHandle &tz, uint32_t cidx,
