@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 """Runtime Architectural Invariants (Slice S-3C: SC-08, GPU Capability Contract,
 Memory-Bounded Policy & Always-On DS=1 Base).
 
@@ -448,7 +449,7 @@ def test_operator_try_over_allowed_masked_host_leaf(
             "try_cast_varchar_to_interval",
             "SELECT id, TRY(CAST(CASE WHEN id <= 4 THEN '1 day' ELSE a END AS INTERVAL)) "
             "FROM t WHERE id <= 8 ORDER BY id",
-            8,
+            0,
         ),
     ]
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Byte regex planning and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
@@ -576,13 +577,18 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             node->kind = ExprOpDispatchKind::SqlTryOperator;
             if (op.children.size() == 1u && op.children[0]) {
                 auto retry = nullable_operands::PlanRetry(*op.children[0], node->nullable_first, node->nullable_cast_spec);
-                if (retry) node->nullable_retry.reset(retry.release());
+                if (retry) {
+                    node->nullable_input = !node->nullable_cast_spec &&
+                        nullable_operands::UseNullableInput(*op.children[0], *retry);
+                    node->nullable_retry.reset(retry.release());
+                }
             }
             node->children.reserve(op.children.size());
             for (size_t i = 0u; i < op.children.size(); ++i) {
                 if (op.children[i]) {
                     node->children.push_back(
-                        CompileExprRecursive(*op.children[i], true, depth + 1, error_out));
+                        CompileExprRecursive(node->nullable_input ? *node->nullable_retry : *op.children[i],
+                                             true, depth + 1, error_out));
                 }
             }
             return node;

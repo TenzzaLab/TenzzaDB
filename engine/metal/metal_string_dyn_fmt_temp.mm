@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
@@ -10,6 +11,7 @@
 #include "metal_varchar_store.hpp"
 #include "common/semantics/datetime_calendar.hpp"
 #include "common/semantics/interval_add.hpp"
+#include "common/semantics/interval_parse.hpp"
 #include "common/semantics/interval_scale.hpp"
 #include "common/try_evaluation.hpp"
 #include "common/text_and_format/temporal_parsing.hpp"
@@ -1331,6 +1333,37 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
 }
 
 } // namespace
+
+// Share the dynamic string reader's store pins, dictionary decoding and
+// indexed-row selection. The expression bridge owns both output buffers.
+int32_t evalIntervalTryCast(const TenzzaColumnView &src, TenzzaColumnView &dst) {
+    const uint64_t rows = src.row_count;
+    if (dst.dtype != TENZZA_DTYPE_I128 || dst.storage_kind != TENZZA_STORAGE_FLAT ||
+        (rows && (!dst.d_data || !dst.d_valid_bits))) return TENZZA_EXPR_ERR_INVALID_ARG;
+    StrReader reader;
+    bool pending = false;
+    if (!reader.init(src, pending)) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    const auto *filter = reinterpret_cast<const uint64_t *>(src._reserved_m2);
+    if (!::m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    if (rows) std::memset(dst.d_valid_bits, 0, ((rows + 63u) / 64u) * sizeof(uint64_t));
+    auto *values = static_cast<TenzzaI128 *>(dst.d_data);
+    dst.has_nulls = 0u;
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint8_t *ptr = nullptr;
+        uint32_t size = 0;
+        if (bitValid(filter, r) && reader.read(r, ptr, size) &&
+            sem::ParseIntervalDuckDB(ptr, size, values[r])) {
+            dst.d_valid_bits[r >> 6u] |= 1ULL << (r & 63u);
+        } else {
+            values[r] = {};
+            dst.has_nulls = 1u;
+        }
+    }
+    dst.row_count = rows;
+    dst.byte_count = rows * sizeof(TenzzaI128);
+    dst._reserved_m2 = 0ULL;
+    return TENZZA_EXPR_OK;
+}
 
 int32_t evalDynamicStringFmtTempOp(const TenzzaColumnView *inputs, uint32_t numInputs, uint8_t mode,
                                    const char *sep, uint32_t sepLen, uint8_t sepIsNull,

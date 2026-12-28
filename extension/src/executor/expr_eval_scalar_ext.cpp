@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
@@ -725,6 +726,20 @@ bool EvalDayMonthPiDecimalRoundOnGpu(ExecRuntimeState &state, const DeviceTable 
     return false;
 }
 
+// DuckDB's interval division uses the same cascading calculation as
+// multiplication with 1 / divisor. Both signs of zero produce SQL NULL.
+DeviceColumn IntervalReciprocalOnGpu(ExecRuntimeState &state, const DeviceColumn &divisor) {
+    fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_F64);
+    b.Col(0u, 0u, TENZZA_DTYPE_F64);
+    b.ConstF64(1u, 0.0);
+    b.ConstF64(2u, 1.0);
+    b.ConstI64(3u, TENZZA_DTYPE_F64, 0LL, TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
+    b.Emit(TENZZA_EOP_EQUAL, 4u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+    b.Emit(TENZZA_EOP_CASE_WHEN, 5u, 4u, 3u, 0u, TENZZA_DTYPE_F64);
+    b.Emit(TENZZA_EOP_DIVIDE, 6u, 2u, 5u, 0u, TENZZA_DTYPE_F64);
+    return RunCompiledProgramOnGpu(state, b.prog, {&divisor}, LogicalType::DOUBLE);
+}
+
 bool ExecDynScalarSpecOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                             const DynScalarOpSpec &sp, ExprLoweringSite site, DeviceColumn &out_col,
                             const CompiledExprNode *cn, bool try_temporal) {
@@ -769,7 +784,8 @@ bool ExecDynScalarSpecOnGpu(ExecRuntimeState &state, const DeviceTable &input, c
         DeviceColumn c = use_1row ? MakeConstantColumnOnGpu(fn.children[a]->Cast<BoundConstantExpression>().value, fn.children[a]->return_type, 1ULL, state.device_id)
                                   : EvaluateExprOnGpu(state, input, *fn.children[a], site);
         const DynArgKind ak = static_cast<DynArgKind>(sp.arg_kinds[a]);
-        if (ak == DYN_ARG_ANY_TO_F64 && c.dtype != TENZZA_DTYPE_F64) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
+        if (ak == DYN_ARG_INTERVAL_DIVISOR) c = IntervalReciprocalOnGpu(state, c);
+        else if (ak == DYN_ARG_ANY_TO_F64 && c.dtype != TENZZA_DTYPE_F64) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
         else if (ak == DYN_ARG_INT_TO_I32_OR_I64 && c.dtype != TENZZA_DTYPE_I32 && c.dtype != TENZZA_DTYPE_I64) c = CastColumnOnGpu(state, c, LogicalType::BIGINT);
         else if ((sp.flags & DYN_FLAG_COERCE_ARGS_I64) && c.dtype != TENZZA_DTYPE_I64) c = CastColumnOnGpu(state, c, LogicalType::BIGINT);
         else if ((sp.flags & DYN_FLAG_COERCE_ARG1_I32) && a == 1u && c.dtype != TENZZA_DTYPE_I32) c = CastColumnOnGpu(state, c, LogicalType::INTEGER);

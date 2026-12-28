@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Pure IR representation for pre-compiled PhysicalExprPlan execution trees
@@ -142,6 +143,7 @@ struct CompiledExprNode {
     // sole compiled input. Zero denotes a fully evaluated interval column.
     uint8_t interval_unit = 0u;
     bool nullable_first = false;
+    bool nullable_input = false;
     uint64_t nullable_cast_spec = 0u;
     std::string canonical_name;
     LogicalType return_type;

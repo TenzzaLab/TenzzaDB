@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval division changes are licensed under LicenseRef-MITNAR-1.0.
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
@@ -979,7 +981,7 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         return (id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ) &&
                id0 == id1;
     }
-    if (name == "*" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+    if ((name == "*" || name == "/") && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
         fn.return_type.id() == LogicalTypeId::INTERVAL) {
         const LogicalType args[] = {fn.children[0]->return_type, fn.children[1]->return_type};
         return dyn_dispatch::LookupDynamicScalarSpecTyped(name.c_str(), fn.return_type, args, 2u) != nullptr;
@@ -1216,6 +1218,17 @@ inline bool IsAllowedMaskedHostFunction(const BoundFunctionExpression &fn,
     return false;
 }
 
+// The text interval parser returns row validity. A strict CAST outside
+// TRY still requires DuckDB's detailed, type-specific parse exception.
+inline bool IsIntervalTextCast(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CAST ||
+        expr.return_type.id() != LogicalTypeId::INTERVAL) return false;
+    const auto &ce = expr.Cast<BoundCastExpression>();
+    std::string collation;
+    return ce.child && ce.child->return_type.id() == LogicalTypeId::VARCHAR &&
+           !HasNonBinaryCollationRecursive(ce.child->return_type, collation);
+}
+
 inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *reason_out,
                                           const ExprCapabilityOptions &opts) {
     if (!CheckCommonHeader(expr, reason_out, opts)) {
@@ -1315,10 +1328,7 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             SetReason(reason_out, "NON_BINARY_COLLATION: " + child_coll);
             return ExprGpuCapability::UNSUPPORTED;
         }
-#ifndef __APPLE__
-        if (ce.try_cast && ce.child->return_type.id() == LogicalTypeId::VARCHAR &&
-            ce.return_type.id() == LogicalTypeId::INTERVAL) return ExprGpuCapability::NATIVE_GPU;
-#endif
+        if (ce.try_cast && IsIntervalTextCast(expr)) return ExprGpuCapability::NATIVE_GPU;
         if (!IsNativeGpuCastPair(ce.child->return_type, ce.return_type)) {
             SetReason(reason_out, "UNSUPPORTED_GPU_CAST: " + ce.child->return_type.ToString() +
                                       " -> " + ce.return_type.ToString());
@@ -1477,6 +1487,7 @@ inline ExprGpuCapability ClassifyExprLeafCapability(
             detail::SetReason(reason_out, "Malformed OPERATOR_TRY");
             return ExprGpuCapability::UNSUPPORTED;
         }
+        if (detail::IsIntervalTextCast(*op.children[0])) return ExprGpuCapability::NATIVE_GPU;
         const ExprGpuCapability child_cap = detail::ClassifyNodeOnly(*op.children[0], nullptr, opts);
         if (child_cap != ExprGpuCapability::UNSUPPORTED) return child_cap;
         return detail::AllSubtreeTypesBridgeSupportedBinary(*op.children[0], opts, reason_out)
@@ -1519,8 +1530,10 @@ inline ExprGpuCapability ClassifyExprGpuCapability(
             return ExprGpuCapability::UNSUPPORTED;
         }
         std::string child_reason;
-        const ExprGpuCapability child_cap =
-            ClassifyExprGpuCapability(*op.children[0], &child_reason, opts);
+        const auto &child = *op.children[0];
+        const auto &input = detail::IsIntervalTextCast(child)
+                                ? *child.Cast<BoundCastExpression>().child : child;
+        const ExprGpuCapability child_cap = ClassifyExprGpuCapability(input, &child_reason, opts);
         if (child_cap == ExprGpuCapability::NATIVE_GPU ||
             child_cap == ExprGpuCapability::ALLOWED_MASKED_HOST) {
             return child_cap;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Temporal TRY routing changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU evaluator for DuckDB 1.3.0 SQL TRY(...) (`BoundOperatorExpression::OPERATOR_TRY`).
 // Specialize null-propagating conversions, evaluate checked expressions with
@@ -155,7 +156,8 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
         return MakeAllNullColumnOnGpu(op.return_type, 0ULL, state.device_id);
     }
 
-    const Expression &child = *op.children[0];
+    const bool nullable_input = compiled_opt && compiled_opt->nullable_input;
+    const Expression &child = nullable_input ? *compiled_opt->nullable_retry : *op.children[0];
     const CompiledExprNode *child_compiled =
         (compiled_opt != nullptr && !compiled_opt->children.empty() && compiled_opt->children[0] &&
          compiled_opt->children[0]->source_expr == &child)
@@ -168,7 +170,7 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
     dyn_dispatch::ScopedAllowMaskedTryHostGuard scope(state, masked_host);
     const bool masked_cast = masked_host && child.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
         plan::ClassifyExprLeafCapability(child, nullptr, opts) == plan::ExprGpuCapability::UNSUPPORTED;
-    const Expression *retry = !masked_host && compiled_opt ? compiled_opt->nullable_retry.get() : nullptr;
+    const Expression *retry = !nullable_input && !masked_host && compiled_opt ? compiled_opt->nullable_retry.get() : nullptr;
     if (retry && compiled_opt->nullable_cast_spec) {
         DeviceColumn source = EvaluateExprOnGpu(state, input, *retry, site);
         const auto target = ResolveColumnType(op.return_type).dtype;
@@ -204,6 +206,7 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
         }
     }
     unique_ptr<Expression> rewritten_ptr = op.Copy();
+    if (nullable_input) rewritten_ptr->Cast<BoundOperatorExpression>().children[0] = child.Copy();
     sql_try_op_detail::RewriteExprRefsToDense(rewritten_ptr, input, col_to_dense);
     const BoundOperatorExpression &rewritten_op = rewritten_ptr->Cast<BoundOperatorExpression>();
 

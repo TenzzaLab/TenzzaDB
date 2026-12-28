@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
 #include "metal_context.hpp"
 #include "../common/try_evaluation.hpp"
+#include "../common/semantics/interval_parse.hpp"
 #include "metal_jit_compiler.hpp"
 #include "tenzza_join_api.h"
 #include "metal_memory.hpp"
@@ -16,6 +18,9 @@
 #include <algorithm>
 #include <cstring>
 
+namespace tenzza::m8 {
+int32_t evalIntervalTryCast(const TenzzaColumnView &, TenzzaColumnView &);
+}
 namespace m8 {
 int tryUmaSmallExpr(const TenzzaExprProgramDesc *, const TenzzaColumnView *, uint32_t, const uint64_t *, TenzzaColumnView *);
 int tryUmaSmallBitmask(const TenzzaExprProgramDesc *, const TenzzaColumnView *, uint32_t, uint64_t, const uint64_t *, const TenzzaJoinBloomFilterHandle *, uint32_t, uint64_t *, uint64_t *);
@@ -605,6 +610,10 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *col
     int32_t width, int32_t scale, TenzzaColumnView *out, int32_t device) {
     if (device || !col || !out || col->dtype != TENZZA_DTYPE_VARCHAR || col->row_count > UINT32_MAX)
         return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (target == tenzza::common::semantics::kIntervalCastKind) {
+        if (width || scale) return TENZZA_EXPR_ERR_INVALID_ARG;
+        return tenzza::m8::evalIntervalTryCast(*col, *out);
+    }
     if (target < 0 || target > 13) return TENZZA_EXPR_ERR_UNSUPPORTED;
     if (target == 13) {
         if (width < 1 || width > 18 || scale < 0 || scale > width || out->dtype < 1 || out->dtype > 3 ||

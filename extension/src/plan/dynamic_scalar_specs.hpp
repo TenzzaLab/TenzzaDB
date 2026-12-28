@@ -1,4 +1,5 @@
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
+// Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 #pragma once
 #include "tenzza_string_api.h"
 #include "duckdb/common/types.hpp"
@@ -37,7 +38,8 @@ enum DynArgKind : uint8_t {
     DYN_ARG_TEMPORAL_FINITE,
     DYN_ARG_ANY_PASSTHROUGH,
     DYN_ARG_INT_TO_I32_OR_I64,
-    DYN_ARG_I64
+    DYN_ARG_I64,
+    DYN_ARG_INTERVAL_DIVISOR
 };
 
 enum DynRetKind : uint8_t {
@@ -131,6 +133,7 @@ static const DynScalarOpSpec kPreKeyDynOps[] = {
     DYN_OP("make_timestamptz", 1, 1, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_TS_TZ, DYN_ARG_INT_ANY, 0, 0, DYN_SUBOP_CONST, 3u, DYN_FLAG_NONE, "temporal.make_tstz_us"),
     DYN_OP("*", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_I64, DYN_ARG_SAME_AS_RET, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.scale_interval"),
     DYN_OP("*", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_SAME_AS_RET, DYN_ARG_F64, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.scale_interval"),
+    DYN_OP("/", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_SAME_AS_RET, DYN_ARG_INTERVAL_DIVISOR, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.divide_interval"),
 };
 
 static const DynScalarOpSpec kPostKeyDynOps[] = {
@@ -369,6 +372,7 @@ inline bool CheckDynScalarArgType(const LogicalType &ct, const LogicalType &rt, 
         return ct.IsIntegral() && id != LogicalTypeId::HUGEINT && id != LogicalTypeId::UHUGEINT;
     case DYN_ARG_I64:
         return id == LogicalTypeId::BIGINT;
+    case DYN_ARG_INTERVAL_DIVISOR:
     case DYN_ARG_F64:
         return id == LogicalTypeId::DOUBLE;
     case DYN_ARG_FLOAT_OR_F64:

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval division changes are licensed under LicenseRef-MITNAR-1.0.
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Original cast lowering from expr_eval_try_op.hpp: Apache-2.0.
 // Interval operand planning and null-consumer changes: LicenseRef-MITNAR-1.0.
 // Lower retry copies only. Ordinary expressions keep strict error reporting.
@@ -77,7 +79,12 @@ inline bool LowerStrictConversions(Expression &expr) {
 inline bool InfallibleWrapper(const BoundFunctionExpression &fn, const std::string &name) {
     if (fn.children.size() != 1u) return false;
     if (plan::detail::IsIntervalExtractUnitFuncName(name)) {
-        return fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP && name != "epoch_ns";
+        const auto src = fn.children[0]->return_type.id();
+        if (src == LogicalTypeId::TIMESTAMP) return name != "epoch_ns";
+        // Component extraction is bounded. Epoch units can overflow when
+        // converting large day or month fields to one fixed-width count.
+        return src == LogicalTypeId::INTERVAL && name != "epoch_ns" && name != "epoch_us" &&
+               name != "epoch_ms" && name != "epoch";
     }
     return fn.function.errors == FunctionErrors::CANNOT_ERROR && !condition_policy::NeedsDeviceCheck(fn);
 }
@@ -127,7 +134,11 @@ inline unique_ptr<Expression> InputNulls(const Expression &expr, vector<unique_p
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         if (fn.function.null_handling != FunctionNullHandling::DEFAULT_NULL_HANDLING) return nullptr;
         const auto name = CanonicalFuncName(fn);
-        if (name != "+" && name != "-" && name != "*" && !plan::detail::IsToIntervalFuncName(name)) {
+        const bool interval_division = name == "/" && fn.children.size() == 2u &&
+            fn.return_type.id() == LogicalTypeId::INTERVAL &&
+            fn.children[1]->return_type.id() == LogicalTypeId::DOUBLE;
+        if (name != "+" && name != "-" && name != "*" && !interval_division &&
+            !plan::detail::IsToIntervalFuncName(name)) {
             if (!InfallibleWrapper(fn, name)) return nullptr;
             nullable_result = true;
         }
@@ -137,6 +148,15 @@ inline unique_ptr<Expression> InputNulls(const Expression &expr, vector<unique_p
             if (!nulls) nulls = std::move(arg_null);
             else nulls = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
                                                               std::move(nulls), std::move(arg_null));
+        }
+        if (interval_division) {
+            // Zero is a normal NULL even under a consumer such as COALESCE.
+            // Errors while producing the denominator retain their own guards.
+            auto zero = make_uniq<BoundComparisonExpression>(ExpressionType::COMPARE_EQUAL,
+                Unary(ExpressionType::OPERATOR_TRY, fn.children[1]->Copy()),
+                make_uniq<BoundConstantExpression>(Value::DOUBLE(0.0)));
+            nulls = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
+                                                          std::move(nulls), std::move(zero));
         }
     }
     if (!nulls) return nullptr;
@@ -266,6 +286,25 @@ inline unique_ptr<Expression> PlanCaseResults(const Expression &child) {
     for (auto &check : selection.case_checks) wrap(check.then_expr);
     wrap(selection.else_expr);
     return retry;
+}
+
+inline bool HasStrictIntervalTextCast(const Expression &expr) {
+    if (plan::detail::IsIntervalTextCast(expr)) return !expr.Cast<BoundCastExpression>().try_cast;
+    if (expr.GetExpressionType() == ExpressionType::OPERATOR_TRY) return false;
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found) found = HasStrictIntervalTextCast(child);
+    });
+    return found;
+}
+
+// Replaying the original operand would invoke a strict, host-only text
+// cast before the parser gets to produce its validity bitmap. Bind the
+// null-preserving tree as the primary program when it replaces that cast.
+inline bool UseNullableInput(const Expression &original, const Expression &retry) {
+    return original.return_type == retry.return_type && HasStrictIntervalTextCast(original) &&
+           !HasStrictIntervalTextCast(retry) &&
+           plan::ClassifyExprGpuCapability(retry) != plan::ExprGpuCapability::UNSUPPORTED;
 }
 
 // Store the alternate tree once. Compiling it recursively here would
