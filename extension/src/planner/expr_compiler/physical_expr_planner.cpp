@@ -445,6 +445,22 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
                                                        SqlTryCompileBudget &budget,
                                                        std::string *error_out);
 
+bool CompiledExprTreeHasAllowedMaskedHost(const CompiledExprNode &node) {
+    if (node.kind == ExprOpDispatchKind::AllowedMaskedHost) {
+        return true;
+    }
+    if (node.kind == ExprOpDispatchKind::SqlTryOperator && node.sql_try_plan &&
+        node.sql_try_plan->allow_masked_host) {
+        return true;
+    }
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i] && CompiledExprTreeHasAllowedMaskedHost(*node.children[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #ifndef __APPLE__
 bool NameInStaticList(const std::string &name, const char *const *list, size_t count) {
     for (size_t i = 0u; i < count; ++i) {
@@ -656,6 +672,56 @@ std::shared_ptr<const LoweredExprProgram> LowerSqlTryVmNullOnErrorProgram(
         return nullptr;
     }
     lowered.program.flags |= ::tenzza::try_evaluation::kExprNullOnError;
+    return std::make_shared<LoweredExprProgram>(std::move(lowered));
+}
+
+// Pre-lowers an eligible fallible CheckedText branch guard into a single E4
+// kExprNullOnError boolean predicate (IS_NULL / IS_TRUE / IS_NOT_TRUE).
+// Non-error rows always yield valid TRUE/FALSE; row overflow/error propagates
+// through the final unary test to SQL NULL so executor separates errors from
+// genuine NULLs without throwing or splitting rows.
+std::shared_ptr<const LoweredExprProgram> LowerCheckedTextGuardVmProgram(
+    const CheckedTextGuardTerm &term) {
+    if (!term.expr || !term.needs_active_rows ||
+        term.expr->return_type.id() == LogicalTypeId::VARCHAR ||
+        term.expr->return_type.id() == LogicalTypeId::SQLNULL) {
+        return nullptr;
+    }
+    if (term.kind != CheckedTextGuardKind::IsNull &&
+        term.expr->return_type.id() != LogicalTypeId::BOOLEAN) {
+        return nullptr;
+    }
+    if (!CanLowerSqlTryVmNullOnError(*term.expr)) {
+        return nullptr;
+    }
+    ExprLoweringOptions opts;
+    opts.site = (term.kind == CheckedTextGuardKind::IsNull) ? ExprLoweringSite::PROJECTION
+                                                            : ExprLoweringSite::WHERE_FILTER;
+    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(*term.expr, opts);
+    if (!lowered.ok || lowered.produces_varchar || lowered.inputs.empty() ||
+        !lowered.string_ops.empty() || lowered.program.num_instructions == 0u ||
+        lowered.program.num_instructions >= TENZZA_EXPR_MAX_INSTRUCTIONS) {
+        return nullptr;
+    }
+    if (term.kind != CheckedTextGuardKind::IsNull &&
+        lowered.program.output_dtype != static_cast<uint8_t>(TENZZA_DTYPE_BOOL)) {
+        return nullptr;
+    }
+    TenzzaExprInstr &ins = lowered.program.instructions[lowered.program.num_instructions];
+    std::memset(&ins, 0, sizeof(ins));
+    ins.opcode = static_cast<uint8_t>(
+        term.kind == CheckedTextGuardKind::IsNull
+            ? TENZZA_EOP_IS_NULL
+            : (term.kind == CheckedTextGuardKind::IsTrue ? TENZZA_EOP_IS_TRUE
+                                                         : TENZZA_EOP_IS_NOT_TRUE));
+    ins.dst_reg = lowered.program.output_reg;
+    ins.src0_reg = lowered.program.output_reg;
+    ins.result_type = static_cast<uint8_t>(TENZZA_DTYPE_BOOL);
+    lowered.program.num_instructions =
+        static_cast<uint16_t>(lowered.program.num_instructions + 1u);
+    lowered.program.output_dtype = static_cast<uint8_t>(TENZZA_DTYPE_BOOL);
+    lowered.program.flags |= ::tenzza::try_evaluation::kExprNullOnError;
+    lowered.recommended_expr_variant = TENZZA_EXPR_VARIANT_E4_MICROTILE;
     return std::make_shared<LoweredExprProgram>(std::move(lowered));
 }
 #endif
@@ -957,6 +1023,49 @@ void CompileSqlTryBodyPlan(const Expression &child_expr,
     plan->error_isolation_mode = (plan->inputs.empty() && !plan->is_volatile)
                                      ? SqlTryErrorIsolationMode::ConstantNullOnError
                                      : SqlTryErrorIsolationMode::BinarySplit;
+#ifndef __APPLE__
+    if (!plan->allow_masked_host && child_cap == plan::ExprGpuCapability::NATIVE_GPU &&
+        primary_ref.return_type == return_type &&
+        primary_ref.return_type.id() != LogicalTypeId::VARCHAR &&
+        budget.alt_depth < kMaxTryAlternateDepth && budget.alt_nodes_left > 0u) {
+        const idx_t synth_tbl =
+            nullable_operands::CheckedTextSynthTableBase() + budget.next_synth_table_offset;
+        size_t work_budget = budget.alt_nodes_left;
+        std::vector<CheckedTextCastSlot> try_slots;
+        unique_ptr<Expression> vm_body = nullable_operands::PlanUnconditionalTryTextExtraction(
+            primary_ref, synth_tbl, work_budget, try_slots);
+        if (vm_body && !try_slots.empty() && vm_body->return_type == return_type) {
+            std::shared_ptr<const LoweredExprProgram> prebound_vm =
+                LowerSqlTryVmNullOnErrorProgram(*vm_body);
+            if (prebound_vm) {
+                SqlTryCompileBudget slot_budget = budget;
+                slot_budget.alt_nodes_left = work_budget;
+                ++slot_budget.next_synth_table_offset;
+                std::string slot_err;
+                bool slots_ok = true;
+                {
+                    ScopedTryAltDepth slot_depth_guard(slot_budget.alt_depth, true);
+                    for (size_t i = 0u; i < try_slots.size(); ++i) {
+                        try_slots[i].compiled_source = CompileExprRecursive(
+                            *try_slots[i].source_expr, false, depth + 1, slot_budget, &slot_err);
+                        if (!try_slots[i].compiled_source ||
+                            CompiledExprTreeHasUnset(*try_slots[i].compiled_source) ||
+                            CompiledExprTreeHasAllowedMaskedHost(*try_slots[i].compiled_source)) {
+                            slots_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (slots_ok) {
+                    budget.alt_nodes_left = slot_budget.alt_nodes_left;
+                    budget.next_synth_table_offset = slot_budget.next_synth_table_offset;
+                    plan->checked_text_casts = std::move(try_slots);
+                    plan->vm_null_on_error_prog = std::move(prebound_vm);
+                }
+            }
+        }
+    }
+#endif
 }
 
 void CompileSqlTryOperator(const BoundOperatorExpression &op,
@@ -1108,6 +1217,10 @@ void CompileSqlTryOperator(const BoundOperatorExpression &op,
                     for (size_t g = 0u; g < slot.guards.size(); ++g) {
                         slot.guards[g].compiled_expr = CompileExprRecursive(
                             *slot.guards[g].expr, false, depth + 1, budget, error_out);
+#ifndef __APPLE__
+                        slot.guards[g].vm_null_on_error_prog =
+                            LowerCheckedTextGuardVmProgram(slot.guards[g]);
+#endif
                     }
                     slot.compiled_source = CompileExprRecursive(
                         *slot.source_expr, false, depth + 1, budget, error_out);
@@ -1901,22 +2014,6 @@ std::shared_ptr<CompiledExprNode> CompilePhysicalExprNode(const Expression &expr
     return node;
 }
 
-static bool CompiledExprTreeHasAllowedMaskedHost(const CompiledExprNode &node) {
-    if (node.kind == ExprOpDispatchKind::AllowedMaskedHost) {
-        return true;
-    }
-    if (node.kind == ExprOpDispatchKind::SqlTryOperator && node.sql_try_plan &&
-        node.sql_try_plan->allow_masked_host) {
-        return true;
-    }
-    for (size_t i = 0u; i < node.children.size(); ++i) {
-        if (node.children[i] && CompiledExprTreeHasAllowedMaskedHost(*node.children[i])) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool SqlTryPlanHasUnset(const CompiledSqlTryPlan &tp) {
     if (tp.exec_mode == SqlTryExecMode::Unset) {
         return true;
@@ -1931,6 +2028,27 @@ static bool SqlTryPlanHasUnset(const CompiledSqlTryPlan &tp) {
     if (tp.exec_mode == SqlTryExecMode::MaskedHostSlab &&
         (!tp.allow_masked_host || !tp.host_op_expr)) {
         return true;
+    }
+    if (tp.exec_mode == SqlTryExecMode::Evaluate &&
+        (tp.vm_null_on_error_prog || !tp.checked_text_casts.empty())) {
+        if (tp.allow_masked_host || !tp.vm_null_on_error_prog || !tp.vm_null_on_error_prog->ok ||
+            (tp.vm_null_on_error_prog->program.flags &
+             ::tenzza::try_evaluation::kExprNullOnError) == 0u ||
+            tp.checked_text_casts.empty() ||
+            tp.checked_text_casts.size() > nullable_operands::kMaxCheckedTextSlots) {
+            return true;
+        }
+        for (size_t i = 0u; i < tp.checked_text_casts.size(); ++i) {
+            const CheckedTextCastSlot &slot = tp.checked_text_casts[i];
+            const bool is_try_varchar =
+                slot.cast_kind == CheckedTextCastKind::TryVarcharTryCast ||
+                slot.cast_kind == CheckedTextCastKind::TryVarcharExtCast;
+            if (!is_try_varchar || !slot.guards.empty() || !slot.source_expr ||
+                !slot.compiled_source || CompiledExprTreeHasUnset(*slot.compiled_source) ||
+                CompiledExprTreeHasAllowedMaskedHost(*slot.compiled_source)) {
+                return true;
+            }
+        }
     }
     if (tp.exec_mode == SqlTryExecMode::CheckedText) {
         if (tp.checked_text_casts.empty() ||
@@ -1951,6 +2069,14 @@ static bool SqlTryPlanHasUnset(const CompiledSqlTryPlan &tp) {
                 if (!slot.guards[g].expr || !slot.guards[g].compiled_expr ||
                     CompiledExprTreeHasUnset(*slot.guards[g].compiled_expr) ||
                     CompiledExprTreeHasAllowedMaskedHost(*slot.guards[g].compiled_expr)) {
+                    return true;
+                }
+                if (slot.guards[g].vm_null_on_error_prog &&
+                    (!slot.guards[g].vm_null_on_error_prog->ok ||
+                     (slot.guards[g].vm_null_on_error_prog->program.flags &
+                      ::tenzza::try_evaluation::kExprNullOnError) == 0u ||
+                     slot.guards[g].vm_null_on_error_prog->program.output_dtype !=
+                         static_cast<uint8_t>(TENZZA_DTYPE_BOOL))) {
                     return true;
                 }
             }

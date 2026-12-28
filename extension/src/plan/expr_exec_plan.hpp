@@ -182,6 +182,8 @@ enum class CheckedTextCastKind : uint8_t {
     StrictVarcharExtCast = 2,
     StrictIntervalText = 3,
     TryIntervalText = 4,
+    TryVarcharTryCast = 5,
+    TryVarcharExtCast = 6,
 };
 
 inline const char *ToString(CheckedTextCastKind kind) {
@@ -196,6 +198,10 @@ inline const char *ToString(CheckedTextCastKind kind) {
         return "StrictIntervalText";
     case CheckedTextCastKind::TryIntervalText:
         return "TryIntervalText";
+    case CheckedTextCastKind::TryVarcharTryCast:
+        return "TryVarcharTryCast";
+    case CheckedTextCastKind::TryVarcharExtCast:
+        return "TryVarcharExtCast";
     }
     return "None";
 }
@@ -213,6 +219,7 @@ struct CheckedTextGuardTerm {
     bool needs_active_rows;
     std::shared_ptr<const Expression> expr;
     std::shared_ptr<CompiledExprNode> compiled_expr;
+    std::shared_ptr<const LoweredExprProgram> vm_null_on_error_prog;
 
     CheckedTextGuardTerm()
         : kind(CheckedTextGuardKind::IsTrue), needs_active_rows(false) {}

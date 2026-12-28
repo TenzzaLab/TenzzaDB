@@ -575,14 +575,60 @@ inline idx_t CheckedTextSynthColBase() {
     return static_cast<idx_t>(0x40000000ULL);
 }
 
+inline CheckedTextCastKind ClassifyVarcharCastTarget(const LogicalType &dst, bool try_cast) {
+    switch (dst.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIMESTAMP:
+        return try_cast ? CheckedTextCastKind::TryVarcharTryCast
+                        : CheckedTextCastKind::StrictVarcharTryCast;
+    case LogicalTypeId::DECIMAL: {
+        const uint8_t w = DecimalType::GetWidth(dst);
+#ifndef __APPLE__
+        const bool ok = (w >= 1u && w <= 38u);
+#else
+        const bool ok = (w >= 1u && w <= 18u);
+#endif
+        if (!ok) return CheckedTextCastKind::None;
+        return try_cast ? CheckedTextCastKind::TryVarcharTryCast
+                        : CheckedTextCastKind::StrictVarcharTryCast;
+    }
+#ifndef __APPLE__
+    case LogicalTypeId::HUGEINT:
+        return try_cast ? CheckedTextCastKind::TryVarcharTryCast
+                        : CheckedTextCastKind::StrictVarcharTryCast;
+#endif
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+        return try_cast ? CheckedTextCastKind::TryVarcharExtCast
+                        : CheckedTextCastKind::StrictVarcharExtCast;
+    case LogicalTypeId::UUID:
+    case LogicalTypeId::BLOB:
+    case LogicalTypeId::UHUGEINT:
+        return try_cast ? CheckedTextCastKind::None : CheckedTextCastKind::StrictVarcharExtCast;
+    default:
+        return CheckedTextCastKind::None;
+    }
+}
+
 // Stamped deterministic native GPU parser kind for strict/throwing VARCHAR casts.
 // Excludes non-binary collations and timezone-dependent targets (TIMESTAMP_TZ /
 // TIME_TZ) whose runtime parser eligibility depends on session TZ / IANA names.
 inline CheckedTextCastKind ClassifyCheckedTextCast(const BoundCastExpression &ce) {
-    if (!ce.child || ce.child->return_type.id() != LogicalTypeId::VARCHAR) {
-        return CheckedTextCastKind::None;
-    }
-    if (ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+    if (!ce.child || ce.child->return_type.id() != LogicalTypeId::VARCHAR ||
+        ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
         return CheckedTextCastKind::None;
     }
     const LogicalType &dst = ce.return_type;
@@ -599,48 +645,25 @@ inline CheckedTextCastKind ClassifyCheckedTextCast(const BoundCastExpression &ce
         return ce.try_cast ? CheckedTextCastKind::TryIntervalText
                            : CheckedTextCastKind::StrictIntervalText;
     }
-    if (ce.try_cast) {
+    return ce.try_cast ? CheckedTextCastKind::None : ClassifyVarcharCastTarget(dst, false);
+}
+
+inline CheckedTextCastKind ClassifyTryTextCast(const BoundCastExpression &ce) {
+    if (!ce.try_cast || !ce.child || ce.child->return_type.id() != LogicalTypeId::VARCHAR ||
+        ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
         return CheckedTextCastKind::None;
     }
-    switch (did) {
-    case LogicalTypeId::TINYINT:
-    case LogicalTypeId::SMALLINT:
-    case LogicalTypeId::INTEGER:
-    case LogicalTypeId::BIGINT:
-    case LogicalTypeId::UTINYINT:
-    case LogicalTypeId::USMALLINT:
-    case LogicalTypeId::UINTEGER:
-    case LogicalTypeId::UBIGINT:
-    case LogicalTypeId::FLOAT:
-    case LogicalTypeId::DOUBLE:
-    case LogicalTypeId::BOOLEAN:
-    case LogicalTypeId::DATE:
-    case LogicalTypeId::TIMESTAMP:
-        return CheckedTextCastKind::StrictVarcharTryCast;
-    case LogicalTypeId::DECIMAL: {
-        const uint8_t w = DecimalType::GetWidth(dst);
-#ifndef __APPLE__
-        if (w >= 1u && w <= 38u) return CheckedTextCastKind::StrictVarcharTryCast;
-#else
-        if (w >= 1u && w <= 18u) return CheckedTextCastKind::StrictVarcharTryCast;
-#endif
+    const LogicalType &dst = ce.return_type;
+    const LogicalTypeId did = dst.id();
+    if (did == LogicalTypeId::VARCHAR || did == LogicalTypeId::INTERVAL) {
         return CheckedTextCastKind::None;
     }
-#ifndef __APPLE__
-    case LogicalTypeId::HUGEINT:
-        return CheckedTextCastKind::StrictVarcharTryCast;
-#endif
-    case LogicalTypeId::TIME:
-    case LogicalTypeId::UUID:
-    case LogicalTypeId::BLOB:
-    case LogicalTypeId::UHUGEINT:
-    case LogicalTypeId::TIMESTAMP_SEC:
-    case LogicalTypeId::TIMESTAMP_MS:
-    case LogicalTypeId::TIMESTAMP_NS:
-        return CheckedTextCastKind::StrictVarcharExtCast;
-    default:
+    std::string coll;
+    if (plan::HasNonBinaryVarcharCollationInType(ce.child->return_type, coll) ||
+        plan::HasNonBinaryVarcharCollationInType(dst, coll)) {
         return CheckedTextCastKind::None;
     }
+    return ClassifyVarcharCastTarget(dst, true);
 }
 
 // Structural check: a checked VARCHAR cast needs CheckedText extraction under
@@ -1154,6 +1177,217 @@ inline unique_ptr<Expression> PlanCheckedTextExtraction(
     }
     budget = work_budget;
     slots_out = std::move(st.slots);
+    return body;
+}
+
+// Structural scan for non-throwing TRY_CAST(VARCHAR -> VM-compatible scalar)
+// leaves in unconditionally evaluated positions (never enters lazy CASE arms,
+// COALESCE tails, or short-circuiting WHEN right-hand conjunction operands).
+inline bool HasUnconditionalTryTextCast(const Expression &expr, bool select_mode) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const auto &ce = expr.Cast<BoundCastExpression>();
+        if (ClassifyTryTextCast(ce) != CheckedTextCastKind::None) {
+            return true;
+        }
+        return ce.child && HasUnconditionalTryTextCast(*ce.child, false);
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (fn.children[i] && HasUnconditionalTryTextCast(*fn.children[i], false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        const auto &cmp = expr.Cast<BoundComparisonExpression>();
+        return (cmp.left && HasUnconditionalTryTextCast(*cmp.left, false)) ||
+               (cmp.right && HasUnconditionalTryTextCast(*cmp.right, false));
+    }
+    if (cls == ExpressionClass::BOUND_BETWEEN) {
+        const auto &bw = expr.Cast<BoundBetweenExpression>();
+        return (bw.input && HasUnconditionalTryTextCast(*bw.input, false)) ||
+               (bw.lower && HasUnconditionalTryTextCast(*bw.lower, false)) ||
+               (bw.upper && HasUnconditionalTryTextCast(*bw.upper, false));
+    }
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        const auto &conj = expr.Cast<BoundConjunctionExpression>();
+        if (conj.children.empty()) return false;
+        if (select_mode) {
+            return conj.children[0] && HasUnconditionalTryTextCast(*conj.children[0], true);
+        }
+        for (size_t i = 0u; i < conj.children.size(); ++i) {
+            if (conj.children[i] && HasUnconditionalTryTextCast(*conj.children[i], false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_CASE) {
+        const auto &ce = expr.Cast<BoundCaseExpression>();
+        return !ce.case_checks.empty() && ce.case_checks[0].when_expr &&
+               HasUnconditionalTryTextCast(*ce.case_checks[0].when_expr, true);
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        const auto &op = expr.Cast<BoundOperatorExpression>();
+        const ExpressionType et = op.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_TRY) return false;
+        if (et == ExpressionType::OPERATOR_COALESCE) {
+            return !op.children.empty() && op.children[0] &&
+                   HasUnconditionalTryTextCast(*op.children[0], false);
+        }
+        if (et == ExpressionType::OPERATOR_IS_NULL ||
+            et == ExpressionType::OPERATOR_IS_NOT_NULL ||
+            et == ExpressionType::OPERATOR_NOT || et == ExpressionType::OPERATOR_NULLIF ||
+            et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) {
+            for (size_t i = 0u; i < op.children.size(); ++i) {
+                if (op.children[i] && HasUnconditionalTryTextCast(*op.children[i], false)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+inline void ExtractUnconditionalTryTextCastsRecursive(unique_ptr<Expression> &expr_ptr,
+                                                      bool select_mode,
+                                                      idx_t synth_table_index,
+                                                      size_t &budget,
+                                                      bool &aborted,
+                                                      std::vector<CheckedTextCastSlot> &slots) {
+    if (!expr_ptr || aborted) return;
+    Expression &expr = *expr_ptr;
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CAST) {
+        auto &ce = expr.Cast<BoundCastExpression>();
+        ExtractUnconditionalTryTextCastsRecursive(ce.child, false, synth_table_index, budget,
+                                                  aborted, slots);
+        if (aborted) return;
+        const CheckedTextCastKind kind = ClassifyTryTextCast(ce);
+        if (kind == CheckedTextCastKind::None || !ce.child) return;
+        if (slots.size() >= kMaxCheckedTextSlots || !CanUseAsCheckedTextSource(*ce.child) ||
+            !ConsumeBudget(budget, 2u)) {
+            aborted = true;
+            return;
+        }
+        CheckedTextCastSlot slot;
+        slot.cast_kind = kind;
+        slot.binding = ColumnBinding(
+            synth_table_index, CheckedTextSynthColBase() + static_cast<idx_t>(slots.size()));
+        slot.target_type = ce.return_type;
+        slot.source_needs_active_rows = condition_policy::NeedsActiveRows(*ce.child);
+        slot.source_expr.reset(ce.child.release());
+        const LogicalType ret_type = slot.target_type;
+        const ColumnBinding bind = slot.binding;
+        slots.push_back(std::move(slot));
+        expr_ptr = make_uniq<BoundColumnRefExpression>(ret_type, bind);
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        auto &fn = expr.Cast<BoundFunctionExpression>();
+        for (size_t i = 0u; i < fn.children.size() && !aborted; ++i) {
+            ExtractUnconditionalTryTextCastsRecursive(fn.children[i], false, synth_table_index,
+                                                      budget, aborted, slots);
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        auto &cmp = expr.Cast<BoundComparisonExpression>();
+        ExtractUnconditionalTryTextCastsRecursive(cmp.left, false, synth_table_index, budget,
+                                                  aborted, slots);
+        if (!aborted) {
+            ExtractUnconditionalTryTextCastsRecursive(cmp.right, false, synth_table_index, budget,
+                                                      aborted, slots);
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_BETWEEN) {
+        auto &bw = expr.Cast<BoundBetweenExpression>();
+        ExtractUnconditionalTryTextCastsRecursive(bw.input, false, synth_table_index, budget,
+                                                  aborted, slots);
+        if (!aborted) {
+            ExtractUnconditionalTryTextCastsRecursive(bw.lower, false, synth_table_index, budget,
+                                                      aborted, slots);
+        }
+        if (!aborted) {
+            ExtractUnconditionalTryTextCastsRecursive(bw.upper, false, synth_table_index, budget,
+                                                      aborted, slots);
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        auto &conj = expr.Cast<BoundConjunctionExpression>();
+        if (conj.children.empty()) return;
+        if (select_mode) {
+            ExtractUnconditionalTryTextCastsRecursive(conj.children[0], true, synth_table_index,
+                                                      budget, aborted, slots);
+            return;
+        }
+        for (size_t i = 0u; i < conj.children.size() && !aborted; ++i) {
+            ExtractUnconditionalTryTextCastsRecursive(conj.children[i], false, synth_table_index,
+                                                      budget, aborted, slots);
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_CASE) {
+        auto &ce = expr.Cast<BoundCaseExpression>();
+        if (!ce.case_checks.empty()) {
+            ExtractUnconditionalTryTextCastsRecursive(ce.case_checks[0].when_expr, true,
+                                                      synth_table_index, budget, aborted, slots);
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        auto &op = expr.Cast<BoundOperatorExpression>();
+        const ExpressionType et = op.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_TRY) return;
+        if (et == ExpressionType::OPERATOR_COALESCE) {
+            if (!op.children.empty()) {
+                ExtractUnconditionalTryTextCastsRecursive(op.children[0], false, synth_table_index,
+                                                          budget, aborted, slots);
+            }
+            return;
+        }
+        if (et == ExpressionType::OPERATOR_IS_NULL ||
+            et == ExpressionType::OPERATOR_IS_NOT_NULL ||
+            et == ExpressionType::OPERATOR_NOT || et == ExpressionType::OPERATOR_NULLIF ||
+            et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) {
+            for (size_t i = 0u; i < op.children.size() && !aborted; ++i) {
+                ExtractUnconditionalTryTextCastsRecursive(op.children[i], false, synth_table_index,
+                                                          budget, aborted, slots);
+            }
+        }
+    }
+}
+
+// Extracts unconditionally evaluated TRY_CAST(VARCHAR -> scalar) leaves into
+// synthetic column bindings so an enclosing VM-lowerable SQL TRY body (e.g.
+// TRY_CAST(s AS INTEGER) + 1) can execute with kExprNullOnError in one pass.
+inline unique_ptr<Expression> PlanUnconditionalTryTextExtraction(
+    const Expression &expr, idx_t synth_table_index, size_t &budget,
+    std::vector<CheckedTextCastSlot> &slots_out) {
+    slots_out.clear();
+    if (budget == 0u || !HasUnconditionalTryTextCast(expr, false)) {
+        return nullptr;
+    }
+    size_t work_budget = budget;
+    if (!ChargeSubtreeAndExtra(expr, 0u, work_budget)) {
+        return nullptr;
+    }
+    unique_ptr<Expression> body = expr.Copy();
+    bool aborted = false;
+    std::vector<CheckedTextCastSlot> slots;
+    ExtractUnconditionalTryTextCastsRecursive(body, false, synth_table_index, work_budget, aborted,
+                                              slots);
+    if (aborted || slots.empty() || body->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        return nullptr;
+    }
+    budget = work_budget;
+    slots_out = std::move(slots);
     return body;
 }
 

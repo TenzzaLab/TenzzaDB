@@ -315,6 +315,29 @@ inline DeviceColumn EvalColNullTestOnGpu(ExecRuntimeState &state, const DeviceCo
         LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
 }
 
+inline DeviceTable ShareTableForCheckedSlots(const DeviceTable &tbl, size_t extra_cols) {
+    DeviceTable cur_table;
+    cur_table.row_count = tbl.row_count;
+    cur_table.device_id = tbl.device_id;
+    cur_table.bindings = tbl.bindings;
+    cur_table.columns.reserve(tbl.columns.size() + extra_cols);
+    for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+        cur_table.columns.push_back(ShareColumn(tbl.columns[c]));
+    }
+    if (tbl.has_filter_bitmask && !tbl.filter_bitmask.Empty()) {
+        cur_table.has_filter_bitmask = true;
+        cur_table.filter_bitmask = tbl.filter_bitmask.Share();
+        if (tbl.has_filter_surviving_count) {
+            cur_table.has_filter_surviving_count = true;
+            cur_table.filter_surviving_count = tbl.filter_surviving_count;
+            if (!tbl.filter_surviving_row_ids.Empty()) {
+                cur_table.filter_surviving_row_ids = tbl.filter_surviving_row_ids.Share();
+            }
+        }
+    }
+    return cur_table;
+}
+
 inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_table,
                                      const CheckedTextCastSlot &slot, ExprLoweringSite site,
                                      DeviceColumn &all_ok, bool &has_all_ok) {
@@ -327,6 +350,8 @@ inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_t
     // 1. Evaluate optional per-slot active guards for lazy SQL branches.
     bool has_slot_guard = false;
     DeviceColumn slot_guard;
+    bool has_guards_ok = false;
+    DeviceColumn guards_ok;
     for (size_t g = 0u; g < slot.guards.size(); ++g) {
         const CheckedTextGuardTerm &term = slot.guards[g];
         if (!term.expr || !term.compiled_expr ||
@@ -339,6 +364,34 @@ inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_t
             const bool val = (term.kind != CheckedTextGuardKind::IsTrue);
             term_ok = MakeConstantColumnOnGpu(Value::BOOLEAN(val), LogicalType::BOOLEAN,
                                               cur_table.row_count, state.device_id);
+        } else if (term.vm_null_on_error_prog) {
+            DeviceColumn vm_out;
+            if (!expr_eval_detail::ExecuteLoweredProgramOnGpu(
+                    state, cur_table, *term.vm_null_on_error_prog, LogicalType::BOOLEAN, vm_out)) {
+                throw InternalException(
+                    "[OWNER:PLANNER_LOWER] OPERATOR_TRY CheckedText guard VM program rejected");
+            }
+            if (vm_out.has_nulls) {
+                DeviceColumn guard_ok = expr_eval_detail::EvalUnaryVmOp(
+                    state, TENZZA_EOP_IS_NOT_NULL, vm_out, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                if (has_slot_guard) {
+                    guard_ok = expr_eval_detail::EvalBinaryVmOp(
+                        state, TENZZA_EOP_OR,
+                        expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_NOT, slot_guard,
+                                                        LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL),
+                        guard_ok, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                }
+                guards_ok = has_guards_ok
+                                ? expr_eval_detail::EvalBinaryVmOp(
+                                      state, TENZZA_EOP_AND, guards_ok, guard_ok,
+                                      LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL)
+                                : std::move(guard_ok);
+                has_guards_ok = true;
+                term_ok = expr_eval_detail::EvalUnaryVmOp(
+                    state, TENZZA_EOP_IS_TRUE, vm_out, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+            } else {
+                term_ok = std::move(vm_out);
+            }
         } else {
             const ExprLoweringSite gsite =
                 (term.kind == CheckedTextGuardKind::IsNull) ? site : ExprLoweringSite::WHERE_FILTER;
@@ -406,6 +459,7 @@ inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_t
     DeviceColumn parsed_col;
     switch (slot.cast_kind) {
     case CheckedTextCastKind::StrictVarcharTryCast:
+    case CheckedTextCastKind::TryVarcharTryCast:
         if (!dyn_dispatch::EvalCastOrTryCastVarcharOnGpu(state, *parse_tbl, src_col,
                                                          slot.target_type, true, parsed_col,
                                                          IntervalParseOp::None)) {
@@ -414,6 +468,7 @@ inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_t
         }
         break;
     case CheckedTextCastKind::StrictVarcharExtCast:
+    case CheckedTextCastKind::TryVarcharExtCast:
         if (!dyn_dispatch::EvalExtendedCastOnGpu(state, *parse_tbl, src_col, slot.target_type,
                                                  true, parsed_col)) {
             throw NotImplementedException(
@@ -435,47 +490,44 @@ inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_t
             "[OWNER:PLANNER_LOWER] OPERATOR_TRY CheckedText invalid CheckedTextCastKind");
     }
 
+    const bool is_try_varchar = slot.cast_kind == CheckedTextCastKind::TryVarcharTryCast ||
+                                slot.cast_kind == CheckedTextCastKind::TryVarcharExtCast;
+
     // 4. Separate genuine source NULL (or interval syntax NULL under TRY_CAST) from error rows.
     DeviceColumn parse_ok;
-    if (slot.cast_kind == CheckedTextCastKind::TryIntervalText) {
-        if (!parsed_col.has_nulls) {
+    if (!is_try_varchar) {
+        if (slot.cast_kind == CheckedTextCastKind::TryIntervalText) {
+            if (!parsed_col.has_nulls) {
+                parse_ok = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN,
+                                                   cur_table.row_count, state.device_id);
+            } else {
+                DeviceColumn is_null_or_err;
+                if (!dyn_dispatch::EvalCastOrTryCastVarcharOnGpu(
+                        state, *parse_tbl, src_col, LogicalType::BOOLEAN, true, is_null_or_err,
+                        IntervalParseOp::IsNull)) {
+                    throw NotImplementedException(
+                        "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY CheckedText interval error probe unavailable");
+                }
+                parse_ok = expr_eval_detail::EvalUnaryVmOp(
+                    state, TENZZA_EOP_IS_NOT_NULL, is_null_or_err, LogicalType::BOOLEAN,
+                    TENZZA_DTYPE_BOOL);
+            }
+        } else if (!parsed_col.has_nulls) {
             parse_ok = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN,
                                                cur_table.row_count, state.device_id);
         } else {
-            DeviceColumn is_null_or_err;
-            if (!dyn_dispatch::EvalCastOrTryCastVarcharOnGpu(
-                    state, *parse_tbl, src_col, LogicalType::BOOLEAN, true, is_null_or_err,
-                    IntervalParseOp::IsNull)) {
-                throw NotImplementedException(
-                    "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY CheckedText interval error probe unavailable");
+            DeviceColumn parsed_ok = EvalColNullTestOnGpu(state, parsed_col, false);
+            if (!src_col.IsStoreRef() && !src_col.IsTransientDict() && !src_col.has_nulls &&
+                src_col.ValidBitsPtr() == nullptr) {
+                parse_ok = std::move(parsed_ok);
+            } else {
+                DeviceColumn src_null = EvalColNullTestOnGpu(state, src_col, true);
+                parse_ok = expr_eval_detail::EvalBinaryVmOp(state, TENZZA_EOP_OR, src_null,
+                                                            parsed_ok, LogicalType::BOOLEAN,
+                                                            TENZZA_DTYPE_BOOL);
             }
-            parse_ok = expr_eval_detail::EvalUnaryVmOp(
-                state, TENZZA_EOP_IS_NOT_NULL, is_null_or_err, LogicalType::BOOLEAN,
-                TENZZA_DTYPE_BOOL);
-        }
-    } else if (!parsed_col.has_nulls) {
-        parse_ok = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN,
-                                           cur_table.row_count, state.device_id);
-    } else {
-        DeviceColumn parsed_ok = EvalColNullTestOnGpu(state, parsed_col, false);
-        if (!src_col.IsStoreRef() && !src_col.IsTransientDict() && !src_col.has_nulls &&
-            src_col.ValidBitsPtr() == nullptr) {
-            parse_ok = std::move(parsed_ok);
-        } else {
-            DeviceColumn src_null = EvalColNullTestOnGpu(state, src_col, true);
-            parse_ok = expr_eval_detail::EvalBinaryVmOp(state, TENZZA_EOP_OR, src_null, parsed_ok,
-                                                        LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
         }
     }
-
-    DeviceColumn slot_ok =
-        has_slot_guard
-            ? expr_eval_detail::EvalBinaryVmOp(
-                  state, TENZZA_EOP_OR,
-                  expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_NOT, slot_guard,
-                                                  LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL),
-                  parse_ok, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL)
-            : std::move(parse_ok);
 
     // 5. Append parsed column under its fresh synthetic binding and mask out error rows.
     idx_t existing_slot = 0;
@@ -493,6 +545,28 @@ inline void EvalCheckedTextSlotOnGpu(ExecRuntimeState &state, DeviceTable &cur_t
     }
     cur_table.columns.push_back(std::move(parsed_col));
     cur_table.bindings.push_back(slot.binding);
+
+    if (is_try_varchar && !has_guards_ok) {
+        return;
+    }
+
+    DeviceColumn slot_ok;
+    if (is_try_varchar) {
+        slot_ok = std::move(guards_ok);
+    } else {
+        slot_ok =
+            has_slot_guard
+                ? expr_eval_detail::EvalBinaryVmOp(
+                      state, TENZZA_EOP_OR,
+                      expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_NOT, slot_guard,
+                                                      LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL),
+                      parse_ok, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL)
+                : std::move(parse_ok);
+        if (has_guards_ok) {
+            slot_ok = expr_eval_detail::EvalBinaryVmOp(
+                state, TENZZA_EOP_AND, slot_ok, guards_ok, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+        }
+    }
 
     DeviceBuffer slot_ok_bits = PackBoolColumnToBitmaskOnGpu(slot_ok, state.device_id);
     if (cur_table.has_filter_bitmask && !cur_table.filter_bitmask.Empty()) {
@@ -638,6 +712,30 @@ inline DeviceColumn EvalCompiledSqlTryPlanOnGpu(
             throw InternalException(
                 "[OWNER:PLANNER_LOWER] OPERATOR_TRY Evaluate missing compiled primary child");
         }
+        if (try_plan.vm_null_on_error_prog) {
+            if (try_plan.allow_masked_host || try_plan.checked_text_casts.empty()) {
+                throw InternalException(
+                    "[OWNER:PLANNER_LOWER] OPERATOR_TRY Evaluate VM plan missing text cast slots");
+            }
+            auto eval_vm_slots_slice = [&](const DeviceTable &tbl) -> DeviceColumn {
+                DeviceTable cur_table =
+                    ShareTableForCheckedSlots(tbl, try_plan.checked_text_casts.size());
+                bool has_all_ok = false;
+                DeviceColumn all_ok;
+                for (size_t i = 0u; i < try_plan.checked_text_casts.size(); ++i) {
+                    EvalCheckedTextSlotOnGpu(state, cur_table, try_plan.checked_text_casts[i], site,
+                                             all_ok, has_all_ok);
+                }
+                DeviceColumn res;
+                if (!expr_eval_detail::ExecuteLoweredProgramOnGpu(
+                        state, cur_table, *try_plan.vm_null_on_error_prog, return_type, res)) {
+                    throw InternalException(
+                        "[OWNER:PLANNER_LOWER] OPERATOR_TRY Evaluate VM plan rejected by VM executor");
+                }
+                return res;
+            };
+            return RunSqlTrySamePlan(state, input, try_plan, return_type, eval_vm_slots_slice);
+        }
         const Expression &primary_expr = *try_plan.bound_primary_expr;
         auto eval_expr_slice = [&](const DeviceTable &tbl) -> DeviceColumn {
             DeviceColumn res = EvaluateExprOnGpu(state, tbl, primary_expr, site, compiled_child_opt);
@@ -658,25 +756,8 @@ inline DeviceColumn EvalCompiledSqlTryPlanOnGpu(
         }
         const CompiledSqlTryPlan &body_plan = *try_plan.body_try_plan;
         auto eval_checked_slice = [&](const DeviceTable &tbl) -> DeviceColumn {
-            DeviceTable cur_table;
-            cur_table.row_count = tbl.row_count;
-            cur_table.device_id = tbl.device_id;
-            cur_table.bindings = tbl.bindings;
-            cur_table.columns.reserve(tbl.columns.size() + try_plan.checked_text_casts.size());
-            for (size_t c = 0u; c < tbl.columns.size(); ++c) {
-                cur_table.columns.push_back(ShareColumn(tbl.columns[c]));
-            }
-            if (tbl.has_filter_bitmask && !tbl.filter_bitmask.Empty()) {
-                cur_table.has_filter_bitmask = true;
-                cur_table.filter_bitmask = tbl.filter_bitmask.Share();
-                if (tbl.has_filter_surviving_count) {
-                    cur_table.has_filter_surviving_count = true;
-                    cur_table.filter_surviving_count = tbl.filter_surviving_count;
-                    if (!tbl.filter_surviving_row_ids.Empty()) {
-                        cur_table.filter_surviving_row_ids = tbl.filter_surviving_row_ids.Share();
-                    }
-                }
-            }
+            DeviceTable cur_table =
+                ShareTableForCheckedSlots(tbl, try_plan.checked_text_casts.size());
 
             bool has_all_ok = false;
             DeviceColumn all_ok;
