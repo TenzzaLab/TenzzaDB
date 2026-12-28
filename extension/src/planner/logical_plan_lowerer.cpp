@@ -1317,24 +1317,46 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
     case ExecNodeKind::DELIM_JOIN: {
         size_t n_equi = 0;
         size_t n_non_equi = 0;
+        bool scalar_foldable =
+            (node.join_type != JoinType::MARK) &&
+            (node.join_conditions.size() <= TENZZA_JOIN_MAX_KEYS);
         for (size_t i = 0; i < node.join_conditions.size(); ++i) {
-            const ExpressionType cmp = node.join_conditions[i].comparison;
+            const ExecJoinCondSpec &cond = node.join_conditions[i];
+            const ExpressionType cmp = cond.comparison;
             if (cmp == ExpressionType::COMPARE_EQUAL ||
                 cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
                 ++n_equi;
             } else {
                 ++n_non_equi;
+                if (scalar_foldable) {
+                    if (!cond.left || !cond.right ||
+                        cond.left->IsVolatile() || cond.right->IsVolatile() ||
+                        cond.left->HasSubquery() || cond.right->HasSubquery()) {
+                        scalar_foldable = false;
+                    } else {
+                        const LogicalType &lt = cond.left->return_type;
+                        const LogicalType &rt = cond.right->return_type;
+                        if (!ResolveColumnType(lt).InlineFixed64() ||
+                            !ResolveColumnType(rt).InlineFixed64() || lt.id() != rt.id() ||
+                            (lt.id() == LogicalTypeId::DECIMAL &&
+                             DecimalType::GetScale(lt) != DecimalType::GetScale(rt))) {
+                            scalar_foldable = false;
+                        }
+                    }
+                }
             }
-            if (node.join_conditions[i].left) {
-                InspectExprForVariantCaps(*node.join_conditions[i].left,
-                                          ExprLoweringSite::PROJECTION, caps);
+            if (cond.left) {
+                InspectExprForVariantCaps(*cond.left, ExprLoweringSite::PROJECTION, caps);
             }
-            if (node.join_conditions[i].right) {
-                InspectExprForVariantCaps(*node.join_conditions[i].right,
-                                          ExprLoweringSite::PROJECTION, caps);
+            if (cond.right) {
+                InspectExprForVariantCaps(*cond.right, ExprLoweringSite::PROJECTION, caps);
             }
         }
-        caps.joins.push_back({n_equi > 0u, n_non_equi > 0u, node.join_conditions.size()});
+        if (scalar_foldable && n_equi > 0u && n_non_equi > 0u) {
+            caps.joins.push_back({true, false, n_equi});
+        } else {
+            caps.joins.push_back({n_equi > 0u, n_non_equi > 0u, node.join_conditions.size()});
+        }
         if (node.join_predicate) {
             InspectExprForVariantCaps(*node.join_predicate, ExprLoweringSite::JOIN_RESIDUAL, caps);
         }

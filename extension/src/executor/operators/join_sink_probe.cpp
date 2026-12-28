@@ -18,11 +18,14 @@
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_relational_ext.hpp"
 #include "executor/ops_window_partitioned.hpp"
+#include "plan/column_type.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
@@ -102,6 +105,49 @@ bool LowerWideJoinComparison(const Expression &predicate, const DeviceTable &bui
         default: return false;
         }
     }
+    return true;
+}
+bool FoldScalarNonEquiToResidual(const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                 const DeviceTable &build_src, const DeviceTable &probe_src,
+                                 const Expression *existing_inline_pred, DeviceTable &pred_build_out,
+                                 DeviceTable &pred_probe_out, TenzzaExprProgramDesc &prog_out) {
+    std::unordered_set<uint64_t> lhs_set, rhs_set, used;
+    for (const auto &b : lhs.bindings) lhs_set.insert(PackBindingKey(b));
+    for (const auto &b : rhs.bindings) rhs_set.insert(PackBindingKey(b));
+    uint32_t equi_cnt = 0u; vector<unique_ptr<Expression>> terms;
+    for (const auto &cond : node.join_conditions) {
+        TenzzaJoinRangeOp rop = TENZZA_JOIN_CMP_EQ; bool is_ndf = false;
+        if (!cond.left || !cond.right || !TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, rop, is_ndf)) return false;
+        if (rop == TENZZA_JOIN_CMP_EQ) { ++equi_cnt; continue; }
+        const LogicalType &lt = cond.left->return_type, &rt = cond.right->return_type;
+        if (cond.left->IsVolatile() || cond.right->IsVolatile() || cond.left->HasSubquery() || cond.right->HasSubquery() ||
+            !ResolveColumnType(lt).InlineFixed64() || !ResolveColumnType(rt).InlineFixed64() || lt.id() != rt.id() ||
+            (lt.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(lt) != DecimalType::GetScale(rt))) return false;
+        std::unordered_set<uint64_t> lb, rb;
+        if (!CollectJoinColRefBindings(*cond.left, lb) || !CollectJoinColRefBindings(*cond.right, rb) || (lb.empty() && rb.empty())) return false;
+        for (uint64_t k : lb) { if (!lhs_set.count(k) || rhs_set.count(k)) return false; used.insert(k); }
+        for (uint64_t k : rb) { if (!rhs_set.count(k) || lhs_set.count(k)) return false; used.insert(k); }
+        terms.push_back(make_uniq<BoundComparisonExpression>(cond.comparison, cond.left->Copy(), cond.right->Copy()));
+    }
+    if (equi_cnt == 0u || terms.empty()) return false;
+    if (existing_inline_pred != nullptr) {
+        if (!CollectJoinColRefBindings(*existing_inline_pred, used)) return false;
+        for (uint64_t k : used) if (lhs_set.count(k) && rhs_set.count(k)) return false;
+        terms.push_back(existing_inline_pred->Copy());
+    }
+    unique_ptr<Expression> combined = (terms.size() == 1u) ? std::move(terms[0]) : unique_ptr<Expression>();
+    if (!combined) { auto c = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND); c->children = std::move(terms); combined = std::move(c); }
+    DeviceTable cand_build, cand_probe; TenzzaExprProgramDesc cand_prog{};
+    if (!ProjectJoinInputs(build_src, used, cand_build) || !ProjectJoinInputs(probe_src, used, cand_probe) ||
+        uint64_t(cand_build.columns.size()) + cand_probe.columns.size() + 2ULL * equi_cnt > UINT8_MAX ||
+        !LowerJoinResidualProgram(*combined, cand_build, cand_probe, cand_prog)) return false;
+    for (uint16_t pc = 0u; pc < cand_prog.num_instructions; ++pc) {
+        const uint8_t op = cand_prog.instructions[pc].opcode;
+        if (cand_prog.instructions[pc].result_type == TENZZA_DTYPE_I128 || op == TENZZA_EOP_DECIMAL_DIV ||
+            op == TENZZA_EOP_DECIMAL128_ADD || op == TENZZA_EOP_DECIMAL128_SUB ||
+            op == TENZZA_EOP_DECIMAL128_MUL || op == TENZZA_EOP_DECIMAL128_DIV) return false;
+    }
+    pred_build_out = std::move(cand_build); pred_probe_out = std::move(cand_probe); prog_out = cand_prog;
     return true;
 }
 bool ApplyJoinAqeReplanToDecision(const PhysicalNodePlan &phys_plan, const AqeReplanOutcome &outcome, JoinAqeBreakerDecision &decision) {
@@ -488,17 +534,26 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         }
         if (!has_inline_residual) post_filter_residual = true;
     }
+    bool has_non_equi_cond = false;
+    for (size_t k = 0u; !has_non_equi_cond && k < key_count; ++k) {
+        const ExpressionType cmp = node_.join_conditions[k].comparison;
+        if (cmp != ExpressionType::COMPARE_EQUAL && cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) has_non_equi_cond = true;
+    }
+    bool folded_non_equi = false;
+    if (has_non_equi_cond && !wide_keys && join_kind != TENZZA_JOIN_MARK && !needs_wide_registers &&
+        (!has_forced_join || IsCoreJoinVariant(forced_join_hint))) {
+        folded_non_equi = FoldScalarNonEquiToResidual(
+            node_, lhs_table, rhs_table, build_src, probe_src,
+            (node_.join_predicate && has_inline_residual) ? node_.join_predicate.get() : nullptr,
+            pred_build, pred_probe, residual_prog);
+        if (folded_non_equi) has_inline_residual = true;
+    }
     const bool post_filter_non_inner = post_filter_residual && (join_kind != TENZZA_JOIN_INNER);
     const TenzzaJoinKind exec_join_kind = post_filter_non_inner ? TENZZA_JOIN_INNER : join_kind;
     const size_t base_build_cols = has_inline_residual ? pred_build.columns.size() : 0u;
     const size_t base_probe_cols = has_inline_residual ? pred_probe.columns.size() : 0u;
     ScopedStoreRefPinGuard join_pin_l(lhs_table, nullptr), join_pin_r(rhs_table, nullptr);
     const bool ind_probe = (join_kind == TENZZA_JOIN_INNER) || (!flipped_sides && (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI));
-    bool has_non_equi_cond = false;
-    for (size_t k = 0u; !has_non_equi_cond && k < key_count; ++k) {
-        const ExpressionType cmp = node_.join_conditions[k].comparison;
-        if (cmp != ExpressionType::COMPARE_EQUAL && cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) has_non_equi_cond = true;
-    }
     if ((has_inline_residual || post_filter_residual || has_non_equi_cond) && ind_probe && !opts.late_override && !opts.late_mat_opt &&
         !probe_src.has_filter_bitmask && probe_src.row_count > 16777216ULL && !wide_keys) {
         bool any_pv = false;
@@ -519,15 +574,6 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
             return ConcatDeviceTablesOnGpu(state_, parts, node_.output_types, node_.output_bindings);
         }
     }
-    if (has_inline_residual) {
-        const uint64_t count = uint64_t(base_build_cols) + base_probe_cols + 2ULL * key_count;
-        if (count > UINT8_MAX) throw NotImplementedException("Join predicate exceeds expression addressing range");
-        for (uint16_t pc = 0u; pc < residual_prog.num_instructions; ++pc) {
-            TenzzaExprInstr &ins = residual_prog.instructions[pc];
-            if (ins.opcode == TENZZA_EOP_COLUMN && ins.src0_reg >= base_build_cols) ins.src0_reg = static_cast<uint8_t>(ins.src0_reg + key_count);
-        }
-        residual_prog.num_inputs = static_cast<uint8_t>(count);
-    }
     std::vector<DeviceColumn> extra_probe_keys, extra_build_keys; std::vector<TenzzaColumnView> probe_views, build_views;
     probe_views.reserve(base_probe_cols + key_count); build_views.reserve(base_build_cols + key_count);
     for (size_t c = 0u; c < base_probe_cols; ++c) {
@@ -547,6 +593,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         if (!TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, range_op, is_ndf)) {
             throw NotImplementedException("Unsupported join comparison operator");
         }
+        if (folded_non_equi && range_op != TENZZA_JOIN_CMP_EQ) continue;
         DeviceColumn l_key = EvaluateExprOnGpu(state_, lhs_table, *cond.left, ExprLoweringSite::JOIN_RESIDUAL);
         DeviceColumn r_key = EvaluateExprOnGpu(state_, rhs_table, *cond.right, ExprLoweringSite::JOIN_RESIDUAL);
         if (l_key.dtype != r_key.dtype) r_key = CastColumnOnGpu(state_, r_key, l_key.logical_type);
@@ -565,10 +612,20 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         TenzzaJoinKeySpec ks{};
         ks.build_col_idx = b_idx; ks.probe_col_idx = p_idx; ks.is_not_distinct_from = is_ndf ? 1u : 0u; ks.cmp_op = cmp_u8; key_specs.push_back(ks);
         if (cmp_u8 == TENZZA_JOIN_CMP_EQ) ++num_equi; else ++num_non_equi;
-        if (is_ndf) ndf_mask |= JoinNullSafeBit(k);
+        if (is_ndf) ndf_mask |= JoinNullSafeBit(key_specs.size() - 1u);
         ordinary_equality &= (cmp_u8 == TENZZA_JOIN_CMP_EQ && !is_ndf);
     }
-    if (!SupportsJoinKeyLayout(exec_join_kind, key_count, num_equi != 0u, has_inline_residual, ordinary_equality)) {
+    const size_t active_key_count = key_specs.size();
+    if (has_inline_residual) {
+        const uint64_t count = uint64_t(base_build_cols) + base_probe_cols + 2ULL * active_key_count;
+        if (count > UINT8_MAX) throw NotImplementedException("Join predicate exceeds expression addressing range");
+        for (uint16_t pc = 0u; pc < residual_prog.num_instructions; ++pc) {
+            TenzzaExprInstr &ins = residual_prog.instructions[pc];
+            if (ins.opcode == TENZZA_EOP_COLUMN && ins.src0_reg >= base_build_cols) ins.src0_reg = static_cast<uint8_t>(ins.src0_reg + active_key_count);
+        }
+        residual_prog.num_inputs = static_cast<uint8_t>(count);
+    }
+    if (!SupportsJoinKeyLayout(exec_join_kind, active_key_count, num_equi != 0u, has_inline_residual, ordinary_equality)) {
         throw NotImplementedException("Unsupported comparison join predicate or key descriptor count");
     }
     const uint64_t obs_build_rows = EffectiveObservedRows(build_src), obs_probe_rows = EffectiveObservedRows(probe_src);
@@ -578,7 +635,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     bool use_spec = false; int32_t variant_hint = TENZZA_JOIN_VARIANT_AUTO;
     if (has_forced_join) {
         if ((is_tier1 && IsTier2OnlyJoinVariant(forced_join_hint)) ||
-            !JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, key_count)) {
+            !JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, active_key_count)) {
             throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
         }
         variant_hint = forced_join_hint; use_spec = !IsCoreJoinVariant(variant_hint);
