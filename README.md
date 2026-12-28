@@ -6,7 +6,9 @@
   <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="520">
 </picture>
 
-### DuckDB at GPU speed. One line of Python, same results.
+## Make DuckDB 10× faster with one line of Python.
+
+**15× faster than DuckDB · 24× faster than ClickHouse · identical results** <sup>[benchmarks](#benchmarks)</sup>
 
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
@@ -18,9 +20,9 @@
 
 </div>
 
-TenzzaDB is a DuckDB extension that runs analytical SQL on your **NVIDIA** or **AMD** GPU, inside the DuckDB process you already use. Native **Apple Silicon** (Metal) support is in development. You keep your SQL, your `duckdb` connections, and your Parquet files. Anything the GPU can't run goes back to stock DuckDB on the CPU, so results stay the same.
+TenzzaDB is a DuckDB extension that runs your SQL on the **NVIDIA** or **AMD** GPU you already have, inside the DuckDB process you already use (**Apple Silicon** support is on the way). No new database, no SQL rewrite, no data migration: call `tenzza.enable()` and keep working. Anything the GPU can't run goes back to stock DuckDB, so you never get a different answer.
 
-On ClickBench's 100-million-row benchmark, **one GPU running TenzzaDB finishes all 43 queries in 0.196 s: 15× faster than DuckDB and 7.9× faster than ClickHouse on a 192-vCPU server, and 2.6× faster than the fastest result on the public leaderboard.**
+On ClickBench's 100-million-row benchmark, **a single GPU finishes all 43 queries in 0.196 s: 15× faster than DuckDB and 7.9× faster than ClickHouse on a 192-vCPU server, and 2.6× faster than the fastest result on the public leaderboard.**
 
 ```python
 import duckdb

@@ -6,7 +6,9 @@
   <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="520">
 </picture>
 
-### DuckDB 的 GPU 极速版：一行 Python，结果完全一致。
+## 一行 Python，DuckDB 提速 10 倍。
+
+**比 DuckDB 快 15 倍 · 比 ClickHouse 快 24 倍 · 结果分毫不差** <sup>[性能数据](#性能)</sup>
 
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
@@ -20,9 +22,9 @@
 
 </div>
 
-TenzzaDB 是一个 DuckDB 扩展，在你已经在用的 DuckDB 进程里，用 **NVIDIA** 或 **AMD** GPU 跑分析型 SQL。原生 **Apple Silicon**（Metal）后端正在开发中。SQL、`duckdb` 连接和 Parquet 文件都不用改；GPU 跑不了的部分自动交回原版 DuckDB 在 CPU 上执行，结果不变。
+TenzzaDB 是一个 DuckDB 扩展，直接在你正在用的 DuckDB 进程里，用你手头现成的 **NVIDIA** 或 **AMD** GPU 跑 SQL（**Apple Silicon** 支持即将到来）。不换数据库、不改 SQL、不搬数据：调用 `tenzza.enable()` 就行。GPU 跑不了的部分自动交回原版 DuckDB，答案永远不会变。
 
-在 1 亿行的 ClickBench 上，**单张 GPU 跑 TenzzaDB 只需 0.196 秒就能跑完全部 43 条查询：比 192 vCPU 服务器上的 DuckDB 快 15 倍、比 ClickHouse 快 7.9 倍，也比公开榜单上最快的成绩快 2.6 倍。**
+在 1 亿行的 ClickBench 上，**单张 GPU 只需 0.196 秒就能跑完全部 43 条查询：比 192 vCPU 服务器上的 DuckDB 快 15 倍、比 ClickHouse 快 7.9 倍，也比公开榜单上最快的成绩快 2.6 倍。**
 
 ```python
 import duckdb
