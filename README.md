@@ -3,108 +3,109 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tenzzadb-hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/tenzzadb-hero-light.svg">
-  <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="560">
+  <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="520">
 </picture>
 
-**Speed up DuckDB SQL 10x+ with 1 line of Python — no rewrite, no migration.**<br/>
-Millisecond Parquet & local analytics for analysts and AI agents using your idle **NVIDIA**, **AMD**, or *(upcoming)* **Apple** GPU — pure native C++, exact DuckDB results.
+### GPU acceleration for DuckDB. One line of Python, same DuckDB results.
 
-[![License](https://img.shields.io/badge/license-MITNAR--1.0-0ea5e9.svg)](LICENSE)
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
-[![GPUs](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD%20%7C%20Apple%20Silicon-10b981.svg)](docs/architecture.md)
-[![Runtime](https://img.shields.io/badge/Runtime-Pure%20Native%20C%2B%2B%20%7C%20Zero%20Heavy%20Deps-6366f1.svg)](docs/architecture.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
+[![GPUs](https://img.shields.io/badge/GPU-NVIDIA%20%7C%20AMD-10b981.svg)](#supported-platforms)
+[![License](https://img.shields.io/badge/license-MITNAR--1.0-0ea5e9.svg)](LICENSE)
 
-[Website](https://tenzzalab.github.io/tenzzadb-website/) · [Quickstart](#quickstart) · [Why TenzzaDB](#why-tenzzadb) · [SQL Support](#sql--operator-support) · [Architecture](#architecture) · [Self-Evolution](#self-evolving-kernel-optimization) · [Roadmap](#scope--roadmap) · [简体中文](README.zh-CN.md)
+[Website](https://tenzzalab.github.io/tenzzadb-website/) · [Documentation](docs/README.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](docs/roadmap.md) · [简体中文](README.zh-CN.md)
 
 </div>
 
----
+TenzzaDB is a DuckDB extension that runs analytical SQL on your **NVIDIA** or **AMD** GPU, inside the DuckDB process you already use. Native **Apple Silicon** (Metal) support is in development. You keep your SQL, your `duckdb` connections, and your Parquet files. Anything the GPU can't run goes back to stock DuckDB on the CPU, so results stay the same.
 
 ```python
 import duckdb
 import tenzza
 
-tenzza.enable()
+tenzza.enable()  # every duckdb.connect() after this line can use the GPU
 
 con = duckdb.connect("analytics.duckdb", read_only=True)
-con.execute("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id").fetchall()
+con.sql("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id").show()
 ```
 
-- **Keep `import duckdb`**: `tenzza.enable()` hooks stock `duckdb.connect()` and returns an unmodified `duckdb.DuckDBPyConnection` — keep your SQL, Parquet, Arrow, Polars, and ADBC workflows intact.
-- **Use hardware you already own**: Accelerates queries on NVIDIA (`sm_75`–`sm_90`) and AMD (`gfx90a`/`gfx942`/`gfx1100`) GPUs today, with native Apple Silicon Metal support on the v2 roadmap.
-- **Automatic CPU fallback with exact semantics**: Under default `mode="auto"`, unsupported query shapes or tight VRAM fall back cleanly to stock DuckDB CPU with identical results.
-- **Useful for local AI agents**: Coding and data agents (Claude Code, Codex, Antigravity, Cursor) already run DuckDB against logs, Parquet datasets, and eval tables; adding `tenzza.enable()` or running `tenzza sql --show-status` cuts multi-query exploration loops without risking broken SQL.
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/clickbench-hot-comparison-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/clickbench-hot-comparison-light.svg">
+  <img alt="ClickBench 100M rows, hot run: TenzzaDB on one GPU compared with the fastest published CPU systems" src="docs/assets/clickbench-hot-comparison-light.svg" width="860">
+</picture>
+<br><sub>ClickBench, 100M rows, 43 queries, untuned. TenzzaDB numbers are from one GPU. Other systems are the fastest public ClickBench results on the hardware shown. Methodology and raw results: <a href="docs/benchmarks.md">docs/benchmarks.md</a>.</sub>
+</div>
 
-<details>
-<summary>Optional <code>AGENTS.md</code> / <code>CLAUDE.md</code> snippet for local coding agents</summary>
+## Highlights
 
-```markdown
-When analyzing large local DuckDB / Parquet / Vortex files in Python, add `import tenzza; tenzza.enable()`
-before `duckdb.connect()` (or run `tenzza sql --show-status`) so scans, regex filters, joins, and
-aggregations accelerate on the local GPU with automatic DuckDB CPU fallback.
-```
-
-</details>
-
----
+- **Keep using DuckDB.** `tenzza.enable()` hooks `duckdb.connect()` and hands back a normal `duckdb.DuckDBPyConnection`. Arrow, Polars, pandas, and ADBC work as before.
+- **Same results as DuckDB.** DuckDB 1.3.0 is the reference for every GPU operator, down to NULLs, NaN, ties, and overflow. Queries the GPU can't handle fall back to the CPU automatically.
+- **Runs on compressed data.** Encoded columns (bit-packed, RLE, dictionary, FSST) are sent to the GPU as-is and filtered, joined, and aggregated there without decompressing first.
+- **Small, portable runtime.** One native library (`libtenzza_engine.so`), built from the same source for CUDA and ROCm, with no PyTorch, RAPIDS, or JVM dependency.
+- **Works with agents.** Coding and data agents already write DuckDB SQL. One line speeds up their exploration loops, and the fallback means a weird query never breaks.
 
 ## Quickstart
 
-**Requirements:** Linux `x86_64` · Python `3.11+` · DuckDB `1.3.0` · NVIDIA (`sm_75`–`sm_90`: RTX 4090, A100, H20, H100) or AMD (`gfx90a`/`gfx942`/`gfx1100`: MI300X, MI325X) GPU · CPU-only hosts supported via `make setup CPU=1` · *(macOS `arm64` / Apple Silicon Metal backend in progress)*.
-
-### 1. Build from source
+**You need:** Linux `x86_64`, Python 3.11+, and an NVIDIA (`sm_75`–`sm_90`) or AMD (`gfx90a` / `gfx942` / `gfx1100`) GPU with CUDA or ROCm installed. CPU-only machines can build with `make setup CPU=1`.
 
 ```bash
 git clone https://github.com/TenzzaLab/TenzzaDB.git
 cd TenzzaDB
-make setup        # CPU-only host: make setup CPU=1
-make build        # auto-detects local CUDA or ROCm GPU (multi-arch: make build-release-fatbin)
+make setup   # creates .venv with DuckDB 1.3.0 and the tenzza package
+make build   # detects your local CUDA or ROCm toolchain
 ```
 
-### 2. Query DuckDB, Parquet, or Vortex from Python
-
-Accessed columns are cached automatically in a **unified VRAM LRU cache** (supporting direct `read_parquet` / `read_vortex` scans and writable DuckDB tables with incremental MVCC invalidation). Hot tables or columns can be pinned explicitly (`<= 80%` VRAM cap):
+Query a DuckDB database, or Parquet and Vortex files directly:
 
 ```python
 import duckdb
 import tenzza
 
-tenzza.enable()   # optional: mode="auto", device="cuda:0"; call tenzza.disable() to restore stock duckdb
+tenzza.enable()  # options: mode="auto" | "gpu" | "duckdb", device="cuda:0"
 
-# Query a DuckDB database (and inspect execution telemetry)
 con = duckdb.connect("analytics.duckdb", read_only=True)
-tenzza.pin(con, "events", columns=["url", "amount"])  # optional: pin hot columns (tenzza.unpin to release)
-rows = con.execute("""
+tenzza.pin(con, "events", columns=["url", "amount"])  # optional: keep hot columns in VRAM
+
+con.sql("""
     SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
     FROM events WHERE url LIKE '%checkout%'
     GROUP BY url ORDER BY hits DESC LIMIT 5
-""").fetchall()
-print(rows, tenzza.status(con))
+""").show()
 
-# Or query Parquet / Vortex files directly with zero pre-loading
-con_mem = duckdb.connect()
-print(con_mem.execute("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY status").fetchall())
+print(tenzza.status(con))  # which operators ran on the GPU, and why anything fell back
+
+duckdb.sql("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY status").show()
 ```
 
+Or use the CLI:
+
+```bash
+.venv/bin/tenzza sql --database analytics.duckdb --read-only --show-status \
+  --query "SELECT url, COUNT(*) AS hits FROM events GROUP BY url ORDER BY hits DESC LIMIT 5"
+```
+
+| Mode | What it does |
+| --- | --- |
+| `auto` *(default)* | Runs what it can on the GPU and the rest on DuckDB's CPU engine. |
+| `gpu` | Requires full GPU execution and raises an error instead of falling back. Useful for benchmarking and testing. |
+| `duckdb` | Plain DuckDB, for baselines and comparisons. |
+
 <details>
-<summary>Sample database generator, per-connection attach &amp; SQL pin helpers</summary>
+<summary>More: sample data, per-connection loading, SQL pinning, <code>EXPLAIN ANALYZE</code></summary>
 
 ```python
-# Create a sample checkpointed database
+# Create a small sample database
 import duckdb
-
 con = duckdb.connect("analytics.duckdb")
 con.execute("""
 CREATE OR REPLACE TABLE events AS
-SELECT
-    CAST(i AS BIGINT) AS event_id,
-    CAST(i % 16 AS INTEGER) AS region_id,
-    CAST((i * 37) % 10000 AS BIGINT) AS amount,
-    CASE WHEN i % 4 = 0 THEN 'https://shop.example.com/checkout/cart'
-         WHEN i % 4 = 1 THEN 'https://shop.example.com/checkout/pay'
-         ELSE 'https://docs.example.com/guide' END AS url
+SELECT i::BIGINT AS event_id, (i % 16)::INTEGER AS region_id, ((i * 37) % 10000)::BIGINT AS amount,
+       CASE WHEN i % 4 = 0 THEN 'https://shop.example.com/checkout/cart'
+            WHEN i % 4 = 1 THEN 'https://shop.example.com/checkout/pay'
+            ELSE 'https://docs.example.com/guide' END AS url
 FROM range(200000) t(i);
 CHECKPOINT;
 """)
@@ -112,154 +113,126 @@ con.close()
 ```
 
 ```python
-# Per-connection attach (without hooking global duckdb.connect)
+# Load into one connection without hooking duckdb.connect() globally
 con = duckdb.connect("analytics.duckdb", read_only=True, config={"allow_unsigned_extensions": "true"})
 tenzza.load(con, mode="auto", device="cuda:0")
 
-# Or one-line helper returning a native duckdb.DuckDBPyConnection
+# Or get a ready-to-use connection in one call
 con = tenzza.connect("analytics.duckdb", mode="auto", device="cuda:0", read_only=True)
 ```
 
-In SQL, pinning is also available via `CALL tenzza_pin('events')`, `CALL tenzza_pin('events', ['url', 'amount'])`, and `CALL tenzza_unpin('events')`.
+```sql
+CALL tenzza_pin('events', ['url', 'amount']);   -- pinned data uses at most 80% of the VRAM budget
+CALL tenzza_unpin('events');
+EXPLAIN ANALYZE SELECT ...;                     -- per-operator GPU timing, rows, and fallback reasons
+```
+
+See the [SQL interface reference](docs/sql-interface.md) for every option.
 
 </details>
 
-### 3. CLI
+## Benchmarks
 
-```bash
-.venv/bin/tenzza sql --database analytics.duckdb --read-only --format table --show-status \
-  --query "SELECT url, COUNT(*) AS hits FROM events WHERE url LIKE '%checkout%' GROUP BY url ORDER BY hits DESC LIMIT 5"
-```
+All numbers come from the ClickBench result files in [`benchmarks/clickbench/results/`](benchmarks/clickbench/results/). Every run used default settings (`"tuned": "no"`) and returned results that matched DuckDB on all 43 queries.
 
-Supports `--file query.sql` (`-` for stdin), `--format table|csv|json`, and `--show-status` (JSON telemetry on `stderr`).
+| GPU (ClickBench, 100M rows, 43 queries) | Hot run | Cold run | Load | Result file |
+| --- | ---: | ---: | ---: | --- |
+| AMD Instinct MI325X 256 GB | **0.196 s** | 10.47 s | 14.0 s | [JSON](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) |
+| NVIDIA GeForce RTX 4090 24 GB | **0.197 s** | 8.10 s ¹ | — | [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json) |
+| NVIDIA H100 SXM5 80 GB | **0.291 s** | 20.39 s | 19.3 s | [JSON](benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json) |
 
-### Execution Modes
+<sub>¹ The local workstation runs WSL2, which cannot drop the OS page cache, so its cold run started from a warm cache. The cloud cold runs cleared the cache (`drop_caches=3`) before every query.</sub>
 
-| Mode | Behavior | When to use |
-| --- | --- | --- |
-| `auto` *(default)* | Runs supported queries or heavy subtrees on GPU; falls back cleanly to DuckDB CPU on unsupported shapes or VRAM pressure. | Production & ad-hoc SQL |
-| `gpu` | Requires whole-query GPU execution; raises an error instead of falling back to CPU. | Benchmarking & strict verification |
-| `duckdb` | Runs unmodified DuckDB CPU execution. | Baseline comparison & parity checks |
+ClickBench's own queries are well known, so we also test on [`ClickBench/random/`](https://github.com/ClickHouse/ClickBench): 30 LLM-written queries the engine had never seen. We ran them against ClickHouse 26.12 (32 threads) on the same workstation:
 
-Options: `device` (`auto`, `cuda:0`, `gpu:0`, or `cpu`), `EXPLAIN` / `EXPLAIN ANALYZE` (native GPU operator breakdown & timing). See [docs/sql-interface.md](docs/sql-interface.md) for the full API reference.
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/random-speedup-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/random-speedup-light.svg">
+  <img alt="Per-query speedup of TenzzaDB over ClickHouse on 30 unseen ClickBench/random queries" src="docs/assets/random-speedup-light.svg" width="860">
+</picture>
+</div>
 
----
+TenzzaDB was faster on 23 of 30 queries, **1.59×** faster in total wall time, and **2.37×** faster by geometric mean ([result file](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)). The full methodology, including TPC-H SF1 (22/22) and how to reproduce every number, is in [docs/benchmarks.md](docs/benchmarks.md).
 
-## Why TenzzaDB
+## Correctness
 
-Most GPU analytical engines ask you to migrate into a separate server, rewrite SQL into a DataFrame API, or lock into one GPU vendor. TenzzaDB takes a different set of engineering tradeoffs:
+An engine that is fast but wrong is useless, so most of our engineering effort goes into checking results:
 
-1. **In-Process DuckDB Extension**: Runs inside your DuckDB connection with zero standalone server daemon and full compatibility with `.arrow()`, Polars, ADBC, Parquet, and Vortex.
-2. **Compute Directly on Compressed Data**: Transfers compact encoded columns (`Bitpack`, `RLE`, `FSST`, `LocalDict`, `TransientDict`) over PCIe and executes filters, transforms, and aggregations directly on compressed/dictionary data on GPU — keeping entire query pipelines GPU-resident without CPU↔GPU ping-pong.
-3. **Portable Pure Native C++ Runtime**: Compiles a single self-contained native library (`libtenzza_engine.so`) across NVIDIA CUDA and AMD ROCm with zero heavy runtime dependencies, structured around a 12-header pure-C ABI and unified-memory-aware boundaries for upcoming Apple Silicon Metal (`libtenzza_engine.dylib`).
-4. **General-Purpose Performance Floor & Parity Testing**: Combines fast general GPU operators (branch-free CUB/rocPRIM primitives + micro-tiled bytecode VM), encoding-aware operator fusion (`TinyAlu`, `ZeroMat`, `L2Radix`, SWAR strings), offline TileLang kernels, and planned pure-C++ async JIT — backed by CI anti-hack checks and tens of thousands of differential, plan-fuzz, and chaos tests against DuckDB.
-5. **Open Lakehouse & Self-Evolving Kernels**: Direct GPU scans over DuckDB, Parquet, and Vortex (with Apache Iceberg, GPUDirect Storage, and GPU vector search on the roadmap), plus the built-in `tenzza-evolve` agent skill for workload-specific kernel optimization.
+- **DuckDB as the reference.** Every GPU result is compared row by row with stock DuckDB 1.3.0, including NULLs, empty strings, NaN/Inf, duplicate ties, and overflow edges.
+- **Differential and plan fuzzing.** Generated schemas and SQL run across six data profiles: uniform, skewed, NULL-heavy, empty, wide, and non-finite.
+- **Fast paths can't hide bugs.** With `TENZZA_DISABLE_SPECIALIZATIONS=1`, every query must still return the same result through the general operators.
+- **Blind red-team rounds.** An independent agent writes new datasets and queries without seeing our fixes. Confirmed cases are added permanently to [`verification/workloads/general_bank/`](verification/workloads/general_bank/).
+- **No benchmark tuning.** A CI check rejects production code that names benchmark queries, tables, columns, or literals.
+- **GPU safety.** `compute-sanitizer` memcheck, racecheck, and synccheck runs (`make verify-gpu-safety`), plus chaos tests for cancellation and VRAM pressure.
 
-### Comparison
+## Supported platforms
 
-| Capability | **TenzzaDB** | Stock DuckDB | RAPIDS / cuDF | Standalone GPU DBs |
-| --- | --- | --- | --- | --- |
-| **Integration** | 1-line DuckDB extension (`tenzza.enable()`) | Embedded | Separate DataFrame / Polars API | Separate server cluster |
-| **GPU Hardware** | **NVIDIA + AMD** *(Apple Silicon planned)* | CPU only | NVIDIA only | Primarily NVIDIA |
-| **Runtime Footprint** | **Pure native C++ `.so` (zero heavy deps)** | Single binary | Heavy CUDA / Python stack | Heavy JVM / C++ daemon |
-| **Compute on Compressed Data** | **Yes** (Bitpack / RLE / FSST / Dict) | CPU compressed | Mostly flat / decompress-first | Partial |
-| **Exceeds VRAM / Unsupported SQL** | **Streaming / LRU eviction + DuckDB fallback** | Disk spill | OOM-prone / partial fallback | Strict SQL subset |
-| **Open Formats & Zero-Copy** | **DuckDB / Parquet / Vortex** *(Iceberg planned)* + `.arrow()` | Yes | Parquet / Arrow | Proprietary storage-first |
+| Platform | Backend | Tested on | Status |
+| --- | --- | --- | --- |
+| Linux x86_64 + NVIDIA (`sm_75`–`sm_90`) | CUDA | RTX 4090, A100, H20, H100 | Supported |
+| Linux x86_64 + AMD (`gfx90a`, `gfx942`, `gfx1100`) | ROCm / HIP | MI300X, MI325X | Supported |
+| macOS arm64, Apple Silicon | Metal (`libtenzza_engine.dylib`) | M-series | In development |
+| Any machine without a supported GPU | DuckDB CPU | — | Supported (fallback) |
 
-### When It Makes Sense
+SQL coverage includes scans and filters, `LIKE` and regex, `GROUP BY` with up to 16 keys, `COUNT(DISTINCT)`, quantiles, all standard join types, `ORDER BY ... LIMIT`, window functions, set operations, exact 128-bit `DECIMAL`, and direct `read_parquet` / `read_vortex` scans. The full list of operators and C ABI functions is in the [operator support matrix](docs/operator-support-matrix.md).
 
-Dedicated GPUs sitting idle for low-concurrency dashboards rarely justify their cost. TenzzaDB fits best where GPU compute is either already available or heavily utilized:
-
-- **Existing Local GPUs**: Workstations, AI dev boxes, and *(with upcoming Metal support)* Apple Silicon Macs where the GPU is otherwise idle during local DuckDB/Parquet analysis or agent workflows.
-- **Elastic GPU Pools & AI Data Prep**: Stateless scans over Parquet/Vortex/Iceberg with fast cold start, borrowing off-peak Kubernetes GPU nodes for heavy SQL cleaning, deduplication, regex filtering, joins, and vector filtering.
-- **Sustained High-Throughput Analytics**: Workloads (attribution, quant backtesting, observability, multi-user BI) where a single GPU replaces multiple distributed CPU nodes and removes cross-node shuffle overhead.
-
-Reproducible, zero-tuning (`"tuned": "no"`) ClickBench 100M and random-SQL benchmarks: [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md).
-
----
-
-## SQL & Operator Support
-
-| Category | GPU-Accelerated Capabilities |
-| --- | --- |
-| **Scans & Filters** | Numeric/date/timestamp/bool scans, comparisons, `BETWEEN`, `IN`, `IS [NOT] NULL`, ZoneMap row-group pruning, direct `read_parquet` (SNAPPY/LZ4 GPU codec) & `read_vortex` |
-| **Strings & Regex** | Equality, `LIKE` / `NOT LIKE` (substring & multi-`%`), regex pre-filtering & NFA matching, `LENGTH`, `OCTET_LENGTH`, `SUBSTRING`, `LOWER`/`UPPER`, dictionary/FSST/DICT_FSST & Base-257 radix strings |
-| **Aggregations** | `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`/`VAR`/`CORR`, `QUANTILE`, up to 16-key `GROUP BY`, `L2Radix` high-cardinality GroupBy & bitmask distinct |
-| **Ordering & Limits** | Unbounded multi-key mixed-type `ORDER BY`, `ORDER BY ... LIMIT [OFFSET]`, grouped Top-N, late-materialized `TOP_N` over `JOIN`, unordered `LIMIT` early stop |
-| **Joins, Windows & Set Ops** | `INNER`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI`/`MARK`/`SINGLE`/`EXISTS` joins (up to 8-way), `TinyAlu` + bytecode-VM expressions, exact 128-bit `DECIMAL`, `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/running windows, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`) |
-| **Complex Plans (`mode="auto"`)** | Bottom-up `FragmentPushdown` offloads eligible leaf sources and streaming fragments to GPU while DuckDB finishes outer plans |
-
-Full operator and C ABI reference: [docs/operator-support-matrix.md](docs/operator-support-matrix.md).
-
----
-
-## Architecture
+## How it works
 
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="TenzzaDB execution pipeline inside DuckDB" src="docs/assets/architecture-light.svg" width="900">
+  <img alt="TenzzaDB execution pipeline inside DuckDB" src="docs/assets/architecture-light.svg" width="860">
 </picture>
 </div>
 
-1. **DuckDB Optimizer Hook & GPU-Aware Planning**: DuckDB parses, binds, and optimizes logically; TenzzaDB routes whole queries or heavy subtrees onto GPU over a 12-header pure-C ABI, or falls back transparently to DuckDB CPU.
-2. **4-Tier Portable Compute Engine (Pure Native C++, Zero Heavy Dependencies)**:
-   - *Tier 1 — General Operators*: Branch-free CUB/rocPRIM tensor primitives + micro-tiled bytecode VM for a solid universal performance floor.
-   - *Tier 2 — Direct Compressed-Column & Orthogonal Fusion*: `TinyAlu`, `FixedCompCursor`, `TransientDict`, `L2Radix`, `ZeroMat` star joins, and SWAR string kernels.
-   - *Tier 3 — Offline Build-Time AOT (TileLang)*: Dense tile/vector kernels generated offline into pure `.cu`/`.hip` and verified byte-exact in CI.
-   - *Tier 4 — Online Pure-C++ Async JIT (`NVRTC`/`hipRTC`, v2 roadmap)*: Non-blocking background compilation for deeply nested long-tail expressions.
-3. **Unified VRAM Memory & Compressed Column Store**: Compact fixed-width and string encodings with ZoneMaps, LRU arbitration, explicit pinning, and cooperative `con.interrupt()` cancellation.
+1. **DuckDB plans the query.** DuckDB parses, binds, and optimizes as usual. TenzzaDB then sends the whole plan, or its heaviest subtrees, to the GPU, and leaves everything else on DuckDB's CPU engine.
+2. **Plan once, then execute.** The physical plan is fixed before execution starts. At runtime, adaptation is limited to measured facts such as free VRAM, actual row counts, and skew. There is no trial-and-error routing.
+3. **General operators first.** Fast general GPU operators set the baseline for any query. Fused and encoding-aware kernels speed up common patterns, and every one of them must return exactly what the general operators return.
+4. **A GPU-resident column cache.** Compressed columns stay in VRAM, using zone maps, LRU eviction, and optional pinning, so repeated queries skip the PCIe transfer.
 
-Deep dive: [docs/architecture.md](docs/architecture.md).
+Details: [architecture](docs/architecture.md) · [writing a new kernel](docs/extending-kernels.md).
 
----
+<details>
+<summary>Self-evolving kernels with coding agents</summary>
+<br>
 
-## Self-Evolving Kernel Optimization
+TenzzaDB includes an agent skill, [`.agents/skills/tenzza-evolve`](.agents/skills/tenzza-evolve/SKILL.md), that lets coding agents profile your workload, write portable CUDA/ROCm kernels in isolated worktrees, and promote a kernel only after it passes lint, DuckDB result parity, tests on unseen renamed SQL, and a measured speedup.
 
-TenzzaDB ships with [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md) so coding agents (Claude Code, Codex, Antigravity, etc.) can profile your workload and evolve portable GPU kernels automatically.
-
-<div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/self-evo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/self-evo-light.svg">
-  <img alt="TenzzaDB self-evolving GPU kernel optimization loop" src="docs/assets/self-evo-light.svg" width="900">
+  <img alt="TenzzaDB self-evolving GPU kernel optimization loop" src="docs/assets/self-evo-light.svg" width="860">
 </picture>
-</div>
 
-- Profiles hotspots (`scripts/evolve/profile_workload.py`) and develops portable CUDA/ROCm kernels in isolated Git worktrees.
-- Red-teams edge cases (skew, NULLs, NaN/Inf, wide strings) and locks minimized regressions into tests.
-- Verifies every candidate via the trusted-base gate (`scripts/evolve/verify_candidate.py`): clean build & anti-hack lint, DuckDB oracle parity, unseen renamed SQL generalization, and measured GPU speedup.
+</details>
 
----
+## Limitations
 
-## Scope & Roadmap
+- **Development snapshot.** Version `0.1.0.dev0`. There is no stable release yet, and APIs may change.
+- **Build from source.** Prebuilt wheels (`pip install tenzza`) and a DuckDB community extension are planned.
+- **DuckDB 1.3.0 only.** Other DuckDB versions are not supported yet.
+- **Single node, single GPU.** Data larger than VRAM is streamed and evicted automatically, but there is no multi-GPU or distributed execution.
+- **Fallback is silent by design.** In `auto` mode, unsupported queries run on the CPU. Use `tenzza.status()` or `EXPLAIN ANALYZE` to see what happened, or `mode="gpu"` to make fallbacks an error.
 
-- **Current Scope**: Single-node, single-GPU DuckDB extension on Linux `x86_64` (NVIDIA & AMD GPUs); datasets larger than VRAM stream through the unified cache with automatic eviction and clean CPU fallback.
-- **Active v2 Roadmap**:
-  - **Core Engine**: Unified `MemoryArbitrator` + Host Spill, `VARCHAR_DICT_TRANSIENT` & native nested columns (`LIST`/`STRUCT`/`MAP`), Morsel streaming pipeline, `GpuPostOptimizer` + `DagCteCache`, `GpuAdmissionGate` + `< 2 ms` device-flag cancellation, built-in GPU `EXPLAIN ANALYZE`.
-  - **SQL & Lakehouse**: Full SQL Window framing (`RANGE`/`GROUPS`/`EXCLUDE`), `STRING_AGG`/`LIST_AGG`, Range & ASOF Join, writable `.tzdb` Delta/Delete-Vector/Compaction, **Apache Iceberg** + **GPUDirect Storage (GDS)**, GPU `JSON`, IANA TZDB `TIMESTAMPTZ`, GPU vector search (`FLOAT[D]` + Filtered Top-K / IVF-PQ ANN), and pure-C++ `libnvrtc`/`libhiprtc` async Whole-Stage JIT.
-  - **Apple Silicon Mac (`macOS arm64` / Metal)**: Native `metal-cpp` backend (`libtenzza_engine.dylib`) using Apple Silicon Unified Memory (zero-copy `H2D/D2H = 0 ms`, Metal 4 / MSL runtime compilation).
-  - **Distribution**: Prebuilt Python wheels (`pip install tenzza`) and signed DuckDB Community Extension (`INSTALL tenzza FROM community`).
+## Roadmap
 
-Full tracker: [docs/roadmap.md](docs/roadmap.md).
+Apple Silicon (Metal) backend · prebuilt wheels and a DuckDB community extension · Apache Iceberg and GPUDirect Storage · GPU JSON and vector search · asynchronous whole-stage JIT. The full plan and what is out of scope are in [docs/roadmap.md](docs/roadmap.md).
 
----
+## Contributing
 
-## Development & Contributing
+We welcome bug reports, benchmark reports, and pull requests. Before you open a PR:
 
 ```bash
-make lint               # static anti-hack, ROCm portability, hygiene, and TileLang codegen sync checks
-make verify-quick       # fast unit, C ABI, differential, plan-fuzz, and regression gate
-make verify-packaging   # portable $ORIGIN RPATH, zero-heavy-dependency, and C ABI checks
+make lint           # anti-benchmark-tuning, ROCm portability, code hygiene, codegen sync
+make verify-quick   # unit, C ABI, differential, and plan-fuzz tests (about 2 minutes)
 ```
 
-- Contributing & kernel guide: [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/extending-kernels.md](docs/extending-kernels.md)
-- Reference docs: [SQL interface](docs/sql-interface.md) · [Benchmarks](docs/benchmarks.md) · [Troubleshooting](docs/troubleshooting.md) · [Docs index](docs/README.md)
-- Policies: [SUPPORT.md](SUPPORT.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [CITATION.cff](CITATION.cff)
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the design rules, and [SUPPORT.md](SUPPORT.md) for where to ask questions. Report security issues privately as described in [SECURITY.md](SECURITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 <details>
-<summary>Citation (BibTeX)</summary>
+<summary>Citation</summary>
 
 ```bibtex
 @software{tenzzadb2026,
@@ -275,4 +248,4 @@ make verify-packaging   # portable $ORIGIN RPATH, zero-heavy-dependency, and C A
 
 ## License
 
-Original material is available under [MITNAR-1.0](LICENSE). AI-assisted development is allowed. Training models on the work and AI replication require separate permission. See [NOTICE](NOTICE) for prior grants and exceptions. Copyright TenzzaLab.
+Original material is licensed under [MITNAR-1.0](LICENSE). AI-assisted development is allowed. Training models on this work and AI replication require separate permission. See [NOTICE](NOTICE) for earlier grants and exceptions. Copyright TenzzaLab.
