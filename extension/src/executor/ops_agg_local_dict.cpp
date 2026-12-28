@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
-// Scalar dictionary aggregation changes are licensed under LicenseRef-MITNAR-1.0.
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Scalar dictionary and exact weighted AVG changes: MITNAR-1.0, TenzzaLab 2026.
 // Ephemeral LocalDict compressed-domain weighted pre-aggregation (native A3).
 // Strict -std=c++11; ZERO SC-07 tier-flag tokens; ZERO SC-08 raw function.name lowering;
 // multi-GPU DeviceId safe (uses explicit state.device_id).
@@ -234,22 +234,6 @@ DeviceColumn BuildLocalDictWeightedProductI128OnGpu(ExecRuntimeState &state, con
     b.Emit(TENZZA_EOP_MULTIPLY, static_cast<uint8_t>(lhs + 3u), lhs, static_cast<uint8_t>(lhs + 2u), 0u, TENZZA_DTYPE_I128);
     std::vector<const DeviceColumn *> ins; ins.push_back(&vcol); ins.push_back(&wcol);
     return RunCompiledProgramOnGpu(state, b.prog, ins, LogicalType::HUGEINT);
-}
-
-DeviceColumn BuildLocalDictWeightedProductF64OnGpu(ExecRuntimeState &state, const DeviceColumn &vf64, const DeviceColumn &wcol) {
-    fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_F64); b.Col(0u, 0u, TENZZA_DTYPE_F64); b.Col(1u, 1u, TENZZA_DTYPE_I64);
-    b.Emit(TENZZA_EOP_CAST, 2u, 1u, 0u, 0u, TENZZA_DTYPE_F64); b.Emit(TENZZA_EOP_MULTIPLY, 3u, 0u, 2u, 0u, TENZZA_DTYPE_F64);
-    std::vector<const DeviceColumn *> ins; ins.push_back(&vf64); ins.push_back(&wcol);
-    return RunCompiledProgramOnGpu(state, b.prog, ins, LogicalType::DOUBLE);
-}
-
-DeviceColumn BuildLocalDictWeightedAvgDivF64OnGpu(ExecRuntimeState &state, const DeviceColumn &scol, const DeviceColumn &ccol) {
-    DeviceColumn sf = (scol.dtype == TENZZA_DTYPE_F64) ? ShareColumn(scol) : CastColumnOnGpu(state, scol, LogicalType::DOUBLE);
-    DeviceColumn cf = (ccol.dtype == TENZZA_DTYPE_F64) ? ShareColumn(ccol) : CastColumnOnGpu(state, ccol, LogicalType::DOUBLE);
-    fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_F64); b.Col(0u, 0u, TENZZA_DTYPE_F64); b.Col(1u, 1u, TENZZA_DTYPE_F64);
-    b.Emit(TENZZA_EOP_DIVIDE, 2u, 0u, 1u, 0u, TENZZA_DTYPE_F64);
-    std::vector<const DeviceColumn *> ins; ins.push_back(&sf); ins.push_back(&cf);
-    return RunCompiledProgramOnGpu(state, b.prog, ins, LogicalType::DOUBLE);
 }
 
 bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_node, LocalDictPreAggPlan &plan_out) {
@@ -568,8 +552,22 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
     LocalDictWeightsHandleGuard handle_guard(raw_handle, ld_api.destroy);
     if (prep_rc != 0) return false;
 
-    auto ret_empty_a3 = [&]() -> bool {
+    const size_t var_pos = state.stats.executed_variants.size();
+    auto record_a3 = [&]() {
+        const bool had_a3 = std::find(state.stats.executed_variants.begin(), state.stats.executed_variants.end(),
+                                      "agg.a3_compressed_preagg") != state.stats.executed_variants.end();
         state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
+        if (!had_a3 && var_pos < state.stats.executed_variants.size()) {
+            std::rotate(state.stats.executed_variants.begin() + static_cast<std::vector<std::string>::difference_type>(var_pos),
+                        state.stats.executed_variants.end() - 1, state.stats.executed_variants.end());
+            if (var_pos == 0u) {
+                state.stats.primary_variant = "agg.a3_compressed_preagg";
+                state.stats.primary_operator_family = "grouped_agg_compressed_preagg";
+            }
+        }
+    };
+    auto ret_empty_a3 = [&]() -> bool {
+        record_a3();
         out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
         return true;
     };
@@ -716,7 +714,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                 auto finish_exact = [&](DeviceColumn &&ek, DeviceColumn &&ew) -> bool {
                     DeviceTable eo; run_wsum(std::move(ek), std::move(ew), eo, nullptr);
                     if (eo.row_count > 0ULL) eo = ApplyDeferredDictTopKOnGpu(state, std::move(eo), agg_node, *override_opts, 1u, 1u);
-                    state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg"); out_table = std::move(eo); return true;
+                    record_a3(); out_table = std::move(eo); return true;
                 };
                 if (rec_h32 && h32_cur == ld_plan.out_rows) {
                     DeviceColumn sh32 = ExtractLow32FromU64OnGpu(state, surv_h); DeviceBuffer dhids; uint64_t hcnt = 0ULL;
@@ -765,7 +763,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
             DeviceTable fo = tiers.empty() ? MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id) : std::move(tiers[0].tbl);
             tiers.clear();
             if (override_opts && override_opts->has_limit && fo.row_count > 0ULL) fo = ApplyDeferredDictTopKOnGpu(state, std::move(fo), agg_node, *override_opts, 1u, 1u);
-            state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg"); out_table = std::move(fo); return true;
+            record_a3(); out_table = std::move(fo); return true;
         }
         return false;
     }
@@ -786,7 +784,7 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
         wt.columns.push_back(EvalExprWithNodePlan(state, cur_dict, agg_node, *agg_node.groups[k], ExprLoweringSite::GROUP_BY_KEY)); kspecs.push_back(ks);
     }
     const uint32_t widx0 = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(std::move(weights_col));
-    struct RewrittenAggMap { bool is_avg; uint32_t s0, s1; uint8_t dec_scale; LogicalType rt; RewrittenAggMap() : is_avg(false), s0(0u), s1(0u), dec_scale(0u), rt(LogicalType::BIGINT) {} };
+    struct RewrittenAggMap { bool is_avg; uint32_t s0, s1; LogicalType avg_in_type, rt; RewrittenAggMap() : is_avg(false), s0(0u), s1(0u), avg_in_type(LogicalType::INVALID), rt(LogicalType::BIGINT) {} };
     std::vector<TenzzaAggSpec> aspecs; std::vector<LogicalType> oat; std::vector<TenzzaDType> oad;
     std::vector<uint64_t> oav; std::vector<DeviceBuffer> kept_fm; std::vector<RewrittenAggMap> amaps;
     auto push_as = [&](TenzzaAggOpKind op, uint32_t vc, const LogicalType &lt, TenzzaDType dt, uint64_t vcap, const uint64_t *fm) -> uint32_t {
@@ -824,21 +822,21 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
                 } else if (kind == LD_AGG_SUM_I128) {
                     const uint32_t pi = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(BuildLocalDictWeightedProductI128OnGpu(state, vcol, wt.columns[widx0]));
                     rm.s0 = push_as(TENZZA_AGG_OP_SUM_I128, pi, rm.rt, TENZZA_DTYPE_I128, 0ULL, filter);
-                } else if (kind == LD_AGG_SUM_F64) {
-                    DeviceColumn vf = (vcol.dtype == TENZZA_DTYPE_F64) ? std::move(vcol) : CastColumnOnGpu(state, vcol, LogicalType::DOUBLE);
-                    const uint32_t pi = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(BuildLocalDictWeightedProductF64OnGpu(state, vf, wt.columns[widx0]));
-                    rm.s0 = push_as(TENZZA_AGG_OP_SUM_F64, pi, LogicalType::DOUBLE, TENZZA_DTYPE_F64, 0ULL, nullptr);
                 } else if (kind == LD_AGG_AVG) {
-                    rm.is_avg = true; if (agg.children[0]->return_type.id() == LogicalTypeId::DECIMAL) rm.dec_scale = DecimalType::GetScale(agg.children[0]->return_type);
-                    const uint64_t *fm = nullptr; if (vcol.has_nulls && !vcol.valid_bits.Empty()) { kept_fm.push_back(vcol.valid_bits.Share()); fm = kept_fm.back().As<uint64_t>(); }
+                    if (!IsLocalDictIntDType(vcol.dtype) || vcol.dtype == TENZZA_DTYPE_I128) throw InternalException("[OWNER:PLANNER_LOWER] LocalDictPreAgg AVG requires exact <=64-bit integer input");
+                    rm.is_avg = true; rm.avg_in_type = agg.children[0]->return_type;
+                    uint32_t wi = widx0;
+                    if (vcol.has_nulls || vcol.logical_type.id() == LogicalTypeId::SQLNULL) { wi = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(BuildLocalDictMaskedWeightI64OnGpu(state, vcol, wt.columns[widx0])); }
                     const uint32_t pi = static_cast<uint32_t>(wt.columns.size());
-                    if (IsLocalDictIntDType(vcol.dtype)) { wt.columns.push_back(BuildLocalDictWeightedProductI128OnGpu(state, vcol, wt.columns[widx0])); rm.s0 = push_as(TENZZA_AGG_OP_SUM_I128, pi, LogicalType::HUGEINT, TENZZA_DTYPE_I128, 0ULL, nullptr); }
-                    else { DeviceColumn vf = (vcol.dtype == TENZZA_DTYPE_F64) ? std::move(vcol) : CastColumnOnGpu(state, vcol, LogicalType::DOUBLE); wt.columns.push_back(BuildLocalDictWeightedProductF64OnGpu(state, vf, wt.columns[widx0])); rm.s0 = push_as(TENZZA_AGG_OP_SUM_F64, pi, LogicalType::DOUBLE, TENZZA_DTYPE_F64, 0ULL, nullptr); }
-                    rm.s1 = push_as(TENZZA_AGG_OP_SUM_I128, widx0, LogicalType::HUGEINT, TENZZA_DTYPE_I128, 0ULL, fm);
-                } else {
+                    wt.columns.push_back(BuildLocalDictWeightedProductI128OnGpu(state, vcol, wt.columns[widx0]));
+                    rm.s0 = push_as(TENZZA_AGG_OP_SUM_I128, pi, LogicalType::HUGEINT, TENZZA_DTYPE_I128, 0ULL, filter);
+                    rm.s1 = push_as(TENZZA_AGG_OP_SUM_I128, wi, LogicalType::HUGEINT, TENZZA_DTYPE_I128, 0ULL, filter);
+                } else if (kind == LD_AGG_MIN || kind == LD_AGG_MAX) {
                     const uint64_t vcap = (vcol.dtype == TENZZA_DTYPE_VARCHAR && !vcol.IsStoreRef()) ? std::max<uint64_t>(16ULL, vcol.byte_count) : 0ULL;
                     const uint32_t vi = static_cast<uint32_t>(wt.columns.size()); wt.columns.push_back(std::move(vcol));
                     rm.s0 = push_as((kind == LD_AGG_MIN) ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX, vi, rm.rt, plan.agg_minmax_dtypes[a], vcap, filter);
+                } else {
+                    throw InternalException("[OWNER:PLANNER_LOWER] Unsupported grouped LocalDictPreAgg kind=%d", static_cast<int>(kind));
                 }
             }
             amaps.push_back(std::move(rm));
@@ -862,15 +860,16 @@ bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &a
     try { RunGroupedAggWithRetry(state, wt, kspecs, aspecs, oat, oad, oav, TENZZA_AGG_VARIANT_AUTO, true, &eff_opts, d_rep, okc, oac, rd); }
     catch (const FlatVarcharOverflowException &) { return false; }
 
-    state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
+    record_a3();
     DeviceTable out; out.row_count = rd.out_num_groups; out.device_id = state.device_id; out.bindings = agg_node.output_bindings; out.columns.reserve(num_keys + num_aggs);
     for (size_t k = 0u; k < okc.size(); ++k) out.columns.push_back(std::move(okc[k]));
     if (!plan.synthetic_count) {
         for (size_t a = 0u; a < amaps.size(); ++a) {
             const RewrittenAggMap &rm = amaps[a]; DeviceColumn col;
             if (rm.is_avg) {
-                col = BuildLocalDictWeightedAvgDivF64OnGpu(state, oac[rm.s0], oac[rm.s1]);
-                if (rm.dec_scale > 0u) col = ScaleDecimalF64OnGpu(state, col, rm.dec_scale);
+                col = out.row_count
+                    ? agg_sink_detail::FinalizeMorselAvg(state, oac[rm.s0], oac[rm.s1], rm.avg_in_type)
+                    : AllocateDeviceColumn(rm.rt, TENZZA_DTYPE_F64, 0ULL, 0ULL, false, state.device_id);
                 col.logical_type = rm.rt;
             } else col = agg_sink_detail::CastAggColToReturnType(state, std::move(oac[rm.s0]), rm.rt);
             out.columns.push_back(std::move(col));

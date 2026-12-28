@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Exact integer AVG finalization changes: MITNAR-1.0, TenzzaLab 2026.
 // Zero-copy S1 LocalDict slice grouped aggregation.
 // Strict -std=c++11; ZERO SC-07 tier-flag tokens; ZERO SC-08 raw function.name lowering.
 
@@ -105,12 +106,11 @@ bool ExtractConstExactInt64Local(const Expression &expr, int64_t &out_val) {
            Hugeint::TryCast<int64_t>(HugeIntValue::Get(ce.value), out_val);
 }
 
-bool ExtractConstNumericOffsetLocal(const Expression &expr, int64_t &int_out, double &f64_out,
-                                       bool &exact_int_out) {
+bool ExtractConstExactIntOffsetLocal(const Expression &expr, int64_t &int_out) {
     int64_t iv = 0LL;
     if (ExtractConstExactInt64Local(expr, iv)) {
         if (iv < -(1LL << 40) || iv > (1LL << 40)) return false;
-        int_out = iv; f64_out = static_cast<double>(iv); exact_int_out = true;
+        int_out = iv;
         return true;
     }
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
@@ -118,8 +118,11 @@ bool ExtractConstNumericOffsetLocal(const Expression &expr, int64_t &int_out, do
     const LogicalTypeId id = ce.value.type().id();
     if (ce.value.IsNull() || (id != LogicalTypeId::DOUBLE && id != LogicalTypeId::FLOAT)) return false;
     const double dv = ce.value.GetValue<double>();
-    if (!std::isfinite(dv)) return false;
-    int_out = 0LL; f64_out = dv; exact_int_out = false;
+    if (!std::isfinite(dv) || std::trunc(dv) != dv ||
+        dv < -static_cast<double>(1LL << 40) || dv > static_cast<double>(1LL << 40)) {
+        return false;
+    }
+    int_out = static_cast<int64_t>(dv);
     return true;
 }
 
@@ -220,6 +223,37 @@ DeviceColumn ComputeAffineSumI128OnGpu(ExecRuntimeState &state, const DeviceColu
         MakeConstantColumnOnGpu(Value::BIGINT(offset), LogicalType::BIGINT, cnt_i64.row_count, state.device_id);
     DeviceColumn prod = BuildLocalDictWeightedProductI128OnGpu(state, off_col, cnt_i64);
     return AddTwoColsOnGpu(state, sum_i128, prod, TENZZA_DTYPE_I128, LogicalType::HUGEINT);
+}
+
+bool HasS1DoubleL1OverflowOnGpu(ExecRuntimeState &state, const PrimitivesApiTable &papi,
+                                const DeviceColumn &key_col, const DeviceColumn &cnt_i64,
+                                const DeviceColumn &l1_i128) {
+    fused_stage_op::ExprProgBuilder b(3u, TENZZA_DTYPE_BOOL, TENZZA_EXPR_PROG_FLAG_USES_INT128);
+    b.Col(0u, 0u, static_cast<uint8_t>(key_col.dtype));
+    b.Emit(TENZZA_EOP_IS_NOT_NULL, 1u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    b.Col(2u, 1u, TENZZA_DTYPE_I64);
+    b.ConstI64(3u, TENZZA_DTYPE_I64, 0LL);
+    b.Emit(TENZZA_EOP_GREATER_THAN, 4u, 2u, 3u, 0u, TENZZA_DTYPE_BOOL);
+    b.Emit(TENZZA_EOP_AND, 5u, 1u, 4u, 0u, TENZZA_DTYPE_BOOL);
+    b.Col(6u, 2u, TENZZA_DTYPE_I128);
+    b.ConstI64(7u, TENZZA_DTYPE_I64, (1LL << 53));
+    b.Emit(TENZZA_EOP_CAST, 8u, 7u, 0u, 0u, TENZZA_DTYPE_I128);
+    b.Emit(TENZZA_EOP_GREATER_THAN, 9u, 6u, 8u, 0u, TENZZA_DTYPE_BOOL);
+    b.Emit(TENZZA_EOP_AND, 10u, 5u, 9u, 0u, TENZZA_DTYPE_BOOL);
+    std::vector<const DeviceColumn *> ins(3u);
+    ins[0] = &key_col; ins[1] = &cnt_i64; ins[2] = &l1_i128;
+    DeviceColumn bad_mask = RunCompiledProgramOnGpu(state, b.prog, ins, LogicalType::BOOLEAN);
+    const uint64_t n = bad_mask.row_count;
+    if (n == 0ULL) return false;
+    if (!papi.select_nonzero) return true;
+    DeviceBuffer d_bad_ids(n * sizeof(uint32_t), state.device_id);
+    uint64_t bad_cnt = 0ULL;
+    if (papi.select_nonzero(bad_mask.data.As<uint8_t>(),
+                            bad_mask.has_nulls ? bad_mask.valid_bits.As<uint64_t>() : nullptr,
+                            n, d_bad_ids.As<uint32_t>(), &bad_cnt, state.device_id) != TENZZA_PRIM_OK) {
+        return true;
+    }
+    return bad_cnt > 0ULL;
 }
 
 } // namespace
@@ -378,18 +412,17 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
     };
     struct S1OutAggItem {
         S1OutAggKind kind;
-        bool is_utf8, exact_int_offset;
+        bool is_utf8, input_is_double;
         int64_t int_offset;
-        double f64_offset;
         LogicalType return_type;
         S1OutAggItem()
-            : kind(S1_OUT_COUNT_STAR), is_utf8(true), exact_int_offset(true), int_offset(0LL),
-              f64_offset(0.0), return_type(LogicalType::BIGINT) {}
+            : kind(S1_OUT_COUNT_STAR), is_utf8(true), input_is_double(false), int_offset(0LL),
+              return_type(LogicalType::BIGINT) {}
     };
 
-    std::function<bool(const Expression *, size_t, bool &, int64_t &, double &, bool &, int)>
+    std::function<bool(const Expression *, size_t, bool &, int64_t &, bool &, int)>
         parse_affine_len = [&](const Expression *e, size_t cur_p, bool &is_utf8_out,
-                               int64_t &int_off_out, double &f64_off_out, bool &exact_int_out,
+                               int64_t &int_off_out, bool &is_double_out,
                                int depth) -> bool {
         if (!e || depth > 8) return false;
         size_t p = cur_p;
@@ -404,8 +437,10 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
                  sid == LogicalTypeId::HUGEINT) &&
                 (did == LogicalTypeId::BIGINT || did == LogicalTypeId::HUGEINT ||
                  did == LogicalTypeId::DOUBLE);
-            return safe_widen && parse_affine_len(ce.child.get(), p, is_utf8_out, int_off_out,
-                                                  f64_off_out, exact_int_out, depth + 1);
+            if (!safe_widen || !parse_affine_len(ce.child.get(), p, is_utf8_out, int_off_out,
+                                                 is_double_out, depth + 1)) return false;
+            if (did == LogicalTypeId::DOUBLE) is_double_out = true;
+            return true;
         }
         if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
         const BoundFunctionExpression &fn = e->Cast<BoundFunctionExpression>();
@@ -416,7 +451,7 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
             StoreColSpec sp;
             if (!resolve_base_col(fn.children[0].get(), p, sp) || sp.cidx != base_sp.cidx) return false;
             is_utf8_out = (cname == "length");
-            int_off_out = 0LL; f64_off_out = 0.0; exact_int_out = true;
+            int_off_out = 0LL; is_double_out = false;
             return true;
         }
         if ((cname == "+" || cname == "-") && fn.children.size() == 2u && fn.children[0] &&
@@ -428,33 +463,25 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
             }
             const bool is_sub = (cname == "-");
             int64_t ci = 0LL;
-            double cf = 0.0;
-            bool c_exact = false;
             const Expression *other = nullptr;
-            if (ExtractConstNumericOffsetLocal(*fn.children[1], ci, cf, c_exact)) {
+            if (ExtractConstExactIntOffsetLocal(*fn.children[1], ci)) {
                 other = fn.children[0].get();
-                if (is_sub) { ci = -ci; cf = -cf; }
-            } else if (!is_sub && ExtractConstNumericOffsetLocal(*fn.children[0], ci, cf, c_exact)) {
+                if (is_sub) ci = -ci;
+            } else if (!is_sub && ExtractConstExactIntOffsetLocal(*fn.children[0], ci)) {
                 other = fn.children[1].get();
             } else {
                 return false;
             }
-            bool inner_utf8 = true, inner_exact = true;
+            bool inner_utf8 = true, inner_double = false;
             int64_t inner_i = 0LL;
-            double inner_f = 0.0;
-            if (!parse_affine_len(other, p, inner_utf8, inner_i, inner_f, inner_exact, depth + 1)) {
+            if (!parse_affine_len(other, p, inner_utf8, inner_i, inner_double, depth + 1)) {
                 return false;
             }
+            const int64_t combined = inner_i + ci;
+            if (combined < -(1LL << 40) || combined > (1LL << 40)) return false;
             is_utf8_out = inner_utf8;
-            if (inner_exact && c_exact) {
-                const int64_t combined = inner_i + ci;
-                if (combined < -(1LL << 40) || combined > (1LL << 40)) return false;
-                int_off_out = combined; f64_off_out = static_cast<double>(combined); exact_int_out = true;
-            } else {
-                const double combined_f = inner_f + cf;
-                if (!std::isfinite(combined_f)) return false;
-                int_off_out = 0LL; f64_off_out = combined_f; exact_int_out = false;
-            }
+            int_off_out = combined;
+            is_double_out = inner_double || (rid == LogicalTypeId::DOUBLE);
             return true;
         }
         return false;
@@ -481,12 +508,11 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
             item.kind = S1_OUT_COUNT_STAR;
         } else if (cname == "count" && agg.children.size() == 1u && agg.children[0]) {
             StoreColSpec sp;
-            bool du = true, dex = true;
+            bool du = true, dd = false;
             int64_t di = 0LL;
-            double df = 0.0;
             if (agg.return_type.id() != LogicalTypeId::BIGINT ||
                 !((resolve_base_col(agg.children[0].get(), 0u, sp) && sp.cidx == base_sp.cidx) ||
-                  parse_affine_len(agg.children[0].get(), 0u, du, di, df, dex, 0))) {
+                  parse_affine_len(agg.children[0].get(), 0u, du, di, dd, 0))) {
                 return false;
             }
             item.kind = S1_OUT_COUNT_COL;
@@ -496,8 +522,13 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
             if ((rid != LogicalTypeId::HUGEINT && rid != LogicalTypeId::BIGINT &&
                  rid != LogicalTypeId::DOUBLE) ||
                 !parse_affine_len(agg.children[0].get(), 0u, item.is_utf8, item.int_offset,
-                                  item.f64_offset, item.exact_int_offset, 0) ||
-                (!item.exact_int_offset && rid != LogicalTypeId::DOUBLE)) {
+                                  item.input_is_double, 0) ||
+                (item.input_is_double && rid != LogicalTypeId::DOUBLE)) {
+                return false;
+            }
+            const uint64_t abs_off = static_cast<uint64_t>(item.int_offset < 0LL ? -item.int_offset : item.int_offset);
+            if (item.input_is_double &&
+                static_cast<__int128>(abs_off) * static_cast<__int128>(src.total_rows) > (static_cast<__int128>(1) << 52)) {
                 return false;
             }
             item.kind = S1_OUT_SUM_LEN;
@@ -505,7 +536,12 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
         } else if (cname == "avg" && agg.children.size() == 1u && agg.children[0]) {
             if (agg.return_type.id() != LogicalTypeId::DOUBLE ||
                 !parse_affine_len(agg.children[0].get(), 0u, item.is_utf8, item.int_offset,
-                                  item.f64_offset, item.exact_int_offset, 0)) {
+                                  item.input_is_double, 0)) {
+                return false;
+            }
+            const uint64_t abs_off = static_cast<uint64_t>(item.int_offset < 0LL ? -item.int_offset : item.int_offset);
+            if (item.input_is_double &&
+                static_cast<__int128>(abs_off) * static_cast<__int128>(src.total_rows) > (static_cast<__int128>(1) << 52)) {
                 return false;
             }
             item.kind = S1_OUT_AVG_LEN;
@@ -582,8 +618,22 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
     if (rc != TENZZA_STRING_OK) return false;
 
     state.RecordKernelLaunch(1ULL);
-    state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
+    const size_t var_pos = state.stats.executed_variants.size();
+    auto record_a3 = [&]() {
+        const bool had_a3 = std::find(state.stats.executed_variants.begin(), state.stats.executed_variants.end(),
+                                      "agg.a3_compressed_preagg") != state.stats.executed_variants.end();
+        state.RecordVariant("agg.a3_compressed_preagg", "grouped_agg_compressed_preagg");
+        if (!had_a3 && var_pos < state.stats.executed_variants.size()) {
+            std::rotate(state.stats.executed_variants.begin() + static_cast<std::vector<std::string>::difference_type>(var_pos),
+                        state.stats.executed_variants.end() - 1, state.stats.executed_variants.end());
+            if (var_pos == 0u) {
+                state.stats.primary_variant = "agg.a3_compressed_preagg";
+                state.stats.primary_operator_family = "grouped_agg_compressed_preagg";
+            }
+        }
+    };
     if (out_num_groups == 0ULL) {
+        record_a3();
         out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
         return true;
     }
@@ -609,6 +659,20 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
             (need_min_src && !DownloadRawVarcharViewToHostLocal(papi, out_min_view, G, state.device_id, h_min)) ||
             (need_max_src && !DownloadRawVarcharViewToHostLocal(papi, out_max_view, G, state.device_id, h_max))) return false;
         raw_guard.Reset();
+        if (need_sum_len) {
+            for (size_t a = 0u; a < out_items.size(); ++a) {
+                const S1OutAggItem &item = out_items[a];
+                if (!item.input_is_double || (item.kind != S1_OUT_SUM_LEN && item.kind != S1_OUT_AVG_LEN)) continue;
+                const uint64_t abs_off = static_cast<uint64_t>(item.int_offset < 0LL ? -item.int_offset : item.int_offset);
+                for (uint64_t g = 0ULL; g < G; ++g) {
+                    const uint64_t cnt = h_counts[static_cast<size_t>(g)];
+                    if (!h_key.Valid(g) || cnt == 0ULL) continue;
+                    const __int128 l1 = static_cast<__int128>(h_sum_len[static_cast<size_t>(g)]) +
+                                        static_cast<__int128>(abs_off) * static_cast<__int128>(cnt);
+                    if (l1 > (static_cast<__int128>(1) << 53)) return false;
+                }
+            }
+        }
 
         auto fill_str_vec = [&](Vector &vec, uint64_t base, uint64_t batch, const HostVarcharColumn &hc, bool mask_by_key) {
             string_t *sdst = FlatVector::GetData<string_t>(vec);
@@ -649,17 +713,19 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
                         const uint64_t slen = h_sum_len[static_cast<size_t>(g)];
                         const __int128 tot_i = static_cast<__int128>(slen) + static_cast<__int128>(item.int_offset) * static_cast<__int128>(cnt);
                         if (is_avg) {
-                            FlatVector::GetData<double>(av)[j] = item.exact_int_offset
-                                ? (static_cast<double>(tot_i) / static_cast<double>(cnt))
-                                : (static_cast<double>(slen) / static_cast<double>(cnt) + item.f64_offset);
+                            if (item.input_is_double) {
+                                FlatVector::GetData<double>(av)[j] = static_cast<double>(tot_i) / static_cast<double>(cnt);
+                            } else {
+                                hugeint_t hv; hv.lower = static_cast<uint64_t>(tot_i); hv.upper = static_cast<int64_t>(tot_i >> 64);
+                                FlatVector::GetData<double>(av)[j] = static_cast<double>(Hugeint::Cast<long double>(hv) / cnt);
+                            }
                         } else if (rid == LogicalTypeId::HUGEINT) {
                             hugeint_t hv; hv.lower = static_cast<uint64_t>(tot_i); hv.upper = static_cast<int64_t>(tot_i >> 64);
                             FlatVector::GetData<hugeint_t>(av)[j] = hv;
                         } else if (rid == LogicalTypeId::BIGINT) {
                             FlatVector::GetData<int64_t>(av)[j] = static_cast<int64_t>(tot_i);
                         } else {
-                            FlatVector::GetData<double>(av)[j] = item.exact_int_offset
-                                ? static_cast<double>(tot_i) : (static_cast<double>(slen) + item.f64_offset * static_cast<double>(cnt));
+                            FlatVector::GetData<double>(av)[j] = static_cast<double>(tot_i);
                         }
                     }
                 } else {
@@ -682,6 +748,21 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
         DeviceColumn min_col = need_min_src ? copy_v(out_min_view) : DeviceColumn();
         DeviceColumn max_col = need_max_src ? copy_v(out_max_view) : DeviceColumn();
         raw_guard.Reset();
+        if (need_sum_len) {
+            bool has_double_len = false;
+            int64_t max_abs_off = 0LL;
+            for (size_t a = 0u; a < out_items.size(); ++a) {
+                const S1OutAggItem &item = out_items[a];
+                if (!item.input_is_double || (item.kind != S1_OUT_SUM_LEN && item.kind != S1_OUT_AVG_LEN)) continue;
+                has_double_len = true;
+                const int64_t abs_off = item.int_offset < 0LL ? -item.int_offset : item.int_offset;
+                if (abs_off > max_abs_off) max_abs_off = abs_off;
+            }
+            if (has_double_len) {
+                DeviceColumn l1_i128 = ComputeAffineSumI128OnGpu(state, sum_i128, cnt_i64, max_abs_off);
+                if (HasS1DoubleL1OverflowOnGpu(state, papi, key_col, cnt_i64, l1_i128)) return false;
+            }
+        }
 
         out.row_count = G; out.device_id = state.device_id; out.bindings = agg_node.output_bindings;
         out.columns.reserve(1u + out_items.size()); out.columns.push_back(ShareColumn(key_col));
@@ -690,23 +771,13 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
             if (item.kind == S1_OUT_COUNT_STAR) col = ShareColumn(cnt_i64);
             else if (item.kind == S1_OUT_COUNT_COL) col = MaskColByKeyValidityOnGpu(state, key_col, cnt_i64, true);
             else if (item.kind == S1_OUT_SUM_LEN) {
-                if (item.exact_int_offset) {
-                    DeviceColumn tot128 = MaskColByKeyValidityOnGpu(state, key_col, ComputeAffineSumI128OnGpu(state, sum_i128, cnt_i64, item.int_offset), false);
-                    col = (item.return_type.id() == LogicalTypeId::HUGEINT) ? std::move(tot128) : CastColumnOnGpu(state, tot128, item.return_type);
-                } else {
-                    DeviceColumn sum_f64 = CastColumnOnGpu(state, sum_i128, LogicalType::DOUBLE);
-                    DeviceColumn off_col = MakeConstantColumnOnGpu(Value::DOUBLE(item.f64_offset), LogicalType::DOUBLE, G, state.device_id);
-                    DeviceColumn prod_f64 = BuildLocalDictWeightedProductF64OnGpu(state, off_col, cnt_i64);
-                    col = MaskColByKeyValidityOnGpu(state, key_col, AddTwoColsOnGpu(state, sum_f64, prod_f64, TENZZA_DTYPE_F64, LogicalType::DOUBLE), false);
-                }
+                DeviceColumn tot128 = MaskColByKeyValidityOnGpu(state, key_col, ComputeAffineSumI128OnGpu(state, sum_i128, cnt_i64, item.int_offset), false);
+                col = (item.return_type.id() == LogicalTypeId::HUGEINT) ? std::move(tot128) : CastColumnOnGpu(state, tot128, item.return_type);
             } else if (item.kind == S1_OUT_AVG_LEN) {
-                DeviceColumn avg_f64 = item.exact_int_offset
-                    ? BuildLocalDictWeightedAvgDivF64OnGpu(state, ComputeAffineSumI128OnGpu(state, sum_i128, cnt_i64, item.int_offset), cnt_i64)
-                    : BuildLocalDictWeightedAvgDivF64OnGpu(state, sum_i128, cnt_i64);
-                if (!item.exact_int_offset && item.f64_offset != 0.0) {
-                    DeviceColumn off_col = MakeConstantColumnOnGpu(Value::DOUBLE(item.f64_offset), LogicalType::DOUBLE, G, state.device_id);
-                    avg_f64 = AddTwoColsOnGpu(state, avg_f64, off_col, TENZZA_DTYPE_F64, LogicalType::DOUBLE);
-                }
+                DeviceColumn tot128 = ComputeAffineSumI128OnGpu(state, sum_i128, cnt_i64, item.int_offset);
+                DeviceColumn avg_f64 = item.input_is_double
+                    ? agg_sink_detail::FinalizeMorselAvg(state, CastColumnOnGpu(state, tot128, LogicalType::DOUBLE), cnt_i64, LogicalType::DOUBLE)
+                    : agg_sink_detail::FinalizeMorselAvg(state, tot128, cnt_i64, LogicalType::BIGINT);
                 col = MaskColByKeyValidityOnGpu(state, key_col, avg_f64, false);
             } else {
                 col = ShareColumn((item.kind == S1_OUT_MIN_SRC) ? min_col : max_col);
@@ -722,6 +793,7 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
         out = ApplyDeferredDictTopKOnGpu(state, std::move(out), agg_node, *override_opts, 1u, out_items.size());
         out.bindings = agg_node.output_bindings;
     }
+    record_a3();
     out_table = std::move(out);
     return true;
 }

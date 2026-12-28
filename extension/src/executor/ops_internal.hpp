@@ -537,14 +537,6 @@ DeviceColumn BuildLocalDictWeightedProductI128OnGpu(ExecRuntimeState &state,
                                                        const DeviceColumn &val_col,
                                                        const DeviceColumn &weights_col);
 
-DeviceColumn BuildLocalDictWeightedProductF64OnGpu(ExecRuntimeState &state,
-                                                      const DeviceColumn &val_f64,
-                                                      const DeviceColumn &weights_col);
-
-DeviceColumn BuildLocalDictWeightedAvgDivF64OnGpu(ExecRuntimeState &state,
-                                                     const DeviceColumn &sum_col,
-                                                     const DeviceColumn &cnt_col);
-
 bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_node,
                                 LocalDictPreAggPlan &plan_out);
 

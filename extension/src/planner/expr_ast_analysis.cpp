@@ -1343,6 +1343,36 @@ static bool ScalarDictOperandSafe(const Expression &e) {
     return ValidateExprDetailsRecursive(fn, reason);
 }
 
+// Grouped dictionary pre-aggregation safety gates: LicenseRef-MITNAR-1.0, TenzzaLab 2026.
+static bool HasTemporalEqualityLeafAst(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::INTERVAL:
+    case LogicalTypeId::TIME_TZ:
+        return true;
+    case LogicalTypeId::LIST:
+    case LogicalTypeId::MAP:
+        return HasTemporalEqualityLeafAst(ListType::GetChildType(t));
+    case LogicalTypeId::ARRAY:
+        return HasTemporalEqualityLeafAst(ArrayType::GetChildType(t));
+    case LogicalTypeId::STRUCT: {
+        const auto &children = StructType::GetChildTypes(t);
+        for (size_t i = 0u; i < children.size(); ++i) {
+            if (HasTemporalEqualityLeafAst(children[i].second)) return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool IsSafeLocalDictWeightedIntOrDecType(const LogicalType &t) {
+    if (t.IsIntegral()) {
+        return t.id() != LogicalTypeId::HUGEINT && t.id() != LogicalTypeId::UHUGEINT;
+    }
+    return t.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(t) <= 18u;
+}
+
 bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, LocalDictPreAggPlanAst &out) {
     out = LocalDictPreAggPlanAst();
     if (agg_node.groups.size() > TENZZA_AGG_MAX_KEYS || agg_node.children.size() != 1u || !agg_node.children[0] || (agg_node.groups.empty() && agg_node.expressions.empty())) return false;
@@ -1361,6 +1391,8 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
     std::unordered_set<uint64_t> cb; std::unordered_set<idx_t> cr; bool bad = false;
     for (size_t k = 0u; k < nk; ++k) {
         if (!agg_node.groups[k] || !pure(*agg_node.groups[k]) || !CollectExprRefsAst(*agg_node.groups[k], cb, cr, bad) || bad) return false;
+        const LogicalType &gt = agg_node.groups[k]->return_type;
+        if (gt.IsNested() || HasTemporalEqualityLeafAst(gt)) return false;
         if (!IsTrivialPassThroughOrCompressExpr(*agg_node.groups[k])) out.has_computed_expr = true;
     }
     if (out.synthetic_count) out.total_rewritten_aggs = 1u;
@@ -1384,28 +1416,35 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
             else return false;
             if (hv) {
                 if (agg.children.size() != 1u || !agg.children[0] || !pure(*agg.children[0])) return false;
+                const auto &t = agg.children[0]->return_type;
+                if (t.IsNested()) return false;
+                // DISTINCT and MIN/MAX over temporal equality domains need the
+                // normal executor's temporal comparison key instead of raw bits.
+                if ((kind == 2 || kind == 6 || kind == 7) && HasTemporalEqualityLeafAst(t)) return false;
                 if (kind == 3 || kind == 4 || kind == 5) {
+                    // Floating weighted SUM/AVG can reorder with cancellation and
+                    // weighted I128 multiplication is exact only for <=64-bit
+                    // integers and <=18-digit decimals; wider, floating, or typed
+                    // AVG inputs route to the normal GPU plan at plan time.
                     TenzzaDType cdt = TENZZA_DTYPE_I64;
-                    if (!TryMapLogicalTypeToBridgeDType(agg.children[0]->return_type, cdt) || (kind == 3 && !IsLocalDictIntDType(cdt)) || ((kind == 4 || kind == 5) && !IsLocalDictIntDType(cdt) && cdt != TENZZA_DTYPE_F32 && cdt != TENZZA_DTYPE_F64)) return false;
+                    if (kind == 4 || !TryMapLogicalTypeToBridgeDType(t, cdt) ||
+                        !IsSafeLocalDictWeightedIntOrDecType(t) || !IsLocalDictIntDType(cdt)) {
+                        return false;
+                    }
+                    if (kind == 5 &&
+                        (t.id() == LogicalTypeId::DECIMAL || t.id() == LogicalTypeId::SMALLINT)) {
+                        return false;
+                    }
                 }
                 if (scalar) {
-                    // Weighted multiplication is exact for <=64-bit integers
-                    // and a native row count. Floating sums/averages change
-                    // order, and 128-bit products may overflow before SUM.
-                    const auto &t = agg.children[0]->return_type;
-                    if (kind == 4 || kind == 5 || t.IsNested()) scalar_safe = false;
+                    // Scalar LocalDictPreAgg does not materialize AVG.
+                    if (kind == 5) scalar_safe = false;
                     TenzzaDType bridge_dt = TENZZA_DTYPE_I64;
                     if ((kind == 1 && t.id() != LogicalTypeId::SQLNULL &&
                          !TryMapLogicalTypeToBridgeDType(t, bridge_dt)) ||
                         (kind == 2 && !TryMapLogicalTypeToBridgeDType(t, bridge_dt))) {
                         scalar_safe = false;
                     }
-                    // DISTINCT in these domains needs the normal executor's
-                    // temporal comparison key instead of raw physical values.
-                    if (kind == 2 && (t.id() == LogicalTypeId::INTERVAL || t.id() == LogicalTypeId::TIME_TZ))
-                        scalar_safe = false;
-                    if (kind == 3 && (t.id() == LogicalTypeId::HUGEINT || t.id() == LogicalTypeId::UHUGEINT ||
-                        (t.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(t) > 18u))) scalar_safe = false;
                     if ((kind == 6 || kind == 7) && !(t.IsIntegral() || t.id() == LogicalTypeId::VARCHAR))
                         scalar_safe = false;
                 }
