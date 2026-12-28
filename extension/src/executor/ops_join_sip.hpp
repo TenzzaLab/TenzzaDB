@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native GPU Join SIP Pushdown (F5), Star-Join Probe->Agg Fusion (F6), & F13 Execution.
+// Native GPU Join SIP Pushdown (F5) & F13 Scalar Subquery / 2-Stage Agg Execution.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b).
 #pragma once
 
@@ -78,10 +78,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node, c
 // F5: Build-side Bloom + Min/Max SIP Pushdown (ops_join_sip.cpp).
 bool CanExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node);
 
-// F6: Star-Join `Hash Join Probe -> Grouped/Ungrouped Agg` zero-mat fusion (ops_join_agg.cpp).
-bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &out_table);
-
-// F13: Scalar Subquery error-guard, constant folding, & 2-stage GPU Agg (ops_join_agg.cpp).
+// F13: Scalar Subquery error-guard, constant folding, & 2-stage GPU Agg (ops_join_delim_setop.cpp).
 bool ExecuteScalarSubqueryErrorGuardProjection(ExecRuntimeState &state, const ExecNode &proj_node, DeviceTable &out_table);
 bool ExecuteScalarSubqueryJoinRhs(ExecRuntimeState &state, const ExecNode &join_node, DeviceTable &out_table);
 bool PrepareTwoStageGpuAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out);

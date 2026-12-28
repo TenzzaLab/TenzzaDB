@@ -10,7 +10,8 @@ Verifies:
      500K+ distinct fact groups): 3-way exact parity (DS=0 == DS=1 == DuckDB CPU),
      0 timeouts, 0 CPU fallbacks, fails closed from inline ZeroMat, and DS=0 <= 1.25 * DS=1.
   3. Star-Join + Small-NDV Dim-Key GROUP BY (<= 500 dim groups x 2M fact rows):
-     ZeroMat (JoinProbeExprAgg) still triggers cleanly with exact 3-way parity & speed.
+     executes natively via materialized COMPARISON_JOIN + AGGREGATE with exact
+     3-way parity, 0 CPU fallbacks, and DS=0 <= 1.25 * DS=1 no-cliff performance.
   4. Multi-shape No-Cliff synthetic guard across low/medium/high NDV, heavy skew, and
      VARCHAR dim-key grouping: 3-way exact parity + DS=0 <= 1.25 * DS=1 (5 ms floor).
 """
@@ -273,7 +274,7 @@ def test_aqe_runtime_stats_cache_run1_to_run2_feedback(tmp_path: Path) -> None:
 
 
 def test_star_join_high_ndv_fact_key_and_small_dim_key(tmp_path: Path) -> None:
-    """Star-Join + High-NDV Fact-Key fails closed (no cliff); Small-NDV Dim-Key triggers ZeroMat."""
+    """Star-Join high-NDV fact-key and small-NDV dim-key execute natively without cliff."""
     dev = _require_gpu()
     db_path = tmp_path / "star_join_no_cliff.duckdb"
     init_con = duckdb.connect(str(db_path), config={"threads": 2})
@@ -345,14 +346,14 @@ def test_star_join_high_ndv_fact_key_and_small_dim_key(tmp_path: Path) -> None:
         _assert_multiset_parity(rows_ds1, ref_high, label="high_ndv_fact_ds1")
         _assert_no_cliff(ms_ds0, ms_ds1, label="star_join_high_ndv_fact_key")
 
-        # Case B: Small-NDV dim-table fixed-width GROUP BY (<= 200 dim groups) -> ZeroMat triggers!
+        # Case B: Small-NDV dim-table fixed-width GROUP BY (<= 200 dim groups) -> materialized native join + agg!
         gpu_con.execute("SET tenzza_disable_specializations = false")
         dim_ds0, dim_ms0, dst0 = _time_hot_ms(gpu_con, sql_small_dim, runs=3)
         prof_dim = json.loads(gpu_con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
         assert int(dst0["cpu_fallback_executions"]) == 0
         dim_ops = [n.get("op_name") for n in prof_dim.get("nodes", [])]
-        assert "COMPARISON_JOIN" not in dim_ops and "AGGREGATE" in dim_ops, (
-            f"small bounded fixed dim-key agg should fuse COMPARISON_JOIN into ZeroMat AGGREGATE: {dim_ops}"
+        assert "COMPARISON_JOIN" in dim_ops and "AGGREGATE" in dim_ops, (
+            f"small bounded fixed dim-key agg should execute via materialized COMPARISON_JOIN + AGGREGATE: {dim_ops}"
         )
 
         gpu_con.execute("SET tenzza_disable_specializations = true")

@@ -638,8 +638,6 @@ void StampJoinDispatchAndGate(ExecNode &node,
         node.phys_plan.join_dispatch = JoinDispatchKind::AsofJoin;
     } else if (node.kind == ExecNodeKind::DELIM_JOIN) {
         node.phys_plan.join_dispatch = JoinDispatchKind::DelimJoin;
-    } else if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
-        node.phys_plan.join_dispatch = JoinDispatchKind::ZeroMatStar;
     } else if (node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown ||
                node.phys_plan.use_sip_bloom) {
         node.phys_plan.join_dispatch = JoinDispatchKind::SipHash;
@@ -744,8 +742,8 @@ void RunSelector2Recursive(ExecNode &node,
 
     node.phys_plan.use_sip_bloom = false;
     node.opt_prefer_sip_pushdown = false;
+    node.opt_prefer_zeromat_star = false;
     if (tier == ExecutionTier::Tier1Base) {
-        node.opt_prefer_zeromat_star = false;
         node.phys_plan.dict_meta.can_lift_join_on_codes = false;
     }
 
@@ -756,7 +754,10 @@ void RunSelector2Recursive(ExecNode &node,
     if (!is_join) return;
 
     node.phys_plan.execution_tier = tier;
-    if (tier == ExecutionTier::Tier1Base && IsTier2OnlyJoinForcedVariant(forced_variant)) {
+    if (forced_variant == "join.partitioned_zeromat") {
+        report.ok = false;
+        report.error = "INELIGIBLE_FORCED_VARIANT: 'join.partitioned_zeromat' has been retired";
+    } else if (tier == ExecutionTier::Tier1Base && IsTier2OnlyJoinForcedVariant(forced_variant)) {
         report.ok = false;
         report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant +
                        "' is a Tier-2 specialization and cannot run under Tier1Base";
@@ -918,10 +919,9 @@ void RunSelector2Recursive(ExecNode &node,
         checked_build_rows > 0ULL && checked_build_rows <= 4096ULL &&
         checked_build_ht_bytes <= cost_detail::SaturatingMulU64(smem_cap, 4ULL);
 
-    const bool part_zeromat_ok =
-        ShouldUsePartitionedZeroMatJoin(hw, build_rows, build_bpr, probe_rows);
     const bool radix_j3_preferred =
-        part_zeromat_ok || (build_ht_bytes > (l2 / 2ULL) && probe_rows >= 65536ULL);
+        ShouldUsePartitionedZeroMatJoin(hw, build_rows, build_bpr, probe_rows) ||
+        (build_ht_bytes > (l2 / 2ULL) && probe_rows >= 65536ULL);
 
     const ExecNode *build_child_ptr =
         (node.children.size() >= 2u)
@@ -1014,17 +1014,9 @@ void RunSelector2Recursive(ExecNode &node,
         node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
         node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
     } else {
-        if (node.opt_prefer_zeromat_star && build_trusted && !has_residual &&
-            forced_variant.empty()) {
-            node.phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
-            node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG;
-            node.phys_plan.fusion_kind = FusionBoundaryPlanKind::JoinProbeExprAgg;
-            node.phys_plan.selected_variant =
-                part_zeromat_ok ? "join.partitioned_zeromat"
-                                : (smem_broadcast_ok ? "join.j1_broadcast" : "join.j2_chained");
-        } else if (smem_broadcast_ok && forced_variant != "join.j2_chained" &&
-                   forced_variant != "join.j2_chained_probe" &&
-                   forced_variant != "join.j3_radix_partitioned") {
+        if (smem_broadcast_ok && forced_variant != "join.j2_chained" &&
+            forced_variant != "join.j2_chained_probe" &&
+            forced_variant != "join.j3_radix_partitioned") {
             node.phys_plan.join_strategy = JoinStrategy::HashJoinMaterialized;
             node.phys_plan.selected_variant = "join.j1_broadcast";
         } else if (sip_beneficial && forced_variant.empty()) {
@@ -1065,20 +1057,11 @@ void RunSelector2Recursive(ExecNode &node,
                        forced_variant == "join.j7_range_sort_merge") {
                 node.phys_plan.join_strategy = JoinStrategy::NestedLoopOrRangeJoin;
                 node.phys_plan.selected_variant = "join.j7_sort_merge_range";
-            } else if (forced_variant == "join.partitioned_zeromat") {
-                node.phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
-                node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG;
-                node.phys_plan.fusion_kind = FusionBoundaryPlanKind::JoinProbeExprAgg;
-                node.opt_prefer_zeromat_star = true;
-                node.phys_plan.selected_variant = "join.partitioned_zeromat";
             }
         }
 
         // Stamp explicit two-layer taxonomy & unified SIP vs Direct Probe costs.
-        if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
-            node.phys_plan.shape_encoding_policy = "zeromat_shape";
-            node.phys_plan.distribution_policy = "zeromat_dim_bounded";
-        } else if (node.phys_plan.dict_meta.can_lift_join_on_codes) {
+        if (node.phys_plan.dict_meta.can_lift_join_on_codes) {
             node.phys_plan.shape_encoding_policy = "local_dict";
         } else if (HasNarrow32EquiKey(node)) {
             node.phys_plan.shape_encoding_policy = "packed_narrow_key32";
@@ -1086,22 +1069,20 @@ void RunSelector2Recursive(ExecNode &node,
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         }
 
-        if (node.phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar) {
-            if (sip_beneficial ||
-                node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown) {
-                node.phys_plan.distribution_policy = "sip_bloom_filtered";
-                node.phys_plan.unified_cost_selected_ms = sip_cost.sip_ms;
-                node.phys_plan.unified_cost_alt_ms = sip_cost.direct_ms;
-                node.phys_plan.unified_cost_alt_strategy = "direct_probe";
-            } else {
-                node.phys_plan.distribution_policy =
-                    suppress_unfiltered_l2_sip
-                        ? "sip_suppressed_unfiltered_l2"
-                        : (radix_j3_preferred ? "radix_partitioned_j3" : "tier1_general");
-                node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
-                node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
-                node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
-            }
+        if (sip_beneficial ||
+            node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown) {
+            node.phys_plan.distribution_policy = "sip_bloom_filtered";
+            node.phys_plan.unified_cost_selected_ms = sip_cost.sip_ms;
+            node.phys_plan.unified_cost_alt_ms = sip_cost.direct_ms;
+            node.phys_plan.unified_cost_alt_strategy = "direct_probe";
+        } else {
+            node.phys_plan.distribution_policy =
+                suppress_unfiltered_l2_sip
+                    ? "sip_suppressed_unfiltered_l2"
+                    : (radix_j3_preferred ? "radix_partitioned_j3" : "tier1_general");
+            node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
+            node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
+            node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
         }
     }
 
@@ -1123,10 +1104,6 @@ void RunSelector2Recursive(ExecNode &node,
         if (sip_type_ok && HasAnyEquiCondition(node)) {
             AppendUniqueJoinStrategy(aqe.allowed_join_strategies,
                                      JoinStrategy::HashJoinSipPushdown);
-        }
-        if (!has_residual) {
-            AppendUniqueJoinStrategy(aqe.allowed_join_strategies,
-                                     JoinStrategy::HashJoinZeroMatStar);
         }
     }
     StampJoinDispatchAndGate(node, build_trust);

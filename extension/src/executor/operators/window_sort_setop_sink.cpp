@@ -788,9 +788,6 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
             if (!hto && can_t2) { try { if (ExecuteTopNOverStoreScan(state, node, out_table, nullptr)) return true; } catch (const FlatVarcharOverflowException &) {} }
 #endif
             break;
-        case ExecNodeKind::COMPARISON_JOIN: case ExecNodeKind::DELIM_JOIN: case ExecNodeKind::ASOF_JOIN:
-            if (!hto && can_t2) { try { if (ExecuteTopNOverJoin(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
-            break;
         default: break;
         }
     }

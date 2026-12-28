@@ -46,7 +46,6 @@ DeviceTable MakeHostBackedTable(ExecRuntimeState &state,
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 
 // Cross-TU public operator helpers.
-bool ExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table);
 bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &node, const ColumnDataCollection &in_coll,
                                        const vector<ColumnBinding> &in_bindings, ColumnDataCollection &out_collection);
 bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &input,

@@ -2144,37 +2144,33 @@ void TestReviewRegressionsP1AndP2() {
                    "aqe_fb run2 escalates A5 with unified cost & distribution_policy");
         RuntimeStatsCache::Instance().Clear();
     }
-    // S-4F1b-2 + Wave 2: Shape-first StarJoinAgg unified latency-cost gate & two-layer taxonomy
+    // S-4F1b-2 + Wave 2: Retired StarJoinAgg/ZeroMatStar always stays materialized with valid unified cost & taxonomy
     {
         vector<LogicalType> f_types(2u, LogicalType::BIGINT), d_str_types;
         d_str_types.push_back(LogicalType::BIGINT); d_str_types.push_back(LogicalType::VARCHAR);
-        auto check_star = [&](const vector<LogicalType> &d_types, size_t grp_idx, bool exact_dim_rows, bool expect_zm, const char *lbl) {
+        auto check_star = [&](const vector<LogicalType> &d_types, size_t grp_idx, bool exact_dim_rows, const char *lbl) {
             shared_ptr<ExecNode> fact = MakeSyntheticScan(640, 2000000ULL, f_types), dim = MakeSyntheticScan(641, 365ULL, d_types);
             if (exact_dim_rows) { dim->est_stats.populated = true; dim->est_stats.row_count_trust = DataFeatureTrust::StorageMetadataExact; dim->est_stats.exact_row_upper_bound = 365ULL; }
             shared_ptr<ExecNode> j = MakeSyntheticEquiJoin(JoinType::INNER, fact, dim);
             shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(642, 643, j, grp_idx, 1u, 100ULL);
             PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; PhysicalPlanSelectionReport rep;
             CHECK_TRUE(PhysicalPlanSelector::Select(*agg, in, rep) && rep.ok, std::string(lbl) + " ok");
-            CHECK_TRUE(agg->opt_prefer_zeromat_star == expect_zm &&
-                           (j->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) == expect_zm &&
-                           (agg->phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg) == expect_zm, lbl);
-            if (expect_zm) {
-                CHECK_TRUE(agg->phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg &&
-                               agg->phys_plan.aot_gate_class == AotGateClass::DataFeatureDependent &&
-                               j->phys_plan.join_dispatch == JoinDispatchKind::ZeroMatStar &&
-                               j->phys_plan.aot_gate_class == AotGateClass::DataFeatureDependent,
-                           std::string(lbl) + " P1-1 StarJoinAgg/ZeroMatStar DataFeatureDependent");
-            }
+            CHECK_TRUE(!agg->opt_prefer_zeromat_star &&
+                           j->phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar &&
+                           j->phys_plan.join_dispatch != JoinDispatchKind::ZeroMatStar &&
+                           agg->phys_plan.agg_dispatch != AggDispatchKind::StarJoinAgg &&
+                           agg->phys_plan.fusion_kind != FusionBoundaryPlanKind::JoinProbeExprAgg,
+                       std::string(lbl) + " retired ZeroMat/StarJoinAgg never selected");
             CHECK_TRUE(agg->phys_plan.unified_cost_selected_ms > 0.0 &&
                            agg->phys_plan.unified_cost_selected_ms < agg->phys_plan.unified_cost_alt_ms &&
                            !agg->phys_plan.shape_encoding_policy.empty() &&
-                           agg->phys_plan.distribution_policy == (expect_zm ? "zeromat_dim_bounded" : "zeromat_rejected_high_ndv"),
+                           !agg->phys_plan.distribution_policy.empty(),
                        std::string(lbl) + " Wave2 unified cost & taxonomy");
         };
-        check_star(f_types, 1u, true, false, "S-4F1b: fact-table GROUP BY fails closed");
-        check_star(f_types, 3u, false, false, "ZT-01: unverified dim-key GROUP BY refuses ZeroMat");
-        check_star(f_types, 3u, true, true, "S-4F1b: StorageMetadataExact bounded fixed dim-key allows ZeroMat");
-        check_star(d_str_types, 3u, true, false, "S-4F1b: VARCHAR dim-key GROUP BY fails closed");
+        check_star(f_types, 1u, true, "S-4F1b: fact-table GROUP BY stays materialized");
+        check_star(f_types, 3u, false, "ZT-01: unverified dim-key GROUP BY stays materialized");
+        check_star(f_types, 3u, true, "S-4F1b: bounded fixed dim-key stays materialized (ZeroMat retired)");
+        check_star(d_str_types, 3u, true, "S-4F1b: VARCHAR dim-key GROUP BY stays materialized");
     }
     // S-4F1b-3 + Wave 2: DIRECT_STORAGE_SCAN SIP unified latency-cost comparison & conservative gating
     {
@@ -2390,7 +2386,7 @@ void TestZt01ConservativeAotGateAndAttribution() {
                        !pj_tc->est_stats.col_stats[0].is_dict_encoded_hint && pj_tc->est_stats.col_stats[0].can_have_null &&
                        pj_tc->est_stats.col_stats[0].exact_ndv_upper_bound == 17ULL,
                    "ZT-01 P1-4: ORDER_BY & PROJECTION try_cast clear RLE/dict & +1 NDV bound");
-        // P1-5: Plain DuckDB SEQ_SCAN COUNT(*) != TzdbMetadataCountStar; peeled-filter StarJoin stamps dispatch.
+        // P1-5: Plain DuckDB SEQ_SCAN COUNT(*) != TzdbMetadataCountStar; peeled-filter StarJoin stays materialized (ZeroMat retired).
         auto s_cnt = MakeSyntheticScan(754, 100000ULL, b2), a_cnt = make_shared_ptr<ExecNode>();
         a_cnt->kind = ExecNodeKind::AGGREGATE; a_cnt->children.push_back(s_cnt); a_cnt->aggregate_index = 755;
         a_cnt->output_bindings.push_back(ColumnBinding(755, 0)); a_cnt->output_types.push_back(LogicalType::BIGINT);
@@ -2405,12 +2401,15 @@ void TestZt01ConservativeAotGateAndAttribution() {
         auto jp = MakeSyntheticEquiJoin(JoinType::INNER, fp, dp), fltp = mk_flt(jp, 1u, ExpressionType::COMPARE_GREATERTHAN, 0);
         auto ap = MakeSyntheticGroupedAgg(758, 759, fltp, 3u, 1u, 100ULL);
         PhysicalPlanSelectionReport rp;
-        CHECK_TRUE(PhysicalPlanSelector::Select(*ap, in, rp) && rp.ok && ap->opt_prefer_zeromat_star &&
-                       ap->phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg &&
-                       ap->phys_plan.aot_gate_class == AotGateClass::DataFeatureDependent &&
-                       jp->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar &&
-                       jp->phys_plan.join_dispatch == JoinDispatchKind::ZeroMatStar,
-                   "ZT-01 P1-5: peeled-filter StarJoin stamps StarJoinAgg & ZeroMatStar");
+        CHECK_TRUE(PhysicalPlanSelector::Select(*ap, in, rp) && rp.ok && !ap->opt_prefer_zeromat_star &&
+                       ap->phys_plan.agg_dispatch != AggDispatchKind::StarJoinAgg &&
+                       ap->phys_plan.fusion_kind != FusionBoundaryPlanKind::JoinProbeExprAgg &&
+                       jp->phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar &&
+                       jp->phys_plan.join_dispatch != JoinDispatchKind::ZeroMatStar &&
+                       !ap->phys_plan.shape_encoding_policy.empty() &&
+                       !ap->phys_plan.distribution_policy.empty() &&
+                       ap->phys_plan.unified_cost_selected_ms > 0.0,
+                   "ZT-01 P1-5: peeled-filter StarJoin stays materialized (ZeroMat retired)");
         // P2-2: JoinType::SINGLE sets can_have_null & +1 exact_ndv_upper_bound on RHS.
         auto sl = MakeSyntheticScan(760, 1000ULL, b2), sr = MakeSyntheticScan(761, 1000ULL, vv, &cs_iso);
         auto js = MakeSyntheticEquiJoin(JoinType::SINGLE, sl, sr);

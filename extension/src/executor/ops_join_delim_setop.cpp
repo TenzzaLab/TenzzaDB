@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
-// RowId point-lookup join and correlated SEMI/ANTI delim flattening.
+// RowId point-lookup join, correlated SEMI/ANTI delim flattening,
+// and Scalar Subquery folding + VRAM-resident 2-stage GPU agg (F13).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO Try* defs (SC-19a); ZERO SC-07/SC-08 hits.
 
 #include "executor/ops_internal.hpp"
@@ -12,6 +13,7 @@
 #include "executor/ops_join_sip.hpp"
 #include "executor/table_cache_invalidation.hpp"
 #include "planner/expr_ast_analysis.hpp"
+#include "planner/fragment_tpch_ops.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/tzdb_cpu_plan.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
@@ -19,9 +21,12 @@
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -211,6 +216,16 @@ void RemapDelimGetRefsRecursive(unique_ptr<Expression> &expr, const std::unorder
     ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &ch) { RemapDelimGetRefsRecursive(ch, dg_map, delim_exprs, used_dg, ok); });
 }
 
+void AppendScalarBroadcastProjectedCols(const DeviceTable &scalar_tbl, const std::vector<Value> &scalar_vals,
+                                        const vector<idx_t> &proj_map, uint64_t out_rows, int32_t device_id, DeviceTable &dst) {
+    const size_t cnt = proj_map.empty() ? scalar_tbl.columns.size() : proj_map.size();
+    for (size_t i = 0u; i < cnt; ++i) {
+        const size_t c = proj_map.empty() ? i : proj_map[i]; const Value &v = scalar_vals[c];
+        dst.columns.push_back(v.IsNull() ? MakeAllNullColumnOnGpu(scalar_tbl.columns[c].logical_type, out_rows, device_id)
+                                         : MakeConstantColumnOnGpu(v, scalar_tbl.columns[c].logical_type, out_rows, device_id));
+    }
+}
+
 } // namespace
 
 namespace join_sink_detail {
@@ -370,6 +385,131 @@ bool FlattenCorrelatedSemiAntiDelimJoinWithOpts(ExecRuntimeState &state, const E
 }
 
 } // namespace join_sink_detail
+
+// ============================================================================
+// F13: Scalar Subquery Error Guard, Constant Folding, & 2-Stage GPU Agg
+// ============================================================================
+bool ExecuteScalarSubqueryErrorGuardProjection(ExecRuntimeState &state, const ExecNode &proj_node, DeviceTable &out_table) {
+    if (proj_node.kind != ExecNodeKind::PROJECTION || !proj_node.is_scalar_subquery_error_guard ||
+        proj_node.children.size() != 1u || !proj_node.children[0]) { return false; }
+    DeviceTable agg_in = ExecuteJoinChildNode(state, *proj_node.children[0]); EnsureHostTableUploadedToGpu(state, agg_in);
+    EnsureCompactedOnGpu(agg_in, state.device_id);
+    if (agg_in.row_count != 1ULL || proj_node.scalar_guard_count_agg_idx >= agg_in.columns.size() ||
+        proj_node.scalar_guard_first_agg_idx >= agg_in.columns.size() || proj_node.scalar_guard_output_expr_idx >= proj_node.expressions.size()) {
+        return false;
+    }
+    const DeviceColumn &cnt_col = agg_in.columns[proj_node.scalar_guard_count_agg_idx]; Vector cnt_vec(cnt_col.logical_type, 1u);
+    DownloadColumnToVector(cnt_col, 0ULL, 1ULL, state.device_id, cnt_vec); const Value cnt_val = cnt_vec.GetValue(0);
+    const int64_t row_cnt = cnt_val.IsNull() ? 0LL : cnt_val.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+    if (row_cnt > 1LL) {
+        throw InvalidInputException(proj_node.scalar_guard_error_message.empty() ? "More than one row returned by a subquery used as an expression"
+                                        : proj_node.scalar_guard_error_message);
+    }
+    DeviceTable res; res.row_count = 1ULL; res.device_id = state.device_id; res.bindings = proj_node.output_bindings;
+    for (size_t e = 0u; e < proj_node.expressions.size(); ++e) {
+        DeviceColumn c;
+        if (e == static_cast<size_t>(proj_node.scalar_guard_output_expr_idx)) {
+            c = ShareColumn(agg_in.columns[proj_node.scalar_guard_first_agg_idx]);
+        } else {
+            CheckNonBinaryCollationOrThrow(*proj_node.expressions[e]);
+            c = EvaluateExprOnGpu(state, agg_in, *proj_node.expressions[e], ExprLoweringSite::PROJECTION);
+        }
+        if (e < proj_node.output_types.size() && c.logical_type != proj_node.output_types[e]) {
+            c = CastColumnOnGpu(state, c, proj_node.output_types[e]);
+        }
+        res.columns.push_back(std::move(c));
+    }
+    out_table = std::move(res);
+    return true;
+}
+bool ExecuteScalarSubqueryJoinRhs(ExecRuntimeState &state, const ExecNode &join_node, DeviceTable &out_table) {
+    if (!join_node.has_scalar_subquery_rhs || join_node.children.size() != 2u || !join_node.children[0] || !join_node.children[1] || join_node.scalar_subquery_child_idx >= 2u) return false;
+    int32_t forced_join = TENZZA_JOIN_VARIANT_AUTO;
+    if (TryParseForcedJoinVariant(state.forced_variant, forced_join)) return false;
+    const uint32_t scalar_idx = join_node.scalar_subquery_child_idx, probe_idx = 1u - scalar_idx;
+    DeviceTable scalar_tbl = ExecuteJoinChildNode(state, *join_node.children[scalar_idx]); EnsureHostTableUploadedToGpu(state, scalar_tbl); EnsureCompactedOnGpu(scalar_tbl, state.device_id);
+    auto fallback_with_eval_scalar = [&]() -> bool {
+        DeviceTable probe_tbl = ExecuteJoinChildNode(state, *join_node.children[probe_idx]); EnsureHostTableUploadedToGpu(state, probe_tbl); EnsureCompactedOnGpu(probe_tbl, state.device_id);
+        out_table = (scalar_idx == 1u) ? ExecuteJoinOnTables(state, join_node, probe_tbl, scalar_tbl) : ExecuteJoinOnTables(state, join_node, scalar_tbl, probe_tbl); return true;
+    };
+    if (scalar_tbl.row_count > 1ULL) {
+        if (join_node.join_type == JoinType::SINGLE && join_node.join_conditions.empty() && !join_node.join_predicate) throw InvalidInputException("More than one row returned by a subquery used as an expression");
+        return fallback_with_eval_scalar();
+    }
+    if (scalar_tbl.row_count == 0ULL) {
+        if ((join_node.kind == ExecNodeKind::CROSS_PRODUCT || join_node.join_type == JoinType::INNER || (join_node.join_type == JoinType::SEMI && scalar_idx == 1u) ||
+             (join_node.join_type == JoinType::RIGHT_SEMI && scalar_idx == 0u)) && !NodeSubtreeContainsErrorFunc(*join_node.children[probe_idx])) {
+            out_table = MakeEmptySipTable(join_node.output_types, join_node.output_bindings, state.device_id); return true;
+        }
+        if ((join_node.join_type == JoinType::SINGLE || join_node.join_type == JoinType::LEFT) && scalar_idx == 1u) {
+            DeviceTable probe_tbl = ExecuteJoinChildNode(state, *join_node.children[0]); EnsureHostTableUploadedToGpu(state, probe_tbl); EnsureCompactedOnGpu(probe_tbl, state.device_id);
+            DeviceTable res; res.row_count = probe_tbl.row_count; res.device_id = state.device_id; res.bindings = join_node.output_bindings;
+            AppendSideProjectedCols(probe_tbl, join_node.left_projection_map, res);
+            const size_t cnt = join_node.right_projection_map.empty() ? scalar_tbl.columns.size() : join_node.right_projection_map.size();
+            for (size_t i = 0u; i < cnt; ++i) { const size_t c = join_node.right_projection_map.empty() ? i : join_node.right_projection_map[i]; res.columns.push_back(MakeAllNullColumnOnGpu(scalar_tbl.columns[c].logical_type, probe_tbl.row_count, state.device_id)); }
+            out_table = std::move(res); return true;
+        }
+        return fallback_with_eval_scalar();
+    }
+    std::vector<Value> scalar_vals;
+    if (!DownloadSingleRowValues(state, scalar_tbl, scalar_vals)) return fallback_with_eval_scalar();
+    const bool is_unconditional = (join_node.kind == ExecNodeKind::CROSS_PRODUCT) || (join_node.join_conditions.empty() && !join_node.join_predicate);
+    if (is_unconditional && (join_node.join_type == JoinType::INNER || join_node.join_type == JoinType::LEFT || join_node.join_type == JoinType::SINGLE || join_node.join_type == JoinType::RIGHT || join_node.join_type == JoinType::OUTER)) {
+        DeviceTable probe_tbl = ExecuteJoinChildNode(state, *join_node.children[probe_idx]); EnsureHostTableUploadedToGpu(state, probe_tbl); EnsureCompactedOnGpu(probe_tbl, state.device_id);
+        if (probe_tbl.row_count == 0ULL && (join_node.join_type == JoinType::RIGHT || join_node.join_type == JoinType::OUTER)) return fallback_with_eval_scalar();
+        DeviceTable res; res.row_count = probe_tbl.row_count; res.device_id = state.device_id; res.bindings = join_node.output_bindings;
+        if (scalar_idx == 1u) { AppendSideProjectedCols(probe_tbl, join_node.left_projection_map, res); AppendScalarBroadcastProjectedCols(scalar_tbl, scalar_vals, join_node.right_projection_map, probe_tbl.row_count, state.device_id, res); }
+        else { AppendScalarBroadcastProjectedCols(scalar_tbl, scalar_vals, join_node.left_projection_map, probe_tbl.row_count, state.device_id, res); AppendSideProjectedCols(probe_tbl, join_node.right_projection_map, res); }
+        out_table = std::move(res); return true;
+    }
+    const bool is_semi_probe = (join_node.join_type == JoinType::SEMI && scalar_idx == 1u) || (join_node.join_type == JoinType::RIGHT_SEMI && scalar_idx == 0u);
+    if (join_node.join_type != JoinType::INNER && !is_semi_probe) return fallback_with_eval_scalar();
+    std::unordered_map<uint64_t, Value> scalar_map;
+    for (size_t c = 0u; c < scalar_tbl.bindings.size() && c < scalar_vals.size(); ++c) scalar_map[PackSipBindingKey(scalar_tbl.bindings[c])] = scalar_vals[c];
+    vector<unique_ptr<Expression> > folded_preds; bool provably_false = false;
+    for (size_t k = 0u; k < join_node.join_conditions.size(); ++k) {
+        const ExecJoinCondSpec &cond = join_node.join_conditions[k]; if (!cond.left || !cond.right) return fallback_with_eval_scalar();
+        CheckNonBinaryCollationOrThrow(*cond.left); CheckNonBinaryCollationOrThrow(*cond.right);
+        unique_ptr<Expression> lc = cond.left->Copy(), rc = cond.right->Copy();
+        if (!ast_analysis::SubstituteScalarRefsInExpr(lc, scalar_map) || !ast_analysis::SubstituteScalarRefsInExpr(rc, scalar_map)) return fallback_with_eval_scalar();
+        if (cond.comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM && cond.comparison != ExpressionType::COMPARE_DISTINCT_FROM &&
+            ((lc->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && lc->Cast<BoundConstantExpression>().value.IsNull()) ||
+             (rc->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && rc->Cast<BoundConstantExpression>().value.IsNull()))) provably_false = true;
+        folded_preds.push_back(make_uniq<BoundComparisonExpression>(cond.comparison, std::move(lc), std::move(rc)));
+    }
+    if (join_node.join_predicate) {
+        CheckNonBinaryCollationOrThrow(*join_node.join_predicate); unique_ptr<Expression> pc = join_node.join_predicate->Copy();
+        if (!ast_analysis::SubstituteScalarRefsInExpr(pc, scalar_map)) return fallback_with_eval_scalar();
+        folded_preds.push_back(std::move(pc));
+    }
+    if (provably_false && !NodeSubtreeContainsErrorFunc(*join_node.children[probe_idx])) { out_table = MakeEmptySipTable(join_node.output_types, join_node.output_bindings, state.device_id); return true; }
+    DeviceTable probe_tbl = ExecuteJoinChildNode(state, *join_node.children[probe_idx]); EnsureHostTableUploadedToGpu(state, probe_tbl);
+    if (probe_tbl.row_count == 0ULL) { out_table = MakeEmptySipTable(join_node.output_types, join_node.output_bindings, state.device_id); return true; }
+    DeviceColumn pred_col = EvaluateConjunctionOnGpu(state, probe_tbl, folded_preds, ExprLoweringSite::WHERE_FILTER);
+    if (pred_col.dtype != TENZZA_DTYPE_BOOL) pred_col = CastColumnOnGpu(state, pred_col, LogicalType::BOOLEAN);
+    DeviceBuffer fbits = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
+    if (probe_tbl.has_filter_bitmask) fbits = IntersectBitmasksOnGpu(probe_tbl.filter_bitmask, fbits, probe_tbl.row_count, state.device_id);
+    DeviceBuffer d_sel_ids(probe_tbl.row_count * sizeof(uint32_t), state.device_id); uint64_t surv_n = 0ULL;
+    CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fbits.As<uint64_t>(), probe_tbl.row_count, d_sel_ids.As<uint32_t>(), &surv_n, state.device_id), "ExecuteScalarSubqueryJoinRhs:select_nonzero");
+    state.RecordKernelLaunch(1ULL);
+    if (surv_n == 0ULL) { out_table = MakeEmptySipTable(join_node.output_types, join_node.output_bindings, state.device_id); return true; }
+    const vector<idx_t> &probe_pmap = (probe_idx == 0u) ? join_node.left_projection_map : join_node.right_projection_map;
+    const vector<idx_t> &scalar_pmap = (scalar_idx == 0u) ? join_node.left_projection_map : join_node.right_projection_map;
+    DeviceTable res; res.row_count = surv_n; res.device_id = state.device_id; res.bindings = join_node.output_bindings;
+    if (is_semi_probe) AppendProjectedGatheredCols(probe_tbl, probe_pmap, d_sel_ids.As<int32_t>(), surv_n, false, state.device_id, res);
+    else if (scalar_idx == 1u) { AppendProjectedGatheredCols(probe_tbl, probe_pmap, d_sel_ids.As<int32_t>(), surv_n, false, state.device_id, res); AppendScalarBroadcastProjectedCols(scalar_tbl, scalar_vals, scalar_pmap, surv_n, state.device_id, res); }
+    else { AppendScalarBroadcastProjectedCols(scalar_tbl, scalar_vals, scalar_pmap, surv_n, state.device_id, res); AppendProjectedGatheredCols(probe_tbl, probe_pmap, d_sel_ids.As<int32_t>(), surv_n, false, state.device_id, res); }
+    out_table = std::move(res); return true;
+}
+bool PrepareTwoStageGpuAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out) {
+    if (agg_node.kind != ExecNodeKind::AGGREGATE || !agg_node.is_two_stage_gpu_agg || agg_node.children.size() != 1u || !agg_node.children[0]) return false;
+    std::vector<const ExecNode *> mid_projs; const ExecNode *cur = agg_node.children[0].get();
+    while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION && mid_projs.size() < 6u && cur->children.size() == 1u && cur->children[0]) { mid_projs.push_back(cur); cur = cur->children[0].get(); }
+    if (cur == nullptr || cur->kind != ExecNodeKind::AGGREGATE) return false;
+    DeviceTable stage = ExecuteJoinChildNode(state, *cur); EnsureHostTableUploadedToGpu(state, stage); EnsureCompactedOnGpu(stage, state.device_id);
+    for (size_t p = mid_projs.size(); p > 0u; --p) stage = ApplyGpuProjectionOnVram(state, *mid_projs[p - 1u], stage);
+    input_out = std::move(stage); return true;
+}
 
 } // namespace tenzza
 } // namespace duckdb

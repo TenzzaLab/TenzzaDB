@@ -183,21 +183,16 @@ bool IsJoinRootNodeKind(ExecNodeKind k) {
     return k == ExecNodeKind::COMPARISON_JOIN || k == ExecNodeKind::ANY_JOIN ||
            k == ExecNodeKind::CROSS_PRODUCT || k == ExecNodeKind::DELIM_JOIN || k == ExecNodeKind::ASOF_JOIN;
 }
-bool UnwindOuterProjsToJoinOrZeroMatAgg(const ExecNode &root, std::vector<const ExecNode *> &outer_projs_out,
-                                        const ExecNode *&target_out, bool &is_zeromat_agg_out) {
-    outer_projs_out.clear(); target_out = nullptr; is_zeromat_agg_out = false; const ExecNode *cur = &root;
+bool UnwindOuterProjsToJoin(const ExecNode &root, std::vector<const ExecNode *> &outer_projs_out,
+                            const ExecNode *&target_out) {
+    outer_projs_out.clear(); target_out = nullptr; const ExecNode *cur = &root;
     while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
            cur->children.size() == 1u && cur->children[0] && outer_projs_out.size() < 8u) {
         outer_projs_out.push_back(cur); cur = cur->children[0].get();
     }
-    if (cur == nullptr) return false;
-    if (IsJoinRootNodeKind(cur->kind)) { target_out = cur; return true; }
-    if (cur->kind == ExecNodeKind::AGGREGATE && (cur->phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg ||
-         cur->opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG || cur->opt_prefer_zeromat_star)) {
-        target_out = cur; is_zeromat_agg_out = true;
-        return true;
-    }
-    return false;
+    if (cur == nullptr || !IsJoinRootNodeKind(cur->kind)) return false;
+    target_out = cur;
+    return true;
 }
 JoinStrategy VariantHintToJoinStrategy(int32_t vh, JoinStrategy fallback) {
     switch (vh) {
@@ -425,11 +420,6 @@ JoinAqeBreakerDecision JoinSinkProbeOperator::SelectNextMode(const DeviceTable &
         decision_.use_sip_bloom = true;
         if (!phys_plan_.use_sip_bloom) decision_.aqe_sip_activated = true;
     }
-    if (!is_tier1 && (!phys_plan_.cost_selected || IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinZeroMatStar)) &&
-        ShouldUsePartitionedZeroMatJoin(hw, actual_rows, build_bpr, measured_probe_rows)) {
-        decision_.use_partitioned_zeromat = true;
-        decision_.zeromat_partition_bits = static_cast<uint8_t>(SelectAdaptiveL2RadixPartBits(hw, std::max<uint64_t>(1ULL, actual_rows), build_bpr, 4u, 8u));
-    }
     if (!is_tier1 && state_.forced_variant.empty()) { decision_.allow_residual_extremal_rewrite = true; decision_.allow_semi_anti_dedup = (actual_rows > 0ULL); }
     return decision_;
 }
@@ -442,7 +432,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     if (!TryMapDuckDbJoinType(node_.join_type, join_kind, flipped_sides)) throw NotImplementedException("Unsupported SQL JoinType in GPU executor");
     const bool is_tier1 = IsJoinTier1Base(state_, &phys_plan_); int32_t forced_join_hint = TENZZA_JOIN_VARIANT_AUTO;
     const bool has_forced_join = TryParseForcedJoinVariant(state_.forced_variant, forced_join_hint);
-    if (is_tier1 && IsTier2OnlyJoinForcedVariantId(state_.forced_variant)) {
+    if (state_.forced_variant == "join.partitioned_zeromat" ||
+        (is_tier1 && IsTier2OnlyJoinForcedVariantId(state_.forced_variant))) {
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
     }
     if (!has_forced_join && opts.rewrite_depth == 0) {
@@ -940,6 +931,9 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
 // Single exhaustive switch over plan::JoinDispatchKind (ZERO Try* waterfalls).
 DeviceTable JoinSinkProbeOperator::Execute(const JoinExecOptions *opts_opt) {
     ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
+    if (state_.forced_variant == "join.partitioned_zeromat") {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
+    }
     const JoinExecOptions base_opts = (opts_opt != nullptr) ? *opts_opt : JoinExecOptions();
     DeviceTable sq_out;
     switch (phys_plan_.join_dispatch) {
@@ -1130,18 +1124,15 @@ bool LateCompactMaskedJoinSide(ExecRuntimeState &state, const ExecNode &node, si
 }
 bool ExecuteJoinStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
                                 AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_build_rows_out, uint64_t &observed_out_rows_out) {
-    observed_build_rows_out = 0ULL; observed_out_rows_out = 0ULL; std::vector<const ExecNode *> outer_projs; const ExecNode *target = nullptr; bool is_zeromat_agg = false;
-    if (!UnwindOuterProjsToJoinOrZeroMatAgg(root_node, outer_projs, target, is_zeromat_agg) || target == nullptr) return false;
+    observed_build_rows_out = 0ULL; observed_out_rows_out = 0ULL; std::vector<const ExecNode *> outer_projs; const ExecNode *target = nullptr;
+    if (!UnwindOuterProjsToJoin(root_node, outer_projs, target) || target == nullptr) return false;
     // Declare GPU stage_out strictly BEFORE sync_guard so StreamRing sync runs before GPU frees.
     DeviceTable stage_out; pipeline_detail::ScopedStreamSyncFirstGuard sync_guard(stream_ctx);
     {
         ScopedActivePlanGuard plan_guard(state, &target->phys_plan);
-        if (is_zeromat_agg) { if (IsJoinTier1Base(state, &target->phys_plan) || !ExecuteStarJoinAggFusion(state, *target, stage_out)) return false; }
-        else {
-            JoinExecOptions opts; opts.aqe_driver_opt = aqe_driver_opt; opts.stream_ctx_opt = &stream_ctx; opts.registry_opt = &registry;
-            opts.stream_slot = 0u; opts.observed_build_rows_out = &observed_build_rows_out;
-            stage_out = GpuJoinProbeOp::ExecuteJoinNode(state, *target, &opts);
-        }
+        JoinExecOptions opts; opts.aqe_driver_opt = aqe_driver_opt; opts.stream_ctx_opt = &stream_ctx; opts.registry_opt = &registry;
+        opts.stream_slot = 0u; opts.observed_build_rows_out = &observed_build_rows_out;
+        stage_out = GpuJoinProbeOp::ExecuteJoinNode(state, *target, &opts);
     }
     for (size_t p = outer_projs.size(); p > 0u; --p) {
         ScopedActivePlanGuard proj_guard(state, &outer_projs[p - 1u]->phys_plan);

@@ -18,6 +18,7 @@
 #include "executor/ops_agg_e5_sip_helper.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_agg_partitioned_distinct.hpp"
+#include "executor/ops_join_residual_rewrite.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/operators/fused_stage_op.hpp"
@@ -149,17 +150,6 @@ bool ProjectBaseOrChunkedVarcharAgg(ExecRuntimeState &state, const ExecNode &agg
         }
         throw;
     }
-}
-
-bool IsStarJoinChildShape(const ExecNode &agg_node) {
-    if (agg_node.children.size() != 1u || !agg_node.children[0]) return false;
-    const ExecNode *cur = agg_node.children[0].get();
-    for (int h = 0; h < 4 && cur && cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u && cur->children[0]; ++h) cur = cur->children[0].get();
-    if (cur && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u && cur->children[0]) {
-        cur = cur->children[0].get();
-        for (int h = 0; h < 4 && cur && cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u && cur->children[0]; ++h) cur = cur->children[0].get();
-    }
-    return cur && (cur->kind == ExecNodeKind::COMPARISON_JOIN || cur->kind == ExecNodeKind::ANY_JOIN);
 }
 
 bool IsS1LocalDictSliceCandidate(const ExecNode &agg_node, bool no_sec_tb) {
@@ -1915,9 +1905,6 @@ DeviceTable GpuAggSink::ExecuteStampedCompositeCountDistinctDirect(const Grouped
     return RetDirectResult(std::move(res), true, cap_out);
 }
 namespace {
-enum AggTriedMask : uint32_t {
-    kTriedStar = 1u << 0
-};
 const PrebuiltCaseEnumAggPlan *ResolvePrebuiltCaseEnum(const PhysicalNodePlan &phys_plan, bool has_precomp) {
     const std::shared_ptr<const PrebuiltCaseEnumAggPlan> ce = GetPrebuiltCaseEnumAggPlan(phys_plan);
     if (!ce) return nullptr;
@@ -1931,19 +1918,17 @@ const FdStrippedAggPlan *ResolvePrebuiltFdStrip(const PhysicalNodePlan &phys_pla
 }
 AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan,
                                    const GroupedAggExecOptions *orig_opts, CapturedAggWorkTable *cap_out, DeviceTable *precomp,
-                                   uint32_t tried, bool is_tier1, bool typed_avg, bool block_a3, bool no_sec_tb) {
+                                   bool is_tier1, bool typed_avg, bool block_a3, bool no_sec_tb) {
     const bool has_fv = !state.forced_variant.empty(), has_lim = (orig_opts && orig_opts->has_limit);
     const bool stamped_scalar_dict =
         agg_node.groups.empty() && phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg;
     const bool mandatory_ext = (!agg_node.has_grouping_sets && NodeHasM4GeneralAggregates(agg_node)) || agg_node.has_extended_aggs || agg_node.has_grouping_sets;
-    const bool star_ok = !(tried & kTriedStar) && !typed_avg && !is_tier1 && !precomp && !agg_node.has_extended_aggs && !agg_node.has_grouping_sets && !has_lim;
     const bool pure_tzdb_cs = !precomp && !has_lim && ast_analysis::IsAllCountStarAggNode(agg_node, true) && agg_node.children[0]->kind == ExecNodeKind::SEQ_SCAN && agg_node.children[0]->expressions.empty();
     if (phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct) {
         return AggDispatchKind::CompositeCountDistinct;
     }
     if (has_fv) {
         if (mandatory_ext || NeedsCustomDistinctAggExec(agg_node) || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS) return AggDispatchKind::ExtendedOrGroupingSets;
-        if (state.forced_variant == "join.partitioned_zeromat") return star_ok ? AggDispatchKind::StarJoinAgg : AggDispatchKind::StandardAgg;
         if (state.forced_variant == "agg.a3_compressed_preagg") {
             if (agg_node.groups.empty()) {
                 return (stamped_scalar_dict && !is_tier1 && !precomp && !cap_out && !has_lim)
@@ -1967,13 +1952,11 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
         if (!precomp && !has_lim && !cap_out && !agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && agg_node.expressions.size() >= 2u) return AggDispatchKind::ExtendedOrGroupingSets;
         return AggDispatchKind::StandardAgg;
     }
-    if (star_ok && (phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg || phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg || agg_node.opt_prefer_zeromat_star)) return AggDispatchKind::StarJoinAgg;
     if (phys_plan.agg_dispatch == AggDispatchKind::SubtreeMultiAgg) return AggDispatchKind::SubtreeMultiAgg;
     if (no_sec_tb && ResolvePrebuiltCaseEnum(phys_plan, precomp != nullptr) != nullptr) return AggDispatchKind::CaseEnumAgg;
     if (stamped_scalar_dict && !precomp && !cap_out && !has_lim) return AggDispatchKind::LocalDictPreAgg;
     if (mandatory_ext) return AggDispatchKind::ExtendedOrGroupingSets;
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::TzdbMetadataCountStar || pure_tzdb_cs)) return AggDispatchKind::TzdbMetadataCountStar;
-    if (star_ok && (IsDisjunctiveCountStarCandidate(agg_node) || (!phys_plan.cost_selected && IsStarJoinChildShape(agg_node)))) return AggDispatchKind::StarJoinAgg;
     const bool fd_pruned = has_lim || (orig_opts && orig_opts->min_group_count > 1ULL);
     if (!precomp && !agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && no_sec_tb &&
         ResolvePrebuiltFdStrip(phys_plan, fd_pruned) != nullptr) return AggDispatchKind::FdStrippedAgg;
@@ -1990,6 +1973,10 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
 
 // Single exhaustive switch over plan::AggDispatchKind (zero Try* waterfall).
 DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const GroupedAggExecOptions *eff_ov, CapturedAggWorkTable *cap_out, DeviceTable *precomp) {
+    (void)tried_mask;
+    if (state_.forced_variant == "join.partitioned_zeromat") {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
+    }
     const bool is_tier1 = agg_sink_detail::IsAggTier1Base(state_, &phys_plan_), has_lim = (override_opts_ && override_opts_->has_limit);
     const bool no_sec_tb = (!override_opts_ || (override_opts_->sec_tiebreak_flags & 0x01u) == 0u), has_fv = !state_.forced_variant.empty();
     const bool typed_avg = std::any_of(agg_node_.expressions.begin(), agg_node_.expressions.end(), [](const unique_ptr<Expression> &e) {
@@ -1998,13 +1985,10 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
     });
     const bool block_a3 = (state_.forced_variant != "agg.a3_compressed_preagg" && has_lim && override_opts_->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
     const bool allow_ld_fb = !agg_node_.groups.empty() && !typed_avg && !is_tier1 && !precomp && !block_a3 && (!has_fv || state_.forced_variant == "agg.a3_compressed_preagg");
-    const AggDispatchKind dispatch = ResolveAggDispatch(state_, agg_node_, phys_plan_, override_opts_, cap_out, precomp, tried_mask, is_tier1, typed_avg, block_a3, no_sec_tb);
+    const AggDispatchKind dispatch = ResolveAggDispatch(state_, agg_node_, phys_plan_, override_opts_, cap_out, precomp, is_tier1, typed_avg, block_a3, no_sec_tb);
     DeviceTable fast;
     auto run_child = [&](const std::function<bool()> &fn) -> bool { ScopedActivePlanGuard g(state_, nullptr); return fn(); };
     switch (dispatch) {
-    case AggDispatchKind::StarJoinAgg:
-        if (run_child([&]() { return ExecuteStarJoinAggFusion(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), true, cap_out);
-        return ExecuteDirectByDispatch(tried_mask | kTriedStar, eff_ov, cap_out, precomp);
     case AggDispatchKind::CaseEnumAgg: {
         const PrebuiltCaseEnumAggPlan *ce = ResolvePrebuiltCaseEnum(phys_plan_, precomp != nullptr);
         if (!ce) return ExecuteStandardAggDirect(eff_ov, cap_out, precomp);
@@ -2026,6 +2010,10 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
         return ExecuteStandardAggDirect(eff_ov, cap_out, precomp);
     case AggDispatchKind::TzdbMetadataCountStar:
     case AggDispatchKind::StoreFilteredCountStar:
+        if (!is_tier1 && !has_fv && !precomp && !has_lim && IsDisjunctiveCountStarCandidate(agg_node_) &&
+            run_child([&]() { return ExecuteDisjunctiveInnerCountStarOnGpu(state_, agg_node_, fast); })) {
+            return RetDirectResult(std::move(fast), true, cap_out);
+        }
         if (ExecuteTzdbMetadataCountStar(state_, agg_node_, fast)) return RetDirectResult(std::move(fast), false, cap_out);
         if (ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
 #ifdef TENZZA_PACKED_VARCHAR_130
@@ -2057,6 +2045,7 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
         if (!precomp && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
         if (!has_lim && !cap_out && !has_fv && !precomp && run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
         return allow_ld_fb ? ExecuteLocalDictOrFallback(eff_ov, cap_out) : ExecuteStandardAggDirect(eff_ov, cap_out, precomp);
+    case AggDispatchKind::StarJoinAgg:
     case AggDispatchKind::SubtreeMultiAgg:
     case AggDispatchKind::TopNAgg:
         if (!is_tier1 && !precomp && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);

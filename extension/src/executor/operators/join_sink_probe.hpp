@@ -63,7 +63,7 @@ struct JoinLateMatContext {
 };
 struct JoinAqeBreakerDecision {
     uint64_t actual_build_rows = 0ULL, actual_build_bytes = 0ULL, measured_build_ndv = 0ULL;
-    bool swap_sides_authorized = false, use_sip_bloom = false, aqe_sip_activated = false, use_partitioned_zeromat = false; uint8_t zeromat_partition_bits = 0u;
+    bool swap_sides_authorized = false, use_sip_bloom = false, aqe_sip_activated = false;
     bool allow_residual_extremal_rewrite = false, allow_semi_anti_dedup = false; int32_t selected_variant_hint = TENZZA_JOIN_VARIANT_AUTO;
     JoinStrategy effective_strategy = JoinStrategy::HashJoinMaterialized; bool stats_feedback_recorded = false, aqe_replan_applied = false;
 };
@@ -79,15 +79,12 @@ inline TenzzaTableDesc BuildTableDescAllowIndexed(const DeviceTable &tbl, std::v
     TenzzaTableDesc d{}; d.num_cols = static_cast<uint32_t>(views_out.size()); d.row_count = tbl.row_count; d.cols = views_out.empty() ? nullptr : &views_out[0];
     return d;
 }
-bool InlineProjLayerIntoExpr(unique_ptr<Expression> &expr_ptr, const ExecNode &proj);
 bool LateCompactMaskedJoinSide(ExecRuntimeState &state, const ExecNode &node, size_t side_idx, DeviceTable &orig_tbl, DeviceTable &thin_out, DeviceBuffer &d_orig_ids_out, uint64_t &surviving_out);
 DeviceColumn EvalColConstOpOnGpu(ExecRuntimeState &state, const DeviceColumn &col, uint8_t opcode, int64_t imm_i64, uint8_t const_dt, uint8_t out_dt, const LogicalType &out_lt);
 std::shared_ptr<TzdbTableHandle> ResolveTzdbForScanNode(ExecRuntimeState &state, const ExecNode &scan_node);
 DeviceBuffer GatherI32BufferOnGpu(ExecRuntimeState &state, const int32_t *d_src_ids, uint64_t src_rows, const int32_t *d_sel_ids, uint64_t sel_rows);
 DeviceBuffer MapCompactedJoinRowIdsOnGpu(ExecRuntimeState &state, const DeviceBuffer &d_orig_ids, uint64_t orig_count, const int32_t *d_match_ids, uint64_t match_count, bool allow_null_sentinel = false);
 void AppendProjectedGatheredCols(const DeviceTable &src, const vector<idx_t> &proj_map, const int32_t *d_ids, uint64_t out_rows, bool allow_null_sentinel, int32_t device_id, DeviceTable &dst);
-bool CaptureJoinLateMatOutput(JoinLateMatContext *ctx, const ExecNode &node, const DeviceTable &lhs_src, const DeviceTable &rhs_src, const DeviceBuffer &lhs_ids_buf, const int32_t *lhs_ids_ptr,
-                              const DeviceBuffer &rhs_ids_buf, const int32_t *rhs_ids_ptr, uint64_t out_n, bool lhs_nullable, bool rhs_nullable, int32_t device_id, DeviceTable &out_key_tbl);
 DeviceTable AssembleJoinOutputWithLateMat(ExecRuntimeState &state, const ExecNode &node, JoinLateMatContext *late_mat_opt, const DeviceTable &lhs_src, const DeviceTable &rhs_src,
                                           const DeviceBuffer &lhs_ids_buf, const int32_t *lhs_ids_ptr, const DeviceBuffer &rhs_ids_buf, const int32_t *rhs_ids_ptr, uint64_t out_n, bool lhs_nullable, bool rhs_nullable);
 DeviceTable FinishPostFilterNonInnerJoinOnGpu(ExecRuntimeState &state, const ExecNode &node, TenzzaJoinKind join_kind, bool flipped_sides, const DeviceTable &lhs_table, const DeviceTable &rhs_table,
@@ -102,8 +99,6 @@ bool ExecuteJoinAlgebraicRewriteWithDepth(ExecRuntimeState &state, const ExecNod
 bool ExecuteJoinStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
                                 AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_build_rows_out, uint64_t &observed_out_rows_out);
 } // namespace join_sink_detail
-
-bool ExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table);
 
 // Push-Based GPU Hash Join Build Sink with VRAM budget guard and IAqeAdaptable breaker barrier.
 class GpuHashBuildSink final : public GpuSink, public IAqeAdaptable {
