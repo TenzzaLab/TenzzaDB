@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Chunk assembly changes are licensed under LicenseRef-MITNAR-1.0.
 // Morsel/row-chunked Native GPU execution for large VARCHAR pipelines whose
 // intermediate flat VARCHAR bytes could exceed 32-bit offset capacity (0xF0000000) or
 // trigger GpuColumnStore VRAM evictions. Strict -std=c++11.
@@ -191,9 +192,9 @@ bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xf, bool &ne
 }
 
 DeviceTable SliceChunkTableOnGpu(ExecRuntimeState &state, const DeviceTable &src, const std::vector<uint8_t> &used,
-                                 const int32_t *d_ids_opt, uint64_t off, uint64_t &rows_io) {
+                                 const int32_t *d_ids_opt, uint64_t off, uint64_t &rows_io, uint64_t alignment = 1ULL) {
     const fused_stage_op::FusedStageExecContext sctx(state); uint64_t ad = rows_io; DeviceTable out;
-    fused_stage_op::ExecuteChunkedWithAqeOverflowRetry(sctx, rows_io, ad, kMinChunkRows, 1ULL, "chunked_slice_gather", [&](uint64_t cn) {
+    fused_stage_op::ExecuteChunkedWithAqeOverflowRetry(sctx, rows_io, ad, kMinChunkRows, alignment, "chunked_slice_gather", [&](uint64_t cn) {
         DeviceBuffer ar; const int32_t *di = d_ids_opt ? (d_ids_opt + off) : nullptr;
         if (!di) { ar = MakeArangeI32OnGpu(static_cast<int64_t>(off), cn, state.device_id); di = ar.As<int32_t>(); }
         out = fused_stage_op::GatherCompactTableSubset(src, used, di, cn, true, state.device_id);
@@ -376,9 +377,20 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &in, co
     const fused_stage_op::FusedStageExecContext sctx(state);
     const bool direct = !has_fmask && (sctx.EffectiveTier() != ExecutionTier::Tier1Base) && MatchOrEvalDirectSliceExpr(nullptr, in, expr, 0ULL, 0ULL, nullptr);
     std::vector<DeviceTable> outs;
-    const uint64_t ic_raw = plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(QueryLiveArbitratorHeadroomBytes(state.device_id), in.row_count);
-    const uint64_t align = has_fmask ? 64ULL : 1ULL;
-    const uint64_t ic = has_fmask ? std::max<uint64_t>(64ULL, (ic_raw / 64ULL) * 64ULL) : ic_raw;
+    DeviceColumn assembled;
+    const uint64_t width = DTypeElementBytes(odt);
+    uint64_t ic = plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(
+        QueryLiveArbitratorHeadroomBytes(state.device_id), in.row_count);
+    // Fixed-width expressions preserve cardinality. Keep one final output
+    // and just the current morsel instead of retaining a second complete
+    // copy until concatenation. Re-sample headroom after reserving it.
+    const bool assemble = width && ic < in.row_count;
+    if (assemble) {
+        assembled = AllocateDeviceColumn(expr.return_type, odt, in.row_count, 0ULL, false, state.device_id);
+        ic = plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(
+            QueryLiveArbitratorHeadroomBytes(state.device_id), in.row_count);
+    }
+    const uint64_t align = has_fmask || assemble ? 64ULL : 1ULL;
     fused_stage_op::StreamChunkedRowsWithOverflowRetry(sctx, in.row_count, ic, kMinChunkRows, align, "chunked_fixed_expr", [&](uint64_t pos, uint64_t &cn) {
         DeviceColumn cc;
         if (has_fmask) {
@@ -388,7 +400,7 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &in, co
             if (act_n == 0ULL) {
                 cc = MakeAllNullColumnOnGpu(expr.return_type, cn, state.device_id);
             } else if (act_n == cn) {
-                cc = EvaluateExprOnGpu(state, SliceChunkTableOnGpu(state, in, used, nullptr, pos, cn), expr, site);
+                cc = EvaluateExprOnGpu(state, SliceChunkTableOnGpu(state, in, used, nullptr, pos, cn, align), expr, site);
             } else {
                 DeviceColumn loc_c = gpu_micro::WrapI32Buf(d_loc.Share(), act_n, state.device_id);
                 DeviceColumn glob_c;
@@ -409,10 +421,41 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &in, co
                 cc = GatherColumn(act_res, gidx.data.As<int32_t>(), cn, true, state.device_id);
             }
         } else if (!direct || !MatchOrEvalDirectSliceExpr(&state, in, expr, pos, cn, &cc)) {
-            cc = EvaluateExprOnGpu(state, SliceChunkTableOnGpu(state, in, used, nullptr, pos, cn), expr, site);
+            cc = EvaluateExprOnGpu(state, SliceChunkTableOnGpu(state, in, used, nullptr, pos, cn, align), expr, site);
+        }
+        if (assemble) {
+            if (cc.logical_type != expr.return_type) cc = CastColumnOnGpu(state, cc, expr.return_type);
+            if (!cc.IsFlat()) EnsureFlatOnGpu(cc, state.device_id);
+            if (cc.dtype != odt || cc.row_count != cn || cc.data.SizeBytes() < cn * width ||
+                (pos & 63u) || pos > in.row_count || cn > in.row_count - pos ||
+                ((cn & 63u) && cn != in.row_count - pos))
+                throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid fixed expression chunk");
+            CheckPrimStatus(DeviceMemcpyD2D(papi, assembled.data.As<uint8_t>() + pos * width,
+                                            cc.data.Data(), cn * width, state.device_id), "chunked_fixed_expr:values");
+            if (cc.has_nulls) {
+                if (!cc.ValidBitsPtr()) throw InternalException("[OWNER:EXECUTOR_EXEC] Missing chunk validity");
+                if (assembled.valid_bits.Empty()) {
+                    const uint64_t bytes = BitmaskWordCount(in.row_count) * sizeof(uint64_t);
+                    assembled.valid_bits.Allocate(bytes, state.device_id);
+                    assembled.valid_bits.Memset(255, bytes);
+                    assembled.has_nulls = true;
+                }
+                CheckPrimStatus(DeviceMemcpyD2D(papi, assembled.valid_bits.As<uint64_t>() + (pos >> 6u),
+                                                cc.ValidBitsPtr(), BitmaskWordCount(cn) * sizeof(uint64_t),
+                                                state.device_id), "chunked_fixed_expr:validity");
+            } else if (assembled.has_nulls && (cn & 63u)) {
+                const uint64_t tail = (1ULL << (cn & 63u)) - 1ULL;
+                CheckPrimStatus(papi.memcpy_h2d(assembled.valid_bits.As<uint64_t>() + ((pos + cn) >> 6u),
+                                                &tail, sizeof(tail), state.device_id), "chunked_fixed_expr:tail");
+            }
+            return;
         }
         DeviceTable ot; ot.row_count = cc.row_count; ot.device_id = state.device_id; ot.bindings.push_back(ColumnBinding(0, 0)); ot.columns.push_back(std::move(cc)); outs.push_back(std::move(ot));
     });
+    if (assemble) {
+        out_col = std::move(assembled);
+        return true;
+    }
     DeviceTable m = ConcatDeviceTablesOnGpu(state, outs, vector<LogicalType>(1, expr.return_type), vector<ColumnBinding>(1, ColumnBinding(0, 0)));
     if (m.columns.size() != 1u) return false;
     out_col = std::move(m.columns[0]); return true;

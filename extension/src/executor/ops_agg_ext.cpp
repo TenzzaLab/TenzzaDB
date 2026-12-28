@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for extended aggregates, exact composite grouping, mixed standard +
 // extended aggregates, universal per-aggregate FILTER (WHERE ...), GROUPING SETS / ROLLUP / CUBE
@@ -570,7 +571,7 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
             ops_detail::ScopedStoreRefPinGuard pg(input, used); ops_detail::ScopedSuppressDagCseGuard nc(state);
             DeviceColumn part_u8;
             if (ops_detail::ComputeChunkedPartitionIdsU8OnGpu(state, input, kexprs, np, part_u8)) {
-                DeviceBuffer d_rids(input.row_count * sizeof(uint32_t), state.device_id);
+                DeviceBuffer d_rids;
                 vector<LogicalType> stypes; vector<ColumnBinding> sbinds; stypes.reserve(nk + na); sbinds.reserve(nk + na);
                 for (size_t k = 0u; k < nk; ++k) { const idx_t gi = act_grps[k]; stypes.push_back((gi < node.output_types.size()) ? node.output_types[gi] : node.groups[gi]->return_type); sbinds.push_back(ColumnBinding(0, k)); }
                 for (size_t a = 0u; a < na; ++a) { stypes.push_back((node.groups.size() + a < node.output_types.size()) ? node.output_types[node.groups.size() + a] : node.expressions[a]->return_type); sbinds.push_back(ColumnBinding(0, nk + a)); }
@@ -580,15 +581,16 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                     const uint64_t pn = ops_detail::SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, input.row_count, d_rids, "PartitionedExtAgg:part_sel");
                     if (!pn) continue;
                     DeviceTable sl = ops_detail::GatherPartitionSliceTableOnGpu(input, used, d_rids.As<int32_t>(), pn, state.device_id);
+                    d_rids.Reset();
                     AggExprEvalCache pcache; std::vector<DeviceColumn> pk, pa; uint64_t pr = 0ULL;
                     ExecuteSingleGroupingSetAgg(state, node, sl, act_grps, pcache, pk, pa, pr, 1); sl = DeviceTable();
                     if (!pr) continue;
                     DeviceTable pt; pt.row_count = pr; pt.device_id = state.device_id; pt.bindings = sbinds; pt.columns.reserve(nk + na);
                     for (auto &c : pk) pt.columns.push_back(std::move(c));
                     for (auto &c : pa) pt.columns.push_back(std::move(c));
-                    pouts.push_back(std::move(pt));
+                    ops_detail::RetainPartitionResult(state, pouts, std::move(pt));
                 }
-                part_u8 = DeviceColumn(); d_rids.Reset();
+                part_u8 = DeviceColumn();
                 DeviceTable cat = ConcatDeviceTablesOnGpu(state, pouts, stypes, sbinds); out_rows = cat.row_count;
                 if (out_rows) {
                     out_k_final.reserve(nk); out_a_final.reserve(na);

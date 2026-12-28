@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // Hash-partitioned memory-bounded execution for grouped `COUNT(DISTINCT ...)` (and general
 // custom DISTINCT / heavy custom aggregates) driven by `AqeRuntimeDriver` measured VRAM headroom.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO per-thread mutable statics; ZERO SC-07 tokens.
@@ -174,7 +175,25 @@ inline uint64_t EstimateGroupedDistinctScratchBytes(const ExecNode &agg_node, ui
     }
     if (AggNodeHasHeavyCustomAgg(agg_node)) return active_rows * (need_fv ? 192ULL : 128ULL);
     if (any_v && !need_fv && !is_tier1_base && input_opt) return std::min<uint64_t>(512ULL << 20, active_rows * 24ULL);
-    return active_rows * (need_fv ? 192ULL : (is_tier1_base ? 48ULL : 20ULL));
+    if (need_fv) return window_sort_setop_detail::SaturatingMulU64(active_rows, 192ULL);
+    // A fast distinct hash/bitset can decline. The fixed sort path then
+    // holds compacted rows and group IDs, two permutation buffers and two
+    // canonical U64 key buffers. Budget that path in both execution tiers.
+    const uint64_t sort_bytes = 4ULL * sizeof(uint32_t) + 2ULL * sizeof(uint64_t);
+    uint64_t gather_bytes = 0;
+    if (input_opt) {
+        std::vector<uint8_t> used(input_opt->columns.size(), 0u);
+        CollectAggExprUsedCols(agg_node, *input_opt, true, used);
+        for (size_t i = 0; i < used.size(); ++i) {
+            if (!used[i]) continue;
+            gather_bytes = window_sort_setop_detail::SaturatingAddU64(
+                gather_bytes, DTypeElementBytes(input_opt->columns[i].dtype));
+        }
+    }
+    // Retain the general path's two full-width input slots as the minimum.
+    const uint64_t bpr = window_sort_setop_detail::SaturatingAddU64(
+        sort_bytes, std::max<uint64_t>(2ULL * sizeof(uint64_t), gather_bytes));
+    return window_sort_setop_detail::SaturatingMulU64(active_rows, bpr);
 }
 
 inline bool CollectValidatedGroupKeyExprs(const ExecNode &agg_node, std::vector<const Expression *> &gexprs_out) {
@@ -191,11 +210,9 @@ inline bool CollectValidatedGroupKeyExprs(const ExecNode &agg_node, std::vector<
 inline bool GatherDistinctPartitionSliceOnGpu(ExecRuntimeState &state, const DeviceTable &base_in, const DeviceColumn &part_u8, uint32_t p,
                                               uint64_t active_n, const int32_t *d_active_ptr, const DeviceBuffer &d_active_owned,
                                               const std::vector<uint8_t> &used_cols, DeviceTable &part_in_out, uint64_t &part_n_out) {
-    DeviceColumn pmask = EvalPartEqU8OnGpu(state, part_u8, p);
-    DeviceBuffer d_local_rids(active_n * sizeof(uint32_t), state.device_id); part_n_out = 0ULL;
-    CheckPrimStatus(GetPrimitivesApi().select_nonzero(pmask.data.As<uint8_t>(), nullptr, active_n, d_local_rids.As<uint32_t>(), &part_n_out, state.device_id),
-                    "GatherDistinctPartitionSlice:part_select");
-    pmask = DeviceColumn(); state.RecordKernelLaunch(1ULL);
+    DeviceBuffer d_local_rids;
+    part_n_out = SelectPartitionRowIdsReuseOnGpu(
+        state, part_u8, p, active_n, d_local_rids, "GatherDistinctPartitionSlice:part_select");
     if (!part_n_out) return true;
     DeviceColumn mapped_ids_col; const int32_t *gather_ptr = d_local_rids.As<int32_t>();
     if (d_active_ptr) {
@@ -203,6 +220,7 @@ inline bool GatherDistinctPartitionSliceOnGpu(ExecRuntimeState &state, const Dev
         act_col.data = !d_active_owned.Empty() ? d_active_owned.Share() : base_in.filter_surviving_row_ids.Share();
         mapped_ids_col = GatherColumn(act_col, d_local_rids.As<int32_t>(), part_n_out, false, state.device_id);
         gather_ptr = mapped_ids_col.data.As<int32_t>();
+        d_local_rids.Reset();
     }
     part_in_out = DeviceTable(); part_in_out.row_count = part_n_out; part_in_out.device_id = state.device_id; part_in_out.bindings = base_in.bindings;
     part_in_out.columns.reserve(base_in.columns.size());
@@ -426,13 +444,11 @@ inline bool ExecuteSkewedDistinctSliceChunkedOnGpu(
                 CheckPrimStatus(DeviceMemcpyD2D(papi, all_mod.data.As<uint8_t>() + pos, mod_u8.data.Data(), cn, state.device_id), "SkewedDistinctSlice:copy_mod");
             }
 
-            DeviceBuffer d_sp_rids(arows * sizeof(uint32_t), state.device_id);
+            DeviceBuffer d_sp_rids;
             for (uint32_t sp = 0u; sp < sub_parts; ++sp) {
                 CheckQueryCancelled(state.exec_ctx.client);
-                DeviceColumn pm = EvalPartEqU8OnGpu(state, all_mod, sp);
-                uint64_t sp_cnt = 0ULL;
-                CheckPrimStatus(papi.select_nonzero(pm.data.As<uint8_t>(), nullptr, arows, d_sp_rids.As<uint32_t>(), &sp_cnt, state.device_id), "SkewedDistinctSlice:sub_sel");
-                pm = DeviceColumn(); state.RecordKernelLaunch(1ULL);
+                const uint64_t sp_cnt = SelectPartitionRowIdsReuseOnGpu(
+                    state, all_mod, sp, arows, d_sp_rids, "SkewedDistinctSlice:sub_sel");
                 if (!sp_cnt) continue;
                 DeviceColumn mapped_sp; const int32_t *sp_ids = d_sp_rids.As<int32_t>();
                 if (d_act_ptr) {
@@ -440,6 +456,7 @@ inline bool ExecuteSkewedDistinctSliceChunkedOnGpu(
                     ac.data = !d_act_owned.Empty() ? d_act_owned.Share() : slice_in.filter_surviving_row_ids.Share();
                     mapped_sp = GatherColumn(ac, d_sp_rids.As<int32_t>(), sp_cnt, false, state.device_id);
                     sp_ids = mapped_sp.data.As<int32_t>();
+                    d_sp_rids.Reset();
                 }
                 struct KVTier { DeviceTable tbl; uint64_t ab; };
                 std::vector<KVTier> tiers; uint64_t tab = 0ULL;
@@ -710,13 +727,15 @@ inline bool ExecutePartitionedDistinctAggOnInput(
         } else if (push_part_topk && !is_ordered_topk) {
             const uint64_t rem = (lim_target > lim_accum) ? (lim_target - lim_accum) : 0ULL;
             if (p_res.row_count > rem) p_res = SliceTable(p_res, 0ULL, rem, state.device_id);
-            lim_accum += p_res.row_count; part_outs.push_back(std::move(p_res));
+            lim_accum += p_res.row_count; RetainPartitionResult(state, part_outs, std::move(p_res));
             if (lim_accum >= lim_target) break;
             continue;
         }
-        if (p_res.row_count > 0ULL) part_outs.push_back(std::move(p_res));
+        if (p_res.row_count > 0ULL) RetainPartitionResult(state, part_outs, std::move(p_res));
     }
 
+    part_u8 = DeviceColumn();
+    d_active_owned.Reset();
     if (part_outs.empty()) {
         RecordEmptyGroupedAggVariant(state, override_opts);
         out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
@@ -875,15 +894,17 @@ inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const
         stage = run_projs(upper_projs, std::move(stage));
         if (is_topn) {
             DeviceTable ptop = ExecuteSortOrTopNNodeOnTable(state, part_topn, std::move(stage));
-            if (ptop.row_count > 0ULL) part_topks.push_back(std::move(ptop));
+            if (ptop.row_count > 0ULL) RetainPartitionResult(state, part_topks, std::move(ptop));
         } else {
             const uint64_t rem = (lim_target > lim_accum) ? (lim_target - lim_accum) : 0ULL;
             if (stage.row_count > rem) stage = SliceTable(stage, 0ULL, rem, state.device_id);
-            lim_accum += stage.row_count; part_topks.push_back(std::move(stage));
+            lim_accum += stage.row_count; RetainPartitionResult(state, part_topks, std::move(stage));
             if (lim_accum >= lim_target) break;
         }
     }
 
+    part_u8 = DeviceColumn();
+    d_active_owned.Reset();
     if (part_topks.empty()) { out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings, state.device_id); return true; }
     DeviceTable merged = (part_topks.size() == 1u) ? std::move(part_topks[0])
                                                    : ConcatDeviceTablesOnGpu(state, part_topks, in_schema.output_types, in_schema.output_bindings);

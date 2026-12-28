@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // Native native GPU advanced Tenzza GPU primitives (primitives 6-10).
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe) via tenzza::runtime::prim::* and hip*.
 // All temporary collective scratch is acquired strictly from ScratchArenaPool.
 
 #include "tenzza_primitives_api.h"
+#include "common/semantics/partition_mask.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -883,6 +885,34 @@ __global__ void ValidityBitwiseKernel(int32_t op_kind, const uint64_t *lhs_v, co
     }
 }
 
+// Each lane writes one byte, padding the last word with clear bits.
+// Count flags in registers and issue only one atomic per block.
+__global__ void PackEqualU8Kernel(const uint8_t *values, const uint64_t *valid, uint32_t n,
+                                   uint8_t key, uint64_t *output) {
+    __shared__ uint32_t counts[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint32_t count = 0;
+    const uint32_t bytes = ((n + 63u) >> 6u) * 8u;
+    for (uint32_t b = blockIdx.x * kBlockThreads + tid; b < bytes; b += gridDim.x * kBlockThreads) {
+        const uint32_t base = b * 8u;
+        uint32_t bits = 0u;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            if (base + i < n && values[base + i] == key) bits |= 1u << i;
+        }
+        if (valid) bits &= static_cast<uint32_t>(valid[b >> 3u] >> ((b & 7u) * 8u));
+        reinterpret_cast<uint8_t *>(output + 1u)[b] = static_cast<uint8_t>(bits);
+        count += static_cast<uint32_t>(__popc(bits));
+    }
+    counts[tid] = count;
+    __syncthreads();
+    for (uint32_t step = kBlockThreads / 2u; step; step >>= 1u) {
+        if (tid < step) counts[tid] += counts[tid + step];
+        __syncthreads();
+    }
+    if (!tid && counts[0]) atomicAdd(reinterpret_cast<unsigned long long *>(output), counts[0]);
+}
+
 template <bool kHasInMask, bool kIntersect>
 __global__ __launch_bounds__(kBlockThreads) void PackBoolToBitmaskKernel(
     const uint8_t *__restrict__ d_bool_data, const uint64_t *__restrict__ d_valid_bits,
@@ -1647,6 +1677,33 @@ int32_t tenzza_prim_elementwise_where(int32_t op_kind, const uint8_t *d_cond_or_
                                       int32_t device_id) {
     using namespace tenzza::runtime::prim_adv;
     if (!IsFlat(dst_out) || device_id < 0) return TENZZA_PRIM_ERR_INVALID_ARG;
+
+    if (op_kind == tenzza::common::partition_mask::kPackEqualU8) {
+        if (d_cond_or_null || rhs_or_null || scalar_b ||
+            !tenzza::common::partition_mask::Valid(lhs_or_null, scalar_a, dst_out))
+            return TENZZA_PRIM_ERR_INVALID_ARG;
+        tenzza::runtime::DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
+        if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+        const auto stream = sc.stream();
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        tenzza::runtime::StreamSyncGuard guard;
+        guard.Arm(stream, device_id, true);
+        TENZZA_TRY_HIP(hipMemsetAsync(dst_out->d_data, 0, sizeof(uint64_t), stream));
+        const uint32_t n = static_cast<uint32_t>(lhs_or_null->row_count);
+        if (n) {
+            PackEqualU8Kernel<<<GridBlocks((n + 7u) / 8u), kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(lhs_or_null->d_data), lhs_or_null->d_valid_bits,
+                n, static_cast<uint8_t>(scalar_a), static_cast<uint64_t *>(dst_out->d_data));
+        }
+        const int32_t rc = SyncAndCheck(stream);
+        if (rc == TENZZA_PRIM_OK) {
+            guard.Disarm();
+            dst_out->has_nulls = 0u;
+        }
+        return rc;
+    }
 
     if (op_kind == TENZZA_EW_WHERE) {
         if (!IsFlat(lhs_or_null) || !IsFlat(rhs_or_null)) return TENZZA_PRIM_ERR_INVALID_ARG;

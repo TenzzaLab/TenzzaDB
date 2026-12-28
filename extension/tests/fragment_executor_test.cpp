@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Distinct slice sizing tests are licensed under LicenseRef-MITNAR-1.0.
 // End-to-end strict -std=c++11 test suite for native GPU FragmentExecutor:
 //   - All 22 canonical TPC-H queries (Q01..Q22) on SF1 DuckDB with exact Oracle parity
 //   - Window functions (ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM/AVG/MIN/MAX/COUNT
@@ -52,6 +53,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1062,6 +1064,13 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
     CHECK_TRUE(std::string(ToString(OwnerComponent::AqeRuntime)) == "[OWNER:AQE_RUNTIME]", "ToString(OwnerComponent)");
 
     // 2. AqeRuntimeDriver fail-closed behavior at exhausted headroom (live_hr == 0ULL & 1ULL).
+    const auto small_distinct = AqeRuntimeDriver::SelectAqeDistinctPartitions(
+        16ULL << 20, 768ULL << 20, 96ULL << 20, true, false, false);
+    CHECK_TRUE(small_distinct.should_partition && small_distinct.num_partitions == 32u,
+               "Distinct partition size respects measured room below the nominal slice floor");
+    const auto unknown_distinct = AqeRuntimeDriver::SelectAqeDistinctPartitions(
+        16ULL << 20, 768ULL << 20, std::numeric_limits<uint64_t>::max(), false, false, false);
+    CHECK_TRUE(!unknown_distinct.should_partition, "Unknown headroom does not imply memory exhaustion");
     const uint64_t exhausted_hrs[2] = {0ULL, 1ULL};
     for (size_t i = 0u; i < 2u; ++i) {
         const uint64_t hr = exhausted_hrs[i];

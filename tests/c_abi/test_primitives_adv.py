@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 """Direct ctypes verification suite for native tensor primitives 6-10 in libtenzza_engine.so.
 
 Strictly zero LibTorch / PyTorch imports; allocates device buffers via the exact
@@ -1129,6 +1130,62 @@ def test_histogram_scatter_add_i64_u64_f64_with_nulls_and_empty(gpu: GpuRuntime)
 # ---------------------------------------------------------------------------
 # 10. tenzza_prim_elementwise_where (all 7 ops)
 # ---------------------------------------------------------------------------
+
+
+# Internal mode shared by the native partition selectors.
+_PACK_EQUAL_U8 = 0x504D0001
+
+
+@pytest.mark.parametrize("n", [0, 1, 7, 8, 9, 63, 64, 65, 2047, 2048, 2049, 100_077])
+def test_partition_mask_count_and_tail(gpu: GpuRuntime, n: int) -> None:
+    rng = np.random.default_rng(47)
+    keys = rng.choice(np.array([0, 3, 255], dtype=np.uint8), n, p=[0.94, 0.05, 0.01])
+    valid = rng.random(n) > 0.18
+    words = 1 + (n + 63) // 64
+    with AllocPool(gpu) as pool:
+        values = pool.upload(keys)
+        for nullable in (False, True):
+            has_mask = n > 0 and nullable
+            mask = pool.upload(pack_validity(valid)) if has_mask else 0
+            src = make_col_view(values, n, TENZZA_DTYPE_U8, valid_ptr=mask, has_nulls=int(has_mask))
+            packed = pool.alloc(words * 8, fill_byte=0xFF)
+            dst = make_col_view(packed, words, TENZZA_DTYPE_U64)
+            for key in (0, 3, 255, 7):
+                rc = gpu.engine.tenzza_prim_elementwise_where(
+                    _PACK_EQUAL_U8, None, ctypes.byref(src), None, key, 0, ctypes.byref(dst), 0
+                )
+                assert rc == TENZZA_PRIM_OK
+                got = gpu.download(packed, words, np.uint64)
+                expected = (keys == key) & (valid if has_mask else True)
+                assert got[0] == np.count_nonzero(expected)
+                np.testing.assert_array_equal(got[1:], pack_validity(expected))
+                assert_tail_bits_zero(got[1:], n)
+
+
+def test_partition_mask_rejects_invalid_views(gpu: GpuRuntime) -> None:
+    with AllocPool(gpu) as pool:
+        data = pool.alloc(96, fill_byte=0)
+        src = make_col_view(data, 65, TENZZA_DTYPE_U8)
+        dst = make_col_view(pool.alloc(24), 3, TENZZA_DTYPE_U64)
+
+        def invalid(key=0):
+            assert gpu.engine.tenzza_prim_elementwise_where(
+                _PACK_EQUAL_U8, None, ctypes.byref(src), None, key, 0, ctypes.byref(dst), 0
+            ) == TENZZA_PRIM_ERR_INVALID_ARG
+
+        invalid(-1)
+        invalid(256)
+        src.d_indexed_row_ids = data
+        invalid()
+        src.d_indexed_row_ids = None
+        src.has_nulls = 1
+        invalid()
+        src.has_nulls = 0
+        dst.row_count = 2
+        invalid()
+        dst.row_count = 3
+        dst.d_data = data + 8
+        invalid()
 
 
 def test_elementwise_where_with_validity_100k(gpu: GpuRuntime) -> None:

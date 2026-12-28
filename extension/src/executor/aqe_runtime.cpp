@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Distinct slice sizing changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // Per-query Adaptive Query Execution (AQE) runtime driver implementation.
 // Strictly measured runtime signals only (`SC-19b`); zero `Try*` probes (`SC-19a`).
@@ -265,7 +266,10 @@ AqeDistinctPartitionDecision AqeRuntimeDriver::SelectAqeDistinctPartitions(
     if (!need_vx_part && (!hr_known || scratch_bytes <= live_headroom_bytes)) return dec;
 
     dec.should_partition = true;
-    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, eff_hr / 3ULL);
+    // One U8 partition label remains live per active row. A fixed
+    // minimum slice can exceed the available budget on small devices.
+    const uint64_t available = eff_hr > observed_rows ? eff_hr - observed_rows : 0ULL;
+    const uint64_t safe_slice = std::max<uint64_t>(1ULL, available / 3ULL);
     uint32_t raw_parts = CeilDivClampU32(scratch_bytes, safe_slice);
     if (is_topn_over_agg) {
         raw_parts = std::max<uint32_t>(

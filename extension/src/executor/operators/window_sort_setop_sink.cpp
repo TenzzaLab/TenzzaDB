@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet GPU Sort/TopN, Limit, Distinct, Window, and SetOp Sinks with Single
 // `switch (<op>_dispatch)`, `IAqeAdaptable`, & Shared Store-Scan Late-Materialization.
@@ -1372,7 +1373,7 @@ bool ExecutePartitionedVarcharSetOp(ExecRuntimeState &state, const ExecNode &nod
         (rhs.row_count > 0ULL && !ComputeChunkedPartitionIdsU8OnGpu(state, rhs, kexprs, np, r_part))) return false;
     if (record_aqe) EmitWssAqeTrigger(state.profiler, plan.pipeline_stage_id, "LiveVramHeadroom", from_strat, "PartitionedSetOp", total_n, "AqeReason::LiveVramHeadroom (parts=" + std::to_string(np) + ")");
 
-    DeviceBuffer d_tmp_ids(std::max<uint64_t>(1ULL, std::max<uint64_t>(lhs.row_count, rhs.row_count)) * sizeof(uint32_t), state.device_id); std::vector<DeviceTable> out_parts; out_parts.reserve(np); uint64_t total_out_n = 0ULL;
+    DeviceBuffer d_tmp_ids; std::vector<DeviceTable> out_parts; out_parts.reserve(np); uint64_t total_out_n = 0ULL;
     for (uint32_t p = 0u; p < np; ++p) {
         CheckQueryCancelled(state.exec_ctx.client);
         const uint64_t ln = lhs.row_count ? SelectPartitionRowIdsReuseOnGpu(state, l_part, p, lhs.row_count, d_tmp_ids, "PartitionedSetOp:lhs_sel") : 0ULL;
@@ -1381,6 +1382,7 @@ bool ExecutePartitionedVarcharSetOp(ExecRuntimeState &state, const ExecNode &nod
         const uint64_t rn = rhs.row_count ? SelectPartitionRowIdsReuseOnGpu(state, r_part, p, rhs.row_count, d_tmp_ids, "PartitionedSetOp:rhs_sel") : 0ULL;
         if (((kind == TENZZA_SETOP_INTERSECT || kind == TENZZA_SETOP_INTERSECT_ALL) && !rn) || (!ln && !rn)) continue;
         DeviceTable rp = rn ? GatherTable(rhs, d_tmp_ids.As<int32_t>(), rn, false, state.device_id) : MakeEmptyTableFromSchema(node.output_types, rhs.bindings, state.device_id);
+        d_tmp_ids.Reset();
         DeviceTable lk = ShareTable(lp), rk = ShareTable(rp); DeviceBuffer d_side_p, d_ids_p; uint64_t out_n_p = 0ULL;
         RunSingleSetOpDispatch(state, node, kind, lp, rp, lk, rk, d_side_p, d_ids_p, out_n_p); lk = DeviceTable(); rk = DeviceTable();
         if (!out_n_p) continue;

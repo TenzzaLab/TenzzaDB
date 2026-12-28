@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // Hash-partitioned memory-bounded GPU WINDOW execution (and QUALIFY filter-in-partition)
 // driven via `AqeReason::LiveVramHeadroom` and explicit `partition_depth` (ZERO TLS / statics).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO SC-07/SC-08 hits.
 #pragma once
 
+#include "../../../engine/common/semantics/partition_mask.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -259,14 +261,80 @@ inline bool ComputeChunkedPartitionIdsU8OnGpu(ExecRuntimeState &state, const Dev
     part_u8_out = std::move(out_u8); return true;
 }
 
-inline DeviceColumn EvalPartEqU8OnGpu(ExecRuntimeState &state, const DeviceColumn &part_u8, uint32_t part_id) { return gpu_micro::EvalConstOrCastOp(state, part_u8, TENZZA_EOP_EQUAL, TENZZA_DTYPE_U8, static_cast<int64_t>(part_id), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true); }
+// Keep only one bit per input row during selection. The count and
+// mask come from the same pass, so skew never changes the output bound.
+// Windows can append directly into the final permutation.
 inline uint64_t SelectPartitionRowIdsReuseOnGpu(ExecRuntimeState &state, const DeviceColumn &part_u8, uint32_t part_id,
-                                                uint64_t n, DeviceBuffer &d_rids_buf, const char *tag) {
-    DeviceColumn pmask = EvalPartEqU8OnGpu(state, part_u8, part_id);
-    if (d_rids_buf.SizeBytes() < n * sizeof(uint32_t)) d_rids_buf.Allocate(n * sizeof(uint32_t), state.device_id);
-    uint64_t cnt = 0ULL;
-    CheckPrimStatus(GetPrimitivesApi().select_nonzero(pmask.data.As<uint8_t>(), nullptr, n, d_rids_buf.As<uint32_t>(), &cnt, state.device_id), tag);
-    state.RecordKernelLaunch(1ULL); return cnt;
+                                                uint64_t n, DeviceBuffer &ids, const char *tag,
+                                                const uint64_t *append_offset = nullptr) {
+    namespace mask = ::tenzza::common::partition_mask;
+    const auto &api = GetPrimitivesApi();
+    if (!api.elementwise_where || !api.select_nonzero || n != part_u8.row_count ||
+        n > static_cast<uint64_t>(INT32_MAX) || part_id > UINT8_MAX || part_u8.data.SizeBytes() < n)
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid partition ID input");
+    if (!append_offset) ids.Reset();
+    if (!n) return 0ULL;
+    const TenzzaColumnView src = part_u8.MakeView();
+    TenzzaColumnView dst{};
+    dst.dtype = TENZZA_DTYPE_U64; dst.storage_kind = TENZZA_STORAGE_FLAT;
+    dst.row_count = mask::WordCount(n);
+    DeviceBuffer packed(dst.row_count * sizeof(uint64_t), state.device_id);
+    dst.d_data = packed.Data();
+    CheckPrimStatus(api.elementwise_where(mask::kPackEqualU8, nullptr, &src, nullptr, part_id, 0,
+                                          &dst, state.device_id), tag);
+    state.RecordKernelLaunch(1ULL);
+    uint64_t count = 0;
+    packed.CopyToHost(&count, sizeof(count));
+    if (count > n) throw InternalException("[OWNER:ENGINE_KERNEL] Invalid partition cardinality");
+    if (!count) return 0ULL;
+    if (!append_offset) ids.Allocate(count * sizeof(uint32_t), state.device_id);
+    const uint64_t start = append_offset ? *append_offset : 0ULL, capacity = ids.SizeBytes() / sizeof(uint32_t);
+    if (!ids.IsUnique() || start > capacity || count > capacity - start)
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Partition output exceeds writable row-ID capacity");
+    uint64_t produced = 0;
+    CheckPrimStatus(api.select_nonzero(nullptr, packed.As<uint64_t>() + 1u, n,
+                                        ids.As<uint32_t>() + start, &produced, state.device_id), tag);
+    state.RecordKernelLaunch(1ULL);
+    if (produced != count) throw InternalException("[OWNER:ENGINE_KERNEL] Partition selection cardinality mismatch");
+    return produced;
+}
+
+// Grouped kernels reserve capacity before the group count is known.
+// Retaining that capacity across slices can exhaust the live budget even
+// if the actual outputs are small. Trim only measured, reclaimable slack
+// and require space for the temporary copy before touching the source.
+inline void RetainPartitionResult(ExecRuntimeState &state, std::vector<DeviceTable> &parts, DeviceTable &&part) {
+    parts.push_back(std::move(part));
+    const auto size = [](const DeviceColumn &c) -> uint64_t {
+        if (!c.IsFlat() || !c.data.IsUnique() || !c.row_count) return 0;
+        const uint64_t width = DTypeElementBytes(c.dtype);
+        if (!width || c.row_count > (c.data.SizeBytes() / width) / 2ULL) return 0;
+        return c.row_count * width;
+    };
+    uint64_t slack = 0;
+    for (const auto &table : parts) for (const auto &c : table.columns) {
+        const uint64_t bytes = size(c);
+        if (bytes) slack = window_sort_setop_detail::SaturatingAddU64(slack, c.data.SizeBytes() - bytes);
+    }
+    if (!slack) return;
+    const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    if (headroom == plan::MemoryBoundedPolicy::kHeadroomUnknown || slack <= headroom / 8ULL) return;
+    const auto &api = GetPrimitivesApi();
+    for (auto &table : parts) for (auto &c : table.columns) {
+        const uint64_t bytes = size(c);
+        if (!bytes || bytes > headroom / 2ULL) continue;
+        auto compact = [&](DeviceBuffer &buffer, uint64_t used) {
+            DeviceBuffer exact(used, state.device_id);
+            CheckPrimStatus(DeviceMemcpyD2D(api, exact.Data(), buffer.Data(), used, state.device_id),
+                            "RetainPartitionResult:compact");
+            buffer = std::move(exact);
+        };
+        compact(c.data, bytes);
+        const uint64_t validity = BitmaskWordCount(c.row_count) * sizeof(uint64_t);
+        if (!c.has_nulls) c.valid_bits.Reset();
+        else if (c.valid_bits.IsUnique() && validity < c.valid_bits.SizeBytes() && validity <= headroom / 2ULL)
+            compact(c.valid_bits, validity);
+    }
 }
 
 inline void RecordPartitionedWinAqe(ExecRuntimeState &state, uint32_t stage_id, const char *from_s, const char *to_s,
@@ -318,8 +386,15 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
     const bool spill = false;
 #endif
     const uint64_t harness_bytes = window_sort_setop_detail::SaturatingMulU64(total_n, spill ? (12ULL + n_win) : (9ULL + fixed_win_bpr));
+    // A partition cannot recursively retry if the hash path declines.
+    // Once partitioning is required, size each slice for the sort and
+    // frame workspace even when the initial hash candidate looked cheap.
+    const bool slices = spill || planner_part || (hr_known && est_scratch > headroom);
+    const uint64_t slice_scratch = slices && !is_t1 && !retry_sort
+        ? EstimateWindowScratchBytes(node, &input, win_needed_or_null, total_n, false, true)
+        : est_scratch;
     const AqePartitionModeDecision aqe_dec = AqeRuntimeDriver::SelectAqeWindowMode(
-        total_n, est_scratch, headroom, harness_bytes, planner_part, retry_sort, spill,
+        total_n, slice_scratch, headroom, harness_bytes, planner_part, retry_sort, spill,
         phys_plan.pipeline_stage_id, nullptr);
     if (!aqe_dec.use_partitioned) return false;
     const uint32_t num_parts = aqe_dec.num_partitions;
@@ -335,7 +410,6 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
     if (!ComputeChunkedPartitionIdsU8OnGpu(state, input, part_exprs, num_parts, part_u8)) return false;
     if (!force_partitioned) RecordPartitionedWinAqe(state, phys_plan.pipeline_stage_id, "GeneralPartitioned", "ScratchPartitioned", input.row_count, num_parts);
 
-    DeviceBuffer d_rids(total_n * sizeof(uint32_t), state.device_id);
     DeviceBuffer d_all_rids(total_n * sizeof(uint32_t), state.device_id);
     std::vector<DeviceColumn> concat_fixed(n_win), concat_valid_u8(n_win);
     std::vector<std::shared_ptr<WindowMappedSpill>> staging(n_win);
@@ -345,12 +419,11 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
     uint64_t row_off = 0ULL;
     for (uint32_t p = 0u; p < num_parts; ++p) {
         CheckQueryCancelled(state.exec_ctx.client);
-        const uint64_t part_n = SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, total_n, d_rids, "ExecutePartitionedWindow:select_nonzero");
-        if (part_n == 0ULL) continue;
-        DeviceTable part_in = GatherPartitionSliceTableOnGpu(input, win_used, d_rids.As<int32_t>(), part_n, state.device_id);
-        CheckPrimStatus(DeviceMemcpyD2D(papi, d_all_rids.As<uint32_t>() + row_off, d_rids.Data(), part_n * sizeof(uint32_t), state.device_id),
-                        "ExecutePartitionedWindow:copy_all_rids");
-        if (spill) d_rids.Reset();
+        const uint64_t part_n = SelectPartitionRowIdsReuseOnGpu(
+            state, part_u8, p, total_n, d_all_rids, "ExecutePartitionedWindow:select_nonzero", &row_off);
+        if (!part_n) continue;
+        DeviceTable part_in = GatherPartitionSliceTableOnGpu(
+            input, win_used, d_all_rids.As<int32_t>() + row_off, part_n, state.device_id);
         DeviceTable part_win = exec_slice_fn(part_in, partition_depth + 1);
         part_in = DeviceTable();
         for (size_t w = 0u; w < n_win; ++w) {
@@ -386,7 +459,7 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
         row_off += part_n;
     }
     if (row_off != total_n) throw InternalException("[OWNER:EXECUTOR_EXEC] Incomplete window partition permutation");
-    part_u8 = DeviceColumn(); d_rids.Reset();
+    part_u8 = DeviceColumn();
     DeviceBuffer d_inv(total_n * sizeof(uint32_t), state.device_id);
     if (papi.histogram_scatter) {
         DeviceBuffer arange = MakeArangeI32OnGpu(0LL, total_n, state.device_id);
