@@ -3,7 +3,6 @@
 // WHOLE_QUERY_ROOT / LEAF_SOURCE / STREAMING_OPERATOR GPU-native lowering.
 // Strict -std=c++11.
 #include "planner/fragment_pushdown.hpp"
-#include "common/config_flags.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "storage/tzdb_duck_bridge.hpp"

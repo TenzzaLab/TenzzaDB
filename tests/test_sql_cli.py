@@ -985,9 +985,13 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
         ") t ORDER BY grp"
     )
 
-    # Dedicated bounded-frame window over grouped fixed multi-agg leaf: outer bounded frame
-    # declines whole-query FragmentExecutor so mixed-mode leaf subtree pushdown,
-    # TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK, and TENZZA_GPU_SUBTREE_PUSHDOWN=0 remain exercised.
+    # Whole-query native grouped multi-agg + unsupported dynamic-frame window query:
+    # retired SubtreeMultiAgg must not intercept mixed-mode queries, so the grouped multi-agg
+    # runs natively on GPU while the unsupported dynamic-frame window falls back cleanly to DuckDB.
+    native_grouped_agg_sql = (
+        "SELECT service_id, COUNT(*) AS c, SUM(payload_bytes) AS s "
+        "FROM telemetry_spans GROUP BY service_id ORDER BY service_id LIMIT 20"
+    )
     mixed_subtree_sql = (
         "SELECT service_id, c, "
         "SUM(s) OVER (ORDER BY service_id ASC ROWS BETWEEN service_id PRECEDING AND CURRENT ROW) AS rolling_s "
@@ -1000,13 +1004,16 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
         "window_native_gpu",
         "setop_native_gpu",
         "grouped_agg_bloom_topk",
+        "grouped_agg_unordered_limit",
+        "grouped_agg_l2_radix",
+        "grouped_agg_sort_radix257",
         "grouped_fixed_count_topn",
         "grouped_agg_smem_spill",
         "grouped_agg_compressed_preagg",
         "grouped_pair_heavy_agg",
         "grouped_aggregate_scan",
         "ungrouped_fixed_aggregate",
-        "subtree_grouped_fixed_multi_agg",
+        "native_stage_graph",
     }
 
     oracle_conn = duckdb.connect(str(db_path), read_only=True, config={"threads": "4"})
@@ -1014,6 +1021,7 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
         oracle_conn.execute("SET TimeZone='UTC'")
         oracle_results = {name: oracle_conn.execute(sql).fetchall() for name, sql in subtree_queries}
         oracle_nullable_distinct = oracle_conn.execute(nullable_case_distinct_sql).fetchall()
+        oracle_native_grouped_agg = oracle_conn.execute(native_grouped_agg_sql).fetchall()
         oracle_mixed_subtree = oracle_conn.execute(mixed_subtree_sql).fetchall()
     finally:
         oracle_conn.close()
@@ -1059,26 +1067,35 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
         assert exec_status["operator_family"].startswith("window")
         assert exec_status["cpu_fallback_executions"] == 0
 
-        # Mixed-mode leaf subtree pushdown on bounded-frame window query
+        # Whole-query grouped multi-agg executes natively on GPU (Tier2 & Tier1) without retired SubtreeMultiAgg
+        for ds_val in (None, "1"):
+            if ds_val is None:
+                monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+            else:
+                monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", ds_val)
+            ng_rows = conn.execute(native_grouped_agg_sql).fetchall()
+            ok, reason = compare_query_results(
+                ng_rows, oracle_native_grouped_agg, native_grouped_agg_sql
+            )
+            assert ok, f"Native grouped agg mismatch (ds={ds_val}): {reason}"
+            ng_st = tenzza.status(conn)
+            assert ng_st["selected_engine"] == "tenzza", ng_st
+            assert ng_st["kernel_tier"] == "fused", ng_st
+            assert ng_st["operator_family"] in unified_gpu_families, ng_st
+            assert not ng_st["operator_family"].startswith("subtree_"), ng_st
+            assert ng_st["cpu_fallback_executions"] == 0, ng_st
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+        # Dynamic-frame window declines whole-query GPU and falls back cleanly to DuckDB in auto mode
         ms_rows = conn.execute(mixed_subtree_sql).fetchall()
         ok, reason = compare_query_results(ms_rows, oracle_mixed_subtree, mixed_subtree_sql)
-        assert ok, f"Mixed-mode subtree mismatch: {reason}"
+        assert ok, f"Mixed-mode fallback mismatch: {reason}"
         ms_st = tenzza.status(conn)
-        assert ms_st["selected_engine"] == "tenzza", ms_st
-        assert ms_st["kernel_tier"] == "fused", ms_st
-        assert ms_st["operator_family"] == "subtree_grouped_fixed_multi_agg", ms_st
-        assert ms_st["cpu_fallback_executions"] == 0, ms_st
+        assert ms_st["selected_engine"] == "duckdb", ms_st
+        assert ms_st["kernel_tier"] == "duckdb_fallback", ms_st
+        assert ms_st["operator_family"] == "duckdb", ms_st
 
-        # Fail-safe CPU fallback path inside mixed-mode subtree produces identical results
-        monkeypatch.setenv("TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK", "1")
-        fb_rows = conn.execute(mixed_subtree_sql).fetchall()
-        ok, reason = compare_query_results(fb_rows, oracle_mixed_subtree, mixed_subtree_sql)
-        assert ok, f"CPU fallback mismatch on mixed_subtree: {reason}"
-        fb_st = tenzza.status(conn)
-        assert fb_st["operator_family"] == "subtree_cpu_fallback", fb_st
-        monkeypatch.delenv("TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK", raising=False)
-
-        # Kill-switch disables mixed-mode GPU subtree pushdown cleanly
+        # Kill-switch also keeps clean DuckDB fallback with identical results
         monkeypatch.setenv("TENZZA_GPU_SUBTREE_PUSHDOWN", "0")
         ks_rows = conn.execute(mixed_subtree_sql).fetchall()
         ok, reason = compare_query_results(ks_rows, oracle_mixed_subtree, mixed_subtree_sql)

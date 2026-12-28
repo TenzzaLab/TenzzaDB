@@ -4,7 +4,7 @@
 //   1. ColumnStatsProvider (live DuckDB BaseStatistics O(1) + fallback defaults + gpu_cost_profile)
 //   2. O(N) bottom-up PropagatePlanStats across all relational operators
 //   3. RuntimeStatsCache bounded LRU, epoch invalidation, IRuntimeStatsSink, & AQE override
-//   4. PhysicalPassManager (4 rules, fired/skipped telemetry, tenzza_disable_rule, Tier1Base gate)
+//   4. PhysicalPassManager (3 rules, fired/skipped telemetry, tenzza_disable_rule, Tier1Base gate)
 //   5. Release-active VerifyPhysicalPlanInvariants catching all 4 broken ExecNode invariants
 // Strict -std=c++11.
 
@@ -787,10 +787,10 @@ void TestRuntimeStatsCacheAndAqeOverride() {
 }
 
 // ============================================================================
-// Test 4: PhysicalPassManager (4 Rules, Disable List, Tier1Base Gate, Telemetry)
+// Test 4: PhysicalPassManager (3 Rules, Disable List, Tier1Base Gate, Telemetry)
 // ============================================================================
 
-void TestPhysicalPassManagerAndFourRules() {
+void TestPhysicalPassManagerAndThreeRules() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
@@ -801,7 +801,7 @@ void TestPhysicalPassManagerAndFourRules() {
     hw.est_hbm_bw_gbps = 900.0;
 
     const PhysicalPassManager pm = PhysicalPassManager::CreateDefault();
-    CHECK_TRUE(pm.RuleCount() == 4u, "default PhysicalPassManager registers 4 rules");
+    CHECK_TRUE(pm.RuleCount() == 3u, "default PhysicalPassManager registers 3 rules");
 
     // 4a. DagCteAndRollupShare on lowered self-join of identical grouped aggregates
     CHECK_TRUE(!con.Query("CREATE TABLE dag_t(k INT, v BIGINT)")->HasError(), "create dag_t");
@@ -1053,16 +1053,16 @@ void TestPhysicalPassManagerAndFourRules() {
                    "reset tenzza_disable_rule");
     }
 
-    // 4d. SubtreeMultiAggRecognize + Tier1Base suppression
+    // 4d. Retired SubtreeMultiAgg rule never fires; general HashGroupedGlobal / FusedExprAgg selected
     {
-        vector<LogicalType> mtypes;
-        mtypes.push_back(LogicalType::INTEGER);
-        mtypes.push_back(LogicalType::BIGINT);
+        vector<LogicalType> mtypes = {LogicalType::INTEGER, LogicalType::BIGINT};
         shared_ptr<ExecNode> scan = MakeSyntheticScan(80, 250000ULL, mtypes);
 
         shared_ptr<ExecNode> agg = make_shared_ptr<ExecNode>();
         agg->kind = ExecNodeKind::AGGREGATE;
         agg->original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+        agg->group_index = 81;
+        agg->aggregate_index = 82;
         agg->children.push_back(scan);
         agg->output_bindings.push_back(ColumnBinding(81, 0));
         agg->output_bindings.push_back(ColumnBinding(82, 0));
@@ -1084,39 +1084,42 @@ void TestPhysicalPassManagerAndFourRules() {
         ctx_t2.execution_tier = ExecutionTier::Tier2Spec;
         ctx_t2.verify_plan_invariants = true;
         pm.Run(*agg, ctx_t2);
-        CHECK_TRUE(ContainsRule(ctx_t2.fired_rules, "SubtreeMultiAggRecognize"),
-                   "SubtreeMultiAggRecognize fires under Tier2Spec");
-        CHECK_TRUE(agg->phys_plan.subtree_multi_agg_matched &&
-                       agg->phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg,
-                   "subtree_multi_agg_matched & SubtreeMultiAgg stamped");
+        CHECK_TRUE(ctx_t2.fired_rules.empty() && !agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
+                   "Retired SubtreeMultiAgg never fires under Tier2Spec");
 
         PhysicalOptContext ctx_t1(hw);
         ctx_t1.execution_tier = ExecutionTier::Tier1Base;
         ctx_t1.verify_plan_invariants = true;
         pm.Run(*agg, ctx_t1);
-        CHECK_TRUE(!ContainsRule(ctx_t1.fired_rules, "SubtreeMultiAggRecognize"),
-                   "SubtreeMultiAggRecognize suppressed under Tier1Base");
-        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
+        CHECK_TRUE(ctx_t1.fired_rules.empty() && !agg->phys_plan.subtree_multi_agg_matched &&
                        agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
-                   "Tier1Base clears subtree_multi_agg_matched and SubtreeMultiAgg strategy");
+                   "Retired SubtreeMultiAgg never fires under Tier1Base");
 
-        // P2-5: Stale match resets cleanly when scan drops below threshold on re-run under Tier2Spec
-        {
-            PhysicalOptContext ctx_re1(hw);
-            ctx_re1.execution_tier = ExecutionTier::Tier2Spec;
-            pm.Run(*agg, ctx_re1);
-            CHECK_TRUE(agg->phys_plan.subtree_multi_agg_matched, "matched before drop");
-            scan->estimated_cardinality = 10ULL;
-            PhysicalOptContext ctx_re2(hw);
-            ctx_re2.execution_tier = ExecutionTier::Tier2Spec;
-            pm.Run(*agg, ctx_re2);
-            CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
-                           agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
-                       "P2-5: stale SubtreeMultiAgg resets cleanly when no longer eligible");
-            scan->estimated_cardinality = 250000ULL;
-        }
+        PhysicalSelectorInput sel_in;
+        sel_in.hw = hw;
+        sel_in.hw_explicit = true;
+        sel_in.execution_tier = ExecutionTier::Tier2Spec;
+        PhysicalPlanSelectionReport sel_rep_t2;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg, sel_in, sel_rep_t2) && sel_rep_t2.ok &&
+                       !agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy == AggStrategy::HashGroupedGlobal &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                       agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg &&
+                       agg->phys_plan.selected_variant == "agg.a4_global_hash",
+                   "Tier2Spec selects general HashGroupedGlobal / FusedExprAgg plan");
 
-        // P1-6: ALLOWED_MASKED_HOST expression (OPERATOR_TRY over non-native scalar fn) MUST NOT match!
+        sel_in.execution_tier = ExecutionTier::Tier1Base;
+        PhysicalPlanSelectionReport sel_rep_t1;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg, sel_in, sel_rep_t1) && sel_rep_t1.ok &&
+                       !agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy == AggStrategy::HashGroupedGlobal &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                       agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg &&
+                       agg->phys_plan.selected_variant == "agg.a4_global_hash",
+                   "Tier1Base selects general HashGroupedGlobal / StandardAgg plan");
+
+        // P1-6: ALLOWED_MASKED_HOST expression (OPERATOR_TRY over non-native scalar fn) never matches.
         {
             shared_ptr<ExecNode> agg_masked = make_shared_ptr<ExecNode>();
             agg_masked->kind = ExecNodeKind::AGGREGATE;
@@ -1142,8 +1145,9 @@ void TestPhysicalPassManagerAndFourRules() {
             ctx_m.verify_plan_invariants = true;
             pm.Run(*agg_masked, ctx_m);
             CHECK_TRUE(!agg_masked->phys_plan.subtree_multi_agg_matched &&
-                           !ContainsRule(ctx_m.fired_rules, "SubtreeMultiAggRecognize"),
-                       "P1-6: ALLOWED_MASKED_HOST (OPERATOR_TRY) rejected by SubtreeMultiAggRecognize");
+                           agg_masked->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                           ctx_m.fired_rules.empty(),
+                       "P1-6: ALLOWED_MASKED_HOST (OPERATOR_TRY) does not set SubtreeMultiAgg");
         }
     }
 }
@@ -2208,7 +2212,6 @@ void TestReviewRegressionsP1AndP2() {
 void TestZt01ConservativeAotGateAndAttribution() {
     const GpuHardwareCostProfile hw8 = MakeTestDiscreteGpuHw(8ULL);
     PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; in.execution_tier = ExecutionTier::Tier2Spec;
-    in.disabled_rules.push_back("SubtreeMultiAggRecognize");
     auto mk_flt = [](const shared_ptr<ExecNode> &ch, size_t ci, ExpressionType cmp, int64_t v) {
         auto f = make_shared_ptr<ExecNode>(); f->kind = ExecNodeKind::FILTER; f->children.push_back(ch);
         f->output_bindings = ch->output_bindings; f->output_types = ch->output_types;
@@ -2475,7 +2478,7 @@ void TestZt09DispatchEnumsAndConservativeGateInvariants() {
 
 int main() {
     TestColumnStatsProviderAndCostHelpers(); TestPropagatePlanStatsAllOperators();
-    TestRuntimeStatsCacheAndAqeOverride(); TestPhysicalPassManagerAndFourRules();
+    TestRuntimeStatsCacheAndAqeOverride(); TestPhysicalPassManagerAndThreeRules();
     TestVerifyPhysicalPlanInvariants(); TestTier1BaseVsTier2SpecSeparation();
     TestPlannerSelectedAotAndFailClosedForcedVariant(); TestPlanningLatencyAndVramPrecheckAndMorselSizing();
     TestAqePolicyOptimizerPipelineAndWhiteBoxJson(); TestReviewRegressionsP1AndP2();
