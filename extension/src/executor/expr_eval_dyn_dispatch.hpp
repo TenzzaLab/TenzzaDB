@@ -91,7 +91,9 @@ bool DispatchDynScalarOpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                               const CompiledExprNode *compiled_opt = nullptr, bool try_temporal = false);
 
 // 3. Deterministic Scalar, String, Temporal, Cast & Regex Extension Entrypoints
-bool EvalNullableTemporalOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, ExprLoweringSite, DeviceColumn &);
+bool EvalNullableTemporalOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &,
+                               SqlTryTemporalHandler, const CompiledExprNode &, ExprLoweringSite,
+                               DeviceColumn &);
 bool QueryFixedSessionTz(ClientContext &, int32_t &, uint8_t &, std::string &);
 bool RunTzdbZoneEvalOnGpu(ExecRuntimeState &, const DeviceColumn &, int32_t, const std::string &, const LogicalType &, DeviceColumn &, int32_t = 0, bool = false);
 bool EvalUnicodeCase2PassMaskedOnGpu(ExecRuntimeState &, const DeviceTable &, const DeviceColumn &, bool, const LogicalType &, DeviceColumn &);

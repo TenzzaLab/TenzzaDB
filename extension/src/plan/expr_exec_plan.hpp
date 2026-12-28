@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/types.hpp"
+#include "duckdb/planner/column_binding.hpp"
 #include "../../../engine/common/text_and_format/printf_spec.hpp"
 
 #include <cstdint>
@@ -21,6 +22,9 @@ namespace duckdb {
 class Expression;
 
 namespace tenzza {
+
+struct LoweredExprProgram;
+struct CompiledExprNode;
 
 // Concrete execution family stamped once by planner/ for every expression node.
 // Executor dispatches strictly via exhaustive switch (node.kind) with zero Try* probing.
@@ -136,6 +140,117 @@ struct CompiledFormatPlan {
 // SQL TRY may need either the parsed value or a three-valued NULL test.
 enum class IntervalParseOp : uint8_t { None, Value, IsNull, IsNotNull };
 
+// Explicit execution mode stamped once by planner/ for SQL TRY(...) (`OPERATOR_TRY`).
+enum class SqlTryExecMode : uint8_t {
+    Unset = 0,
+    IntervalParse = 1,
+    CheckedCast = 2,
+    MaskedHostSlab = 3,
+    VmNullOnError = 4,
+    TemporalNullOnError = 5,
+    Evaluate = 6,
+};
+
+inline const char *ToString(SqlTryExecMode mode) {
+    switch (mode) {
+    case SqlTryExecMode::Unset:
+        return "Unset";
+    case SqlTryExecMode::IntervalParse:
+        return "IntervalParse";
+    case SqlTryExecMode::CheckedCast:
+        return "CheckedCast";
+    case SqlTryExecMode::MaskedHostSlab:
+        return "MaskedHostSlab";
+    case SqlTryExecMode::VmNullOnError:
+        return "VmNullOnError";
+    case SqlTryExecMode::TemporalNullOnError:
+        return "TemporalNullOnError";
+    case SqlTryExecMode::Evaluate:
+        return "Evaluate";
+    }
+    return "Unset";
+}
+
+// Explicit same-plan error subdivision strategy stamped once by planner/ for
+// catchable SQL execution errors in `SqlTryExecMode::Evaluate` / `TemporalNullOnError`.
+enum class SqlTryErrorIsolationMode : uint8_t {
+    None = 0,
+    ConstantNullOnError = 1,
+    BinarySplit = 2,
+};
+
+inline const char *ToString(SqlTryErrorIsolationMode mode) {
+    switch (mode) {
+    case SqlTryErrorIsolationMode::None:
+        return "None";
+    case SqlTryErrorIsolationMode::ConstantNullOnError:
+        return "ConstantNullOnError";
+    case SqlTryErrorIsolationMode::BinarySplit:
+        return "BinarySplit";
+    }
+    return "None";
+}
+
+// Planner-bound deterministic handler for `SqlTryExecMode::TemporalNullOnError`
+// (zero runtime probing between pre-key dynamic scalar specs and extended temporal ops).
+enum class SqlTryTemporalHandler : uint8_t {
+    None = 0,
+    DynScalarSpec = 1,
+    TemporalExt = 2,
+};
+
+inline const char *ToString(SqlTryTemporalHandler handler) {
+    switch (handler) {
+    case SqlTryTemporalHandler::None:
+        return "None";
+    case SqlTryTemporalHandler::DynScalarSpec:
+        return "DynScalarSpec";
+    case SqlTryTemporalHandler::TemporalExt:
+        return "TemporalExt";
+    }
+    return "None";
+}
+
+// Pre-bound input column reference for row compaction and authorized host bridging.
+struct SqlTryInputBinding {
+    ColumnBinding binding;
+    idx_t ref_index;
+    bool is_bound_ref;
+    LogicalType logical_type;
+
+    SqlTryInputBinding()
+        : binding(0, 0),
+          ref_index(0),
+          is_bound_ref(false),
+          logical_type(LogicalType::INVALID) {}
+};
+
+// Complete planner-owned execution plan for a SQL `OPERATOR_TRY` node.
+struct CompiledSqlTryPlan {
+    SqlTryExecMode exec_mode;
+    SqlTryErrorIsolationMode error_isolation_mode;
+    SqlTryTemporalHandler temporal_handler;
+    IntervalParseOp interval_parse;
+    uint64_t checked_cast_spec;
+    bool allow_masked_host;
+    bool is_volatile;
+    std::shared_ptr<const Expression> primary_expr;
+    const Expression *bound_primary_expr;
+    std::shared_ptr<const LoweredExprProgram> vm_null_on_error_prog;
+    std::vector<SqlTryInputBinding> inputs;
+    std::shared_ptr<const Expression> host_op_expr;
+
+    CompiledSqlTryPlan()
+        : exec_mode(SqlTryExecMode::Unset),
+          error_isolation_mode(SqlTryErrorIsolationMode::None),
+          temporal_handler(SqlTryTemporalHandler::None),
+          interval_parse(IntervalParseOp::None),
+          checked_cast_spec(0u),
+          allow_masked_host(false),
+          is_volatile(false),
+          bound_primary_expr(nullptr) {}
+};
+
 // Single pre-lowered expression node with deterministic dispatch kind and metadata.
 struct CompiledExprNode {
     ExprOpDispatchKind kind;
@@ -146,15 +261,11 @@ struct CompiledExprNode {
     // A fused temporal operator reads the count from its interval child's
     // sole compiled input. Zero denotes a fully evaluated interval column.
     uint8_t interval_unit = 0u;
-    bool nullable_first = false;
-    bool nullable_input = false;
-    IntervalParseOp interval_parse = IntervalParseOp::None;
-    uint64_t nullable_cast_spec = 0u;
     std::string canonical_name;
     LogicalType return_type;
     const Expression *source_expr;
     std::shared_ptr<const CompiledFormatPlan> format_plan;
-    std::shared_ptr<const Expression> nullable_retry;
+    std::shared_ptr<const CompiledSqlTryPlan> sql_try_plan;
     std::vector<std::shared_ptr<CompiledExprNode>> children;
 
     CompiledExprNode()

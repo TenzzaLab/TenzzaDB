@@ -16,6 +16,7 @@
 #include "planner/gpu_post_optimizer.hpp"
 #include "planner/kernel_registry.hpp"
 #include "planner/pipeline_builder/pipeline_builder.hpp"
+#include "try_plan_compiler_test.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/config.hpp"
@@ -2360,6 +2361,7 @@ int main() {
     TestGeneralMathBitwiseNullSafeTemporalLowering();
     TestWave2OpcodesAndStringOpsLowering();
     TestPhysicalExprPlannerDispatchKinds();
+    duckdb::tenzza::TestSqlTryPlanCompilation(CheckTrue);
     TestTreeCompilationPipelinePropagationAndMatchers();
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s) failed" << std::endl;

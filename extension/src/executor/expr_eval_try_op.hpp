@@ -2,34 +2,33 @@
 // Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Temporal TRY routing changes are licensed under LicenseRef-MITNAR-1.0.
-// Native GPU evaluator for DuckDB 1.3.0 SQL TRY(...) (`BoundOperatorExpression::OPERATOR_TRY`).
-// Specialize null-propagating conversions, evaluate checked expressions with
-// row validity, then isolate residual execution errors on the active input.
-// Strict -std=c++11; zero speculative Try* route-probing helpers.
+// Deterministic native GPU evaluator for DuckDB 1.3.0 SQL TRY(...)
+// (`BoundOperatorExpression::OPERATOR_TRY`). Consumes the pre-bound
+// `CompiledSqlTryPlan` stamped once by planner/ (explicit execution mode,
+// error-isolation strategy, input bindings, and masked-host authorization).
+// Strict -std=c++11; zero capability classification, zero AST rewriting,
+// zero speculative lowering/probing, zero Try* helpers.
 #pragma once
 
 #include "../../../engine/common/try_evaluation.hpp"
-#include "plan/expr_cast_policy.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/primitives_loader.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
 #include "executor/expr_eval_internal.hpp"
+#include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "plan/expr_cast_policy.hpp"
 #include "plan/expr_exec_plan.hpp"
-#include "plan/func_alias_canonical.hpp"
-#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/planner/expression/bound_case_expression.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <vector>
 
 namespace duckdb {
@@ -52,23 +51,13 @@ inline bool IsSqlTryCatchableExecutionError(const std::exception &ex) {
     return Exception::IsExecutionError(err.Type());
 }
 
-inline bool EvalSqlTryGpuCatchable(ExecRuntimeState &state, const DeviceTable &tbl,
-                                   const Expression &expr, const LogicalType &target_type,
-                                   ExprLoweringSite site, DeviceColumn &out_col,
-                                   bool isolate = false,
-                                   const CompiledExprNode *compiled_opt = nullptr) {
+// Single SQL TRY execution-error boundary (catches only DuckDB SQL execution
+// errors; static contract InternalException / NotImplementedException always
+// propagate untouched).
+template <typename EvalFn>
+inline bool RunSqlTryCatchable(EvalFn &&fn) {
     try {
-        if (isolate) {
-#ifndef __APPLE__
-            if (expr_eval_detail::EvalViaExprProgramLowerer(state, tbl, expr, site, out_col, true)) return true;
-#endif
-            if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-                dyn_dispatch::EvalNullableTemporalOnGpu(state, tbl, expr.Cast<BoundFunctionExpression>(),
-                                                        site, out_col)) return true;
-        }
-        DeviceColumn res = EvaluateExprOnGpu(state, tbl, expr, site, compiled_opt);
-        if (res.logical_type != target_type) res = CastColumnOnGpu(state, res, target_type);
-        out_col = std::move(res);
+        fn();
         return true;
     } catch (const std::exception &ex) {
         if (!IsSqlTryCatchableExecutionError(ex)) throw;
@@ -76,72 +65,236 @@ inline bool EvalSqlTryGpuCatchable(ExecRuntimeState &state, const DeviceTable &t
     }
 }
 
-inline void RewriteExprRefsToDense(unique_ptr<Expression> &expr_ptr, const DeviceTable &input,
-                                   const std::vector<int32_t> &col_to_dense) {
-    if (!expr_ptr) return;
-    const ExpressionClass cls = expr_ptr->GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
-        size_t slot = 0u;
-        if (!fused_stage_op::ResolveBoundColSlot(input, *expr_ptr, slot) || col_to_dense[slot] < 0)
-            throw InternalException("[OWNER:EXECUTOR_EXEC] OPERATOR_TRY failed to resolve column reference");
-        expr_ptr = make_uniq<BoundReferenceExpression>(expr_ptr->return_type, static_cast<idx_t>(col_to_dense[slot]));
+inline void ResolveSqlTryInputSlots(const CompiledSqlTryPlan &try_plan, const DeviceTable &input,
+                                    std::vector<size_t> &input_slots_out,
+                                    std::vector<uint8_t> &col_needed_out) {
+    input_slots_out.assign(try_plan.inputs.size(), 0u);
+    col_needed_out.assign(input.columns.size(), 0u);
+    for (size_t i = 0u; i < try_plan.inputs.size(); ++i) {
+        const SqlTryInputBinding &in_ref = try_plan.inputs[i];
+        idx_t ci = 0;
+        if (in_ref.is_bound_ref) {
+            ci = in_ref.ref_index;
+            if (ci >= input.columns.size()) {
+                throw InternalException(
+                    "[OWNER:PLANNER_LOWER] OPERATOR_TRY positional reference index out of range");
+            }
+        } else if (!input.FindColumnByBinding(in_ref.binding, ci) || ci >= input.columns.size()) {
+            throw InternalException(
+                "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY unresolved input column binding");
+        }
+        const size_t slot = static_cast<size_t>(ci);
+        input_slots_out[i] = slot;
+        col_needed_out[slot] = 1u;
+    }
+}
+
+// Fails closed before any GPU or host evaluation if an active filter_bitmask
+// is present but cannot be resolved to surviving row IDs (empty bitmask,
+// >INT32_MAX row count, or missing primitives without valid cached row IDs).
+inline void ValidateActiveFilterMaskOrThrow(const ExecRuntimeState &state,
+                                            const DeviceTable &input) {
+    if (!input.has_filter_bitmask) {
         return;
     }
-    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
-        RewriteExprRefsToDense(child, input, col_to_dense);
-    });
+    if (input.filter_bitmask.Empty()) {
+        throw InternalException(
+            "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY active filter_bitmask is empty");
+    }
+    if (input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw NotImplementedException(
+            "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY active filter_bitmask exceeds 32-bit row index range");
+    }
+    const bool has_cached_ids =
+        input.has_filter_surviving_count &&
+        (input.filter_surviving_count == 0ULL ||
+         (input.device_id == state.device_id && !input.filter_surviving_row_ids.Empty() &&
+          input.filter_surviving_count <= input.row_count &&
+          fused_stage_op::SaturatingMulU64(input.filter_surviving_count, sizeof(uint32_t)) <=
+              input.filter_surviving_row_ids.SizeBytes()));
+    if (!has_cached_ids) {
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        if (!papi.HasCorePrimitives() || papi.select_nonzero == nullptr) {
+            throw InternalException(
+                "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY missing primitives API to resolve active filter_bitmask");
+        }
+    }
 }
 
-inline DeviceColumn EvalSqlTrySlab(ExecRuntimeState &state, const DeviceTable &tbl, const Expression &op) {
+// Compacts surviving active rows while preserving original column slot indices
+// and ColumnBindings so unchanged compiled plans execute without AST rebinding.
+// Fails closed if an active filter_bitmask is present and row ID resolution fails.
+inline DeviceTable CompactSqlTryActiveTable(ExecRuntimeState &state, const DeviceTable &input,
+                                            const std::vector<uint8_t> &col_needed,
+                                            bool &compacted_by_mask_out,
+                                            bool &empty_after_mask_out) {
+    compacted_by_mask_out = false;
+    empty_after_mask_out = false;
+    if (input.has_filter_bitmask) {
+        ValidateActiveFilterMaskOrThrow(state, input);
+        DeviceBuffer owned_ids;
+        const uint32_t *ids_ptr = nullptr;
+        uint64_t surviving = input.row_count;
+        if (!expr_eval_detail::ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr,
+                                                               surviving) ||
+            surviving > input.row_count || (surviving > 0ULL && ids_ptr == nullptr)) {
+            throw InternalException(
+                "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY failed to resolve active filter_bitmask row IDs");
+        }
+        if (surviving == 0ULL) {
+            compacted_by_mask_out = true;
+            empty_after_mask_out = true;
+            return DeviceTable();
+        }
+        if (surviving < input.row_count) {
+            compacted_by_mask_out = true;
+            DeviceTable active = fused_stage_op::GatherCompactTableSubset(
+                input, col_needed, reinterpret_cast<const int32_t *>(ids_ptr), surviving, false,
+                state.device_id, &state);
+            owned_ids.Reset();
+            return active;
+        }
+        owned_ids.Reset();
+    }
+    DeviceTable active;
+    active.row_count = input.row_count;
+    active.device_id = state.device_id;
+    active.bindings = input.bindings;
+    active.columns.reserve(input.columns.size());
+    for (size_t c = 0u; c < input.columns.size(); ++c) {
+        const DeviceColumn &col = input.columns[c];
+        if (col_needed[c] != 0u) {
+            active.columns.push_back(ShareColumn(col));
+        } else {
+            active.columns.push_back(
+                AllocateDeviceColumn(col.logical_type, col.dtype, 0ULL, 0ULL, false, state.device_id));
+        }
+    }
+    return active;
+}
+
+inline DeviceTable SliceSqlTryActiveTable(const DeviceTable &active, uint64_t lo, uint64_t len,
+                                          int32_t device_id) {
+    if (lo == 0ULL && len == active.row_count) {
+        return ShareTable(active);
+    }
+    if (lo > active.row_count || len > active.row_count - lo ||
+        lo + len > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw NotImplementedException(
+            "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY row subdivision exceeds 32-bit row index range");
+    }
+    DeviceBuffer arange = MakeArangeI32OnGpu(static_cast<int64_t>(lo), len, device_id);
+    return fused_stage_op::GatherTablePreservePruned(active, arange.As<int32_t>(), len, false,
+                                                     device_id);
+}
+
+inline DeviceColumn EvalSqlTrySlab(ExecRuntimeState &state, const DeviceTable &tbl,
+                                   const CompiledSqlTryPlan &try_plan,
+                                   const std::vector<size_t> &input_slots) {
+    if (!try_plan.allow_masked_host || !try_plan.host_op_expr) {
+        throw InternalException(
+            "[OWNER:PLAN_ADMIT] OPERATOR_TRY unauthorized host slab evaluation");
+    }
+    if (input_slots.size() != try_plan.inputs.size()) {
+        throw InternalException(
+            "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY host slab input slot count mismatch");
+    }
     std::vector<const DeviceColumn *> cols;
     std::vector<LogicalType> types;
-    for (const auto &col : tbl.columns) {
-        cols.push_back(&col);
-        types.push_back(col.logical_type);
+    cols.reserve(input_slots.size());
+    types.reserve(input_slots.size());
+    for (size_t k = 0u; k < input_slots.size(); ++k) {
+        const size_t slot = input_slots[k];
+        if (slot >= tbl.columns.size()) {
+            throw InternalException(
+                "[OWNER:EXECUTOR_EXEC] OPERATOR_TRY host slab input slot out of range");
+        }
+        cols.push_back(&tbl.columns[slot]);
+        types.push_back(tbl.columns[slot].logical_type);
     }
     state.stats.host_scalar_rows += tbl.row_count;
-    return dyn_dispatch::ExecuteHostExprSlabsOnDuckDb(state, op, cols, types, tbl.row_count);
+    return dyn_dispatch::ExecuteHostExprSlabsOnDuckDb(state, *try_plan.host_op_expr, cols, types,
+                                                      tbl.row_count);
 }
 
+// Same-plan row subdivision down to individual failing rows. Never switches
+// routes, expressions, or execution backend (zero GPU-to-host slab cutoffs).
+template <typename EvalSliceFn>
 inline DeviceColumn EvalSqlTryRangeBinarySplit(ExecRuntimeState &state,
-                                               const DeviceTable &active_dense_tbl,
-                                               const BoundOperatorExpression &rewritten_op,
-                                               ExprLoweringSite site, uint64_t lo, uint64_t hi,
-                                               bool root_already_failed, bool allow_host, uint32_t &splits_left) {
+                                               const DeviceTable &active_tbl,
+                                               const LogicalType &target_type, uint64_t lo,
+                                               uint64_t hi, bool root_already_failed,
+                                               const EvalSliceFn &eval_slice) {
     const uint64_t len = hi - lo;
     if (len == 0ULL) {
-        return MakeAllNullColumnOnGpu(rewritten_op.return_type, 0ULL, state.device_id);
+        return MakeAllNullColumnOnGpu(target_type, 0ULL, state.device_id);
     }
-    DeviceTable sub = (lo == 0ULL && len == active_dense_tbl.row_count)
-                          ? ShareTable(active_dense_tbl)
-                          : SliceTable(active_dense_tbl, lo, len, state.device_id);
+    DeviceTable sub = SliceSqlTryActiveTable(active_tbl, lo, len, state.device_id);
     DeviceColumn gpu_res;
-    if (!root_already_failed &&
-        EvalSqlTryGpuCatchable(state, sub, *rewritten_op.children[0], rewritten_op.return_type, site,
-                               gpu_res)) {
+    if (!root_already_failed && RunSqlTryCatchable([&]() { gpu_res = eval_slice(sub); })) {
         return gpu_res;
     }
     if (len == 1ULL) {
-        return MakeAllNullColumnOnGpu(rewritten_op.return_type, 1ULL, state.device_id);
+        return MakeAllNullColumnOnGpu(target_type, 1ULL, state.device_id);
     }
-    // A subdivision budget cannot authorize host execution. Native
-    // residuals stay on device down to the individual failing row.
-    if (allow_host && !splits_left) return EvalSqlTrySlab(state, sub, rewritten_op);
-    if (splits_left) --splits_left;
     const uint64_t mid = lo + len / 2ULL;
-    vector<LogicalType> one_type(1, rewritten_op.return_type);
+    vector<LogicalType> one_type(1, target_type);
     vector<ColumnBinding> one_binding(1, ColumnBinding(0, 0));
     std::vector<DeviceTable> parts(2);
-    for (size_t i = 0; i < parts.size(); ++i) {
+    for (size_t i = 0u; i < parts.size(); ++i) {
         auto &part = parts[i];
         part.device_id = state.device_id;
         part.bindings = one_binding;
-        part.columns.push_back(EvalSqlTryRangeBinarySplit(state, active_dense_tbl, rewritten_op, site,
-                                                          i ? mid : lo, i ? hi : mid, false, allow_host, splits_left));
+        part.columns.push_back(EvalSqlTryRangeBinarySplit(
+            state, active_tbl, target_type, i ? mid : lo, i ? hi : mid, false, eval_slice));
         part.row_count = part.columns[0].row_count;
     }
     DeviceTable merged = ConcatDeviceTablesOnGpu(state, parts, one_type, one_binding);
     return std::move(merged.columns[0]);
+}
+
+template <typename EvalSliceFn>
+inline DeviceColumn RunSqlTrySamePlan(ExecRuntimeState &state, const DeviceTable &input,
+                                      const CompiledSqlTryPlan &try_plan,
+                                      const LogicalType &target_type,
+                                      const EvalSliceFn &eval_slice) {
+    DeviceColumn fast_res;
+    if (RunSqlTryCatchable([&]() { fast_res = eval_slice(input); })) {
+        return fast_res;
+    }
+
+    // Real catchable SQL error occurred: compact active rows (failing closed if
+    // mask resolution fails) and subdivide using the exact same pre-bound plan.
+    std::vector<size_t> input_slots;
+    std::vector<uint8_t> col_needed;
+    ResolveSqlTryInputSlots(try_plan, input, input_slots, col_needed);
+    bool compacted_by_mask = false;
+    bool empty_after_mask = false;
+    DeviceTable active = CompactSqlTryActiveTable(state, input, col_needed, compacted_by_mask,
+                                                  empty_after_mask);
+    if (empty_after_mask) {
+        return MakeAllNullColumnOnGpu(target_type, input.row_count, state.device_id);
+    }
+
+    DeviceColumn active_res;
+    switch (try_plan.error_isolation_mode) {
+    case SqlTryErrorIsolationMode::ConstantNullOnError:
+        active_res = MakeAllNullColumnOnGpu(target_type, active.row_count, state.device_id);
+        break;
+    case SqlTryErrorIsolationMode::BinarySplit:
+        active_res = EvalSqlTryRangeBinarySplit(state, active, target_type, 0ULL,
+                                                active.row_count, !compacted_by_mask, eval_slice);
+        break;
+    case SqlTryErrorIsolationMode::None:
+    default:
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] OPERATOR_TRY invalid SqlTryErrorIsolationMode");
+    }
+
+    return compacted_by_mask
+               ? expr_eval_detail::ScatterCompactedColumnToMaskOnGpu(
+                     state, active_res, input.filter_bitmask, input.row_count)
+               : std::move(active_res);
 }
 
 } // namespace sql_try_op_detail
@@ -151,131 +304,161 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
     ExprLoweringSite site = ExprLoweringSite::PROJECTION,
     const CompiledExprNode *compiled_opt = nullptr) {
     if (op.children.size() != 1u || !op.children[0]) {
-        throw InternalException("[OWNER:PLANNER_LOWER] OPERATOR_TRY requires exactly 1 child expression");
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] OPERATOR_TRY requires exactly 1 child expression");
+    }
+    if (!compiled_opt || compiled_opt->kind != ExprOpDispatchKind::SqlTryOperator ||
+        !compiled_opt->sql_try_plan) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] OPERATOR_TRY missing pre-compiled SqlTryPlan");
+    }
+    if (compiled_opt->source_expr != nullptr && compiled_opt->source_expr != &op) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] OPERATOR_TRY compiled plan expression mismatch");
+    }
+    const CompiledSqlTryPlan &try_plan = *compiled_opt->sql_try_plan;
+    if (try_plan.exec_mode == SqlTryExecMode::Unset) {
+        throw InternalException("[OWNER:PLANNER_LOWER] OPERATOR_TRY has Unset SqlTryExecMode");
     }
     if (input.row_count == 0ULL) {
         return MakeAllNullColumnOnGpu(op.return_type, 0ULL, state.device_id);
     }
+    sql_try_op_detail::ValidateActiveFilterMaskOrThrow(state, input);
 
-    if (compiled_opt && compiled_opt->interval_parse != IntervalParseOp::None) {
-        const auto mode = compiled_opt->interval_parse;
-        auto source = EvaluateExprOnGpu(state, input, *compiled_opt->nullable_retry, site,
-                                        compiled_opt->children[0].get());
+    dyn_dispatch::ScopedAllowMaskedTryHostGuard scope(state, try_plan.allow_masked_host);
+
+    switch (try_plan.exec_mode) {
+    case SqlTryExecMode::IntervalParse: {
+        if (try_plan.interval_parse == IntervalParseOp::None || !try_plan.bound_primary_expr ||
+            compiled_opt->children.empty() || !compiled_opt->children[0] ||
+            compiled_opt->children[0]->source_expr != try_plan.bound_primary_expr) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] OPERATOR_TRY IntervalParse missing compiled text source");
+        }
+        DeviceColumn source = EvaluateExprOnGpu(state, input, *try_plan.bound_primary_expr, site,
+                                                compiled_opt->children[0].get());
         DeviceColumn parsed;
         if (!dyn_dispatch::EvalCastOrTryCastVarcharOnGpu(state, input, source, op.return_type,
-                                                         true, parsed, mode))
-            throw NotImplementedException("[OWNER:EXECUTOR_EXEC] Native interval parser unavailable");
-        if (mode == IntervalParseOp::IsNotNull)
-            return expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_NOT, parsed, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                                                         true, parsed, try_plan.interval_parse)) {
+            throw NotImplementedException(
+                "[OWNER:EXECUTOR_EXEC] Native interval parser unavailable");
+        }
+        if (try_plan.interval_parse == IntervalParseOp::IsNotNull) {
+            return expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_NOT, parsed,
+                                                   LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+        }
         return parsed;
     }
-    const bool nullable_input = compiled_opt && compiled_opt->nullable_input;
-    const Expression &child = nullable_input ? *compiled_opt->nullable_retry : *op.children[0];
-    const CompiledExprNode *child_compiled =
-        (compiled_opt != nullptr && !compiled_opt->children.empty() && compiled_opt->children[0] &&
-         compiled_opt->children[0]->source_expr == &child)
-            ? compiled_opt->children[0].get()
-            : nullptr;
-    plan::ExprCapabilityOptions opts;
-    opts.reject_volatile = false;
-    const bool masked_host = plan::ClassifyExprGpuCapability(child, nullptr, opts) == plan::ExprGpuCapability::UNSUPPORTED &&
-        plan::ClassifyExprGpuCapability(op, nullptr, opts) == plan::ExprGpuCapability::ALLOWED_MASKED_HOST;
-    dyn_dispatch::ScopedAllowMaskedTryHostGuard scope(state, masked_host);
-    const bool masked_cast = masked_host && child.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
-        plan::ClassifyExprLeafCapability(child, nullptr, opts) == plan::ExprGpuCapability::UNSUPPORTED;
-    const Expression *retry = !nullable_input && !masked_host && compiled_opt ? compiled_opt->nullable_retry.get() : nullptr;
-    if (retry && compiled_opt->nullable_cast_spec) {
-        DeviceColumn source = EvaluateExprOnGpu(state, input, *retry, site);
+
+    case SqlTryExecMode::CheckedCast: {
+        if (try_plan.checked_cast_spec == 0u || !try_plan.bound_primary_expr ||
+            compiled_opt->children.empty() || !compiled_opt->children[0] ||
+            compiled_opt->children[0]->source_expr != try_plan.bound_primary_expr) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] OPERATOR_TRY CheckedCast missing cast spec or compiled source");
+        }
+        DeviceColumn source = EvaluateExprOnGpu(state, input, *try_plan.bound_primary_expr, site,
+                                                compiled_opt->children[0].get());
         const auto target = ResolveColumnType(op.return_type).dtype;
-        fused_stage_op::ExprProgBuilder cast(1u, target, ::tenzza::try_evaluation::kExprNullOnError);
+        fused_stage_op::ExprProgBuilder cast(1u, target,
+                                             ::tenzza::try_evaluation::kExprNullOnError);
         cast.Col(0u, 0u, static_cast<uint8_t>(source.dtype));
         cast.Emit(TENZZA_EOP_CAST, 1u, 0u, 0u, 0u, static_cast<uint8_t>(target),
                   TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW | expr_cast::kLogicalCast,
-                  0u, 0LL, compiled_opt->nullable_cast_spec);
+                  0u, 0LL, try_plan.checked_cast_spec);
         return RunCompiledProgramOnGpu(state, cast.prog, {&source}, op.return_type);
     }
-    DeviceColumn fast_res;
-    if (!masked_cast) {
-        if (retry && compiled_opt->nullable_first) {
-            if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, *retry, op.return_type, site, fast_res)) return fast_res;
-        } else if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, child, op.return_type, site, fast_res, false, child_compiled)) {
-            return fast_res;
+
+    case SqlTryExecMode::MaskedHostSlab: {
+        if (!try_plan.allow_masked_host || !try_plan.host_op_expr) {
+            throw InternalException(
+                "[OWNER:PLAN_ADMIT] OPERATOR_TRY MaskedHostSlab lacks authorized host plan");
         }
+        std::vector<size_t> input_slots;
+        std::vector<uint8_t> col_needed;
+        sql_try_op_detail::ResolveSqlTryInputSlots(try_plan, input, input_slots, col_needed);
+        bool compacted_by_mask = false;
+        bool empty_after_mask = false;
+        DeviceTable active = sql_try_op_detail::CompactSqlTryActiveTable(
+            state, input, col_needed, compacted_by_mask, empty_after_mask);
+        if (empty_after_mask) {
+            return MakeAllNullColumnOnGpu(op.return_type, input.row_count, state.device_id);
+        }
+        DeviceColumn active_res =
+            sql_try_op_detail::EvalSqlTrySlab(state, active, try_plan, input_slots);
+        return compacted_by_mask
+                   ? expr_eval_detail::ScatterCompactedColumnToMaskOnGpu(
+                         state, active_res, input.filter_bitmask, input.row_count)
+                   : std::move(active_res);
     }
 
-    // Compact to referenced columns and surviving rows before any retry or host bridge.
-    std::vector<uint8_t> col_needed(input.columns.size(), 0u);
-    bool all_resolved = true;
-    expr_eval_detail::CollectReferencedInputCols(op, input, col_needed, all_resolved);
-    if (!all_resolved) {
-        throw InternalException("[OWNER:EXECUTOR_EXEC] OPERATOR_TRY references unresolved input column");
-    }
-    std::vector<size_t> ref_cols;
-    std::vector<int32_t> col_to_dense(input.columns.size(), -1);
-    for (size_t c = 0u; c < input.columns.size(); ++c) {
-        if (col_needed[c] != 0u) {
-            col_to_dense[c] = static_cast<int32_t>(ref_cols.size());
-            ref_cols.push_back(c);
+    case SqlTryExecMode::VmNullOnError: {
+        if (try_plan.allow_masked_host || !try_plan.vm_null_on_error_prog) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] OPERATOR_TRY VmNullOnError missing pre-lowered program");
         }
-    }
-    unique_ptr<Expression> rewritten_ptr = op.Copy();
-    if (nullable_input) rewritten_ptr->Cast<BoundOperatorExpression>().children[0] = child.Copy();
-    sql_try_op_detail::RewriteExprRefsToDense(rewritten_ptr, input, col_to_dense);
-    const BoundOperatorExpression &rewritten_op = rewritten_ptr->Cast<BoundOperatorExpression>();
-
-    DeviceBuffer owned_ids;
-    const uint32_t *ids_ptr = nullptr;
-    uint64_t surviving = input.row_count;
-    const bool compacted_by_mask =
-        expr_eval_detail::ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr,
-                                                          surviving) &&
-        surviving < input.row_count;
-    if (compacted_by_mask && surviving == 0ULL) {
-        return MakeAllNullColumnOnGpu(op.return_type, input.row_count, state.device_id);
+        DeviceColumn res;
+        if (!expr_eval_detail::ExecuteLoweredProgramOnGpu(
+                state, input, *try_plan.vm_null_on_error_prog, op.return_type, res)) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] OPERATOR_TRY VmNullOnError rejected by VM executor");
+        }
+        return res;
     }
 
-    DeviceTable active_dense;
-    active_dense.row_count = compacted_by_mask ? surviving : input.row_count;
-    active_dense.device_id = state.device_id;
-    active_dense.columns.reserve(ref_cols.size());
-    active_dense.bindings.reserve(ref_cols.size());
-    for (size_t i = 0u; i < ref_cols.size(); ++i) {
-        active_dense.bindings.push_back(ColumnBinding(0, static_cast<idx_t>(i)));
-        if (compacted_by_mask) {
-            active_dense.columns.push_back(
-                GatherColumn(input.columns[ref_cols[i]], reinterpret_cast<const int32_t *>(ids_ptr),
-                             surviving, false, state.device_id));
-            state.RecordKernelLaunch(1ULL);
-        } else {
-            active_dense.columns.push_back(ShareColumn(input.columns[ref_cols[i]]));
+    case SqlTryExecMode::TemporalNullOnError: {
+        if (try_plan.allow_masked_host ||
+            try_plan.temporal_handler == SqlTryTemporalHandler::None ||
+            !try_plan.bound_primary_expr || compiled_opt->children.empty() ||
+            !compiled_opt->children[0] ||
+            compiled_opt->children[0]->source_expr != try_plan.bound_primary_expr ||
+            try_plan.bound_primary_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] OPERATOR_TRY TemporalNullOnError missing bound temporal plan");
         }
+        const BoundFunctionExpression &fn =
+            try_plan.bound_primary_expr->Cast<BoundFunctionExpression>();
+        const CompiledExprNode &primary_node = *compiled_opt->children[0];
+        auto eval_temporal_slice = [&](const DeviceTable &tbl) -> DeviceColumn {
+            DeviceColumn res;
+            if (!dyn_dispatch::EvalNullableTemporalOnGpu(
+                    state, tbl, fn, try_plan.temporal_handler, primary_node, site, res)) {
+                throw InternalException(
+                    "[OWNER:PLANNER_LOWER] OPERATOR_TRY TemporalNullOnError rejected by temporal executor");
+            }
+            if (res.logical_type != op.return_type) {
+                res = CastColumnOnGpu(state, res, op.return_type);
+            }
+            return res;
+        };
+        return sql_try_op_detail::RunSqlTrySamePlan(state, input, try_plan, op.return_type,
+                                                    eval_temporal_slice);
     }
-    owned_ids.Reset();
 
-    DeviceColumn active_res;
-    if (masked_cast) {
-        active_res = sql_try_op_detail::EvalSqlTrySlab(state, active_dense, rewritten_op);
-    } else if (ref_cols.empty() && !rewritten_op.IsVolatile()) {
-        active_res = MakeAllNullColumnOnGpu(op.return_type, active_dense.row_count, state.device_id);
-    } else {
-        // Preserve the planner-owned expression and remap only the copy
-        // used by this retry's compacted input.
-        unique_ptr<Expression> dense_retry;
-        if (retry) {
-            dense_retry = retry->Copy();
-            sql_try_op_detail::RewriteExprRefsToDense(dense_retry, input, col_to_dense);
+    case SqlTryExecMode::Evaluate: {
+        if (!try_plan.bound_primary_expr || compiled_opt->children.empty() ||
+            !compiled_opt->children[0] ||
+            compiled_opt->children[0]->source_expr != try_plan.bound_primary_expr) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] OPERATOR_TRY Evaluate missing compiled primary child");
         }
-        const auto &operand = retry ? *dense_retry : *rewritten_op.children[0];
-        if (!sql_try_op_detail::EvalSqlTryGpuCatchable(state, active_dense, operand, op.return_type, site, active_res, true)) {
-            uint32_t splits_left = 32u;
-            active_res = sql_try_op_detail::EvalSqlTryRangeBinarySplit(
-                state, active_dense, rewritten_op, site, 0ULL, active_dense.row_count, true, masked_host, splits_left);
-        }
+        const Expression &primary_expr = *try_plan.bound_primary_expr;
+        const CompiledExprNode *primary_node = compiled_opt->children[0].get();
+        auto eval_expr_slice = [&](const DeviceTable &tbl) -> DeviceColumn {
+            DeviceColumn res = EvaluateExprOnGpu(state, tbl, primary_expr, site, primary_node);
+            if (res.logical_type != op.return_type) {
+                res = CastColumnOnGpu(state, res, op.return_type);
+            }
+            return res;
+        };
+        return sql_try_op_detail::RunSqlTrySamePlan(state, input, try_plan, op.return_type,
+                                                    eval_expr_slice);
     }
-    return compacted_by_mask
-               ? expr_eval_detail::ScatterCompactedColumnToMaskOnGpu(
-                     state, active_res, input.filter_bitmask, input.row_count)
-               : std::move(active_res);
+
+    case SqlTryExecMode::Unset:
+    default:
+        throw InternalException("[OWNER:PLANNER_LOWER] OPERATOR_TRY invalid SqlTryExecMode");
+    }
 }
 
 } // namespace tenzza

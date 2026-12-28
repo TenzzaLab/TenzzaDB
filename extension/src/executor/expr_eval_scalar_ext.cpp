@@ -94,6 +94,15 @@ bool FinishCastIfNeeded(ExecRuntimeState &state, DeviceColumn &res, const Logica
     return true;
 }
 
+const CompiledExprNode *GetCompiledChildOrNull(const CompiledExprNode *cn, size_t idx,
+                                               const Expression &child) {
+    if (cn && idx < cn->children.size() && cn->children[idx] &&
+        cn->children[idx]->source_expr == &child) {
+        return cn->children[idx].get();
+    }
+    return nullptr;
+}
+
 bool ResolveDynRetType(const LogicalType &rt, uint8_t ret_kind, LogicalType &gpu_lt, TenzzaDType &gpu_dt) {
     if (!CheckDynScalarRetType(rt, ret_kind)) return false;
     switch (static_cast<DynRetKind>(ret_kind)) {
@@ -374,7 +383,10 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
     if (lname == "age" && fn.children.size() == 2u && fn.children[0] && fn.children[1] && fn.return_type.id() == LogicalTypeId::INTERVAL) {
         const LogicalTypeId id0 = fn.children[0]->return_type.id();
         if ((id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ) && id0 == fn.children[1]->return_type.id()) {
-            DeviceColumn t0 = EvaluateExprOnGpu(state, input, *fn.children[0], site), t1 = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+            DeviceColumn t0 = EvaluateExprOnGpu(state, input, *fn.children[0], site,
+                                                GetCompiledChildOrNull(compiled, 0u, *fn.children[0]));
+            DeviceColumn t1 = EvaluateExprOnGpu(state, input, *fn.children[1], site,
+                                                GetCompiledChildOrNull(compiled, 1u, *fn.children[1]));
             if (id0 == LogicalTypeId::TIMESTAMP_TZ) {
                 DeviceColumn l0, l1;
                 if (!EvalTimestamptzCastOnGpu(state, t0, LogicalType::TIMESTAMP, l0) || !EvalTimestamptzCastOnGpu(state, t1, LogicalType::TIMESTAMP, l1)) return false;
@@ -386,8 +398,10 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
     if (lname == "-" && fn.children.size() == 2u && fn.children[0] && fn.children[1] && fn.return_type.id() == LogicalTypeId::INTERVAL) {
         const LogicalTypeId id0 = fn.children[0]->return_type.id();
         if (MapTsResKind(id0) != 0u && id0 == fn.children[1]->return_type.id()) {
-            DeviceColumn t0 = CastColumnOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[0], site), LogicalType::TIMESTAMP);
-            DeviceColumn t1 = CastColumnOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[1], site), LogicalType::TIMESTAMP);
+            DeviceColumn t0 = CastColumnOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[0], site,
+                                                                       GetCompiledChildOrNull(compiled, 0u, *fn.children[0])), LogicalType::TIMESTAMP);
+            DeviceColumn t1 = CastColumnOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[1], site,
+                                                                       GetCompiledChildOrNull(compiled, 1u, *fn.children[1])), LogicalType::TIMESTAMP);
             DeviceColumn diff_us = EvalBinaryVmOp(state, TENZZA_EOP_SUBTRACT, t0, t1, LogicalType::BIGINT, TENZZA_DTYPE_I64, TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
             return ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TS_DIFF_INTERVAL), {&diff_us}, nullptr, 0u, fn.return_type, TENZZA_DTYPE_I128, "temporal.ts_res_diff_interval", out_col);
         }
@@ -408,7 +422,8 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
             std::vector<DeviceColumn> cols; cols.reserve(6u); std::vector<const DeviceColumn *> args; args.reserve(6u);
             for (size_t i = 0u; i < 6u; ++i) {
                 if (!fn.children[i]) return false;
-                DeviceColumn c = EvaluateExprOnGpu(state, input, *fn.children[i], site);
+                DeviceColumn c = EvaluateExprOnGpu(state, input, *fn.children[i], site,
+                                                   GetCompiledChildOrNull(compiled, i, *fn.children[i]));
                 if (i < 5u && c.dtype != TENZZA_DTYPE_I64) c = CastColumnOnGpu(state, c, LogicalType::BIGINT);
                 if (i == 5u && c.dtype != TENZZA_DTYPE_F64) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
                 cols.push_back(std::move(c)); args.push_back(&cols.back());
@@ -428,7 +443,8 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
             const LogicalType &at = fn.children[0]->return_type;
             if (at.id() == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
             if (at.IsIntegral() || at.id() == LogicalTypeId::FLOAT || at.id() == LogicalTypeId::DOUBLE) {
-                DeviceColumn nc = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+                DeviceColumn nc = EvaluateExprOnGpu(state, input, *fn.children[0], site,
+                                                    GetCompiledChildOrNull(compiled, 0u, *fn.children[0]));
                 if (nc.dtype == TENZZA_DTYPE_F32) nc = CastColumnOnGpu(state, nc, LogicalType::DOUBLE);
                 char params[3] = {static_cast<char>(uc), 0, 0};
                 return run_te({&nc}, params, 5u, fn.return_type, TENZZA_DTYPE_I128, "temporal.to_interval", out_col);
@@ -443,15 +459,20 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
         if (is_dt(lid) && rid == LogicalTypeId::INTERVAL) { te = fn.children[0].get(); ive = fn.children[1].get(); }
         else if (lname == "+" && lid == LogicalTypeId::INTERVAL && is_dt(rid)) { te = fn.children[1].get(); ive = fn.children[0].get(); }
         if (te && ive) {
+            const size_t iv_idx = (lid == LogicalTypeId::INTERVAL) ? 0u : 1u;
+            const size_t te_idx = 1u - iv_idx;
             const LogicalTypeId tid = te->return_type.id();
-            DeviceColumn tc = EvaluateExprOnGpu(state, input, *te, site);
+            DeviceColumn tc = EvaluateExprOnGpu(state, input, *te, site,
+                                                GetCompiledChildOrNull(compiled, te_idx, *te));
             const char sub_b = (lname == "-") ? 1 : 0;
             const bool calendar_add = tid != LogicalTypeId::TIMESTAMP_TZ &&
                                       fn.return_type.id() == LogicalTypeId::TIMESTAMP;
             const uint8_t unit = compiled ? compiled->interval_unit : 0u;
             if (calendar_add || unit) {
-                const size_t iv_idx = lid == LogicalTypeId::INTERVAL ? 0u : 1u;
-                const Expression *arg = unit ? compiled->children[iv_idx]->children[0]->source_expr : ive;
+                const CompiledExprNode *arg_cn =
+                    unit ? compiled->children[iv_idx]->children[0].get()
+                         : GetCompiledChildOrNull(compiled, iv_idx, *ive);
+                const Expression *arg = unit ? arg_cn->source_expr : ive;
                 const LogicalType &type = arg->return_type;
                 if (type.id() == LogicalTypeId::SQLNULL) {
                     out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
@@ -461,7 +482,7 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
                                        arg->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
                 DeviceColumn val = broadcast
                     ? MakeConstantColumnOnGpu(arg->Cast<BoundConstantExpression>().value, type, 1ULL, state.device_id)
-                    : EvaluateExprOnGpu(state, input, *arg, site);
+                    : EvaluateExprOnGpu(state, input, *arg, site, arg_cn);
                 if (unit) {
                     if (val.dtype == TENZZA_DTYPE_F32) val = CastColumnOnGpu(state, val, LogicalType::DOUBLE);
                     else if (val.dtype != TENZZA_DTYPE_F64 && val.dtype != TENZZA_DTYPE_I32 &&
@@ -475,7 +496,8 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
                                       {&tc, &val}, params, kMathTsAddDynInterval, fn.return_type,
                                       TENZZA_DTYPE_I64, "temporal.ts_add_dyn_interval", out_col);
             }
-            DeviceColumn ivc = EvaluateExprOnGpu(state, input, *ive, site);
+            DeviceColumn ivc = EvaluateExprOnGpu(state, input, *ive, site,
+                                                 GetCompiledChildOrNull(compiled, iv_idx, *ive));
             if (tid == LogicalTypeId::TIMESTAMP_TZ) {
                 int32_t off_min = 0; uint8_t tz_id = 0u; std::string tz_name;
                 const bool utc = QueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name) && off_min == 0;
@@ -783,7 +805,8 @@ bool ExecDynScalarSpecOnGpu(ExecRuntimeState &state, const DeviceTable &input, c
     for (size_t a = 0u; a < arity; ++a) {
         const bool use_1row = is_sim && input.row_count > 1ULL && ((a < 2u && sim_const_idx == static_cast<int32_t>(a)) || (a == 2u && sim_const_cutoff));
         DeviceColumn c = use_1row ? MakeConstantColumnOnGpu(fn.children[a]->Cast<BoundConstantExpression>().value, fn.children[a]->return_type, 1ULL, state.device_id)
-                                  : EvaluateExprOnGpu(state, input, *fn.children[a], site);
+                                  : EvaluateExprOnGpu(state, input, *fn.children[a], site,
+                                                      GetCompiledChildOrNull(cn, a, *fn.children[a]));
         const DynArgKind ak = static_cast<DynArgKind>(sp.arg_kinds[a]);
         if (ak == DYN_ARG_INTERVAL_DIVISOR) c = IntervalReciprocalOnGpu(state, c);
         else if (ak == DYN_ARG_ANY_TO_F64 && c.dtype != TENZZA_DTYPE_F64) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
@@ -1223,11 +1246,31 @@ bool EvalDynamicStrftimeOnGpu(ExecRuntimeState &state, const DeviceColumn &tempo
     state.RecordVariant("expr.strftime_dyn", "expr_strftime"); state.RecordKernelLaunch(1ULL); return true;
 }
 
-bool EvalNullableTemporalOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                               ExprLoweringSite site, DeviceColumn &out_col) {
-    const std::string name = CanonicalFuncName(fn);
-    return DispatchDynScalarOpOnGpu(state, input, fn, name, site, false, out_col, nullptr, true) ||
-           EvalTemporalExtOnGpu(state, input, fn, name, site, out_col, true);
+bool EvalNullableTemporalOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                               const BoundFunctionExpression &fn, SqlTryTemporalHandler handler,
+                               const CompiledExprNode &compiled, ExprLoweringSite site,
+                               DeviceColumn &out_col) {
+    if (compiled.source_expr != nullptr && compiled.source_expr != &fn) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] EvalNullableTemporalOnGpu compiled node mismatch");
+    }
+    const std::string &name = compiled.canonical_name;
+    switch (handler) {
+    case SqlTryTemporalHandler::DynScalarSpec:
+        if (compiled.spec_id == 0u ||
+            (compiled.flags & expr_plan_flags::kDynSpecPostKey) != 0u) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] EvalNullableTemporalOnGpu DynScalarSpec missing pre-key spec_id");
+        }
+        return DispatchDynScalarOpOnGpu(state, input, fn, name, site, false, out_col, &compiled,
+                                        true);
+    case SqlTryTemporalHandler::TemporalExt:
+        return EvalTemporalExtOnGpu(state, input, fn, name, site, out_col, true, &compiled);
+    case SqlTryTemporalHandler::None:
+    default:
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] EvalNullableTemporalOnGpu invalid SqlTryTemporalHandler");
+    }
 }
 
 bool EvalIntervalExtractAllUnitsOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
