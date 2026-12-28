@@ -513,6 +513,23 @@ void LogicalPassManager::AddFixedPointBatch(const std::string &batch_name,
     batch.mode = LogicalBatchMode::FIXED_POINT;
     batch.max_iters = (max_iters > 0u) ? max_iters : 1u;
     batch.rules = std::move(rules);
+    if (batch.batch_name == "LogicalRewrites") {
+        auto has_rule = [&](const char *target) -> bool {
+            for (size_t i = 0u; i < batch.rules.size(); ++i) {
+                if (batch.rules[i] && batch.rules[i]->Name() != nullptr &&
+                    std::string(batch.rules[i]->Name()) == target) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!has_rule("LeftJoinIsNullToAnti")) {
+            batch.rules.push_back(MakeLeftJoinIsNullToAntiRule());
+        }
+        if (!has_rule("PushJoinBelowOuterJoin")) {
+            batch.rules.push_back(MakePushJoinBelowOuterJoinRule());
+        }
+    }
     batches_.push_back(std::move(batch));
 }
 

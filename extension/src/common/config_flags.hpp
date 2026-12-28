@@ -51,8 +51,8 @@ inline std::string TrimAsciiWhitespace(const std::string &input) {
 }
 
 inline const char *const *CanonicalOptimizerRuleTable(size_t &count_out) {
-    static const char *const kRules[11] = {
-        // 7 Logical rules
+    static const char *const kRules[13] = {
+        // 9 Logical rules
         "CanonicalizeFuncAliases",
         "ExpandScalarMacros",
         "StripCompressShells",
@@ -60,6 +60,8 @@ inline const char *const *CanonicalOptimizerRuleTable(size_t &count_out) {
         "InlineLogicalCse",
         "CollapseTrivialProjections",
         "FilterProvenance",
+        "LeftJoinIsNullToAnti",
+        "PushJoinBelowOuterJoin",
         // 4 Physical rules
         "DagCteAndRollupShare",
         "FunctionalDependencyStrip",

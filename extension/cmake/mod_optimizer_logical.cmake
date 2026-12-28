@@ -12,7 +12,8 @@ list(
   src/optimizer/logical/rules/fold_small_chunk_get_to_in.cpp
   src/optimizer/logical/rules/inline_logical_cse.cpp
   src/optimizer/logical/rules/collapse_trivial_projections.cpp
-  src/optimizer/logical/rules/filter_provenance.cpp)
+  src/optimizer/logical/rules/filter_provenance.cpp
+  src/optimizer/logical/rules/outer_join_rewrites.cpp)
 
 add_executable(
   tenzza_logical_optimizer_test

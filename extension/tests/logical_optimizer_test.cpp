@@ -323,19 +323,20 @@ void TestDisableRuleOptionAndTelemetry() {
     Connection con(db);
     unique_ptr<LogicalOperator> plan = MakeBaseChunkScan(*con.context, 1u, {LogicalType::INTEGER});
 
-    // Invalid rule name throws InvalidInputException listing all 11 valid rules.
+    // Invalid rule name throws InvalidInputException listing all 13 valid rules.
     auto bad_res = con.Query("SET tenzza_disable_rule = 'NonExistentRule'");
     CHECK_TRUE(bad_res->HasError(), "Invalid tenzza_disable_rule must fail");
     const std::string err = bad_res->GetError();
-    const char *kAll11Rules[11] = {
-        "CanonicalizeFuncAliases", "ExpandScalarMacros", "StripCompressShells",
-        "FoldSmallChunkGetToIn",   "InlineLogicalCse",   "CollapseTrivialProjections",
-        "FilterProvenance",        "DagCteAndRollupShare", "FunctionalDependencyStrip",
+    const char *kAll13Rules[13] = {
+        "CanonicalizeFuncAliases", "ExpandScalarMacros",   "StripCompressShells",
+        "FoldSmallChunkGetToIn",   "InlineLogicalCse",     "CollapseTrivialProjections",
+        "FilterProvenance",        "LeftJoinIsNullToAnti", "PushJoinBelowOuterJoin",
+        "DagCteAndRollupShare",    "FunctionalDependencyStrip",
         "DictPropagation",         "SubtreeMultiAggRecognize",
     };
-    for (size_t i = 0u; i < 11u; ++i) {
-        CHECK_TRUE(err.find(kAll11Rules[i]) != std::string::npos,
-                   std::string("Invalid rule error missing valid rule: ") + kAll11Rules[i]);
+    for (size_t i = 0u; i < 13u; ++i) {
+        CHECK_TRUE(err.find(kAll13Rules[i]) != std::string::npos,
+                   std::string("Invalid rule error missing valid rule: ") + kAll13Rules[i]);
     }
 
     // Disable InlineLogicalCse only; other rules still run.
@@ -1264,6 +1265,1076 @@ void TestInlineCseCreateSortKeyAndThrowSafety() {
     }
 }
 
+
+// ============================================================================
+// Test 9: LeftJoinIsNullToAnti (positive, edge, and fail-closed negative cases)
+// ============================================================================
+unique_ptr<LogicalComparisonJoin> MakeSimpleJoin(JoinType jtype,
+                                                 unique_ptr<LogicalOperator> lhs,
+                                                 unique_ptr<LogicalOperator> rhs,
+                                                 ColumnBinding lcol,
+                                                 LogicalType ltype,
+                                                 ColumnBinding rcol,
+                                                 LogicalType rtype,
+                                                 ExpressionType cmp,
+                                                 idx_t est_card) {
+    auto join = make_uniq<LogicalComparisonJoin>(jtype);
+    JoinCondition cond;
+    cond.comparison = cmp;
+    cond.left = make_uniq<BoundColumnRefExpression>(ltype, lcol);
+    cond.right = make_uniq<BoundColumnRefExpression>(rtype, rcol);
+    join->conditions.push_back(std::move(cond));
+    join->children.push_back(std::move(lhs));
+    join->children.push_back(std::move(rhs));
+    join->estimated_cardinality = est_card;
+    join->has_estimated_cardinality = true;
+    join->ResolveOperatorTypes();
+    return join;
+}
+
+unique_ptr<Expression> MakeIsNullExpr(ColumnBinding col, LogicalType type) {
+    auto op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL,
+                                                 LogicalType::BOOLEAN);
+    op->children.push_back(make_uniq<BoundColumnRefExpression>(type, col));
+    return unique_ptr<Expression>(op.release());
+}
+
+void TestLeftJoinIsNullToAntiRule() {
+    DuckDB db(nullptr);
+    LoadTenzzaStatic(db);
+    Connection con(db);
+
+    // 9a. Direct FILTER(b.k IS NULL) -> LEFT JOIN(A, B) under PROJECTION(a.k, a.val) rewrites to
+    //     ANTI JOIN(A, B), drops FILTER, and is strictly idempotent.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 200u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto scan_b = MakeBaseChunkScan(*con.context, 201u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(200u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(201u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 10000u);
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(201u, 0u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(ljoin));
+        flt->estimated_cardinality = 2000u;
+        flt->has_estimated_cardinality = true;
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(200u, 0u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(200u, 1u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(202u, std::move(proj_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && rewritten == 1u,
+                   "LeftJoinIsNullToAnti must rewrite FILTER(b.k IS NULL)->LEFT to ANTI");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9a");
+        CHECK_TRUE(CountOperatorsOfType(*plan, LogicalOperatorType::LOGICAL_FILTER) == 0u,
+                   "Consumed FILTER must be elided");
+        CHECK_TRUE(plan->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI,
+                   "LEFT JOIN must become JoinType::ANTI");
+        // Idempotent on 2nd pass.
+        CHECK_TRUE(!rule->Apply(*con.context, plan), "LeftJoinIsNullToAnti must be idempotent");
+    }
+
+    // 9b. FILTER with extra A-only conjunct + residual predicate on LEFT JOIN + non-empty
+    //     projection_map on FILTER: drops only b.k IS NULL, keeps A-only conjunct & projection_map.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 210u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto scan_b = MakeBaseChunkScan(*con.context, 211u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(210u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(211u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 10000u);
+        ljoin->predicate = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(210u, 1u)),
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(211u, 1u)));
+
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(211u, 0u), LogicalType::INTEGER));
+        flt->expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(210u, 1u)),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(10))));
+        flt->projection_map.push_back(0u);
+        flt->children.push_back(std::move(ljoin));
+        unique_ptr<LogicalOperator> plan(flt.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && rewritten == 1u,
+                   "LeftJoinIsNullToAnti must fire with residual pred, extra A conjunct, and filter projection_map");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9b");
+        CHECK_TRUE(plan->type == LogicalOperatorType::LOGICAL_FILTER &&
+                       plan->expressions.size() == 1u &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI,
+                   "Remaining A-only conjunct must remain in FILTER above ANTI JOIN");
+    }
+
+    // 9c. FILTER with non-empty projection_map and NO remaining conjuncts composes into
+    //     ANTI JOIN's left_projection_map even at root.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 220u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto scan_b = MakeBaseChunkScan(*con.context, 221u, {LogicalType::INTEGER});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(220u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(221u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 5000u);
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(221u, 0u), LogicalType::INTEGER));
+        flt->projection_map.push_back(1u);
+        flt->children.push_back(std::move(ljoin));
+        unique_ptr<LogicalOperator> plan(flt.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && rewritten == 1u,
+                   "FILTER projection_map must compose into ANTI JOIN left_projection_map");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9c");
+        CHECK_TRUE(plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+                       plan->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI &&
+                       plan->GetColumnBindings().size() == 1u &&
+                       plan->GetColumnBindings()[0] == ColumnBinding(220u, 1u),
+                   "Composed ANTI JOIN must preserve exact output binding [220.1]");
+    }
+
+    // 9d. Negative: IS NOT DISTINCT FROM MUST NOT rewrite to ANTI.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 230u, {LogicalType::INTEGER});
+        auto scan_b = MakeBaseChunkScan(*con.context, 231u, {LogicalType::INTEGER});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(230u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(231u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_NOT_DISTINCT_FROM, 1000u);
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(231u, 0u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(ljoin));
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(230u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(232u, std::move(proj_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && rewritten == 0u,
+                   "IS NOT DISTINCT FROM must NEVER rewrite to ANTI");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9d_ndf");
+    }
+
+    // 9e. Negative: Ancestor references a B column (e.g. COALESCE(b.val, 0)) -> MUST NOT rewrite.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 240u, {LogicalType::INTEGER});
+        auto scan_b = MakeBaseChunkScan(*con.context, 241u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(240u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(241u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 1000u);
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(241u, 0u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(ljoin));
+        auto coal = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE,
+                                                       LogicalType::INTEGER);
+        coal->children.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(241u, 1u)));
+        coal->children.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(240u, 0u)));
+        proj_exprs.push_back(std::move(coal));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(242u, std::move(proj_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && rewritten == 0u,
+                   "Post-filter B reference must block LeftJoinIsNullToAnti");
+    }
+
+    // 9f. Negative: Non-key B column IS NULL + CONJUNCTION_OR + FULL join MUST NOT rewrite.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 250u, {LogicalType::INTEGER});
+        auto scan_b = MakeBaseChunkScan(*con.context, 251u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(250u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(251u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 1000u);
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(251u, 1u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(ljoin));
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(250u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(252u, std::move(proj_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && rewritten == 0u,
+                   "Non-key B column IS NULL must NOT rewrite to ANTI");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 255u, {LogicalType::INTEGER});
+        auto scan_b = MakeBaseChunkScan(*con.context, 256u, {LogicalType::INTEGER});
+        auto fjoin = MakeSimpleJoin(JoinType::OUTER, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(255u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(256u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 1000u);
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(256u, 0u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(fjoin));
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(255u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(257u, std::move(proj_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && rewritten == 0u,
+                   "FULL OUTER JOIN must NOT rewrite to ANTI");
+    }
+
+    // 9g. Scalar implicit CAST on COMPARE_EQUAL RHS key (a.k = CAST(b.k AS BIGINT)) safely fires.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 260u, {LogicalType::BIGINT, LogicalType::INTEGER});
+        auto scan_b = MakeBaseChunkScan(*con.context, 261u, {LogicalType::INTEGER});
+        auto ljoin = make_uniq<LogicalComparisonJoin>(JoinType::LEFT);
+        JoinCondition cond;
+        cond.comparison = ExpressionType::COMPARE_EQUAL;
+        cond.left = make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(260u, 0u));
+        cond.right = BoundCastExpression::AddCastToType(
+            *con.context,
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(261u, 0u)),
+            LogicalType::BIGINT, false);
+        ljoin->conditions.push_back(std::move(cond));
+        ljoin->children.push_back(std::move(scan_a));
+        ljoin->children.push_back(std::move(scan_b));
+        ljoin->estimated_cardinality = 5000u;
+        ljoin->has_estimated_cardinality = true;
+        ljoin->ResolveOperatorTypes();
+
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(261u, 0u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(ljoin));
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(260u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(262u, std::move(proj_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && rewritten == 1u,
+                   "Scalar CAST on COMPARE_EQUAL RHS key must safely rewrite to ANTI");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9g_cast");
+        CHECK_TRUE(plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI,
+                   "Expected JoinType::ANTI after scalar CAST rewrite");
+    }
+
+    // 9h. Intervening pure forwarding PROJECTION between FILTER and LEFT JOIN replaces dead
+    //     b_key slot with typed NULL and rewrites LEFT JOIN to ANTI.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 270u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto scan_b = MakeBaseChunkScan(*con.context, 271u, {LogicalType::INTEGER});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(270u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(271u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 5000u);
+        vector<unique_ptr<Expression>> mid_exprs;
+        mid_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(270u, 0u)));
+        mid_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(271u, 0u)));
+        mid_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(270u, 1u)));
+        auto mid_proj = make_uniq<LogicalProjection>(272u, std::move(mid_exprs));
+        mid_proj->children.push_back(std::move(ljoin));
+
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(272u, 1u), LogicalType::INTEGER));
+        flt->children.push_back(std::move(mid_proj));
+
+        vector<unique_ptr<Expression>> top_exprs;
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(272u, 0u)));
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(272u, 2u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(273u, std::move(top_exprs));
+        plan->children.push_back(std::move(flt));
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && rewritten == 1u,
+                   "FILTER -> pure PROJECTION -> LEFT JOIN must rewrite cleanly to ANTI");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9h_midproj");
+        CHECK_TRUE(plan->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                       plan->children[0]->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI,
+                   "Expected PROJECTION -> ANTI JOIN after mid_proj rewrite");
+    }
+}
+
+// ============================================================================
+// Test 10: PushJoinBelowOuterJoin + Combined Fixed-Point Cascade
+// ============================================================================
+void TestPushJoinBelowOuterJoinRule() {
+    DuckDB db(nullptr);
+    LoadTenzzaStatic(db);
+    Connection con(db);
+
+    // 10a. Selective INNER JOIN above LEFT JOIN pushes below LEFT JOIN, preserving projection_maps
+    //      and ColumnBindings cleanly, and is idempotent on 2nd pass.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 300u,
+                                        {LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 301u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 302u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 50u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(300u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(301u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        // Simulate ColumnLifetimeAnalyzer pruning k1 (300.0) on LEFT JOIN output!
+        ljoin->left_projection_map.push_back(1u);
+        ljoin->left_projection_map.push_back(2u);
+        ljoin->right_projection_map.push_back(1u);
+        ljoin->ResolveOperatorTypes();
+
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(ljoin), std::move(scan_c),
+                                    ColumnBinding(300u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(302u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 5000u);
+        ujoin->left_projection_map.push_back(1u);
+        ujoin->left_projection_map.push_back(2u);
+        ujoin->right_projection_map.push_back(1u);
+        ujoin->ResolveOperatorTypes();
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(300u, 2u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(301u, 1u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(302u, 1u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(303u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && pushed == 1u,
+                   "PushJoinBelowOuterJoin must push selective INNER below LEFT with pruned projection_maps");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10a");
+        const LogicalComparisonJoin &top_j = plan->children[0]->Cast<LogicalComparisonJoin>();
+        CHECK_TRUE(top_j.join_type == JoinType::LEFT &&
+                       top_j.children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+                       top_j.children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER,
+                   "Resulting join tree must be LEFT(INNER(A, C), B)");
+        CHECK_TRUE(!rule->Apply(*con.context, plan), "PushJoinBelowOuterJoin must be idempotent");
+    }
+
+    // 10b. Multi-way ((A LEFT JOIN B) INNER JOIN C1) INNER JOIN C2 with parent left_projection_map
+    //      pushes BOTH C1 and C2 below LEFT JOIN in a single pass!
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 310u,
+                                        {LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 311u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c1 = MakeBaseChunkScan(*con.context, 312u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_c1->estimated_cardinality = 20u;
+        scan_c1->has_estimated_cardinality = true;
+        auto scan_c2 = MakeBaseChunkScan(*con.context, 313u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_c2->estimated_cardinality = 5u;
+        scan_c2->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(310u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(311u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto u1 = MakeSimpleJoin(JoinType::INNER, std::move(ljoin), std::move(scan_c1),
+                                 ColumnBinding(310u, 1u), LogicalType::INTEGER,
+                                 ColumnBinding(312u, 0u), LogicalType::INTEGER,
+                                 ExpressionType::COMPARE_EQUAL, 20000u);
+        auto u2 = MakeSimpleJoin(JoinType::INNER, std::move(u1), std::move(scan_c2),
+                                 ColumnBinding(310u, 2u), LogicalType::INTEGER,
+                                 ColumnBinding(313u, 0u), LogicalType::INTEGER,
+                                 ExpressionType::COMPARE_EQUAL, 4000u);
+        // Put non-empty left_projection_map on u2 referencing [310.0, 311.1, 312.1] -> [0, 4, 6].
+        u2->left_projection_map.push_back(0u);
+        u2->left_projection_map.push_back(4u);
+        u2->left_projection_map.push_back(6u);
+        u2->ResolveOperatorTypes();
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(310u, 0u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(311u, 1u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(312u, 1u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(313u, 1u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(314u, std::move(proj_exprs));
+        plan->children.push_back(std::move(u2));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && pushed == 2u,
+                   "Both C1 and C2 must push below LEFT JOIN with parent_pos_map remapped");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10b_multiway");
+        const LogicalComparisonJoin &top_j = plan->children[0]->Cast<LogicalComparisonJoin>();
+        CHECK_TRUE(top_j.join_type == JoinType::LEFT &&
+                       top_j.children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER &&
+                       top_j.children[0]->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER,
+                   "Multi-way pushdown must produce LEFT(INNER(INNER(A, C1), C2), B)");
+    }
+
+    // 10c. Negative: Upper INNER predicate referencing B (COALESCE(b.val, 0) = c.k) MUST NOT push.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 320u, {LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 321u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 322u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(320u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(321u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+        auto coal = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::INTEGER);
+        coal->children.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(321u, 1u)));
+        coal->children.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+        JoinCondition ucond;
+        ucond.comparison = ExpressionType::COMPARE_EQUAL;
+        ucond.left = std::move(coal);
+        ucond.right = make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(322u, 0u));
+        ujoin->conditions.push_back(std::move(ucond));
+        ujoin->children.push_back(std::move(ljoin));
+        ujoin->children.push_back(std::move(scan_c));
+        ujoin->estimated_cardinality = 1000u;
+        ujoin->has_estimated_cardinality = true;
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(320u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(323u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Upper join referencing B via COALESCE must NOT push below LEFT JOIN");
+    }
+
+    // 10d. Negative: Many-to-many expansion (card_U > card_L) MUST NOT push!
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 330u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 331u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 332u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 5000u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(330u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(331u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(ljoin), std::move(scan_c),
+                                    ColumnBinding(330u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(332u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 500000u);
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(330u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(333u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Expanding many-to-many INNER JOIN (card_U > card_L) must NOT push below LEFT JOIN");
+    }
+
+    // 10e. Negative: FULL OUTER JOIN, volatile expression, and intervening LIMIT MUST NOT push.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 340u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 341u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 342u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto fjoin = MakeSimpleJoin(JoinType::OUTER, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(340u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(341u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(fjoin), std::move(scan_c),
+                                    ColumnBinding(340u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(342u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 1000u);
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(340u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(343u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "FULL OUTER JOIN must NOT allow INNER pushdown");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 350u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 351u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 352u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(350u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(351u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto lim = make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(100), BoundLimitNode());
+        lim->children.push_back(std::move(ljoin));
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(lim), std::move(scan_c),
+                                    ColumnBinding(350u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(352u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 50u);
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(350u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(353u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Intervening LIMIT between INNER and LEFT JOIN must block pushdown");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 360u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 361u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 362u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(360u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(361u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(ljoin), std::move(scan_c),
+                                    ColumnBinding(360u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(362u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 1000u);
+        vector<unique_ptr<Expression>> vargs;
+        auto vfn = MakeFuncExpr("volatile_rand", LogicalType::BOOLEAN, std::move(vargs));
+        vfn->function.stability = FunctionStability::VOLATILE;
+        ujoin->predicate = std::move(vfn);
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(360u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(363u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Volatile predicate on upper join must block pushdown");
+    }
+
+    // 10f. End-to-end LogicalPassManager("LogicalRewrites") cascade on real DuckDB SQL:
+    //      FILTER(b.rk1 IS NULL) -> LEFT(fact, ret) under INNER(dim1) -> ANTI(INNER(fact, dim1), ret)!
+    {
+        CHECK_TRUE(!con.Query("CREATE TEMP TABLE oj_fact AS SELECT i AS k1, i % 100 AS k2, i * 2 AS val FROM range(50000) t(i)")->HasError(),
+                   "create oj_fact");
+        CHECK_TRUE(!con.Query("CREATE TEMP TABLE oj_ret AS SELECT i * 3 AS rk1, i * 5 AS rval FROM range(10000) t(i)")->HasError(),
+                   "create oj_ret");
+        CHECK_TRUE(!con.Query("CREATE TEMP TABLE oj_dim AS SELECT i AS d1k, i % 5 AS d1f FROM range(100) t(i)")->HasError(),
+                   "create oj_dim");
+
+        unique_ptr<LogicalOperator> plan = PlanSql(
+            con,
+            "SELECT oj_fact.k1, oj_fact.val "
+            "FROM oj_fact "
+            "LEFT JOIN oj_ret ON oj_fact.k1 = oj_ret.rk1 "
+            "INNER JOIN oj_dim ON oj_fact.k2 = oj_dim.d1k "
+            "WHERE oj_ret.rk1 IS NULL AND oj_dim.d1f = 1",
+            true);
+
+        LogicalPassManager pm;
+        std::vector<unique_ptr<LogicalRule>> fp_batch;
+        fp_batch.push_back(MakeStripCompressShellsRule());
+        fp_batch.push_back(MakeCollapseTrivialProjectionsRule());
+        pm.AddFixedPointBatch("LogicalRewrites", std::move(fp_batch), 4u);
+
+        PlanningTelemetry tel;
+        const bool changed = pm.Run(*con.context, plan, &tel);
+        CHECK_TRUE(changed, "LogicalRewrites batch must fire outer-join rewrites on real SQL");
+        CHECK_TRUE(ContainsStr(tel.fired_rules, "LeftJoinIsNullToAnti"),
+                   "Telemetry must record LeftJoinIsNullToAnti");
+        CHECK_TRUE(ContainsStr(tel.fired_rules, "PushJoinBelowOuterJoin"),
+                   "Telemetry must record PushJoinBelowOuterJoin");
+        VerifyLogicalPlanInvariants(*plan, "LogicalRewrites_Cascade_10f");
+        // Verify top join below PROJECTION is now ANTI(INNER(fact, dim), ret)!
+        CHECK_TRUE(plan->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                       plan->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI &&
+                       plan->children[0]->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+                       plan->children[0]->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER,
+                   "Cascaded plan must be PROJECTION -> ANTI(INNER(fact, dim), ret)");
+    }
+
+    // 10g. Symmetric C INNER JOIN (A LEFT JOIN B), SEMI above LEFT, and CTE pure forwarding
+    //      PROJECTION between INNER and LEFT all push cleanly and pass VerifyLogicalPlanInvariants.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 370u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 371u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 372u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 25u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(370u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(371u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        // Wrap LEFT JOIN in a pure column-forwarding PROJECTION (CTE shape) on RHS of INNER JOIN!
+        vector<unique_ptr<Expression>> cte_exprs;
+        cte_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(370u, 0u)));
+        cte_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(370u, 1u)));
+        cte_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(371u, 1u)));
+        auto cte_proj = make_uniq<LogicalProjection>(373u, std::move(cte_exprs));
+        cte_proj->children.push_back(std::move(ljoin));
+        cte_proj->estimated_cardinality = 100000u;
+        cte_proj->has_estimated_cardinality = true;
+        cte_proj->ResolveOperatorTypes();
+
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(scan_c), std::move(cte_proj),
+                                    ColumnBinding(372u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(373u, 1u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 4000u);
+        vector<unique_ptr<Expression>> top_exprs;
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(373u, 0u)));
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(373u, 2u)));
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(372u, 1u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(374u, std::move(top_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && pushed == 1u,
+                   "Symmetric C INNER JOIN (CTE_PROJ(A LEFT JOIN B)) must push below LEFT JOIN");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10g_sym_cte");
+        CHECK_TRUE(plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT &&
+                       plan->children[0]->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER,
+                   "Expected LEFT(INNER(C, A), B) with CTE projection cleanly elided");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 380u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 381u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 382u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 25u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(380u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(381u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = MakeSimpleJoin(JoinType::SEMI, std::move(ljoin), std::move(scan_c),
+                                    ColumnBinding(380u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(382u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 5000u);
+        // Even at root (order_matters == true), SEMI above LEFT preserves exact output column order!
+        unique_ptr<LogicalOperator> plan(ujoin.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && pushed == 1u,
+                   "SEMI above LEFT must push below LEFT even when order_matters == true");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10g_semi");
+        CHECK_TRUE(plan->Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::SEMI,
+                   "Expected LEFT(SEMI(A, C), B)");
+    }
+
+    // 10h. Fail-closed throw-safety regressions:
+    //      (a) throwing *L (CAST(a.s AS INTEGER) = b.rk1) under selective INNER MUST NOT push;
+    //      (b) signed->unsigned CAST(a.code AS UINTEGER) on U above SEMI MUST NOT push;
+    //      (c) unlisted scalar fn chr(a.code) on U above SEMI MUST NOT push.
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 390u, {LogicalType::VARCHAR, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 391u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 392u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = make_uniq<LogicalComparisonJoin>(JoinType::LEFT);
+        JoinCondition lcond;
+        lcond.comparison = ExpressionType::COMPARE_EQUAL;
+        lcond.left = BoundCastExpression::AddCastToType(
+            *con.context, make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(390u, 0u)),
+            LogicalType::INTEGER, false);
+        lcond.right = make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(391u, 0u));
+        ljoin->conditions.push_back(std::move(lcond));
+        ljoin->children.push_back(std::move(scan_a));
+        ljoin->children.push_back(std::move(scan_b));
+        ljoin->estimated_cardinality = 100000u;
+        ljoin->has_estimated_cardinality = true;
+        ljoin->ResolveOperatorTypes();
+
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(ljoin), std::move(scan_c),
+                                    ColumnBinding(390u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(392u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 1000u);
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(390u, 1u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(393u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Throwing CAST(VARCHAR AS INTEGER) on lower LEFT JOIN must block pushdown");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 395u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 396u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 397u, {LogicalType::UINTEGER});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::SEMI, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(395u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(396u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 20000u);
+        auto ujoin = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+        JoinCondition ucond;
+        ucond.comparison = ExpressionType::COMPARE_EQUAL;
+        ucond.left = BoundCastExpression::AddCastToType(
+            *con.context, make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(395u, 1u)),
+            LogicalType::UINTEGER, false);
+        ucond.right = make_uniq<BoundColumnRefExpression>(LogicalType::UINTEGER, ColumnBinding(397u, 0u));
+        ujoin->conditions.push_back(std::move(ucond));
+        ujoin->children.push_back(std::move(ljoin));
+        ujoin->children.push_back(std::move(scan_c));
+        ujoin->estimated_cardinality = 1000u;
+        ujoin->has_estimated_cardinality = true;
+        ujoin->ResolveOperatorTypes();
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(395u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(398u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Signed->unsigned CAST(INTEGER AS UINTEGER) on U above SEMI must block pushdown");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 400u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 401u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 402u, {LogicalType::VARCHAR});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::SEMI, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(400u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(401u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 20000u);
+        auto ujoin = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+        JoinCondition ucond;
+        ucond.comparison = ExpressionType::COMPARE_EQUAL;
+        vector<unique_ptr<Expression>> cargs;
+        cargs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(400u, 1u)));
+        ucond.left = MakeFuncExpr("chr", LogicalType::VARCHAR, std::move(cargs));
+        ucond.right = make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(402u, 0u));
+        ujoin->conditions.push_back(std::move(ucond));
+        ujoin->children.push_back(std::move(ljoin));
+        ujoin->children.push_back(std::move(scan_c));
+        ujoin->estimated_cardinality = 1000u;
+        ujoin->has_estimated_cardinality = true;
+        ujoin->ResolveOperatorTypes();
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(400u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(403u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "Unlisted scalar function chr() on U above SEMI must block pushdown");
+    }
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 405u,
+                                        {LogicalType::INTEGER, LogicalType::BIT, LogicalType::BIT});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, 406u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 407u, {LogicalType::BIT});
+        scan_c->estimated_cardinality = 10u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::SEMI, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(405u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(406u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 20000u);
+        auto ujoin = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+        JoinCondition ucond;
+        ucond.comparison = ExpressionType::COMPARE_EQUAL;
+        vector<unique_ptr<Expression>> bargs;
+        bargs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIT, ColumnBinding(405u, 1u)));
+        bargs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIT, ColumnBinding(405u, 2u)));
+        ucond.left = MakeFuncExpr("&", LogicalType::BIT, std::move(bargs));
+        ucond.right = make_uniq<BoundColumnRefExpression>(LogicalType::BIT, ColumnBinding(407u, 0u));
+        ujoin->conditions.push_back(std::move(ucond));
+        ujoin->children.push_back(std::move(ljoin));
+        ujoin->children.push_back(std::move(scan_c));
+        ujoin->estimated_cardinality = 1000u;
+        ujoin->has_estimated_cardinality = true;
+        ujoin->ResolveOperatorTypes();
+
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(405u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(408u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && pushed == 0u,
+                   "BIT & BIT on U above SEMI must block pushdown (mismatched-length BIT throws)");
+    }
+
+    // 10i. Additional P2 coverage: L=RIGHT, L=SEMI/ANTI (card_C < card_B vs >= card_B),
+    //      U=RIGHT_SEMI/RIGHT_ANTI, and intervening A-only mid_filter (infallible vs throwing).
+    {
+        auto scan_b = MakeBaseChunkScan(*con.context, 410u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_a = MakeBaseChunkScan(*con.context, 411u, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, 412u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 20u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto rjoin = MakeSimpleJoin(JoinType::RIGHT, std::move(scan_b), std::move(scan_a),
+                                    ColumnBinding(410u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(411u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(rjoin), std::move(scan_c),
+                                    ColumnBinding(411u, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(412u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 5000u);
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(410u, 1u)));
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(411u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(413u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && pushed == 1u,
+                   "L=RIGHT JOIN must push selective INNER into preserved RHS child[1]");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10i_right");
+        CHECK_TRUE(plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::RIGHT &&
+                       plan->children[0]->children[1]->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER,
+                   "Expected RIGHT(B, INNER(A, C))");
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        const JoinType ljt = (mode == 0) ? JoinType::SEMI : JoinType::ANTI;
+        for (int allow = 0; allow < 2; ++allow) {
+            const idx_t tb = static_cast<idx_t>(420 + mode * 10 + allow * 5);
+            auto scan_a = MakeBaseChunkScan(*con.context, tb, {LogicalType::INTEGER, LogicalType::INTEGER});
+            scan_a->estimated_cardinality = 100000u;
+            scan_a->has_estimated_cardinality = true;
+            auto scan_b = MakeBaseChunkScan(*con.context, tb + 1u, {LogicalType::INTEGER});
+            scan_b->estimated_cardinality = 500u;
+            scan_b->has_estimated_cardinality = true;
+            auto scan_c = MakeBaseChunkScan(*con.context, tb + 2u, {LogicalType::INTEGER});
+            scan_c->estimated_cardinality = (allow == 1) ? 50u : 500u;
+            scan_c->has_estimated_cardinality = true;
+
+            auto ljoin = MakeSimpleJoin(ljt, std::move(scan_a), std::move(scan_b),
+                                        ColumnBinding(tb, 0u), LogicalType::INTEGER,
+                                        ColumnBinding(tb + 1u, 0u), LogicalType::INTEGER,
+                                        ExpressionType::COMPARE_EQUAL, 20000u);
+            auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(ljoin), std::move(scan_c),
+                                        ColumnBinding(tb, 1u), LogicalType::INTEGER,
+                                        ColumnBinding(tb + 2u, 0u), LogicalType::INTEGER,
+                                        ExpressionType::COMPARE_EQUAL, 2000u);
+            vector<unique_ptr<Expression>> proj_exprs;
+            proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(tb, 0u)));
+            unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(tb + 3u, std::move(proj_exprs));
+            plan->children.push_back(std::move(ujoin));
+            plan->ResolveOperatorTypes();
+
+            uint32_t pushed = 0u;
+            auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+            const bool fired = rule->Apply(*con.context, plan);
+            CHECK_TRUE(fired == (allow == 1) && pushed == (allow == 1 ? 1u : 0u),
+                       "L=SEMI/ANTI must push INNER iff card_C < card_B");
+            VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10i_semi_anti");
+        }
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        const JoinType ujt = (mode == 0) ? JoinType::RIGHT_SEMI : JoinType::RIGHT_ANTI;
+        const idx_t tb = static_cast<idx_t>(450 + mode * 5);
+        auto scan_a = MakeBaseChunkScan(*con.context, tb, {LogicalType::INTEGER, LogicalType::INTEGER});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, tb + 1u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, tb + 2u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 25u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(tb, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(tb + 1u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        auto ujoin = MakeSimpleJoin(ujt, std::move(scan_c), std::move(ljoin),
+                                    ColumnBinding(tb + 2u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(tb, 1u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 5000u);
+        unique_ptr<LogicalOperator> plan(ujoin.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        CHECK_TRUE(rule->Apply(*con.context, plan) && pushed == 1u,
+                   "U=RIGHT_SEMI/RIGHT_ANTI above LEFT must push cleanly");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10i_right_semi_anti");
+        CHECK_TRUE(plan->Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == ujt,
+                   "Expected LEFT(RIGHT_SEMI/RIGHT_ANTI(C, A), B)");
+    }
+    for (int throwing = 0; throwing < 2; ++throwing) {
+        const idx_t tb = static_cast<idx_t>(470 + throwing * 5);
+        auto scan_a = MakeBaseChunkScan(*con.context, tb,
+                                        {LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR});
+        scan_a->estimated_cardinality = 100000u;
+        scan_a->has_estimated_cardinality = true;
+        auto scan_b = MakeBaseChunkScan(*con.context, tb + 1u, {LogicalType::INTEGER});
+        scan_b->estimated_cardinality = 20000u;
+        scan_b->has_estimated_cardinality = true;
+        auto scan_c = MakeBaseChunkScan(*con.context, tb + 2u, {LogicalType::INTEGER});
+        scan_c->estimated_cardinality = 20u;
+        scan_c->has_estimated_cardinality = true;
+
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(tb, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(tb + 1u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 100000u);
+        unique_ptr<Expression> lhs_pred =
+            (throwing == 0)
+                ? unique_ptr<Expression>(
+                      make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(tb, 0u)).release())
+                : BoundCastExpression::AddCastToType(
+                      *con.context, make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(tb, 2u)),
+                      LogicalType::INTEGER, false);
+        auto mflt = make_uniq<LogicalFilter>(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN, std::move(lhs_pred),
+            make_uniq<BoundConstantExpression>(Value::INTEGER(0))));
+        mflt->children.push_back(std::move(ljoin));
+        mflt->estimated_cardinality = 50000u;
+        mflt->has_estimated_cardinality = true;
+        mflt->ResolveOperatorTypes();
+
+        auto ujoin = MakeSimpleJoin(JoinType::INNER, std::move(mflt), std::move(scan_c),
+                                    ColumnBinding(tb, 1u), LogicalType::INTEGER,
+                                    ColumnBinding(tb + 2u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 4000u);
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(tb, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(tb + 3u, std::move(proj_exprs));
+        plan->children.push_back(std::move(ujoin));
+        plan->ResolveOperatorTypes();
+
+        uint32_t pushed = 0u;
+        auto rule = MakePushJoinBelowOuterJoinRule(&pushed);
+        const bool fired = rule->Apply(*con.context, plan);
+        CHECK_TRUE(fired == (throwing == 0) && pushed == (throwing == 0 ? 1u : 0u),
+                   "Intervening mid_filter must push iff A-only and fail-closed infallible");
+        VerifyLogicalPlanInvariants(*plan, "PushJoinBelowOuterJoin_10i_midfilter");
+    }
+
+    // 10j. tenzza_disable_rule = 'LeftJoinIsNullToAnti,PushJoinBelowOuterJoin' skips both rules
+    //      and records them cleanly in PlanningTelemetry::disabled_rules.
+    {
+        CHECK_TRUE(!con.Query("SET tenzza_disable_rule = 'LeftJoinIsNullToAnti,PushJoinBelowOuterJoin'")->HasError(),
+                   "SET tenzza_disable_rule for both outer-join rules must succeed");
+        unique_ptr<LogicalOperator> plan = PlanSql(
+            con,
+            "SELECT oj_fact.k1, oj_fact.val "
+            "FROM oj_fact "
+            "LEFT JOIN oj_ret ON oj_fact.k1 = oj_ret.rk1 "
+            "INNER JOIN oj_dim ON oj_fact.k2 = oj_dim.d1k "
+            "WHERE oj_ret.rk1 IS NULL AND oj_dim.d1f = 1",
+            true);
+
+        LogicalPassManager pm;
+        std::vector<unique_ptr<LogicalRule>> fp_batch;
+        pm.AddFixedPointBatch("LogicalRewrites", std::move(fp_batch), 4u);
+
+        PlanningTelemetry tel;
+        const bool changed = pm.Run(*con.context, plan, &tel);
+        CHECK_TRUE(!changed, "Disabled outer-join rules must not fire");
+        CHECK_TRUE(!ContainsStr(tel.fired_rules, "LeftJoinIsNullToAnti") &&
+                       !ContainsStr(tel.fired_rules, "PushJoinBelowOuterJoin"),
+                   "Disabled outer-join rules must not appear in fired_rules");
+        CHECK_TRUE(tel.disabled_rules == "LeftJoinIsNullToAnti,PushJoinBelowOuterJoin",
+                   "Telemetry disabled_rules must record both disabled outer-join rules");
+        CHECK_TRUE(!con.Query("SET tenzza_disable_rule = ''")->HasError(),
+                   "Resetting tenzza_disable_rule='' must succeed");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1278,12 +2349,14 @@ int main() {
     TestExpandScalarMacrosBitExactAndNullGuard();
     TestFailClosedThrowSafetyRegressions();
     TestInlineCseCreateSortKeyAndThrowSafety();
+    TestLeftJoinIsNullToAntiRule();
+    TestPushJoinBelowOuterJoinRule();
 
     if (g_failures != 0) {
         std::cerr << "tenzza_logical_optimizer_test FAILED (" << g_failures << " failures)"
                   << std::endl;
         return 1;
     }
-    std::cout << "tenzza_logical_optimizer_test PASSED (all 8 suites)" << std::endl;
+    std::cout << "tenzza_logical_optimizer_test PASSED (all 10 suites)" << std::endl;
     return 0;
 }
