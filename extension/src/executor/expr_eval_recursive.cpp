@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Byte regex dispatch and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
@@ -1188,6 +1189,8 @@ DeviceColumn EvalTemporalExtOp(ExecRuntimeState &state, const DeviceTable &input
                              fn.return_type.id() == LogicalTypeId::INTERVAL ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_U64, expr_cast::kLogicalCast, 0u, key);
     }
     DeviceColumn r;
+    if (node.spec_id != 0u && (node.flags & expr_plan_flags::kDynSpecPostKey) == 0u &&
+        dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node)) return r;
     if (EvalTsDiffExtractOnGpu(state, input, fn, lname, csite, r) ||
         dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node) ||
         EvalKeyEncodedTemporalExtOnGpu(state, input, fn, lname, csite, r, node)) return r;
@@ -1407,7 +1410,9 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
     if (EvalChunkedFixedExprOnGpu(state, input, expr, site, cr)) return cr;
     try {
         DeviceColumn fr;
-        if (CanLowerRootViaVmProgram(cn->kind) && EvalViaExprProgramLowerer(state, input, expr, site, fr)) return fr;
+        const bool prebound_dyn_temporal = (cn->kind == ExprOpDispatchKind::TemporalExt && cn->spec_id != 0u &&
+                                            (cn->flags & expr_plan_flags::kDynSpecPostKey) == 0u);
+        if (CanLowerRootViaVmProgram(cn->kind) && !prebound_dyn_temporal && EvalViaExprProgramLowerer(state, input, expr, site, fr)) return fr;
         return kExprOpTable[kidx](state, input, expr, *cn, site);
     } catch (const FlatVarcharOverflowException &) {
         if (EvalChunkedFixedExprOnGpuFallback(state, input, expr, site, cr)) return cr;

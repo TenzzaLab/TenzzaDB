@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Relational key, scalar dictionary and cast range changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified Pure-AST Expression Analysis, Projection Inlining, ZoneMap Pruning,
 // Inline E3/E5 Validation, LocalDict/DictLift Analysis, Star-Join Shape, and
@@ -145,7 +146,9 @@ bool IsNonThrowingExprRec(const Expression &expr, NonThrowingProofMode mode, int
             ok = StringUtil::StartsWith(ln, "__internal_decompress_") ||
                  StringUtil::StartsWith(ln, "__internal_compress_string_") ||
                  StringUtil::StartsWith(ln, "__internal_compress_integral_") ||
-                 ln == "sign" || ln == "date_trunc" || ln == "date_part" || ln == "extract" ||
+                 ln == "sign" ||
+                 ((ln == "date_trunc" || ln == "datetrunc" || ln == "date_part" || ln == "datepart" || ln == "extract") &&
+                  !fn.children.empty() && fn.children[0] && fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) ||
                  (ret_flt && (ln == "exp" || ln == "round")) ||
                  ((ln == "regexp_replace" || ln == "regexp_matches" || ln == "regexp_full_match" || (ln == "regexp_extract" && fn.children.size() == 2u)) &&
                   fn.children.size() >= 2u && fn.children[1] && fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);

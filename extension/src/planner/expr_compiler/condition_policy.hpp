@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Original CASE checks: Apache-2.0. Selection policy: MITNAR-1.0, TenzzaLab 2026.
 #pragma once
 
 #include "plan/func_alias_canonical.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -18,11 +20,18 @@ namespace condition_policy {
 inline bool NeedsDeviceCheck(const Expression &expr) {
     const auto cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_FUNCTION) {
-        const std::string n = CanonicalFuncName(expr.Cast<BoundFunctionExpression>());
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string n = CanonicalFuncName(fn);
         static const char *const checked[] = {
             "error", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "chr", "lpad",
-            "rpad", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "degrees", "radians", "epoch_ms"};
+            "rpad", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "degrees", "radians",
+            "epoch_ms", "date_diff", "datediff", "date_sub", "datesub"};
         for (const auto *name : checked) if (n == name) return true;
+        if ((plan::detail::IsDatePartFuncName(n) || n == "date_trunc" || n == "datetrunc") &&
+            (fn.children.empty() || !fn.children[0] ||
+             !plan::detail::IsConstVarcharUnitExpr(*fn.children[0]))) {
+            return true;
+        }
         const auto type = expr.return_type.id();
         if (n == "-" && (type == LogicalTypeId::INTERVAL || type == LogicalTypeId::TIMESTAMP ||
                          type == LogicalTypeId::TIMESTAMP_TZ)) return true;

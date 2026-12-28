@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Checked predicate mask-preservation changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Cost-ordered predicate classification, shared filter/conjunction helpers, StoreRef empty-string
 // predicates, and staged conjunction evaluation. Strict -std=c++11; ZERO static estimates (SC-19b);
@@ -99,11 +100,13 @@ bool PredMayThrowAtRuntime(const Expression &expr) {
         static const char *const kR[] = {
             "/", "//", "%", "div", "mod", "fdiv", "fmod", "pow", "power", "sqrt", "ln", "log",
             "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "acosh", "atanh",
-            "degrees", "radians", "factorial", "strptime", "epoch_ms", "date_diff", "datediff",
+            "degrees", "radians", "factorial", "strptime", "epoch_ms", "date_diff", "datediff", "date_sub", "datesub",
             "list_extract", "array_extract", "element_at", "json_extract", "chr", "lpad", "rpad",
             "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape",
             "error", "assert_true"};
         for (size_t i = 0u; i < sizeof(kR) / sizeof(kR[0]); ++i) if (n == kR[i]) return true;
+        if ((n == "date_part" || n == "datepart" || n == "extract" || n == "date_trunc" || n == "datetrunc") &&
+            (fn.children.empty() || !fn.children[0] || fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) return true;
         const LogicalTypeId rt = fn.return_type.id();
         if (n == "-" && (rt == LogicalTypeId::INTERVAL || rt == LogicalTypeId::TIMESTAMP || rt == LogicalTypeId::TIMESTAMP_TZ)) return true;
         if ((n == "+" || n == "-" || n == "*" || n == "abs") && (fn.return_type.IsIntegral() || rt == LogicalTypeId::DECIMAL)) return true;

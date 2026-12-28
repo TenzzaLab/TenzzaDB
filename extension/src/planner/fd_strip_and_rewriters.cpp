@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Temporal cast safety and prebound composite COUNT(DISTINCT) planning: MITNAR-1.0, TenzzaLab 2026.
 // Consolidated pure planner AST rewriters and plan-time expression validators:
 //   1. Functional-Dependency & Constant Group-Key Stripping (ZoneMap interval proofs)
@@ -520,9 +521,13 @@ bool IsExprGuaranteedNonThrowing(
             lname.rfind("__internal_decompress_", 0u) == 0u) {
             return all_children_safe(fn.children);
         }
-        const bool is_safe_fn =
+        const bool is_const_unit_temporal =
             (lname == "date_trunc" || lname == "datetrunc" || lname == "date_part" ||
-             lname == "extract" || lname == "year" || lname == "quarter" || lname == "month" ||
+             lname == "datepart" || lname == "extract") &&
+            !fn.children.empty() && fn.children[0] &&
+            fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+        const bool is_safe_fn =
+            (is_const_unit_temporal || lname == "year" || lname == "quarter" || lname == "month" ||
              lname == "day" || lname == "dayofmonth" || lname == "hour" || lname == "minute" ||
              lname == "second" || lname == "dow" || lname == "dayofweek" || lname == "doy" ||
              lname == "dayofyear" || lname == "week" || lname == "epoch" || lname == "length" ||

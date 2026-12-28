@@ -1,3 +1,4 @@
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 #pragma once
@@ -39,7 +40,9 @@ enum DynArgKind : uint8_t {
     DYN_ARG_ANY_PASSTHROUGH,
     DYN_ARG_INT_TO_I32_OR_I64,
     DYN_ARG_I64,
-    DYN_ARG_INTERVAL_DIVISOR
+    DYN_ARG_INTERVAL_DIVISOR,
+    DYN_ARG_DATE,
+    DYN_ARG_TIMESTAMP
 };
 
 enum DynRetKind : uint8_t {
@@ -134,6 +137,22 @@ static const DynScalarOpSpec kPreKeyDynOps[] = {
     DYN_OP("*", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_I64, DYN_ARG_SAME_AS_RET, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.scale_interval"),
     DYN_OP("*", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_SAME_AS_RET, DYN_ARG_F64, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.scale_interval"),
     DYN_OP("/", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_SAME_AS_RET, DYN_ARG_INTERVAL_DIVISOR, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.divide_interval"),
+#ifndef __APPLE__
+    DYN_OP("date_part", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, 0, DYN_SUBOP_CONST, 13u, DYN_FLAG_NONE, "temporal.dyn_date_part"),
+    DYN_OP("date_part", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, 0, DYN_SUBOP_CONST, 13u, DYN_FLAG_NONE, "temporal.dyn_date_part"),
+    DYN_OP("datepart", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, 0, DYN_SUBOP_CONST, 13u, DYN_FLAG_NONE, "temporal.dyn_date_part"),
+    DYN_OP("datepart", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, 0, DYN_SUBOP_CONST, 13u, DYN_FLAG_NONE, "temporal.dyn_date_part"),
+    DYN_OP("extract", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, 0, DYN_SUBOP_CONST, 13u, DYN_FLAG_NONE, "temporal.dyn_date_part"),
+    DYN_OP("extract", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, 0, DYN_SUBOP_CONST, 13u, DYN_FLAG_NONE, "temporal.dyn_date_part"),
+    DYN_OP("date_diff", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, DYN_ARG_DATE, DYN_SUBOP_CONST, 14u, DYN_FLAG_NONE, "temporal.dyn_date_diff"),
+    DYN_OP("date_diff", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, DYN_ARG_TIMESTAMP, DYN_SUBOP_CONST, 14u, DYN_FLAG_NONE, "temporal.dyn_date_diff"),
+    DYN_OP("datediff", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, DYN_ARG_DATE, DYN_SUBOP_CONST, 14u, DYN_FLAG_NONE, "temporal.dyn_date_diff"),
+    DYN_OP("datediff", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, DYN_ARG_TIMESTAMP, DYN_SUBOP_CONST, 14u, DYN_FLAG_NONE, "temporal.dyn_date_diff"),
+    DYN_OP("date_sub", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, DYN_ARG_DATE, DYN_SUBOP_CONST, 15u, DYN_FLAG_NONE, "temporal.dyn_date_sub"),
+    DYN_OP("date_sub", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, DYN_ARG_TIMESTAMP, DYN_SUBOP_CONST, 15u, DYN_FLAG_NONE, "temporal.dyn_date_sub"),
+    DYN_OP("datesub", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_DATE, DYN_ARG_DATE, DYN_SUBOP_CONST, 15u, DYN_FLAG_NONE, "temporal.dyn_date_sub"),
+    DYN_OP("datesub", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INT_NO_HUGE_I64, DYN_ARG_VARCHAR, DYN_ARG_TIMESTAMP, DYN_ARG_TIMESTAMP, DYN_SUBOP_CONST, 15u, DYN_FLAG_NONE, "temporal.dyn_date_sub"),
+#endif
 };
 
 static const DynScalarOpSpec kPostKeyDynOps[] = {
@@ -386,6 +405,10 @@ inline bool CheckDynScalarArgType(const LogicalType &ct, const LogicalType &rt, 
     case DYN_ARG_TEMPORAL_FINITE:
         return id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
                id == LogicalTypeId::TIMESTAMP_TZ;
+    case DYN_ARG_DATE:
+        return id == LogicalTypeId::DATE;
+    case DYN_ARG_TIMESTAMP:
+        return id == LogicalTypeId::TIMESTAMP;
     default:
         return false;
     }

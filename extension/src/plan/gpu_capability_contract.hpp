@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
@@ -140,6 +141,75 @@ inline bool IsConstVarcharOrNull(const Expression &expr) {
     }
     const Value &v = expr.Cast<BoundConstantExpression>().value;
     return v.IsNull() || v.type().id() == LogicalTypeId::VARCHAR;
+}
+
+inline bool IsConstVarcharUnitExpr(const Expression &expr, int depth = 0) {
+    if (depth >= 8) {
+        return false;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &c = expr.Cast<BoundCastExpression>();
+        return !c.try_cast && c.child &&
+               expr.return_type.id() == LogicalTypeId::VARCHAR &&
+               c.child->return_type.id() == LogicalTypeId::VARCHAR &&
+               IsConstVarcharUnitExpr(*c.child, depth + 1);
+    }
+    if (expr.return_type.id() == LogicalTypeId::SQLNULL) {
+        return true;
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto &c = expr.Cast<BoundConstantExpression>();
+    return (c.return_type.id() == LogicalTypeId::VARCHAR ||
+            c.return_type.id() == LogicalTypeId::SQLNULL) &&
+           (c.value.IsNull() || c.value.type().id() == LogicalTypeId::VARCHAR);
+}
+
+inline bool IsDatePartFuncName(const std::string &name) {
+    return name == "date_part" || name == "datepart" || name == "extract";
+}
+
+inline bool IsDateDiffOrSubFuncName(const std::string &name) {
+    return name == "date_diff" || name == "datediff" ||
+           name == "date_sub" || name == "datesub";
+}
+
+inline bool IsDynamicDateUnitNativeGpu(const BoundFunctionExpression &fn,
+                                       const std::string &name) {
+#ifdef __APPLE__
+    (void)fn;
+    (void)name;
+    return false;
+#else
+    const bool is_dp = IsDatePartFuncName(name);
+    const bool is_dd = !is_dp && IsDateDiffOrSubFuncName(name);
+    if (!is_dp && !is_dd) {
+        return false;
+    }
+    const size_t expected_arity = is_dp ? 2u : 3u;
+    if (fn.children.size() != expected_arity || !fn.children[0] || !fn.children[1] ||
+        (is_dd && !fn.children[2])) {
+        return false;
+    }
+    if (fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+        IsConstVarcharUnitExpr(*fn.children[0])) {
+        return false;
+    }
+    const LogicalTypeId rid = fn.return_type.id();
+    if (!fn.return_type.IsIntegral() || rid == LogicalTypeId::HUGEINT ||
+        rid == LogicalTypeId::UHUGEINT) {
+        return false;
+    }
+    const LogicalTypeId id1 = fn.children[1]->return_type.id();
+    if (id1 != LogicalTypeId::DATE && id1 != LogicalTypeId::TIMESTAMP) {
+        return false;
+    }
+    if (is_dd && fn.children[2]->return_type.id() != id1) {
+        return false;
+    }
+    return true;
+#endif
 }
 
 inline bool IsConstEmptyVarchar(const Expression &expr) {
@@ -1099,7 +1169,8 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         }
         if ((name == "extract" || name == "date_part" || name == "datepart") &&
             fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
-            fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL) {
+            fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL &&
+            IsConstVarcharUnitExpr(*fn.children[0])) {
             return true;
         }
     }
@@ -1377,6 +1448,23 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
         if (!IsNativeGpuScalarFuncName(name)) {
             SetReason(reason_out, "UNSUPPORTED_GPU_FUNCTION: " + fn.function.name);
             return ExprGpuCapability::UNSUPPORTED;
+        }
+        if (IsDatePartFuncName(name)) {
+            if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
+                (!IsConstVarcharUnitExpr(*fn.children[0]) &&
+                 !IsDynamicDateUnitNativeGpu(fn, name))) {
+                SetReason(reason_out, "UNSUPPORTED_DYNAMIC_TEMPORAL_UNIT: " + fn.function.name);
+                return ExprGpuCapability::UNSUPPORTED;
+            }
+        }
+        if (IsDateDiffOrSubFuncName(name)) {
+            if (fn.children.size() != 3u || !fn.children[0] || !fn.children[1] ||
+                !fn.children[2] ||
+                (!IsConstVarcharUnitExpr(*fn.children[0]) &&
+                 !IsDynamicDateUnitNativeGpu(fn, name))) {
+                SetReason(reason_out, "UNSUPPORTED_DYNAMIC_TEMPORAL_UNIT: " + fn.function.name);
+                return ExprGpuCapability::UNSUPPORTED;
+            }
         }
         if ((name == "timezone_hour" || name == "timezone_minute") &&
             !(fn.children.size() == 1u && fn.children[0] &&

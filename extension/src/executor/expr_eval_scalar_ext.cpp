@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
@@ -855,6 +856,7 @@ void MapDynInvalidArgOrThrow(int32_t rc, const TenzzaColumnView &view) {
     case 4u: throw SyntaxException("Invalid pattern syntax in GPU scalar function");
     case 3u: throw InvalidInputException("Invalid input argument in GPU scalar function");
     case 2u: throw OutOfRangeException("Scalar argument out of range");
+    case 1u: throw NotImplementedException("Specifier type not implemented for temporal function");
     default: break;
     }
 }
@@ -930,6 +932,7 @@ bool DispatchDynScalarOpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     LogicalType arg_types[3];
     for (size_t a = 0u; a < arity; ++a) { if (!fn.children[a]) return false; arg_types[a] = fn.children[a]->return_type; }
     const std::string &cname = (cn && !cn->canonical_name.empty()) ? cn->canonical_name : lname;
+    if (plan::detail::IsDatePartFuncName(cname) || plan::detail::IsDateDiffOrSubFuncName(cname)) return false;
     const DynScalarOpSpec *sp = LookupDynamicScalarSpecInTableTyped(
         post_key ? kPostKeyDynOps : kPreKeyDynOps, post_key ? PostKeyDynOpsCount() : PreKeyDynOpsCount(),
         post_key ? kPostKeyDynSpecIdBase : kPreKeyDynSpecIdBase, cname.c_str(), fn.return_type, arity ? arg_types : nullptr, arity);
@@ -1294,7 +1297,12 @@ bool EvalPreKeyEncodedScalarExtOnGpu(ExecRuntimeState &state, const DeviceTable 
         case ExprOpDispatchKind::StringSimilarity: return EvalStringSimilarityOnGpu(state, input, fn, cname, site, out_col, cn);
         case ExprOpDispatchKind::DynamicString: return (cn->spec_id != 0u) ? DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn) : EvalBitLenEncodeSliceOnGpu(state, input, fn, cname, site, out_col);
         case ExprOpDispatchKind::TemporalExt:
-            if (cn->spec_id != 0u && DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn)) return true;
+            if (cn->spec_id != 0u && (cn->flags & expr_plan_flags::kDynSpecPostKey) == 0u) {
+                if (!DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn)) {
+                    throw InternalException("[OWNER:PLANNER_LOWER] Pre-bound TemporalExt dynamic op failed for '%s'", cname.c_str());
+                }
+                return true;
+            }
             return EvalTemporalExtractUnifiedOnGpu(state, input, fn, cname, site, true, out_col, cn) || EvalTemporalExtOnGpu(state, input, fn, cname, site, out_col, false, cn);
         case ExprOpDispatchKind::VmProgram: return (cname == "hash") ? EvalGeneralHashOnGpu(state, input, fn, cname, site, out_col, cn) : EvalHugeintBitwiseOrRoundOnGpu(state, input, fn, cname, site, out_col);
         default: return false;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
@@ -340,6 +341,11 @@ const dyn_dispatch::DynScalarOpSpec *LookupDynSpecForBoundFn(
     bool &is_post_out) {
     spec_id_out = 0u;
     is_post_out = false;
+    if ((plan::detail::IsDatePartFuncName(cname) ||
+         plan::detail::IsDateDiffOrSubFuncName(cname)) &&
+        !plan::detail::IsDynamicDateUnitNativeGpu(fn, cname)) {
+        return nullptr;
+    }
     const size_t arity = fn.children.size();
     if (arity > 3u) {
         return nullptr;
@@ -590,6 +596,9 @@ bool CanLowerSqlTryVmNullOnError(const Expression &expr) {
                               fn.children[1]->return_type.id() == LogicalTypeId::HUGEINT &&
                               (lname == "+" || lname == "-" || lname == "*");
             if (!u_ok && !b_ok) return false;
+        }
+        if (plan::detail::IsDynamicDateUnitNativeGpu(fn, lname)) {
+            return false;
         }
         if ((lname == "date_trunc" || lname == "datetrunc" || lname == "date_part" ||
              lname == "datepart" || lname == "extract") &&
