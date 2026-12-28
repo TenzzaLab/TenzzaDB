@@ -6,7 +6,7 @@
   <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="520">
 </picture>
 
-### GPU acceleration for DuckDB. One line of Python, same DuckDB results.
+### DuckDB at GPU speed. One line of Python, same results.
 
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
@@ -19,6 +19,8 @@
 </div>
 
 TenzzaDB is a DuckDB extension that runs analytical SQL on your **NVIDIA** or **AMD** GPU, inside the DuckDB process you already use. Native **Apple Silicon** (Metal) support is in development. You keep your SQL, your `duckdb` connections, and your Parquet files. Anything the GPU can't run goes back to stock DuckDB on the CPU, so results stay the same.
+
+On ClickBench's 100-million-row benchmark, **one GPU running TenzzaDB finishes all 43 queries in 0.196 s: 15× faster than DuckDB and 7.9× faster than ClickHouse on a 192-vCPU server, and 2.6× faster than the fastest result on the public leaderboard.**
 
 ```python
 import duckdb
@@ -45,6 +47,7 @@ con.sql("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id"
 - **Same results as DuckDB.** DuckDB 1.3.0 is the reference for every GPU operator, down to NULLs, NaN, ties, and overflow. Queries the GPU can't handle fall back to the CPU automatically.
 - **Runs on compressed data.** Encoded columns (bit-packed, RLE, dictionary, FSST) are sent to the GPU as-is and filtered, joined, and aggregated there without decompressing first.
 - **Small, portable runtime.** One native library (`libtenzza_engine.so`), built from the same source for CUDA and ROCm, with no PyTorch, RAPIDS, or JVM dependency.
+- **Fast on queries it has never seen.** On 30 unseen LLM-written queries, TenzzaDB beat ClickHouse on the same machine 28 times and was 3.0× faster by geometric mean.
 - **Works with agents.** Coding and data agents already write DuckDB SQL. One line speeds up their exploration loops, and the fallback means a weird query never breaks.
 
 ## Quickstart
@@ -143,7 +146,14 @@ All numbers come from the ClickBench result files in [`benchmarks/clickbench/res
 
 <sub>¹ The local workstation runs WSL2, which cannot drop the OS page cache, so its cold run started from a warm cache. The cloud cold runs cleared the cache (`drop_caches=3`) before every query.</sub>
 
-ClickBench's own queries are well known, so we also test on [`ClickBench/random/`](https://github.com/ClickHouse/ClickBench): 30 LLM-written queries the engine had never seen. We ran them against ClickHouse 26.12 (32 threads) on the same workstation:
+ClickBench's own queries are well known, so we also test on [`ClickBench/random/`](https://github.com/ClickHouse/ClickBench): 30 LLM-written queries the engine had never seen. We reran both workloads against ClickHouse 26.12 (32 threads) on the same RTX 4090 workstation using the current `main` branch:
+
+| Same workstation, same data | TenzzaDB (1× RTX 4090) | ClickHouse 26.12 (32 threads) | TenzzaDB advantage |
+| --- | ---: | ---: | ---: |
+| ClickBench, 43 queries, hot run | **0.307 s** | 7.321 s | **23.8× faster** |
+| `ClickBench/random/`, 30 unseen queries × 3, total wall time | **21.7 s** | 51.5 s | **2.4× faster** |
+| `ClickBench/random/`, geometric mean | | | **3.0× faster** |
+| `ClickBench/random/`, queries won | **28 / 30** | 2 / 30 | |
 
 <div align="center">
 <picture>
@@ -153,7 +163,7 @@ ClickBench's own queries are well known, so we also test on [`ClickBench/random/
 </picture>
 </div>
 
-TenzzaDB was faster on 23 of 30 queries, **1.59×** faster in total wall time, and **2.37×** faster by geometric mean ([result file](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)). The full methodology, including TPC-H SF1 (22/22) and how to reproduce every number, is in [docs/benchmarks.md](docs/benchmarks.md).
+All 90 executions on both systems succeeded, and the run passed ClickBench/random's production widening check ([result file](benchmarks/clickbench/results/20261228/random-vs-clickhouse-local-rtx4090.json)). The full methodology, including TPC-H SF1 (22/22) and how to reproduce every number, is in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Correctness
 

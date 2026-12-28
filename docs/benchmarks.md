@@ -56,6 +56,19 @@ Validated artifact: [`benchmarks/clickbench/results/20261206/random-vs-clickhous
 | **TenzzaDB (`mode="auto"`, RTX 4090)** | **31.054 s** | **90/90 ok** | — | — | — | 0 errors / timeouts / restarts / crashes |
 | **vs ClickHouse `26.12.1.1868` (32 logical cores)** | 49.379 s | 90/90 ok | **0.2408** | **0.4213** (**2.37× faster** GM) | **1.75× <= 2.0×** | **Production PASS (`level = "production"`)**; TenzzaDB **1.59× faster** wall time, wins 23/30 queries |
 
+### 2.3 Same-Workstation Re-Run on `main` (`42b85c2`, `2026-12-28`)
+
+Validated artifact: [`benchmarks/clickbench/results/20261228/random-vs-clickhouse-local-rtx4090.json`](../benchmarks/clickbench/results/20261228/random-vs-clickhouse-local-rtx4090.json) (`run_random_vs_clickhouse.py --validate-report` exit `0`). Same RTX 4090 workstation, same 99,997,497-row dataset, ClickHouse `26.12` with default (32-thread) settings, TenzzaDB `mode="auto"` over HTTP/TSV with full row serialization:
+
+| Workload | TenzzaDB (RTX 4090) | ClickHouse (32 threads) | Result |
+|---|---:|---:|---|
+| ClickBench 43Q hot total (`min(try2, try3)`) | **0.307 s** | 7.321 s | **23.8× faster** (`standard_gap = 0.2696`) |
+| `ClickBench/random/` 30Q × 3 × 4 workers, wall time | **21.664 s** | 51.517 s | **2.38× faster**, 90/90 ok on both |
+| `ClickBench/random/` shifted geomean | — | — | **3.01× faster** (`random_gap = 0.3323`), wins 28/30 |
+| Widening (`random_gap / standard_gap`) | — | — | **1.23× <= 2.0×** -> **Production PASS** |
+
+The ClickBench cold total on this WSL2 workstation (23.4 s vs 9.75 s for ClickHouse) is not a genuine cold-disk measurement because WSL2 cannot drop the OS page cache; see §2.1 for `drop_caches=3` cloud cold runs. Two random queries remain slower than ClickHouse (`q002` 0.30×, `q014` 0.35×) and are tracked as general-operator performance work.
+
 ---
 
 ## 3. Measurement Integrity Rules

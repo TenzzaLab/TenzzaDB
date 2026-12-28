@@ -6,7 +6,7 @@
   <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="520">
 </picture>
 
-### 给 DuckDB 装上 GPU：一行 Python，结果与 DuckDB 完全一致。
+### DuckDB 的 GPU 极速版：一行 Python，结果完全一致。
 
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
@@ -21,6 +21,8 @@
 </div>
 
 TenzzaDB 是一个 DuckDB 扩展，在你已经在用的 DuckDB 进程里，用 **NVIDIA** 或 **AMD** GPU 跑分析型 SQL。原生 **Apple Silicon**（Metal）后端正在开发中。SQL、`duckdb` 连接和 Parquet 文件都不用改；GPU 跑不了的部分自动交回原版 DuckDB 在 CPU 上执行，结果不变。
+
+在 1 亿行的 ClickBench 上，**单张 GPU 跑 TenzzaDB 只需 0.196 秒就能跑完全部 43 条查询：比 192 vCPU 服务器上的 DuckDB 快 15 倍、比 ClickHouse 快 7.9 倍，也比公开榜单上最快的成绩快 2.6 倍。**
 
 ```python
 import duckdb
@@ -47,6 +49,7 @@ con.sql("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id"
 - **结果与 DuckDB 一致。** 每个 GPU 算子都以 DuckDB 1.3.0 为准，NULL、NaN、并列排序和溢出也不例外。GPU 处理不了的查询会自动回到 CPU。
 - **直接在压缩数据上计算。** 编码后的列（位压缩、RLE、字典、FSST）原样传到 GPU，不先解压，直接在 GPU 上过滤、连接和聚合。
 - **运行时小，可移植。** 只有一个原生库（`libtenzza_engine.so`），CUDA 和 ROCm 用同一份源码构建，不依赖 PyTorch、RAPIDS 或 JVM。
+- **陌生查询一样快。** 在 30 条大模型生成的陌生查询上，TenzzaDB 在同一台机器上有 28 条快于 ClickHouse，几何平均快 3.0 倍。
 - **适合 AI Agent。** 编码和数据分析 Agent 本来就在写 DuckDB SQL。加一行就能加快它们反复试错的分析循环；有自动回退兜底，奇怪的查询也不会报错中断。
 
 ## 快速开始
@@ -109,7 +112,14 @@ duckdb.sql("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY
 
 <sub>¹ 本地工作站运行在 WSL2 上，无法清空系统页缓存，所以冷跑是在缓存已预热的情况下测的。云端的冷跑在每条查询前都清空了缓存（`drop_caches=3`）。</sub>
 
-ClickBench 的题目早已公开，所以我们还用 [`ClickBench/random/`](https://github.com/ClickHouse/ClickBench) 做测试：30 条由大模型生成、引擎从未见过的查询。在同一台工作站上与 ClickHouse 26.12（32 线程）对比：
+ClickBench 的题目早已公开，所以我们还用 [`ClickBench/random/`](https://github.com/ClickHouse/ClickBench) 做测试：30 条由大模型生成、引擎从未见过的查询。我们用当前 `main` 分支，在同一台 RTX 4090 工作站上把这两组测试与 ClickHouse 26.12（32 线程）重新对比了一遍：
+
+| 同一台机器、同一份数据 | TenzzaDB（1× RTX 4090） | ClickHouse 26.12（32 线程） | TenzzaDB 优势 |
+| --- | ---: | ---: | ---: |
+| ClickBench，43 条查询，热跑 | **0.307 s** | 7.321 s | **快 23.8 倍** |
+| `ClickBench/random/`，30 条陌生查询 × 3，总墙钟时间 | **21.7 s** | 51.5 s | **快 2.4 倍** |
+| `ClickBench/random/`，几何平均 | | | **快 3.0 倍** |
+| `ClickBench/random/`，更快的查询数 | **28 / 30** | 2 / 30 | |
 
 <div align="center">
 <picture>
@@ -119,7 +129,7 @@ ClickBench 的题目早已公开，所以我们还用 [`ClickBench/random/`](htt
 </picture>
 </div>
 
-30 条中 TenzzaDB 有 23 条更快，总墙钟时间快 **1.59×**，几何平均快 **2.37×**（[结果文件](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)）。完整方法（包括 TPC-H SF1 22/22，以及如何复现每个数字）见 [docs/benchmarks.md](docs/benchmarks.md)。
+两个系统各 90 次执行全部成功，并通过了 ClickBench/random 的 production 级扩大系数检查（[结果文件](benchmarks/clickbench/results/20261228/random-vs-clickhouse-local-rtx4090.json)）。完整方法（包括 TPC-H SF1 22/22，以及如何复现每个数字）见 [docs/benchmarks.md](docs/benchmarks.md)。
 
 ## 正确性
 
