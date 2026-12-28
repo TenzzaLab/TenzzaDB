@@ -1146,7 +1146,7 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
     arch = prop.gcnArchName;
 #endif
 
-    auto module = AcquireFusedAggModuleSync(ir, device_id, arch);
+    auto module = AcquireFusedAggModule(ir, device_id, arch, ShouldBlockFusedAggCompile());
     if (!module) return TENZZA_AGG_OK;
 
     const uint32_t *d_abort_flag =
@@ -1921,7 +1921,7 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     arch = prop.gcnArchName;
 #endif
 
-    auto module = AcquireFusedAggModuleSync(ir, device_id, arch);
+    auto module = AcquireFusedAggModule(ir, device_id, arch, ShouldBlockFusedAggCompile());
     if (!module) return TENZZA_EXPR_OK;
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);

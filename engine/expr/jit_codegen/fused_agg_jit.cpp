@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whole-stage E5 JIT IR lowering, Mode A0/B1-B3/F0 kernel assembly, and permanent
-// synchronous module cache backed by persistent on-disk cubin/ptx/hsaco caching.
+// non-blocking async module cache backed by persistent on-disk cubin/ptx/hsaco caching.
 
 #include "fused_agg_jit.hpp"
 #include "fused_agg_nkey.hpp"
@@ -16,6 +16,8 @@
 #include "runtime/runtime_policy.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -1343,71 +1345,114 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
 }
 
 // ---------------------------------------------------------------------------
-// Permanent Process-Lifetime Immortal Synchronous Module Cache + Persistent Disk Cache
+// Permanent Process-Lifetime Immortal Async Module Cache + Persistent Disk Cache
 // ---------------------------------------------------------------------------
 
 using CacheKey = tenzza::common::runtime_utils::JitCacheKey;
-struct CachedEntry { bool ready = false, ok = false; std::shared_ptr<CompiledJitModule> module; };
+
+string LowerTrimEnv(const char *raw) {
+    if (!raw || !*raw) return {};
+    string out;
+    for (const char *p = raw; *p && out.size() < 64u; ++p) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (!std::isspace(ch)) out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+bool IsTruthyEnv(const char *name) {
+    const string low = LowerTrimEnv(std::getenv(name));
+    return low == "1" || low == "true" || low == "yes" || low == "on";
+}
+
+std::shared_ptr<CompiledJitModule> TryLoadFusedAggFromDisk(const CacheKey &key,
+                                                           const FusedAggStructuralIR &ir,
+                                                           const std::atomic<bool> &stopping) {
+    if (stopping.load(std::memory_order_acquire) || !IsJitDiskCacheEnabled()) return {};
+    const string arch_tag = RtcTargetArchTag(key.device, key.arch);
+    if (arch_tag.empty()) return {};
+    const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(key.hi, key.lo);
+    const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
+    const string expected_entry = string(is_f0 ? "tenzza_e5_filt_" : "tenzza_e5_agg_") + sfx;
+    const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
+    std::vector<uint8_t> binary;
+    if (!LoadJitBinaryFromDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, expected_entry, binary)) {
+        return {};
+    }
+    if (stopping.load(std::memory_order_acquire)) return {};
+    return LoadFromBinaryBytes(binary, expected_entry, key.device);
+}
+
+std::shared_ptr<CompiledJitModule> CompileFusedAggModule(const CacheKey &key,
+                                                         const FusedAggStructuralIR &ir,
+                                                         const std::atomic<bool> &stopping) {
+    if (stopping.load(std::memory_order_acquire)) return {};
+    if (auto disk_hit = TryLoadFusedAggFromDisk(key, ir, stopping)) return disk_hit;
+    if (stopping.load(std::memory_order_acquire)) return {};
+
+    const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(key.hi, key.lo);
+    const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
+    const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
+    const string arch_tag = RtcTargetArchTag(key.device, key.arch);
+
+    string source, func_name, err;
+    if (!EmitFusedAggKernelSource(ir, source, func_name, err)) return {};
+    if (stopping.load(std::memory_order_acquire)) return {};
+
+    std::vector<uint8_t> binary;
+    if (!CompileToBinaryBytes(key.device, key.arch, source, binary)) return {};
+    if (stopping.load(std::memory_order_acquire)) return {};
+
+    auto compiled = LoadFromBinaryBytes(binary, func_name, key.device);
+    if (!compiled) return {};
+    if (!arch_tag.empty() && !stopping.load(std::memory_order_acquire)) {
+        (void)StoreJitBinaryToDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, func_name, binary);
+    }
+    return compiled;
+}
 
 class FusedAggModuleCache {
 public:
     static constexpr size_t kCapacity = 128u;
-    std::shared_ptr<CompiledJitModule> AcquireSync(const FusedAggStructuralIR &ir, int device, const string &arch) {
-        CacheKey key{ir.sig_lo, ir.sig_hi, device, arch};
-        std::shared_ptr<CachedEntry> entry; bool compile_here = false;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            if (auto hit = lru_.Get(key)) {
-                if (hit->ready) return hit->ok ? hit->module : nullptr;
-                entry = std::move(hit);
-            } else {
-                for (const auto &it : inflight_) if (it.first == key) { entry = it.second; break; }
-                if (!entry) { entry = std::make_shared<CachedEntry>(); inflight_.emplace_back(key, entry); compile_here = true; }
-            }
-            if (!compile_here) { cv_.wait(lk, [&] { return entry->ready; }); return entry->ok ? entry->module : nullptr; }
-        }
-        std::shared_ptr<CompiledJitModule> compiled;
-        try {
-            const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(ir.sig_hi, ir.sig_lo);
-            const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
-            const string expected_entry = string(is_f0 ? "tenzza_e5_filt_" : "tenzza_e5_agg_") + sfx;
-            const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
-            const string arch_tag = RtcTargetArchTag(device, arch);
+    static constexpr size_t kMaxPending = 8u;
 
-            std::vector<uint8_t> binary;
-            if (!arch_tag.empty() &&
-                LoadJitBinaryFromDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, expected_entry, binary)) {
-                compiled = LoadFromBinaryBytes(binary, expected_entry, device);
-            }
-            if (!compiled) {
-                string source, func_name, err;
-                if (EmitFusedAggKernelSource(ir, source, func_name, err) &&
-                    CompileToBinaryBytes(device, arch, source, binary)) {
-                    compiled = LoadFromBinaryBytes(binary, func_name, device);
-                    if (compiled && !arch_tag.empty()) {
-                        (void)StoreJitBinaryToDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, func_name, binary);
-                    }
-                }
-            }
-        } catch (...) { compiled.reset(); }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            entry->module = compiled; entry->ok = (compiled != nullptr); entry->ready = true;
-            for (auto it = inflight_.begin(); it != inflight_.end(); ++it)
-                if (it->second == entry) { inflight_.erase(it); break; }
-            (void)lru_.Put(key, entry);
-        }
-        cv_.notify_all();
-        return compiled;
+    FusedAggModuleCache()
+        : cache_(kCapacity, kMaxPending, &TryLoadFusedAggFromDisk, &CompileFusedAggModule) {}
+
+    std::shared_ptr<CompiledJitModule> Acquire(const FusedAggStructuralIR &ir, int device,
+                                               const string &arch, bool block) {
+        CacheKey key{ir.sig_lo, ir.sig_hi, device, arch};
+        return cache_.Acquire(key, ir, block);
     }
-    void Clear() { LruCache<CacheKey, CachedEntry> ret(kCapacity); std::lock_guard<std::mutex> lk(mu_); lru_.Swap(ret); }
+
+    void Clear() { cache_.Clear(); }
+    void StopWorkerForExit() { cache_.StopWorkerForExit(); }
+
 private:
-    std::mutex mu_; std::condition_variable cv_; LruCache<CacheKey, CachedEntry> lru_{kCapacity};
-    std::vector<std::pair<CacheKey, std::shared_ptr<CachedEntry>>> inflight_;
+    detail::AsyncFusedModuleCache<CacheKey, FusedAggStructuralIR, CompiledJitModule> cache_;
 };
 
+std::atomic<bool> g_fused_cache_started{false};
+std::atomic<FusedAggModuleCache *> g_fused_cache_ptr{nullptr};
+
+void StopFusedAggCacheWorkerAtExit() {
+    if (auto *inst = g_fused_cache_ptr.load(std::memory_order_acquire)) {
+        inst->StopWorkerForExit();
+    }
+}
+
 FusedAggModuleCache &GlobalFusedAggCache() {
-    static FusedAggModuleCache *const inst = new FusedAggModuleCache();
+    // Immortal process-lifetime singleton: registers a LIFO `std::atexit` handler
+    // strictly after `RtcAvailable()` has `dlopen`ed `libnvrtc.so`/`libhiprtc.so`
+    // so the background worker is joined cleanly BEFORE `_dl_fini()` tears down
+    // LLVM/NVVM static globals, while skipping `cuModuleUnload` during `__cxa_finalize`.
+    static FusedAggModuleCache *const inst = [] {
+        auto *cache = new FusedAggModuleCache();
+        g_fused_cache_ptr.store(cache, std::memory_order_release);
+        g_fused_cache_started.store(true, std::memory_order_release);
+        (void)std::atexit(&StopFusedAggCacheWorkerAtExit);
+        return cache;
+    }();
     return *inst;
 }
 
@@ -1423,6 +1468,15 @@ uint64_t FusedAggMinRowsThreshold() {
     char *end = nullptr;
     const unsigned long long parsed = std::strtoull(v, &end, 10);
     return (end == v || *end != '\0') ? 500000ULL : uint64_t(parsed);
+}
+
+bool ShouldBlockFusedAggCompile() {
+    if (IsTruthyEnv("TENZZA_JIT_SYNC_COMPILE") || IsTruthyEnv("TENZZA_E5_SYNC_COMPILE") ||
+        IsTruthyEnv("TENZZA_JIT_SYNC")) {
+        return true;
+    }
+    const string forced = LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT"));
+    return forced == "expr.e5_jit" || forced == "agg.e5_jit" || forced == "e5_jit";
 }
 
 bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_cols,
@@ -2113,10 +2167,28 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
     return true;
 }
 
-std::shared_ptr<CompiledJitModule> AcquireFusedAggModuleSync(const FusedAggStructuralIR &ir, int device, const string &arch) {
-    return RtcAvailable() ? GlobalFusedAggCache().AcquireSync(ir, device, arch) : nullptr;
+std::shared_ptr<CompiledJitModule> AcquireFusedAggModule(const FusedAggStructuralIR &ir,
+                                                         int device, const string &arch,
+                                                         bool block) {
+    try {
+        return RtcAvailable() ? GlobalFusedAggCache().Acquire(ir, device, arch, block) : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
-void ClearFusedAggJitCache() { GlobalFusedAggCache().Clear(); }
+std::shared_ptr<CompiledJitModule> AcquireFusedAggModuleSync(const FusedAggStructuralIR &ir, int device, const string &arch) {
+    return AcquireFusedAggModule(ir, device, arch, true);
+}
+
+void ClearFusedAggJitCache() {
+    try {
+        if (g_fused_cache_started.load(std::memory_order_acquire) && RtcAvailable()) {
+            GlobalFusedAggCache().Clear();
+        }
+    } catch (...) {
+        return;
+    }
+}
 
 } // namespace tenzza::jit
