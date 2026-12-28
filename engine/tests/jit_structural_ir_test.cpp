@@ -1,6 +1,7 @@
 #include "expr/jit_codegen/cuda_hip_emitter.hpp"
 #include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "expr/jit_codegen/jit_cache.hpp"
+#include "runtime/workspace_policy.hpp"
 
 #include "tenzza_expr_api.h"
 
@@ -384,6 +385,170 @@ void CheckAsyncCacheDedupDiskHitAndLifecycle() {
         assert(saw_stopping.load(std::memory_order_acquire));
         assert(leaked_probe.expired());
     }
+
+    // 6. Bounded process-exit StopWorkerForExit(true) must never deadlock when a background
+    //    compile is trapped inside an external library during LIFO atexit teardown, while
+    //    StopWorkerForExit(false) still performs a full deterministic join.
+    {
+        std::mutex stuck_mu;
+        std::condition_variable stuck_cv;
+        bool stuck_started = false;
+        bool release_stuck = false;
+        bool stuck_returned = false;
+
+        Cache cache(
+            8u, 4u,
+            [](const int &, const int &, const std::atomic<bool> &) -> std::shared_ptr<int> {
+                return {};
+            },
+            [&](const int &key, const int &, const std::atomic<bool> &) -> std::shared_ptr<int> {
+                if (key == 101) {
+                    std::unique_lock<std::mutex> lk(stuck_mu);
+                    stuck_started = true;
+                    stuck_cv.notify_all();
+                    // Intentionally ignore `stopping` to simulate a worker stuck in external NVRTC.
+                    stuck_cv.wait(lk, [&] { return release_stuck; });
+                    stuck_returned = true;
+                    stuck_cv.notify_all();
+                    return {};
+                }
+                return std::make_shared<int>(key);
+            });
+
+        assert(!cache.Acquire(101, 0, /*block=*/false));
+        {
+            std::unique_lock<std::mutex> lk(stuck_mu);
+            stuck_cv.wait(lk, [&] { return stuck_started; });
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        cache.StopWorkerForExit(/*bounded_for_process_exit=*/true, std::chrono::milliseconds(150));
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        assert(elapsed_ms >= 100 && elapsed_ms < 2500);
+        // Second bounded call must be a safe no-op (idempotent).
+        cache.StopWorkerForExit(/*bounded_for_process_exit=*/true, std::chrono::milliseconds(150));
+
+        // Release the simulated blocked worker, then use unbounded StopWorkerForExit(false) so
+        // stack destruction strictly happens-after `worker_exited_ == true` (zero UAF/TSan race).
+        {
+            std::lock_guard<std::mutex> lk(stuck_mu);
+            release_stuck = true;
+        }
+        stuck_cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(stuck_mu);
+            stuck_cv.wait(lk, [&] { return stuck_returned; });
+        }
+        cache.StopWorkerForExit(/*bounded_for_process_exit=*/false);
+        assert(cache.Stats().pending_jobs == 0u);
+    }
+
+    // 7. Explicit unbounded StopWorkerForExit(false) deterministically joins an active worker.
+    {
+        std::mutex join_mu;
+        std::condition_variable join_cv;
+        bool worker_started = false;
+        std::atomic<bool> worker_finished{false};
+
+        Cache cache(
+            8u, 4u,
+            [](const int &, const int &, const std::atomic<bool> &) -> std::shared_ptr<int> {
+                return {};
+            },
+            [&](const int &key, const int &,
+                const std::atomic<bool> &stopping) -> std::shared_ptr<int> {
+                if (key == 202) {
+                    {
+                        std::lock_guard<std::mutex> lk(join_mu);
+                        worker_started = true;
+                    }
+                    join_cv.notify_all();
+                    while (!stopping.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    worker_finished.store(true, std::memory_order_release);
+                    return {};
+                }
+                return std::make_shared<int>(key);
+            });
+
+        assert(!cache.Acquire(202, 0, /*block=*/false));
+        {
+            std::unique_lock<std::mutex> lk(join_mu);
+            join_cv.wait(lk, [&] { return worker_started; });
+        }
+        cache.StopWorkerForExit(/*bounded_for_process_exit=*/false);
+        assert(worker_finished.load(std::memory_order_acquire));
+        assert(cache.Stats().pending_jobs == 0u);
+    }
+}
+
+void CheckDynamicPoolLimits() {
+    using tenzza::runtime::workspace::ComputeDynamicPoolLimits;
+    using tenzza::runtime::workspace::MiB;
+    constexpr uint64_t GiB = 1024ULL * MiB;
+
+    // 1. Backwards-compatible 6-arg call on 24 GiB dedicated GPU.
+    {
+        const auto lim = ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, 5ULL * GiB, 0ULL, 0ULL, 0ULL);
+        assert(lim.max_cache_bytes == 4ULL * GiB);
+        assert(lim.max_cache_bytes >= lim.warm_floor_bytes);
+        assert(lim.max_block_bytes <= lim.max_cache_bytes);
+    }
+
+    // 2. 24 GiB WDDM/WSL2 host with 5.5 GiB external VRAM: keep cache ~3.0-3.5 GiB and total
+    //    store (5 GiB) + cache + external (5.5 GiB) comfortably below 16 GiB WDDM wall.
+    {
+        const uint64_t ext = (55ULL * GiB) / 10ULL;
+        const uint64_t store = 5ULL * GiB;
+        const auto lim = ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, store, 0ULL, 0ULL, 0ULL, ext);
+        assert(lim.max_cache_bytes >= 3ULL * GiB);
+        assert(lim.max_cache_bytes <= (36ULL * GiB) / 10ULL);
+        assert(store + lim.max_cache_bytes + ext < 15ULL * GiB);
+        assert(lim.soft_vram_ceiling < 14ULL * GiB);
+        assert(lim.phys_vram_ceiling <= (145ULL * GiB) / 10ULL);
+        assert(lim.max_cache_bytes >= lim.warm_floor_bytes);
+        assert(lim.max_block_bytes <= lim.max_cache_bytes);
+    }
+
+    // 3. 24 GiB dedicated Linux host with 0.5 GiB external VRAM stays at 4.0 GiB.
+    {
+        const auto lim =
+            ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, 5ULL * GiB, 0ULL, 0ULL, 0ULL, 512ULL * MiB);
+        assert(lim.max_cache_bytes == 4ULL * GiB);
+    }
+
+    // 4. 80 GiB GPU stays capped <= 4.0 GiB unless TENZZA_POOL_MAX_MB overrides it.
+    {
+        const auto lim =
+            ComputeDynamicPoolLimits(80ULL * GiB, 0ULL, 10ULL * GiB, 0ULL, 0ULL, 0ULL, 512ULL * MiB);
+        assert(lim.max_cache_bytes == 4ULL * GiB);
+        const auto ovr =
+            ComputeDynamicPoolLimits(80ULL * GiB, 0ULL, 10ULL * GiB, 0ULL, 8ULL * GiB, 0ULL, 512ULL * MiB);
+        assert(ovr.max_cache_bytes == 8ULL * GiB);
+    }
+
+    // 5. Small GPUs, explicit budgets, and extreme external pressure never underflow.
+    for (uint64_t cap : {1ULL * GiB, 2ULL * GiB, 4ULL * GiB}) {
+        const auto lim = ComputeDynamicPoolLimits(cap, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+        assert(lim.max_cache_bytes >= lim.warm_floor_bytes);
+        assert(lim.max_block_bytes <= lim.max_cache_bytes);
+        const auto exp = ComputeDynamicPoolLimits(24ULL * GiB, cap, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+        assert(exp.soft_vram_ceiling <= cap);
+        assert(exp.max_cache_bytes <= std::max<uint64_t>(exp.warm_floor_bytes, cap / 2ULL));
+    }
+    {
+        const auto extreme =
+            ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 24ULL * GiB);
+        assert(extreme.soft_vram_ceiling == 0ULL);
+        assert(extreme.warm_floor_bytes == 0ULL);
+        assert(extreme.max_cache_bytes == 0ULL);
+        assert(extreme.max_block_bytes == 0ULL);
+    }
 }
 }
 
@@ -392,5 +557,6 @@ int main() {
     CheckBindings();
     CheckLifetime();
     CheckAsyncCacheDedupDiskHitAndLifecycle();
-    std::cout << "PASS: structural signatures, literal bindings, kernel source, LRU & async cache\n";
+    CheckDynamicPoolLimits();
+    std::cout << "PASS: structural signatures, literal bindings, kernel source, LRU, async cache & pool limits\n";
 }

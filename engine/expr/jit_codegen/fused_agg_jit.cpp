@@ -1426,7 +1426,9 @@ public:
     }
 
     void Clear() { cache_.Clear(); }
-    void StopWorkerForExit() { cache_.StopWorkerForExit(); }
+    void StopWorkerForExit(bool bounded_for_process_exit = false) {
+        cache_.StopWorkerForExit(bounded_for_process_exit);
+    }
 
 private:
     detail::AsyncFusedModuleCache<CacheKey, FusedAggStructuralIR, CompiledJitModule> cache_;
@@ -1437,7 +1439,7 @@ std::atomic<FusedAggModuleCache *> g_fused_cache_ptr{nullptr};
 
 void StopFusedAggCacheWorkerAtExit() {
     if (auto *inst = g_fused_cache_ptr.load(std::memory_order_acquire)) {
-        inst->StopWorkerForExit();
+        inst->StopWorkerForExit(/*bounded_for_process_exit=*/true);
     }
 }
 

@@ -8,6 +8,7 @@
 #include "tenzza_expr_api.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -373,14 +374,21 @@ public:
     AsyncFusedModuleCache &operator=(const AsyncFusedModuleCache &) = delete;
 
     ~AsyncFusedModuleCache() {
-        StopWorkerForExit();
+        StopWorkerForExit(/*bounded_for_process_exit=*/false);
         completed_.Clear();
     }
 
     // Idempotently stops and joins the background worker before process-exit
     // `_dl_fini()` tears down RTC compiler libraries. Intentionally skips
     // `completed_.Clear()` so driver module unload never races `__cxa_finalize`.
-    void StopWorkerForExit() {
+    // When `bounded_for_process_exit` is true (process-exit atexit handler on an
+    // immortal singleton), waits up to `exit_timeout` (default 1500 ms) for the
+    // worker to exit cleanly and detaches if the worker is trapped inside external
+    // RTC/driver teardown, avoiding LIFO atexit deadlocks while keeping destructor
+    // joins deterministic.
+    void StopWorkerForExit(
+        bool bounded_for_process_exit = false,
+        std::chrono::milliseconds exit_timeout = std::chrono::milliseconds(1500)) {
         stopping_.store(true, std::memory_order_release);
         std::thread to_join;
         {
@@ -404,9 +412,24 @@ public:
         }
         work_cv_.notify_all();
         done_cv_.notify_all();
-        if (to_join.joinable()) {
-            to_join.join();
+        if (!to_join.joinable()) {
+            if (!bounded_for_process_exit) {
+                std::unique_lock<std::mutex> lk(mu_);
+                done_cv_.wait(lk, [&] { return !worker_started_ || worker_exited_; });
+            }
+            return;
         }
+        if (bounded_for_process_exit) {
+            std::unique_lock<std::mutex> lk(mu_);
+            const bool exited =
+                done_cv_.wait_for(lk, exit_timeout, [&] { return worker_exited_; });
+            lk.unlock();
+            if (!exited) {
+                to_join.detach();
+                return;
+            }
+        }
+        to_join.join();
     }
 
     ModulePtr Acquire(const Key &key, const Payload &payload, bool block) {
@@ -691,6 +714,18 @@ private:
     }
 
     void WorkerLoop() {
+        try {
+            WorkerLoopBody();
+        } catch (...) {
+            // Preserve noexcept-safe thread exit on unexpected host exceptions.
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        worker_active_ = false;
+        worker_exited_ = true;
+        done_cv_.notify_all();
+    }
+
+    void WorkerLoopBody() {
         for (;;) {
             std::shared_ptr<Job> job;
             {
@@ -708,7 +743,6 @@ private:
             ModulePtr discard_mod;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                worker_active_ = false;
                 if (stop_) {
                     if (job->entry->state == EntryState::Pending) {
                         job->entry->state = EntryState::Aborted;
@@ -717,6 +751,7 @@ private:
                     done_cv_.notify_all();
                     return;
                 }
+                worker_active_ = false;
                 if (job->generation != generation_) {
                     if (job->entry->state == EntryState::Pending) {
                         job->entry->state = EntryState::Aborted;
@@ -761,6 +796,7 @@ private:
     bool stop_ = false;
     bool worker_started_ = false;
     bool worker_active_ = false;
+    bool worker_exited_ = false;
     std::thread worker_;
 };
 

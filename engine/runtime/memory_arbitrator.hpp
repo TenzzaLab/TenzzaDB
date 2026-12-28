@@ -70,6 +70,7 @@ private:
     };
 
     RuntimeEnvConfig ReadEnvConfig() const noexcept;
+    uint64_t SampleExternalVramOutsideLock(uint64_t store_live, uint64_t scratch_live) const;
     workspace::DynamicPoolLimits ComputeLimitsOutsideLock(const RuntimeEnvConfig &env) const;
     int32_t FreeImmediate(uint64_t query_id, void *d_ptr, uint64_t *standalone_freed_out = nullptr);
     uint64_t TrimIdleByBytesNoDrain(uint64_t target_free_bytes);
@@ -87,6 +88,8 @@ private:
     int32_t device_id_ = 0;
     hw::GpuDeviceProfile profile_{};
     uint64_t baseline_external_vram_bytes_ = 0ULL;
+    mutable std::atomic<uint64_t> cached_external_vram_bytes_{0ULL};
+    mutable std::atomic<int64_t> cached_external_vram_ms_{0LL};
     HostSpillManager &spill_manager_;
 
     mutable std::mutex mu_;

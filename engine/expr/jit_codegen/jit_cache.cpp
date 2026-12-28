@@ -43,7 +43,7 @@ public:
     ModuleCache() : worker_(&ModuleCache::Run, this) {}
 
     ~ModuleCache() {
-        StopWorkerForExit();
+        StopWorkerForExit(/*bounded_for_process_exit=*/false);
         completed_.Clear();
     }
 
@@ -51,17 +51,42 @@ public:
     // `_dl_fini()` destroys `libnvrtc.so` / `libhiprtc.so` static LLVM/NVVM globals.
     // Intentionally skips `completed_.Clear()` / driver module unload to avoid
     // racing with CUDA/HIP driver teardown during `__cxa_finalize`.
-    void StopWorkerForExit() {
+    // When `bounded_for_process_exit` is true (atexit on the immortal singleton),
+    // bounds the wait to `exit_timeout` (default 1500 ms) and detaches if the
+    // worker is trapped inside external RTC/driver teardown during LIFO atexit.
+    void StopWorkerForExit(
+        bool bounded_for_process_exit = false,
+        std::chrono::milliseconds exit_timeout = std::chrono::milliseconds(1500)) {
         stopping_.store(true, std::memory_order_release);
+        std::thread to_join;
         {
             std::lock_guard lock(mutex_);
             stop_ = true;
             CancelPending();
+            if (worker_.joinable()) {
+                to_join = std::move(worker_);
+            }
         }
-        work_.notify_one();
-        if (worker_.joinable()) {
-            worker_.join();
+        work_.notify_all();
+        published_.notify_all();
+        if (!to_join.joinable()) {
+            if (!bounded_for_process_exit) {
+                std::unique_lock lock(mutex_);
+                published_.wait(lock, [&] { return worker_exited_; });
+            }
+            return;
         }
+        if (bounded_for_process_exit) {
+            std::unique_lock lock(mutex_);
+            const bool exited =
+                published_.wait_for(lock, exit_timeout, [&] { return worker_exited_; });
+            lock.unlock();
+            if (!exited) {
+                to_join.detach();
+                return;
+            }
+        }
+        to_join.join();
     }
 
     int Lookup(const StructuralJitProgram &program, int device, const std::string &arch,
@@ -163,6 +188,17 @@ private:
     }
 
     void Run() {
+        try {
+            RunBody();
+        } catch (...) {
+            // Preserve noexcept-safe thread exit on unexpected host exceptions.
+        }
+        std::lock_guard lock(mutex_);
+        worker_exited_ = true;
+        published_.notify_all();
+    }
+
+    void RunBody() {
         for (;;) {
             std::shared_ptr<Job> job;
             {
@@ -212,6 +248,7 @@ private:
     TenzzaExprJitStats stats_{};
     std::atomic<bool> stopping_{false};
     bool stop_ = false;
+    bool worker_exited_ = false;
     std::thread worker_;
 };
 
@@ -220,7 +257,7 @@ std::atomic<ModuleCache *> g_cache_ptr{nullptr};
 
 void StopModuleCacheWorkerAtExit() {
     if (auto *inst = g_cache_ptr.load(std::memory_order_acquire)) {
-        inst->StopWorkerForExit();
+        inst->StopWorkerForExit(/*bounded_for_process_exit=*/true);
     }
 }
 

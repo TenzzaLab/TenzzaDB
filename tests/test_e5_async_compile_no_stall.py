@@ -57,7 +57,7 @@ _REQUIRES_GPU = pytest.mark.skipif(
     reason="E5 async JIT GPU tests require a built native engine and GPU device",
 )
 
-N_ROWS = 12_000
+N_ROWS = 40_000
 
 
 def _build_test_db(db_path: Path) -> None:
@@ -84,10 +84,14 @@ def _build_test_db(db_path: Path) -> None:
 
 def _make_queries(lo_a: int, hi_b: int, mod_k: int) -> dict[str, str]:
     return {
+        # Plain ORDER BY without LIMIT avoids ExecuteFusedExprSortTopN interception and uses
+        # non-throwing fixed-width predicates on >= 32,768 rows so StoreScanFixedBits routes
+        # directly through EvalFixedPredsDirectToBitmaskOnGpu -> TryRunE5BitmaskFilter (e5filt_*).
         "e5_filter_proj": (
             f"SELECT id, a, b FROM async_e5_t "
-            f"WHERE a > {lo_a} AND b < {hi_b} AND ((a + b + c) % {mod_k}) <> 0 "
-            f"ORDER BY id LIMIT 64"
+            f"WHERE a > {lo_a} AND b < {hi_b} AND (c >= {mod_k} OR a >= {lo_a + 30}) "
+            f"AND g1 = {mod_k} AND g2 = {(mod_k + 2) % 11} "
+            f"ORDER BY id"
         ),
         "e5_ungrouped_agg": (
             f"SELECT COUNT(*) AS cnt, SUM(val) AS sv, "
@@ -169,13 +173,13 @@ def _run_isolated_python(
 _TEARDOWN_DISTINCT_QUERIES: tuple[str, ...] = (
     (
         "SELECT id, a, b FROM async_e5_t "
-        "WHERE a > 5 AND b < 85 AND ((a + b) % 5) <> 0 "
-        "ORDER BY id LIMIT 16"
+        "WHERE a > 5 AND b < 85 AND (c >= 4 OR b <= 60) AND g1 = 3 AND g2 = 2 "
+        "ORDER BY id"
     ),
     (
         "SELECT id, a, c FROM async_e5_t "
-        "WHERE a >= 10 AND (b < 70 OR c > 10) AND val IS NOT NULL "
-        "ORDER BY id LIMIT 16"
+        "WHERE a >= 10 AND (b < 70 OR c > 10) AND val IS NOT NULL AND g1 = 4 AND g2 = 5 "
+        "ORDER BY id"
     ),
     (
         "SELECT COUNT(*), SUM(val), SUM(a * 3 + b * 5) "
@@ -203,8 +207,9 @@ def test_e5_async_queries_duckdb_cpu_oracle_sanity(tmp_path: Path) -> None:
     r1 = _run_cpu_oracle(db_path, q1)
     r2 = _run_cpu_oracle(db_path, q2)
 
-    assert len(r1["e5_filter_proj"]) == 64
-    assert len(r2["e5_filter_proj"]) == 64
+    assert len(r1["e5_filter_proj"]) > 0
+    assert len(r2["e5_filter_proj"]) > 0
+    assert r1["e5_filter_proj"] != r2["e5_filter_proj"]
     assert r1["e5_ungrouped_agg"][0][0] > 0
     assert r2["e5_ungrouped_agg"][0][0] > 0
     assert len(r1["e5_grouped_agg"]) == 35
