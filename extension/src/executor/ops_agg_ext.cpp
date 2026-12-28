@@ -626,6 +626,19 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
         } else if (!has_interval_gk) { orig_keys.clear(); }
         items.clear(); items.reserve(synth ? 1u : na);
         if (synth) { items.push_back(PreparedExtAggItem()); return; }
+        if (na >= 2u && input.row_count > 0ULL) {
+            auto preflat = [](const DeviceColumn &c) { return (c.IsIndexedStoreRef() && !c.CanUseIndexedFlexStr()) || (c.IsDirectStoreRef() && c.dtype == TENZZA_DTYPE_I128); };
+            const size_t ic = input.columns.size(); std::vector<uint32_t> refs(ic, 0u);
+            if (std::any_of(input.columns.begin(), input.columns.end(), preflat)) {
+                for (size_t a = 0u; a < na; ++a) if (node.expressions[a] && node.expressions[a]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+                    const auto &ba = node.expressions[a]->Cast<BoundAggregateExpression>(); std::vector<uint8_t> nd(ic, 0u);
+                    for (size_t ch = 0u; ch < ba.children.size(); ++ch) if (ba.children[ch]) fused_stage_op::CollectExprColRefs(input, *ba.children[ch], nd, nullptr);
+                    if (ba.filter) fused_stage_op::CollectExprColRefs(input, *ba.filter, nd, nullptr);
+                    for (size_t c = 0u; c < ic; ++c) refs[c] += nd[c] ? 1u : 0u;
+                }
+                for (size_t c = 0u; c < ic; ++c) if (refs[c] >= 2u && preflat(input.columns[c])) EnsureFlatOnGpu(input.columns[c], state.device_id);
+            }
+        }
         for (size_t a = 0u; a < na; ++a) {
             if (node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) throw InternalException("Non-aggregate expression inside AGGREGATE node");
             const auto &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
@@ -753,20 +766,29 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
         RunExtendedAggBatchWithRetry(state, work, kspecs, full, ndv_hint, !need_rep_keys, rk, ra, res, need_rep_keys ? &reps : nullptr, shared_a4);
         og = res.out_num_groups;
     } else {
-        std::vector<TenzzaSortKeySpec> akeys;
-        const TenzzaSortPlanDesc aplan = agg_sink_detail::BuildAscAlignSortPlan(kspecs.size(), akeys);
+        std::vector<TenzzaSortKeySpec> akeys; const TenzzaSortPlanDesc aplan = agg_sink_detail::BuildAscAlignSortPlan(kspecs.size(), akeys);
         ra.reserve(full.aggs.size());
+        DeviceTable gid_work; std::vector<TenzzaAggKeySpec> gid_kspecs; DeviceColumn gid_arange; bool use_gid = false;
         for (size_t off = 0u; off < full.aggs.size(); off += TENZZA_AGG_MAX_AGGS) {
             const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS), full.aggs.size());
             bool bext = false;
             for (size_t idx = off; idx < end; ++idx)
                 bext = bext || (idx < items.size() && items[idx].is_extended_op) || full.aggs[idx].agg_op >= TENZZA_AGG_OP_ARG_MIN;
+            const bool tail_gid = (off > 0u && use_gid);
             std::vector<DeviceColumn> sk, sa; TenzzaAggResultDesc sres{};
-            RunExtendedAggBatchWithRetry(state, work, kspecs, full.Slice(off, end, bext), (nk == 0u) ? 0ULL : ((off == 0u) ? ndv_hint : og),
-                                         true, sk, sa, sres, (need_rep_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4);
+            RunExtendedAggBatchWithRetry(state, tail_gid ? gid_work : work, tail_gid ? gid_kspecs : kspecs, full.Slice(off, end, bext),
+                                         (nk == 0u) ? 0ULL : ((off == 0u) ? ndv_hint : og), (nk > 0u) && !(off > 0u && og == 1ULL),
+                                         sk, sa, sres, (need_rep_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4);
             if (nk == 0u) { og = sres.out_num_groups; for (auto &c : sa) ra.push_back(std::move(c)); continue; }
-            if (off == 0u) og = sres.out_num_groups; else if (sres.out_num_groups != og) throw InternalException("Multi-batch extended grouped agg group count mismatch");
-            if (og == 0ULL) break;
+            if (off == 0u) {
+                og = sres.out_num_groups; if (og == 0ULL) break;
+                use_gid = agg_sink_detail::PrepareDenseGidFollowupTable(state, work, kspecs, sk, og, full.aggs, &full.exts, end, gid_work, gid_kspecs);
+                if (use_gid || og == 1ULL) { if (!need_rep_keys) rk = std::move(sk); for (auto &c : sa) ra.push_back(std::move(c)); continue; }
+            } else {
+                if (sres.out_num_groups != og) throw InternalException("Multi-batch extended grouped agg group count mismatch");
+                if (og == 1ULL) { for (auto &c : sa) ra.push_back(std::move(c)); continue; }
+                if (use_gid) { agg_sink_detail::AlignAndAppendDenseGidBatch(state, sk[0], og, gid_arange, sa, ra); continue; }
+            }
             DeviceTable kt; kt.row_count = og; kt.device_id = state.device_id; kt.columns = std::move(sk);
             std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = kt.BuildTableDesc(kv);
             DeviceBuffer d_perm(og * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
@@ -801,6 +823,100 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
 }
 
 } // namespace
+
+namespace agg_sink_detail {
+
+bool PrepareDenseGidFollowupTable(ExecRuntimeState &state, const DeviceTable &work_table, const std::vector<TenzzaAggKeySpec> &key_specs,
+                                  const std::vector<DeviceColumn> &batch0_keys, uint64_t num_groups, const std::vector<TenzzaAggSpec> &all_aggs,
+                                  const std::vector<TenzzaAggExtSpec> *all_exts_opt, size_t tail_off, DeviceTable &gid_work_out,
+                                  std::vector<TenzzaAggKeySpec> &gid_kspecs_out) {
+    const uint64_t rows = work_table.row_count, max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    const size_t K = key_specs.size(), ncols = work_table.columns.size();
+    if (!K || K > TENZZA_JOIN_MAX_KEYS || !rows || !num_groups || rows > max_i32 || num_groups > max_i32) return false;
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const bool hr_known = IsHeadroomKnown(hr), is_t1 = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base);
+    DeviceColumn gid_col;
+    if (num_groups == 1ULL) {
+        if (hr_known && rows > 65536ULL && SaturatingMulU64(rows, 4ULL) > hr / 2ULL) return false;
+        gid_col = MakeConstantColumnOnGpu(Value::UINTEGER(0u), LogicalType::UINTEGER, rows, state.device_id);
+        gid_col.has_nulls = false; gid_col.valid_bits.Reset();
+    } else {
+        const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi(); const PrimitivesApiTable &papi = GetPrimitivesApi();
+        if (batch0_keys.size() != K || !api.HasHashJoin() || !papi.histogram_scatter) return false;
+        const bool has_fm = work_table.has_filter_bitmask && !work_table.filter_bitmask.Empty();
+        uint64_t exp_m = (has_fm && work_table.has_filter_surviving_count && work_table.filter_surviving_count <= rows) ? work_table.filter_surviving_count : rows;
+        if (has_fm && !(work_table.has_filter_surviving_count && work_table.filter_surviving_count <= rows) &&
+            !ops_detail::CountBitmaskSetBitsOnGpu(state, work_table.filter_bitmask, rows, exp_m)) return false;
+        const uint64_t est_b = SaturatingAddU64(SaturatingAddU64(SaturatingMulU64(rows, 4ULL), SaturatingMulU64(exp_m, 8ULL)),
+                                                SaturatingMulU64(num_groups, is_t1 ? 68ULL : 48ULL));
+        if (exp_m < num_groups || exp_m > rows || (hr_known && rows > 65536ULL && est_b > hr / 2ULL)) return false;
+        auto norm_key = [&](const DeviceColumn &src) -> DeviceColumn {
+            DeviceColumn c = ShareColumn(src);
+            if (c.IsNativeNested()) return EncodeNativeNestedSortKeyOnGpu(c, state.device_id);
+            if ((c.IsIndexedStoreRef() && !c.CanUseIndexedFlexStr()) || (c.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && (c.dtype == TENZZA_DTYPE_I128 || (c.ref_table_rows && c.ref_table_rows != c.row_count)))) EnsureFlatOnGpu(c, state.device_id);
+            return c;
+        };
+        std::vector<DeviceColumn> bcols, pcols; std::vector<TenzzaColumnView> bv, pv; std::vector<TenzzaJoinKeySpec> jk(K);
+        bcols.reserve(K); pcols.reserve(K); bv.reserve(K); pv.reserve(K);
+        for (size_t k = 0u; k < K; ++k) {
+            if (key_specs[k].is_expr || key_specs[k].collation_is_non_binary || key_specs[k].col_idx >= ncols) return false;
+            DeviceColumn pk = norm_key(work_table.columns[key_specs[k].col_idx]), bk = norm_key(batch0_keys[k]);
+            if (pk.row_count != rows || bk.row_count != num_groups || pk.dtype != bk.dtype || pk.dtype < TENZZA_DTYPE_I8 || pk.dtype > TENZZA_DTYPE_I128) return false;
+            bv.push_back(bk.MakeViewAllowIndexed()); pv.push_back(pk.MakeViewAllowIndexed()); bcols.push_back(std::move(bk)); pcols.push_back(std::move(pk));
+            jk[k] = TenzzaJoinKeySpec{}; jk[k].build_col_idx = jk[k].probe_col_idx = static_cast<uint32_t>(k); jk[k].is_not_distinct_from = 1u; jk[k].cmp_op = TENZZA_JOIN_CMP_EQ;
+        }
+        TenzzaTableDesc bd{}, pd{}; bd.num_cols = pd.num_cols = static_cast<uint32_t>(K); bd.row_count = num_groups; bd.cols = bv.data(); pd.row_count = rows; pd.cols = pv.data();
+        TenzzaJoinPlanDesc jp{}; jp.join_kind = TENZZA_JOIN_INNER; jp.num_keys = static_cast<uint32_t>(K); jp.max_output_pairs = exp_m; jp.keys = jk.data();
+        jp.variant_hint = is_t1 ? TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE : TENZZA_JOIN_VARIANT_AUTO;
+        jp.is_not_distinct_from_mask = (K < 32u) ? ((1u << K) - 1u) : 0xFFFFFFFFu;
+        if (hr_known) jp.vram_budget_bytes = hr / 2ULL;
+        if (has_fm) jp.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK;
+        DeviceBuffer dp(exp_m * sizeof(int32_t), state.device_id), db(exp_m * sizeof(int32_t), state.device_id);
+        TenzzaJoinResultDesc jr{}; jr.capacity_pairs = exp_m; jr.d_probe_row_ids_out = dp.As<int32_t>(); jr.d_build_row_ids_out = db.As<int32_t>();
+        if (has_fm) jr.d_mark_valid_bits_out = const_cast<uint64_t *>(work_table.filter_bitmask.As<uint64_t>());
+        const int32_t jrc = api.join_core_eval(&bd, &pd, &jp, &jr, state.device_id);
+        if (jrc == TENZZA_ERR_CANCELLED) throw InterruptException();
+        if (jrc != TENZZA_JOIN_OK || jr.out_match_count != exp_m) return false;
+        state.RecordKernelLaunch(1ULL);
+        gid_col = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, rows, 0ULL, false, state.device_id);
+        TenzzaColumnView wv{}, dv = gid_col.MakeMutableView(); wv.d_data = db.Data(); wv.row_count = exp_m; wv.dtype = TENZZA_DTYPE_U32; wv.storage_kind = TENZZA_STORAGE_FLAT;
+        if (papi.histogram_scatter(dp.As<uint32_t>(), &wv, exp_m, static_cast<uint32_t>(rows), &dv, state.device_id) != TENZZA_PRIM_OK) return false;
+        state.RecordKernelLaunch(1ULL); gid_col.row_count = rows; gid_col.has_nulls = false;
+    }
+    std::vector<uint8_t> used(ncols, 0u);
+    for (size_t a = tail_off; a < all_aggs.size(); ++a) {
+        if (all_aggs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR && all_aggs[a].value_col_idx < ncols) used[all_aggs[a].value_col_idx] = 1u;
+        if (all_exts_opt && a < all_exts_opt->size() && (*all_exts_opt)[a].order_col_idx < ncols) used[(*all_exts_opt)[a].order_col_idx] = 1u;
+    }
+    gid_work_out = ShareTable(work_table);
+    for (size_t c = 0u; c < ncols; ++c) if (!used[c]) gid_work_out.columns[c] = ShareColumn(gid_col);
+    TenzzaAggKeySpec gks{}; gks.col_idx = static_cast<uint32_t>(gid_work_out.columns.size());
+    gid_work_out.columns.push_back(std::move(gid_col)); gid_kspecs_out.assign(1u, gks);
+    return true;
+}
+
+void AlignAndAppendDenseGidBatch(ExecRuntimeState &state, const DeviceColumn &batch_gid_key, uint64_t num_groups,
+                                 DeviceColumn &arange_cache, std::vector<DeviceColumn> &batch_aggs, std::vector<DeviceColumn> &out_aggs) {
+    DeviceBuffer d_perm(num_groups * sizeof(int32_t), state.device_id); bool have_perm = false; const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (papi.histogram_scatter && num_groups && num_groups <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+        batch_gid_key.IsFlat() && batch_gid_key.dtype == TENZZA_DTYPE_U32 && !batch_gid_key.has_nulls && batch_gid_key.row_count == num_groups) {
+        if (arange_cache.row_count != num_groups || arange_cache.dtype != TENZZA_DTYPE_I32) arange_cache = MakeArangeI32(state, num_groups);
+        TenzzaColumnView dst_v{}; dst_v.d_data = d_perm.Data(); dst_v.row_count = num_groups; dst_v.dtype = TENZZA_DTYPE_I32; dst_v.storage_kind = TENZZA_STORAGE_FLAT;
+        const TenzzaColumnView wv = arange_cache.MakeView();
+        have_perm = (papi.histogram_scatter(batch_gid_key.data.As<uint32_t>(), &wv, num_groups, static_cast<uint32_t>(num_groups), &dst_v, state.device_id) == TENZZA_PRIM_OK);
+    }
+    if (!have_perm) {
+        std::vector<TenzzaSortKeySpec> gkeys; const TenzzaSortPlanDesc gplan = BuildAscAlignSortPlan(1u, gkeys);
+        DeviceTable gt; gt.row_count = num_groups; gt.device_id = state.device_id; gt.columns.push_back(ShareColumn(batch_gid_key));
+        std::vector<TenzzaColumnView> gv; const TenzzaTableDesc gd = gt.BuildTableDesc(gv); uint64_t sn = 0ULL;
+        DispatchSortMultiKey(gd, gplan, d_perm.As<uint32_t>(), &sn, state.device_id);
+        if (sn != num_groups) throw InternalException("Multi-batch dense group-ID alignment failed");
+    }
+    state.RecordKernelLaunch(1ULL);
+    for (size_t i = 0u; i < batch_aggs.size(); ++i) out_aggs.push_back(GatherColumn(batch_aggs[i], d_perm.As<int32_t>(), num_groups, false, state.device_id));
+}
+
+} // namespace agg_sink_detail
 
 DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state, std::vector<DeviceTable> &tables,
                                     const vector<LogicalType> &output_types, const vector<ColumnBinding> &output_bindings) {

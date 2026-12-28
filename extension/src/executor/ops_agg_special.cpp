@@ -5,6 +5,7 @@
 // Strict -std=c++11; ZERO SC-08 violations (canonical function naming via CanonicalFuncName).
 
 #include "executor/ops_internal.hpp"
+#include "executor/ops_agg_ext.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -727,6 +728,7 @@ void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_tabl
 
     out_agg_cols.reserve(agg_specs.size());
     uint64_t expected_g = 0ULL;
+    DeviceTable gid_work; std::vector<TenzzaAggKeySpec> gid_kspecs; DeviceColumn gid_arange; bool use_gid = false;
     for (size_t off = 0u; off < agg_specs.size(); off += TENZZA_AGG_MAX_AGGS) {
         CheckQueryCancelled(state.exec_ctx.client);
         const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS), agg_specs.size());
@@ -734,61 +736,51 @@ void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_tabl
         std::vector<LogicalType> st(out_agg_types.begin() + off, out_agg_types.begin() + end);
         std::vector<TenzzaDType> sd(out_agg_dtypes.begin() + off, out_agg_dtypes.begin() + end);
         std::vector<uint64_t> sv(out_agg_vcaps.begin() + off, out_agg_vcaps.begin() + end);
-        const bool need_rep0 = (d_rep_out != nullptr && off == 0u && num_keys > 0u);
-        DeviceBuffer srep;
-        std::vector<DeviceColumn> skc, sac;
-        TenzzaAggResultDesc sdesc;
-        RunGroupedAggWithRetry(state, work_table, key_specs, ss, st, sd, sv, variant_hint, !need_rep0,
-                               &bopts, srep, skc, sac, sdesc, nullptr, nullptr, nullptr, vt_ptr);
+        const bool need_rep0 = (d_rep_out != nullptr && off == 0u && num_keys > 0u), tail_gid = (off > 0u && use_gid);
+        DeviceBuffer srep; std::vector<DeviceColumn> skc, sac; TenzzaAggResultDesc sdesc;
+        RunGroupedAggWithRetry(state, tail_gid ? gid_work : work_table, tail_gid ? gid_kspecs : key_specs, ss, st, sd, sv,
+                               variant_hint, !need_rep0 && !(off > 0u && expected_g <= 1ULL), &bopts, srep, skc, sac, sdesc,
+                               nullptr, nullptr, nullptr, vt_ptr);
         if (vt_ptr && *vt_ptr) return;
-        if (num_keys == 0u) {
-            res_desc = sdesc;
-            for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
-            continue;
-        }
+        if (num_keys == 0u) { res_desc = sdesc; for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i])); continue; }
         if (off == 0u) {
-            expected_g = sdesc.out_num_groups;
-            res_desc = sdesc;
-            bopts.estimated_ndv = std::max<uint64_t>(1ULL, expected_g);
-        } else if (sdesc.out_num_groups != expected_g) {
-            throw InternalException("Multi-batch grouped agg group count mismatch");
+            expected_g = sdesc.out_num_groups; res_desc = sdesc; bopts.estimated_ndv = std::max<uint64_t>(1ULL, expected_g);
+            if (expected_g == 0ULL && std::none_of(out_agg_types.begin() + end, out_agg_types.end(), [](const LogicalType &t) { return t.IsNested(); })) {
+                if (need_rep0) *d_rep_out = std::move(srep); else out_key_cols = std::move(skc);
+                for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
+                for (size_t i = end; i < agg_specs.size(); ++i) out_agg_cols.push_back(AllocateDeviceColumn(out_agg_types[i], out_agg_dtypes[i], 0ULL, 0ULL, true, state.device_id));
+                break;
+            }
+            if (expected_g >= 1ULL) {
+                std::vector<DeviceColumn> b0k;
+                if (need_rep0 && expected_g > 1ULL) { b0k.reserve(num_keys); for (size_t k = 0u; k < num_keys; ++k) b0k.push_back(GatherColumn(work_table.columns[key_specs[k].col_idx], srep.As<int32_t>(), expected_g, false, state.device_id)); }
+                use_gid = PrepareDenseGidFollowupTable(state, work_table, key_specs, (need_rep0 && expected_g > 1ULL) ? b0k : skc, expected_g, agg_specs, nullptr, end, gid_work, gid_kspecs);
+                if (use_gid) { if (need_rep0) *d_rep_out = std::move(srep); else out_key_cols = std::move(skc); for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i])); continue; }
+            }
+        } else {
+            if (sdesc.out_num_groups != expected_g) throw InternalException("Multi-batch grouped agg group count mismatch");
+            if (use_gid && expected_g > 1ULL) { AlignAndAppendDenseGidBatch(state, skc[0], expected_g, gid_arange, sac, out_agg_cols); continue; }
         }
         if (expected_g <= 1ULL) {
-            if (off == 0u) {
-                if (need_rep0) *d_rep_out = std::move(srep);
-                else out_key_cols = std::move(skc);
-            }
+            if (off == 0u) { if (need_rep0) *d_rep_out = std::move(srep); else out_key_cols = std::move(skc); }
             for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
             continue;
         }
-        DeviceTable skt;
-        skt.row_count = expected_g;
-        skt.device_id = state.device_id;
-        for (size_t k = 0u; k < num_keys; ++k) {
-            skt.columns.push_back(need_rep0
-                ? GatherColumn(work_table.columns[key_specs[k].col_idx], srep.As<int32_t>(), expected_g, false, state.device_id)
-                : ShareColumn(skc[k]));
-        }
-        std::vector<TenzzaColumnView> skv;
-        const TenzzaTableDesc skd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, skv);
-        DeviceBuffer doids(expected_g * sizeof(uint32_t), state.device_id);
-        uint64_t scnt = 0ULL;
-        DispatchSortMultiKey(skd, aplan, doids.As<uint32_t>(), &scnt, state.device_id);
-        state.RecordKernelLaunch(1ULL);
+        DeviceTable skt; skt.row_count = expected_g; skt.device_id = state.device_id;
+        for (size_t k = 0u; k < num_keys; ++k)
+            skt.columns.push_back(need_rep0 ? GatherColumn(work_table.columns[key_specs[k].col_idx], srep.As<int32_t>(), expected_g, false, state.device_id) : ShareColumn(skc[k]));
+        std::vector<TenzzaColumnView> skv; const TenzzaTableDesc skd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, skv);
+        DeviceBuffer doids(expected_g * sizeof(uint32_t), state.device_id); uint64_t scnt = 0ULL;
+        DispatchSortMultiKey(skd, aplan, doids.As<uint32_t>(), &scnt, state.device_id); state.RecordKernelLaunch(1ULL);
         if (scnt != expected_g) throw InternalException("Multi-batch grouped agg key alignment failed");
-        if (off == 0u) {
-            if (need_rep0) {
-                DeviceColumn ids = gpu_micro::WrapI32Buf(std::move(srep), expected_g, state.device_id);
-                ids.dtype = TENZZA_DTYPE_U32; ids.logical_type = LogicalType::UINTEGER;
-                *d_rep_out = std::move(GatherColumn(ids, doids.As<int32_t>(), expected_g, false, state.device_id).data);
-            } else {
-                for (size_t k = 0u; k < num_keys; ++k)
-                    out_key_cols.push_back(GatherColumn(skc[k], doids.As<int32_t>(), expected_g, false, state.device_id));
-            }
+        if (off == 0u && need_rep0) {
+            DeviceColumn ids = gpu_micro::WrapI32Buf(std::move(srep), expected_g, state.device_id);
+            ids.dtype = TENZZA_DTYPE_U32; ids.logical_type = LogicalType::UINTEGER;
+            *d_rep_out = std::move(GatherColumn(ids, doids.As<int32_t>(), expected_g, false, state.device_id).data);
+        } else if (off == 0u) {
+            for (size_t k = 0u; k < num_keys; ++k) out_key_cols.push_back(GatherColumn(skc[k], doids.As<int32_t>(), expected_g, false, state.device_id));
         }
-        for (size_t i = 0u; i < sac.size(); ++i) {
-            out_agg_cols.push_back(GatherColumn(sac[i], doids.As<int32_t>(), expected_g, false, state.device_id));
-        }
+        for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(GatherColumn(sac[i], doids.As<int32_t>(), expected_g, false, state.device_id));
     }
 }
 

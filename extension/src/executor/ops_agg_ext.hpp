@@ -8,6 +8,7 @@
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "tenzza_agg_api.h"
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/vector.hpp"
@@ -18,6 +19,17 @@
 
 namespace duckdb {
 namespace tenzza {
+
+namespace agg_sink_detail {
+bool PrepareDenseGidFollowupTable(ExecRuntimeState &state, const DeviceTable &work_table,
+                                  const std::vector<TenzzaAggKeySpec> &key_specs,
+                                  const std::vector<DeviceColumn> &batch0_keys, uint64_t num_groups,
+                                  const std::vector<TenzzaAggSpec> &all_aggs,
+                                  const std::vector<TenzzaAggExtSpec> *all_exts_opt, size_t tail_off,
+                                  DeviceTable &gid_work_out, std::vector<TenzzaAggKeySpec> &gid_kspecs_out);
+void AlignAndAppendDenseGidBatch(ExecRuntimeState &state, const DeviceColumn &batch_gid_key, uint64_t num_groups,
+                                 DeviceColumn &arange_cache, std::vector<DeviceColumn> &batch_aggs, std::vector<DeviceColumn> &out_aggs);
+} // namespace agg_sink_detail
 
 // Concatenates zero or more flat/ref GPU tables vertically on GPU VRAM without CPU round-trips.
 DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state,
