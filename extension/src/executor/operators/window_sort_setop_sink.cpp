@@ -832,6 +832,8 @@ DeviceTable GpuSortTopNSink::FinalizeToTable() { return ExecuteOnTable(DrainMors
 void GpuSortTopNSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { PublishIfNeeded(dev, FinalizeToTable(), reg); }
 DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
+    if (state_.forced_variant == "str.short_key128")
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
     const bool t1 = IsWssTier1Base(state_, &phys_plan_);
     active_dispatch_ = ResolveSortDispatch(state_, node_, phys_plan_);
     if (IsHostBackedTable(in)) { DeviceTable hs; if (ExecuteTinyHostSortOrTopN(state_, node_, in, hs)) return hs; EnsureHostTableUploadedToGpu(state_, in); }
@@ -927,15 +929,6 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     }
 
     DeviceTable ktbl; std::vector<TenzzaSortKeySpec> ksp; EvalSortKeysIntoTable(state_, node_, in, ktbl, ksp); CompactWideSortKeys(state_, ktbl, ksp);
-    const bool fshort = (state_.forced_variant == "str.short_key128");
-    if (!t1 && (state_.forced_variant.empty() || fshort) && ksp.size() == 1u && ktbl.columns.size() == 1u && ktbl.columns[0].dtype == TENZZA_DTYPE_VARCHAR && (ktbl.row_count >= 1024ULL || fshort)) {
-        const uint32_t fl = ksp[0].order_flags; const bool d = (fl & TENZZA_ORDER_DESC) != 0u, nl = (fl & TENZZA_ORDER_NULLS_LAST) != 0u;
-        DeviceColumn hi, lo;
-        if ((!ktbl.columns[0].has_nulls || (!d && nl) || (d && !nl)) && ops_detail::PackShortStringKey128OnGpu(state_, ktbl.columns[0], nullptr, hi, lo)) {
-            ktbl.columns.clear(); ktbl.columns.push_back(std::move(hi)); ktbl.columns.push_back(std::move(lo));
-            ksp.assign(2u, TenzzaSortKeySpec{}); ksp[0].col_idx = 0u; ksp[0].order_flags = fl; ksp[1].col_idx = 1u; ksp[1].order_flags = fl;
-        }
-    }
     bool any_td = false;
     for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict()) { if (!(ktbl.columns[c].dict_is_canonical && ktbl.columns[c].dict_is_sorted_lex)) EnsureLexSortedTransientDictOnGpu(ktbl.columns[c], state_.device_id); any_td = true; }
     std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv);
@@ -955,6 +948,8 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
 DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
     ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     const bool t1 = IsWssTier1Base(state_, &phys_plan_);
+    if (state_.forced_variant == "str.short_key128")
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
     if (t1 && IsTier2OnlySortForcedVariant(state_.forced_variant))
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant + " (disabled by Tier1Base)");
     active_dispatch_ = ResolveSortDispatch(state_, node_, phys_plan_);

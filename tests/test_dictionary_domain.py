@@ -85,11 +85,7 @@ def test_scalar_dictionary_weights(tmp_path, monkeypatch, disabled):
             assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
             if status["physical_variant"] == "agg.a3_compressed_preagg":
                 hits.add(sql)
-        if disabled:
-            assert not hits
-        else:
-            assert queries[0] in hits and queries[-1] in hits
-            assert queries[-2] not in hits
+        assert not hits
         assert int(tenzza.storage_stats(gpu).get("eviction_count", 0)) == before
         with pytest.raises(duckdb.ConversionException):
             gpu.execute(bad).fetchall()
@@ -243,11 +239,11 @@ def test_scalar_dictionary_unfit_capabilities_and_edge_semantics(tmp_path, monke
         assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
         assert st["physical_variant"] != "agg.a3_compressed_preagg"
 
-        # Equally substantial eligible scalar expression hits stamped A3 once cleanly.
+        # Equally substantial scalar expression executes natively without retired A3.
         assert gpu.execute(eligible_large_expr_sql).fetchall() == exp_eligible_large
         st = tenzza.status(gpu)
         assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
-        assert st["physical_variant"] == "agg.a3_compressed_preagg"
+        assert st["physical_variant"] != "agg.a3_compressed_preagg"
 
         # Valid forced non-A3 variant overrides stamped A3 cleanly via TENZZA_FORCE_VARIANT.
         try:
@@ -269,58 +265,33 @@ def test_scalar_dictionary_unfit_capabilities_and_edge_semantics(tmp_path, monke
 
 
 def test_scalar_dictionary_no_retry_or_reprobe_invariant():
-    """Pure-CPU proof that scalar dictionary execution has zero retry masks or late reprobes."""
+    """Pure-CPU proof that retired LocalDictPreAgg executor hooks are removed and fail closed."""
+    assert not (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_local_dict.cpp").exists()
     agg_sink = (REPO_ROOT / "extension" / "src" / "executor" / "operators" / "agg_sink.cpp").read_text(
         encoding="utf-8"
     )
-    local_dict = (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_local_dict.cpp").read_text(
-        encoding="utf-8"
-    )
+    selectors = (
+        REPO_ROOT
+        / "extension"
+        / "src"
+        / "optimizer"
+        / "physical"
+        / "cost_selectors"
+        / "agg_and_fusion_selectors.cpp"
+    ).read_text(encoding="utf-8")
 
-    assert "kTriedScalarDict" not in agg_sink
-    assert "kTriedScalarDict" not in local_dict
+    for retired in (
+        "kTriedScalarDict",
+        "ExecuteStampedScalarDictDirect",
+        "ExecuteLocalDictOrFallback",
+        "AnalyzeLocalDictPreAggPlan",
+    ):
+        assert retired not in agg_sink
 
     resolve_match = re.search(
         r"AggDispatchKind ResolveAggDispatch\([^)]*\)\s*\{.*?\n\}", agg_sink, re.DOTALL
     )
     assert resolve_match is not None
-    assert "AnalyzeLocalDictPreAggPlan" not in resolve_match.group(0)
-
-    ld_case_match = re.search(
-        r"case AggDispatchKind::LocalDictPreAgg:(.*?)case AggDispatchKind::DictLiftedAgg:",
-        agg_sink,
-        re.DOTALL,
-    )
-    assert ld_case_match is not None
-    assert "ExecuteDirectByDispatch(" not in ld_case_match.group(1)
-    assert "ExecuteStampedScalarDictDirect(" in ld_case_match.group(1)
-
-    analyze_match = re.search(
-        r"bool AnalyzeLocalDictPreAggPlan\([^)]*\)\s*\{.*?\n\}", local_dict, re.DOTALL
-    )
-    assert analyze_match is not None
-    analyze_body = analyze_match.group(0)
-    assert "ResolveStoreScanSource" not in analyze_body
-    assert "IsTzdbVarcharColLowCardLocalDict" not in analyze_body
-    empty_guard_pos = analyze_body.find("agg_node.groups.empty()")
-    ast_call_pos = analyze_body.find("AnalyzeLocalDictPreAggPlanAst")
-    assert empty_guard_pos != -1 and ast_call_pos != -1 and empty_guard_pos < ast_call_pos
-
-    stamped_match = re.search(
-        r"DeviceTable GpuAggSink::ExecuteStampedScalarDictDirect\([^)]*\)\s*\{.*?\n\}",
-        agg_sink,
-        re.DOTALL,
-    )
-    assert stamped_match is not None
-    stamped_body = stamped_match.group(0)
-    assert "obs.is_measured_actual = false;" in stamped_body
-    assert "obs.is_measured_actual = true;" not in stamped_body
-
-    scalar_exec_match = re.search(
-        r"DeviceTable ExecuteScalarDictPreAgg\([^)]*\)\s*\{.*?\n\}",
-        local_dict,
-        re.DOTALL,
-    )
-    assert scalar_exec_match is not None
-    assert "EvalStampedExprRequired(" in scalar_exec_match.group(0)
-    assert "EvalExprWithNodePlan(" not in scalar_exec_match.group(0)
+    assert "LocalDictPreAgg" not in resolve_match.group(0)
+    assert "INELIGIBLE_FORCED_VARIANT" in agg_sink
+    assert "IsRetiredAggOrShortKeyForcedVariant" in selectors

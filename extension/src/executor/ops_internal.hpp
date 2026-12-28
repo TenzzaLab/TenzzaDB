@@ -356,39 +356,6 @@ struct SingleVarcharS1FilterInfo {
 
 #endif // TENZZA_PACKED_VARCHAR_130
 
-enum LocalDictAggKind {
-    LD_AGG_COUNT_STAR = 0,
-    LD_AGG_COUNT = 1,
-    LD_AGG_COUNT_DISTINCT = 2,
-    LD_AGG_SUM_I128 = 3,
-    LD_AGG_SUM_F64 = 4,
-    LD_AGG_AVG = 5,
-    LD_AGG_MIN = 6,
-    LD_AGG_MAX = 7,
-};
-
-struct LocalDictPreAggPlan {
-    const ExecNode *base_child;
-    const ExecNode *below_filter;              // Optional single-col FILTER below below_projs
-    std::vector<const ExecNode *> below_projs; // [0] = closest to AGGREGATE
-    std::vector<std::vector<size_t>> needed_proj_slots;
-    size_t target_base_col_idx;
-    bool synthetic_count;
-    bool has_computed_expr;
-    size_t total_rewritten_aggs;
-    std::vector<LocalDictAggKind> agg_kinds;
-    std::vector<LogicalType> agg_return_types;
-    std::vector<TenzzaDType> agg_minmax_dtypes;
-
-    LocalDictPreAggPlan()
-        : base_child(nullptr),
-          below_filter(nullptr),
-          target_base_col_idx(0u),
-          synthetic_count(false),
-          has_computed_expr(false),
-          total_rewritten_aggs(0u) {}
-};
-
 inline bool IsBareColumnOrBoundRef(const Expression &expr) {
     const ExpressionClass cls = expr.GetExpressionClass();
     return cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF;
@@ -408,8 +375,6 @@ bool ExtractVarcharLenAggInput(const Expression &expr, const vector<ColumnBindin
                                const std::vector<LogicalType> &in_types, uint32_t &src_col_idx_out, uint8_t &val_transform_out);
 bool CountBoolTrueOnGpu(ExecRuntimeState &state, const DeviceColumn &bool_col, uint64_t &count_out);
 bool CountBitmaskSetBitsOnGpu(ExecRuntimeState &state, const DeviceBuffer &bitmask, uint64_t row_count, uint64_t &count_out);
-bool RunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggKeySpec> &ks, const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc, const std::vector<TenzzaBitmaskDistinctHint> &hints, const GroupedAggExecOptions &opts, DeviceBuffer &d_rep_out, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac, TenzzaAggResultDesc &fres);
-bool PackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &sc, const uint64_t *fb_opt, DeviceColumn &hi_out, DeviceColumn &lo_out);
 
 DeviceBuffer PackAndIntersectBoolWithBitmaskOnGpu(ExecRuntimeState &state,
                                                      const DeviceColumn &bool_col,
@@ -529,15 +494,6 @@ bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &no
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
                              uint64_t input_row_count, uint64_t opt_card_hint);
-
-bool IsPureDeterministicLocalDictExpr(const Expression &expr);
-
-DeviceColumn BuildLocalDictWeightedProductI128OnGpu(ExecRuntimeState &state,
-                                                       const DeviceColumn &val_col,
-                                                       const DeviceColumn &weights_col);
-
-bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_node,
-                                LocalDictPreAggPlan &plan_out);
 
 void RecordEmptyGroupedAggVariant(ExecRuntimeState &state, const GroupedAggExecOptions *override_opts);
 bool LiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, uint32_t max_card, DeviceColumn &td_out);

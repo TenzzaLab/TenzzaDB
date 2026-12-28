@@ -764,59 +764,6 @@ DeviceTable ApplyProjectionOnTable(ExecRuntimeState &state, const ExecNode &pn, 
     return out;
 }
 
-bool RunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggKeySpec> &ks,
-                                      const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &oat,
-                                      const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc,
-                                      const std::vector<TenzzaBitmaskDistinctHint> &hints, const GroupedAggExecOptions &opts,
-                                      DeviceBuffer &d_rep_out, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac,
-                                      TenzzaAggResultDesc &fres) {
-    const auto &api = GetNativeAnalyticalApi();
-    if (agg_sink_detail::IsAggTier1Base(state) || hints.empty() || wtbl.columns.empty() || ks.size() > TENZZA_AGG_MAX_KEYS ||
-        as.empty() || as.size() > TENZZA_AGG_MAX_AGGS || !api.HasAggL2RadixBitmask()) return false;
-    std::vector<DeviceColumn> mh; std::vector<uint8_t> enc; std::vector<const DeviceColumn *> ec; std::vector<TenzzaColumnView> wv;
-    if (!agg_sink_detail::PrepareWorkTableViews(state, wtbl, as, nullptr, false, false, false, mh, enc, ec, wv)) return false;
-    TenzzaTableDesc wd{}; wd.num_cols = static_cast<uint32_t>(wv.size()); wd.row_count = wtbl.row_count; wd.cols = &wv[0];
-    TenzzaAggPlanDesc pl{}; pl.variant_hint = TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT;
-    pl.num_keys = static_cast<uint32_t>(ks.size()); pl.num_aggs = static_cast<uint32_t>(as.size());
-    pl.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
-    pl.d_global_filter_bitmask_or_null = wtbl.has_filter_bitmask ? wtbl.filter_bitmask.As<uint64_t>() : nullptr;
-    pl.keys = ks.empty() ? nullptr : &ks[0]; pl.aggs = &as[0];
-    const uint64_t eff_r = EffectiveTableRowsFast(wtbl), max_g = !pl.num_keys ? 1ULL : std::max<uint64_t>(1ULL, eff_r);
-    bool dr = false; uint64_t db = 0ULL;
-    uint64_t cap = agg_sink_detail::ComputeInitialAggGroupCap(state.device_id, eff_r, opts.estimated_ndv, false, 0ULL, false, true, false, ks, ks, enc, ec, oad, nullptr, nullptr, 64ULL, false, dr, db);
-    uint64_t vb = 1ULL; d_rep_out.Reset();
-    for (int att = 0; att < 16; ++att) {
-        pl.ndv_hint = (att > 0) ? cap : (opts.estimated_ndv ? std::min<uint64_t>(max_g, opts.estimated_ndv) : 0ULL);
-        std::vector<TenzzaColumnView> okv, oav; bool any_v = false; uint64_t mvc = 0ULL;
-        agg_sink_detail::AllocateAggOutputCols(state.device_id, cap, vb, true, ks, as, ec, oat, oad, oavc, nullptr, nullptr, nullptr, okc, okv, oac, oav, any_v, mvc);
-        fres = TenzzaAggResultDesc{}; fres.capacity_groups = cap; fres.out_key_cols = okv.empty() ? nullptr : &okv[0]; fres.out_agg_cols = &oav[0];
-        const int32_t rc = api.agg_l2_radix_bitmask_eval(&wd, &pl, &hints[0], static_cast<uint32_t>(hints.size()), &fres, state.device_id);
-        if (rc == TENZZA_AGG_ERR_UNSUPPORTED) { okc.clear(); oac.clear(); return false; }
-        if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) { if (!agg_sink_detail::HandleAggBufferTooSmall(fres.out_num_groups, max_g, any_v, mvc, false, cap, vb)) return false; continue; }
-        if (rc != TENZZA_AGG_OK) ThrowOnAggStatus(rc);
-        agg_sink_detail::FinalizeOutColsBasic(okc, okv, fres.out_num_groups, state.device_id);
-        agg_sink_detail::FinalizeOutColsBasic(oac, oav, fres.out_num_groups, state.device_id);
-        if (state.profiler) state.profiler->RecordNdvOnActiveNode(opts.estimated_ndv, fres.out_num_groups);
-        agg_sink_detail::RecordExecutedAggVariantCode(state, fres.executed_variant != TENZZA_AGG_VARIANT_AUTO ? fres.executed_variant : static_cast<int32_t>(TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT));
-        state.RecordKernelLaunch(1ULL); return true;
-    }
-    return false;
-}
-
-bool PackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &sc, const uint64_t *fb_opt,
-                                   DeviceColumn &hi_out, DeviceColumn &lo_out) {
-    if (agg_sink_detail::IsAggTier1Base(state) || sc.dtype != TENZZA_DTYPE_VARCHAR || !sc.row_count || sc.IsIndexedStoreRef() || sc.IsTransientDict()) return false;
-    const auto pack_fn = GetStringPackShortKey128Fn(); if (!pack_fn) return false;
-    CheckNonBinaryCollationInTypeOrThrow(sc.logical_type);
-    if (!fb_opt && !sc.IsStoreRef() && sc.byte_count > sc.row_count * 15ULL) return false;
-    DeviceColumn hi = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, sc.row_count, 0ULL, false, state.device_id);
-    DeviceColumn lo = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, sc.row_count, 0ULL, false, state.device_id);
-    const TenzzaColumnView sv = sc.MakeView(); uint8_t all_s = 0u;
-    if (pack_fn(&sv, fb_opt, hi.data.As<uint64_t>(), lo.data.As<uint64_t>(), &all_s, state.device_id) != TENZZA_OK || !all_s) return false;
-    hi.has_nulls = lo.has_nulls = false; state.RecordVariant("str.short_key128", "string_short_key128"); state.RecordKernelLaunch(1ULL);
-    hi_out = std::move(hi); lo_out = std::move(lo); return true;
-}
-
 } // namespace ops_detail
 
 } // namespace tenzza

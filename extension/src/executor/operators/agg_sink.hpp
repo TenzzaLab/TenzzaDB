@@ -51,10 +51,6 @@ struct AggAqeBreakerDecision {
     bool aqe_replan_applied = false, use_radix_partition = false;
 };
 
-namespace ast_analysis {
-struct LocalDictPreAggPlanAst;
-} // namespace ast_analysis
-
 struct CompositeCountDistinctPlan;
 
 namespace ops_detail {
@@ -62,11 +58,8 @@ bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool ExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *mid_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, const StoreColSpec *required_col_or_null, bool allow_order_ops, SingleVarcharS1FilterInfo &out);
 bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
-bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
 bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out, std::vector<DeviceColumn> &pre_eval_keys_out, std::vector<uint8_t> &has_pre_eval_key_out, bool &empty_result_out);
 #endif
-bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &agg_node, const LocalDictPreAggPlan &plan, const DeviceTable &base_input, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
-DeviceTable ExecuteScalarDictPreAgg(ExecRuntimeState &state, const ExecNode &agg_node, const ast_analysis::LocalDictPreAggPlanAst &compiled, const DeviceTable &base_input);
 bool CountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out);
 bool ExecuteAggregateWithStrippedGroupKeys(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
@@ -77,24 +70,6 @@ namespace agg_sink_detail {
 inline uint64_t SaturatingMulU64(uint64_t a, uint64_t b) { return (a == 0ULL || b == 0ULL) ? 0ULL : ((a > std::numeric_limits<uint64_t>::max() / b) ? std::numeric_limits<uint64_t>::max() : (a * b)); }
 inline uint64_t SaturatingAddU64(uint64_t a, uint64_t b) { return (a > std::numeric_limits<uint64_t>::max() - b) ? std::numeric_limits<uint64_t>::max() : (a + b); }
 inline bool IsHeadroomKnown(uint64_t hr) { return hr != plan::MemoryBoundedPolicy::kHeadroomUnknown; }
-
-struct ScalarDictLiveVramPreflight {
-    uint64_t cold_bytes;
-    uint64_t prepare_peak_bytes;
-    uint64_t expr_work_bytes;
-    uint64_t required_bytes;
-    uint64_t avail_at_prepare_check;
-    uint64_t prep_max_flat_bytes;
-    bool under_live_pressure;
-    ScalarDictLiveVramPreflight()
-        : cold_bytes(0ULL), prepare_peak_bytes(0ULL), expr_work_bytes(0ULL),
-          required_bytes(0ULL), avail_at_prepare_check(0ULL), prep_max_flat_bytes(0ULL),
-          under_live_pressure(false) {}
-};
-ScalarDictLiveVramPreflight EvaluateScalarDictLiveVramPreflight(
-    const ast_analysis::LocalDictPreAggPlanAst &compiled,
-    uint64_t live_headroom_bytes,
-    uint64_t cold_col_bytes);
 
 inline ExecutionTier EffectiveAggTier(const ExecRuntimeState &state, const PhysicalNodePlan *plan_opt = nullptr) {
     return (plan_opt != nullptr && plan_opt->execution_tier == ExecutionTier::Tier1Base) ? ExecutionTier::Tier1Base : state.EffectiveExecutionTier();
@@ -320,15 +295,6 @@ void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_tabl
                            DeviceBuffer *d_rep_out = nullptr);
 uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl);
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var, ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr, bool typed_avg = false);
-struct SmallDomainExtractSpec {
-    bool active, is_strftime; TenzzaExprOp extract_op; const Expression *arg_expr;
-    LogicalType narrow_type; TenzzaDType narrow_dtype; std::string strftime_fmt; uint64_t domain_bound;
-    SmallDomainExtractSpec() : active(false), is_strftime(false), extract_op(TENZZA_EOP_EXTRACT_MINUTE), arg_expr(nullptr), narrow_type(LogicalType::UTINYINT), narrow_dtype(TENZZA_DTYPE_U8), domain_bound(0ULL) {}
-};
-bool MatchSmallDomainExtractExprForExec(const Expression &expr, SmallDomainExtractSpec &spec_out);
-bool EvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &tbl, const SmallDomainExtractSpec &spec, ExprLoweringSite site, DeviceColumn &out_col);
-DeviceColumn RestoreStrftimeKeyColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &narrow_col, const std::string &fmt, const LogicalType &out_type);
-bool PrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out, std::vector<int32_t> &narrowed_slot_for_key, std::vector<std::string> &narrowed_strftime_fmt_for_key, bool &empty_result_out);
 DeviceTable ExecuteAggregateViaGpuAggSink(ExecRuntimeState &state, const ExecNode &node, const ops_detail::GroupedAggExecOptions *override_opts, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null, int partition_depth = 0);
 DeviceTable ExecuteAggregateNodeOnTableAtDepth(ExecRuntimeState &state, const ExecNode &node, DeviceTable input, int partition_depth);
 bool ExecuteStreamingMorselAggDirect(ExecRuntimeState &state, const ExecNode &agg_node, AqeRuntimeDriver *aqe_driver_opt, const ops_detail::GroupedAggExecOptions *override_opts, DeviceTable &out_table);
@@ -403,8 +369,6 @@ private:
     DeviceTable ExecuteDirectByDispatch(uint32_t tried_mask, const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
     DeviceTable ExecuteStandardAggDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null, const CompositeCountDistinctPlan *single_pass_composite_opt = nullptr, bool direct_child_only = false);
     DeviceTable ExecuteStampedCompositeCountDistinctDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
-    DeviceTable ExecuteStampedScalarDictDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
-    DeviceTable ExecuteLocalDictOrFallback(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
 
     ExecRuntimeState &state_;
     const ExecNode &agg_node_;

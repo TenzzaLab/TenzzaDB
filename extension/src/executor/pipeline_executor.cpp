@@ -684,19 +684,10 @@ bool ShouldYieldStreamingAggToFastDirect(ExecRuntimeState &state, const ExecNode
         scan_source_detail::ReadConfiguredMorselRows(state.exec_ctx.client) != 0ULL) {
         return false;
     }
-    if (agg_node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg &&
-        agg_node.phys_plan.prebuilt_scalar_dict_plan != nullptr &&
-        agg_node.groups.empty()) {
-        return true;
-    }
     if (ops_detail::ShouldYieldMorselAggToDictLift(state, agg_node, inner_ops, leaf_scan, override_opts)) {
         return true;
     }
     if (ast_analysis::IsAllCountStarAggNode(agg_node, false)) return true;
-    if (!agg_node.groups.empty()) {
-        ops_detail::LocalDictPreAggPlan tmp_ld;
-        if (ops_detail::AnalyzeLocalDictPreAggPlan(state, agg_node, tmp_ld)) return true;
-    }
     const bool no_sec_tb = (!override_opts || (override_opts->sec_tiebreak_flags & 0x01u) == 0u);
     if (!agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && no_sec_tb) {
         const bool pruned = (override_opts && (override_opts->has_limit || override_opts->min_group_count > 1ULL));

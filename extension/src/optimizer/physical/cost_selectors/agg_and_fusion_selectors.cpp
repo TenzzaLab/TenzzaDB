@@ -463,11 +463,22 @@ const ExecNode *PeelTopNToAggNode(const ExecNode &topn_node) {
     return (cur != nullptr && cur->kind == ExecNodeKind::AGGREGATE) ? cur : nullptr;
 }
 
+bool IsRetiredAggOrShortKeyForcedVariant(const std::string &fv) {
+    return fv == "agg.a3_compressed_preagg" ||
+           fv == "agg.l2_radix_bitmask_distinct" ||
+           fv == "str.short_key128";
+}
+
 void ApplyForcedGroupedAggVariant(ExecNode &node,
                                   ExecutionTier tier,
                                   const std::string &forced_variant,
                                   PhysicalPlanSelectionReport &report) {
     if (forced_variant.empty()) {
+        return;
+    }
+    if (IsRetiredAggOrShortKeyForcedVariant(forced_variant)) {
+        report.ok = false;
+        report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant + "' has been retired";
         return;
     }
     if (tier == ExecutionTier::Tier1Base && IsTier2OnlyAggForcedVariant(forced_variant)) {
@@ -491,11 +502,7 @@ void ApplyForcedGroupedAggVariant(ExecNode &node,
             forced_variant == "agg.a7_bloom_topk" || forced_variant == "agg.a8_unordered_limit") {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
             node.phys_plan.selected_variant = forced_variant;
-        } else if (forced_variant == "agg.a3_compressed_preagg") {
-            node.phys_plan.agg_strategy = AggStrategy::TwoStageCompressed;
-            node.phys_plan.selected_variant = "agg.a3_compressed_preagg";
-        } else if (forced_variant == "agg.a6_sort_radix257" ||
-                   forced_variant == "agg.l2_radix_bitmask_distinct") {
+        } else if (forced_variant == "agg.a6_sort_radix257") {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedPartitioned;
             node.phys_plan.selected_variant = forced_variant;
         } else if (forced_variant == "agg.a2_subtree_multi") {
@@ -717,30 +724,8 @@ void RunSelector3Recursive(ClientContext *client_ctx,
                                     DataFeatureTrust::HardDomainBound, report);
             return;
         }
-        const bool forced_a3 = (forced_variant == "agg.a3_compressed_preagg");
-        if (!has_m4_general && !has_extended_agg && !node.is_two_stage_gpu_agg &&
-            (forced_variant.empty() || forced_a3)) {
-            std::shared_ptr<ast_analysis::LocalDictPreAggPlanAst> scalar_dict(
-                new ast_analysis::LocalDictPreAggPlanAst());
-            if (ast_analysis::PlanBoundScalarDictPreAgg(client_ctx, device_id, hw.total_vram_bytes,
-                                                        node, forced_a3, *scalar_dict)) {
-                node.phys_plan.prebuilt_scalar_dict_plan = std::move(scalar_dict);
-                node.phys_plan.agg_strategy = AggStrategy::TwoStageCompressed;
-                node.phys_plan.agg_dispatch = AggDispatchKind::LocalDictPreAgg;
-                node.phys_plan.selected_variant = "agg.a3_compressed_preagg";
-                node.phys_plan.shape_encoding_policy = "local_dict";
-                node.phys_plan.distribution_policy = "storage_exact_local_dict";
-                node.phys_plan.data_feature_trust = DataFeatureTrust::StorageMetadataExact;
-                node.phys_plan.owner_component = OwnerComponent::OptimizerRoute;
-                node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
-                aqe.allowed_agg_strategies.push_back(AggStrategy::TwoStageCompressed);
-                if (!forced_a3) {
-                    aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
-                    aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
-                }
-                return;
-            }
-        }
+        (void)client_ctx;
+        (void)device_id;
         node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
         if (forced_variant == "agg.u4_ungrouped") {
             node.phys_plan.selected_variant = "agg.u4_ungrouped";
@@ -749,7 +734,7 @@ void RunSelector3Recursive(ClientContext *client_ctx,
             node.phys_plan.selected_variant = "agg.a4_global_hash";
         } else if (forced_variant == "agg.a0_tree_rle") {
             node.phys_plan.selected_variant = "agg.a0_tree_rle";
-        } else if (!forced_a3 && !has_m4_general && !has_distinct && !has_extended_agg &&
+        } else if (!has_m4_general && !has_distinct && !has_extended_agg &&
                    !has_varchar_agg_input && ChildIsCompressedScanHint(node)) {
             node.phys_plan.selected_variant = "agg.a0_tree_rle";
         } else {
@@ -901,8 +886,6 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         node.phys_plan.shape_encoding_policy = "local_dict";
     } else if (node.phys_plan.agg_strategy == AggStrategy::TwoStageCompressed) {
         node.phys_plan.shape_encoding_policy = "fixed_comp";
-    } else if (node.phys_plan.selected_variant == "agg.l2_radix_bitmask_distinct") {
-        node.phys_plan.shape_encoding_policy = "bitmask_pushdown";
     } else if (HasNarrow32GroupKey(node)) {
         node.phys_plan.shape_encoding_policy = "packed_narrow_key32";
     } else if (has_varchar_key) {
@@ -1125,6 +1108,11 @@ void RunSelector3AggStrategyAndAqe(ClientContext *client_ctx,
                                    const std::string &forced_variant,
                                    const DagCtePlanSummary &dag_summary,
                                    PhysicalPlanSelectionReport &report) {
+    if (IsRetiredAggOrShortKeyForcedVariant(forced_variant)) {
+        report.ok = false;
+        report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant + "' has been retired";
+        return;
+    }
     const uint64_t vram_budget =
         EffectiveQueryVramBudgetBytes(hw, report.effective_vram_budget_bytes);
     RunSelector3Recursive(client_ctx, device_id, root, hw, tier, forced_variant, dag_summary,

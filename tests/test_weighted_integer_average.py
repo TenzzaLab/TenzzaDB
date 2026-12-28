@@ -100,7 +100,7 @@ def _require_gpu() -> str:
 
 
 def _run_a3_matrix(shell: Path, device: str, monkeypatch, query_specs, expected_rows) -> None:
-    """Verify bit-exact parity under DS=0/DS=1 and honest forced-A3 acceptance/refusal."""
+    """Verify bit-exact parity under DS=0/DS=1 and fail-closed refusal of retired A3."""
     modes = [
         (0, None),
         (1, None),
@@ -117,9 +117,9 @@ def _run_a3_matrix(shell: Path, device: str, monkeypatch, query_specs, expected_
         ) as gpu:
             gpu.execute(f"SET tenzza_disable_specializations={disabled}")
             evict_before = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
-            for (sql, expect_a3), exp in zip(query_specs, expected_rows):
-                ctx = f"ds={disabled},fv={forced_variant},expect_a3={expect_a3} :: {sql}"
-                if forced_variant is not None and not expect_a3:
+            for (sql, _expect_a3), exp in zip(query_specs, expected_rows):
+                ctx = f"ds={disabled},fv={forced_variant} :: {sql}"
+                if forced_variant is not None:
                     with pytest.raises(duckdb.NotImplementedException, match="INELIGIBLE_FORCED_VARIANT"):
                         gpu.execute(sql).fetchall()
                     continue
@@ -127,50 +127,27 @@ def _run_a3_matrix(shell: Path, device: str, monkeypatch, query_specs, expected_
                 _assert_rows_bit_exact(actual, exp, ctx)
                 st = tenzza.status(gpu)
                 assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], (ctx, st)
-                if forced_variant is not None:
-                    assert st["physical_variant"] == "agg.a3_compressed_preagg", (ctx, st)
-                elif disabled == 0 and expect_a3:
-                    assert st["physical_variant"] == "agg.a3_compressed_preagg", (ctx, st)
-                else:
-                    assert st["physical_variant"] != "agg.a3_compressed_preagg", (ctx, st)
+                assert st["physical_variant"] != "agg.a3_compressed_preagg", (ctx, st)
             assert int(tenzza.storage_stats(gpu).get("eviction_count", 0)) == evict_before
 
 
 def test_weighted_integer_average_ssot_invariants():
-    """Pure-CPU SSOT and Fraction reference proof for exact weighted AVG and S1 affine AVG."""
-    local_dict = (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_local_dict.cpp").read_text(
-        encoding="utf-8"
-    )
-    s1_slice = (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_s1_slice.cpp").read_text(
+    """Pure-CPU SSOT and Fraction reference proof after retiring LocalDictPreAgg/S1 slice."""
+    assert not (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_local_dict.cpp").exists()
+    assert not (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_s1_slice.cpp").exists()
+    agg_sink = (REPO_ROOT / "extension" / "src" / "executor" / "operators" / "agg_sink.cpp").read_text(
         encoding="utf-8"
     )
     ops_internal = (REPO_ROOT / "extension" / "src" / "executor" / "ops_internal.hpp").read_text(
         encoding="utf-8"
     )
-    ast_analysis = (REPO_ROOT / "extension" / "src" / "planner" / "expr_ast_analysis.cpp").read_text(
-        encoding="utf-8"
-    )
 
-    # Single-source exact AVG finalization: both unsafe weighted F64 helpers are gone everywhere.
+    # Single-source exact AVG finalization lives in agg_sink.cpp; unsafe weighted F64 helpers remain absent.
     for forbidden in ("BuildLocalDictWeightedAvgDivF64OnGpu", "BuildLocalDictWeightedProductF64OnGpu"):
-        assert forbidden not in local_dict
-        assert forbidden not in s1_slice
+        assert forbidden not in agg_sink
         assert forbidden not in ops_internal
-    assert "agg_sink_detail::FinalizeMorselAvg(" in local_dict
-    assert "agg_sink_detail::FinalizeMorselAvg(" in s1_slice
-    assert "input_is_double" in s1_slice
-    assert "HasS1DoubleL1OverflowOnGpu(" in s1_slice
-    assert "f64_offset" not in s1_slice
-
-    # Plan-time temporal, 128-bit, typed-AVG, and floating-input safety gates live in planner AST analysis.
-    analyze_match = re.search(
-        r"bool AnalyzeLocalDictPreAggPlanAst\([^)]*\)\s*\{.*?\n\}", ast_analysis, re.DOTALL
-    )
-    assert analyze_match is not None
-    analyze_body = analyze_match.group(0)
-    assert "HasTemporalEqualityLeafAst(" in analyze_body
-    assert "IsSafeLocalDictWeightedIntOrDecType(" in analyze_body
-    assert "kind == 4" in analyze_body
+    assert "DeviceColumn FinalizeMorselAvg(" in agg_sink
+    assert "agg_sink_detail::FinalizeMorselAvg(" in agg_sink
 
     # Verify Fraction high-precision reference matches live DuckDB 1.3.0 CPU bit-for-bit
     # across double-rounding witnesses, signs, cancellation, large 128-bit sums, and S1 affine AVG.
