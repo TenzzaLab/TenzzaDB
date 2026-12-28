@@ -457,12 +457,6 @@ bool RewriteExprForHostBatchSchema(unique_ptr<Expression> &expr_ptr,
                                    std::unordered_map<idx_t, idx_t> &col_to_in_slot,
                                    std::vector<idx_t> &used_input_cols);
 
-#ifdef TENZZA_PACKED_VARCHAR_130
-void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state,
-                                           DeviceColumn &gathered_col,
-                                           const DeviceColumn &cond_col, bool col_on_then);
-#endif // TENZZA_PACKED_VARCHAR_130
-
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
                              uint64_t input_row_count, uint64_t opt_card_hint);

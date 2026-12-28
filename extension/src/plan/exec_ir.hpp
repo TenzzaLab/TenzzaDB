@@ -865,17 +865,13 @@ struct PhysicalNodePlan {
     bool cost_selected;
     std::vector<uint32_t> fd_stripped_group_indices;
     std::vector<uint32_t> fd_passthrough_agg_indices;
-    // Plan-time pre-built rewrite payloads attached by planner/gpu_post_optimizer.cpp
-    // (type-erased via shared_ptr<void> to keep plan/ SC-12 acyclic; typed accessors
-    // live in planner/fd_strip_and_rewriters.hpp).
+    // Retired opaque rewrite payload slots (kept always-null for IR/test
+    // compatibility; reset unconditionally in planner/gpu_post_optimizer.cpp).
     std::shared_ptr<void> prebuilt_case_enum_plan;
     std::shared_ptr<void> prebuilt_fd_stripped_plan;
-    // Scalar dictionary eligibility and projection layout. The owner is
-    // ast_analysis::LocalDictPreAggPlanAst, with references into this tree.
+    // Retired opaque scalar-dictionary pre-agg slot (always null).
     std::shared_ptr<const void> prebuilt_scalar_dict_plan;
-    // Plan-time bound composite COUNT(DISTINCT row/struct_pack) route payload
-    // (direct and precomputed variants; typed accessors live in
-    // planner/fd_strip_and_rewriters.hpp).
+    // Retired opaque composite COUNT(DISTINCT ...) route slot (always null).
     std::shared_ptr<const void> prebuilt_composite_distinct_plan;
     DictPropagationMeta dict_meta;
     AqeFallbackPolicy aqe_fallback;

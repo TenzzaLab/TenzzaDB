@@ -898,8 +898,8 @@ def test_canonical_function_name_routing_sc08() -> None:
 # SC-09: Dual LOC & Per-File Size Budgets
 # ---------------------------------------------------------------------------
 
-_SC09_MAX_EXECUTOR_LOC = 55_000
-_SC09_MAX_COMBINED_5DIR_LOC = 141_000
+_SC09_MAX_EXECUTOR_LOC = 45_000
+_SC09_MAX_COMBINED_5DIR_LOC = 112_000
 _SC09_MAX_EXT_FILE_LOC = 2_500
 _SC09_MAX_ENGINE_COMMON_FILE_LOC = 1_500
 _SC09_FIVE_DIRS = ("common", "plan", "optimizer", "planner", "executor")

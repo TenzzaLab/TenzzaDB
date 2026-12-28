@@ -35,7 +35,7 @@ namespace tenzza {
 
 namespace {
 
-static const uint64_t kDefaultL2CacheBytes = (4ULL << 20), kDefaultVramBytes = (4ULL << 30), kDefaultSmemBytes = 49152ULL;
+static const uint64_t kDefaultL2CacheBytes = (4ULL << 20), kDefaultSmemBytes = 49152ULL;
 static const uint64_t kJ1MaxBuildRowsAqe = 4096ULL, kJ1OpenAddrMaxRowsAqe = 1024ULL, kJ1SmemChainedSlotsAqe = 2048ULL;
 static const uint64_t kJoinHashSlotBytes = 16ULL, kJ1SmemFixedOverheadBytes = (256ULL + 17ULL) * 4ULL + 256ULL * 8ULL + 80ULL, kJ3MinProbeFloorRows = 65536ULL;
 uint64_t NextPow2U64(uint64_t v) { uint64_t p = 1ULL; while (p < v && p < (1ULL << 62)) p <<= 1u; return p; }
@@ -197,42 +197,6 @@ bool SelectAqeJoinPreProbeSip(const GpuHardwareCostProfile &hw, uint64_t measure
     if (measured_build_rows == 0ULL || measured_build_rows > 2000000ULL) return false;
     if (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown && SaturatingMulU64(measured_build_rows, 8ULL) > live_headroom_bytes / 8ULL) return false;
     return (exact_probe_rows_or_zero > 0ULL) ? EvaluateSipPushdownBenefit(hw, measured_build_rows, exact_probe_rows_or_zero) : true;
-}
-bool SelectAqeStarZeroMatMode(const GpuHardwareCostProfile &hw, const AqeStarZeroMatObservation &obs, uint32_t stage_id, GpuProfileCollector *profile_opt) {
-    if (obs.probe_rows == 0ULL || obs.total_build_rows == 0ULL || obs.num_dimension_joins == 0u) return false;
-    const uint64_t vram = (hw.total_vram_bytes > 0ULL) ? hw.total_vram_bytes : kDefaultVramBytes;
-    const uint64_t l2 = (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : kDefaultL2CacheBytes, hw_cap = vram / 3ULL;
-    const uint64_t vram_budget = (obs.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown)
-                                     ? std::min<uint64_t>(hw_cap, obs.live_headroom_bytes / 2ULL) : hw_cap;
-    const uint64_t build_ht_bytes = SaturatingMulU64(obs.total_build_rows, 40ULL);
-    auto reject = [&](const char *kind, uint64_t rows, const char *why) -> bool {
-        EmitJoinAqeTrigger(profile_opt, stage_id, kind, "HashJoinZeroMatStar", "HashJoinMaterialized", rows, why); return false;
-    };
-    if (build_ht_bytes > vram_budget) return reject("LiveVramHeadroom", obs.total_build_rows, "zeromat_build_exceeds_vram_headroom");
-    if (obs.num_group_keys == 0u) {
-        const bool ok = EvaluateStarZeroMatBenefit(hw, obs.probe_rows, obs.total_build_rows, obs.num_dimension_joins) ||
-                        (obs.total_build_rows <= 65536ULL && obs.total_build_rows <= obs.probe_rows);
-        return ok ? true : reject("zeromat_fail_closed", obs.total_build_rows, "zeromat_ungrouped_cost_fail_closed");
-    }
-    if (!obs.all_keys_from_builds && !obs.domain_cap_known) return reject("zeromat_fail_closed", obs.probe_rows, "zeromat_unbounded_fact_group_keys");
-    if (obs.has_varchar_group_key || build_ht_bytes > (l2 / 2ULL) || obs.total_build_rows >= obs.probe_rows)
-        return reject("zeromat_fail_closed", obs.total_build_rows, "zeromat_varchar_or_build_l2_fail_closed");
-    const uint32_t na = std::max<uint32_t>(1u, obs.num_aggs);
-    const uint64_t eff_groups = std::max<uint64_t>(1ULL, obs.measured_group_bound);
-    const uint64_t ht_slot_bytes = 48ULL + static_cast<uint64_t>(std::max<uint32_t>(32u, obs.agg_slot_bytes));
-    const uint64_t agg_ht_bytes = SaturatingMulU64(SaturatingMulU64(eff_groups, 2ULL), ht_slot_bytes);
-    const uint32_t ht_slot_u32 = static_cast<uint32_t>(std::min<uint64_t>(ht_slot_bytes, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
-    if (agg_ht_bytes > std::max<uint64_t>(1ULL, l2 / 2ULL) || ShouldUseL2RadixAgg(hw, eff_groups, ht_slot_u32) || eff_groups > 16384ULL)
-        return reject("zeromat_fail_closed", eff_groups, "zeromat_group_table_exceeds_l2_cap");
-    const double p_rows = static_cast<double>(std::max<uint64_t>(1ULL, obs.probe_rows));
-    const double saved = p_rows * (24.0 + 16.0 * static_cast<double>(obs.num_dimension_joins - 1u));
-    const uint64_t smem_slots = std::max<uint64_t>(4ULL, std::min<uint64_t>(128ULL, 8192ULL / (4ULL + 24ULL * static_cast<uint64_t>(na))));
-    const double miss = (eff_groups <= smem_slots) ? 0.05 : std::max(0.05, std::min(0.99, 1.0 - static_cast<double>(smem_slots) / static_cast<double>(eff_groups)));
-    const double cost = p_rows * miss * (6.0 + 3.0 * static_cast<double>(na)) +
-                        ((obs.num_dimension_joins >= 2u) ? (p_rows * static_cast<double>(obs.num_dimension_joins) * 16.0) : 0.0) +
-                        ((obs.num_group_keys > 1u) ? (p_rows * static_cast<double>(obs.num_group_keys) * 48.0) : 0.0) +
-                        ((build_ht_bytes > (l2 / 4ULL)) ? (static_cast<double>(build_ht_bytes) * 0.25) : 0.0);
-    return (saved > cost) ? true : reject("zeromat_fail_closed", obs.probe_rows, "zeromat_grouped_cost_fail_closed");
 }
 bool IsScalarFixedSipKeyDType(TenzzaDType dt) {
     return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64 ||

@@ -34,7 +34,7 @@ uint64_t PackBindingKey(const ColumnBinding &b) {
     return (static_cast<uint64_t>(b.table_index) << 32) ^ static_cast<uint64_t>(b.column_index);
 }
 
-// Matches planner/fd_strip_and_rewriters.cpp:215-231 strictly:
+// Discrete / exact-equality base group key types only:
 // Exclude FLOAT/DOUBLE (-0.0/+0.0 group together yet diverge under CAST or 1/x)
 // and non-binary VARCHAR collations (equal group keys can have distinct byte spellings).
 bool IsValidFdBaseType(const LogicalType &t) {
