@@ -137,13 +137,8 @@ inline bool NeedsStrictConversionLowering(const Expression &expr) {
     }
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
-        if (CanonicalFuncName(fn) == "strptime" && fn.children.size() == 2u &&
-            fn.children[0] && fn.children[1] &&
-            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
-             fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
-             fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
+        if (CanonicalFuncName(fn) == "strptime" &&
+            plan::detail::IsGpuStrptimeSupported(fn, "strptime")) {
             return true;
         }
         if (fn.function.null_handling == FunctionNullHandling::DEFAULT_NULL_HANDLING) {
@@ -189,13 +184,8 @@ inline bool LowerStrictConversions(Expression &expr, size_t &budget, bool &exhau
         lower(cast.child);
     } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         auto &fn = expr.Cast<BoundFunctionExpression>();
-        if (CanonicalFuncName(fn) == "strptime" && fn.children.size() == 2u &&
-            fn.children[0] && fn.children[1] &&
-            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
-             fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
-             fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
+        if (CanonicalFuncName(fn) == "strptime" &&
+            plan::detail::IsGpuStrptimeSupported(fn, "strptime")) {
             fn.function.name = "__tenzza_try_op_strptime";
             changed = true;
         }

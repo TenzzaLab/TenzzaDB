@@ -650,6 +650,58 @@ bool EvalGreatestLeastExtendedOnGpu(ExecRuntimeState &state, const DeviceTable &
     return false;
 }
 
+bool EvalStrptimeOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
+                       const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col,
+                       const CompiledExprNode *compiled = nullptr) {
+    if (lname != "strptime" && lname != "try_strptime" && lname != "__tenzza_try_op_strptime") return false;
+    if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
+    const LogicalTypeId rid = fn.return_type.id(), c0 = fn.children[0]->return_type.id();
+    if ((rid != LogicalTypeId::TIMESTAMP && rid != LogicalTypeId::TIMESTAMP_TZ && rid != LogicalTypeId::TIMESTAMP_NS) ||
+        (c0 != LogicalTypeId::VARCHAR && c0 != LogicalTypeId::SQLNULL)) return false;
+    bool fmt_null = false; std::vector<std::string> fmts;
+    if (!plan::detail::ExtractGpuStrptimeFormats(*fn.children[1], fmt_null, &fmts)) return false;
+    if (c0 == LogicalTypeId::VARCHAR) CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
+    if (fmt_null || c0 == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
+    if (input.row_count == 0ULL) { out_col = AllocateDeviceColumn(fn.return_type, TENZZA_DTYPE_I64, 0ULL, 0ULL, true, state.device_id); return true; }
+    DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site, GetCompiledChildOrNull(compiled, 0u, *fn.children[0]));
+    const bool is_strict = (lname == "strptime"), is_try_op = (lname == "__tenzza_try_op_strptime");
+    const uint64_t ns_f = (rid == LogicalTypeId::TIMESTAMP_NS) ? 2ULL : 0ULL;
+    const uint64_t try_f = ((lname == "try_strptime") ? 1ULL : 4ULL) | ns_f;
+    const uint64_t non_final_f = is_strict ? (4ULL | 8ULL | ns_f) : (is_try_op ? (4ULL | 16ULL | ns_f) : try_f);
+    DeviceColumn acc;
+    for (size_t i = 0u; i < fmts.size(); ++i) {
+        const uint64_t mf = (i + 1u < fmts.size()) ? non_final_f : (is_strict ? ns_f : try_f);
+        if (i == 0u) {
+            if (!ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_STRPTIME), {&src},
+                                fmts[i].data(), static_cast<uint32_t>(fmts[i].size()), fn.return_type, TENZZA_DTYPE_I64, "str.strptime", acc, true, mf)) return false;
+            if (!acc.has_nulls) break;
+            continue;
+        }
+        DeviceColumn need = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, acc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+        DeviceBuffer rbits = PackBoolColumnToBitmaskOnGpu(need, state.device_id);
+        if (input.has_filter_bitmask && !input.filter_bitmask.Empty())
+            rbits = IntersectBitmasksOnGpu(rbits, input.filter_bitmask, input.row_count, state.device_id);
+        DeviceTable rem_in; rem_in.row_count = input.row_count; rem_in.device_id = input.device_id;
+        rem_in.has_filter_bitmask = true; rem_in.filter_bitmask = std::move(rbits);
+        DeviceColumn cur;
+        if (!ExecDynOpOnGpu(state, rem_in, static_cast<uint8_t>(TENZZA_STR_DYN_STRPTIME), {&src},
+                            fmts[i].data(), static_cast<uint32_t>(fmts[i].size()), fn.return_type, TENZZA_DTYPE_I64, "str.strptime", cur, true, mf)) return false;
+        acc = EvalCaseWhenVmOp(state, need, cur, acc, fn.return_type);
+        if (!acc.has_nulls) break;
+    }
+    if (is_try_op && fmts.size() > 1u) {
+        fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64);
+        b.Col(0u, 0u, TENZZA_DTYPE_I64);
+        b.ConstI64(1u, TENZZA_DTYPE_I64, std::numeric_limits<int64_t>::min());
+        b.ConstI64(2u, TENZZA_DTYPE_I64, 0LL, TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
+        b.Emit(TENZZA_EOP_EQUAL, 3u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+        b.Emit(TENZZA_EOP_CASE_WHEN, 4u, 3u, 2u, 0u, TENZZA_DTYPE_I64);
+        acc = RunCompiledProgramOnGpu(state, b.prog, {&acc}, fn.return_type);
+    }
+    out_col = std::move(acc);
+    return true;
+}
+
 bool EvalPathStrptimeConcatWsOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                                    const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col,
                                    const CompiledExprNode *compiled = nullptr) {
@@ -674,17 +726,6 @@ bool EvalPathStrptimeConcatWsOnGpu(ExecRuntimeState &state, const DeviceTable &i
         }
         DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site, GetCompiledChildOrNull(compiled, 0u, *fn.children[0]));
         return ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_PARSE_PATH), {&src}, nullptr, op_k | (sep_k << 2u), fn.return_type, TENZZA_DTYPE_VARCHAR, "str.parse_path", out_col);
-    }
-    if ((lname == "strptime" || lname == "try_strptime" || lname == "__tenzza_try_op_strptime") && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
-        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-        (fn.return_type.id() == LogicalTypeId::TIMESTAMP || fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ || fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
-        CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
-        bool fmt_null = false; std::string fmt;
-        if (!ExtractConstVarcharValue(*fn.children[1], fmt_null, fmt, &state.exec_ctx.client)) return false;
-        if (fmt_null) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-        DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site, GetCompiledChildOrNull(compiled, 0u, *fn.children[0]));
-        const uint64_t mf = ((lname == "try_strptime") ? 1ULL : 0ULL) | ((fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS) ? 2ULL : 0ULL) | ((lname == "__tenzza_try_op_strptime") ? 4ULL : 0ULL);
-        return ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_STRPTIME), {&src}, fmt.empty() ? nullptr : fmt.data(), static_cast<uint32_t>(fmt.size()), fn.return_type, TENZZA_DTYPE_I64, "str.strptime", out_col, true, mf);
     }
     if (lname == "concat_ws" && fn.children.size() >= 2u && fn.children.size() <= 255u && fn.return_type.id() == LogicalTypeId::VARCHAR) {
         CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
@@ -1295,7 +1336,7 @@ bool EvalPreKeyEncodedScalarExtOnGpu(ExecRuntimeState &state, const DeviceTable 
             return (((cn->flags & expr_plan_flags::kListVarcharFusion) != 0u) && EvalListProducerFusionOnGpu(state, input, fn, cname, site, out_col)) ||
                    EvalBitLenEncodeSliceOnGpu(state, input, fn, cname, site, out_col);
         case ExprOpDispatchKind::StringSimilarity: return EvalStringSimilarityOnGpu(state, input, fn, cname, site, out_col, cn);
-        case ExprOpDispatchKind::DynamicString: return (cn->spec_id != 0u) ? DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn) : EvalBitLenEncodeSliceOnGpu(state, input, fn, cname, site, out_col);
+        case ExprOpDispatchKind::DynamicString: return (cn->spec_id != 0u) ? DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn) : (EvalBitLenEncodeSliceOnGpu(state, input, fn, cname, site, out_col) || EvalStrptimeOnGpu(state, input, fn, cname, site, out_col, cn));
         case ExprOpDispatchKind::TemporalExt:
             if (cn->spec_id != 0u && (cn->flags & expr_plan_flags::kDynSpecPostKey) == 0u) {
                 if (!DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn)) {
@@ -1309,6 +1350,7 @@ bool EvalPreKeyEncodedScalarExtOnGpu(ExecRuntimeState &state, const DeviceTable 
         }
     }
     return EvalListProducerFusionOnGpu(state, input, fn, lname, site, out_col) || EvalBitLenEncodeSliceOnGpu(state, input, fn, lname, site, out_col) ||
+           EvalStrptimeOnGpu(state, input, fn, lname, site, out_col, cn) ||
            EvalIntervalExtractAllUnitsOnGpu(state, input, fn, lname, site, out_col) ||
            EvalGeneralHashOnGpu(state, input, fn, lname, site, out_col) || DispatchDynScalarOpOnGpu(state, input, fn, lname, site, false, out_col) ||
            EvalTemporalExtOnGpu(state, input, fn, lname, site, out_col) || EvalHugeintBitwiseOrRoundOnGpu(state, input, fn, lname, site, out_col);

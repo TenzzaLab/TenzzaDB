@@ -673,9 +673,10 @@ int32_t evalStrptime(const TenzzaColumnView *inputs, uint32_t opIn, const char *
         const uint8_t *sp = nullptr; uint32_t slen = 0u;
         if (!bitValid(fb, r) || !src.read(r, sp, slen)) { fo.anyNull = true; continue; }
         int64_t tsV = 0ll;
-        if (time_parse::ParseStrptimeRow(prog, sp, slen, tsV)) { fo.setValid(r); fo.as<int64_t>()[r] = tsV; }
-        else if (prog.try_mode != 0u) fo.anyNull = true;
-        else { dstOut->has_nulls = 3u; return TENZZA_STRING_ERR_INVALID_ARG; }
+        const auto act = time_parse::EvalStrptimeRowAction(prog, sp, slen, tsV);
+        if (act == time_parse::kStrpActionValid) { fo.setValid(r); fo.as<int64_t>()[r] = tsV; }
+        else if (act == time_parse::kStrpActionNull) fo.anyNull = true;
+        else { dstOut->has_nulls = (act == time_parse::kStrpActionConvError) ? 7u : 3u; return TENZZA_STRING_ERR_INVALID_ARG; }
     }
     return fo.finish(dstOut, rows);
 }

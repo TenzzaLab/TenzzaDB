@@ -235,6 +235,10 @@ bool IsM6LongtailFuncName(const std::string &canon_name) {
 bool IsNestedListStructMapFunc(const BoundFunctionExpression &fn, const std::string &canon_name,
                                bool &is_fusion_out) {
     is_fusion_out = false;
+    if (canon_name == "strptime" || canon_name == "try_strptime" ||
+        canon_name == "__tenzza_try_op_strptime") {
+        return false;
+    }
     if (MatchesListVarcharFusionShapeFast(fn, canon_name)) {
         is_fusion_out = true;
         return true;

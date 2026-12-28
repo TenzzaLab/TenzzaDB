@@ -585,7 +585,8 @@ inline bool IsNativeGpuScalarFuncName(const std::string &name) {
         name == "weekday" || name == "weekofyear" || name == "isoyear" || name == "yearweek" ||
         name == "era" || name == "julian" || name == "date_diff" || name == "datediff" ||
         name == "date_sub" || name == "datesub" || name == "strftime" || name == "strptime" ||
-        name == "try_strptime" || name == "make_date" || name == "make_timestamp" ||
+        name == "try_strptime" || name == "__tenzza_try_op_strptime" || name == "make_date" ||
+        name == "make_timestamp" ||
         name == "make_timestamp_ns" || name == "make_timestamptz" || name == "make_time" ||
         name == "to_timestamp" || name == "last_day" || name == "time_bucket" ||
         name == "age" || name == "timezone" || name == "timezone_hour" ||
@@ -601,6 +602,296 @@ inline bool IsNativeGpuScalarFuncName(const std::string &name) {
         return true;
     }
     return false;
+}
+
+inline bool IsGpuStrptimeFormatSupported(const std::string &fmt) {
+    if (fmt.empty() || fmt.size() > 128u) {
+        return false;
+    }
+    uint8_t lit_used = 0u;
+    uint8_t ntoks = 0u;
+    uint8_t cur_lit_len = 0u;
+    for (size_t i = 0u; i < fmt.size(); ++i) {
+        if (fmt[i] != '%') {
+            if (lit_used >= 128u) return false;
+            ++lit_used;
+            ++cur_lit_len;
+            continue;
+        }
+        if (i + 1u >= fmt.size()) return false;
+        char c = fmt[++i];
+        if (c == '%') {
+            if (lit_used >= 128u) return false;
+            ++lit_used;
+            ++cur_lit_len;
+            continue;
+        }
+        if (cur_lit_len > 0u) {
+            if (ntoks >= 48u) return false;
+            ++ntoks;
+            cur_lit_len = 0u;
+        }
+        if (c == '-') {
+            if (i + 1u >= fmt.size()) return false;
+            c = fmt[++i];
+        }
+        if (c == 'T' || c == 'X' || c == 'x') {
+            if (ntoks + 5u > 48u || lit_used + 2u > 128u) return false;
+            ntoks = static_cast<uint8_t>(ntoks + 5u);
+            lit_used = static_cast<uint8_t>(lit_used + 2u);
+            continue;
+        }
+        if (c == 'c') {
+            if (ntoks + 11u > 48u || lit_used + 5u > 128u) return false;
+            ntoks = static_cast<uint8_t>(ntoks + 11u);
+            lit_used = static_cast<uint8_t>(lit_used + 5u);
+            continue;
+        }
+        switch (c) {
+        case 'Y': case 'y': case 'm': case 'd': case 'H': case 'I': case 'M':
+        case 'S': case 'f': case 'g': case 'n': case 'p': case 'b': case 'h':
+        case 'B': case 'j': case 'z': case 'a': case 'A': case 'w': case 'u':
+            if (ntoks >= 48u) return false;
+            ++ntoks;
+            break;
+        default:
+            return false;
+        }
+    }
+    if (cur_lit_len > 0u) {
+        if (ntoks >= 48u) return false;
+        ++ntoks;
+    }
+    return true;
+}
+
+inline bool ExtractGpuStrptimeFormats(const Expression &expr, bool &all_null_out,
+                                      std::vector<std::string> *fmts_out = nullptr) {
+    all_null_out = false;
+    if (fmts_out) fmts_out->clear();
+    const LogicalType &rt = expr.return_type;
+    if (rt.id() == LogicalTypeId::SQLNULL) {
+        all_null_out = true;
+        return true;
+    }
+    const bool is_str = (rt.id() == LogicalTypeId::VARCHAR);
+    const bool is_list = (rt.id() == LogicalTypeId::LIST &&
+                          ListType::GetChildType(rt).id() == LogicalTypeId::VARCHAR);
+    if (!is_str && !is_list) {
+        return false;
+    }
+    const Expression *cur = &expr;
+    for (int depth = 0; depth < 8 && cur &&
+                        cur->GetExpressionClass() == ExpressionClass::BOUND_CAST;
+         ++depth) {
+        const auto &ce = cur->Cast<BoundCastExpression>();
+        if (ce.try_cast || !ce.child) return false;
+        if (ce.child->return_type.id() == LogicalTypeId::SQLNULL) {
+            all_null_out = true;
+            return true;
+        }
+        if (ce.child->return_type != ce.return_type) return false;
+        cur = ce.child.get();
+    }
+    if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const Value &v = cur->Cast<BoundConstantExpression>().value;
+    if (v.IsNull()) {
+        all_null_out = true;
+        return true;
+    }
+    if (is_str) {
+        if (v.type().id() != LogicalTypeId::VARCHAR) return false;
+        const std::string s = StringValue::Get(v);
+        if (!IsGpuStrptimeFormatSupported(s)) return false;
+        if (fmts_out) fmts_out->push_back(s);
+        return true;
+    }
+    if (v.type().id() != LogicalTypeId::LIST) return false;
+    const auto &elems = ListValue::GetChildren(v);
+    if (elems.empty() || elems.size() > 32u) return false;
+    for (size_t i = 0u; i < elems.size(); ++i) {
+        if (!elems[i].IsNull() && elems[i].type().id() != LogicalTypeId::VARCHAR) return false;
+        const std::string s = elems[i].IsNull() ? std::string("NULL") : StringValue::Get(elems[i]);
+        if (!IsGpuStrptimeFormatSupported(s)) return false;
+        if (fmts_out) fmts_out->push_back(s);
+    }
+    return true;
+}
+
+inline bool IsGpuStrptimeSupported(const BoundFunctionExpression &fn, const std::string &name) {
+    if (name != "strptime" && name != "try_strptime" && name != "__tenzza_try_op_strptime") {
+        return false;
+    }
+    if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) {
+        return false;
+    }
+    const LogicalTypeId c0 = fn.children[0]->return_type.id();
+    if (c0 != LogicalTypeId::VARCHAR && c0 != LogicalTypeId::SQLNULL) {
+        return false;
+    }
+    const LogicalTypeId rid = fn.return_type.id();
+    if (rid != LogicalTypeId::TIMESTAMP && rid != LogicalTypeId::TIMESTAMP_TZ &&
+        rid != LogicalTypeId::TIMESTAMP_NS) {
+        return false;
+    }
+    bool all_null = false;
+    return ExtractGpuStrptimeFormats(*fn.children[1], all_null, nullptr);
+}
+
+inline bool IsGpuJsonFuncName(const std::string &name) {
+    return name == "json_extract" || name == "json_extract_path" || name == "->" ||
+           name == "json_extract_string" || name == "json_extract_path_text" || name == "->>" ||
+           name == "json_type" || name == "json_array_length" || name == "json_exists";
+}
+
+// Mirrors engine/expr/json_eval.hpp::compilePath + ops_m6_longtail.cpp::ConstantText.
+// Rejects RFC-6901 JSON Pointers ("", "/..."), wildcards, negative/slice/end-relative
+// indices, recursive descent, depth > 16, unrooted quoted keys, and invalid UTF-8/escapes.
+inline bool IsGpuJsonPathSupported(const std::string &path) {
+    if (path.empty() || path[0] == '/' || path.size() > UINT32_MAX ||
+        path.find('\0') != std::string::npos) {
+        return false;
+    }
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(path.data());
+    const size_t n = path.size();
+    size_t pos = 0u;
+    auto peek = [&]() -> int { return pos < n ? static_cast<int>(bytes[pos]) : -1; };
+    auto take = [&]() -> int { return pos < n ? static_cast<int>(bytes[pos++]) : -1; };
+    auto eat = [&](int v) -> bool { if (peek() != v) return false; ++pos; return true; };
+    auto is_digit = [&]() -> bool { const int c = peek(); return c >= '0' && c <= '9'; };
+    auto hex4 = [&]() -> int {
+        int val = 0;
+        for (int part = 0; part < 4; ++part) {
+            const int ch = take();
+            if (ch >= '0' && ch <= '9') val = val * 16 + ch - '0';
+            else if ((ch | 32) >= 'a' && (ch | 32) <= 'f') val = val * 16 + (ch | 32) - 'a' + 10;
+            else return -1;
+        }
+        return val;
+    };
+    auto literal_byte = [&]() -> bool {
+        const int lead = take();
+        if (lead < 0x20) return false;
+        if (lead < 128) return true;
+        if (lead < 0xc2 || lead > 0xf4) return false;
+        int tail = lead < 0xe0 ? 1 : (lead < 0xf0 ? 2 : 3);
+        const int nxt = peek();
+        if ((lead == 0xe0 && nxt < 0xa0) || (lead == 0xed && nxt >= 0xa0) ||
+            (lead == 0xf0 && nxt < 0x90) || (lead == 0xf4 && nxt >= 0x90)) {
+            return false;
+        }
+        while (tail--) {
+            const int b = take();
+            if (b < 128 || b > 191) return false;
+        }
+        return true;
+    };
+    auto read_quoted = [&](int quote) -> bool {
+        if (!eat(quote)) return false;
+        while (!eat(quote)) {
+            if (!eat('\\')) {
+                if (!literal_byte()) return false;
+                continue;
+            }
+            const int esc = take();
+            switch (esc) {
+            case '\'': if (quote != '\'') return false; break;
+            case '"': case '/': case '\\':
+            case 'b': case 'f': case 'n': case 'r': case 't': break;
+            case 'u': {
+                const int scalar = hex4();
+                if (scalar < 0 || (scalar >= 0xdc00 && scalar <= 0xdfff)) return false;
+                if (scalar >= 0xd800 && scalar < 0xdc00) {
+                    if (!eat('\\') || !eat('u')) return false;
+                    const int low = hex4();
+                    if (low < 0xdc00 || low > 0xdfff) return false;
+                }
+                break;
+            }
+            default: return false;
+            }
+        }
+        return true;
+    };
+    const bool rooted = eat('$');
+    uint32_t steps = 0u;
+    while (peek() >= 0) {
+        if (steps == 16u) return false;
+        ++steps;
+        const bool bracket = rooted && eat('[');
+        if (bracket && is_digit()) {
+            uint32_t idx = 0u;
+            do {
+                const uint32_t d = static_cast<uint32_t>(take() - '0');
+                if (idx > (UINT32_MAX - d) / 10u) return false;
+                idx = idx * 10u + d;
+            } while (is_digit());
+        } else {
+            if (rooted && !bracket && !eat('.')) return false;
+            const int c = peek();
+            if (c == '"') {
+                if (!rooted || !read_quoted(c)) return false;
+            } else if (c == '\'') {
+                return false;
+            } else {
+                if (bracket) return false;
+                const size_t start = pos;
+                while (peek() >= 0 && (!rooted || (peek() != '.' && peek() != '['))) {
+                    const int cur = peek();
+                    if (cur == '*' || (rooted && (cur == ']' || cur == '\\' ||
+                                                  cur == '"' || cur == '?'))) {
+                        return false;
+                    }
+                    if (!literal_byte()) return false;
+                }
+                if (pos == start) return false;
+            }
+        }
+        if (bracket && !eat(']')) return false;
+        if (!rooted && peek() >= 0) return false;
+    }
+    return true;
+}
+
+inline bool IsGpuJsonFuncSupported(const BoundFunctionExpression &fn, const std::string &name) {
+    if (!IsGpuJsonFuncName(name) || fn.children.empty() || fn.children.size() > 2u ||
+        !fn.children[0] || fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    const LogicalTypeId rid = fn.return_type.id();
+    if (name == "json_array_length") {
+        if (rid != LogicalTypeId::BIGINT && rid != LogicalTypeId::UBIGINT) return false;
+    } else if (name == "json_exists") {
+        if (rid != LogicalTypeId::BOOLEAN) return false;
+    } else {
+        if (rid != LogicalTypeId::VARCHAR) return false;
+    }
+    if (fn.children.size() == 1u) {
+        return name == "json_type" || name == "json_array_length";
+    }
+    if (!fn.children[1] || fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    const Expression *pexpr = fn.children[1].get();
+    for (int depth = 0; depth < 8 && pexpr &&
+                        pexpr->GetExpressionClass() == ExpressionClass::BOUND_CAST;
+         ++depth) {
+        const auto &ce = pexpr->Cast<BoundCastExpression>();
+        if (ce.try_cast || !ce.child || ce.child->return_type.id() != LogicalTypeId::VARCHAR) {
+            return false;
+        }
+        pexpr = ce.child.get();
+    }
+    if (!pexpr || pexpr->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const Value &pv = pexpr->Cast<BoundConstantExpression>().value;
+    if (pv.IsNull() || pv.type().id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    return IsGpuJsonPathSupported(StringValue::Get(pv));
 }
 
 inline bool IsVarcharBracketSliceOrExtract(const BoundFunctionExpression &fn,
@@ -1135,6 +1426,10 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
     if (IsKeyEncodedPrintfOrFormatHandledNatively(fn, name)) {
         return true;
     }
+    if ((name == "strptime" || name == "try_strptime" || name == "__tenzza_try_op_strptime") &&
+        IsGpuStrptimeSupported(fn, name)) {
+        return true;
+    }
     if ((name == "concat" || name == "||" || name == "concat_ws") && !fn.children.empty() &&
         fn.children.size() <= 255u && fn.return_type.id() == LogicalTypeId::VARCHAR) {
         for (size_t i = 0u; i < fn.children.size(); ++i) {
@@ -1477,6 +1772,15 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
         if ((name == "printf" || name == "format") &&
             HasUnsupportedPrintfOrFormatArgs(fn, name)) {
             SetReason(reason_out, "UNSUPPORTED_GPU_PRINTF_FORMAT: " + fn.function.name);
+            return ExprGpuCapability::UNSUPPORTED;
+        }
+        if ((name == "strptime" || name == "try_strptime" || name == "__tenzza_try_op_strptime") &&
+            !IsGpuStrptimeSupported(fn, name)) {
+            SetReason(reason_out, "UNSUPPORTED_GPU_STRPTIME: " + fn.function.name);
+            return ExprGpuCapability::UNSUPPORTED;
+        }
+        if (IsGpuJsonFuncName(name) && !IsGpuJsonFuncSupported(fn, name)) {
+            SetReason(reason_out, "UNSUPPORTED_GPU_JSON: " + fn.function.name);
             return ExprGpuCapability::UNSUPPORTED;
         }
         bool any_hugeint = (fn.return_type.id() == LogicalTypeId::HUGEINT);

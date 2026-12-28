@@ -44,18 +44,36 @@ struct StrpTok {
 struct StrpProg {
     uint8_t num_toks;
     uint8_t has_tz;
-    uint8_t try_mode; // 0 strict, 1 try_strptime, 2 TRY(strptime) preserves special dates
-    uint8_t ns_mode;  // 1 = return TIMESTAMP_NS (nanoseconds)
+    uint8_t try_mode;   // 0 strict, 1 try_strptime, 2 TRY(strptime) preserves special dates
+    uint8_t ns_mode;    // 1 = return TIMESTAMP_NS (nanoseconds)
+    uint8_t multi_mode; // 0 single/final, 1 strict non-final, 2 TRY non-final (INT64_MIN sentinel)
     uint8_t lits[128];
     StrpTok toks[48];
 };
 
+enum StrpRowStatus : uint8_t {
+    kStrpOk = 0u,
+    kStrpSyntaxMismatch = 1u,
+    kStrpRangeConvErr = 2u
+};
+
+enum StrpAction : uint8_t {
+    kStrpActionValid = 0u,
+    kStrpActionNull = 1u,
+    kStrpActionInvalidInput = 2u,
+    kStrpActionConvError = 3u
+};
+
+static constexpr int64_t kStrpTryRangeSentinel = (-9223372036854775807LL - 1LL);
+
 inline bool CompileStrptimeFormat(const char *fmt, uint32_t fmt_len, uint64_t flags, StrpProg &out) {
     const uint8_t try_mode = flags & 4u ? 2u : (flags & 1u ? 1u : 0u);
     const uint8_t ns_mode = flags & 2u ? 1u : 0u;
+    const uint8_t multi_mode = flags & 16u ? 2u : (flags & 8u ? 1u : 0u);
     out = StrpProg{};
     out.try_mode = try_mode;
     out.ns_mode = ns_mode;
+    out.multi_mode = multi_mode;
     if (!fmt || fmt_len == 0u || fmt_len > 128u) return false;
     uint8_t lit_used = 0u;
     uint8_t ntoks = 0u;
@@ -177,8 +195,9 @@ TENZZA_HD TENZZA_FORCEINLINE bool MatchCiWordExact(const uint8_t *p, uint32_t po
     return tail == len;
 }
 
-TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const uint8_t *p,
-                                                    uint32_t len, int64_t &ts_out) {
+TENZZA_HD TENZZA_FORCEINLINE StrpRowStatus ParseStrptimeRowStatus(const StrpProg &prog,
+                                                                  const uint8_t *p, uint32_t len,
+                                                                  int64_t &ts_out) {
     int32_t year = 1900, month = 1, day = 1, hour = 0, minute = 0, sec = 0, sub_ns = 0;
     int32_t ampm = 0; // 0=none, 1=AM, 2=PM
     int32_t doy_val = 0;
@@ -199,12 +218,12 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
             if (prog.try_mode == 1u) {
                 const int64_t d1900 = calendar::DaysFromCivil(1900, 1, 1);
                 ts_out = prog.ns_mode ? (d1900 * 86400000000000LL) : (d1900 * 86400000000LL);
-                return true;
+                return kStrpOk;
             }
             if (special_kind == 1) ts_out = INT64_MAX;
             else if (special_kind == 2) ts_out = -INT64_MAX;
             else ts_out = 0LL;
-            return true;
+            return kStrpOk;
         }
     }
 
@@ -231,11 +250,11 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
             while (l < tok.lit_len) {
                 const uint8_t lc = prog.lits[tok.lit_off + l];
                 if (IsAsciiSpace(lc)) {
-                    if (pos >= len || !IsAsciiSpace(p[pos])) return false;
+                    if (pos >= len || !IsAsciiSpace(p[pos])) return kStrpSyntaxMismatch;
                     while (pos < len && IsAsciiSpace(p[pos])) ++pos;
                     while (l < tok.lit_len && IsAsciiSpace(prog.lits[tok.lit_off + l])) ++l;
                 } else {
-                    if (pos >= len || p[pos] != lc) return false;
+                    if (pos >= len || p[pos] != lc) return kStrpSyntaxMismatch;
                     ++pos;
                     ++l;
                 }
@@ -243,16 +262,16 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
             continue;
         }
         if (tok.kind == kSpAmPm) {
-            if (pos + 2u > len) return false;
+            if (pos + 2u > len) return kStrpSyntaxMismatch;
             const uint8_t c0 = ToLowerAscii(p[pos]);
             const uint8_t c1 = ToLowerAscii(p[pos + 1u]);
-            if (c1 != 'm' || (c0 != 'a' && c0 != 'p')) return false;
+            if (c1 != 'm' || (c0 != 'a' && c0 != 'p')) return kStrpSyntaxMismatch;
             ampm = (c0 == 'p') ? 2 : 1;
             pos += 2u;
             continue;
         }
         if (tok.kind == kSpMonthAbbr) {
-            if (pos + 3u > len) return false;
+            if (pos + 3u > len) return kStrpSyntaxMismatch;
             int32_t found = -1;
             for (int32_t m = 0; m < 12; ++m) {
                 if (ToLowerAscii(p[pos]) == static_cast<uint8_t>(kMonAbbr[m][0]) &&
@@ -262,7 +281,7 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
                     break;
                 }
             }
-            if (found < 0) return false;
+            if (found < 0) return kStrpSyntaxMismatch;
             month = found;
             pos += 3u;
             continue;
@@ -281,12 +300,12 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
                     if (eq) { found = m + 1; pos += ml; break; }
                 }
             }
-            if (found < 0) return false;
+            if (found < 0) return kStrpSyntaxMismatch;
             month = found;
             continue;
         }
         if (tok.kind == kSpWdayAbbr) {
-            if (pos + 3u > len) return false;
+            if (pos + 3u > len) return kStrpSyntaxMismatch;
             bool ok_w = false;
             for (int32_t w = 0; w < 7; ++w) {
                 if (ToLowerAscii(p[pos]) == static_cast<uint8_t>(kWdayAbbr[w][0]) &&
@@ -296,7 +315,7 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
                     break;
                 }
             }
-            if (!ok_w) return false;
+            if (!ok_w) return kStrpSyntaxMismatch;
             pos += 3u;
             continue;
         }
@@ -314,11 +333,11 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
                     if (eq) { ok_w = true; pos += wl; break; }
                 }
             }
-            if (!ok_w) return false;
+            if (!ok_w) return kStrpSyntaxMismatch;
             continue;
         }
         if (tok.kind == kSpUtcOff) {
-            if (!utc_offset::ParseUtcOffset(p, len, pos, tz_off_sec)) return false;
+            if (!utc_offset::ParseUtcOffset(p, len, pos, tz_off_sec)) return kStrpSyntaxMismatch;
             continue;
         }
         // Numeric specifier
@@ -329,37 +348,37 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
             ++pos;
             ++digs;
         }
-        if (digs == 0u) return false;
+        if (digs == 0u) return kStrpSyntaxMismatch;
         switch (tok.kind) {
         case kSpYear4: year = static_cast<int32_t>(val); break;
         case kSpYear2:
-            if (val >= 100ULL) return false;
+            if (val >= 100ULL) return kStrpSyntaxMismatch;
             year = (val >= 69ULL) ? (1900 + static_cast<int32_t>(val)) : (2000 + static_cast<int32_t>(val));
             break;
         case kSpMonth:
-            if (val < 1ULL || val > 12ULL) return false;
+            if (val < 1ULL || val > 12ULL) return kStrpSyntaxMismatch;
             month = static_cast<int32_t>(val);
             has_numeric_md = true;
             break;
         case kSpDay:
-            if (val < 1ULL || val > 31ULL) return false;
+            if (val < 1ULL || val > 31ULL) return kStrpSyntaxMismatch;
             day = static_cast<int32_t>(val);
             has_numeric_md = true;
             break;
         case kSpHour24:
-            if (val >= 24ULL) return false;
+            if (val >= 24ULL) return kStrpSyntaxMismatch;
             hour = static_cast<int32_t>(val);
             break;
         case kSpHour12:
-            if (val < 1ULL || val > 12ULL) return false;
+            if (val < 1ULL || val > 12ULL) return kStrpSyntaxMismatch;
             hour = static_cast<int32_t>(val);
             break;
         case kSpMin:
-            if (val >= 60ULL) return false;
+            if (val >= 60ULL) return kStrpSyntaxMismatch;
             minute = static_cast<int32_t>(val);
             break;
         case kSpSec:
-            if (val >= 60ULL) return false;
+            if (val >= 60ULL) return kStrpSyntaxMismatch;
             sec = static_cast<int32_t>(val);
             break;
         case kSpMicros:
@@ -375,26 +394,26 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
             sub_ns = static_cast<int32_t>(val);
             break;
         case kSpDoy:
-            if (val < 1ULL || val > 366ULL) return false;
+            if (val < 1ULL || val > 366ULL) return kStrpSyntaxMismatch;
             // Numeric month/day takes precedence. Named months do not
             // suppress an ordinal day, and two active ordinals conflict.
-            if (!has_numeric_md && doy_val != 0) return false;
+            if (!has_numeric_md && doy_val != 0) return kStrpSyntaxMismatch;
             doy_val = static_cast<int32_t>(val);
             break;
         case kSpWday06:
-            if (val > 6ULL) return false;
+            if (val > 6ULL) return kStrpSyntaxMismatch;
             break;
         case kSpWday17:
-            if (val < 1ULL || val > 7ULL) return false;
+            if (val < 1ULL || val > 7ULL) return kStrpSyntaxMismatch;
             break;
         default:
-            return false;
+            return kStrpSyntaxMismatch;
         }
     }
     while (pos < len && IsAsciiSpace(p[pos])) ++pos;
-    if (pos != len) return false;
+    if (pos != len) return kStrpSyntaxMismatch;
     if (ampm != 0) {
-        if (hour < 0 || hour > 12) return false;
+        if (hour < 0 || hour > 12) return kStrpSyntaxMismatch;
         if (ampm == 1) {
             if (hour == 12) hour = 0;
         } else {
@@ -406,7 +425,7 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
         // DuckDB 1.3.0 allows %j == 366 even in non-leap years (rolls over to next Jan 1).
         days = calendar::DaysFromCivil(year, 1, 1) + static_cast<int64_t>(doy_val - 1);
     } else {
-        if (day > calendar::DaysInMonthGregorian(year, month)) return false;
+        if (day > calendar::DaysInMonthGregorian(year, month)) return kStrpRangeConvErr;
         days = calendar::DaysFromCivil(year, month, day);
     }
     if (prog.ns_mode != 0u) {
@@ -416,15 +435,39 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const u
         int64_t midnight = 0LL;
         if (!semantics::CheckedMulI64(days, 86400000000000LL, midnight) ||
             !semantics::CheckedAddI64(midnight, seconds * 1000000000LL + sub_ns, ts_out)) {
-            return false;
+            return kStrpRangeConvErr;
         }
-        if (prog.try_mode == 1u && (ts_out == INT64_MAX || ts_out == -INT64_MAX)) return false;
+        if (prog.try_mode == 1u && (ts_out == INT64_MAX || ts_out == -INT64_MAX)) {
+            return kStrpRangeConvErr;
+        }
     } else {
         ts_out = days * 86400000000LL + static_cast<int64_t>(hour) * 3600000000LL +
                  static_cast<int64_t>(minute) * 60000000LL + static_cast<int64_t>(sec) * 1000000LL +
                  static_cast<int64_t>((sub_ns + 500) / 1000) - static_cast<int64_t>(tz_off_sec) * 1000000LL;
     }
-    return true;
+    return kStrpOk;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool ParseStrptimeRow(const StrpProg &prog, const uint8_t *p,
+                                                   uint32_t len, int64_t &ts_out) {
+    return ParseStrptimeRowStatus(prog, p, len, ts_out) == kStrpOk;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE StrpAction EvalStrptimeRowAction(const StrpProg &prog,
+                                                              const uint8_t *p, uint32_t len,
+                                                              int64_t &ts_out) {
+    const StrpRowStatus st = ParseStrptimeRowStatus(prog, p, len, ts_out);
+    if (st == kStrpOk) return kStrpActionValid;
+    if (st == kStrpRangeConvErr) {
+        if (prog.try_mode == 0u || prog.multi_mode == 1u) return kStrpActionConvError;
+        if (prog.multi_mode == 2u) {
+            ts_out = kStrpTryRangeSentinel;
+            return kStrpActionValid;
+        }
+        return kStrpActionNull;
+    }
+    return (prog.try_mode == 0u && prog.multi_mode == 0u) ? kStrpActionInvalidInput
+                                                          : kStrpActionNull;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE bool ParseDoubleDigit(const uint8_t *p, uint32_t len, uint32_t &i,
