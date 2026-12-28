@@ -758,9 +758,8 @@ bool ExecuteColdTzdbLimitEarlyStop(ExecRuntimeState &state, const ExecNode &root
 }
 #endif
 
-ScanDispatchKind ResolveEffectiveScanDispatch(const ExecRuntimeState &state, const ExecNode &node,
+ScanDispatchKind ResolveEffectiveScanDispatch(const ExecRuntimeState & /*state*/, const ExecNode &node,
                                               const PhysicalNodePlan &plan) {
-    const bool t1 = IsScanTier1Base(state, &plan);
     const ScanDispatchKind raw = plan.scan_dispatch;
     if (node.kind == ExecNodeKind::FILTER || node.kind == ExecNodeKind::PROJECTION) {
         return (raw == ScanDispatchKind::StandardScan) ? ScanDispatchKind::FusedStoreScanFilterProj : raw;
@@ -771,7 +770,7 @@ ScanDispatchKind ResolveEffectiveScanDispatch(const ExecRuntimeState &state, con
         return raw;
     }
     if (node.kind == ExecNodeKind::TOP_N) {
-        if (raw == ScanDispatchKind::TopNStoreScan) return t1 ? ScanDispatchKind::StandardScan : ScanDispatchKind::TopNStoreScan;
+        if (raw == ScanDispatchKind::TopNStoreScan) return ScanDispatchKind::StandardScan;
         return raw;
     }
     if (IsScanLeafKind(node.kind)) {
@@ -862,7 +861,6 @@ DeviceTable ExecuteFusedProjectionDispatch(ExecRuntimeState &state, const ExecNo
           (node.children[0]->kind == ExecNodeKind::FILTER &&
            node.children[0]->children.size() == 1u && node.children[0]->children[0] &&
            state.dag_cte_cache->FindBinding(*node.children[0]->children[0]) != nullptr)));
-    if (!child_dag_cached && ExecuteFusedStoreScanProjection(state, node, out, &plan)) return out;
     if (!child_dag_cached && node.children.size() == 1u && node.children[0]) {
         bool pcomp = false;
         for (size_t i = 0u; i < node.expressions.size(); ++i) {
@@ -955,7 +953,7 @@ DeviceTable GpuScanSource::ExecuteDispatch(ExecRuntimeState &state, const ExecNo
     ScopedActivePlanGuard plan_guard(state, &plan);
     auto run_topn_fb = [&]() -> DeviceTable {
         if (node.children.empty() || !node.children[0]) throw InternalException(std::string(OwnerTag(OwnerComponent::PlannerLower)) + " TOP_N node missing child");
-        return ExecuteSortOrTopNOnTable(state, node, ExecuteChildNodeResetPlan(state, *node.children[0], child_cb));
+        return GpuSortTopNSink::ExecuteSortOrTopN(state, node, child_cb, &plan);
     };
     switch (ResolveEffectiveScanDispatch(state, node, plan)) {
     case ScanDispatchKind::StandardScan:
@@ -976,14 +974,9 @@ DeviceTable GpuScanSource::ExecuteDispatch(ExecRuntimeState &state, const ExecNo
     case ScanDispatchKind::DistinctLimitStream:
         if (node.kind != ExecNodeKind::LIMIT) throw InternalException(std::string(OwnerTag(OwnerComponent::OptimizerRoute)) + " ScanDispatchKind limit dispatch requires LIMIT node");
         return GpuLimitOp::ExecuteLimit(state, node, child_cb, &plan);
-    case ScanDispatchKind::TopNStoreScan: {
+    case ScanDispatchKind::TopNStoreScan:
         if (node.kind != ExecNodeKind::TOP_N) throw InternalException(std::string(OwnerTag(OwnerComponent::OptimizerRoute)) + " ScanDispatchKind::TopNStoreScan requires TOP_N node");
-#ifdef TENZZA_PACKED_VARCHAR_130
-        DeviceTable out;
-        if (ExecuteTopNOverStoreScan(state, node, out, &plan)) return out;
-#endif
         return run_topn_fb();
-    }
     }
     throw InternalException(std::string(OwnerTag(OwnerComponent::ExecutorExec)) + " unreachable ScanDispatchKind in GpuScanSource::ExecuteDispatch");
 }
@@ -1653,15 +1646,6 @@ bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNod
     const bool sreq = (scan_dec.mode == AqeScanMorselChoice::StreamingRowGroup);
     const bool is_whole_filtered =
         (scan_dec.mode == AqeScanMorselChoice::WholeFilteredCompressedScan);
-#ifdef TENZZA_PACKED_VARCHAR_130
-    if (!has_row_limit && !sreq && !is_whole_filtered && root.kind == ExecNodeKind::PROJECTION &&
-        ExecuteFusedStoreScanProjection(state, root, out, &root_plan)) {
-        if (scan_dec.has_trigger) {
-            AqeRuntimeDriver::RecordScanTrigger(scan_dec.trigger, state.profiler, state.aqe_driver);
-        }
-        return true;
-    }
-#endif
     const ExecNode *fflt =
         (!sreq && !is_whole_filtered && !ops_bu.empty() &&
          ops_bu[0]->kind == ExecNodeKind::FILTER && leaf->kind == ExecNodeKind::SEQ_SCAN)
@@ -2393,8 +2377,6 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
         if (!surv) { out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
         hsel = (surv < src.total_rows);
     }
-    if (hsel && !whole_filtered_mode &&
-        MaterializeTinyTzdbRowsToHostTable(state, src, fos, ftypes, fbinds, d_surv.Data(), surv, "StoreScanOrFilter:host_point_rids", out_table)) return true;
     std::vector<DeviceColumn> oc;
     try {
         if (!MaterializeSelectedStoreColsOnGpu(state, src, fos, hsel ? d_surv.As<int32_t>() : nullptr, hsel ? surv : src.total_rows, rrefs, oc, hsel ? &d_surv : nullptr)) {

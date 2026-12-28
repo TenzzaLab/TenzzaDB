@@ -5,6 +5,7 @@
 // ZERO non-alias Try* defs (SC-19a).
 
 #include "executor/ops_internal.hpp"
+#include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "abi/column_bridge.hpp"
@@ -18,12 +19,12 @@
 #include "tenzza_types.h"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
-#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,6 +49,12 @@ std::vector<TzdbGpuColSpec> ToTzdbColSpecs(const std::vector<ops_detail::StoreCo
     for (size_t i = 0u; i < specs.size(); ++i) out.emplace_back(specs[i].storage_idx, specs[i].cidx, specs[i].logical_type, specs[i].dtype, specs[i].is_varchar, specs[i].is_row_id);
     return out;
 }
+TenzzaColumnView MakeValidMaskView(uint64_t *bits, uint64_t n) {
+    TenzzaColumnView v; std::memset(&v, 0, sizeof(v));
+    v.d_valid_bits = bits; v.row_count = n; v.dtype = TENZZA_DTYPE_U8;
+    v.storage_kind = TENZZA_STORAGE_FLAT; v.has_nulls = 1u;
+    return v;
+}
 DeviceColumn BuildStoreRowIdColumnOnGpu(ExecRuntimeState &state, const DeviceBuffer *d_ids_opt, uint64_t out_rows) {
     if (out_rows == 0ULL) return AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL, 0ULL, false, state.device_id);
     if (d_ids_opt != nullptr) {
@@ -69,6 +76,39 @@ namespace ops_detail {
 
 bool ResolveStoreScanSource(ExecRuntimeState &state, const ExecNode &scan_node, StoreScanSource &out) {
     return scan_source_detail::ResolveStoreScanSourceCore(state, scan_node, out);
+}
+bool EvalStoreScanFiltersToSelection(ExecRuntimeState &state, const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, std::unordered_map<uint32_t, DeviceColumn> &resident_refs, bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null, bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask, DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt) {
+    return scan_source_detail::EvalStoreScanFiltersToSelectionCore(state, src, scan_node, extra_filter_or_null, scan_out_specs, resident_refs, has_selection_out, d_surv_ids_out, surviving_out, pred_out_or_null, skip_select_nonzero, allow_varchar_lazy_mask, defer_select_nonzero_for_lazy_mask, bitmask_out_or_null, plan_opt);
+}
+void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state, DeviceColumn &gathered_col,
+                                           const DeviceColumn &cond_col, bool col_on_then) {
+    const uint64_t n = gathered_col.row_count;
+    if (n == 0ULL || !gathered_col.has_nulls || gathered_col.valid_bits.Empty()) return;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    const uint64_t words = BitmaskWordCount(n);
+    DeviceBuffer cond_bits = PackBoolColumnToBitmaskOnGpu(cond_col, state.device_id);
+    state.RecordKernelLaunch(1ULL);
+    DeviceBuffer lit_bits;
+    if (col_on_then) {
+        lit_bits.Allocate(fused_stage_op::SaturatingMulU64(words, sizeof(uint64_t)), state.device_id);
+        TenzzaColumnView vi = MakeValidMaskView(cond_bits.As<uint64_t>(), n),
+                         vn = MakeValidMaskView(lit_bits.As<uint64_t>(), n);
+        CheckPrimStatus(papi.elementwise_where(TENZZA_EW_VALIDITY_NOT, nullptr, &vi, nullptr, 0LL, 0LL, &vn, state.device_id),
+                        "FusedCondVarcharProj:VALIDITY_NOT");
+        state.RecordKernelLaunch(1ULL);
+    } else {
+        lit_bits = std::move(cond_bits);
+    }
+    DeviceBuffer out_valid(fused_stage_op::SaturatingMulU64(words, sizeof(uint64_t)), state.device_id);
+    TenzzaColumnView vg = MakeValidMaskView(gathered_col.valid_bits.As<uint64_t>(), n),
+                     vl = MakeValidMaskView(lit_bits.As<uint64_t>(), n),
+                     vo = MakeValidMaskView(out_valid.As<uint64_t>(), n);
+    CheckPrimStatus(papi.elementwise_where(TENZZA_EW_VALIDITY_OR, nullptr, &vg, &vl, 0LL, 0LL, &vo, state.device_id),
+                    "FusedCondVarcharProj:VALIDITY_OR");
+    state.RecordKernelLaunch(1ULL);
+    gathered_col.has_nulls = (vo.has_nulls != 0u);
+    if (gathered_col.has_nulls) gathered_col.valid_bits = std::move(out_valid);
+    else gathered_col.valid_bits.Reset();
 }
 
 bool ResolveStoreColSpec(const StoreScanSource &src, const ColumnIndex &ci, StoreColSpec &out) {
@@ -287,22 +327,6 @@ bool ResolveScanOutputSpecs(const StoreScanSource &src, const ExecNode &scan_nod
         if (i < scan_node.output_types.size()) sp.logical_type = scan_node.output_types[i];
         scan_out_specs.push_back(sp);
     }
-    return true;
-}
-
-bool MaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScanSource &src,
-                                        const std::vector<StoreColSpec> &final_specs,
-                                        const vector<LogicalType> &out_types,
-                                        const vector<ColumnBinding> &out_bindings,
-                                        const void *d_row_ids_u32, uint64_t out_count,
-                                        const char *d2h_label, DeviceTable &out_table) {
-    if (!src.tz) return false;
-    shared_ptr<ColumnDataCollection> host_coll;
-    if (!TryFetchTinyTzdbRowsToHostCollection(
-            state.exec_ctx.client, state.device_id, *src.tz, src.store, src.table_hash,
-            src.total_rows, ToTzdbColSpecs(final_specs), out_types, d_row_ids_u32, out_count,
-            d2h_label, host_coll)) return false;
-    out_table = MakeHostBackedTable(state, host_coll, out_bindings);
     return true;
 }
 

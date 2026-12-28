@@ -223,20 +223,12 @@ bool ResolveStoreColByPrimaryIdx(const StoreScanSource &src, idx_t primary_idx, 
 bool PruneTzdbRowGroupsFromGpuPreds(const TzdbTableHandle &tz, const std::vector<StoreColSpec> &filter_specs,
                                     const vector<ColumnBinding> &filter_bindings,
                                     const vector<unique_ptr<Expression>> &all_preds, RowGroupPruneResult &pr_out);
-bool MaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScanSource &src,
-                                        const std::vector<StoreColSpec> &final_specs, const vector<LogicalType> &out_types,
-                                        const vector<ColumnBinding> &out_bindings, const void *d_row_ids_u32,
-                                        uint64_t out_count, const char *d2h_label, DeviceTable &out_table);
 bool EvalStoreScanFiltersToSelection(
     ExecRuntimeState &state, const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null,
     const std::vector<StoreColSpec> &scan_out_specs, std::unordered_map<uint32_t, DeviceColumn> &resident_refs,
     bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null = nullptr,
     bool skip_select_nonzero = false, bool allow_varchar_lazy_mask = false, bool defer_select_nonzero_for_lazy_mask = false,
     DeviceBuffer *bitmask_out_or_null = nullptr, const PhysicalNodePlan *plan_opt = nullptr);
-bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table,
-                                     const PhysicalNodePlan *plan_opt = nullptr);
-bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table,
-                              const PhysicalNodePlan *plan_opt = nullptr);
 #endif
 } // namespace ops_detail
 

@@ -2,7 +2,7 @@
 // Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet GPU Sort/TopN, Limit, Distinct, Window, and SetOp Sinks with Single
-// `switch (<op>_dispatch)`, `IAqeAdaptable`, & Shared Store-Scan Late-Materialization.
+// `switch (<op>_dispatch)` and `IAqeAdaptable`.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO TLS;
 // ZERO mutable statics; ZERO static estimates (SC-19b); ZERO Try* defs (SC-19a).
 
@@ -34,10 +34,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -71,76 +68,6 @@ DeviceColumn MuxColumnsOnBoolOnGpu(ExecRuntimeState &state, const DeviceColumn &
                                    const DeviceColumn &fc, const LogicalType &ot) {
     return tc.IsNativeNested() ? MuxNativeNestedColumnsOnGpu(cond, tc, fc, state.device_id) : gpu_micro::EvalSelectOp(state, cond, tc, fc, ot);
 }
-
-void MarkUncondProjRefs(const Expression &expr, const std::unordered_map<uint64_t, size_t> &bmap, std::vector<uint8_t> &used) {
-    const ExpressionClass cls = expr.GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
-        const auto &cr = expr.Cast<BoundColumnRefExpression>();
-        if (cr.depth == 0) { auto it = bmap.find(PackBindingKey(cr.binding)); if (it != bmap.end() && it->second < used.size()) used[it->second] = 1u; }
-        return;
-    }
-    if (cls == ExpressionClass::BOUND_REF) { const idx_t i = expr.Cast<BoundReferenceExpression>().index; if (i < used.size()) used[static_cast<size_t>(i)] = 1u; return; }
-    if (cls == ExpressionClass::BOUND_CASE || cls == ExpressionClass::BOUND_CONJUNCTION ||
-        (cls == ExpressionClass::BOUND_OPERATOR && expr.Cast<BoundOperatorExpression>().GetExpressionType() == ExpressionType::OPERATOR_COALESCE) ||
-        (cls == ExpressionClass::BOUND_FUNCTION && CanonicalFuncName(expr.Cast<BoundFunctionExpression>()) == "nullif")) return;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &ch) { MarkUncondProjRefs(ch, bmap, used); });
-}
-
-bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const ExecNode &pn, const std::unordered_map<uint64_t, size_t> &bmap, size_t &budget) {
-    return ast_analysis::InlineSingleProjLayer(expr_ptr, pn, &bmap, nullptr, nullptr, &budget, false);
-}
-
-void MapLocalRowIdsThroughSelection(ExecRuntimeState &state, const DeviceBuffer &d_surv, uint64_t surv,
-                                    const DeviceBuffer &d_loc, uint64_t ocnt, DeviceBuffer &d_base, const char *tag) {
-    d_base.Allocate(ocnt * sizeof(uint32_t), state.device_id);
-    TenzzaColumnView sv{}, mv{}; sv.d_data = d_surv.Data(); sv.row_count = surv; sv.dtype = TENZZA_DTYPE_U32; sv.storage_kind = TENZZA_STORAGE_FLAT;
-    mv.d_data = d_base.Data(); mv.row_count = ocnt; mv.dtype = TENZZA_DTYPE_U32; mv.storage_kind = TENZZA_STORAGE_FLAT;
-    CheckPrimStatus(GetPrimitivesApi().gather(&sv, d_loc.As<int32_t>(), ocnt, 0u, &mv, state.device_id), tag); state.RecordKernelLaunch(1ULL);
-}
-
-#ifdef TENZZA_PACKED_VARCHAR_130
-bool NormalizeBaseBoundRefs(unique_ptr<Expression> &expr_ptr, const std::vector<StoreColSpec> &bspecs, const vector<ColumnBinding> &bbinds) {
-    vector<LogicalType> ts; ts.reserve(bspecs.size());
-    for (size_t i = 0u; i < bspecs.size(); ++i) ts.push_back(bspecs[i].logical_type);
-    return ast_analysis::NormalizeBoundRefsToColRefs(expr_ptr, ts, bbinds);
-}
-bool PeelStoreScanProjFilterStack(ExecRuntimeState &state, const ExecNode *rc, bool rej_cte, StoreScanProjFilterStack &out) {
-    out = StoreScanProjFilterStack();
-    auto cached = [&](const ExecNode &n) { return rej_cte && state.dag_cte_cache && state.dag_cte_cache->FindBinding(n); };
-    const ExecNode *cur = rc;
-    while (cur && cur->kind == ExecNodeKind::PROJECTION && out.mid_projs.size() < 4u) {
-        if (cur->children.size() != 1u || !cur->children[0] || cur->expressions.size() != cur->output_bindings.size() || cached(*cur)) return false;
-        out.mid_projs.push_back(cur); cur = cur->children[0].get();
-    }
-    if (cur && cur->kind == ExecNodeKind::FILTER) {
-        if (cur->children.size() != 1u || !cur->children[0] || cached(*cur)) return false;
-        out.mid_filter = cur; cur = cur->children[0].get();
-    }
-    if (!cur || cur->kind != ExecNodeKind::SEQ_SCAN || cached(*cur)) return false;
-    out.scan_node = cur;
-    if (!ResolveStoreScanSource(state, *out.scan_node, out.src) || !ResolveScanOutputSpecs(out.src, *out.scan_node, out.scan_out_specs)) return false;
-    const vector<ColumnBinding> *binds = out.mid_filter ? &out.mid_filter->output_bindings : &out.scan_node->output_bindings;
-    if (out.mid_filter && !out.mid_filter->projection_map.empty()) {
-        for (size_t i = 0u; i < out.mid_filter->projection_map.size(); ++i) {
-            if (out.mid_filter->projection_map[i] >= out.scan_out_specs.size()) return false;
-            out.base_specs.push_back(out.scan_out_specs[out.mid_filter->projection_map[i]]);
-        }
-    } else out.base_specs = out.scan_out_specs;
-    if (out.base_specs.size() != binds->size()) return false;
-    out.base_bindings = *binds; out.mid_bmaps.resize(out.mid_projs.size());
-    for (size_t p = 0u; p < out.mid_projs.size(); ++p)
-        for (size_t i = 0u; i < out.mid_projs[p]->output_bindings.size(); ++i) out.mid_bmaps[p][PackBindingKey(out.mid_projs[p]->output_bindings[i])] = i;
-    for (size_t i = 0u; i < out.base_bindings.size(); ++i) out.base_bind_to_slot[PackBindingKey(out.base_bindings[i])] = i;
-    return true;
-}
-
-bool InlineNormalizeStoreExpr(const StoreScanProjFilterStack &st, const Expression &expr, size_t max_b, unique_ptr<Expression> &out) {
-    unique_ptr<Expression> cp = expr.Copy(); size_t b = max_b;
-    for (size_t p = 0u; p < st.mid_projs.size(); ++p) if (!InlineSingleProjLayer(cp, *st.mid_projs[p], st.mid_bmaps[p], b)) return false;
-    if (!NormalizeBaseBoundRefs(cp, st.base_specs, st.base_bindings) || cp->IsVolatile() || cp->HasSubquery()) return false;
-    CheckNonBinaryCollationOrThrow(*cp); out = std::move(cp); return true;
-}
-#endif
 
 void GpuMorselSinkBase::ConsumeMorsel(DeviceId device_id, TenzzaStream, uint32_t slot, GpuMorsel &&m) {
     last_stream_slot_ = slot;
@@ -374,11 +301,6 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
         case ExecNodeKind::AGGREGATE:
             if (can_t2) { try { if (ExecuteTopNOverAggregate(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
             if (ExecutePartitionedChunkedTopNOverAgg(state, node, out_table) || ExecutePartitionedTopNOverDistinctAgg(state, node, out_table)) return true;
-            break;
-        case ExecNodeKind::SEQ_SCAN:
-#ifdef TENZZA_PACKED_VARCHAR_130
-            if (!hto && can_t2) { try { if (ExecuteTopNOverStoreScan(state, node, out_table, nullptr)) return true; } catch (const FlatVarcharOverflowException &) {} }
-#endif
             break;
         default: break;
         }

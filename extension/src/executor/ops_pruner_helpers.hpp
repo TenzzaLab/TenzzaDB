@@ -3,7 +3,7 @@
 //   1. Direct multi-predicate masked string bitmask extraction & dispatch (F3).
 //   2. Sibling cheap fixed predicate fusion & direct-to-bitmask E3/TinyAlu/E5 dispatch (F1).
 //   3. Recursive span-native .tzdb RowGroup ZoneMap pruning (AND/OR/BETWEEN/IN) + span bitmask.
-//   4. F9 RG ZoneMap Top-K pruning helpers & non-throwing payload expression guard.
+//   4. Non-throwing payload expression guard.
 // ZERO optimizer/ includes; ZERO SC-07 tier-flag tokens; ZERO SC-08 violations;
 // ZERO static estimates (SC-19b); ZERO Try* defs/decls (SC-19a).
 #pragma once
@@ -277,46 +277,9 @@ inline DeviceBuffer BuildCompactSpanBitmaskOnGpu(const std::vector<std::pair<uin
     return bits;
 }
 
-// 4. F9 RG Zone-Map Top-K Pruning & Non-Throwing Payload Expression Guards
+// 4. Non-Throwing Payload Expression Guard
 inline bool IsNonThrowingPayloadExpr(const Expression &expr) {
     return ast_analysis::IsNonThrowingExpr(expr, ast_analysis::NonThrowingProofMode::PAYLOAD_PRUNER);
-}
-inline size_t PruneUnfilteredTopKRowGroupsByZoneMap(const TzdbTableHandle *tz_or_null, uint32_t ord0_cidx,
-                                                    uint64_t target_window, bool descending, bool nulls_first,
-                                                    std::vector<RowGroupInfo> &rgs_inout) {
-    return ast_analysis::PruneUnfilteredTopKRowGroupsByZoneMap(tz_or_null, ord0_cidx, target_window, descending, nulls_first, rgs_inout);
-}
-inline bool ExtractTopKKeyInt64(const Value &val, const LogicalType &col_type, bool &is_null_out, int64_t &val_out) {
-    return ast_analysis::ExtractTopKKeyInt64(val, col_type, is_null_out, val_out);
-}
-inline bool BuildRowIdsFromRowGroupsOnGpu(ExecRuntimeState &state, const std::vector<RowGroupInfo> &rgs,
-                                          DeviceBuffer &d_ids_out, uint64_t &total_rows_out) {
-    d_ids_out.Reset(); total_rows_out = 0ULL;
-    std::vector<std::pair<uint64_t, uint64_t>> spans, merged; spans.reserve(rgs.size());
-    for (size_t i = 0u; i < rgs.size(); ++i) if (rgs[i].row_count > 0u) spans.push_back(std::make_pair(rgs[i].row_start, static_cast<uint64_t>(rgs[i].row_count)));
-    if (spans.empty()) return true;
-    std::sort(spans.begin(), spans.end(), [](const std::pair<uint64_t, uint64_t> &a, const std::pair<uint64_t, uint64_t> &b) { return a.first < b.first; });
-    uint64_t total = 0ULL;
-    for (size_t i = 0u; i < spans.size(); ++i) {
-        if (!merged.empty() && merged.back().first + merged.back().second == spans[i].first) merged.back().second += spans[i].second;
-        else merged.push_back(spans[i]);
-        total += spans[i].second;
-    }
-    if (total == 0ULL || total > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
-    if (merged.size() == 1u) { d_ids_out = MakeArangeI32OnGpu(static_cast<int64_t>(merged[0].first), merged[0].second, state.device_id); state.RecordKernelLaunch(1ULL); total_rows_out = merged[0].second; return true; }
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (papi.fill_spans_u32 != nullptr && merged.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
-        std::vector<uint32_t> h_st(merged.size()), h_off(merged.size()), h_ln(merged.size()); uint64_t run = 0ULL;
-        for (size_t s = 0u; s < merged.size(); ++s) { h_st[s] = static_cast<uint32_t>(merged[s].first); h_off[s] = static_cast<uint32_t>(run); h_ln[s] = static_cast<uint32_t>(merged[s].second); run += merged[s].second; }
-        d_ids_out.Allocate(run * sizeof(uint32_t), state.device_id);
-        CheckPrimStatus(papi.fill_spans_u32(&h_st[0], &h_off[0], &h_ln[0], static_cast<uint32_t>(merged.size()), run, d_ids_out.As<uint32_t>(), state.device_id), "BuildRowIdsFromRowGroupsOnGpu:fill_spans_u32");
-        state.RecordKernelLaunch(1ULL); total_rows_out = run; return true;
-    }
-    std::vector<uint32_t> h_ids; h_ids.reserve(static_cast<size_t>(total));
-    for (size_t s = 0u; s < merged.size(); ++s) for (uint32_t k = 0u; k < static_cast<uint32_t>(merged[s].second); ++k) h_ids.push_back(static_cast<uint32_t>(merged[s].first) + k);
-    d_ids_out.Allocate(static_cast<uint64_t>(h_ids.size()) * sizeof(uint32_t), state.device_id);
-    d_ids_out.CopyFromHost(&h_ids[0], static_cast<uint64_t>(h_ids.size()) * sizeof(uint32_t));
-    total_rows_out = static_cast<uint64_t>(h_ids.size()); return true;
 }
 
 } // namespace pruner_helpers

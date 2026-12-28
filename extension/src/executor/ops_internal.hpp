@@ -48,8 +48,6 @@ void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 // Cross-TU public operator helpers.
 bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &node, const ColumnDataCollection &in_coll,
                                        const vector<ColumnBinding> &in_bindings, ColumnDataCollection &out_collection);
-bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &input,
-                                           ColumnDataCollection &out_collection);
 uint64_t EstimateGroupedAggNdv(ExecRuntimeState &state, const ExecNode &agg_node,
                                uint64_t input_row_count);
 
@@ -329,21 +327,6 @@ struct StoreColSpec {
     StoreColSpec() : cidx(0u), dtype(TENZZA_DTYPE_I64), is_varchar(false), is_row_id(false) {}
 };
 
-struct CondZeroLitVarcharCaseSpec {
-    bool active;
-    const Expression *when_expr;
-    size_t src_slot;
-    bool col_on_then;
-    bool lit_is_null;
-
-    CondZeroLitVarcharCaseSpec()
-        : active(false),
-          when_expr(nullptr),
-          src_slot(0u),
-          col_on_then(true),
-          lit_is_null(false) {}
-};
-
 struct SingleVarcharS1FilterInfo {
     bool has_col;
     StoreColSpec col_spec;
@@ -463,17 +446,8 @@ void PruneTautologicalTzdbPreds(const TzdbTableHandle &tz,
                                 const vector<ColumnBinding> &col_bindings,
                                 vector<unique_ptr<Expression>> &preds_io);
 
-bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const ExecNode &scan_node,
-                                         const ExecNode *extra_filter_or_null,
-                                         const std::vector<StoreColSpec> &scan_out_specs,
-                                         std::vector<StoreColSpec> &filter_specs,
-                                         vector<ColumnBinding> &filter_bindings,
-                                         vector<unique_ptr<Expression>> &all_preds,
-                                         std::vector<uint8_t> &filter_slot_used);
-
 bool EvalStoreScanFiltersToSelection(ExecRuntimeState &state, const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, std::unordered_map<uint32_t, DeviceColumn> &resident_refs, bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null, bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask, DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt);
 bool ResolveScanOutputSpecs(const StoreScanSource &src, const ExecNode &scan_node, std::vector<StoreColSpec> &scan_out_specs);
-bool MaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScanSource &src, const std::vector<StoreColSpec> &final_specs, const vector<LogicalType> &out_types, const vector<ColumnBinding> &out_bindings, const void *d_row_ids_u32, uint64_t out_count, const char *d2h_label, DeviceTable &out_table);
 
 #endif // TENZZA_PACKED_VARCHAR_130
 
@@ -487,8 +461,6 @@ bool RewriteExprForHostBatchSchema(unique_ptr<Expression> &expr_ptr,
 void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state,
                                            DeviceColumn &gathered_col,
                                            const DeviceColumn &cond_col, bool col_on_then);
-
-bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table, const PhysicalNodePlan *plan_opt);
 #endif // TENZZA_PACKED_VARCHAR_130
 
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
@@ -512,9 +484,6 @@ uint64_t ExtractHavingMinGroupCount(const ExecNode &agg_node,
                                     const vector<unique_ptr<Expression>> &filter_exprs);
 
 bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table);
-#ifdef TENZZA_PACKED_VARCHAR_130
-bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table, const PhysicalNodePlan *plan_opt);
-#endif // TENZZA_PACKED_VARCHAR_130
 
 DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &node,
                                         DeviceTable input);

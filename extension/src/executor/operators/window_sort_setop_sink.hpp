@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 3-Facet GPU Sort/TopN, Limit, Distinct, Window, and SetOp operators with Single
-// `switch (<op>_dispatch)`, `IAqeAdaptable`, & shared Store-Scan late-materialization helpers.
+// `switch (<op>_dispatch)` and `IAqeAdaptable`.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO TLS;
 // ZERO mutable statics; ZERO static estimates (SC-19b); ZERO Try* defs (SC-19a).
 #pragma once
@@ -93,24 +93,6 @@ inline DeviceTable ExecuteWssProjWithInput(ExecRuntimeState &s, const ExecNode &
 DeviceTable GatherProjectedTable(const DeviceTable &in, const int32_t *gids, uint64_t cnt, const vector<idx_t> &pm, const vector<ColumnBinding> &ob, int32_t dev);
 uint64_t SelectNonZeroRowIds(ExecRuntimeState &state, DeviceColumn &pred, uint64_t rows, DeviceBuffer &d_ids, const char *tag);
 DeviceColumn MuxColumnsOnBoolOnGpu(ExecRuntimeState &state, const DeviceColumn &cond, const DeviceColumn &tc, const DeviceColumn &fc, const LogicalType &ot);
-void MarkUncondProjRefs(const Expression &expr, const std::unordered_map<uint64_t, size_t> &bmap, std::vector<uint8_t> &used);
-bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const ExecNode &pn, const std::unordered_map<uint64_t, size_t> &bmap, size_t &budget);
-void MapLocalRowIdsThroughSelection(ExecRuntimeState &state, const DeviceBuffer &d_surv, uint64_t surv, const DeviceBuffer &d_loc, uint64_t ocnt, DeviceBuffer &d_base, const char *tag);
-
-#ifdef TENZZA_PACKED_VARCHAR_130
-struct StoreScanProjFilterStack {
-    std::vector<const ExecNode *> mid_projs;
-    const ExecNode *mid_filter = nullptr, *scan_node = nullptr;
-    ops_detail::StoreScanSource src;
-    std::vector<ops_detail::StoreColSpec> scan_out_specs, base_specs;
-    vector<ColumnBinding> base_bindings;
-    std::vector<std::unordered_map<uint64_t, size_t>> mid_bmaps;
-    std::unordered_map<uint64_t, size_t> base_bind_to_slot;
-};
-bool NormalizeBaseBoundRefs(unique_ptr<Expression> &expr_ptr, const std::vector<ops_detail::StoreColSpec> &bspecs, const vector<ColumnBinding> &bbinds);
-bool PeelStoreScanProjFilterStack(ExecRuntimeState &state, const ExecNode *rc, bool rej_cte, StoreScanProjFilterStack &out);
-bool InlineNormalizeStoreExpr(const StoreScanProjFilterStack &st, const Expression &expr, size_t max_b, unique_ptr<Expression> &out);
-#endif
 
 // Shared morsel accumulation + `IAqeAdaptable` breaker base for Sort/Distinct/Window/SetOp sinks.
 class GpuMorselSinkBase : public GpuSink, public IAqeAdaptable {
