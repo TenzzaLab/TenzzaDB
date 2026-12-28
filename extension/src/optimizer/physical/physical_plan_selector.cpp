@@ -11,7 +11,6 @@
 #include "optimizer/physical/physical_plan_selector.hpp"
 
 #include "plan/func_alias_canonical.hpp"
-#include "planner/expr_ast_analysis.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -448,15 +447,6 @@ DataFeatureTrust ResolveDataFeatureTrust(const ExecNode &node, uint64_t *proven_
     if (node.kind == ExecNodeKind::AGGREGATE) {
         if (node.groups.empty() && !node.has_grouping_sets) {
             if (node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg) {
-                const auto compiled =
-                    std::static_pointer_cast<const ast_analysis::LocalDictPreAggPlanAst>(
-                        node.phys_plan.prebuilt_scalar_dict_plan);
-                if (compiled && compiled->scalar_bound_verified) {
-                    if (proven_bound_out != nullptr) {
-                        *proven_bound_out = compiled->bound_upper_entries;
-                    }
-                    return DataFeatureTrust::StorageMetadataExact;
-                }
                 return DataFeatureTrust::UnverifiedEstimate;
             }
             if (proven_bound_out != nullptr) *proven_bound_out = 1ULL;

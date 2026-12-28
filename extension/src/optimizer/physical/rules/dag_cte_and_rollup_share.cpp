@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Post-GPU Physical Rule 1: `DagCteAndRollupShare`
-// Analyzes an ExecNode tree for duplicate subtrees, aggregate subsumption, and
-// rollup aggregate sharing via `AnalyzeExecTreeForDagCte`, stamping `opt_dag_cte_key`
-// and `phys_plan.dag_cte_key`.
+// Analyzes an ExecNode tree for duplicate subtrees and aggregate-superset sharing
+// via `AnalyzeExecTreeForDagCte`, stamping `opt_dag_cte_key` and
+// `phys_plan.dag_cte_key`.
 // Strict -std=c++11; ZERO executor/ includes.
 
 #include "optimizer/physical/physical_pass_manager.hpp"
@@ -30,18 +30,10 @@ uint32_t StampDagBindingsRecursive(ExecNode &node,
     if (it != summary.bindings.end() && it->second.group_key != 0ULL) {
         node.opt_dag_cte_key = it->second.group_key;
         node.phys_plan.dag_cte_key = it->second.group_key;
-        if (it->second.is_rollup_consumer && node.kind == ExecNodeKind::AGGREGATE) {
-            node.phys_plan.agg_strategy = AggStrategy::RollupFromCachedProducer;
-        } else if (node.phys_plan.agg_strategy == AggStrategy::RollupFromCachedProducer) {
-            node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
-        }
         ++stamped;
     } else {
         node.opt_dag_cte_key = 0ULL;
         node.phys_plan.dag_cte_key = 0ULL;
-        if (node.phys_plan.agg_strategy == AggStrategy::RollupFromCachedProducer) {
-            node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
-        }
     }
 
     for (size_t c = 0u; c < node.children.size(); ++c) {

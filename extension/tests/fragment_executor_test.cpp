@@ -22,7 +22,6 @@
 #include "plan/memory_bounded_policy.hpp"
 #include "plan/plan_json_serializer.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
-#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_post_optimizer.hpp"
 #include "storage/tzdb_gpu_rg_loader.hpp"
@@ -2319,12 +2318,10 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
         CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt safe 200K TopN ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found AGGREGATE node");
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
-            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
         CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
                        agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
                    "CL-X5b: retired SubtreeMultiAgg does not match on safe 200K TopN agg");
-        CHECK_TRUE(fd == nullptr &&
+        CHECK_TRUE(agg->phys_plan.prebuilt_fd_stripped_plan == nullptr &&
                        agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg &&
                        (agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg ||
                         agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg),
@@ -2341,9 +2338,7 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
         CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt ovf 200K TopN ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found ovf AGGREGATE node");
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
-            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(fd == nullptr &&
+        CHECK_TRUE(agg->phys_plan.prebuilt_fd_stripped_plan == nullptr &&
                        agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg,
                    "CL-X5b: INT32_MIN under TopN refuses retired FdStrippedAgg");
     }
@@ -2357,9 +2352,8 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
         CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt unpruned 200K agg ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found unpruned AGGREGATE node");
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
-            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched && fd == nullptr &&
+        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.prebuilt_fd_stripped_plan == nullptr &&
                        agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg &&
                        (agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg ||
                         agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg),
