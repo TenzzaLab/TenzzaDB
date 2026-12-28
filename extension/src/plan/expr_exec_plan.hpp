@@ -149,6 +149,7 @@ enum class SqlTryExecMode : uint8_t {
     VmNullOnError = 4,
     TemporalNullOnError = 5,
     Evaluate = 6,
+    CheckedText = 7,
 };
 
 inline const char *ToString(SqlTryExecMode mode) {
@@ -167,9 +168,74 @@ inline const char *ToString(SqlTryExecMode mode) {
         return "TemporalNullOnError";
     case SqlTryExecMode::Evaluate:
         return "Evaluate";
+    case SqlTryExecMode::CheckedText:
+        return "CheckedText";
     }
     return "Unset";
 }
+
+// Planner-stamped deterministic native GPU parser kind for checked VARCHAR casts
+// extracted under SQL TRY(...) (zero runtime probing in executor/).
+enum class CheckedTextCastKind : uint8_t {
+    None = 0,
+    StrictVarcharTryCast = 1,
+    StrictVarcharExtCast = 2,
+    StrictIntervalText = 3,
+    TryIntervalText = 4,
+};
+
+inline const char *ToString(CheckedTextCastKind kind) {
+    switch (kind) {
+    case CheckedTextCastKind::None:
+        return "None";
+    case CheckedTextCastKind::StrictVarcharTryCast:
+        return "StrictVarcharTryCast";
+    case CheckedTextCastKind::StrictVarcharExtCast:
+        return "StrictVarcharExtCast";
+    case CheckedTextCastKind::StrictIntervalText:
+        return "StrictIntervalText";
+    case CheckedTextCastKind::TryIntervalText:
+        return "TryIntervalText";
+    }
+    return "None";
+}
+
+// Per-slot active-row guard predicate for lazy SQL branches (CASE, COALESCE,
+// short-circuiting WHEN conjunctions).
+enum class CheckedTextGuardKind : uint8_t {
+    IsTrue = 0,
+    IsNotTrue = 1,
+    IsNull = 2,
+};
+
+struct CheckedTextGuardTerm {
+    CheckedTextGuardKind kind;
+    bool needs_active_rows;
+    std::shared_ptr<const Expression> expr;
+    std::shared_ptr<CompiledExprNode> compiled_expr;
+
+    CheckedTextGuardTerm()
+        : kind(CheckedTextGuardKind::IsTrue), needs_active_rows(false) {}
+};
+
+// Pre-compiled strict/throwing text conversion extracted under SQL TRY(...).
+// Evaluated once into synthetic column `binding`, explicitly separating genuine
+// source NULLs from conversion errors before invoking NULL-consuming parents.
+struct CheckedTextCastSlot {
+    CheckedTextCastKind cast_kind;
+    ColumnBinding binding;
+    LogicalType target_type;
+    bool source_needs_active_rows;
+    std::shared_ptr<const Expression> source_expr;
+    std::shared_ptr<CompiledExprNode> compiled_source;
+    std::vector<CheckedTextGuardTerm> guards;
+
+    CheckedTextCastSlot()
+        : cast_kind(CheckedTextCastKind::None),
+          binding(0, 0),
+          target_type(LogicalType::INVALID),
+          source_needs_active_rows(false) {}
+};
 
 // Explicit same-plan error subdivision strategy stamped once by planner/ for
 // catchable SQL execution errors in `SqlTryExecMode::Evaluate` / `TemporalNullOnError`.
@@ -239,6 +305,8 @@ struct CompiledSqlTryPlan {
     std::shared_ptr<const LoweredExprProgram> vm_null_on_error_prog;
     std::vector<SqlTryInputBinding> inputs;
     std::shared_ptr<const Expression> host_op_expr;
+    std::vector<CheckedTextCastSlot> checked_text_casts;
+    std::shared_ptr<const CompiledSqlTryPlan> body_try_plan;
 
     CompiledSqlTryPlan()
         : exec_mode(SqlTryExecMode::Unset),

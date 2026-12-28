@@ -11,7 +11,9 @@
 #include "plan/expr_exec_plan.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_compiler/condition_policy.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 
@@ -560,6 +562,599 @@ inline unique_ptr<Expression> PlanAlternate(const Expression &child, size_t &bud
     bool exhausted = false;
     if (!LowerStrictConversions(*retry, budget, exhausted) || exhausted) return nullptr;
     return retry;
+}
+
+static const size_t kMaxCheckedTextSlots = 32u;
+static const size_t kMaxCheckedTextGuardsPerSlot = 16u;
+
+inline idx_t CheckedTextSynthTableBase() {
+    return static_cast<idx_t>(0x4000000000000000ULL);
+}
+
+inline idx_t CheckedTextSynthColBase() {
+    return static_cast<idx_t>(0x40000000ULL);
+}
+
+// Stamped deterministic native GPU parser kind for strict/throwing VARCHAR casts.
+// Excludes non-binary collations and timezone-dependent targets (TIMESTAMP_TZ /
+// TIME_TZ) whose runtime parser eligibility depends on session TZ / IANA names.
+inline CheckedTextCastKind ClassifyCheckedTextCast(const BoundCastExpression &ce) {
+    if (!ce.child || ce.child->return_type.id() != LogicalTypeId::VARCHAR) {
+        return CheckedTextCastKind::None;
+    }
+    if (ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        return CheckedTextCastKind::None;
+    }
+    const LogicalType &dst = ce.return_type;
+    const LogicalTypeId did = dst.id();
+    if (did == LogicalTypeId::VARCHAR) {
+        return CheckedTextCastKind::None;
+    }
+    std::string coll;
+    if (plan::HasNonBinaryVarcharCollationInType(ce.child->return_type, coll) ||
+        plan::HasNonBinaryVarcharCollationInType(dst, coll)) {
+        return CheckedTextCastKind::None;
+    }
+    if (did == LogicalTypeId::INTERVAL) {
+        return ce.try_cast ? CheckedTextCastKind::TryIntervalText
+                           : CheckedTextCastKind::StrictIntervalText;
+    }
+    if (ce.try_cast) {
+        return CheckedTextCastKind::None;
+    }
+    switch (did) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIMESTAMP:
+        return CheckedTextCastKind::StrictVarcharTryCast;
+    case LogicalTypeId::DECIMAL: {
+        const uint8_t w = DecimalType::GetWidth(dst);
+#ifndef __APPLE__
+        if (w >= 1u && w <= 38u) return CheckedTextCastKind::StrictVarcharTryCast;
+#else
+        if (w >= 1u && w <= 18u) return CheckedTextCastKind::StrictVarcharTryCast;
+#endif
+        return CheckedTextCastKind::None;
+    }
+#ifndef __APPLE__
+    case LogicalTypeId::HUGEINT:
+        return CheckedTextCastKind::StrictVarcharTryCast;
+#endif
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::UUID:
+    case LogicalTypeId::BLOB:
+    case LogicalTypeId::UHUGEINT:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+        return CheckedTextCastKind::StrictVarcharExtCast;
+    default:
+        return CheckedTextCastKind::None;
+    }
+}
+
+// Structural check: a checked VARCHAR cast needs CheckedText extraction under
+// a NULL-consuming parent (where genuine NULL and cast error diverge) or in any
+// arm of a multi-argument COALESCE (so later/final arms keep their prefix-null
+// active guard and native checked handling). Strict NULL-propagating parents
+// (arithmetic, pass-through casts, strict scalar functions, CASE result arms,
+// single-argument COALESCE) keep the existing single nullable/guarded route.
+inline bool HasNeededCheckedTextCast(const Expression &expr, bool under_null_consumer) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        const auto &op = expr.Cast<BoundOperatorExpression>();
+        const ExpressionType et = op.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_TRY) {
+            return false;
+        }
+        if (et == ExpressionType::OPERATOR_COALESCE) {
+            const size_t n = op.children.size();
+            const bool child_unc = (n > 1u) ? true : under_null_consumer;
+            for (size_t i = 0u; i < n; ++i) {
+                if (op.children[i] && HasNeededCheckedTextCast(*op.children[i], child_unc)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (et == ExpressionType::OPERATOR_IS_NULL ||
+            et == ExpressionType::OPERATOR_IS_NOT_NULL) {
+            for (size_t i = 0u; i < op.children.size(); ++i) {
+                if (op.children[i] && HasNeededCheckedTextCast(*op.children[i], true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (et == ExpressionType::OPERATOR_NULLIF) {
+            if (!op.children.empty() && op.children[0] &&
+                HasNeededCheckedTextCast(*op.children[0], under_null_consumer)) {
+                return true;
+            }
+            for (size_t i = 1u; i < op.children.size(); ++i) {
+                if (op.children[i] && HasNeededCheckedTextCast(*op.children[i], true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) {
+            const bool lhs_unc = under_null_consumer || op.children.size() < 2u;
+            if (!op.children.empty() && op.children[0] &&
+                HasNeededCheckedTextCast(*op.children[0], lhs_unc)) {
+                return true;
+            }
+            for (size_t i = 1u; i < op.children.size(); ++i) {
+                if (op.children[i] && HasNeededCheckedTextCast(*op.children[i], true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        const bool child_unc = (et == ExpressionType::OPERATOR_NOT) ? under_null_consumer : true;
+        for (size_t i = 0u; i < op.children.size(); ++i) {
+            if (op.children[i] && HasNeededCheckedTextCast(*op.children[i], child_unc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (cls == ExpressionClass::BOUND_CASE) {
+        const auto &ce = expr.Cast<BoundCaseExpression>();
+        for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
+            if (ce.case_checks[i].when_expr &&
+                HasNeededCheckedTextCast(*ce.case_checks[i].when_expr, true)) {
+                return true;
+            }
+            if (ce.case_checks[i].then_expr &&
+                HasNeededCheckedTextCast(*ce.case_checks[i].then_expr, under_null_consumer)) {
+                return true;
+            }
+        }
+        return ce.else_expr && HasNeededCheckedTextCast(*ce.else_expr, under_null_consumer);
+    }
+
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        const auto &conj = expr.Cast<BoundConjunctionExpression>();
+        for (size_t i = 0u; i < conj.children.size(); ++i) {
+            if (conj.children[i] && HasNeededCheckedTextCast(*conj.children[i], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        const auto &cmp = expr.Cast<BoundComparisonExpression>();
+        const ExpressionType et = cmp.GetExpressionType();
+        const bool child_unc = under_null_consumer ||
+                               et == ExpressionType::COMPARE_DISTINCT_FROM ||
+                               et == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+        return (cmp.left && HasNeededCheckedTextCast(*cmp.left, child_unc)) ||
+               (cmp.right && HasNeededCheckedTextCast(*cmp.right, child_unc));
+    }
+
+    if (cls == ExpressionClass::BOUND_BETWEEN) {
+        const auto &bw = expr.Cast<BoundBetweenExpression>();
+        return (bw.input && HasNeededCheckedTextCast(*bw.input, under_null_consumer)) ||
+               (bw.lower && HasNeededCheckedTextCast(*bw.lower, true)) ||
+               (bw.upper && HasNeededCheckedTextCast(*bw.upper, true));
+    }
+
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        const bool child_unc =
+            under_null_consumer ||
+            (fn.function.null_handling != FunctionNullHandling::DEFAULT_NULL_HANDLING);
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (fn.children[i] && HasNeededCheckedTextCast(*fn.children[i], child_unc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const auto &ce = expr.Cast<BoundCastExpression>();
+        if (under_null_consumer && ClassifyCheckedTextCast(ce) != CheckedTextCastKind::None) {
+            return true;
+        }
+        return ce.child && HasNeededCheckedTextCast(*ce.child, under_null_consumer);
+    }
+
+    return false;
+}
+
+inline bool CanUseAsCheckedTextSource(const Expression &expr) {
+    if (expr.HasSubquery() || expr.HasParameter()) return false;
+    plan::ExprCapabilityOptions cap_opts;
+    cap_opts.reject_volatile = true;
+    return plan::ClassifyExprGpuCapability(expr, nullptr, cap_opts) ==
+           plan::ExprGpuCapability::NATIVE_GPU;
+}
+
+inline bool CanUseAsCheckedTextGuard(const Expression &expr, size_t active_guards,
+                                     size_t budget) {
+    if (active_guards >= kMaxCheckedTextGuardsPerSlot || budget == 0u) return false;
+    if (expr.IsVolatile() || expr.HasSubquery() || expr.HasParameter()) return false;
+    if (CountExprNodesBounded(expr, budget) > budget) return false;
+    plan::ExprCapabilityOptions cap_opts;
+    cap_opts.reject_volatile = true;
+    return plan::ClassifyExprGpuCapability(expr, nullptr, cap_opts) ==
+           plan::ExprGpuCapability::NATIVE_GPU;
+}
+
+struct RawCheckedTextGuard {
+    CheckedTextGuardKind kind;
+    const Expression *expr;
+};
+
+struct CheckedTextExtractState {
+    idx_t synth_table_index;
+    size_t &budget;
+    bool budget_exhausted;
+    bool incomplete;
+    std::vector<CheckedTextCastSlot> slots;
+    std::vector<RawCheckedTextGuard> active_guards;
+
+    CheckedTextExtractState(idx_t tbl_idx, size_t &b)
+        : synth_table_index(tbl_idx), budget(b), budget_exhausted(false), incomplete(false) {}
+};
+
+// Post-order extraction of checked VARCHAR casts under NULL-consuming parents
+// with prebound native active-branch guards for lazy SQL constructs (COALESCE
+// tails, CASE arms/subsequent WHENs, Select AND/OR). Stops at inner
+// OPERATOR_TRY so nested TRY turns its own errors into genuine NULL. Marks
+// `st.incomplete` whenever any needed cast cannot be extracted safely so the
+// caller never publishes an unsafe partial plan.
+inline void ExtractCheckedTextCastsRecursive(unique_ptr<Expression> &expr_ptr,
+                                             bool select_mode,
+                                             bool under_null_consumer,
+                                             CheckedTextExtractState &st) {
+    if (!expr_ptr || st.incomplete) {
+        return;
+    }
+    if (st.budget_exhausted || st.slots.size() >= kMaxCheckedTextSlots) {
+        if (HasNeededCheckedTextCast(*expr_ptr, under_null_consumer)) {
+            st.incomplete = true;
+        }
+        return;
+    }
+    Expression &expr = *expr_ptr;
+    const ExpressionClass cls = expr.GetExpressionClass();
+
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        auto &op = expr.Cast<BoundOperatorExpression>();
+        const ExpressionType et = op.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_TRY) {
+            return;
+        }
+        if (et == ExpressionType::OPERATOR_COALESCE) {
+            if (op.children.empty()) return;
+            const size_t n = op.children.size();
+            const bool child_unc = (n > 1u) ? true : under_null_consumer;
+            size_t last_needed = 0u;
+            bool any_later_needed = false;
+            for (size_t k = 1u; k < n; ++k) {
+                if (op.children[k] && HasNeededCheckedTextCast(*op.children[k], child_unc)) {
+                    last_needed = k;
+                    any_later_needed = true;
+                }
+            }
+            ExtractCheckedTextCastsRecursive(op.children[0], false, child_unc, st);
+            if (st.incomplete || !any_later_needed) {
+                return;
+            }
+            const size_t saved_guards = st.active_guards.size();
+            if (saved_guards >= kMaxCheckedTextGuardsPerSlot) {
+                st.incomplete = true;
+                return;
+            }
+            // Collapse multi-argument native COALESCE prefixes into a single
+            // lazy COALESCE IsNull guard term so wide native COALESCE stays
+            // within the per-slot guard limit while preserving short-circuiting.
+            std::vector<unique_ptr<Expression>> owned_prefix_guards;
+            for (size_t i = 1u; i <= last_needed; ++i) {
+                if (st.incomplete) break;
+                if (!op.children[i - 1u] ||
+                    !CanUseAsCheckedTextGuard(*op.children[i - 1u], saved_guards, st.budget)) {
+                    st.incomplete = true;
+                    break;
+                }
+                if (!op.children[i] || !HasNeededCheckedTextCast(*op.children[i], child_unc)) {
+                    continue;
+                }
+                const Expression *guard_expr = nullptr;
+                if (i == 1u) {
+                    guard_expr = op.children[0].get();
+                } else {
+                    auto prefix_coal = make_uniq<BoundOperatorExpression>(
+                        ExpressionType::OPERATOR_COALESCE, op.return_type);
+                    prefix_coal->children.reserve(i);
+                    for (size_t p = 0u; p < i; ++p) {
+                        prefix_coal->children.push_back(op.children[p]->Copy());
+                    }
+                    if (!CanUseAsCheckedTextGuard(*prefix_coal, saved_guards, st.budget)) {
+                        st.incomplete = true;
+                        break;
+                    }
+                    guard_expr = prefix_coal.get();
+                    owned_prefix_guards.push_back(std::move(prefix_coal));
+                }
+                st.active_guards.resize(saved_guards);
+                RawCheckedTextGuard g;
+                g.kind = CheckedTextGuardKind::IsNull;
+                g.expr = guard_expr;
+                st.active_guards.push_back(g);
+                ExtractCheckedTextCastsRecursive(op.children[i], false, child_unc, st);
+            }
+            st.active_guards.resize(saved_guards);
+            return;
+        }
+        if (et == ExpressionType::OPERATOR_IS_NULL ||
+            et == ExpressionType::OPERATOR_IS_NOT_NULL) {
+            for (size_t i = 0u; i < op.children.size() && !st.incomplete; ++i) {
+                ExtractCheckedTextCastsRecursive(op.children[i], false, true, st);
+            }
+            return;
+        }
+        if (et == ExpressionType::OPERATOR_NULLIF) {
+            if (!op.children.empty()) {
+                ExtractCheckedTextCastsRecursive(op.children[0], false, under_null_consumer, st);
+            }
+            for (size_t i = 1u; i < op.children.size() && !st.incomplete; ++i) {
+                ExtractCheckedTextCastsRecursive(op.children[i], false, true, st);
+            }
+            return;
+        }
+        if (et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) {
+            const bool lhs_unc = under_null_consumer || op.children.size() < 2u;
+            if (!op.children.empty()) {
+                ExtractCheckedTextCastsRecursive(op.children[0], false, lhs_unc, st);
+            }
+            for (size_t i = 1u; i < op.children.size() && !st.incomplete; ++i) {
+                ExtractCheckedTextCastsRecursive(op.children[i], false, true, st);
+            }
+            return;
+        }
+        const bool child_unc = (et == ExpressionType::OPERATOR_NOT) ? under_null_consumer : true;
+        for (size_t i = 0u; i < op.children.size() && !st.incomplete; ++i) {
+            ExtractCheckedTextCastsRecursive(op.children[i], false, child_unc, st);
+        }
+        return;
+    }
+
+    if (cls == ExpressionClass::BOUND_CASE) {
+        auto &ce = expr.Cast<BoundCaseExpression>();
+        auto later_arms_need_extract = [&](size_t from_idx) -> bool {
+            for (size_t j = from_idx + 1u; j < ce.case_checks.size(); ++j) {
+                if (ce.case_checks[j].when_expr &&
+                    HasNeededCheckedTextCast(*ce.case_checks[j].when_expr, true)) {
+                    return true;
+                }
+                if (ce.case_checks[j].then_expr &&
+                    HasNeededCheckedTextCast(*ce.case_checks[j].then_expr, under_null_consumer)) {
+                    return true;
+                }
+            }
+            return ce.else_expr && HasNeededCheckedTextCast(*ce.else_expr, under_null_consumer);
+        };
+        const size_t saved_guards = st.active_guards.size();
+        for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
+            BoundCaseCheck &chk = ce.case_checks[i];
+            ExtractCheckedTextCastsRecursive(chk.when_expr, true, true, st);
+            if (st.incomplete) break;
+            const bool then_needs =
+                chk.then_expr && HasNeededCheckedTextCast(*chk.then_expr, under_null_consumer);
+            const bool later_needs = later_arms_need_extract(i);
+            if (!then_needs && !later_needs) {
+                break;
+            }
+            if (!chk.when_expr ||
+                !CanUseAsCheckedTextGuard(*chk.when_expr, st.active_guards.size(), st.budget)) {
+                st.incomplete = true;
+                break;
+            }
+            if (then_needs) {
+                RawCheckedTextGuard then_g;
+                then_g.kind = CheckedTextGuardKind::IsTrue;
+                then_g.expr = chk.when_expr.get();
+                st.active_guards.push_back(then_g);
+                ExtractCheckedTextCastsRecursive(chk.then_expr, false, under_null_consumer, st);
+                st.active_guards.pop_back();
+                if (st.incomplete) break;
+            }
+            if (!later_needs) {
+                break;
+            }
+            RawCheckedTextGuard next_g;
+            next_g.kind = CheckedTextGuardKind::IsNotTrue;
+            next_g.expr = chk.when_expr.get();
+            st.active_guards.push_back(next_g);
+        }
+        if (!st.incomplete && ce.else_expr &&
+            HasNeededCheckedTextCast(*ce.else_expr, under_null_consumer)) {
+            ExtractCheckedTextCastsRecursive(ce.else_expr, false, under_null_consumer, st);
+        }
+        st.active_guards.resize(saved_guards);
+        return;
+    }
+
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        auto &conj = expr.Cast<BoundConjunctionExpression>();
+        if (!select_mode) {
+            for (size_t i = 0u; i < conj.children.size() && !st.incomplete; ++i) {
+                ExtractCheckedTextCastsRecursive(conj.children[i], false, true, st);
+            }
+            return;
+        }
+        if (conj.children.empty()) return;
+        ExtractCheckedTextCastsRecursive(conj.children[0], true, true, st);
+        if (st.incomplete) return;
+        const size_t saved_guards = st.active_guards.size();
+        const CheckedTextGuardKind gkind =
+            (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND)
+                ? CheckedTextGuardKind::IsTrue
+                : CheckedTextGuardKind::IsNotTrue;
+        for (size_t i = 1u; i < conj.children.size(); ++i) {
+            bool any_later_needed = false;
+            for (size_t j = i; j < conj.children.size(); ++j) {
+                if (conj.children[j] && HasNeededCheckedTextCast(*conj.children[j], true)) {
+                    any_later_needed = true;
+                    break;
+                }
+            }
+            if (!any_later_needed) {
+                break;
+            }
+            if (!conj.children[i - 1u] ||
+                !CanUseAsCheckedTextGuard(*conj.children[i - 1u], st.active_guards.size(),
+                                          st.budget)) {
+                st.incomplete = true;
+                break;
+            }
+            RawCheckedTextGuard g;
+            g.kind = gkind;
+            g.expr = conj.children[i - 1u].get();
+            st.active_guards.push_back(g);
+            ExtractCheckedTextCastsRecursive(conj.children[i], true, true, st);
+            if (st.incomplete) break;
+        }
+        st.active_guards.resize(saved_guards);
+        return;
+    }
+
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        auto &cmp = expr.Cast<BoundComparisonExpression>();
+        const ExpressionType et = cmp.GetExpressionType();
+        const bool child_unc = under_null_consumer ||
+                               et == ExpressionType::COMPARE_DISTINCT_FROM ||
+                               et == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+        ExtractCheckedTextCastsRecursive(cmp.left, false, child_unc, st);
+        if (!st.incomplete) {
+            ExtractCheckedTextCastsRecursive(cmp.right, false, child_unc, st);
+        }
+        return;
+    }
+
+    if (cls == ExpressionClass::BOUND_BETWEEN) {
+        auto &bw = expr.Cast<BoundBetweenExpression>();
+        ExtractCheckedTextCastsRecursive(bw.input, false, under_null_consumer, st);
+        if (!st.incomplete) {
+            ExtractCheckedTextCastsRecursive(bw.lower, false, true, st);
+        }
+        if (!st.incomplete) {
+            ExtractCheckedTextCastsRecursive(bw.upper, false, true, st);
+        }
+        return;
+    }
+
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        auto &fn = expr.Cast<BoundFunctionExpression>();
+        const bool child_unc =
+            under_null_consumer ||
+            (fn.function.null_handling != FunctionNullHandling::DEFAULT_NULL_HANDLING);
+        for (size_t i = 0u; i < fn.children.size() && !st.incomplete; ++i) {
+            ExtractCheckedTextCastsRecursive(fn.children[i], false, child_unc, st);
+        }
+        return;
+    }
+
+    if (cls == ExpressionClass::BOUND_CAST) {
+        auto &ce = expr.Cast<BoundCastExpression>();
+        ExtractCheckedTextCastsRecursive(ce.child, false, under_null_consumer, st);
+        if (st.incomplete || !under_null_consumer) {
+            return;
+        }
+        const CheckedTextCastKind kind = ClassifyCheckedTextCast(ce);
+        if (kind == CheckedTextCastKind::None || !ce.child) {
+            return;
+        }
+        if (st.budget_exhausted || st.slots.size() >= kMaxCheckedTextSlots ||
+            st.active_guards.size() > kMaxCheckedTextGuardsPerSlot ||
+            !CanUseAsCheckedTextSource(*ce.child)) {
+            st.incomplete = true;
+            return;
+        }
+        std::vector<CheckedTextGuardTerm> copied_guards;
+        copied_guards.reserve(st.active_guards.size());
+        size_t temp_budget = st.budget;
+        if (!ConsumeBudget(temp_budget, 2u)) {
+            st.budget = 0u;
+            st.budget_exhausted = true;
+            st.incomplete = true;
+            return;
+        }
+        for (size_t g = 0u; g < st.active_guards.size(); ++g) {
+            const RawCheckedTextGuard &rg = st.active_guards[g];
+            if (!rg.expr || !ChargeSubtreeAndExtra(*rg.expr, 1u, temp_budget)) {
+                st.budget = 0u;
+                st.budget_exhausted = true;
+                st.incomplete = true;
+                return;
+            }
+            CheckedTextGuardTerm term;
+            term.kind = rg.kind;
+            term.needs_active_rows = condition_policy::NeedsActiveRows(*rg.expr);
+            term.expr.reset(rg.expr->Copy().release());
+            copied_guards.push_back(std::move(term));
+        }
+        st.budget = temp_budget;
+
+        CheckedTextCastSlot slot;
+        slot.cast_kind = kind;
+        slot.binding = ColumnBinding(
+            st.synth_table_index,
+            CheckedTextSynthColBase() + static_cast<idx_t>(st.slots.size()));
+        slot.target_type = ce.return_type;
+        slot.source_needs_active_rows = condition_policy::NeedsActiveRows(*ce.child);
+        slot.source_expr.reset(ce.child.release());
+        slot.guards = std::move(copied_guards);
+
+        const LogicalType ret_type = slot.target_type;
+        const ColumnBinding bind = slot.binding;
+        st.slots.push_back(std::move(slot));
+        expr_ptr = make_uniq<BoundColumnRefExpression>(ret_type, bind);
+        return;
+    }
+}
+
+// Extracts strict/throwing VARCHAR casts under NULL-consuming parents inside
+// SQL TRY(...) into bounded pre-bound native slots replaced by synthetic column
+// references in the returned body tree. Refuses to publish partial extractions
+// so unsupported/allowed-host sources or guard/slot/budget limits preserve the
+// existing pre-extraction plan cleanly.
+inline unique_ptr<Expression> PlanCheckedTextExtraction(
+    const Expression &orig_child, idx_t synth_table_index, size_t &budget,
+    std::vector<CheckedTextCastSlot> &slots_out) {
+    slots_out.clear();
+    if (budget == 0u || !HasNeededCheckedTextCast(orig_child, false)) {
+        return nullptr;
+    }
+    size_t work_budget = budget;
+    if (!ChargeSubtreeAndExtra(orig_child, 0u, work_budget)) {
+        return nullptr;
+    }
+    unique_ptr<Expression> body = orig_child.Copy();
+    CheckedTextExtractState st(synth_table_index, work_budget);
+    ExtractCheckedTextCastsRecursive(body, false, false, st);
+    if (st.incomplete || st.slots.empty() || HasNeededCheckedTextCast(*body, false)) {
+        return nullptr;
+    }
+    budget = work_budget;
+    slots_out = std::move(st.slots);
+    return body;
 }
 
 } // namespace nullable_operands
