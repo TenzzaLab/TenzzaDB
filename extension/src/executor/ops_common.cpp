@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// IS NOT NULL cast-unwrapping safety changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Shared operator runtime helpers, lazy native API loaders, and grouped-agg retry driver (Slice S-4D).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07 tokens; ZERO SC-08 violations.
 
@@ -161,7 +162,8 @@ void CollectStrictNullRejectingColKeys(const Expression &expr, const std::unorde
             add(cmp.left.get()); add(cmp.right.get());
         }
     } else if (cls == ExpressionClass::BOUND_BETWEEN) {
-        const auto &bw = expr.Cast<BoundBetweenExpression>(); add(bw.input.get()); add(bw.lower.get()); add(bw.upper.get());
+        const auto &bw = expr.Cast<BoundBetweenExpression>(); add(bw.input.get());
+        if (allow_not) { add(bw.lower.get()); add(bw.upper.get()); }
     } else if (cls == ExpressionClass::BOUND_OPERATOR) {
         const auto &op = expr.Cast<BoundOperatorExpression>(); const ExpressionType et = op.GetExpressionType();
         if ((et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) && op.children.size() >= 2u) add(op.children[0].get());
@@ -656,7 +658,14 @@ void FlattenConjunctionAndExprs(const Expression &expr, std::vector<const Expres
 
 const Expression *UnwrapStrictColArg(const Expression &expr) {
     const Expression *cur = &expr;
-    while (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) cur = cur->Cast<BoundCastExpression>().child.get();
+    while (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &bc = cur->Cast<BoundCastExpression>();
+        if (!bc.child) return nullptr;
+        const LogicalType &s = bc.child->return_type, &d = bc.return_type;
+        if (s != d && !ast_analysis::IsLosslessIntWidening(s, d, true) &&
+            !(d.id() == LogicalTypeId::DOUBLE && (s.id() == LogicalTypeId::FLOAT || ast_analysis::IsIntegralTypeId(s.id())))) return nullptr;
+        cur = bc.child.get();
+    }
     return (cur && ast_analysis::IsBareColOrBoundRef(*cur)) ? cur : nullptr;
 }
 

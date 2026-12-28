@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Checked predicate mask-preservation changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Cost-ordered predicate classification, shared filter/conjunction helpers, StoreRef empty-string
 // predicates, and staged conjunction evaluation. Strict -std=c++11; ZERO static estimates (SC-19b);
 // ZERO non-alias Try* defs (SC-19a).
@@ -7,11 +8,13 @@
 #include "abi/primitives_loader.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
+#include "executor/expr_eval_internal.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "planner/expr_cast_policy.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -82,8 +85,12 @@ bool PredMayThrowAtRuntime(const Expression &expr) {
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_CAST) {
         const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
-        return (!bc.try_cast && bc.child && !dyn_dispatch::IsLosslessWideningCast(bc.child->return_type, bc.return_type, false)) ||
-               (bc.child && PredMayThrowAtRuntime(*bc.child));
+        if (!bc.child) return true;
+        const LogicalType &src = bc.child->return_type, &dst = bc.return_type;
+        return TryCastMayThrow(src, dst) ||
+               (!bc.try_cast && src != dst && !ast_analysis::IsLosslessIntWidening(src, dst, true) &&
+                !(dst.id() == LogicalTypeId::DOUBLE && (src.id() == LogicalTypeId::FLOAT || ast_analysis::IsIntegralTypeId(src.id())))) ||
+               PredMayThrowAtRuntime(*bc.child);
     }
     if (expr.CanThrow()) return true;
     if (cls == ExpressionClass::BOUND_FUNCTION) {
@@ -91,11 +98,15 @@ bool PredMayThrowAtRuntime(const Expression &expr) {
         const std::string n = CanonicalFuncName(fn);
         static const char *const kR[] = {
             "/", "//", "%", "div", "mod", "fdiv", "fmod", "pow", "power", "sqrt", "ln", "log",
-            "log2", "log10", "asin", "acos", "acosh", "atanh", "factorial", "strptime", "epoch_ms",
-            "date_diff", "datediff", "list_extract", "array_extract", "element_at", "json_extract",
+            "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "acosh", "atanh",
+            "degrees", "radians", "factorial", "strptime", "epoch_ms", "date_diff", "datediff",
+            "list_extract", "array_extract", "element_at", "json_extract", "chr", "lpad", "rpad",
+            "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape",
             "error", "assert_true"};
         for (size_t i = 0u; i < sizeof(kR) / sizeof(kR[0]); ++i) if (n == kR[i]) return true;
-        if ((n == "+" || n == "-" || n == "*") && (fn.return_type.IsIntegral() || fn.return_type.id() == LogicalTypeId::DECIMAL)) return true;
+        const LogicalTypeId rt = fn.return_type.id();
+        if (n == "-" && (rt == LogicalTypeId::INTERVAL || rt == LogicalTypeId::TIMESTAMP || rt == LogicalTypeId::TIMESTAMP_TZ)) return true;
+        if ((n == "+" || n == "-" || n == "*" || n == "abs") && (fn.return_type.IsIntegral() || rt == LogicalTypeId::DECIMAL)) return true;
         if ((n == "regexp_matches" || n == "regexp_full_match" || n == "regexp_extract" || n == "regexp_replace") &&
             fn.children.size() >= 2u && fn.children[1] && fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return true;
     }
@@ -207,7 +218,10 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
         if (!heavy && cls == ExpressionClass::BOUND_OPERATOR &&
             (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
              expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL)) {
-            r.tier = 3; r.hw_cost_x10 = all_vc_dict ? 20 : 50; r.sub_rank = 2; return r;
+            const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+            if (op.children.size() == 1u && op.children[0] && UnwrapStrictColArg(*op.children[0])) {
+                r.tier = 3; r.hw_cost_x10 = all_vc_dict ? 20 : 50; r.sub_rank = 2; return r;
+            }
         }
         r.tier = heavy ? 5 : 4;
         r.hw_cost_x10 = heavy ? (all_vc_dict ? 140 : 150) : (all_vc_dict ? 25 : 80);
@@ -608,6 +622,25 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         catch (const OutOfRangeException &) { return false; }
         compact_sub(eval_unit(sub, u)); return true;
     };
+    auto eval_subset_ids_chunked = [&](const StageUnit &u) {
+        std::vector<uint8_t> needed(input.columns.size(), 0u); uint64_t max_b = 0ULL;
+        for (size_t i = 0u; i < u.ref_slots.size(); ++i) {
+            needed[u.ref_slots[i]] = 1u;
+            if (u.ref_slots[i] < col_est_bytes.size()) max_b = std::max(max_b, col_est_bytes[u.ref_slots[i]]);
+        }
+        const uint64_t avg_b = (max_b > 0ULL && n > 0ULL) ? std::max<uint64_t>(1ULL, max_b / n) : 1ULL;
+        const uint64_t step = std::max<uint64_t>(1ULL, std::min<uint64_t>(cur_surv > 1ULL ? (cur_surv / 2ULL) : 1ULL, std::min<uint64_t>(std::max<uint64_t>(1ULL, (256ULL << 20) / avg_b), 65536ULL)));
+        DeviceColumn flags = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, cur_surv, 0ULL, false, state.device_id);
+        for (uint64_t pos = 0ULL; pos < cur_surv; pos += step) {
+            CheckQueryCancelled(state.exec_ctx.client);
+            const uint64_t cn = std::min<uint64_t>(step, cur_surv - pos);
+            DeviceTable sub = fused_stage_op::GatherCompactTableSubset(input, needed, cur_ids.As<int32_t>() + pos, cn, false, state.device_id, &state);
+            DeviceColumn cm = eval_unit(sub, u);
+            if (cm.has_nulls) cm = expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_IS_TRUE, cm, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+            CheckPrimStatus(DeviceMemcpyD2D(papi, flags.data.As<uint8_t>() + pos, cm.data.Data(), cn, state.device_id), "CostOrderedConj:chunk_bool_d2d");
+        }
+        compact_sub(flags);
+    };
     auto finish_bits = [&](bool is_last, bool have_pop, uint64_t pop, bool reset_full) -> int {
         avail_cached_ids = nullptr;
         if (is_last && skip_final_popcnt) { have_cur_surv = false; return 1; }
@@ -675,11 +708,14 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
             if (u.may_throw) {
                 if (!have_cur_surv && CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) have_cur_surv = true;
                 if (have_cur_surv && cur_surv == 0ULL) return make_empty();
-                if (!have_cur_surv || cur_surv < n) {
-                    to_ids(); if (cur_surv == 0ULL) return make_empty();
-                    if (eval_subset_ids(u)) { if (cur_surv == 0ULL) return make_empty(); continue; }
-                    return result;
+                if (have_cur_surv && cur_surv == n) {
+                    DeviceColumn mask = eval_unit(input, u);
+                    cur_bits = PackBoolColumnToBitmaskOnGpu(mask, state.device_id); state.RecordKernelLaunch(1ULL);
+                    const int act = finish_bits(is_last, false, 0ULL, true);
+                    if (act == 2) return make_empty(); else if (act == 1) break; else continue;
                 }
+                to_ids(); if (cur_surv == 0ULL) return make_empty();
+                goto mode_row_ids_eval;
             }
             if (u.has_fused_str_ops &&
                 pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, true)) {
@@ -737,14 +773,14 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         }
 
     mode_row_ids_eval:
-        if (!tried_svz) {
+        if (!tried_svz && !u.may_throw) {
             StoreVarcharZeroLenPredSpec svz;
             if (can_svz(u, cur_surv, svz) &&
                 EvalIndexedStoreVarcharZeroLenOrNullPred(state, input.columns[svz.slot], svz.kind, cur_ids, cur_surv)) {
                 have_cur_surv = true; if (cur_surv == 0ULL) return make_empty(); continue;
             }
         }
-        if (u.has_compressed_varchar && !should_subset(u, cur_surv)) {
+        if (!u.may_throw && u.has_compressed_varchar && !should_subset(u, cur_surv)) {
             DeviceColumn fm;
             if (RunCatchingOverflowOrConv([&]() { fm = eval_unit(input, u); return true; })) {
                 DeviceColumn sm = GatherColumn(fm, cur_ids.As<int32_t>(), cur_surv, false, state.device_id);
@@ -753,10 +789,12 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
                 continue;
             }
         }
-        if (!eval_subset_ids(u)) {
+        if (cur_surv == n) {
             DeviceColumn fm = eval_unit(input, u);
             DeviceColumn sm = GatherColumn(fm, cur_ids.As<int32_t>(), cur_surv, false, state.device_id);
             state.RecordKernelLaunch(1ULL); compact_sub(sm);
+        } else if (!eval_subset_ids(u)) {
+            eval_subset_ids_chunked(u);
         }
         if (cur_surv == 0ULL) return make_empty();
     }
