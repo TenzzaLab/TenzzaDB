@@ -463,7 +463,7 @@ bool ExecuteTinyAluTopNOnTable(ExecRuntimeState &state, const ExecNode &node, co
     auto add_col = [&](idx_t sc, uint32_t &oi) -> bool {
         if (sc >= input.columns.size()) return false;
         const DeviceColumn &col = input.columns[sc];
-        if (col.IsNativeNested() || col.IsTransientDict() || col.IsIndexedStoreRef() || col.dtype > TENZZA_DTYPE_BOOL) return false;
+        if (col.IsNativeNested() || col.IsTransientDict() || col.IsIndexedStoreRef() || col.dtype > TENZZA_DTYPE_BOOL || col.logical_type.id() == LogicalTypeId::TIME_TZ) return false;
         auto it = s2c.find(sc); if (it != s2c.end()) { oi = it->second; return true; }
         oi = static_cast<uint32_t>(cslots.size()); s2c[sc] = oi; cslots.push_back(sc); return true;
     };
@@ -471,6 +471,7 @@ bool ExecuteTinyAluTopNOnTable(ExecRuntimeState &state, const ExecNode &node, co
     std::vector<TenzzaSortKeySpec> ksp(nkeys); std::vector<LoweredExprProgram> progs(nkeys); std::vector<uint8_t> is_ek(nkeys, 0u); bool any_ek = false;
     for (size_t k = 0u; k < nkeys; ++k) {
         const auto &ord = node.orders[k]; if (!ord.expression || ExprContainsErrorFunction(*ord.expression)) return false;
+        if (ord.expression->return_type.id() == LogicalTypeId::INTERVAL || ord.expression->return_type.id() == LogicalTypeId::TIME_TZ) return false;
         CheckNonBinaryCollationOrThrow(*ord.expression);
         ksp[k] = TenzzaSortKeySpec{}; ksp[k].order_flags = gpu_micro::EncodeOrderFlags(ord.type, ord.null_order);
         const Expression &oe = *ord.expression;
@@ -518,7 +519,9 @@ void EvalSortKeysIntoTable(ExecRuntimeState &state, const ExecNode &node, const 
         CheckNonBinaryCollationOrThrow(*node.orders[i].expression);
         TenzzaSortKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size());
         ks.order_flags = gpu_micro::EncodeOrderFlags(node.orders[i].type, node.orders[i].null_order);
-        ktbl.columns.push_back(EvaluateExprOnGpu(state, in, *node.orders[i].expression, ExprLoweringSite::PROJECTION)); ksp.push_back(ks);
+        DeviceColumn kc = EvaluateExprOnGpu(state, in, *node.orders[i].expression, ExprLoweringSite::PROJECTION);
+        if (kc.logical_type.id() == LogicalTypeId::INTERVAL || kc.logical_type.id() == LogicalTypeId::TIME_TZ) kc = MakeTemporalComparisonKey(state, kc);
+        ktbl.columns.push_back(std::move(kc)); ksp.push_back(ks);
     }
 }
 
@@ -754,11 +757,16 @@ bool ExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &nod
 }
 #endif
 
+bool HasTemporalOrderKey(const ExecNode &n) {
+    for (size_t i = 0u; i < n.orders.size(); ++i)
+        if (n.orders[i].expression && (n.orders[i].expression->return_type.id() == LogicalTypeId::INTERVAL || n.orders[i].expression->return_type.id() == LogicalTypeId::TIME_TZ)) return true;
+    return false;
+}
 // Child-kind directed Top-N specialization dispatcher (replaces cascading blind Try* waterfall).
 bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &plan,
                            const PipelineNodeExecCallback *ccb, bool allow_fused_expr,
                            DeviceTable &out_table, DeviceTable &fb_child, bool &has_fb) {
-    const bool t1 = IsWssTier1Base(state, &plan);
+    const bool t1 = IsWssTier1Base(state, &plan), hto = HasTemporalOrderKey(node);
     const bool can_t2 = !t1 && state.forced_variant != "sort.tiny_alu_topn" && state.forced_variant != "str.short_key128";
     if (node.kind == ExecNodeKind::TOP_N && node.has_limit && node.limit_val >= 0LL && node.children.size() == 1u && node.children[0]) {
         const ExecNode *inner = PeelUnaryProjFilter(node.children[0].get());
@@ -766,7 +774,7 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
         switch (inner ? inner->kind : ExecNodeKind::PROJECTION) {
         case ExecNodeKind::DISTINCT:
 #ifdef TENZZA_PACKED_VARCHAR_130
-            if (state.forced_variant.empty() && ExecuteTopNOrLimitOverOrderedDistinctOn(state, node, out_table)) return true;
+            if (!hto && state.forced_variant.empty() && ExecuteTopNOrLimitOverOrderedDistinctOn(state, node, out_table)) return true;
 #endif
             if (!t1 && state.forced_variant.empty() && ExecuteLocalDictTopNOverDistinct(state, node, plan, out_table)) return true;
             break;
@@ -777,16 +785,16 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
             break;
         case ExecNodeKind::SEQ_SCAN:
 #ifdef TENZZA_PACKED_VARCHAR_130
-            if (can_t2) { try { if (ExecuteTopNOverStoreScan(state, node, out_table, nullptr)) return true; } catch (const FlatVarcharOverflowException &) {} }
+            if (!hto && can_t2) { try { if (ExecuteTopNOverStoreScan(state, node, out_table, nullptr)) return true; } catch (const FlatVarcharOverflowException &) {} }
 #endif
             break;
         case ExecNodeKind::COMPARISON_JOIN: case ExecNodeKind::DELIM_JOIN: case ExecNodeKind::ASOF_JOIN:
-            if (can_t2) { try { if (ExecuteTopNOverJoin(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
+            if (!hto && can_t2) { try { if (ExecuteTopNOverJoin(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
             break;
         default: break;
         }
     }
-    if (allow_fused_expr && !t1 && state.forced_variant != "sort.tiny_alu_topn") {
+    if (!hto && allow_fused_expr && !t1 && state.forced_variant != "sort.tiny_alu_topn") {
         ScopedActivePlanGuard rp(state, nullptr);
         try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
     }
@@ -837,7 +845,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     const bool use_topn = ShouldUseTopKModeAqe(state_, node_, phys_plan_, eff, alim, aoff);
     const bool ptiny = !t1 && (active_dispatch_ == SortTopNDispatchKind::FusedExprSortTopN || phys_plan_.sort_strategy == SortStrategy::TinyAluFusedTopN || phys_plan_.aot_template == AotTemplateId::SortTinyAluTopN);
     if (!t1 && (ptiny || use_topn || state_.forced_variant == "sort.tiny_alu_topn")) { DeviceTable ts; if (ExecuteTinyAluTopNOnTable(state_, node_, phys_plan_, in, ts)) return ts; }
-    if (!t1 && state_.forced_variant != "sort.v2_multi_key_gpu") { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es)) return es; }
+    if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant != "sort.v2_multi_key_gpu") { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es)) return es; }
     auto rec_emp = [&]() {
         if (!state_.forced_variant.empty()) {
             if (state_.forced_variant == "sort.v2_topn_gpu" && is_topn) state_.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
@@ -960,7 +968,7 @@ DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
             throw InternalException("[OWNER:OPTIMIZER_ROUTE] StandardSort dispatch requires ORDER_BY or TOP_N node");
         if (node_.kind == ExecNodeKind::TOP_N) {
             if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out;
-        } else if (!t1 && state_.forced_variant.empty()) {
+        } else if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant.empty()) {
             ScopedActivePlanGuard rp(state_, nullptr);
             try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
         }
@@ -1068,7 +1076,7 @@ DeviceTable GpuDistinctSink::ExecuteOnTable(DeviceTable in) {
     for (int pass = 0; pass < 2; ++pass) {
         try {
             ScopedActivePlanGuard kp(state_, nullptr); ktbl = DeviceTable(); ktbl.row_count = in.row_count; ktbl.device_id = state_.device_id; ShareFilterBitmaskMeta(in, ktbl); ksp.clear();
-            for (size_t i = 0u; i < node_.expressions.size(); ++i) { CheckNonBinaryCollationOrThrow(*node_.expressions[i]); TenzzaAggKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size()); ktbl.columns.push_back(EvaluateExprOnGpu(state_, in, *node_.expressions[i], ExprLoweringSite::GROUP_BY_KEY)); ksp.push_back(ks); }
+            for (size_t i = 0u; i < node_.expressions.size(); ++i) { CheckNonBinaryCollationOrThrow(*node_.expressions[i]); TenzzaAggKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size()); DeviceColumn kc = EvaluateExprOnGpu(state_, in, *node_.expressions[i], ExprLoweringSite::GROUP_BY_KEY); if (kc.logical_type.id() == LogicalTypeId::INTERVAL) kc = MakeTemporalComparisonKey(state_, kc); ktbl.columns.push_back(std::move(kc)); ksp.push_back(ks); }
             break;
         } catch (const OutOfRangeException &) { if (pass != 0 || !in.has_filter_bitmask) throw; EnsureCompactedOnGpu(in, state_.device_id); if (!in.row_count) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
           catch (const ConversionException &) { if (pass != 0 || !in.has_filter_bitmask) throw; EnsureCompactedOnGpu(in, state_.device_id); if (!in.row_count) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }

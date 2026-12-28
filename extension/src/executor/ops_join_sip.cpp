@@ -3,6 +3,7 @@
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b); ZERO Try* (SC-19a).
 
 #include "executor/ops_join_sip.hpp"
+#include "executor/composite_keys.hpp"
 #include "executor/join_runtime_aqe.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/ops_internal.hpp"
@@ -173,7 +174,9 @@ bool ExtractBuildKeyMinMaxOnGpu(ExecRuntimeState &state, const DeviceColumn &key
     }
     const TenzzaDType kdt = work_col.dtype; const LogicalType ltype = work_col.logical_type;
     uint64_t vcap = (kdt == TENZZA_DTYPE_VARCHAR) ? std::max<uint64_t>(256ULL, work_col.IsFlat() ? work_col.byte_count : 4096ULL) : 0ULL;
-    tbl.columns.push_back(std::move(work_col)); const bool do_minmax = want_minmax && (kdt != TENZZA_DTYPE_BOOL); TenzzaAggSpec aggs[3];
+    tbl.columns.push_back(std::move(work_col));
+    const bool do_minmax = want_minmax && (kdt != TENZZA_DTYPE_BOOL) && ltype.id() != LogicalTypeId::INTERVAL && ltype.id() != LogicalTypeId::TIME_TZ;
+    TenzzaAggSpec aggs[3];
     std::memset(aggs, 0, sizeof(aggs)); aggs[0].agg_op = TENZZA_AGG_OP_COUNT; uint32_t num_aggs = 1u;
     if (do_minmax) { aggs[1].agg_op = TENZZA_AGG_OP_MIN; aggs[2].agg_op = TENZZA_AGG_OP_MAX; num_aggs = 3u; }
     TenzzaAggPlanDesc plan{};
@@ -484,6 +487,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
         const Expression &bexpr = (build_side == 0u) ? *cond.left : *cond.right;
         DeviceColumn bk = EvaluateExprOnGpu(state, build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+        if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
         if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
         TenzzaJoinKeySpec ks{};
         ks.build_col_idx = static_cast<uint32_t>(e); ks.probe_col_idx = static_cast<uint32_t>(e);
@@ -498,6 +502,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     bool can_push_live_sip = false;
     if (can_prune_probe_rows && equi_cond_idxs.size() == 1u &&
         bloom_keys[0].is_not_distinct_from == 0u && IsScalarFixedSipKeyDType(build_key_cols[0].dtype) &&
+        build_key_cols[0].logical_type.id() != LogicalTypeId::INTERVAL &&
         !IsJoinTier1Base(state, &node.phys_plan) && state.forced_variant.empty()) {
         const ExecJoinCondSpec &scond = node.join_conditions[equi_cond_idxs[0]];
         const Expression *spexpr = (probe_side == 0u) ? scond.left.get() : scond.right.get();
@@ -596,6 +601,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
             const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
             DeviceColumn pk = EvaluateExprOnGpu(state, probe_table, (probe_side == 0u) ? *cond.left : *cond.right, ExprLoweringSite::JOIN_RESIDUAL);
+            if (pk.logical_type.id() == LogicalTypeId::INTERVAL) pk = MakeTemporalComparisonKey(state, pk);
             if (pk.row_count != probe_table.row_count || pk.dtype != build_key_cols[e].dtype) { pkeys_ok = false; break; }
             if (JoinNeedsFlatKey(pk, state.device_id, false)) EnsureFlatOnGpu(pk, state.device_id);
             pviews.push_back(pk.MakeViewAllowIndexed()); pkeys.push_back(std::move(pk));

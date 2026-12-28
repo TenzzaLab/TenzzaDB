@@ -349,10 +349,15 @@ DeviceTable ExecuteSingleShotWithHints(
     const bool has_hints = (hints_opt != nullptr);
     const CompositeCountDistinctPlan *single_pass_cp =
         has_hints ? hints_opt->single_pass_composite_plan : nullptr;
-    const bool norm_temporal_gks =
+    const bool stamped_norm_temporal_gks =
         (single_pass_cp != nullptr &&
          single_pass_cp->mode == CompositeCountDistinctMode::NormalizedDenseIdSinglePass &&
          single_pass_cp->has_temporal_group_key);
+    bool has_interval_gk = false;
+    for (size_t k = 0u; !has_interval_gk && k < num_keys; ++k) {
+        if (agg_node.groups[k] && agg_node.groups[k]->return_type.id() == LogicalTypeId::INTERVAL) has_interval_gk = true;
+    }
+    const bool norm_temporal_gks = stamped_norm_temporal_gks || has_interval_gk;
     if (num_keys > TENZZA_AGG_MAX_KEYS) throw NotImplementedException("Aggregate exceeds GPU key slot limit (16)");
     auto make_empty_grouped = [&]() -> DeviceTable {
         RecordEmptyGroupedAggVariant(state, override_opts);
@@ -590,7 +595,8 @@ DeviceTable ExecuteSingleShotWithHints(
                     }
                     if (norm_temporal_gks) {
                         const LogicalTypeId gid = key_col.logical_type.id();
-                        if (gid == LogicalTypeId::INTERVAL || gid == LogicalTypeId::TIME_TZ) {
+                        if (gid == LogicalTypeId::INTERVAL ||
+                            (stamped_norm_temporal_gks && gid == LogicalTypeId::TIME_TZ)) {
                             orig_temporal_gks[k] = ShareColumn(key_col);
                             is_temporal_gk[k] = 1u;
                             key_col = MakeTemporalComparisonKey(state, key_col);
@@ -610,7 +616,7 @@ DeviceTable ExecuteSingleShotWithHints(
                     }
                     key_specs.push_back(ks);
                 }
-                if (norm_temporal_gks) {
+                if (stamped_norm_temporal_gks) {
                     bool any_tgk = false;
                     for (size_t k = 0u; k < is_temporal_gk.size(); ++k) {
                         if (is_temporal_gk[k] != 0u) { any_tgk = true; break; }
@@ -865,14 +871,25 @@ DeviceTable ExecuteSingleShotWithHints(
             std::memset(&res_desc, 0, sizeof(res_desc));
             bool vt_unsupported = false;
             bool *vt_ptr = (allow_inline_vlen && any_val_transform) ? &vt_unsupported : nullptr;
-            defer_dict_topk = eff_opts.has_limit && (norm_temporal_gks || agg_specs.size() > TENZZA_AGG_MAX_AGGS ||
+            const bool temporal_sec_tb_key =
+                ((eff_opts.sec_tiebreak_flags & 0x01u) != 0u) &&
+                static_cast<size_t>(eff_opts.sec_tiebreak_key_idx) < num_keys &&
+                agg_node.groups[eff_opts.sec_tiebreak_key_idx] &&
+                (agg_node.groups[eff_opts.sec_tiebreak_key_idx]->return_type.id() == LogicalTypeId::TIME_TZ ||
+                 agg_node.groups[eff_opts.sec_tiebreak_key_idx]->return_type.id() == LogicalTypeId::INTERVAL);
+            const bool temporal_ord_agg =
+                eff_opts.order_by_agg_idx < items.size() &&
+                (items[eff_opts.order_by_agg_idx].return_type.id() == LogicalTypeId::TIME_TZ ||
+                 items[eff_opts.order_by_agg_idx].return_type.id() == LogicalTypeId::INTERVAL);
+            defer_dict_topk = eff_opts.has_limit && (norm_temporal_gks || temporal_sec_tb_key || temporal_ord_agg ||
+                agg_specs.size() > TENZZA_AGG_MAX_AGGS ||
                 std::find(typed_avgs.begin(), typed_avgs.end(), eff_opts.order_by_agg_idx) != typed_avgs.end() ||
                 ((eff_opts.sec_tiebreak_flags & 0x01u) && eff_opts.sec_tiebreak_key_idx < lifted_dict_restore.size() &&
                  lifted_dict_restore[eff_opts.sec_tiebreak_key_idx].active));
             GroupedAggExecOptions run_opts = eff_opts;
             if (defer_dict_topk) agg_sink_detail::ClearAggLimitOptions(run_opts);
 
-            if (norm_temporal_gks && agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
+            if (stamped_norm_temporal_gks && agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
                 throw InternalException(
                     "[OWNER:PLANNER_LOWER] Temporal NormalizedDenseIdSinglePass exceeds single-batch agg limit");
             }
@@ -880,7 +897,16 @@ DeviceTable ExecuteSingleShotWithHints(
                 agg_sink_detail::RunMultiBatchAggSplit(state, work_table, key_specs, agg_specs,
                                                        out_agg_types, out_agg_dtypes, out_agg_vcaps,
                                                        variant_hint, run_opts, vt_ptr, out_key_cols,
-                                                       out_agg_cols, res_desc);
+                                                       out_agg_cols, res_desc,
+                                                       norm_temporal_gks ? &d_rep_row_ids : nullptr);
+                if (norm_temporal_gks && !vt_unsupported) {
+                    out_key_cols.clear(); out_key_cols.reserve(key_specs.size());
+                    for (size_t k = 0u; k < key_specs.size(); ++k) {
+                        const DeviceColumn &src_col = (k < is_temporal_gk.size() && is_temporal_gk[k] != 0u)
+                            ? orig_temporal_gks[k] : work_table.columns[key_specs[k].col_idx];
+                        out_key_cols.push_back(GatherRepOrEmptyCol(src_col, d_rep_row_ids, res_desc.out_num_groups, state.device_id));
+                    }
+                }
             } else {
                 bool bitmask_ran = false;
                 const bool forced_bm = (state.forced_variant == "agg.l2_radix_bitmask_distinct");
@@ -888,7 +914,7 @@ DeviceTable ExecuteSingleShotWithHints(
                     throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: agg.l2_radix_bitmask_distinct");
                 }
                 const bool bm_lim_ok = !run_opts.has_limit || (eff_opts.estimated_ndv <= 524288ULL && eff_opts.min_group_count <= 1ULL);
-                if (single_pass_cp == nullptr && !is_tier1 && bm_lim_ok && (!key_specs.empty() || forced_bm) &&
+                if (single_pass_cp == nullptr && !norm_temporal_gks && !is_tier1 && bm_lim_ok && (!key_specs.empty() || forced_bm) &&
                     (state.forced_variant.empty() || forced_bm)) {
                     std::vector<TenzzaBitmaskDistinctHint> bm_hints; DeviceTable bm_work;
                     std::vector<TenzzaAggSpec> bm_specs; bool use_bm = false;
@@ -1017,41 +1043,10 @@ DeviceTable ExecuteSingleShotWithHints(
         }
     }
     if (defer_dict_topk) {
-        const bool temporal_sec_tb =
-            norm_temporal_gks && eff_opts.order_by_agg_idx < num_aggs &&
-            ((eff_opts.sec_tiebreak_flags & 0x01u) != 0u) &&
-            static_cast<size_t>(eff_opts.sec_tiebreak_key_idx) < is_temporal_gk.size() &&
-            is_temporal_gk[eff_opts.sec_tiebreak_key_idx] != 0u;
-        if (temporal_sec_tb) {
-            if (eff_opts.limit_k == 0ULL || eff_opts.offset_m >= out.row_count) {
-                out = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
-            } else {
-                DeviceTable skt; skt.row_count = out.row_count; skt.device_id = state.device_id;
-                skt.columns.push_back(ShareColumn(out.columns[num_keys + eff_opts.order_by_agg_idx]));
-                skt.columns.push_back(MakeTemporalComparisonKey(state, out.columns[eff_opts.sec_tiebreak_key_idx]));
-                std::vector<TenzzaColumnView> kv;
-                const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, kv);
-                TenzzaSortKeySpec sks[2]; std::memset(sks, 0, sizeof(sks));
-                sks[0].col_idx = 0u;
-                sks[0].order_flags = (eff_opts.order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) | TENZZA_ORDER_NULLS_LAST;
-                sks[1].col_idx = 1u;
-                sks[1].order_flags = (((eff_opts.sec_tiebreak_flags & 0x02u) != 0u) ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) |
-                                     (((eff_opts.sec_tiebreak_flags & 0x04u) != 0u) ? TENZZA_ORDER_NULLS_FIRST : TENZZA_ORDER_NULLS_LAST);
-                TenzzaSortPlanDesc sp; std::memset(&sp, 0, sizeof(sp));
-                sp.num_keys = 2u; sp.stable_tiebreak = 1u; sp.has_limit = 1u;
-                sp.limit_k = eff_opts.limit_k; sp.offset_m = eff_opts.offset_m; sp.keys = sks;
-                DeviceBuffer oids(std::min<uint64_t>(eff_opts.limit_k, out.row_count - eff_opts.offset_m) * sizeof(uint32_t), state.device_id);
-                uint64_t cnt = 0ULL;
-                DispatchSortMultiKey(kd, sp, oids.As<uint32_t>(), &cnt, state.device_id);
-                state.RecordKernelLaunch(1ULL);
-                out = GatherTable(out, oids.As<int32_t>(), cnt, false, state.device_id);
-            }
-        } else {
-            out = ApplyDeferredDictTopKOnGpu(state, std::move(out), agg_node, eff_opts, num_keys, num_aggs);
-        }
+        out = ApplyDeferredDictTopKOnGpu(state, std::move(out), agg_node, eff_opts, num_keys, num_aggs);
     }
     if (captured_work_out) {
-        if (any_val_transform || any_narrowed_group_key || any_dict_lifted_key || single_pass_cp != nullptr) captured_work_out->valid = false;
+        if (any_val_transform || any_narrowed_group_key || any_dict_lifted_key || norm_temporal_gks || single_pass_cp != nullptr) captured_work_out->valid = false;
         else { captured_work_out->work_table = std::move(work_table); captured_work_out->items = std::move(items); captured_work_out->valid = true; }
     }
     return out;

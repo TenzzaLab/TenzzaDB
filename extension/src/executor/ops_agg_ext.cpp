@@ -355,6 +355,7 @@ bool ExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, Devic
     const GroupingSet &fset = eff_sets[fidx];
     if (fset.empty() || fset.size() > TENZZA_AGG_MAX_KEYS) return false;
     for (const auto &gs : eff_sets) for (idx_t g : gs) if (!fset.count(g)) return false;
+    for (idx_t g : fset) if (g < node.groups.size() && node.groups[g] && node.groups[g]->return_type.id() == LogicalTypeId::INTERVAL) return false;
 
     const size_t G = node.groups.size(), A = node.expressions.size(), F = node.grouping_functions.size();
     std::vector<RollupAggPlanItem> pitems; pitems.reserve(A); size_t total_partials = 0u;
@@ -604,16 +605,26 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
 
     const bool synth = (na == 0u);
     DeviceTable work; std::vector<DeviceColumn> orig_keys; std::vector<TenzzaAggKeySpec> kspecs; std::vector<PreparedExtAggItem> items;
+    bool has_interval_gk = false;
     if (!EvalWithLazyBitmaskCompactRetry(state, input, cache, [&]() {
         work = DeviceTable(); work.row_count = input.row_count; work.device_id = state.device_id; ShareInputFilterBitmask(input, work);
-        kspecs.clear(); orig_keys.clear();
+        kspecs.clear(); orig_keys.clear(); has_interval_gk = false;
         for (idx_t gi : act_grps) {
             CheckNonBinaryCollationOrThrow(*node.groups[gi]);
+            DeviceColumn kc = cache.EvalExprCached(state, input, *node.groups[gi], ExprLoweringSite::GROUP_BY_KEY);
+            if (kc.logical_type.id() == LogicalTypeId::INTERVAL) has_interval_gk = true;
+            orig_keys.push_back(std::move(kc));
+        }
+        for (size_t k = 0u; k < nk; ++k) {
             TenzzaAggKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(work.columns.size());
-            work.columns.push_back(cache.EvalExprCached(state, input, *node.groups[gi], ExprLoweringSite::GROUP_BY_KEY));
+            work.columns.push_back(orig_keys[k].logical_type.id() == LogicalTypeId::INTERVAL
+                                       ? MakeTemporalComparisonKey(state, orig_keys[k]) : ShareColumn(orig_keys[k]));
             kspecs.push_back(ks);
         }
-        if (wide_keys) { orig_keys.swap(work.columns); work.columns.push_back(AssignCompositeGroupIdsHash(state, orig_keys)); kspecs.resize(1u); }
+        if (wide_keys) {
+            DeviceColumn cid = AssignCompositeGroupIdsHash(state, work.columns);
+            work.columns.clear(); work.columns.push_back(std::move(cid)); kspecs.resize(1u);
+        } else if (!has_interval_gk) { orig_keys.clear(); }
         items.clear(); items.reserve(synth ? 1u : na);
         if (synth) { items.push_back(PreparedExtAggItem()); return; }
         for (size_t a = 0u; a < na; ++a) {
@@ -733,11 +744,14 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                   it.has_filter_mask ? it.filter_bitmask.As<uint64_t>() : nullptr, nullptr, false, LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL);
     }
 
+    const bool need_rep_keys = wide_keys || has_interval_gk;
+    if (need_rep_keys && input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw NotImplementedException("Temporal/wide group keys exceed 32-bit gather row capacity");
     const uint64_t ndv_hint = (measured_group_hint > 0ULL) ? std::min<uint64_t>(input.row_count, measured_group_hint) : 0ULL;
     std::vector<DeviceColumn> rk, ra; DeviceBuffer reps; uint64_t og = 0ULL;
     if (full.aggs.size() <= TENZZA_AGG_MAX_AGGS) {
         TenzzaAggResultDesc res{};
-        RunExtendedAggBatchWithRetry(state, work, kspecs, full, ndv_hint, !wide_keys, rk, ra, res, wide_keys ? &reps : nullptr, shared_a4);
+        RunExtendedAggBatchWithRetry(state, work, kspecs, full, ndv_hint, !need_rep_keys, rk, ra, res, need_rep_keys ? &reps : nullptr, shared_a4);
         og = res.out_num_groups;
     } else {
         std::vector<TenzzaSortKeySpec> akeys;
@@ -750,7 +764,7 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                 bext = bext || (idx < items.size() && items[idx].is_extended_op) || full.aggs[idx].agg_op >= TENZZA_AGG_OP_ARG_MIN;
             std::vector<DeviceColumn> sk, sa; TenzzaAggResultDesc sres{};
             RunExtendedAggBatchWithRetry(state, work, kspecs, full.Slice(off, end, bext), (nk == 0u) ? 0ULL : ((off == 0u) ? ndv_hint : og),
-                                         true, sk, sa, sres, (wide_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4);
+                                         true, sk, sa, sres, (need_rep_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4);
             if (nk == 0u) { og = sres.out_num_groups; for (auto &c : sa) ra.push_back(std::move(c)); continue; }
             if (off == 0u) og = sres.out_num_groups; else if (sres.out_num_groups != og) throw InternalException("Multi-batch extended grouped agg group count mismatch");
             if (og == 0ULL) break;
@@ -759,7 +773,7 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
             DeviceBuffer d_perm(og * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
             DispatchSortMultiKey(kd, aplan, d_perm.As<uint32_t>(), &sn, state.device_id); state.RecordKernelLaunch(1ULL);
             if (sn != og) throw InternalException("Extended aggregate alignment lost group rows");
-            if (off == 0u && wide_keys) {
+            if (off == 0u && need_rep_keys) {
                 DeviceColumn ids = WrapI32Buf(std::move(reps), og, state.device_id); ids.dtype = TENZZA_DTYPE_U32; ids.logical_type = LogicalType::UINTEGER;
                 reps = std::move(GatherColumn(ids, d_perm.As<int32_t>(), sn, false, state.device_id).data);
             } else if (off == 0u) { rk.reserve(nk); for (size_t k = 0u; k < nk; ++k) rk.push_back(GatherColumn(kt.columns[k], d_perm.As<int32_t>(), sn, false, state.device_id)); }
@@ -769,7 +783,7 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
 
     out_rows = og; if (og == 0ULL) return;
     out_k_final.reserve(nk);
-    for (size_t k = 0u; k < nk; ++k) out_k_final.push_back(wide_keys ? GatherColumn(orig_keys[k], reps.As<int32_t>(), og, false, state.device_id) : std::move(rk[k]));
+    for (size_t k = 0u; k < nk; ++k) out_k_final.push_back(need_rep_keys ? GatherColumn(orig_keys[k], reps.As<int32_t>(), og, false, state.device_id) : std::move(rk[k]));
     CastKeysToExpectedOutputTypes(state, node, act_grps, out_k_final);
     if (!synth) {
         out_a_final.reserve(na);

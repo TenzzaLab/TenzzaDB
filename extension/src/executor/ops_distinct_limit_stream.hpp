@@ -82,8 +82,11 @@ inline DeviceTable DedupByKeyExprsOnGpu(ExecRuntimeState &state, const DeviceTab
                                         const vector<ColumnBinding> &out_bindings, bool allow_empty_out) {
     DeviceTable ktbl; ktbl.row_count = src_tbl.row_count; ktbl.device_id = state.device_id;
     std::vector<TenzzaAggKeySpec> key_specs;
-    for (size_t k = 0u; k < key_exprs.size(); ++k)
-        ktbl.columns.push_back(EvaluateExprOnGpu(state, src_tbl, *key_exprs[k], ExprLoweringSite::GROUP_BY_KEY));
+    for (size_t k = 0u; k < key_exprs.size(); ++k) {
+        DeviceColumn kc = EvaluateExprOnGpu(state, src_tbl, *key_exprs[k], ExprLoweringSite::GROUP_BY_KEY);
+        if (kc.logical_type.id() == LogicalTypeId::INTERVAL) kc = MakeTemporalComparisonKey(state, kc);
+        ktbl.columns.push_back(std::move(kc));
+    }
     if (ktbl.columns.size() > TENZZA_AGG_MAX_KEYS) {
         DeviceColumn rank = AssignCompositeGroupIdsHash(state, ktbl.columns);
         ktbl.columns.clear(); ktbl.columns.push_back(std::move(rank));
@@ -114,15 +117,17 @@ inline DeviceTable DedupKeyColsOnlyOnGpu(ExecRuntimeState &state, DeviceTable &k
     const size_t nkeys = key_tbl.columns.size();
     std::vector<TenzzaAggKeySpec> key_specs;
     DeviceTable work; work.row_count = key_tbl.row_count; work.device_id = state.device_id;
+    work.columns.reserve(nkeys);
+    for (size_t k = 0u; k < nkeys; ++k)
+        work.columns.push_back(key_tbl.columns[k].logical_type.id() == LogicalTypeId::INTERVAL
+                                   ? MakeTemporalComparisonKey(state, key_tbl.columns[k]) : ShareColumn(key_tbl.columns[k]));
     if (nkeys > TENZZA_AGG_MAX_KEYS) {
-        work.columns.push_back(AssignCompositeGroupIdsHash(state, key_tbl.columns));
+        DeviceColumn cid = AssignCompositeGroupIdsHash(state, work.columns);
+        work.columns.clear(); work.columns.push_back(std::move(cid));
         TenzzaAggKeySpec ks; std::memset(&ks, 0, sizeof(ks)); key_specs.push_back(ks);
     } else {
-        key_specs.reserve(nkeys); work.columns.reserve(nkeys);
-        for (size_t k = 0u; k < nkeys; ++k) {
-            TenzzaAggKeySpec ks; std::memset(&ks, 0, sizeof(ks)); ks.col_idx = static_cast<uint32_t>(k);
-            key_specs.push_back(ks); work.columns.push_back(ShareColumn(key_tbl.columns[k]));
-        }
+        key_specs.reserve(nkeys);
+        for (size_t k = 0u; k < nkeys; ++k) { TenzzaAggKeySpec ks; std::memset(&ks, 0, sizeof(ks)); ks.col_idx = static_cast<uint32_t>(k); key_specs.push_back(ks); }
     }
     std::vector<TenzzaAggSpec> agg_specs(1u); std::memset(&agg_specs[0], 0, sizeof(TenzzaAggSpec));
     agg_specs[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;

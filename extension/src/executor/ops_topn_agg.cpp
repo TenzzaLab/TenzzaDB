@@ -347,7 +347,9 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
     for (size_t c = 0u; c < post_having.columns.size(); ++c) ph_types.push_back(post_having.columns[c].logical_type);
     vector<unique_ptr<Expression>> inlined_orders; bool any_expr_ord = false;
     for (size_t k = 0u; k < topn_node.orders.size(); ++k) {
-        if (!topn_node.orders[k].expression || ExprContainsErrorFunction(*topn_node.orders[k].expression)) return fallback_compacted_topn();
+        if (!topn_node.orders[k].expression || ExprContainsErrorFunction(*topn_node.orders[k].expression) ||
+            topn_node.orders[k].expression->return_type.id() == LogicalTypeId::INTERVAL ||
+            topn_node.orders[k].expression->return_type.id() == LogicalTypeId::TIME_TZ) return fallback_compacted_topn();
         unique_ptr<Expression> cp = topn_node.orders[k].expression->Copy(); size_t budget = kMaxHavingTopNInlinedNodes;
         for (size_t p = 0u; p < upper_projs.size(); ++p)
             if (!ast_analysis::InlineSingleProjLayer(cp, *upper_projs[p], nullptr, nullptr, nullptr, &budget, false)) return fallback_compacted_topn();
@@ -593,7 +595,10 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
     const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
 
     std::vector<ast_analysis::SingletonSecOrderTarget> singleton_sec_targets;
-    const bool singleton_eligible = !having_filter && !use_direct_a7_limit && multi_key && a7_opts.order_desc && need_top > 0ULL && need_top <= 4096ULL &&
+    bool has_temporal_ord = false;
+    for (size_t k = 0u; !has_temporal_ord && k < topn_node.orders.size(); ++k)
+        if (topn_node.orders[k].expression && (topn_node.orders[k].expression->return_type.id() == LogicalTypeId::INTERVAL || topn_node.orders[k].expression->return_type.id() == LogicalTypeId::TIME_TZ)) has_temporal_ord = true;
+    const bool singleton_eligible = !has_temporal_ord && !having_filter && !use_direct_a7_limit && multi_key && a7_opts.order_desc && need_top > 0ULL && need_top <= 4096ULL &&
                                     ast_analysis::TryPrepareSingletonTieBreakPlan(topn_node, upper_projs, *agg_node, order_agg_idx, singleton_sec_targets);
     CapturedAggWorkTable captured_work;
     DeviceTable agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, singleton_eligible ? &captured_work : nullptr);

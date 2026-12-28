@@ -149,8 +149,14 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     for (size_t k = 0u; k < num_keys; ++k) {
         if (!node.groups[k]) return false;
         CheckNonBinaryCollationOrThrow(*node.groups[k]);
-        if (node.groups[k]->IsVolatile() || node.groups[k]->HasSubquery() || ExprContainsErrorFunction(*node.groups[k])) return false;
+        if (node.groups[k]->return_type.id() == LogicalTypeId::INTERVAL || node.output_types[k].id() == LogicalTypeId::INTERVAL ||
+            node.groups[k]->IsVolatile() || node.groups[k]->HasSubquery() || ExprContainsErrorFunction(*node.groups[k])) return false;
     }
+    if (override_opts && override_opts->has_limit &&
+        (((override_opts->sec_tiebreak_flags & 0x01u) != 0u && override_opts->sec_tiebreak_key_idx < num_keys &&
+          node.groups[override_opts->sec_tiebreak_key_idx]->return_type.id() == LogicalTypeId::TIME_TZ) ||
+         (override_opts->order_by_agg_idx < num_aggs && node.expressions[override_opts->order_by_agg_idx] &&
+          node.expressions[override_opts->order_by_agg_idx]->return_type.id() == LogicalTypeId::TIME_TZ))) return false;
 
     std::vector<PreparedAggItem> items; items.reserve(eff_num_aggs);
     bool any_distinct = false, any_var = false, any_checked_i128 = false;
@@ -172,7 +178,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 if (agg.children.empty() || !agg.children[0] || agg.children[0]->IsVolatile() ||
                     agg.children[0]->HasSubquery() || ExprContainsErrorFunction(*agg.children[0])) return false;
                 const LogicalType &vt = agg.children[0]->return_type;
-                if ((item.agg_op == TENZZA_AGG_OP_MIN || item.agg_op == TENZZA_AGG_OP_MAX) && vt.id() == LogicalTypeId::INTERVAL) return false;
+                if ((item.agg_op == TENZZA_AGG_OP_MIN || item.agg_op == TENZZA_AGG_OP_MAX || item.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) && vt.id() == LogicalTypeId::INTERVAL) return false;
                 if (item.agg_op == TENZZA_AGG_OP_AVG && agg.return_type.id() != LogicalTypeId::DOUBLE) return false;
                 if (item.agg_op == TENZZA_AGG_OP_SUM_I128 && IsCheckedWideAggInputType(vt)) { item.agg_op = TENZZA_AGG_OP_SUM_CHECKED_I128; any_checked_i128 = true; }
                 else if (item.agg_op == TENZZA_AGG_OP_AVG && IsCheckedWideAggInputType(vt)) { item.agg_op = TENZZA_AGG_OP_AVG_CHECKED_I128; any_checked_i128 = true; }

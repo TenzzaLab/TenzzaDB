@@ -316,7 +316,8 @@ void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_tabl
                            const std::vector<uint64_t> &out_agg_vcaps,
                            int32_t variant_hint, const ops_detail::GroupedAggExecOptions &eff_opts,
                            bool *vt_ptr, std::vector<DeviceColumn> &out_key_cols,
-                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc);
+                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc,
+                           DeviceBuffer *d_rep_out = nullptr);
 uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl);
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var, ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr, bool typed_avg = false);
 struct SmallDomainExtractSpec {

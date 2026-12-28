@@ -5,6 +5,7 @@
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b); ZERO Try* (SC-19a).
 
 #include "executor/case_enum_key.hpp"
+#include "executor/composite_keys.hpp"
 #include "executor/join_runtime_aqe.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/ops_internal.hpp"
@@ -193,7 +194,9 @@ bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
     std::vector<unique_ptr<Expression>> inlined_groups; std::vector<CaseEnumKeyDict> case_enum_dicts(agg_node.groups.size());
     inlined_groups.reserve(agg_node.groups.size());
     for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
-        if (!agg_node.groups[k] || ExprContainsErrorFunction(*agg_node.groups[k])) return false;
+        if (!agg_node.groups[k] || agg_node.groups[k]->return_type.id() == LogicalTypeId::INTERVAL ||
+            (k < agg_node.output_types.size() && agg_node.output_types[k].id() == LogicalTypeId::INTERVAL) ||
+            ExprContainsErrorFunction(*agg_node.groups[k])) return false;
         CheckNonBinaryCollationOrThrow(*agg_node.groups[k]); unique_ptr<Expression> cp = agg_node.groups[k]->Copy();
         for (size_t p = 0u; p < peeled_projs.size(); ++p) if (!ast_analysis::InlineSingleProjLayer(cp, *peeled_projs[p])) return false;
         if (state.forced_variant.empty() && k < agg_node.output_types.size() && agg_node.output_types[k].id() == LogicalTypeId::VARCHAR) {
@@ -373,10 +376,20 @@ bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
     for (size_t c = 0u; c < probe_table.bindings.size(); ++c) {
         bind_to_owner[PackSipBindingKey(probe_table.bindings[c])] = std::make_pair(S, static_cast<uint32_t>(c));
     }
-    if (S == 1u && stages[0].join_node->join_conditions.size() > (UINT32_MAX - combined) / 2u) return false;
+    if (S > 1u) {
+        for (uint32_t s = 0u; s < S; ++s)
+            for (const auto &c : stages[s].join_node->join_conditions)
+                if ((c.left && c.left->return_type.id() == LogicalTypeId::INTERVAL) ||
+                    (c.right && c.right->return_type.id() == LogicalTypeId::INTERVAL)) return false;
+    }
+    if (S == 1u && stages[0].join_node->join_conditions.size() > (UINT32_MAX - combined) / 4u) return false;
     auto prepare_key = [&](DeviceTable &table, uint32_t idx, const Expression &key) -> uint32_t {
         if (key.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
             table.columns.push_back(CastColumnOnGpu(state, table.columns[idx], key.return_type));
+            idx = static_cast<uint32_t>(table.columns.size() - 1u);
+        }
+        if (table.columns[idx].logical_type.id() == LogicalTypeId::INTERVAL) {
+            table.columns.push_back(MakeTemporalComparisonKey(state, table.columns[idx]));
             idx = static_cast<uint32_t>(table.columns.size() - 1u);
         }
         if (JoinNeedsFlatKey(table.columns[idx], state.device_id, false)) EnsureFlatOnGpu(table.columns[idx], state.device_id);

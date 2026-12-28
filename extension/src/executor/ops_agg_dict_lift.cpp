@@ -10,6 +10,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/composite_keys.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -375,9 +376,13 @@ DeviceTable ApplyDeferredDictTopKOnGpu(ExecRuntimeState &state, DeviceTable out_
     if (oo.limit_k == 0ULL || oo.offset_m >= out_tbl.row_count) return MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
     if (oo.order_by_agg_idx < num_aggs) {
         const bool sec = ((oo.sec_tiebreak_flags & 0x01u) != 0u) && (static_cast<size_t>(oo.sec_tiebreak_key_idx) < num_keys);
+        auto norm_sk = [&](const DeviceColumn &c) -> DeviceColumn {
+            const LogicalTypeId id = c.logical_type.id();
+            return (id == LogicalTypeId::INTERVAL || id == LogicalTypeId::TIME_TZ) ? MakeTemporalComparisonKey(state, c) : ShareColumn(c);
+        };
         DeviceTable skt; skt.row_count = out_tbl.row_count; skt.device_id = state.device_id;
-        skt.columns.push_back(ShareColumn(out_tbl.columns[num_keys + oo.order_by_agg_idx]));
-        if (sec) skt.columns.push_back(ShareColumn(out_tbl.columns[oo.sec_tiebreak_key_idx]));
+        skt.columns.push_back(norm_sk(out_tbl.columns[num_keys + oo.order_by_agg_idx]));
+        if (sec) skt.columns.push_back(norm_sk(out_tbl.columns[oo.sec_tiebreak_key_idx]));
         std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, kv);
         TenzzaSortKeySpec ks[2]; std::memset(ks, 0, sizeof(ks));
         ks[0].col_idx = 0u; ks[0].order_flags = (oo.order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) | TENZZA_ORDER_NULLS_LAST;

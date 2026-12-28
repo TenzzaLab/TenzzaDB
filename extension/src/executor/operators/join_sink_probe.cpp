@@ -162,6 +162,7 @@ bool BuildEquiSipBloomOnTable(ExecRuntimeState &state, const ExecNode &node, con
             } else { return false; }
         }
         DeviceColumn bk = EvaluateExprOnGpu(state, build_table, *bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+        if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
         if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
         TenzzaJoinKeySpec ks{};
         ks.build_col_idx = static_cast<uint32_t>(bviews.size()); ks.probe_col_idx = ks.build_col_idx;
@@ -558,6 +559,11 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         DeviceColumn l_key = EvaluateExprOnGpu(state_, lhs_table, *cond.left, ExprLoweringSite::JOIN_RESIDUAL);
         DeviceColumn r_key = EvaluateExprOnGpu(state_, rhs_table, *cond.right, ExprLoweringSite::JOIN_RESIDUAL);
         if (l_key.dtype != r_key.dtype) r_key = CastColumnOnGpu(state_, r_key, l_key.logical_type);
+        const bool is_range = (range_op != TENZZA_JOIN_CMP_EQ && range_op != TENZZA_JOIN_CMP_NEQ);
+        if (l_key.logical_type.id() == LogicalTypeId::INTERVAL || (is_range && l_key.logical_type.id() == LogicalTypeId::TIME_TZ))
+            l_key = MakeTemporalComparisonKey(state_, l_key);
+        if (r_key.logical_type.id() == LogicalTypeId::INTERVAL || (is_range && r_key.logical_type.id() == LogicalTypeId::TIME_TZ))
+            r_key = MakeTemporalComparisonKey(state_, r_key);
         uint8_t cmp_u8 = static_cast<uint8_t>(range_op);
         if (swapped) {
             cmp_u8 = FlipRangeOp(cmp_u8); extra_build_keys.push_back(std::move(l_key)); extra_probe_keys.push_back(std::move(r_key));

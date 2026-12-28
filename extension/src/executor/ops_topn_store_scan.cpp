@@ -340,6 +340,7 @@ bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn,
     for (size_t i = 0u; i < topn.orders.size(); ++i) {
         unique_ptr<Expression> oe;
         if (!topn.orders[i].expression || !InlineNormalizeStoreExpr(stack, *topn.orders[i].expression, 256u, oe) ||
+            oe->return_type.id() == LogicalTypeId::INTERVAL || oe->return_type.id() == LogicalTypeId::TIME_TZ ||
             !ast_analysis::CollectExprRefsAst(*oe, obinds, orefs, bad) || bad || !orefs.empty()) return false;
         ord_err = ord_err || ExprContainsErrorFunction(*oe);
         if (oe->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) any_eo = true;
