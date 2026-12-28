@@ -316,7 +316,7 @@ struct ResolvedColBuilder {
                             return false;
                         }
                     }
-                    if (rle_runs > 0ULL && rle_runs * 8ULL > rle_rows) return false;
+                    if (rle_runs > 0ULL && rle_runs * 2ULL > rle_rows) return false;
                     cd.storage_kind = FusedColStorageKind::CompressedFixed;
                     cd.has_nulls = (fc.has_null || any_seg_null) ? 1u : 0u;
                     cd.has_delta_for = fc.has_delta_for ? 1u : 0u;

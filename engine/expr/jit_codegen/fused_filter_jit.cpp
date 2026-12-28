@@ -24,6 +24,343 @@ constexpr const char *kScalarCTypes[13] = {
     "unsigned int", "Word", "float", "double", "Byte", nullptr, "Wide"
 };
 bool IsScalarEmitDType(uint8_t dt) { return dt <= TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_I128; }
+bool EmitOneExprInstr(const FusedExprInstrIR &ins, size_t idx, const string names[3],
+                      const int sdts[3], uint8_t use, const string &prefix, const string &indent,
+                      ExprEmitFlags &flags, string &code_out, string &rname_out) {
+    const uint8_t op = ins.opcode, dt = ins.result_type;
+    if (!IsScalarEmitDType(dt) || ins.dst_reg >= kFusedMaxExprRegs) return false;
+    const bool is_wide = (dt == TENZZA_DTYPE_I128);
+    if (is_wide) flags.wide = true;
+    const string type = kScalarCTypes[dt], code = to_string(op);
+    const bool is_flt = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
+    string vals[3], valid, failed;
+    for (unsigned p = 0u; p < 3u; ++p) {
+        if ((use & (1u << p)) == 0u) continue;
+        if (names[p].empty()) return false;
+        vals[p] = names[p] + ".value";
+        if (!valid.empty()) { valid += " && "; failed += " || "; }
+        valid += names[p] + ".valid"; failed += names[p] + ".failed";
+    }
+    const string &left = vals[0], &right = vals[1], &first = names[0], &second = names[1];
+    const string cmp = "compare(" + left + "," + right + ")";
+    const string cslot = "d_consts[" + to_string(ins.const_slot) + "]";
+    const string null_v = "missing<" + type + ">()", fail_v = "missing<" + type + ">(true)";
+    auto mk_good = [&](const string &v) { return "good(static_cast<" + type + ">(" + v + "))"; };
+    auto opt_arg = [&](int cap) -> string {
+        if (use == 1u) return "Int(" + cslot + ")";
+        if (cap && expr::IsUnsignedIntDType(static_cast<uint8_t>(sdts[1])))
+            return "Int(" + right + ">" + to_string(cap) + " ? " + to_string(cap) + ":" + right + ")";
+        return "Int(" + right + ")";
+    };
+    string rhs; bool strict = (use != 0u);
+    switch (op) {
+    case TENZZA_EOP_COLUMN: {
+        const string cid = to_string(ins.unified_col_idx);
+        rhs = "Cell<" + type + ">{c" + cid + "_v,c" + cid + "_ok,false}";
+        break;
+    }
+    case TENZZA_EOP_CONSTANT:
+        if ((ins.flags & 1u) != 0u) rhs = null_v;
+        else if (is_wide) {
+            flags.wide = true;
+            rhs = "good(Wide((Bits(d_consts[" + to_string(uint32_t(ins.const_slot) + 1u) +
+                  "])<<64u)|Bits(" + cslot + ")))";
+        } else if (is_flt) {
+            flags.float_bits = true;
+            rhs = mk_good((dt == TENZZA_DTYPE_F32 ? "asFloat(" : "asDouble(") + cslot + ")");
+        } else {
+            rhs = mk_good(dt == TENZZA_DTYPE_BOOL ? (cslot + "!=0ULL") : cslot);
+        }
+        break;
+    case TENZZA_EOP_REFERENCE: rhs = first; break;
+    case TENZZA_EOP_CASE_WHEN:
+        strict = false; failed = first + ".failed";
+        rhs = "(" + first + ".valid && " + left + ") ? " + second + " : " + names[2];
+        break;
+    case TENZZA_EOP_COALESCE:
+        strict = false; failed = first + ".failed";
+        rhs = first + ".valid ? " + first + " : " + second;
+        break;
+    case TENZZA_EOP_AND:
+    case TENZZA_EOP_OR: {
+        strict = false; const bool is_or = (op == TENZZA_EOP_OR); const string t = is_or ? "" : "!";
+        rhs = "(" + first + ".valid && " + t + left + ") || (" + second + ".valid && " + t + right +
+              ") ? " + mk_good(is_or ? "1" : "0") + " : (" + valid + " ? " + mk_good(is_or ? "0" : "1") + ":" + null_v + ")";
+        break;
+    }
+    case TENZZA_EOP_NOT: rhs = mk_good("!" + left); break;
+    case TENZZA_EOP_IS_NULL:
+    case TENZZA_EOP_IS_NOT_NULL:
+        strict = false; rhs = mk_good(string(op == TENZZA_EOP_IS_NULL ? "!" : "") + first + ".valid"); break;
+    case TENZZA_EOP_IS_TRUE: case TENZZA_EOP_IS_FALSE: case TENZZA_EOP_IS_NOT_TRUE: case TENZZA_EOP_IS_NOT_FALSE:
+        strict = false;
+        rhs = mk_good(string(op >= TENZZA_EOP_IS_NOT_TRUE ? "!(" : "(") + first + ".valid && " +
+                      (op == TENZZA_EOP_IS_FALSE || op == TENZZA_EOP_IS_NOT_FALSE ? "!" : "") + left + ")");
+        break;
+    case TENZZA_EOP_IS_DISTINCT_FROM:
+    case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
+        strict = false; flags.compare = true;
+        rhs = mk_good(string(op == TENZZA_EOP_IS_DISTINCT_FROM ? "!(" : "(") + first + ".valid==" + second +
+                      ".valid && (!" + first + ".valid || " + cmp + "==0))");
+        break;
+    case TENZZA_EOP_NULLIF:
+        strict = false; flags.compare = true;
+        rhs = "(" + valid + " && " + cmp + "==0) ? " + null_v + " : " + first; break;
+    case TENZZA_EOP_GREATEST:
+    case TENZZA_EOP_LEAST:
+        strict = false; flags.compare = true;
+        rhs = "(!" + first + ".valid || (" + second + ".valid && " + cmp + (op == TENZZA_EOP_GREATEST ? "<0" : ">0") + ")) ? " + second + " : " + first;
+        break;
+    case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL: case TENZZA_EOP_LESS_THAN:
+    case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL: {
+        static constexpr const char *kT[6] = {"==0", "!=0", "<0", "<=0", ">0", ">=0"};
+        flags.compare = true;
+        rhs = mk_good(cmp + kT[op - TENZZA_EOP_EQUAL]); break;
+    }
+    case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY:
+    case TENZZA_EOP_DIVIDE: case TENZZA_EOP_INT_DIV: case TENZZA_EOP_MOD:
+        if (is_flt) {
+            if (op == TENZZA_EOP_DIVIDE) { flags.canonical = true; flags.float_bits = true; rhs = mk_good("canonical(" + type + "(double(" + left + "))/" + type + "(double(" + right + ")))"); }
+            else if (op == TENZZA_EOP_MOD || op == TENZZA_EOP_INT_DIV)
+                rhs = right + "==0 ? " + null_v + " : " + mk_good(string(dt == TENZZA_DTYPE_F32 ? "fmodf(" : "fmod(") + left + "," + right + ")");
+            else rhs = mk_good(left + (op == TENZZA_EOP_ADD ? "+" : op == TENZZA_EOP_SUBTRACT ? "-" : "*") + right);
+        } else if (is_wide) {
+            flags.decimal = true; flags.wide = true; flags.limits = true;
+            if (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY) {
+                rhs = "fixed<Wide>(" + code + "," + left + "," + right + ",0,0)";
+            } else {
+                rhs = "int128DivMod(" + left + "," + right + "," +
+                      string(op == TENZZA_EOP_MOD ? "true" : "false") + ")";
+            }
+        } else {
+            flags.int_arith = true; flags.limits = true;
+            rhs = "arithmetic<" + type + "," + code + ">(" + left + "," + right + ")";
+        }
+        break;
+    case TENZZA_EOP_DECIMAL_ADD: case TENZZA_EOP_DECIMAL_SUBTRACT:
+    case TENZZA_EOP_DECIMAL_MULTIPLY: case TENZZA_EOP_DECIMAL_DIV:
+    case TENZZA_EOP_DECIMAL128_ADD: case TENZZA_EOP_DECIMAL128_SUB:
+    case TENZZA_EOP_DECIMAL128_MUL: case TENZZA_EOP_DECIMAL128_DIV: {
+        flags.decimal = true; flags.wide = true; flags.limits = true;
+        const bool is_div = (op == TENZZA_EOP_DECIMAL_DIV || op == TENZZA_EOP_DECIMAL128_DIV);
+        const bool is_d128_op = (op >= TENZZA_EOP_DECIMAL128_ADD && op <= TENZZA_EOP_DECIMAL128_MUL) ||
+                                (op == TENZZA_EOP_DECIMAL128_DIV);
+        const int act = is_div ? 6
+                               : (3 + int(op - (is_d128_op ? TENZZA_EOP_DECIMAL128_ADD
+                                                           : TENZZA_EOP_DECIMAL_ADD)));
+        const int w = is_wide
+                          ? (ins.aux_u8 ? int(ins.aux_u8) : 38)
+                          : expr::ResolveDecimalWidth(ins.aux_u8, is_div ? 0LL : ins.meta_i64,
+                                                      dt == TENZZA_DTYPE_I32 ? 9 : 18);
+        if (w > 38) return false;
+        const int64_t sh = is_div ? std::clamp<int64_t>(ins.meta_i64, -39LL, 39LL) : 0LL;
+        rhs = "fixed<" + type + ">(" + to_string(act) + ",Wide(" + left + "),Wide(" + right +
+              ")," + to_string(w) + "," + to_string(sh) + ")";
+        break;
+    }
+    case TENZZA_EOP_DECIMAL_ROUND:
+    case TENZZA_EOP_DECIMAL_TRUNC: {
+        flags.decimal = true; flags.wide = true; flags.limits = true;
+        int w = ins.aux_u8 ? int(ins.aux_u8)
+                           : (is_wide ? 38 : (dt == TENZZA_DTYPE_I16 ? 4 : dt == TENZZA_DTYPE_I32 ? 9 : 18));
+        const int max_w = is_wide ? 38 : 18;
+        if (w > max_w) w = max_w;
+        rhs = "quantize<" + type + ">(Wide(" + left + ")," + opt_arg(64) + "," + to_string(w) + "," +
+              to_string(uint32_t(ins.meta_u64)) + "u," + to_string(uint32_t(ins.meta_u64 >> 32u)) + "u," +
+              (op == TENZZA_EOP_DECIMAL_ROUND ? "true" : "false") + ")";
+        break;
+    }
+    case TENZZA_EOP_CAST:
+    case TENZZA_EOP_TRY_CAST:
+        if ((ins.flags & expr::cast::kLogicalCast) != 0u) {
+            if (is_wide || sdts[0] == TENZZA_DTYPE_I128) return false;
+            flags.casts = true; flags.logical_casts = true; flags.limits = true;
+            rhs = "convertLogical<" + type + ">(" + left + "," + to_string(ins.meta_u64) + "ULL," +
+                  to_string(sdts[0]) + "," + to_string(dt) + "," + (op == TENZZA_EOP_TRY_CAST ? "true" : "false") + ")";
+        } else if (dt == TENZZA_DTYPE_BOOL) {
+            rhs = mk_good(left + "!=0");
+        } else if (is_wide) {
+            if (expr::IsFloatDType(static_cast<uint8_t>(sdts[0]))) return false;
+            flags.wide = true;
+            rhs = mk_good(left);
+        } else if (sdts[0] == TENZZA_DTYPE_I128) {
+            flags.wide = true;
+            if (is_flt) {
+                rhs = mk_good("wideToDouble(" + left + ")");
+            } else {
+                flags.limits = true;
+                rhs = "(" + left + "<lower<" + type + ">() || " + left + ">Wide(upper<" + type + ">())) ? " +
+                      (op == TENZZA_EOP_CAST ? fail_v : null_v) + " : " + mk_good(left);
+            }
+        } else {
+            flags.casts = true; flags.limits = true;
+            rhs = "convert<" + type + ">(" + left + (op == TENZZA_EOP_CAST ? ",true)" : ",false)");
+        }
+        break;
+    case TENZZA_EOP_NEG:
+    case TENZZA_EOP_ABS:
+        if (is_flt) rhs = mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : (string(dt == TENZZA_DTYPE_F32 ? "fabsf(" : "fabs(") + left + ")"));
+        else if (expr::IsUnsignedIntDType(dt)) { if (op == TENZZA_EOP_NEG) return false; rhs = first; }
+        else if (is_wide) {
+            flags.wide = true;
+            rhs = left + "==Wide(Bits(1)<<127) ? " + fail_v + " : " +
+                  mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : ("(" + left + "<0 ? -" + left + ":" + left + ")"));
+        } else {
+            flags.limits = true;
+            rhs = left + "==lower<" + type + ">() ? " + fail_v + " : " +
+                  mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : ("(" + left + "<0 ? -" + left + ":" + left + ")"));
+        }
+        break;
+    case TENZZA_EOP_FLOOR: case TENZZA_EOP_CEIL: case TENZZA_EOP_TRUNC: case TENZZA_EOP_SQRT:
+    case TENZZA_EOP_POW: case TENZZA_EOP_LN: case TENZZA_EOP_LOG10: case TENZZA_EOP_EXP: {
+        static constexpr const char *kFns[10] = {"floor","ceil","trunc","","","sqrt","pow","log","log10","exp"};
+        string fn = kFns[op - TENZZA_EOP_FLOOR]; if (dt == TENZZA_DTYPE_F32) fn += "f";
+        rhs = is_flt ? mk_good(fn + "(" + left + (op == TENZZA_EOP_POW ? ("," + right) : "") + ")") : first;
+        if (op == TENZZA_EOP_SQRT) rhs = left + "<0 ? " + fail_v + " : " + rhs;
+        if (op == TENZZA_EOP_LN || op == TENZZA_EOP_LOG10) rhs = left + "<=0 ? " + fail_v + " : " + rhs;
+        break;
+    }
+    case TENZZA_EOP_SIGN: rhs = mk_good("(" + left + ">0)-(" + left + "<0)"); break;
+    case TENZZA_EOP_ROUND: flags.rounding = true; rhs = mk_good("roundedValue(" + left + "," + opt_arg(400) + ")"); break;
+    case TENZZA_EOP_BIT_AND: rhs = mk_good("(" + left + "&" + right + ")"); break;
+    case TENZZA_EOP_BIT_OR:  rhs = mk_good("(" + left + "|" + right + ")"); break;
+    case TENZZA_EOP_BIT_XOR: rhs = mk_good("(" + left + "^" + right + ")"); break;
+    case TENZZA_EOP_BIT_NOT: rhs = mk_good("~" + left); break;
+    case TENZZA_EOP_BIT_SHL:
+    case TENZZA_EOP_BIT_SHR: {
+        const string past = "Word(" + right + ")>=8u*sizeof(" + type + ")";
+        if (op == TENZZA_EOP_BIT_SHL) flags.limits = true;
+        rhs = (op == TENZZA_EOP_BIT_SHR)
+                  ? mk_good(past + " ? 0 : (" + left + ">>" + right + ")")
+                  : ("(" + left + "<0 || " + right + "<0) ? " + fail_v + " : !" + left + " ? " + first +
+                     " : (" + past + " || Word(" + left + ")>(upper<" + type + ">()>>" + right + ")) ? " + fail_v +
+                     " : " + mk_good("Word(" + left + ")<<" + right));
+        break;
+    }
+    case TENZZA_EOP_EPOCH_MS:
+        if (!expr::IsUnsignedIntDType(static_cast<uint8_t>(sdts[0]))) flags.magnitude = true;
+        rhs = (expr::IsUnsignedIntDType(static_cast<uint8_t>(sdts[0])) ? "Word(" : "magnitude(") + left +
+              ")>9223372036854775ULL ? " + fail_v + " : " + mk_good("Int(" + left + ")*1000LL");
+        break;
+    case TENZZA_EOP_MAKE_DATE:
+        flags.calendar = true; rhs = "makeDate<" + type + ">(" + left + "," + right + "," + vals[2] + ")";
+        if (sdts[0] == TENZZA_DTYPE_U64) rhs = left + ">6000000ULL ? " + fail_v + " : " + rhs;
+        break;
+    case TENZZA_EOP_ADD_MONTHS_INTERVAL:
+        flags.calendar = true; rhs = "temporal<" + type + ">(" + code + "," + left + "," + opt_arg(0) + ")";
+        if (sdts[1] == TENZZA_DTYPE_U64) rhs = right + ">9223372036854775807ULL ? " + fail_v + " : " + rhs;
+        break;
+    default:
+        if (!(op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) &&
+            !(op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE)) return false;
+        flags.calendar = true; rhs = "temporal<" + type + ">(" + code + "," + left + ")";
+        break;
+    }
+    if (strict) rhs = "(" + valid + ") ? (" + rhs + ") : " + null_v;
+    if (!failed.empty()) rhs = "depend((" + rhs + "),(" + failed + "))";
+    rname_out = prefix + "_r" + to_string(idx);
+    code_out += indent + "const auto " + rname_out + " = " + rhs + ";\n";
+    return true;
+}
+
+uint8_t ScalarDTypeByteWidth(uint8_t dt) {
+    switch (dt) {
+    case TENZZA_DTYPE_BOOL: case TENZZA_DTYPE_I8: case TENZZA_DTYPE_U8: return 1u;
+    case TENZZA_DTYPE_I16: case TENZZA_DTYPE_U16: return 2u;
+    case TENZZA_DTYPE_I32: case TENZZA_DTYPE_U32: case TENZZA_DTYPE_F32: return 4u;
+    case TENZZA_DTYPE_I64: case TENZZA_DTYPE_U64: case TENZZA_DTYPE_F64: return 8u;
+    case TENZZA_DTYPE_I128: return 16u;
+    default: return 8u;
+    }
+}
+
+bool IsSafeWideningRawCast(uint8_t src_dt, uint8_t dst_dt) {
+    if (src_dt == dst_dt || dst_dt == TENZZA_DTYPE_BOOL) return true;
+    if (dst_dt == TENZZA_DTYPE_I128) return !expr::IsFloatDType(src_dt);
+    if (src_dt == TENZZA_DTYPE_I128) return dst_dt == TENZZA_DTYPE_F32 || dst_dt == TENZZA_DTYPE_F64;
+    if (dst_dt == TENZZA_DTYPE_F64) return true;
+    if (dst_dt == TENZZA_DTYPE_F32) return src_dt != TENZZA_DTYPE_F64;
+    if (src_dt == TENZZA_DTYPE_BOOL) return expr::IsIntegerDType(dst_dt);
+    if (!expr::IsIntegerDType(src_dt) || !expr::IsIntegerDType(dst_dt)) return false;
+    const uint8_t sw = ScalarDTypeByteWidth(src_dt);
+    const uint8_t dw = ScalarDTypeByteWidth(dst_dt);
+    const bool ss = expr::IsSignedIntDType(src_dt);
+    const bool ds = expr::IsSignedIntDType(dst_dt);
+    return (ss == ds) ? (sw <= dw) : (!ss && ds && sw < dw);
+}
+
+bool IsNonThrowingFusedInstr(const FusedExprInstrIR &ins, int src0_dt) {
+    const uint8_t op = ins.opcode, dt = ins.result_type;
+    const bool is_flt = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
+    switch (op) {
+    case TENZZA_EOP_COLUMN: case TENZZA_EOP_CONSTANT: case TENZZA_EOP_REFERENCE:
+    case TENZZA_EOP_CASE_WHEN: case TENZZA_EOP_COALESCE:
+    case TENZZA_EOP_AND: case TENZZA_EOP_OR: case TENZZA_EOP_NOT:
+    case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL:
+    case TENZZA_EOP_IS_TRUE: case TENZZA_EOP_IS_FALSE:
+    case TENZZA_EOP_IS_NOT_TRUE: case TENZZA_EOP_IS_NOT_FALSE:
+    case TENZZA_EOP_IS_DISTINCT_FROM: case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
+    case TENZZA_EOP_NULLIF: case TENZZA_EOP_GREATEST: case TENZZA_EOP_LEAST:
+    case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL: case TENZZA_EOP_LESS_THAN:
+    case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN:
+    case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
+    case TENZZA_EOP_FLOOR: case TENZZA_EOP_CEIL: case TENZZA_EOP_TRUNC:
+    case TENZZA_EOP_POW: case TENZZA_EOP_EXP: case TENZZA_EOP_SIGN: case TENZZA_EOP_ROUND:
+    case TENZZA_EOP_BIT_AND: case TENZZA_EOP_BIT_OR: case TENZZA_EOP_BIT_XOR:
+    case TENZZA_EOP_BIT_NOT: case TENZZA_EOP_BIT_SHR:
+        return true;
+    case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY:
+    case TENZZA_EOP_DIVIDE: case TENZZA_EOP_INT_DIV: case TENZZA_EOP_MOD:
+        return is_flt;
+    case TENZZA_EOP_NEG: case TENZZA_EOP_ABS:
+        return is_flt || (op == TENZZA_EOP_ABS && expr::IsUnsignedIntDType(dt));
+    case TENZZA_EOP_TRY_CAST:
+        return (ins.flags & expr::cast::kLogicalCast) == 0u;
+    case TENZZA_EOP_CAST:
+        return (ins.flags & expr::cast::kLogicalCast) == 0u && src0_dt >= 0 &&
+               IsSafeWideningRawCast(static_cast<uint8_t>(src0_dt), dt);
+    default:
+        return (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) ||
+               (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE);
+    }
+}
+
+uint32_t StructuralColLoadCost(const FusedColDesc &cd) {
+    uint32_t cost = 16u;
+    if (cd.storage_kind == FusedColStorageKind::CompressedFixed) {
+        const uint8_t em = (cd.comp_enc_mask == 0u) ? kFusedCompEncAll : cd.comp_enc_mask;
+        if (em == kFusedCompEncConst) cost = 4u;
+        else if ((em & ~(kFusedCompEncConst | kFusedCompEncUncomp)) == 0u) cost = 16u;
+        else if ((em & kFusedCompEncRle) != 0u) cost = 60u;
+        else if (cd.has_delta_for != 0u) cost = 18u;
+        else cost = 24u;
+        if (cd.comp_slot >= kFusedSmemCompCap) cost += 40u;
+    } else if (cd.storage_kind == FusedColStorageKind::DictCodeU32) {
+        cost = 16u;
+    } else {
+        const uint8_t w = (cd.fixed_width != 0u) ? cd.fixed_width : ScalarDTypeByteWidth(cd.dtype);
+        cost = (w <= 1u) ? 10u : (w == 2u ? 12u : (w == 4u ? 16u : (w == 8u ? 22u : 32u)));
+    }
+    if (cd.has_nulls != 0u) cost += 2u;
+    return cost;
+}
+
+uint32_t StructuralOpCost(uint8_t op) {
+    switch (op) {
+    case TENZZA_EOP_COLUMN: case TENZZA_EOP_CONSTANT: case TENZZA_EOP_REFERENCE: return 0u;
+    case TENZZA_EOP_EQUAL: case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL:
+    case TENZZA_EOP_IS_TRUE: case TENZZA_EOP_IS_FALSE: case TENZZA_EOP_IS_NOT_TRUE:
+    case TENZZA_EOP_IS_NOT_FALSE: case TENZZA_EOP_CAST: case TENZZA_EOP_TRY_CAST: return 2u;
+    case TENZZA_EOP_LESS_THAN: case TENZZA_EOP_LESS_THAN_OR_EQUAL:
+    case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
+    case TENZZA_EOP_AND: return 4u;
+    case TENZZA_EOP_NOT: return 5u;
+    case TENZZA_EOP_OR: return 6u;
+    case TENZZA_EOP_NOT_EQUAL: case TENZZA_EOP_IS_DISTINCT_FROM:
+    case TENZZA_EOP_IS_NOT_DISTINCT_FROM: return 8u;
+    default: return 8u;
+    }
+}
 } // namespace
 
 bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &indent,
@@ -32,245 +369,198 @@ bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &i
     RegInfo regs[kFusedMaxExprRegs];
     for (size_t idx = 0u; idx < expr.instructions.size(); ++idx) {
         const auto &ins = expr.instructions[idx];
-        const uint8_t op = ins.opcode, dt = ins.result_type;
-        if (!IsScalarEmitDType(dt) || ins.dst_reg >= kFusedMaxExprRegs) return false;
-        const bool is_wide = (dt == TENZZA_DTYPE_I128);
-        if (is_wide) flags.wide = true;
-        const string type = kScalarCTypes[dt], code = to_string(op);
-        const bool is_flt = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
-        const uint8_t use = expr::RegisterOperands(op, ins.src1_reg, ins.aux_u8);
+        const uint8_t use = expr::RegisterOperands(ins.opcode, ins.src1_reg, ins.aux_u8);
         const uint8_t ops[3] = {ins.src0_reg, ins.src1_reg, ins.src2_reg};
-        string names[3], vals[3], valid, failed; int sdts[3] = {-1, -1, -1};
+        string names[3]; int sdts[3] = {-1, -1, -1};
         for (unsigned p = 0u; p < 3u; ++p) {
             if ((use & (1u << p)) == 0u) continue;
             if (ops[p] >= kFusedMaxExprRegs || regs[ops[p]].name.empty()) return false;
-            sdts[p] = regs[ops[p]].dtype; names[p] = regs[ops[p]].name; vals[p] = names[p] + ".value";
-            if (!valid.empty()) { valid += " && "; failed += " || "; }
-            valid += names[p] + ".valid"; failed += names[p] + ".failed";
+            sdts[p] = regs[ops[p]].dtype; names[p] = regs[ops[p]].name;
         }
-        const string &left = vals[0], &right = vals[1], &first = names[0], &second = names[1];
-        const string cmp = "compare(" + left + "," + right + ")";
-        const string cslot = "d_consts[" + to_string(ins.const_slot) + "]";
-        const string null_v = "missing<" + type + ">()", fail_v = "missing<" + type + ">(true)";
-        auto mk_good = [&](const string &v) { return "good(static_cast<" + type + ">(" + v + "))"; };
-        auto opt_arg = [&](int cap) -> string {
-            if (use == 1u) return "Int(" + cslot + ")";
-            if (cap && expr::IsUnsignedIntDType(static_cast<uint8_t>(sdts[1])))
-                return "Int(" + right + ">" + to_string(cap) + " ? " + to_string(cap) + ":" + right + ")";
-            return "Int(" + right + ")";
-        };
-        string rhs; bool strict = (use != 0u);
-        switch (op) {
-        case TENZZA_EOP_COLUMN: {
-            const string cid = to_string(ins.unified_col_idx);
-            rhs = "Cell<" + type + ">{c" + cid + "_v,c" + cid + "_ok,false}";
-            break;
-        }
-        case TENZZA_EOP_CONSTANT:
-            if ((ins.flags & 1u) != 0u) rhs = null_v;
-            else if (is_wide) {
-                flags.wide = true;
-                rhs = "good(Wide((Bits(d_consts[" + to_string(uint32_t(ins.const_slot) + 1u) +
-                      "])<<64u)|Bits(" + cslot + ")))";
-            } else if (is_flt) {
-                flags.float_bits = true;
-                rhs = mk_good((dt == TENZZA_DTYPE_F32 ? "asFloat(" : "asDouble(") + cslot + ")");
-            } else {
-                rhs = mk_good(dt == TENZZA_DTYPE_BOOL ? (cslot + "!=0ULL") : cslot);
-            }
-            break;
-        case TENZZA_EOP_REFERENCE: rhs = first; break;
-        case TENZZA_EOP_CASE_WHEN:
-            strict = false; failed = first + ".failed";
-            rhs = "(" + first + ".valid && " + left + ") ? " + second + " : " + names[2];
-            break;
-        case TENZZA_EOP_COALESCE:
-            strict = false; failed = first + ".failed";
-            rhs = first + ".valid ? " + first + " : " + second;
-            break;
-        case TENZZA_EOP_AND:
-        case TENZZA_EOP_OR: {
-            strict = false; const bool is_or = (op == TENZZA_EOP_OR); const string t = is_or ? "" : "!";
-            rhs = "(" + first + ".valid && " + t + left + ") || (" + second + ".valid && " + t + right +
-                  ") ? " + mk_good(is_or ? "1" : "0") + " : (" + valid + " ? " + mk_good(is_or ? "0" : "1") + ":" + null_v + ")";
-            break;
-        }
-        case TENZZA_EOP_NOT: rhs = mk_good("!" + left); break;
-        case TENZZA_EOP_IS_NULL:
-        case TENZZA_EOP_IS_NOT_NULL:
-            strict = false; rhs = mk_good(string(op == TENZZA_EOP_IS_NULL ? "!" : "") + first + ".valid"); break;
-        case TENZZA_EOP_IS_TRUE: case TENZZA_EOP_IS_FALSE: case TENZZA_EOP_IS_NOT_TRUE: case TENZZA_EOP_IS_NOT_FALSE:
-            strict = false;
-            rhs = mk_good(string(op >= TENZZA_EOP_IS_NOT_TRUE ? "!(" : "(") + first + ".valid && " +
-                          (op == TENZZA_EOP_IS_FALSE || op == TENZZA_EOP_IS_NOT_FALSE ? "!" : "") + left + ")");
-            break;
-        case TENZZA_EOP_IS_DISTINCT_FROM:
-        case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
-            strict = false; flags.compare = true;
-            rhs = mk_good(string(op == TENZZA_EOP_IS_DISTINCT_FROM ? "!(" : "(") + first + ".valid==" + second +
-                          ".valid && (!" + first + ".valid || " + cmp + "==0))");
-            break;
-        case TENZZA_EOP_NULLIF:
-            strict = false; flags.compare = true;
-            rhs = "(" + valid + " && " + cmp + "==0) ? " + null_v + " : " + first; break;
-        case TENZZA_EOP_GREATEST:
-        case TENZZA_EOP_LEAST:
-            strict = false; flags.compare = true;
-            rhs = "(!" + first + ".valid || (" + second + ".valid && " + cmp + (op == TENZZA_EOP_GREATEST ? "<0" : ">0") + ")) ? " + second + " : " + first;
-            break;
-        case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL: case TENZZA_EOP_LESS_THAN:
-        case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL: {
-            static constexpr const char *kT[6] = {"==0", "!=0", "<0", "<=0", ">0", ">=0"};
-            flags.compare = true;
-            rhs = mk_good(cmp + kT[op - TENZZA_EOP_EQUAL]); break;
-        }
-        case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY:
-        case TENZZA_EOP_DIVIDE: case TENZZA_EOP_INT_DIV: case TENZZA_EOP_MOD:
-            if (is_flt) {
-                if (op == TENZZA_EOP_DIVIDE) { flags.canonical = true; flags.float_bits = true; rhs = mk_good("canonical(" + type + "(double(" + left + "))/" + type + "(double(" + right + ")))"); }
-                else if (op == TENZZA_EOP_MOD || op == TENZZA_EOP_INT_DIV)
-                    rhs = right + "==0 ? " + null_v + " : " + mk_good(string(dt == TENZZA_DTYPE_F32 ? "fmodf(" : "fmod(") + left + "," + right + ")");
-                else rhs = mk_good(left + (op == TENZZA_EOP_ADD ? "+" : op == TENZZA_EOP_SUBTRACT ? "-" : "*") + right);
-            } else if (is_wide) {
-                flags.decimal = true; flags.wide = true; flags.limits = true;
-                if (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY) {
-                    rhs = "fixed<Wide>(" + code + "," + left + "," + right + ",0,0)";
-                } else {
-                    rhs = "int128DivMod(" + left + "," + right + "," +
-                          string(op == TENZZA_EOP_MOD ? "true" : "false") + ")";
-                }
-            } else {
-                flags.int_arith = true; flags.limits = true;
-                rhs = "arithmetic<" + type + "," + code + ">(" + left + "," + right + ")";
-            }
-            break;
-        case TENZZA_EOP_DECIMAL_ADD: case TENZZA_EOP_DECIMAL_SUBTRACT:
-        case TENZZA_EOP_DECIMAL_MULTIPLY: case TENZZA_EOP_DECIMAL_DIV:
-        case TENZZA_EOP_DECIMAL128_ADD: case TENZZA_EOP_DECIMAL128_SUB:
-        case TENZZA_EOP_DECIMAL128_MUL: case TENZZA_EOP_DECIMAL128_DIV: {
-            flags.decimal = true; flags.wide = true; flags.limits = true;
-            const bool is_div = (op == TENZZA_EOP_DECIMAL_DIV || op == TENZZA_EOP_DECIMAL128_DIV);
-            const bool is_d128_op = (op >= TENZZA_EOP_DECIMAL128_ADD && op <= TENZZA_EOP_DECIMAL128_MUL) ||
-                                    (op == TENZZA_EOP_DECIMAL128_DIV);
-            const int act = is_div ? 6
-                                   : (3 + int(op - (is_d128_op ? TENZZA_EOP_DECIMAL128_ADD
-                                                               : TENZZA_EOP_DECIMAL_ADD)));
-            const int w = is_wide
-                              ? (ins.aux_u8 ? int(ins.aux_u8) : 38)
-                              : expr::ResolveDecimalWidth(ins.aux_u8, is_div ? 0LL : ins.meta_i64,
-                                                          dt == TENZZA_DTYPE_I32 ? 9 : 18);
-            if (w > 38) return false;
-            const int64_t sh = is_div ? std::clamp<int64_t>(ins.meta_i64, -39LL, 39LL) : 0LL;
-            rhs = "fixed<" + type + ">(" + to_string(act) + ",Wide(" + left + "),Wide(" + right +
-                  ")," + to_string(w) + "," + to_string(sh) + ")";
-            break;
-        }
-        case TENZZA_EOP_DECIMAL_ROUND:
-        case TENZZA_EOP_DECIMAL_TRUNC: {
-            flags.decimal = true; flags.wide = true; flags.limits = true;
-            int w = ins.aux_u8 ? int(ins.aux_u8)
-                               : (is_wide ? 38 : (dt == TENZZA_DTYPE_I16 ? 4 : dt == TENZZA_DTYPE_I32 ? 9 : 18));
-            const int max_w = is_wide ? 38 : 18;
-            if (w > max_w) w = max_w;
-            rhs = "quantize<" + type + ">(Wide(" + left + ")," + opt_arg(64) + "," + to_string(w) + "," +
-                  to_string(uint32_t(ins.meta_u64)) + "u," + to_string(uint32_t(ins.meta_u64 >> 32u)) + "u," +
-                  (op == TENZZA_EOP_DECIMAL_ROUND ? "true" : "false") + ")";
-            break;
-        }
-        case TENZZA_EOP_CAST:
-        case TENZZA_EOP_TRY_CAST:
-            if ((ins.flags & expr::cast::kLogicalCast) != 0u) {
-                if (is_wide || sdts[0] == TENZZA_DTYPE_I128) return false;
-                flags.casts = true; flags.logical_casts = true; flags.limits = true;
-                rhs = "convertLogical<" + type + ">(" + left + "," + to_string(ins.meta_u64) + "ULL," +
-                      to_string(sdts[0]) + "," + to_string(dt) + "," + (op == TENZZA_EOP_TRY_CAST ? "true" : "false") + ")";
-            } else if (dt == TENZZA_DTYPE_BOOL) {
-                rhs = mk_good(left + "!=0");
-            } else if (is_wide) {
-                if (expr::IsFloatDType(static_cast<uint8_t>(sdts[0]))) return false;
-                flags.wide = true;
-                rhs = mk_good(left);
-            } else if (sdts[0] == TENZZA_DTYPE_I128) {
-                flags.wide = true;
-                if (is_flt) {
-                    rhs = mk_good("wideToDouble(" + left + ")");
-                } else {
-                    flags.limits = true;
-                    rhs = "(" + left + "<lower<" + type + ">() || " + left + ">Wide(upper<" + type + ">())) ? " +
-                          (op == TENZZA_EOP_CAST ? fail_v : null_v) + " : " + mk_good(left);
-                }
-            } else {
-                flags.casts = true; flags.limits = true;
-                rhs = "convert<" + type + ">(" + left + (op == TENZZA_EOP_CAST ? ",true)" : ",false)");
-            }
-            break;
-        case TENZZA_EOP_NEG:
-        case TENZZA_EOP_ABS:
-            if (is_flt) rhs = mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : (string(dt == TENZZA_DTYPE_F32 ? "fabsf(" : "fabs(") + left + ")"));
-            else if (expr::IsUnsignedIntDType(dt)) { if (op == TENZZA_EOP_NEG) return false; rhs = first; }
-            else if (is_wide) {
-                flags.wide = true;
-                rhs = left + "==Wide(Bits(1)<<127) ? " + fail_v + " : " +
-                      mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : ("(" + left + "<0 ? -" + left + ":" + left + ")"));
-            } else {
-                flags.limits = true;
-                rhs = left + "==lower<" + type + ">() ? " + fail_v + " : " +
-                      mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : ("(" + left + "<0 ? -" + left + ":" + left + ")"));
-            }
-            break;
-        case TENZZA_EOP_FLOOR: case TENZZA_EOP_CEIL: case TENZZA_EOP_TRUNC: case TENZZA_EOP_SQRT:
-        case TENZZA_EOP_POW: case TENZZA_EOP_LN: case TENZZA_EOP_LOG10: case TENZZA_EOP_EXP: {
-            static constexpr const char *kFns[10] = {"floor","ceil","trunc","","","sqrt","pow","log","log10","exp"};
-            string fn = kFns[op - TENZZA_EOP_FLOOR]; if (dt == TENZZA_DTYPE_F32) fn += "f";
-            rhs = is_flt ? mk_good(fn + "(" + left + (op == TENZZA_EOP_POW ? ("," + right) : "") + ")") : first;
-            if (op == TENZZA_EOP_SQRT) rhs = left + "<0 ? " + fail_v + " : " + rhs;
-            if (op == TENZZA_EOP_LN || op == TENZZA_EOP_LOG10) rhs = left + "<=0 ? " + fail_v + " : " + rhs;
-            break;
-        }
-        case TENZZA_EOP_SIGN: rhs = mk_good("(" + left + ">0)-(" + left + "<0)"); break;
-        case TENZZA_EOP_ROUND: flags.rounding = true; rhs = mk_good("roundedValue(" + left + "," + opt_arg(400) + ")"); break;
-        case TENZZA_EOP_BIT_AND: rhs = mk_good("(" + left + "&" + right + ")"); break;
-        case TENZZA_EOP_BIT_OR:  rhs = mk_good("(" + left + "|" + right + ")"); break;
-        case TENZZA_EOP_BIT_XOR: rhs = mk_good("(" + left + "^" + right + ")"); break;
-        case TENZZA_EOP_BIT_NOT: rhs = mk_good("~" + left); break;
-        case TENZZA_EOP_BIT_SHL:
-        case TENZZA_EOP_BIT_SHR: {
-            const string past = "Word(" + right + ")>=8u*sizeof(" + type + ")";
-            if (op == TENZZA_EOP_BIT_SHL) flags.limits = true;
-            rhs = (op == TENZZA_EOP_BIT_SHR)
-                      ? mk_good(past + " ? 0 : (" + left + ">>" + right + ")")
-                      : ("(" + left + "<0 || " + right + "<0) ? " + fail_v + " : !" + left + " ? " + first +
-                         " : (" + past + " || Word(" + left + ")>(upper<" + type + ">()>>" + right + ")) ? " + fail_v +
-                         " : " + mk_good("Word(" + left + ")<<" + right));
-            break;
-        }
-        case TENZZA_EOP_EPOCH_MS:
-            if (!expr::IsUnsignedIntDType(static_cast<uint8_t>(sdts[0]))) flags.magnitude = true;
-            rhs = (expr::IsUnsignedIntDType(static_cast<uint8_t>(sdts[0])) ? "Word(" : "magnitude(") + left +
-                  ")>9223372036854775ULL ? " + fail_v + " : " + mk_good("Int(" + left + ")*1000LL");
-            break;
-        case TENZZA_EOP_MAKE_DATE:
-            flags.calendar = true; rhs = "makeDate<" + type + ">(" + left + "," + right + "," + vals[2] + ")";
-            if (sdts[0] == TENZZA_DTYPE_U64) rhs = left + ">6000000ULL ? " + fail_v + " : " + rhs;
-            break;
-        case TENZZA_EOP_ADD_MONTHS_INTERVAL:
-            flags.calendar = true; rhs = "temporal<" + type + ">(" + code + "," + left + "," + opt_arg(0) + ")";
-            if (sdts[1] == TENZZA_DTYPE_U64) rhs = right + ">9223372036854775807ULL ? " + fail_v + " : " + rhs;
-            break;
-        default:
-            if (!(op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) &&
-                !(op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE)) return false;
-            flags.calendar = true; rhs = "temporal<" + type + ">(" + code + "," + left + ")";
-            break;
-        }
-        if (strict) rhs = "(" + valid + ") ? (" + rhs + ") : " + null_v;
-        if (!failed.empty()) rhs = "depend((" + rhs + "),(" + failed + "))";
-        const string rname = prefix + "_r" + to_string(idx);
-        code_out += indent + "const auto " + rname + " = " + rhs + ";\n";
-        regs[ins.dst_reg] = {int(dt), rname};
+        string rname;
+        if (!EmitOneExprInstr(ins, idx, names, sdts, use, prefix, indent, flags, code_out, rname)) return false;
+        regs[ins.dst_reg] = {int(ins.result_type), rname};
     }
     if (expr.output_reg >= kFusedMaxExprRegs || regs[expr.output_reg].name.empty()) return false;
     res_var_out = regs[expr.output_reg].name;
+    return true;
+}
+
+bool EmitLazyAndFilter(const FusedAggStructuralIR &ir, const string &prefix, const string &indent,
+                       ExprEmitFlags &flags, std::vector<bool> &col_loaded, string &body,
+                       bool set_pred_on_pass) {
+    const auto &expr = ir.filter_expr;
+    const size_t n_ins = expr.instructions.size();
+    auto emit_eager = [&]() -> bool {
+        for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+            if (ir.cols[c].is_filter_col == 0u || col_loaded[c]) continue;
+            EmitColumnLoad(ir.cols[c], c, indent, body, /*force_const_tile=*/false);
+            if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
+                body += indent + "if (local_aborted) break;\n";
+            }
+            col_loaded[c] = true;
+        }
+        string fres;
+        if (!EmitExprCode(expr, prefix, indent, flags, body, fres)) return false;
+        body += indent + "if (" + fres + ".failed) { local_ovf = true; local_aborted = true; break; }\n";
+        if (set_pred_on_pass) {
+            body += indent + "if (" + fres + ".valid && " + fres + ".value != 0u) pred = 1;\n";
+        } else {
+            body += indent + "if (!" + fres + ".valid || !" + fres + ".value) break;\n";
+        }
+        return true;
+    };
+
+    if (!expr.active || n_ins == 0u) return emit_eager();
+
+    struct SsaNode { int dep[3] = {-1, -1, -1}; int dep_dt[3] = {-1, -1, -1}; uint8_t use = 0u; };
+    std::vector<SsaNode> nodes(n_ins);
+    int last_def[kFusedMaxExprRegs], last_dt[kFusedMaxExprRegs];
+    for (uint32_t r = 0u; r < kFusedMaxExprRegs; ++r) { last_def[r] = -1; last_dt[r] = -1; }
+    for (size_t idx = 0u; idx < n_ins; ++idx) {
+        const auto &ins = expr.instructions[idx];
+        if (!IsScalarEmitDType(ins.result_type) || ins.dst_reg >= kFusedMaxExprRegs) return false;
+        const uint8_t use = expr::RegisterOperands(ins.opcode, ins.src1_reg, ins.aux_u8);
+        const uint8_t ops[3] = {ins.src0_reg, ins.src1_reg, ins.src2_reg};
+        nodes[idx].use = use;
+        for (unsigned p = 0u; p < 3u; ++p) {
+            if ((use & (1u << p)) == 0u) continue;
+            if (ops[p] >= kFusedMaxExprRegs || last_def[ops[p]] < 0) return false;
+            nodes[idx].dep[p] = last_def[ops[p]];
+            nodes[idx].dep_dt[p] = last_dt[ops[p]];
+        }
+        last_def[ins.dst_reg] = int(idx);
+        last_dt[ins.dst_reg] = int(ins.result_type);
+    }
+    const int root_idx = (expr.output_reg < kFusedMaxExprRegs) ? last_def[expr.output_reg] : -1;
+    if (root_idx < 0) return false;
+
+    std::vector<int> clause_roots;
+    auto split_and = [&](auto &&self, int node, int depth) -> void {
+        while (node >= 0 && expr.instructions[size_t(node)].opcode == TENZZA_EOP_REFERENCE && depth < 64) {
+            node = nodes[size_t(node)].dep[0];
+            ++depth;
+        }
+        if (node < 0) return;
+        if (expr.instructions[size_t(node)].opcode == TENZZA_EOP_AND && depth < 64) {
+            self(self, nodes[size_t(node)].dep[0], depth + 1);
+            self(self, nodes[size_t(node)].dep[1], depth + 1);
+            return;
+        }
+        if (std::find(clause_roots.begin(), clause_roots.end(), node) == clause_roots.end()) {
+            clause_roots.push_back(node);
+        }
+    };
+    split_and(split_and, root_idx, 0);
+    if (clause_roots.size() < 2u) return emit_eager();
+
+    struct ClauseInfo {
+        int root = -1;
+        std::vector<size_t> deps;
+        std::vector<uint32_t> cols;
+        uint32_t expr_cost = 0u;
+        bool is_simple_range = false;
+    };
+    std::vector<ClauseInfo> clauses(clause_roots.size());
+    std::vector<uint32_t> col_range_cnt(ir.num_cols, 0u);
+    for (size_t k = 0u; k < clause_roots.size(); ++k) {
+        const int cr = clause_roots[k];
+        if (cr < 0 || expr.instructions[size_t(cr)].result_type != TENZZA_DTYPE_BOOL) return emit_eager();
+        clauses[k].root = cr;
+        std::vector<uint8_t> seen(n_ins, 0u);
+        std::vector<int> stk(1u, cr);
+        seen[size_t(cr)] = 1u;
+        while (!stk.empty()) {
+            const int cur = stk.back();
+            stk.pop_back();
+            const auto &ins = expr.instructions[size_t(cur)];
+            const auto &nd = nodes[size_t(cur)];
+            if (!IsNonThrowingFusedInstr(ins, nd.dep_dt[0])) return emit_eager();
+            clauses[k].deps.push_back(size_t(cur));
+            if (ins.opcode == TENZZA_EOP_COLUMN) {
+                if (ins.unified_col_idx >= ir.num_cols) return false;
+                clauses[k].cols.push_back(ins.unified_col_idx);
+            }
+            for (unsigned p = 0u; p < 3u; ++p) {
+                if (nd.dep[p] >= 0 && !seen[size_t(nd.dep[p])]) {
+                    seen[size_t(nd.dep[p])] = 1u;
+                    stk.push_back(nd.dep[p]);
+                }
+            }
+        }
+        std::sort(clauses[k].deps.begin(), clauses[k].deps.end());
+        std::sort(clauses[k].cols.begin(), clauses[k].cols.end());
+        clauses[k].cols.erase(std::unique(clauses[k].cols.begin(), clauses[k].cols.end()),
+                              clauses[k].cols.end());
+        uint32_t ec = 0u;
+        for (size_t idx : clauses[k].deps) ec += StructuralOpCost(expr.instructions[idx].opcode);
+        if (clauses[k].cols.size() > 1u) ec += 50u * uint32_t(clauses[k].cols.size() - 1u);
+        clauses[k].expr_cost = ec;
+        const uint8_t rop = expr.instructions[size_t(cr)].opcode;
+        if (clauses[k].cols.size() == 1u &&
+            (rop == TENZZA_EOP_LESS_THAN || rop == TENZZA_EOP_LESS_THAN_OR_EQUAL ||
+             rop == TENZZA_EOP_GREATER_THAN || rop == TENZZA_EOP_GREATER_THAN_OR_EQUAL)) {
+            clauses[k].is_simple_range = true;
+            ++col_range_cnt[clauses[k].cols[0]];
+        }
+    }
+
+    // Greedy ShapeOrEncodingOnly ordering: zero-new-load clauses first, then cheapest structural cost.
+    std::vector<bool> sim_loaded = col_loaded;
+    std::vector<uint8_t> picked(clauses.size(), 0u);
+    std::vector<size_t> order;
+    order.reserve(clauses.size());
+    for (size_t step = 0u; step < clauses.size(); ++step) {
+        size_t best_k = clauses.size();
+        uint32_t best_tier = 2u, best_cost = ~0u;
+        for (size_t k = 0u; k < clauses.size(); ++k) {
+            if (picked[k]) continue;
+            uint32_t new_cols = 0u, load_cost = 0u;
+            for (uint32_t ucol : clauses[k].cols) {
+                if (!sim_loaded[ucol]) { ++new_cols; load_cost += StructuralColLoadCost(ir.cols[ucol]); }
+            }
+            uint32_t cost = load_cost + clauses[k].expr_cost;
+            if (new_cols > 0u && clauses[k].is_simple_range && col_range_cnt[clauses[k].cols[0]] >= 2u) {
+                cost = (cost > 10u) ? (cost - 10u) : 1u;
+            }
+            const uint32_t tier = (new_cols == 0u) ? 0u : 1u;
+            if (tier < best_tier || (tier == best_tier && cost < best_cost)) {
+                best_tier = tier; best_cost = cost; best_k = k;
+            }
+        }
+        picked[best_k] = 1u;
+        order.push_back(best_k);
+        for (uint32_t ucol : clauses[best_k].cols) sim_loaded[ucol] = true;
+    }
+
+    std::vector<uint8_t> emitted(n_ins, 0u);
+    std::vector<string> ssa_name(n_ins);
+    for (size_t k : order) {
+        for (uint32_t ucol : clauses[k].cols) {
+            if (col_loaded[ucol]) continue;
+            EmitColumnLoad(ir.cols[ucol], ucol, indent, body, /*force_const_tile=*/false);
+            if (ir.cols[ucol].storage_kind == FusedColStorageKind::CompressedFixed) {
+                body += indent + "if (local_aborted) break;\n";
+            }
+            col_loaded[ucol] = true;
+        }
+        for (size_t idx : clauses[k].deps) {
+            if (emitted[idx]) continue;
+            const auto &nd = nodes[idx];
+            string names[3];
+            for (unsigned p = 0u; p < 3u; ++p) {
+                if ((nd.use & (1u << p)) != 0u) names[p] = ssa_name[size_t(nd.dep[p])];
+            }
+            if (!EmitOneExprInstr(expr.instructions[idx], idx, names, nd.dep_dt, nd.use,
+                                  prefix, indent, flags, body, ssa_name[idx])) {
+                return false;
+            }
+            emitted[idx] = 1u;
+        }
+        const string &cres = ssa_name[size_t(clauses[k].root)];
+        body += indent + "if (!" + cres + ".valid || !" + cres + ".value) break;\n";
+    }
+    if (set_pred_on_pass) body += indent + "pred = 1;\n";
     return true;
 }
 
@@ -481,6 +771,7 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
         if (ir.has_global_filter_bits != 0u) {
             body += "                if (!bitValid(d_in_filter, r)) break;\n";
         }
+        std::vector<bool> col_loaded(ir.num_cols, false);
         const uint32_t sip_c =
             (ir.has_sip_bloom != 0u && ir.sip_unified_col_idx < ir.num_cols &&
              IsSipBloomColEligible(ir.cols[ir.sip_unified_col_idx]))
@@ -491,20 +782,14 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
             if (ir.cols[sip_c].storage_kind == FusedColStorageKind::CompressedFixed) {
                 body += "                if (local_aborted) break;\n";
             }
+            col_loaded[sip_c] = true;
             EmitSipBloomCheck(ir, "                ", "break;", body);
         }
-        for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-            if (ir.cols[c].is_filter_col == 0u || c == sip_c) continue;
-            EmitColumnLoad(ir.cols[c], c, "                ", body, /*force_const_tile=*/false);
-            if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
-                body += "                if (local_aborted) break;\n";
-            }
+        if (!EmitLazyAndFilter(ir, "f", "                ", flags, col_loaded, body,
+                               /*set_pred_on_pass=*/true)) {
+            return false;
         }
-        string fres;
-        if (!EmitExprCode(ir.filter_expr, "f", "                ", flags, body, fres)) return false;
-        body += "                if (" + fres + ".failed) { local_ovf = true; local_aborted = true; break; }\n"
-                "                if (" + fres + ".valid && " + fres + ".value != 0u) pred = 1;\n"
-                "            } while (false);\n"
+        body += "            } while (false);\n"
                 "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n"
                 "            if (warpSize == 64) {\n"
                 "                const Word w64 = Word(__ballot(pred));\n"

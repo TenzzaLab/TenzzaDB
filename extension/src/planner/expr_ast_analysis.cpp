@@ -172,7 +172,7 @@ bool IsNonThrowingExprRec(const Expression &expr, NonThrowingProofMode mode, int
 }
 
 struct TzdbZoneMapNode {
-    enum Kind { AND_NODE = 0, OR_NODE = 1, CMP = 2, IS_NULL = 3, IS_NOT_NULL = 4, IN_LIST = 5 };
+    enum Kind { AND_NODE = 0, OR_NODE = 1, CMP = 2, IS_NULL = 3, IS_NOT_NULL = 4, IN_LIST = 5, ALWAYS_FALSE = 6 };
     Kind kind; uint32_t cidx; LogicalType col_type; ExpressionType cmp_type;
     Value cmp_val; std::vector<Value> in_vals; std::vector<TzdbZoneMapNode> children;
     TzdbZoneMapNode() : kind(CMP), cidx(0u), col_type(LogicalType::INVALID), cmp_type(ExpressionType::INVALID) {}
@@ -180,6 +180,18 @@ struct TzdbZoneMapNode {
 
 TzdbZoneMapNode MakeCmpZmNode(uint32_t cidx, const LogicalType &ct, ExpressionType op, const Value &v) {
     TzdbZoneMapNode n; n.kind = TzdbZoneMapNode::CMP; n.cidx = cidx; n.col_type = ct; n.cmp_type = op; n.cmp_val = v; return n;
+}
+
+ExpressionType InvertZoneMapCmp(ExpressionType op) {
+    switch (op) {
+    case ExpressionType::COMPARE_EQUAL: return ExpressionType::COMPARE_NOTEQUAL;
+    case ExpressionType::COMPARE_NOTEQUAL: return ExpressionType::COMPARE_EQUAL;
+    case ExpressionType::COMPARE_LESSTHAN: return ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO: return ExpressionType::COMPARE_GREATERTHAN;
+    case ExpressionType::COMPARE_GREATERTHAN: return ExpressionType::COMPARE_LESSTHANOREQUALTO;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO: return ExpressionType::COMPARE_LESSTHAN;
+    default: return ExpressionType::INVALID;
+    }
 }
 
 bool ResolveDirectPruneCol(const Expression &e, const TzdbTableHandle &tz, const std::vector<TzdbPruneColMeta> &cols,
@@ -201,20 +213,22 @@ bool ResolveDirectPruneCol(const Expression &e, const TzdbTableHandle &tz, const
 
 bool TryBuildTzdbZoneMapNode(const Expression &e, const TzdbTableHandle &tz, const std::vector<TzdbPruneColMeta> &cols,
                              const std::unordered_map<uint64_t, size_t> &b2s, int depth, bool allow_widen,
-                             bool allow_or_between, bool abort_impure, bool &abort_all, TzdbZoneMapNode &out) {
+                             bool allow_or_between, bool abort_impure, bool &abort_all, TzdbZoneMapNode &out, bool negated = false) {
     if (e.IsVolatile() || e.HasSubquery() || ExprContainsErrorFunc(e)) { if (abort_impure) abort_all = true; return false; }
     if (depth > 32) return false;
     const ExpressionClass cls = e.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_CONJUNCTION) {
         const auto &cj = e.Cast<BoundConjunctionExpression>(); const ExpressionType et = cj.GetExpressionType();
-        if ((et != ExpressionType::CONJUNCTION_AND && !(allow_or_between && et == ExpressionType::CONJUNCTION_OR)) || cj.children.empty()) return false;
-        TzdbZoneMapNode node; node.kind = (et == ExpressionType::CONJUNCTION_AND) ? TzdbZoneMapNode::AND_NODE : TzdbZoneMapNode::OR_NODE;
+        if ((et != ExpressionType::CONJUNCTION_AND && et != ExpressionType::CONJUNCTION_OR) || cj.children.empty()) return false;
+        const bool want_and = (et == ExpressionType::CONJUNCTION_AND) != negated;
+        if (!want_and && !allow_or_between) return false;
+        TzdbZoneMapNode node; node.kind = want_and ? TzdbZoneMapNode::AND_NODE : TzdbZoneMapNode::OR_NODE;
         for (size_t i = 0u; i < cj.children.size(); ++i) {
             if (!cj.children[i]) { if (abort_impure) abort_all = true; return false; }
             TzdbZoneMapNode ch;
-            const bool ok = TryBuildTzdbZoneMapNode(*cj.children[i], tz, cols, b2s, depth + 1, allow_widen, allow_or_between, abort_impure, abort_all, ch);
+            const bool ok = TryBuildTzdbZoneMapNode(*cj.children[i], tz, cols, b2s, depth + 1, allow_widen, allow_or_between, abort_impure, abort_all, ch, negated);
             if (abort_all) return false;
-            if (ok) node.children.push_back(std::move(ch)); else if (et == ExpressionType::CONJUNCTION_OR) return false;
+            if (ok) node.children.push_back(std::move(ch)); else if (!want_and) return false;
         }
         if (node.children.empty()) return false;
         out = (node.children.size() == 1u) ? std::move(node.children[0]) : std::move(node); return true;
@@ -231,7 +245,8 @@ bool TryBuildTzdbZoneMapNode(const Expression &e, const TzdbTableHandle &tz, con
         else if (ResolveDirectPruneCol(*cmp.right, tz, cols, b2s, allow_widen, fslot, widened) && cmp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
             eff_op = FlipComparisonType(et); cval = &cmp.left->Cast<BoundConstantExpression>().value;
         }
-        Value ev; if (!cval || cval->IsNull()) return false;
+        if (negated) eff_op = InvertZoneMapCmp(eff_op);
+        Value ev; if (!cval || cval->IsNull() || eff_op == ExpressionType::INVALID) return false;
         if (widened) { if (!TryNarrowConstValue(*cval, cols[fslot].logical_type, ev)) return false; }
         else if (!allow_widen && cval->type() != cols[fslot].logical_type) return false;
         else ev = *cval;
@@ -242,35 +257,56 @@ bool TryBuildTzdbZoneMapNode(const Expression &e, const TzdbTableHandle &tz, con
         if (!bt.input || !bt.lower || !bt.upper || !ResolveDirectPruneCol(*bt.input, tz, cols, b2s, allow_widen, fslot, widened) ||
             bt.lower->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT || bt.upper->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
         const Value &lv = bt.lower->Cast<BoundConstantExpression>().value, &uv = bt.upper->Cast<BoundConstantExpression>().value;
-        TzdbZoneMapNode an; an.kind = TzdbZoneMapNode::AND_NODE; Value ev;
+        const ExpressionType lop = bt.lower_inclusive ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_GREATERTHAN;
+        const ExpressionType uop = bt.upper_inclusive ? ExpressionType::COMPARE_LESSTHANOREQUALTO : ExpressionType::COMPARE_LESSTHAN;
+        TzdbZoneMapNode bn; bn.kind = negated ? TzdbZoneMapNode::OR_NODE : TzdbZoneMapNode::AND_NODE; Value ev;
         if (!lv.IsNull() && (!widened || TryNarrowConstValue(lv, cols[fslot].logical_type, ev)))
-            an.children.push_back(MakeCmpZmNode(cols[fslot].cidx, cols[fslot].logical_type, bt.lower_inclusive ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_GREATERTHAN, widened ? ev : lv));
+            bn.children.push_back(MakeCmpZmNode(cols[fslot].cidx, cols[fslot].logical_type, negated ? InvertZoneMapCmp(lop) : lop, widened ? ev : lv));
+        else if (negated) return false;
         if (!uv.IsNull() && (!widened || TryNarrowConstValue(uv, cols[fslot].logical_type, ev)))
-            an.children.push_back(MakeCmpZmNode(cols[fslot].cidx, cols[fslot].logical_type, bt.upper_inclusive ? ExpressionType::COMPARE_LESSTHANOREQUALTO : ExpressionType::COMPARE_LESSTHAN, widened ? ev : uv));
-        if (an.children.empty()) return false;
-        out = (an.children.size() == 1u) ? std::move(an.children[0]) : std::move(an); return true;
+            bn.children.push_back(MakeCmpZmNode(cols[fslot].cidx, cols[fslot].logical_type, negated ? InvertZoneMapCmp(uop) : uop, widened ? ev : uv));
+        else if (negated) return false;
+        if (bn.children.empty()) return false;
+        out = (bn.children.size() == 1u) ? std::move(bn.children[0]) : std::move(bn); return true;
     }
     if (cls == ExpressionClass::BOUND_OPERATOR) {
         const auto &op = e.Cast<BoundOperatorExpression>(); const ExpressionType et = op.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_NOT && op.children.size() == 1u && op.children[0]) {
+            return TryBuildTzdbZoneMapNode(*op.children[0], tz, cols, b2s, depth + 1, allow_widen, allow_or_between, abort_impure, abort_all, out, !negated);
+        }
         if ((et == ExpressionType::OPERATOR_IS_NULL || et == ExpressionType::OPERATOR_IS_NOT_NULL) &&
             op.children.size() == 1u && op.children[0] && ResolveDirectPruneCol(*op.children[0], tz, cols, b2s, allow_widen, fslot, widened)) {
-            out = TzdbZoneMapNode(); out.kind = (et == ExpressionType::OPERATOR_IS_NULL) ? TzdbZoneMapNode::IS_NULL : TzdbZoneMapNode::IS_NOT_NULL;
+            const bool eff_is_null = (et == ExpressionType::OPERATOR_IS_NULL) != negated;
+            out = TzdbZoneMapNode(); out.kind = eff_is_null ? TzdbZoneMapNode::IS_NULL : TzdbZoneMapNode::IS_NOT_NULL;
             out.cidx = cols[fslot].cidx; out.col_type = cols[fslot].logical_type; return true;
         }
-        if (et == ExpressionType::COMPARE_IN && op.children.size() >= 2u && op.children[0] && ResolveDirectPruneCol(*op.children[0], tz, cols, b2s, allow_widen, fslot, widened)) {
-            std::vector<Value> vals; vals.reserve(op.children.size() - 1u);
+        if ((et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) && op.children.size() >= 2u &&
+            op.children[0] && ResolveDirectPruneCol(*op.children[0], tz, cols, b2s, allow_widen, fslot, widened)) {
+            const bool eff_not_in = (et == ExpressionType::COMPARE_NOT_IN) != negated;
+            std::vector<Value> vals; vals.reserve(op.children.size() - 1u); bool saw_null = false;
             for (size_t c = 1u; c < op.children.size(); ++c) {
                 if (!op.children[c] || op.children[c]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
                 const Value &cv = op.children[c]->Cast<BoundConstantExpression>().value;
-                if (cv.IsNull()) { if (!allow_widen) return false; continue; }
+                if (cv.IsNull()) { saw_null = true; if (negated || (!eff_not_in && !allow_widen)) return false; continue; }
                 Value ecv = cv;
-                if (widened) { if (!TryNarrowConstValue(cv, cols[fslot].logical_type, ecv)) return false; }
+                if (widened) { if (!TryNarrowConstValue(cv, cols[fslot].logical_type, ecv)) { if (eff_not_in) continue; return false; } }
                 else if (!allow_widen && cv.type() != cols[fslot].logical_type) return false;
                 vals.push_back(std::move(ecv));
+            }
+            if (eff_not_in) {
+                if (saw_null) { out = TzdbZoneMapNode(); out.kind = TzdbZoneMapNode::ALWAYS_FALSE; return true; }
+                if (vals.empty()) return false;
+                TzdbZoneMapNode an; an.kind = TzdbZoneMapNode::AND_NODE; an.children.reserve(vals.size());
+                for (size_t j = 0u; j < vals.size(); ++j)
+                    an.children.push_back(MakeCmpZmNode(cols[fslot].cidx, cols[fslot].logical_type, ExpressionType::COMPARE_NOTEQUAL, vals[j]));
+                out = (an.children.size() == 1u) ? std::move(an.children[0]) : std::move(an); return true;
             }
             if (vals.empty()) return false;
             out = TzdbZoneMapNode(); out.kind = TzdbZoneMapNode::IN_LIST; out.cidx = cols[fslot].cidx; out.col_type = cols[fslot].logical_type; out.in_vals = std::move(vals); return true;
         }
+    }
+    if (e.return_type.id() == LogicalTypeId::BOOLEAN && ResolveDirectPruneCol(e, tz, cols, b2s, false, fslot, widened)) {
+        out = MakeCmpZmNode(cols[fslot].cidx, cols[fslot].logical_type, ExpressionType::COMPARE_EQUAL, Value::BOOLEAN(!negated)); return true;
     }
     return false;
 }
@@ -291,6 +327,7 @@ bool EvalTzdbZoneMapNodeForRg(const TzdbTableHandle &tz, const TzdbZoneMapNode &
         for (size_t j = 0u; j < node.in_vals.size(); ++j) if (RowGroupPruner::EvalTzdbComparisonValue(sc, cd, ExpressionType::COMPARE_EQUAL, node.in_vals[j], node.col_type)) return true;
         return false;
     }
+    case TzdbZoneMapNode::ALWAYS_FALSE: return false;
     default: return true;
     }
 }
