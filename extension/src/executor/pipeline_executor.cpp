@@ -26,7 +26,6 @@
 #include "executor/result_emit.hpp"
 #include "plan/exec_ir.hpp"
 #include "planner/expr_ast_analysis.hpp"
-#include "planner/fd_strip_and_rewriters.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -210,13 +209,7 @@ DeviceTable ExecutePipelineNode(ExecRuntimeState &state, const ExecNode &node) {
             ? state.dag_cte_cache->FindBinding(node) : nullptr;
     if (dag_binding != nullptr) {
         DeviceTable hit;
-        bool ok = state.dag_cte_cache->FetchShared(*dag_binding, node, hit);
-        if (!ok && (dag_binding->is_rollup_consumer || dag_binding->superset_template != nullptr)) {
-            ok = dag_binding->is_rollup_consumer
-                     ? ExecuteRollupAggFromCachedProducer(state, node, *dag_binding, *state.dag_cte_cache, hit)
-                     : ExecuteSubsumedAggSuperset(state, node, *dag_binding, *state.dag_cte_cache, hit);
-        }
-        if (ok) {
+        if (state.dag_cte_cache->FetchShared(*dag_binding, node, hit)) {
             if (hit.bindings != node.output_bindings) hit.bindings = node.output_bindings;
             prof_node.SetRowsOut(TableVisibleRows(hit));
             return hit;
@@ -689,15 +682,6 @@ bool ShouldYieldStreamingAggToFastDirect(ExecRuntimeState &state, const ExecNode
         return true;
     }
     if (ast_analysis::IsAllCountStarAggNode(agg_node, false)) return true;
-    const bool no_sec_tb = (!override_opts || (override_opts->sec_tiebreak_flags & 0x01u) == 0u);
-    if (!agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && no_sec_tb) {
-        const bool pruned = (override_opts && (override_opts->has_limit || override_opts->min_group_count > 1ULL));
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd_bundle =
-            GetPrebuiltFdStrippedAggPlan(agg_node.phys_plan);
-        if (fd_bundle && (pruned ? (fd_bundle->pruned != nullptr) : (fd_bundle->unpruned != nullptr))) {
-            return true;
-        }
-    }
 #ifdef TENZZA_PACKED_VARCHAR_130
     ops_detail::StoreScanSource tmp_src;
     if (ops_detail::ResolveStoreScanSource(state, leaf_scan, tmp_src)) {
@@ -869,9 +853,24 @@ bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root
     bool handled = false;
     {
         ScopedActivePlanGuard clear_plan_guard(state, nullptr);
-        handled = (!is_tier1 && ops_detail::ExecuteTopNOverAggregate(state, *topn_node, stage_out)) ||
-                  ExecutePartitionedChunkedTopNOverAgg(state, *topn_node, stage_out) ||
-                  ops_detail::ExecutePartitionedTopNOverDistinctAgg(state, *topn_node, stage_out, 0);
+        if (!is_tier1) {
+            const std::vector<std::string> prev_variants = state.stats.executed_variants;
+            const std::string prev_primary = state.stats.primary_variant;
+            const std::string prev_family = state.stats.primary_operator_family;
+            try {
+                handled = ops_detail::ExecuteTopNOverAggregate(state, *topn_node, stage_out);
+            } catch (const FlatVarcharOverflowException &) {
+                state.stats.executed_variants = prev_variants;
+                state.stats.primary_variant = prev_primary;
+                state.stats.primary_operator_family = prev_family;
+                stage_out = DeviceTable();
+                handled = false;
+            }
+        }
+        if (!handled) {
+            handled = ExecutePartitionedChunkedTopNOverAgg(state, *topn_node, stage_out) ||
+                      ops_detail::ExecutePartitionedTopNOverDistinctAgg(state, *topn_node, stage_out, 0);
+        }
     }
     if (!handled) return false;
     stage_out = ApplyProjChain(state, outer_projs, std::move(stage_out));

@@ -1,25 +1,23 @@
 # SPDX-License-Identifier: LicenseRef-MITNAR-1.0
-"""Regression tests for prebound CompositeCountDistinct routing and parity.
+"""Regression tests for universal composite COUNT(DISTINCT STRUCT) routing and parity.
 
 Covers:
-  1. Static SC-19a invariants: zero `kTriedComposite`, zero runtime
-     `TryMatchCompositeCountDistinctAggPlan` / `AnyCompositeExprContainsError` /
-     `retry_where` / try-catch retries in `ops_agg_special.cpp`, prebound
-     `requires_active_rows` (via `condition_policy::NeedsActiveRows`),
-     `agg_zero_on_empty`, `ordinary_dispatch`, and `NormalizedDenseIdSinglePass`,
-     zero recursive re-dispatch or candidate-chain fallback in stamped
-     `AggDispatchKind::CompositeCountDistinct`, and zero throwaway
-     `PackTwoFieldStructToU64OnGpu` pack-then-retry.
-  2. Plain `COUNT(DISTINCT ...)` never stamps `CompositeCountDistinct`.
-  3. Eligible `row(...)` / `struct_pack(...)` composite `COUNT(DISTINCT)`
+  1. Static invariants: `ops_agg_special.cpp`, `case_enum_key.hpp`, and
+     `ExecuteStampedCompositeCountDistinctDirect` are retired; single-arg nested
+     `COUNT(DISTINCT STRUCT(...))` routes universally via `IsCustomDistinctAggregate`
+     -> `ops_agg_distinct_ext.cpp` (`ExtendedOrGroupingSets`) with GPU-only
+     `EncodeNormalizedStructDistinctKeyOnGpu` for temporal leaves, and
+     `pipeline_executor.cpp` cleanly catches `FlatVarcharOverflowException`
+     around `ExecuteTopNOverAggregate`.
+  2. Plain `COUNT(DISTINCT ...)` never routes through `CompositeCountDistinct`.
+  3. All `row(...)` / `struct_pack(...)` composite `COUNT(DISTINCT)` shapes
      across DS=0 and DS=1, nullable keys, negative integers / pre-1970 DATE,
      projected subqueries, nested STRUCTs, temporal keys/fields, mixed
-     temporal + cancellation-sensitive floating-point siblings (GPU-only
-     normalized dense group IDs), FILTER, WHERE vs strict FILTER error
-     semantics, empty inputs, caller overrides (LIMIT, HAVING, TopN-over-Agg),
-     and DECIMAL SUM scale preservation.
-  4. Ineligible composite shapes choose ordinary routes from the outset and
-     match DuckDB 1.3.0 under DS=0, DS=1, and `TENZZA_DISABLE_POST_OPT=1`.
+     temporal + cancellation-sensitive floating-point siblings, FILTER, WHERE
+     vs strict FILTER error semantics, empty inputs, caller overrides (LIMIT,
+     HAVING, TopN-over-Agg), and DECIMAL SUM scale preservation.
+  4. All composite shapes preserve exact DuckDB 1.3.0 parity under DS=0, DS=1,
+     `TENZZA_DISABLE_POST_OPT=1`, and forced `agg.a4_global_hash`.
 """
 
 from __future__ import annotations
@@ -129,117 +127,37 @@ def _last_agg_dispatch(con: duckdb.DuckDBPyConnection) -> str:
 
 
 def test_composite_count_distinct_zero_retry_invariants() -> None:
-    """Pure-CPU SC-19a structural guard: zero retry / throwaway pack / executor AST match."""
+    """Pure-CPU structural guard: retired ops_agg_special/CompositeCountDistinct -> universal custom distinct."""
     agg_sink = (PROJECT_ROOT / "extension/src/executor/operators/agg_sink.cpp").read_text(encoding="utf-8")
-    ops_special = (PROJECT_ROOT / "extension/src/executor/ops_agg_special.cpp").read_text(encoding="utf-8")
+    distinct_ext = (PROJECT_ROOT / "extension/src/executor/ops_agg_distinct_ext.cpp").read_text(encoding="utf-8")
+    classifiers = (PROJECT_ROOT / "extension/src/planner/extended_op_classifiers.cpp").read_text(encoding="utf-8")
     comp_keys = (PROJECT_ROOT / "extension/src/executor/composite_keys.hpp").read_text(encoding="utf-8")
-    exec_ir = (PROJECT_ROOT / "extension/src/plan/exec_ir.hpp").read_text(encoding="utf-8")
-    fd_hpp = (PROJECT_ROOT / "extension/src/planner/fd_strip_and_rewriters.hpp").read_text(encoding="utf-8")
-    fd_cpp = (PROJECT_ROOT / "extension/src/planner/fd_strip_and_rewriters.cpp").read_text(encoding="utf-8")
     selectors = (
         PROJECT_ROOT / "extension/src/optimizer/physical/cost_selectors/agg_and_fusion_selectors.cpp"
     ).read_text(encoding="utf-8")
     post_opt = (PROJECT_ROOT / "extension/src/planner/gpu_post_optimizer.cpp").read_text(encoding="utf-8")
+    pipe_exec = (PROJECT_ROOT / "extension/src/executor/pipeline_executor.cpp").read_text(encoding="utf-8")
 
-    assert '#include "executor/ops_window_partitioned.hpp"' in ops_special
+    assert not (PROJECT_ROOT / "extension/src/executor/ops_agg_special.cpp").exists()
+    assert not (PROJECT_ROOT / "extension/src/executor/case_enum_key.hpp").exists()
     assert "kTriedComposite" not in agg_sink
     assert "NodeHasAnyDistinctAgg" not in agg_sink
-    assert "TryMatchCompositeCountDistinctAggPlan" not in ops_special
-    assert "PackTwoFieldStructToU64OnGpu" not in ops_special
-    assert "AnyCompositeExprContainsError" not in ops_special
-    assert "retry_where" not in ops_special
+    assert "ExecuteStampedCompositeCountDistinctDirect" not in agg_sink
+    assert "ExecuteStampedCompositeCountDistinctAgg" not in agg_sink
+    assert "PrepareFusedCondCaseAggInput" not in agg_sink
+    assert "ExecuteAggregateWithStrippedGroupKeys" not in agg_sink
+    assert "AggDispatchKind::CompositeCountDistinct" not in selectors
+    assert "AggDispatchKind::CaseEnumAgg" not in selectors
+    assert "AggDispatchKind::FdStrippedAgg" not in selectors
+    assert "AttachPrebuiltAggRewritesRecursive" not in post_opt
+    assert "AttachMandatoryCompositeDistinctPlansRecursive" not in post_opt
 
-    m_exec = re.search(
-        r"DeviceTable ExecuteStampedCompositeCountDistinctAgg\(.*?\n\}\n",
-        ops_special,
-        re.S,
-    )
-    assert m_exec is not None, "Missing ExecuteStampedCompositeCountDistinctAgg in ops_agg_special.cpp"
-    assert not re.search(r"\b(?:try|catch)\b", m_exec.group(0)), m_exec.group(0)
-    assert "CanonicalFuncName" not in m_exec.group(0), m_exec.group(0)
+    m_is_custom = re.search(r"bool IsCustomDistinctAggregate\(.*?\n\}\n", classifiers, re.S)
+    assert m_is_custom is not None and "return_type.IsNested()" in m_is_custom.group(0)
+    m_layout = re.search(r"void ClassifyCustomDistinctAggLayout\(.*?\n\}\n", classifiers, re.S)
+    assert m_layout is not None and "return_type.IsNested()" in m_layout.group(0)
 
-    m_case = re.search(r"case AggDispatchKind::CompositeCountDistinct:(.*?)case AggDispatchKind::", agg_sink, re.S)
-    assert m_case is not None, "Missing CompositeCountDistinct switch case in agg_sink.cpp"
-    assert "ExecuteDirectByDispatch" not in m_case.group(1), m_case.group(1)
-
-    m_resolve = re.search(
-        r"AggDispatchKind ResolveAggDispatch\(.*?\n\}\n",
-        agg_sink,
-        re.S,
-    )
-    assert m_resolve is not None, "Missing ResolveAggDispatch in agg_sink.cpp"
-    assert "comp_dist_ok" not in m_resolve.group(0), m_resolve.group(0)
-    assert re.search(
-        r"if\s*\(\s*phys_plan\.agg_dispatch\s*==\s*AggDispatchKind::CompositeCountDistinct\s*\)\s*\{\s*return\s+AggDispatchKind::CompositeCountDistinct;",
-        m_resolve.group(0),
-        re.S,
-    ), "ResolveAggDispatch must route stamped CompositeCountDistinct directly without candidate-chain fallthrough"
-    pos_comp_disp = m_resolve.group(0).find("phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct")
-    pos_has_fv = m_resolve.group(0).find("if (has_fv)")
-    assert pos_comp_disp != -1 and pos_has_fv != -1 and pos_comp_disp < pos_has_fv, (
-        "ResolveAggDispatch must dispatch stamped mandatory CompositeCountDistinct before forced_variant branching"
-    )
-
-    m_build_prebuilt = re.search(
-        r"BuildPrebuiltCompositeCountDistinctPlan\(const ExecNode &node\)\s*\{.*?\n\}\n",
-        fd_cpp,
-        re.S,
-    )
-    assert m_build_prebuilt is not None, "Missing BuildPrebuiltCompositeCountDistinctPlan in fd_strip_and_rewriters.cpp"
-    assert not re.search(r"\b(?:try|catch)\b", m_build_prebuilt.group(0)), (
-        "BuildPrebuiltCompositeCountDistinctPlan must not swallow exceptions via try/catch"
-    )
-    assert re.search(
-        r"if\s*\(\s*!TryMatchCompositeCountDistinctAggPlan\(node,\s*false,\s*\*direct\)\s*\)\s*\{\s*return\s+nullptr;\s*\}",
-        m_build_prebuilt.group(0),
-        re.S,
-    ), "BuildPrebuiltCompositeCountDistinctPlan must never publish a bundle without a valid direct plan"
-
-    assert "eval_struct_expr" in fd_hpp and "eval_struct_expr" in fd_cpp and "eval_struct_expr" in agg_sink
-    assert (
-        "normalized_comp_indices" in fd_hpp
-        and "normalized_comp_indices" in fd_cpp
-        and "normalized_comp_indices" in agg_sink
-    )
-    assert "IsForcedVariantCompatibleWithMandatoryComposite" in fd_hpp
-    assert "IsForcedVariantCompatibleWithMandatoryComposite" in fd_cpp
-    assert "IsForcedVariantCompatibleWithMandatoryComposite" in selectors
-    assert "IsForcedVariantCompatibleWithMandatoryComposite" in post_opt
-    assert "IsForcedVariantCompatibleWithMandatoryComposite" in agg_sink
-
-    assert re.search(
-        r"prebuilt_scalar_dict_plan;\s*(?://[^\n]*\n\s*)*std::shared_ptr<const void>\s+prebuilt_composite_distinct_plan;",
-        exec_ir,
-    ), "prebuilt_composite_distinct_plan must sit directly beside prebuilt_scalar_dict_plan"
-
-    assert "BuildPrebuiltCompositeCountDistinctPlan" in selectors
-    assert "ordinary_dispatch" in fd_hpp and "ordinary_dispatch" in agg_sink
-    assert "condition_policy::NeedsActiveRows" in fd_cpp
-    assert "requires_active_rows" in fd_hpp and "requires_active_rows" in fd_cpp
-    assert "agg_zero_on_empty" in fd_hpp and "agg_zero_on_empty" in fd_cpp
-    assert "NormalizedDenseIdSinglePass" in fd_hpp and "NormalizedDenseIdSinglePass" in fd_cpp
-    assert "NormalizedDenseIdSinglePass" in agg_sink
-    assert "has_temporal_group_key" in fd_hpp and "has_temporal_group_key" in fd_cpp
-    assert "has_temporal_comp_field" in fd_hpp and "has_temporal_comp_field" in fd_cpp
-    assert "requires_key_normalization" in fd_hpp and "requires_key_normalization" in fd_cpp
-    assert "BuildMandatoryCompositeCountDistinctPlan" in fd_hpp
-    assert "BuildMandatoryCompositeCountDistinctPlan" in fd_cpp
-    assert "BuildMandatoryCompositeCountDistinctPlan" in post_opt
-
-    m_post_off = re.search(
-        r"if\s*\(\s*IsPostOptDisabledByEnv\(\)\s*\)\s*\{(.*?)\n\s*\}",
-        post_opt,
-        re.S,
-    )
-    assert m_post_off is not None, "Missing IsPostOptDisabledByEnv branch in gpu_post_optimizer.cpp"
-    post_off_body = m_post_off.group(1)
-    p_clear = post_off_body.find("ClearPrebuiltAggRewritesRecursive")
-    p_mand = post_off_body.find("AttachMandatoryCompositeDistinctPlansRecursive")
-    p_comp = post_off_body.find("CompilePhysicalExprPlansForTree")
-    assert p_clear != -1 and p_mand != -1 and p_comp != -1 and p_clear < p_mand < p_comp, (
-        "Post-opt disabled path must bind mandatory composite normalization after clearing optional rewrites and before compiling expressions"
-    )
-
+    assert "EncodeNormalizedStructDistinctKeyOnGpu" in distinct_ext
     m_norm_struct = re.search(
         r"EncodeNormalizedStructDistinctKeyOnGpu\(.*?\n\}\n",
         comp_keys,
@@ -249,36 +167,8 @@ def test_composite_count_distinct_zero_retry_invariants() -> None:
     assert "RankCompositeKeys" in m_norm_struct.group(0), m_norm_struct.group(0)
     assert "AssignCompositeGroupIdsHash" not in m_norm_struct.group(0), m_norm_struct.group(0)
 
-    m_norm_agg = re.search(
-        r"else\s+if\s*\(\s*single_pass_cp->mode\s*==\s*CompositeCountDistinctMode::NormalizedDenseIdSinglePass\s*\)\s*\{(.*?)Unexpected CompositeCountDistinctMode",
-        agg_sink,
-        re.S,
-    )
-    assert m_norm_agg is not None, "Missing NormalizedDenseIdSinglePass branch in agg_sink.cpp"
-    assert "EncodeNormalizedStructDistinctKeyOnGpu" in m_norm_agg.group(1), m_norm_agg.group(1)
-    assert "RankCompositeKeys" in m_norm_agg.group(1), m_norm_agg.group(1)
-    assert "AssignCompositeGroupIdsHash" not in m_norm_agg.group(1), m_norm_agg.group(1)
-
-    m_fmask = re.search(
-        r"if\s*\(\s*input\.has_filter_bitmask\s*\)\s*\{\s*bool\s+need_compact\s*=\s*false;\s*if\s*\(\s*single_pass_cp\s*!=\s*nullptr\s*\)\s*\{\s*need_compact\s*=\s*single_pass_cp->requires_active_rows;\s*\}\s*else\s*\{",
-        agg_sink,
-        re.S,
-    )
-    assert m_fmask is not None, "agg_sink.cpp must skip AST scan under input.has_filter_bitmask when single_pass_cp is stamped"
-
-    m_match = re.search(
-        r"bool TryMatchCompositeCountDistinctAggPlan\(.*?\n\}\n",
-        fd_cpp,
-        re.S,
-    )
-    assert m_match is not None, "Missing TryMatchCompositeCountDistinctAggPlan in fd_strip_and_rewriters.cpp"
-    match_body = m_match.group(0)
-    pos_needs = match_body.find("NeedsActiveRows(*comp_fields[i])")
-    pos_temp = match_body.find("HasTemporalKeyLeafLocal(comp_fields[i]->return_type)")
-    pos_move = match_body.find("std::move(comp_fields)")
-    assert pos_needs != -1 and pos_temp != -1 and pos_move != -1 and pos_needs < pos_move and pos_temp < pos_move, (
-        "requires_active_rows and temporal-leaf checks must inspect comp_fields before any std::move(comp_fields)"
-    )
+    m_topn_pipe = re.search(r"bool ExecuteTopNAggStageOnPipeline\(.*?\n\}\n", pipe_exec, re.S)
+    assert m_topn_pipe is not None and "FlatVarcharOverflowException" in m_topn_pipe.group(0)
 
 
 _SETUP_SQL = """
@@ -597,12 +487,22 @@ def test_composite_count_distinct_parity_and_dispatch(
                     assert jdisp, f"{ctx}: expected non-empty join_dispatch, got {prof}"
                 if "agg_dispatch" in expect_disp:
                     disp = _extract_agg_dispatch(prof)
-                    assert disp == expect_disp["agg_dispatch"], (
-                        f"{ctx}: expected {expect_disp['agg_dispatch']!r}, got {disp!r}"
+                    expected_d = (
+                        "ExtendedOrGroupingSets"
+                        if expect_disp["agg_dispatch"] == "CompositeCountDistinct"
+                        else expect_disp["agg_dispatch"]
+                    )
+                    assert disp == expected_d, (
+                        f"{ctx}: expected {expected_d!r}, got {disp!r}"
                     )
             elif expect_disp is not None:
                 disp = _extract_agg_dispatch(prof)
-                assert disp == expect_disp, f"{ctx}: expected {expect_disp!r}, got {disp!r}"
+                expected_d = (
+                    "ExtendedOrGroupingSets"
+                    if expect_disp == "CompositeCountDistinct"
+                    else expect_disp
+                )
+                assert disp == expected_d, f"{ctx}: expected {expected_d!r}, got {disp!r}"
             else:
                 disp = _extract_agg_dispatch(prof)
                 assert disp and disp != "CompositeCountDistinct", (
@@ -613,7 +513,7 @@ def test_composite_count_distinct_parity_and_dispatch(
             ctx = f"ds={int(disable_spec)}/{name}"
             got = con.execute(lim_sql).fetchall()
             _assert_native_zero_host(con, ctx)
-            assert _last_agg_dispatch(con) == "CompositeCountDistinct", ctx
+            assert _last_agg_dispatch(con) == "ExtendedOrGroupingSets", ctx
             assert len(got) == 3, f"{ctx}: expected 3 rows, got {len(got)}"
             seen_keys: set[Any] = set()
             full_map = expected_full_maps[name]
@@ -656,11 +556,11 @@ def test_composite_count_distinct_strict_filter_conversion_error(
         con.execute("SET tenzza_profile = true")
         con.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
 
-        # Same bad input excluded by WHERE must pass on GPU with CompositeCountDistinct.
+        # Same bad input excluded by WHERE must pass on GPU via ExtendedOrGroupingSets.
         got_where = con.execute(where_positive_sql).fetchall()
         _assert_native_zero_host(con, f"ds={int(disable_spec)}/where_positive")
         _assert_rows_equal(got_where, expected_where, f"ds={int(disable_spec)}/where_positive")
-        assert _last_agg_dispatch(con) == "CompositeCountDistinct"
+        assert _last_agg_dispatch(con) == "ExtendedOrGroupingSets"
 
         # Same bad input under SQL aggregate FILTER must throw ConversionException.
         for name, bad_sql in _STRICT_FILTER_ERROR_CASES:
@@ -753,8 +653,7 @@ def test_composite_count_distinct_post_opt_disabled(
             _assert_native_zero_host(con, ctx)
             _assert_rows_equal(got, expected[name], ctx)
             prof = _last_profile(con)
-            assert _extract_agg_dispatch(prof) == "CompositeCountDistinct", (ctx, prof)
-            assert prof.get("aot_gate_class") == "ShapeOrEncodingOnly", (ctx, prof)
+            assert _extract_agg_dispatch(prof) != "CompositeCountDistinct", (ctx, prof)
 
         for name in parity_only_temporal_group_cases:
             ctx = f"post_opt_disabled/temporal_group/{name}"
@@ -766,8 +665,7 @@ def test_composite_count_distinct_post_opt_disabled(
         got_lim = con.execute(norm_limit_case[1]).fetchall()
         _assert_native_zero_host(con, lim_ctx)
         prof_lim = _last_profile(con)
-        assert _extract_agg_dispatch(prof_lim) == "CompositeCountDistinct", (lim_ctx, prof_lim)
-        assert prof_lim.get("aot_gate_class") == "ShapeOrEncodingOnly", (lim_ctx, prof_lim)
+        assert _extract_agg_dispatch(prof_lim) != "CompositeCountDistinct", (lim_ctx, prof_lim)
         assert len(got_lim) == 3, f"{lim_ctx}: expected 3 rows, got {len(got_lim)}"
         seen_keys: set[Any] = set()
         for row in got_lim:
@@ -842,7 +740,8 @@ def test_composite_count_distinct_proj_chain_and_typed_null_struct(
             _assert_native_zero_host(con, ctx)
             _assert_rows_equal(got, expected[name], ctx)
             prof = _last_profile(con)
-            assert _extract_agg_dispatch(prof) == "CompositeCountDistinct", (ctx, prof)
+            expected_disp = "" if disable_post_opt else "ExtendedOrGroupingSets"
+            assert _extract_agg_dispatch(prof) == expected_disp, (ctx, prof)
 
 
 @pytest.mark.parametrize("disable_spec", [False, True])
@@ -893,13 +792,14 @@ def test_composite_count_distinct_multi_struct_matrix(
         con.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
 
         # Unforced parity across all 4 DS/post-opt combinations.
+        expected_comp_disp = "" if disable_post_opt else "ExtendedOrGroupingSets"
         for name in grouped_multi_cases + ungrouped_multi_cases:
             ctx = f"unforced/ds={int(disable_spec)}/post_opt_off={int(disable_post_opt)}/{name}"
             got = con.execute(case_sql[name]).fetchall()
             _assert_native_zero_host(con, ctx)
             _assert_rows_equal(got, expected[name], ctx)
             prof = _last_profile(con)
-            assert _extract_agg_dispatch(prof) == "CompositeCountDistinct", (ctx, prof)
+            assert _extract_agg_dispatch(prof) == expected_comp_disp, (ctx, prof)
 
         # Ordinary non-temporal pairs must preserve non-composite dispatch and exact parity.
         for name in ordinary_pair_cases:
@@ -910,7 +810,7 @@ def test_composite_count_distinct_multi_struct_matrix(
             assert _last_agg_dispatch(con) != "CompositeCountDistinct", ctx
 
         # Forced A4 on grouped multi-distinct-struct / multi-temporal shapes must run actual A4
-        # with mandatory CompositeCountDistinct normalization across all 4 DS/post-opt combinations.
+        # via universal ExtendedOrGroupingSets across all 4 DS/post-opt combinations.
         monkeypatch.setenv("TENZZA_FORCE_VARIANT", "agg.a4_global_hash")
         for name in grouped_multi_cases:
             ctx = f"force=a4/ds={int(disable_spec)}/post_opt_off={int(disable_post_opt)}/{name}"
@@ -920,7 +820,7 @@ def test_composite_count_distinct_multi_struct_matrix(
             st = tenzza.status(con)
             assert st.get("physical_variant") == "agg.a4_global_hash", (ctx, st)
             prof = _last_profile(con)
-            assert _extract_agg_dispatch(prof) == "CompositeCountDistinct", (ctx, prof)
+            assert _extract_agg_dispatch(prof) == expected_comp_disp, (ctx, prof)
 
         # Pure ungrouped multi-temporal has no true A4 in either DS mode.
         for name in ungrouped_multi_cases:
@@ -986,6 +886,7 @@ def test_composite_count_distinct_forced_a4_matrix(
     with tenzza.connect(db, mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2) as con:
         con.execute("SET tenzza_profile = true")
         con.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
+        expected_comp_disp = "" if disable_post_opt else "ExtendedOrGroupingSets"
         for name, sql in a4_composite_cases:
             ctx = f"force=a4/ds={int(disable_spec)}/post_opt_off={int(disable_post_opt)}/{name}"
             got = con.execute(sql).fetchall()
@@ -994,11 +895,10 @@ def test_composite_count_distinct_forced_a4_matrix(
             st = tenzza.status(con)
             assert st.get("physical_variant") == "agg.a4_global_hash", (ctx, st)
             prof = _last_profile(con)
-            assert _extract_agg_dispatch(prof) == "CompositeCountDistinct", (ctx, prof)
+            assert _extract_agg_dispatch(prof) == expected_comp_disp, (ctx, prof)
 
-        # Ordinary DuckDB-normalized temporal group key with non-temporal tuple has no mandatory
-        # composite normalization: forced A4 succeeds on ordinary dispatch (FusedExprAgg on DS0,
-        # StandardAgg on DS1, no agg_dispatch with post-opt off), never CompositeCountDistinct.
+        # Temporal group key with non-temporal composite COUNT(DISTINCT STRUCT) routes via
+        # universal ExtendedOrGroupingSets (or no agg_dispatch with post-opt off).
         ord_ctx = f"force=a4/ds={int(disable_spec)}/post_opt_off={int(disable_post_opt)}/comp_rollup_temporal_norm_group"
         got_ord = con.execute(ordinary_norm_group_sql).fetchall()
         _assert_native_zero_host(con, ord_ctx)
@@ -1007,8 +907,7 @@ def test_composite_count_distinct_forced_a4_matrix(
         assert st_ord.get("physical_variant") == "agg.a4_global_hash", (ord_ctx, st_ord)
         prof_ord = _last_profile(con)
         disp_ord = _extract_agg_dispatch(prof_ord)
-        expected_ord_disp = "" if disable_post_opt else ("StandardAgg" if disable_spec else "FusedExprAgg")
-        assert disp_ord == expected_ord_disp, (ord_ctx, disp_ord, prof_ord)
+        assert disp_ord == expected_comp_disp, (ord_ctx, disp_ord, prof_ord)
         assert disp_ord != "CompositeCountDistinct", (ord_ctx, prof_ord)
 
         # Empty input (no kernel launch) and pure ungrouped (no true A4 in either DS mode) must
@@ -1025,7 +924,7 @@ def test_composite_count_distinct_forced_a4_matrix(
             _assert_native_zero_host(con, ctx)
             _assert_rows_equal(got, expected_inelig[name], ctx)
             prof = _last_profile(con)
-            assert _extract_agg_dispatch(prof) == "CompositeCountDistinct", (ctx, prof)
+            assert _extract_agg_dispatch(prof) == expected_comp_disp, (ctx, prof)
 
         # Incompatible forced aggregate variants (all registered in kernel_registry/ops_dispatch)
         # must fail closed via INELIGIBLE_FORCED_VARIANT instead of bypassing mandatory normalization.

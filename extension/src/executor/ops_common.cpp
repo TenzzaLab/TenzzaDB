@@ -4,6 +4,7 @@
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07 tokens; ZERO SC-08 violations.
 
 #include "executor/ops_internal.hpp"
+#include "executor/ops_agg_ext.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
@@ -24,6 +25,7 @@
 #include "tenzza_types.h"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -300,6 +302,137 @@ void FinalizeOutColsBasic(std::vector<DeviceColumn> &cols, const std::vector<Ten
         cols[i].row_count = out_n; cols[i].byte_count = views[i].byte_count; cols[i].has_nulls = (views[i].has_nulls != 0u);
         if (cols[i].dtype == TENZZA_DTYPE_VARCHAR) EnsureVarcharLengthsOnGpu(cols[i], dev);
     }
+}
+
+void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_table,
+                           const std::vector<TenzzaAggKeySpec> &key_specs,
+                           const std::vector<TenzzaAggSpec> &agg_specs,
+                           const std::vector<LogicalType> &out_agg_types,
+                           const std::vector<TenzzaDType> &out_agg_dtypes,
+                           const std::vector<uint64_t> &out_agg_vcaps,
+                           int32_t variant_hint, const GroupedAggExecOptions &eff_opts,
+                           bool *vt_ptr, std::vector<DeviceColumn> &out_key_cols,
+                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc,
+                           DeviceBuffer *d_rep_out) {
+    const size_t num_keys = key_specs.size();
+    GroupedAggExecOptions bopts = eff_opts;
+    if (num_keys > 0u) ClearAggLimitOptions(bopts);
+    std::vector<TenzzaSortKeySpec> aks;
+    const TenzzaSortPlanDesc aplan = BuildAscAlignSortPlan(num_keys, aks);
+
+    out_agg_cols.reserve(agg_specs.size());
+    uint64_t expected_g = 0ULL;
+    DeviceTable gid_work; std::vector<TenzzaAggKeySpec> gid_kspecs; DeviceColumn gid_arange; bool use_gid = false;
+    for (size_t off = 0u; off < agg_specs.size(); off += TENZZA_AGG_MAX_AGGS) {
+        CheckQueryCancelled(state.exec_ctx.client);
+        const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS), agg_specs.size());
+        std::vector<TenzzaAggSpec> ss(agg_specs.begin() + off, agg_specs.begin() + end);
+        std::vector<LogicalType> st(out_agg_types.begin() + off, out_agg_types.begin() + end);
+        std::vector<TenzzaDType> sd(out_agg_dtypes.begin() + off, out_agg_dtypes.begin() + end);
+        std::vector<uint64_t> sv(out_agg_vcaps.begin() + off, out_agg_vcaps.begin() + end);
+        const bool need_rep0 = (d_rep_out != nullptr && off == 0u && num_keys > 0u), tail_gid = (off > 0u && use_gid);
+        DeviceBuffer srep; std::vector<DeviceColumn> skc, sac; TenzzaAggResultDesc sdesc;
+        RunGroupedAggWithRetry(state, tail_gid ? gid_work : work_table, tail_gid ? gid_kspecs : key_specs, ss, st, sd, sv,
+                               variant_hint, !need_rep0 && !(off > 0u && expected_g <= 1ULL), &bopts, srep, skc, sac, sdesc,
+                               nullptr, nullptr, nullptr, vt_ptr);
+        if (vt_ptr && *vt_ptr) return;
+        if (num_keys == 0u) { res_desc = sdesc; for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i])); continue; }
+        if (off == 0u) {
+            expected_g = sdesc.out_num_groups; res_desc = sdesc; bopts.estimated_ndv = std::max<uint64_t>(1ULL, expected_g);
+            if (expected_g == 0ULL && std::none_of(out_agg_types.begin() + end, out_agg_types.end(), [](const LogicalType &t) { return t.IsNested(); })) {
+                if (need_rep0) *d_rep_out = std::move(srep); else out_key_cols = std::move(skc);
+                for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
+                for (size_t i = end; i < agg_specs.size(); ++i) out_agg_cols.push_back(AllocateDeviceColumn(out_agg_types[i], out_agg_dtypes[i], 0ULL, 0ULL, true, state.device_id));
+                break;
+            }
+            if (expected_g >= 1ULL) {
+                std::vector<DeviceColumn> b0k;
+                if (need_rep0 && expected_g > 1ULL) { b0k.reserve(num_keys); for (size_t k = 0u; k < num_keys; ++k) b0k.push_back(GatherColumn(work_table.columns[key_specs[k].col_idx], srep.As<int32_t>(), expected_g, false, state.device_id)); }
+                use_gid = PrepareDenseGidFollowupTable(state, work_table, key_specs, (need_rep0 && expected_g > 1ULL) ? b0k : skc, expected_g, agg_specs, nullptr, end, gid_work, gid_kspecs);
+                if (use_gid) { if (need_rep0) *d_rep_out = std::move(srep); else out_key_cols = std::move(skc); for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i])); continue; }
+            }
+        } else {
+            if (sdesc.out_num_groups != expected_g) throw InternalException("Multi-batch grouped agg group count mismatch");
+            if (use_gid && expected_g > 1ULL) { AlignAndAppendDenseGidBatch(state, skc[0], expected_g, gid_arange, sac, out_agg_cols); continue; }
+        }
+        if (expected_g <= 1ULL) {
+            if (off == 0u) { if (need_rep0) *d_rep_out = std::move(srep); else out_key_cols = std::move(skc); }
+            for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
+            continue;
+        }
+        DeviceTable skt; skt.row_count = expected_g; skt.device_id = state.device_id;
+        for (size_t k = 0u; k < num_keys; ++k)
+            skt.columns.push_back(need_rep0 ? GatherColumn(work_table.columns[key_specs[k].col_idx], srep.As<int32_t>(), expected_g, false, state.device_id) : ShareColumn(skc[k]));
+        std::vector<TenzzaColumnView> skv; const TenzzaTableDesc skd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, skv);
+        DeviceBuffer doids(expected_g * sizeof(uint32_t), state.device_id); uint64_t scnt = 0ULL;
+        DispatchSortMultiKey(skd, aplan, doids.As<uint32_t>(), &scnt, state.device_id); state.RecordKernelLaunch(1ULL);
+        if (scnt != expected_g) throw InternalException("Multi-batch grouped agg key alignment failed");
+        if (off == 0u && need_rep0) {
+            DeviceColumn ids = gpu_micro::WrapI32Buf(std::move(srep), expected_g, state.device_id);
+            ids.dtype = TENZZA_DTYPE_U32; ids.logical_type = LogicalType::UINTEGER;
+            *d_rep_out = std::move(GatherColumn(ids, doids.As<int32_t>(), expected_g, false, state.device_id).data);
+        } else if (off == 0u) {
+            for (size_t k = 0u; k < num_keys; ++k) out_key_cols.push_back(GatherColumn(skc[k], doids.As<int32_t>(), expected_g, false, state.device_id));
+        }
+        for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(GatherColumn(sac[i], doids.As<int32_t>(), expected_g, false, state.device_id));
+    }
+}
+
+bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var,
+                        PreparedAggItem &item_out, std::string *err_out, bool typed_avg) {
+    const std::string c = CanonicalFuncName(agg);
+    const bool dist = agg.IsDistinct();
+    item_out = PreparedAggItem();
+    item_out.return_type = agg.return_type;
+    if (c == "count_star" || (c == "count" && agg.children.empty())) {
+        if (dist) { if (err_out) *err_out = "COUNT(*) DISTINCT unsupported"; return false; }
+        item_out.agg_op = TENZZA_AGG_OP_COUNT_STAR;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_I64;
+        return true;
+    }
+    if (c == "count") {
+        if (dist && !allow_distinct) { if (err_out) *err_out = "COUNT(DISTINCT) unsupported on this path"; return false; }
+        item_out.agg_op = dist ? TENZZA_AGG_OP_COUNT_DISTINCT : TENZZA_AGG_OP_COUNT;
+        item_out.has_value_col = true;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_I64;
+        return true;
+    }
+    if (c == "sum" || c == "sum_no_overflow") {
+        if (dist) { if (err_out) *err_out = "SUM(DISTINCT) is unsupported on GPU"; return false; }
+        const bool flt = (agg.return_type.id() == LogicalTypeId::DOUBLE || agg.return_type.id() == LogicalTypeId::FLOAT);
+        item_out.has_value_col = true;
+        item_out.agg_op = flt ? TENZZA_AGG_OP_SUM_F64 : TENZZA_AGG_OP_SUM_I128;
+        item_out.kernel_out_dtype = flt ? TENZZA_DTYPE_F64 : TENZZA_DTYPE_I128;
+        return true;
+    }
+    if (c == "avg") {
+        if (!typed_avg && !agg.children.empty() && NeedsTypedAvg(agg.children[0]->return_type)) return false;
+        if (dist) { if (err_out) *err_out = "AVG(DISTINCT) is unsupported on GPU"; return false; }
+        item_out.agg_op = TENZZA_AGG_OP_AVG;
+        item_out.has_value_col = true;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_F64;
+        return true;
+    }
+    if (c == "min" || c == "max") {
+        item_out.agg_op = (c == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
+        item_out.has_value_col = true;
+        if (!TryMapLogicalTypeToBridgeDType(agg.return_type, item_out.kernel_out_dtype)) {
+            if (err_out) *err_out = "Unsupported MIN/MAX return type: " + agg.return_type.ToString();
+            return false;
+        }
+        return true;
+    }
+    if (allow_var && (c == "var_samp" || c == "variance" || c == "var_pop" ||
+                      c == "stddev_samp" || c == "stddev" || c == "stddev_pop")) {
+        item_out.agg_op = (c == "var_samp" || c == "variance") ? TENZZA_AGG_OP_VAR_SAMP
+                          : (c == "var_pop" ? TENZZA_AGG_OP_VAR_POP
+                             : ((c == "stddev_samp" || c == "stddev") ? TENZZA_AGG_OP_STDDEV_SAMP : TENZZA_AGG_OP_STDDEV_POP));
+        item_out.has_value_col = true;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_F64;
+        return true;
+    }
+    if (err_out) *err_out = "Unsupported GPU aggregate function: " + agg.function.name;
+    return false;
 }
 
 } // namespace agg_sink_detail

@@ -18,6 +18,7 @@
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/operators/agg_sink.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/extended_op_classifiers.hpp"
 #include "tenzza_sort_api.h"
@@ -44,7 +45,14 @@ void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 namespace {
 
 DeviceColumn NormalizeEqualityKeyCol(ExecRuntimeState &state, const DeviceColumn &col, bool flat_ref = false) {
-    if (col.IsNativeNested()) return EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+    if (col.IsNativeNested()) {
+        if (col.logical_type.id() == LogicalTypeId::STRUCT &&
+            TypeHasTemporalKeyLeaf(col.logical_type) &&
+            CanGpuNormalizeTemporalType(col.logical_type)) {
+            return EncodeNormalizedStructDistinctKeyOnGpu(state, col);
+        }
+        return EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+    }
     if (col.logical_type.id() == LogicalTypeId::INTERVAL || col.logical_type.id() == LogicalTypeId::TIME_TZ)
         return MakeTemporalComparisonKey(state, col);
     if (flat_ref) { DeviceColumn out = ShareColumn(col); EnsureFlatIfRef(out, state.device_id); return out; }
@@ -55,7 +63,8 @@ DeviceColumn NormalizeEqualityKeyCol(ExecRuntimeState &state, const DeviceColumn
 
 bool RunRepRowDedupInternal(ExecRuntimeState &state, const std::vector<DeviceColumn> &key_cols,
                             uint64_t num_rows, DeviceBuffer &d_rep_ids_out,
-                            uint64_t &num_unique_out, DeviceColumn *min_pos_out) {
+                            uint64_t &num_unique_out, DeviceColumn *min_pos_out,
+                            bool record_variant = false) {
     num_unique_out = 0ULL;
     if (num_rows == 0ULL) return true;
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
@@ -80,7 +89,14 @@ bool RunRepRowDedupInternal(ExecRuntimeState &state, const std::vector<DeviceCol
     TenzzaAggSpec aspec{};
     if (min_pos_out) { aspec.agg_op = TENZZA_AGG_OP_MIN; aspec.value_col_idx = static_cast<uint32_t>(K); }
     else aspec.agg_op = TENZZA_AGG_OP_COUNT_STAR;
-    TenzzaAggPlanDesc plan{}; plan.variant_hint = TENZZA_AGG_VARIANT_AUTO; plan.num_keys = static_cast<uint32_t>(K);
+    const bool tier1 = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base);
+    TenzzaAggPlanDesc plan{};
+    plan.variant_hint = (tier1 || state.forced_variant == "agg.a4_global_hash")
+                            ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH
+                            : ((state.forced_variant == "agg.a5_radix_partitioned")
+                                   ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED
+                                   : TENZZA_AGG_VARIANT_AUTO);
+    plan.num_keys = static_cast<uint32_t>(K);
     plan.num_aggs = 1u; plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
     plan.keys = kspecs.data(); plan.aggs = &aspec;
 
@@ -102,6 +118,9 @@ bool RunRepRowDedupInternal(ExecRuntimeState &state, const std::vector<DeviceCol
             return false;
         }
         if (rc != TENZZA_AGG_OK) return false;
+        if (record_variant && (state.stats.primary_variant.empty() || !state.forced_variant.empty())) {
+            agg_sink_detail::RecordExecutedAggVariantCode(state, res.executed_variant);
+        }
         state.RecordKernelLaunch(1ULL); num_unique_out = res.out_num_groups;
         if (min_pos_out) { agg_out.row_count = num_unique_out; agg_out.has_nulls = false; *min_pos_out = std::move(agg_out); }
         return num_unique_out > 0ULL;
@@ -191,7 +210,14 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
     const int32_t *rep_ids = needs_sorted_rows ? dedup_ord_pos.data.As<int32_t>() : d_rep.As<int32_t>();
 
     if (is_multi_cnt) {
-        if (is_ungrouped) return MakeConstantColumnOnGpu(Value::BIGINT(static_cast<int64_t>(dedup_rows)), ba.return_type, 1ULL, state.device_id);
+        if (is_ungrouped) {
+            if (state.stats.primary_variant.empty() && state.forced_variant.empty()) {
+                const bool t1 = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base);
+                state.RecordVariant(t1 ? "agg.a4_global_hash" : "agg.a0_tree_rle",
+                                    t1 ? "grouped_aggregate_scan" : "ungrouped_fixed_aggregate");
+            }
+            return MakeConstantColumnOnGpu(Value::BIGINT(static_cast<int64_t>(dedup_rows)), ba.return_type, 1ULL, state.device_id);
+        }
         DeviceColumn dgid = GatherColumn(cols[0], d_rep.As<int32_t>(), dedup_rows, false, state.device_id);
         return BatchedDenseGidAgg().Add(TENZZA_AGG_OP_COUNT_STAR, nullptr, ba.return_type, TENZZA_DTYPE_I64, true)
             .RunOne(state, dgid, total_groups, false);
@@ -344,7 +370,7 @@ bool AssignDenseGroupIdsOnGpu(ExecRuntimeState &state, const std::vector<DeviceC
         num_groups_out = 1ULL; dense_gid_out = MakeConstantColumnOnGpu(Value::BIGINT(0LL), LogicalType::BIGINT, num_rows, state.device_id);
         return true;
     }
-    if (num_rows == 1ULL) {
+    if (num_rows == 1ULL && state.forced_variant.empty()) {
         num_groups_out = 1ULL; dense_gid_out = MakeConstantColumnOnGpu(Value::BIGINT(0LL), LogicalType::BIGINT, 1ULL, state.device_id);
         for (size_t k = 0u; k < key_cols.size(); ++k) unique_keys_out.push_back(ShareColumn(key_cols[k]));
         return true;
@@ -361,7 +387,7 @@ bool AssignDenseGroupIdsOnGpu(ExecRuntimeState &state, const std::vector<DeviceC
     else agg_cols = std::move(norm);
 
     DeviceBuffer d_rep; uint64_t num_groups = 0ULL;
-    if (!RunRepRowDedupOnGpu(state, agg_cols, num_rows, d_rep, num_groups)) return false;
+    if (!RunRepRowDedupInternal(state, agg_cols, num_rows, d_rep, num_groups, nullptr, true)) return false;
     unique_keys_out.reserve(key_cols.size());
     for (size_t k = 0u; k < key_cols.size(); ++k)
         unique_keys_out.push_back(GatherColumn(key_cols[k], d_rep.As<int32_t>(), num_groups, false, state.device_id));
@@ -421,6 +447,19 @@ bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode 
                                         DistinctAggSemantics distinct_semantics) {
     if (!NeedsCustomDistinctAggExec(node)) return false;
     CheckQueryCancelled(state.exec_ctx.client);
+    if (distinct_semantics == DistinctAggSemantics::Normal && !state.forced_variant.empty()) {
+        if (state.forced_variant == "agg.a3_compressed_preagg" ||
+            state.forced_variant == "agg.l2_radix_bitmask_distinct" ||
+            state.forced_variant == "agg.a2_subtree_multi" ||
+            state.forced_variant == "str.short_key128" ||
+            state.forced_variant == "join.partitioned_zeromat") {
+            throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant);
+        }
+        if (state.forced_variant == "agg.a4_global_hash" && node.groups.empty()) {
+            throw NotImplementedException(
+                "INELIGIBLE_FORCED_VARIANT: agg.a4_global_hash requires grouped aggregate");
+        }
+    }
     if (ExecuteFastNativeHllExtNode(state, node, out_table, precomputed_input_or_null)) return true;
 
     if (!NeedsFullCustomDistinctExec(node)) {
@@ -435,7 +474,13 @@ bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode 
     EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id);
     const size_t G = node.groups.size(), A = node.expressions.size(), F = node.grouping_functions.size();
 
-    if (!node.has_grouping_sets && G > 0u) {
+    bool has_temporal_gk = false;
+    for (size_t g = 0u; !has_temporal_gk && g < G; ++g) {
+        if (node.groups[g] && TypeHasTemporalKeyLeaf(node.groups[g]->return_type)) {
+            has_temporal_gk = true;
+        }
+    }
+    if (!node.has_grouping_sets && G > 0u && !has_temporal_gk) {
         auto run_part = [&](DeviceTable &part_in) -> DeviceTable {
             DeviceTable pout;
             if (!ExecuteCustomDistinctAggregateNode(state, node, pout, &part_in, distinct_semantics))

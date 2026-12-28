@@ -63,15 +63,5 @@ private:
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, CseEntry>> cse_cols_;
 };
 
-// Executes a shared aggregate-superset node (merging aggregate lists across subsumed branches)
-// and stores the unified GPU table into `cache`, returning the projected slice for `node`.
-bool ExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node,
-                                const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table);
-
-// Executes a coarser rollup AGGREGATE consumer directly over its finer cached producer table
-// (computing and caching the producer once if the consumer runs first).
-bool ExecuteRollupAggFromCachedProducer(ExecRuntimeState &state, const ExecNode &node,
-                                        const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table);
-
 } // namespace tenzza
 } // namespace duckdb

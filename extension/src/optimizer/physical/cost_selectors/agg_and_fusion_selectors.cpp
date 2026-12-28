@@ -12,24 +12,17 @@
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
-#include "planner/fd_strip_and_rewriters.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_table_function.hpp"
 
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_case_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
-#include <unordered_map>
 
 namespace duckdb {
 namespace tenzza {
@@ -53,11 +46,6 @@ uint64_t NodeEstRows(const ExecNode &node) {
         return 1ULL;
     }
     return 65536ULL;
-}
-
-uint64_t PackAggBindingKey(const ColumnBinding &b) {
-    return (static_cast<uint64_t>(b.table_index) << 32u) |
-           static_cast<uint64_t>(static_cast<uint32_t>(b.column_index));
 }
 
 void EvaluateUnifiedGroupedAggCostMs(const GpuHardwareCostProfile &hw,
@@ -103,92 +91,6 @@ bool HasVerifiedOrBoundedGroupNdv(const ExecNode &agg_node,
     return trust_out != DataFeatureTrust::UnverifiedEstimate;
 }
 
-bool IsVarcharCaseEnumCandidate(const Expression &expr) {
-    if (expr.IsVolatile() || expr.HasSubquery()) {
-        return false;
-    }
-    const Expression *case_expr = &expr;
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        if (fn.children.size() != 1u || !fn.children[0] || !fn.PropagatesNullValues() ||
-            fn.HasParameter() ||
-            !StringUtil::StartsWith(CanonicalFuncName(fn), "__internal_compress_string_")) {
-            return false;
-        }
-        case_expr = fn.children[0].get();
-    }
-    if (case_expr->GetExpressionClass() != ExpressionClass::BOUND_CASE ||
-        case_expr->return_type.id() != LogicalTypeId::VARCHAR ||
-        !IsBinaryVarcharType(case_expr->return_type) ||
-        case_expr->IsVolatile() || case_expr->HasSubquery()) {
-        return false;
-    }
-    const BoundCaseExpression &ce = case_expr->Cast<BoundCaseExpression>();
-    if (ce.case_checks.empty() || ce.case_checks.size() > 63u) {
-        return false;
-    }
-    auto branch_ok = [](const Expression *br) -> bool {
-        if (br == nullptr) return true;
-        if (br->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
-        const Value &v = br->Cast<BoundConstantExpression>().value;
-        return v.IsNull() ||
-               (v.type().id() == LogicalTypeId::VARCHAR && IsBinaryVarcharType(br->return_type));
-    };
-    for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
-        if (!ce.case_checks[i].when_expr || !ce.case_checks[i].then_expr ||
-            !branch_ok(ce.case_checks[i].then_expr.get())) {
-            return false;
-        }
-    }
-    return branch_ok(ce.else_expr.get());
-}
-
-bool HasCaseEnumVarcharGroupKey(const ExecNode &agg_node) {
-    if (agg_node.groups.empty() || agg_node.is_two_stage_gpu_agg) {
-        return false;
-    }
-    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
-        if (agg_node.groups[k] && IsVarcharCaseEnumCandidate(*agg_node.groups[k])) {
-            return true;
-        }
-    }
-    if (agg_node.children.size() != 1u || !agg_node.children[0]) {
-        return false;
-    }
-    const ExecNode &ch = *agg_node.children[0];
-    if (ch.kind != ExecNodeKind::PROJECTION || ch.is_scalar_subquery_error_guard ||
-        !ch.projection_map.empty() || ch.children.size() != 1u || !ch.children[0] ||
-        ch.expressions.empty() || ch.expressions.size() != ch.output_bindings.size() ||
-        ch.output_types.size() != ch.expressions.size()) {
-        return false;
-    }
-    std::unordered_map<uint64_t, size_t> proj_bmap;
-    proj_bmap.reserve(ch.output_bindings.size());
-    for (size_t s = 0u; s < ch.output_bindings.size(); ++s) {
-        proj_bmap[PackAggBindingKey(ch.output_bindings[s])] = s;
-    }
-    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
-        if (!agg_node.groups[k]) continue;
-        const Expression &ke = *agg_node.groups[k];
-        size_t ps = ch.expressions.size();
-        if (ke.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            const BoundColumnRefExpression &cr = ke.Cast<BoundColumnRefExpression>();
-            if (cr.depth == 0) {
-                auto it = proj_bmap.find(PackAggBindingKey(cr.binding));
-                if (it != proj_bmap.end()) ps = it->second;
-            }
-        } else if (ke.GetExpressionClass() == ExpressionClass::BOUND_REF) {
-            ps = static_cast<size_t>(ke.Cast<BoundReferenceExpression>().index);
-        }
-        if (ps < ch.expressions.size() && ch.expressions[ps] &&
-            ch.expressions[ps]->return_type == ke.return_type &&
-            IsVarcharCaseEnumCandidate(*ch.expressions[ps])) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool IsPureCountStarUngrouped(const ExecNode &agg_node) {
     if (!agg_node.groups.empty() || agg_node.has_grouping_sets || agg_node.expressions.size() != 1u ||
         !agg_node.expressions[0] ||
@@ -204,49 +106,16 @@ bool IsPureCountStarUngrouped(const ExecNode &agg_node) {
 
 void StampAggDispatchAndGate(ExecNode &node,
                              ExecutionTier tier,
-                             const std::string &forced_variant,
-                             bool has_distinct,
                              bool has_extended_agg,
                              bool has_m4_general,
-                             DataFeatureTrust trust,
-                             PhysicalPlanSelectionReport &report) {
-    const bool has_forced_variant = !forced_variant.empty();
+                             DataFeatureTrust trust) {
     node.phys_plan.prebuilt_composite_distinct_plan.reset();
-    std::shared_ptr<PrebuiltCompositeCountDistinctPlan> comp_plan;
-    if (!node.has_grouping_sets && !has_extended_agg && !has_m4_general && has_distinct) {
-        if (has_forced_variant) {
-            comp_plan = BuildMandatoryCompositeCountDistinctPlan(node);
-        } else if (node.phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg) {
-            comp_plan = BuildPrebuiltCompositeCountDistinctPlan(node);
-        }
-    }
-    if (has_forced_variant && comp_plan != nullptr) {
-        const CompositeCountDistinctPlan *cp_check =
-            comp_plan->direct ? comp_plan->direct.get() : comp_plan->precomputed.get();
-        std::string inelig_reason;
-        if (cp_check != nullptr &&
-            !IsForcedVariantCompatibleWithMandatoryComposite(
-                node, *cp_check, tier, forced_variant, &inelig_reason)) {
-            if (report.ok) {
-                report.ok = false;
-                report.error = inelig_reason;
-            }
-            comp_plan.reset();
-        }
-    }
-    if (has_forced_variant && comp_plan != nullptr) {
-        SetPrebuiltCompositeCountDistinctPlan(node.phys_plan, std::move(comp_plan));
-        node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
-    } else if (node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg) {
+    const bool has_custom_distinct = NeedsCustomDistinctAggExec(node);
+    if (node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg) {
         node.phys_plan.agg_dispatch = AggDispatchKind::SubtreeMultiAgg;
-    } else if (node.has_grouping_sets || has_extended_agg || has_m4_general) {
+    } else if (node.has_grouping_sets || has_extended_agg || has_m4_general ||
+               has_custom_distinct || node.groups.size() > TENZZA_AGG_MAX_KEYS) {
         node.phys_plan.agg_dispatch = AggDispatchKind::ExtendedOrGroupingSets;
-    } else if (comp_plan != nullptr) {
-        SetPrebuiltCompositeCountDistinctPlan(node.phys_plan, std::move(comp_plan));
-        node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
-    } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
-               !node.phys_plan.fd_stripped_group_indices.empty()) {
-        node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
     } else if (node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped) {
         node.phys_plan.agg_dispatch = AggDispatchKind::DictLiftedAgg;
     } else if (tier == ExecutionTier::Tier2Spec && IsPureCountStarUngrouped(node) &&
@@ -266,9 +135,6 @@ void StampAggDispatchAndGate(ExecNode &node,
         } else {
             node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
         }
-    } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
-               HasCaseEnumVarcharGroupKey(node)) {
-        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
     } else {
         node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
     }
@@ -689,18 +555,11 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         }
     }
 
-    // Check rollup producer binding from DagCtePlanSummary.
-    bool is_rollup_consumer = false;
-    std::unordered_map<const ExecNode *, DagSubtreeBinding>::const_iterator dit =
-        dag_summary.bindings.find(&node);
-    if (dit != dag_summary.bindings.end() && dit->second.is_rollup_consumer) {
-        is_rollup_consumer = true;
-    }
-
     // Ungrouped aggregation:
     //   - Tier1Base: deterministic A4GlobalHash (1-value INT32 dummy-key A4 path in GpuAggSink)
     //     so ungrouped aggs never rely on Tier-2 A0/metadata fast paths or runtime DS flags.
     //   - Tier2Spec: UngroupedFast (A0 Tree/RLE / MetadataCountStar / StoreFilteredCountStar).
+    (void)dag_summary;
     if (node.groups.empty() && !node.has_grouping_sets) {
         if (tier == ExecutionTier::Tier1Base) {
             if (IsTier2OnlyAggForcedVariant(forced_variant)) {
@@ -719,9 +578,8 @@ void RunSelector3Recursive(ClientContext *client_ctx,
             }
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
             node.phys_plan.distribution_policy = "tier1_general";
-            StampAggDispatchAndGate(node, tier, forced_variant, has_distinct,
-                                    has_extended_agg, has_m4_general,
-                                    DataFeatureTrust::HardDomainBound, report);
+            StampAggDispatchAndGate(node, tier, has_extended_agg, has_m4_general,
+                                    DataFeatureTrust::HardDomainBound);
             return;
         }
         (void)client_ctx;
@@ -744,9 +602,8 @@ void RunSelector3Recursive(ClientContext *client_ctx,
             (node.phys_plan.selected_variant == "agg.a0_tree_rle") ? "fixed_comp"
                                                                    : "scan_filter_proj";
         node.phys_plan.distribution_policy = "tier1_general";
-        StampAggDispatchAndGate(node, tier, forced_variant, has_distinct,
-                                has_extended_agg, has_m4_general,
-                                DataFeatureTrust::HardDomainBound, report);
+        StampAggDispatchAndGate(node, tier, has_extended_agg, has_m4_general,
+                                DataFeatureTrust::HardDomainBound);
         aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         return;
@@ -808,8 +665,7 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         DataFeatureTrust t1_trust = DataFeatureTrust::UnverifiedEstimate;
         uint64_t t1_bound = 0ULL;
         (void)HasVerifiedOrBoundedGroupNdv(node, t1_trust, t1_bound);
-        StampAggDispatchAndGate(node, tier, forced_variant, has_distinct,
-                                has_extended_agg, has_m4_general, t1_trust, report);
+        StampAggDispatchAndGate(node, tier, has_extended_agg, has_m4_general, t1_trust);
 
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
@@ -825,10 +681,7 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         (proven_ndv_bound > 0ULL) ? proven_ndv_bound : est_ndv;
 
     // Tier2Spec grouped aggregation selection
-    if (is_rollup_consumer) {
-        node.phys_plan.agg_strategy = AggStrategy::RollupFromCachedProducer;
-        node.phys_plan.selected_variant = "agg.a4_global_hash";
-    } else if (node.phys_plan.subtree_multi_agg_matched) {
+    if (node.phys_plan.subtree_multi_agg_matched) {
         node.phys_plan.agg_strategy = AggStrategy::SubtreeMultiAgg;
         node.phys_plan.selected_variant = "agg.a2_subtree_multi";
     } else if (has_m4_general) {
@@ -914,8 +767,7 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         node.phys_plan.unified_cost_alt_strategy = "radix_partitioned_a5";
     }
 
-    StampAggDispatchAndGate(node, tier, forced_variant, has_distinct, has_extended_agg,
-                            has_m4_general, agg_trust, report);
+    StampAggDispatchAndGate(node, tier, has_extended_agg, has_m4_general, agg_trust);
 
     // Populate Tier2Spec AQE agg candidates.
     aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
@@ -929,9 +781,6 @@ void RunSelector3Recursive(ClientContext *client_ctx,
     }
     if (node.phys_plan.subtree_multi_agg_matched) {
         aqe.allowed_agg_strategies.push_back(AggStrategy::SubtreeMultiAgg);
-    }
-    if (is_rollup_consumer) {
-        aqe.allowed_agg_strategies.push_back(AggStrategy::RollupFromCachedProducer);
     }
 }
 

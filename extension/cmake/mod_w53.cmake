@@ -17,7 +17,6 @@ list(
   src/executor/ops_scan_filter_proj.cpp
   src/executor/ops_agg_fast_paths.cpp
   src/executor/ops_agg_fused_e3.cpp
-  src/executor/ops_agg_special.cpp
   src/executor/ops_topn_agg.cpp
   src/executor/ops_join_exec.cpp
   src/executor/ops_join_delim_setop.cpp

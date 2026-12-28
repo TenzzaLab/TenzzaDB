@@ -2310,14 +2310,13 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
     };
 
     // 1. Safe ZoneMap 200K-row TOP_N -> AGGREGATE(GROUP BY k, k-1, k-2, k-3):
-    //    Retired SubtreeMultiAgg must not match, and PrebuiltFdStrippedAggPlan (unpruned + pruned)
-    //    MUST attach and promote agg_dispatch = FdStrippedAgg so single-key A7 Bloom Top-K runs.
+    //    Retired SubtreeMultiAgg and FdStrippedAgg must not attach or promote.
     {
         const std::string sql =
             "SELECT k, k - 1, k - 2, k - 3, COUNT(*) AS c FROM t_fd_topn "
             "GROUP BY k, k - 1, k - 2, k - 3 ORDER BY c DESC LIMIT 10";
         duckdb::shared_ptr<ExecNode> root;
-        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt safe 200K TopN FD-strip ok");
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt safe 200K TopN ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found AGGREGATE node");
         const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
@@ -2325,20 +2324,15 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
         CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
                        agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
                    "CL-X5b: retired SubtreeMultiAgg does not match on safe 200K TopN agg");
-        CHECK_TRUE(fd != nullptr, "CL-X5b: PrebuiltFdStrippedAggPlan attached on safe 200K TopN");
-        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr,
-                   "CL-X5b: unpruned FD-strip plan built on safe 200K TopN");
-        CHECK_TRUE(fd != nullptr && fd->pruned != nullptr,
-                   "CL-X5b: pruned FD-strip plan built on safe 200K TopN");
-        CHECK_TRUE(fd != nullptr && fd->pruned != nullptr &&
-                       fd->pruned->reduced_agg.groups.size() == 1u,
-                   "CL-X5b: pruned FD-strip reduced 4 keys to 1 base key");
-        CHECK_TRUE(agg->phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg,
-                   "CL-X5b: safe 200K TopN promotes agg_dispatch = FdStrippedAgg");
+        CHECK_TRUE(fd == nullptr &&
+                       agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg &&
+                       (agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg ||
+                        agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg),
+                   "CL-X5b: retired FdStrippedAgg does not attach; routes cleanly to FusedExprAgg/StandardAgg");
     }
 
     // 2. Overflow-capable INT32_MIN 200K-row TOP_N -> AGGREGATE(GROUP BY k, k - 1):
-    //    pruned FD-strip MUST be rejected (fd->pruned == nullptr) so INT32_MIN - 1 still throws.
+    //    must route cleanly without attaching retired FdStrippedAgg.
     {
         const std::string sql =
             "SELECT k, k - 1, COUNT(*) AS c FROM t_fd_ovf "
@@ -2349,31 +2343,30 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
         CHECK_TRUE(agg != nullptr, "CL-X5b: found ovf AGGREGATE node");
         const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
             GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr && fd->pruned == nullptr &&
+        CHECK_TRUE(fd == nullptr &&
                        agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg,
-                   "CL-X5b: INT32_MIN under TopN keeps pruned=nullptr and refuses FdStrippedAgg");
+                   "CL-X5b: INT32_MIN under TopN refuses retired FdStrippedAgg");
     }
 
     // 3. Unpruned 200K-row AGGREGATE(GROUP BY k, k - 1):
-    //    unpruned FD-strip promotes FdStrippedAgg (post-agg reconstruction
-    //    still evaluates k - 1 on every group, preserving overflow exceptions).
+    //    routes cleanly without attaching retired SubtreeMultiAgg or FdStrippedAgg.
     {
         const std::string sql =
             "SELECT k, k - 1, COUNT(*) AS c FROM t_fd_topn GROUP BY k, k - 1";
         duckdb::shared_ptr<ExecNode> root;
-        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt unpruned 200K FD-strip ok");
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt unpruned 200K agg ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found unpruned AGGREGATE node");
         const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
             GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
-                       fd != nullptr && fd->unpruned != nullptr &&
-                       fd->unpruned->reduced_agg.groups.size() == 1u &&
-                       agg->phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg,
-                   "CL-X5b: unpruned 200K agg promotes FdStrippedAgg cleanly");
+        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched && fd == nullptr &&
+                       agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg &&
+                       (agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg ||
+                        agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg),
+                   "CL-X5b: unpruned 200K agg routes cleanly without retired FdStrippedAgg");
     }
 
-    std::cout << "[PASS] CL-X5b PrebuiltFdStrippedAgg & pruned overflow safety"
+    std::cout << "[PASS] CL-X5b Retired FdStrippedAgg & SubtreeMultiAgg clean routing"
               << std::endl;
 }
 
