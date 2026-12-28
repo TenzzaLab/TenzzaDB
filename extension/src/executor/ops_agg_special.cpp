@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Deterministic stamped composite COUNT(DISTINCT) execution changes: MITNAR-1.0, TenzzaLab 2026.
 // Fused conditional CASE aggregate input preparation and composite COUNT(DISTINCT) aggregation.
 // Pure AST matching/demand analysis live in `planner/fd_strip_and_rewriters.{hpp,cpp}`.
 // Strict -std=c++11; ZERO SC-08 violations (canonical function naming via CanonicalFuncName).
@@ -12,6 +13,7 @@
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/gpu_micro_ops.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/fd_strip_and_rewriters.hpp"
 #include "storage/tzdb_store.hpp"
@@ -214,14 +216,30 @@ bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_n
 #endif // TENZZA_PACKED_VARCHAR_130
 
 namespace {
-void BuildEmptyCompositeAggResult(const ExecNode &node, size_t num_keys, size_t num_aggs, int32_t dev, DeviceTable &out) {
-    if (num_keys > 0u) { out = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, dev); return; }
+void BuildEmptyCompositeAggResult(ExecRuntimeState &state, const ExecNode &node,
+                                  const CompositeCountDistinctPlan &cp,
+                                  size_t num_keys, size_t num_aggs, DeviceTable &out) {
+    const int32_t dev = state.device_id;
+    if (num_keys > 0u) {
+        RecordEmptyGroupedAggVariant(state, nullptr);
+        out = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, dev);
+        return;
+    }
+    if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan)) {
+        state.RecordVariant("agg.a4_global_hash", "grouped_aggregate_scan");
+    } else {
+        state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
+    }
     out = DeviceTable(); out.row_count = 1ULL; out.device_id = dev; out.bindings = node.output_bindings; out.columns.reserve(num_aggs);
     for (size_t a = 0u; a < num_aggs; ++a) {
-        const std::string lname = CanonicalFuncName(node.expressions[a]->Cast<BoundAggregateExpression>());
-        out.columns.push_back((lname == "count" || lname == "count_star")
-                                  ? MakeConstantColumnOnGpu(Value::BIGINT(0LL), node.output_types[a], 1ULL, dev)
-                                  : MakeAllNullColumnOnGpu(node.output_types[a], 1ULL, dev));
+        const LogicalType &ot = node.output_types[a];
+        if (cp.agg_zero_on_empty[a] != 0u) {
+            out.columns.push_back(MakeConstantColumnOnGpu(Value::BIGINT(0LL), ot, 1ULL, dev));
+        } else if (ot.IsNested()) {
+            out.columns.push_back(MakeAllNullNativeNestedColumnOnGpu(ot, 1ULL, dev));
+        } else {
+            out.columns.push_back(MakeAllNullColumnOnGpu(ot, 1ULL, dev));
+        }
     }
 }
 uint64_t ComputeCompositeDistinctNdv(ExecRuntimeState &state, const ExecNode *child, const std::vector<const Expression *> &fields, uint64_t rows, uint64_t floor_ndv) {
@@ -238,120 +256,358 @@ uint64_t EffectiveSurvivingRows(const DeviceTable &t) {
 }
 } // namespace
 
-bool ExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node,
-                                         const DeviceTable *precomputed_input_or_null,
-                                         const GroupedAggExecOptions *override_opts, DeviceTable &out_table) {
-    CompositeCountDistinctPlan cp;
-    if (node.expressions.empty() || node.has_grouping_sets || override_opts || !state.forced_variant.empty() ||
-        !TryMatchCompositeCountDistinctAggPlan(node, precomputed_input_or_null != nullptr, cp)) return false;
-
+DeviceTable ExecuteStampedCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node,
+                                                    const CompositeCountDistinctPlan &cp,
+                                                    const DeviceTable *precomputed_input_or_null) {
+    if (cp.mode == CompositeCountDistinctMode::PackedTwoFieldSinglePass ||
+        cp.mode == CompositeCountDistinctMode::NormalizedDenseIdSinglePass) {
+        throw InternalException(
+            "[OWNER:EXECUTOR_EXEC] Single-pass composite mode must execute through ExecuteStandardAggDirect");
+    }
     const size_t num_keys = node.groups.size(), num_aggs = node.expressions.size(), M = cp.comp_fields.size();
-    DeviceTable base_in, agg_in;
-    if (cp.comp_via_proj && cp.peeled_proj) {
-        base_in = ExecuteExecNode(state, *cp.peeled_proj->children[0]); EnsureHostTableUploadedToGpu(state, base_in);
-        agg_in.row_count = base_in.row_count; agg_in.device_id = state.device_id; agg_in.bindings = cp.peeled_proj->output_bindings;
-        ShareFilterBitmaskMeta(base_in, agg_in); agg_in.columns.resize(cp.peeled_proj->expressions.size());
-        for (size_t s = 0u; s < cp.peeled_proj->expressions.size(); ++s)
-            if (cp.peeled_proj->expressions[s] && cp.peeled_proj->expressions[s]->return_type.id() != LogicalTypeId::STRUCT)
-                agg_in.columns[s] = EvaluateExprOnGpu(state, base_in, *cp.peeled_proj->expressions[s], ExprLoweringSite::PROJECTION);
-    } else if (precomputed_input_or_null) { agg_in = ShareTable(*precomputed_input_or_null); base_in = ShareTable(agg_in); }
-    else { agg_in = ExecuteExecNode(state, *node.children[0]); EnsureHostTableUploadedToGpu(state, agg_in); base_in = ShareTable(agg_in); }
-    if (agg_in.row_count == 0ULL) { BuildEmptyCompositeAggResult(node, num_keys, num_aggs, state.device_id, out_table); return true; }
-
-    const DeviceTable &fsrc = cp.comp_via_proj ? base_in : agg_in;
-    const ExecNode *fchild = (cp.comp_via_proj && cp.peeled_proj) ? cp.peeled_proj->children[0].get()
-                           : ((!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr);
-
-    if (num_keys == 0u && num_aggs == 1u) {
-        DeviceTable work; work.row_count = fsrc.row_count; work.device_id = state.device_id; ShareFilterBitmaskMeta(fsrc, work);
-        if (cp.comp_filter) {
-            DeviceColumn fb = EvaluateExprOnGpu(state, agg_in, *cp.comp_filter, ExprLoweringSite::AGG_INPUT);
-            if (fb.dtype != TENZZA_DTYPE_BOOL) fb = CastColumnOnGpu(state, fb, LogicalType::BOOLEAN);
-            DeviceBuffer fbits = PackBoolColumnToBitmaskOnGpu(fb, state.device_id);
-            work.filter_bitmask = (work.has_filter_bitmask && !work.filter_bitmask.Empty())
-                ? IntersectBitmasksOnGpu(work.filter_bitmask, fbits, work.row_count, state.device_id) : std::move(fbits);
-            work.has_filter_bitmask = true; work.has_filter_surviving_count = false;
+    const bool valid_mode =
+        (cp.mode == CompositeCountDistinctMode::UngroupedSingleStage)
+            ? (num_keys == 0u && num_aggs == 1u && M <= TENZZA_AGG_MAX_KEYS)
+            : (cp.mode == CompositeCountDistinctMode::TwoStageRollup && cp.comp_filter == nullptr &&
+               num_keys + M <= TENZZA_AGG_MAX_KEYS && num_aggs <= TENZZA_AGG_MAX_AGGS &&
+               cp.sibling_specs.size() == num_aggs);
+    if (num_aggs == 0u || M < 2u || cp.comp_idx >= num_aggs ||
+        cp.agg_zero_on_empty.size() != num_aggs ||
+        node.output_bindings.size() != num_keys + num_aggs ||
+        node.output_types.size() != num_keys + num_aggs || !valid_mode) {
+        throw InternalException("[OWNER:PLANNER_LOWER] Stamped CompositeCountDistinctPlan shape mismatch");
+    }
+    if (cp.comp_via_proj) {
+        if (precomputed_input_or_null != nullptr || cp.peeled_proj == nullptr ||
+            cp.peeled_proj->children.size() != 1u || !cp.peeled_proj->children[0] ||
+            cp.comp_proj_slot >= cp.peeled_proj->expressions.size() ||
+            cp.peeled_proj->expressions.size() != cp.peeled_proj->output_bindings.size() ||
+            cp.peeled_proj->expressions.size() != cp.peeled_proj->output_types.size()) {
+            throw InternalException(
+                "[OWNER:PLANNER_LOWER] Stamped CompositeCountDistinctPlan peeled projection mismatch");
         }
-        work.columns.reserve(M);
-        for (size_t i = 0u; i < M; ++i)
-            work.columns.push_back(MakeTemporalComparisonKey(state, EvaluateExprOnGpu(state, fsrc, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY)));
-        std::vector<TenzzaAggSpec> aspecs(1u); aspecs[0] = TenzzaAggSpec{}; aspecs[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
-        GroupedAggExecOptions opts; opts.estimated_ndv = ComputeCompositeDistinctNdv(state, fchild, cp.comp_fields, EffectiveSurvivingRows(work), 0ULL);
+    } else if (precomputed_input_or_null == nullptr && (node.children.size() != 1u || !node.children[0])) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Stamped CompositeCountDistinctPlan missing aggregate child");
+    }
+
+    auto make_empty = [&]() -> DeviceTable {
+        DeviceTable empty_out;
+        BuildEmptyCompositeAggResult(state, node, cp, num_keys, num_aggs, empty_out);
+        return empty_out;
+    };
+
+    DeviceTable base_in, agg_in;
+    auto eval_peeled_proj = [&]() {
+        agg_in = DeviceTable();
+        agg_in.row_count = base_in.row_count;
+        agg_in.device_id = state.device_id;
+        agg_in.bindings = cp.peeled_proj->output_bindings;
+        ShareFilterBitmaskMeta(base_in, agg_in);
+        agg_in.columns.resize(cp.peeled_proj->expressions.size());
+        ScopedActivePlanGuard proj_guard(state, &cp.peeled_proj->phys_plan);
+        for (size_t s = 0u; s < cp.peeled_proj->expressions.size(); ++s) {
+            if (cp.skip_comp_proj_slot && s == cp.comp_proj_slot) {
+                DeviceColumn stub;
+                stub.logical_type = cp.peeled_proj->output_types[s];
+                stub.device_id = state.device_id;
+                agg_in.columns[s] = std::move(stub);
+                continue;
+            }
+            if (!cp.peeled_proj->expressions[s]) {
+                throw InternalException(
+                    "[OWNER:PLANNER_LOWER] Stamped CompositeCountDistinctPlan null peeled projection expr");
+            }
+            DeviceColumn col = EvaluateExprOnGpu(state, base_in, *cp.peeled_proj->expressions[s],
+                                                 ExprLoweringSite::PROJECTION);
+            if (col.logical_type != cp.peeled_proj->output_types[s]) {
+                col = CastColumnOnGpu(state, col, cp.peeled_proj->output_types[s]);
+            }
+            agg_in.columns[s] = std::move(col);
+        }
+    };
+
+    if (cp.comp_via_proj) {
+        {
+            ScopedActivePlanGuard child_guard(state, nullptr);
+            base_in = ExecuteExecNode(state, *cp.peeled_proj->children[0]);
+        }
+        EnsureHostTableUploadedToGpu(state, base_in);
+        if (base_in.row_count == 0ULL) return make_empty();
+    } else if (precomputed_input_or_null != nullptr) {
+        agg_in = ShareTable(*precomputed_input_or_null);
+        EnsureHostTableUploadedToGpu(state, agg_in);
+        if (agg_in.row_count == 0ULL) return make_empty();
+    } else {
+        {
+            ScopedActivePlanGuard child_guard(state, nullptr);
+            agg_in = ExecuteExecNode(state, *node.children[0]);
+        }
+        EnsureHostTableUploadedToGpu(state, agg_in);
+        if (agg_in.row_count == 0ULL) return make_empty();
+    }
+
+    // Pin initial StoreRef inputs before any compaction, expression evaluation, or Stage 1
+    // aggregation so no StoreRef can be evicted mid-operator.
+    ScopedStoreRefPinGuard initial_base_pin(base_in, nullptr);
+    ScopedStoreRefPinGuard initial_agg_pin(agg_in, nullptr);
+
+    // Compact masked WHERE input once before evaluation whenever the planner prebound
+    // `requires_active_rows` (via condition_policy::NeedsActiveRows). Aggregate FILTER
+    // masks remain strictly separate so filtered-out rows still raise strict argument errors.
+    if (cp.comp_via_proj) {
+        if (base_in.has_filter_bitmask && cp.requires_active_rows) {
+            EnsureCompactedOnGpu(base_in, state.device_id);
+            if (base_in.row_count == 0ULL) return make_empty();
+        }
+    } else if (agg_in.has_filter_bitmask && cp.requires_active_rows) {
+        EnsureCompactedOnGpu(agg_in, state.device_id);
+        if (agg_in.row_count == 0ULL) return make_empty();
+    }
+
+    const ExecNode *fchild = (cp.comp_via_proj && cp.peeled_proj)
+                                 ? cp.peeled_proj->children[0].get()
+                                 : ((!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr);
+    int32_t forced_stage_vhint = TENZZA_AGG_VARIANT_AUTO;
+    if (!state.forced_variant.empty()) {
+        int32_t parsed_fv = TENZZA_AGG_VARIANT_AUTO;
+        if (ParseForcedAggVariant(state.forced_variant, parsed_fv) &&
+            (parsed_fv == TENZZA_AGG_VARIANT_A4_GLOBAL_HASH ||
+             parsed_fv == TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED ||
+             parsed_fv == TENZZA_AGG_VARIANT_L2_RADIX)) {
+            forced_stage_vhint = parsed_fv;
+        }
+    }
+
+    if (cp.mode == CompositeCountDistinctMode::UngroupedSingleStage) {
+        DeviceTable work;
+        if (cp.comp_via_proj) {
+            eval_peeled_proj();
+            work.row_count = base_in.row_count;
+            work.device_id = state.device_id;
+            ShareFilterBitmaskMeta(base_in, work);
+            if (cp.comp_filter) {
+                ScopedActivePlanGuard agg_guard(state, &node.phys_plan);
+                DeviceColumn fb = EvaluateExprOnGpu(state, agg_in, *cp.comp_filter, ExprLoweringSite::AGG_FILTER);
+                if (fb.dtype != TENZZA_DTYPE_BOOL) fb = CastColumnOnGpu(state, fb, LogicalType::BOOLEAN);
+                DeviceBuffer fbits = PackBoolColumnToBitmaskOnGpu(fb, state.device_id);
+                work.filter_bitmask = (work.has_filter_bitmask && !work.filter_bitmask.Empty())
+                    ? IntersectBitmasksOnGpu(work.filter_bitmask, fbits, work.row_count, state.device_id)
+                    : std::move(fbits);
+                work.has_filter_bitmask = true;
+                work.has_filter_surviving_count = false;
+            }
+            work.columns.reserve(M);
+            ScopedActivePlanGuard proj_guard(state, &cp.peeled_proj->phys_plan);
+            for (size_t i = 0u; i < M; ++i) {
+                DeviceColumn fc = EvaluateExprOnGpu(state, base_in, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY);
+                work.columns.push_back(NormalizeCompositeDistinctFieldOnGpu(state, fc));
+            }
+        } else {
+            ScopedActivePlanGuard agg_guard(state, &node.phys_plan);
+            work.row_count = agg_in.row_count;
+            work.device_id = state.device_id;
+            ShareFilterBitmaskMeta(agg_in, work);
+            if (cp.comp_filter) {
+                DeviceColumn fb = EvaluateExprOnGpu(state, agg_in, *cp.comp_filter, ExprLoweringSite::AGG_FILTER);
+                if (fb.dtype != TENZZA_DTYPE_BOOL) fb = CastColumnOnGpu(state, fb, LogicalType::BOOLEAN);
+                DeviceBuffer fbits = PackBoolColumnToBitmaskOnGpu(fb, state.device_id);
+                work.filter_bitmask = (work.has_filter_bitmask && !work.filter_bitmask.Empty())
+                    ? IntersectBitmasksOnGpu(work.filter_bitmask, fbits, work.row_count, state.device_id)
+                    : std::move(fbits);
+                work.has_filter_bitmask = true;
+                work.has_filter_surviving_count = false;
+            }
+            // Evaluate fields under agg_in (WHERE bitmask only, matching DuckDB 1.3.0 FILTER
+            // evaluation semantics: FILTER masks rows from aggregation without short-circuiting
+            // aggregate argument errors).
+            work.columns.reserve(M);
+            for (size_t i = 0u; i < M; ++i) {
+                DeviceColumn fc = EvaluateExprOnGpu(state, agg_in, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY);
+                work.columns.push_back(NormalizeCompositeDistinctFieldOnGpu(state, fc));
+            }
+        }
+        if (work.row_count == 0ULL) return make_empty();
+
+        ScopedStoreRefPinGuard work_pin(work, nullptr);
+        ScopedActivePlanGuard agg_guard(state, &node.phys_plan);
+        std::vector<TenzzaAggSpec> aspecs(1u);
+        aspecs[0] = TenzzaAggSpec{};
+        aspecs[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
+        GroupedAggExecOptions opts;
+        opts.estimated_ndv = ComputeCompositeDistinctNdv(state, fchild, cp.comp_fields, EffectiveSurvivingRows(work), 0ULL);
         DeviceBuffer d_rep; std::vector<DeviceColumn> ok, oa; TenzzaAggResultDesc res{};
         RunGroupedAggWithRetry(state, work, MakeSeqKeySpecs(M), aspecs, {LogicalType::BIGINT}, {TENZZA_DTYPE_I64}, {0ULL},
-                               TENZZA_AGG_VARIANT_AUTO, false, &opts, d_rep, ok, oa, res);
-        out_table = DeviceTable(); out_table.row_count = 1ULL; out_table.device_id = state.device_id; out_table.bindings = node.output_bindings;
+                               forced_stage_vhint, false, &opts, d_rep, ok, oa, res);
+        DeviceTable out_table;
+        out_table.row_count = 1ULL; out_table.device_id = state.device_id; out_table.bindings = node.output_bindings;
         out_table.columns.push_back(MakeConstantColumnOnGpu(Value::BIGINT(static_cast<int64_t>(res.out_num_groups)), node.output_types[0], 1ULL, state.device_id));
-        return true;
+        return out_table;
     }
 
-    std::vector<DeviceColumn> efields; efields.reserve(M);
-    for (size_t i = 0u; i < M; ++i)
-        efields.push_back(MakeTemporalComparisonKey(state, EvaluateExprOnGpu(state, fsrc, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY)));
-    if (!cp.comp_via_proj && M == 2u) { DeviceColumn packed; if (PackTwoFieldStructToU64OnGpu(state, efields[0], efields[1], packed)) return false; }
-
-    DeviceTable s1; s1.row_count = agg_in.row_count; s1.device_id = state.device_id; ShareFilterBitmaskMeta(agg_in, s1);
-    s1.columns.reserve(num_keys + M + num_aggs);
-    for (size_t k = 0u; k < num_keys; ++k) s1.columns.push_back(MakeTemporalComparisonKey(state, EvaluateExprOnGpu(state, agg_in, *node.groups[k], ExprLoweringSite::GROUP_BY_KEY)));
-    for (size_t i = 0u; i < M; ++i) s1.columns.push_back(std::move(efields[i]));
-
-    std::vector<TenzzaAggSpec> s1_as; std::vector<LogicalType> s1_at; std::vector<TenzzaDType> s1_adt; std::vector<uint64_t> s1_vc;
+    // TwoStageRollup mode: exact 2-stage grouping for grouped / multi-agg composite COUNT(DISTINCT).
+    DeviceTable s1;
+    std::vector<DeviceColumn> orig_gks;
+    bool any_temporal_gk = false;
+    std::vector<TenzzaAggSpec> s1_as;
+    std::vector<LogicalType> s1_at;
+    std::vector<TenzzaDType> s1_adt;
+    std::vector<uint64_t> s1_vc;
     std::vector<size_t> sib_to_s1(num_aggs, 0u);
-    for (size_t a = 0u; a < num_aggs; ++a) {
-        if (a == cp.comp_idx) continue;
-        const CompositeSiblingAggSpec &sp = cp.sibling_specs[a];
-        TenzzaAggSpec as{}; as.agg_op = sp.s1_op; uint64_t vc = 0ULL;
-        if (sp.has_value_child) {
-            const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
-            DeviceColumn vcol = EvaluateExprOnGpu(state, agg_in, *agg.children[0], ExprLoweringSite::AGG_INPUT);
-            if (sp.cast_decimal_to_f64 && vcol.logical_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(vcol.logical_type) > 0u)
-                vcol = CastColumnOnGpu(state, vcol, LogicalType::DOUBLE);
-            if (sp.s1_dtype == TENZZA_DTYPE_VARCHAR) vc = vcol.IsStoreRef() ? 0ULL : std::max<uint64_t>(16ULL, vcol.byte_count);
-            as.value_col_idx = static_cast<uint32_t>(s1.columns.size()); s1.columns.push_back(std::move(vcol));
-        }
-        sib_to_s1[a] = s1_as.size(); s1_as.push_back(as); s1_at.push_back(sp.s1_type); s1_adt.push_back(sp.s1_dtype); s1_vc.push_back(vc);
+
+    if (cp.comp_via_proj) {
+        eval_peeled_proj();
     }
-    if (s1_as.empty()) { TenzzaAggSpec d{}; d.agg_op = TENZZA_AGG_OP_COUNT_STAR; s1_as.push_back(d); s1_at.push_back(LogicalType::BIGINT); s1_adt.push_back(TENZZA_DTYPE_I64); s1_vc.push_back(0ULL); }
 
-    const uint64_t s1_rows = EffectiveSurvivingRows(s1);
-    GroupedAggExecOptions s1_opts; s1_opts.estimated_ndv = ComputeCompositeDistinctNdv(state, fchild, cp.comp_fields, s1_rows, (num_keys > 0u) ? EstimateGroupedAggNdv(state, node, s1_rows) : 1ULL);
-    DeviceBuffer s1_rep, s2_rep; std::vector<DeviceColumn> s1_ok, s1_oa, s2_ok, s2_oa; TenzzaAggResultDesc s1_res{}, s2_res{};
-    RunGroupedAggWithRetry(state, s1, MakeSeqKeySpecs(num_keys + M), s1_as, s1_at, s1_adt, s1_vc, TENZZA_AGG_VARIANT_AUTO, num_keys > 0u, &s1_opts, s1_rep, s1_ok, s1_oa, s1_res);
-    const uint64_t s1_groups = s1_res.out_num_groups;
-    if (s1_groups == 0ULL) { BuildEmptyCompositeAggResult(node, num_keys, num_aggs, state.device_id, out_table); return true; }
+    std::vector<DeviceColumn> efields;
+    efields.reserve(M);
+    if (cp.comp_via_proj) {
+        ScopedActivePlanGuard proj_guard(state, &cp.peeled_proj->phys_plan);
+        for (size_t i = 0u; i < M; ++i) {
+            DeviceColumn fc = EvaluateExprOnGpu(state, base_in, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY);
+            efields.push_back(NormalizeCompositeDistinctFieldOnGpu(state, fc));
+        }
+    } else {
+        ScopedActivePlanGuard agg_guard(state, &node.phys_plan);
+        for (size_t i = 0u; i < M; ++i) {
+            DeviceColumn fc = EvaluateExprOnGpu(state, agg_in, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY);
+            efields.push_back(NormalizeCompositeDistinctFieldOnGpu(state, fc));
+        }
+    }
 
-    DeviceTable s2; s2.row_count = s1_groups; s2.device_id = state.device_id;
-    for (size_t k = 0u; k < num_keys; ++k) s2.columns.push_back(std::move(s1_ok[k]));
+    {
+        ScopedActivePlanGuard agg_guard(state, &node.phys_plan);
+        s1.row_count = agg_in.row_count;
+        s1.device_id = state.device_id;
+        ShareFilterBitmaskMeta(agg_in, s1);
+        s1.columns.reserve(num_keys + M + num_aggs);
+        orig_gks.reserve(num_keys);
+        for (size_t k = 0u; k < num_keys; ++k) {
+            DeviceColumn gk = EvaluateExprOnGpu(state, agg_in, *node.groups[k], ExprLoweringSite::GROUP_BY_KEY);
+            const LogicalTypeId gid = gk.logical_type.id();
+            if (gid == LogicalTypeId::INTERVAL || gid == LogicalTypeId::TIME_TZ) {
+                any_temporal_gk = true;
+                s1.columns.push_back(MakeTemporalComparisonKey(state, gk));
+            } else {
+                s1.columns.push_back(ShareColumn(gk));
+            }
+            orig_gks.push_back(std::move(gk));
+        }
+        for (size_t i = 0u; i < M; ++i) s1.columns.push_back(std::move(efields[i]));
+
+        for (size_t a = 0u; a < num_aggs; ++a) {
+            if (a == cp.comp_idx) continue;
+            const CompositeSiblingAggSpec &sp = cp.sibling_specs[a];
+            TenzzaAggSpec as{}; as.agg_op = sp.s1_op; uint64_t vc = 0ULL;
+            if (sp.has_value_child) {
+                if (!sp.value_expr) {
+                    throw InternalException(
+                        "[OWNER:PLANNER_LOWER] Stamped CompositeCountDistinctPlan null sibling value expr");
+                }
+                DeviceColumn vcol = EvaluateExprOnGpu(state, agg_in, *sp.value_expr, ExprLoweringSite::AGG_INPUT);
+                if ((sp.s1_op == TENZZA_AGG_OP_MIN || sp.s1_op == TENZZA_AGG_OP_MAX) &&
+                    vcol.logical_type.id() == LogicalTypeId::SQLNULL && vcol.dtype != sp.s1_dtype) {
+                    vcol = sp.s1_type.IsNested()
+                               ? MakeAllNullNativeNestedColumnOnGpu(sp.s1_type, agg_in.row_count, state.device_id)
+                               : MakeAllNullColumnOnGpu(sp.s1_type, agg_in.row_count, state.device_id);
+                }
+                if (sp.s1_dtype == TENZZA_DTYPE_VARCHAR) {
+                    vc = vcol.IsStoreRef() ? 0ULL : std::max<uint64_t>(16ULL, vcol.byte_count);
+                }
+                as.value_col_idx = static_cast<uint32_t>(s1.columns.size());
+                s1.columns.push_back(std::move(vcol));
+            }
+            sib_to_s1[a] = s1_as.size();
+            s1_as.push_back(as); s1_at.push_back(sp.s1_type); s1_adt.push_back(sp.s1_dtype); s1_vc.push_back(vc);
+        }
+        if (s1_as.empty()) {
+            TenzzaAggSpec d{}; d.agg_op = TENZZA_AGG_OP_COUNT_STAR;
+            s1_as.push_back(d); s1_at.push_back(LogicalType::BIGINT); s1_adt.push_back(TENZZA_DTYPE_I64); s1_vc.push_back(0ULL);
+        }
+    }
+    if (s1.row_count == 0ULL) return make_empty();
+    if (any_temporal_gk && s1.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw NotImplementedException("Temporal composite group keys exceed 32-bit gather row capacity");
+    }
+
+    DeviceBuffer s1_rep, s2_rep;
+    std::vector<DeviceColumn> s1_ok, s1_oa, s2_ok, s2_oa, s1_orig_gks;
+    TenzzaAggResultDesc s1_res{}, s2_res{};
+    DeviceTable s2;
+    ScopedActivePlanGuard agg_guard(state, &node.phys_plan);
+    {
+        ScopedStoreRefPinGuard s1_pin(s1, nullptr);
+        const uint64_t s1_rows = EffectiveSurvivingRows(s1);
+        GroupedAggExecOptions s1_opts;
+        s1_opts.estimated_ndv = ComputeCompositeDistinctNdv(
+            state, fchild, cp.comp_fields, s1_rows,
+            (num_keys > 0u) ? EstimateGroupedAggNdv(state, node, s1_rows) : 1ULL);
+        const bool s1_mat_keys = (num_keys > 0u) && !any_temporal_gk;
+        RunGroupedAggWithRetry(state, s1, MakeSeqKeySpecs(num_keys + M), s1_as, s1_at, s1_adt, s1_vc,
+                               forced_stage_vhint, s1_mat_keys, &s1_opts, s1_rep, s1_ok, s1_oa, s1_res);
+        const uint64_t s1_groups = s1_res.out_num_groups;
+        if (s1_groups == 0ULL) return make_empty();
+
+        s2.row_count = s1_groups;
+        s2.device_id = state.device_id;
+        if (any_temporal_gk) {
+            s1_orig_gks.reserve(num_keys);
+            for (size_t k = 0u; k < num_keys; ++k) {
+                s2.columns.push_back(GatherColumn(s1.columns[k], s1_rep.As<int32_t>(), s1_groups, false, state.device_id));
+                s1_orig_gks.push_back(GatherColumn(orig_gks[k], s1_rep.As<int32_t>(), s1_groups, false, state.device_id));
+            }
+        } else {
+            for (size_t k = 0u; k < num_keys; ++k) s2.columns.push_back(std::move(s1_ok[k]));
+        }
+    }
+
+    const uint64_t s1_groups = s2.row_count;
     const size_t s2_base = s2.columns.size();
     for (size_t i = 0u; i < s1_oa.size(); ++i) s2.columns.push_back(std::move(s1_oa[i]));
     std::vector<TenzzaAggSpec> s2_as(num_aggs); std::vector<LogicalType> s2_at(num_aggs);
     std::vector<TenzzaDType> s2_adt(num_aggs); std::vector<uint64_t> s2_vc(num_aggs, 0ULL);
     for (size_t a = 0u; a < num_aggs; ++a) {
         s2_as[a] = TenzzaAggSpec{};
-        if (a == cp.comp_idx) { s2_as[a].agg_op = TENZZA_AGG_OP_COUNT_STAR; s2_at[a] = LogicalType::BIGINT; s2_adt[a] = TENZZA_DTYPE_I64; }
-        else {
-            const CompositeSiblingAggSpec &sp = cp.sibling_specs[a]; const size_t si = sib_to_s1[a];
-            s2_as[a].agg_op = sp.s2_op; s2_as[a].value_col_idx = static_cast<uint32_t>(s2_base + si);
-            s2_at[a] = sp.s2_type; s2_adt[a] = sp.s2_dtype;
+        if (a == cp.comp_idx) {
+            s2_as[a].agg_op = TENZZA_AGG_OP_COUNT_STAR;
+            s2_at[a] = LogicalType::BIGINT;
+            s2_adt[a] = TENZZA_DTYPE_I64;
+        } else {
+            const CompositeSiblingAggSpec &sp = cp.sibling_specs[a];
+            const size_t si = sib_to_s1[a];
+            s2_as[a].agg_op = sp.s2_op;
+            s2_as[a].value_col_idx = static_cast<uint32_t>(s2_base + si);
+            s2_at[a] = sp.s2_type;
+            s2_adt[a] = sp.s2_dtype;
             if (sp.s2_dtype == TENZZA_DTYPE_VARCHAR) s2_vc[a] = std::max<uint64_t>(16ULL, s2.columns[s2_base + si].byte_count);
         }
     }
-    GroupedAggExecOptions s2_opts; s2_opts.estimated_ndv = std::min<uint64_t>(s1_groups, EstimateGroupedAggNdv(state, node, s1_groups));
-    RunGroupedAggWithRetry(state, s2, MakeSeqKeySpecs(num_keys), s2_as, s2_at, s2_adt, s2_vc, TENZZA_AGG_VARIANT_AUTO, true, &s2_opts, s2_rep, s2_ok, s2_oa, s2_res);
+    GroupedAggExecOptions s2_opts;
+    s2_opts.estimated_ndv = std::min<uint64_t>(s1_groups, EstimateGroupedAggNdv(state, node, s1_groups));
+    const bool s2_mat_keys = (num_keys > 0u) && !any_temporal_gk;
+    RunGroupedAggWithRetry(state, s2, MakeSeqKeySpecs(num_keys), s2_as, s2_at, s2_adt, s2_vc,
+                           (num_keys > 0u) ? forced_stage_vhint : TENZZA_AGG_VARIANT_AUTO, s2_mat_keys,
+                           &s2_opts, s2_rep, s2_ok, s2_oa, s2_res);
 
-    out_table = DeviceTable(); out_table.row_count = s2_res.out_num_groups; out_table.device_id = state.device_id;
-    out_table.bindings = node.output_bindings; out_table.columns.reserve(num_keys + num_aggs);
+    DeviceTable out_table;
+    out_table.row_count = s2_res.out_num_groups;
+    out_table.device_id = state.device_id;
+    out_table.bindings = node.output_bindings;
+    out_table.columns.reserve(num_keys + num_aggs);
     for (size_t k = 0u; k < num_keys; ++k) {
-        DeviceColumn kc = std::move(s2_ok[k]);
-        if (k < node.output_types.size() && kc.logical_type != node.output_types[k]) kc = CastColumnOnGpu(state, kc, node.output_types[k]);
+        DeviceColumn kc = any_temporal_gk
+            ? GatherColumn(s1_orig_gks[k], s2_rep.As<int32_t>(), s2_res.out_num_groups, false, state.device_id)
+            : std::move(s2_ok[k]);
+        if (k < node.output_types.size() && kc.logical_type != node.output_types[k]) {
+            kc = CastColumnOnGpu(state, kc, node.output_types[k]);
+        }
         out_table.columns.push_back(std::move(kc));
     }
     for (size_t a = 0u; a < num_aggs; ++a) {
-        DeviceColumn ac = std::move(s2_oa[a]); const LogicalType &tt = node.output_types[num_keys + a];
-        TenzzaDType tdt = ac.dtype; TryMapLogicalTypeToBridgeDType(tt, tdt);
-        out_table.columns.push_back(ac.dtype != tdt ? CastColumnOnGpu(state, ac, tt) : (ac.logical_type = tt, std::move(ac)));
+        out_table.columns.push_back(
+            agg_sink_detail::CastAggColToReturnType(state, std::move(s2_oa[a]), node.output_types[num_keys + a]));
     }
-    return true;
+    return out_table;
 }
 
 // Thin GPU executor for Functional-Dependency & Constant Group-Key Stripping;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Scalar dictionary route selection changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Scalar dictionary and composite distinct route selection changes: MITNAR-1.0, TenzzaLab 2026.
 // Phase-2 Cost-Based Selectors 3 & 5 (strict -std=c++11; ZERO executor/ includes):
 //   - Selector 3: AggStrategy, Star-ZeroMat hint, & AqeFallbackPolicy agg candidates
 //   - Selector 5: Top-down Pipeline Stage slicing & FusionBoundary classification
@@ -12,6 +12,7 @@
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -747,18 +748,48 @@ bool IsPureCountStarUngrouped(const ExecNode &agg_node) {
 
 void StampAggDispatchAndGate(ExecNode &node,
                              ExecutionTier tier,
-                             bool has_forced_variant,
+                             const std::string &forced_variant,
                              bool has_distinct,
                              bool has_extended_agg,
                              bool has_m4_general,
-                             DataFeatureTrust trust) {
+                             DataFeatureTrust trust,
+                             PhysicalPlanSelectionReport &report) {
+    const bool has_forced_variant = !forced_variant.empty();
+    node.phys_plan.prebuilt_composite_distinct_plan.reset();
+    std::shared_ptr<PrebuiltCompositeCountDistinctPlan> comp_plan;
+    if (!node.has_grouping_sets && !has_extended_agg && !has_m4_general && has_distinct) {
+        if (has_forced_variant) {
+            comp_plan = BuildMandatoryCompositeCountDistinctPlan(node);
+        } else if (!node.opt_prefer_zeromat_star &&
+                   node.phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg) {
+            comp_plan = BuildPrebuiltCompositeCountDistinctPlan(node);
+        }
+    }
+    if (has_forced_variant && comp_plan != nullptr) {
+        const CompositeCountDistinctPlan *cp_check =
+            comp_plan->direct ? comp_plan->direct.get() : comp_plan->precomputed.get();
+        std::string inelig_reason;
+        if (cp_check != nullptr &&
+            !IsForcedVariantCompatibleWithMandatoryComposite(
+                node, *cp_check, tier, forced_variant, &inelig_reason)) {
+            if (report.ok) {
+                report.ok = false;
+                report.error = inelig_reason;
+            }
+            comp_plan.reset();
+        }
+    }
     if (node.opt_prefer_zeromat_star) {
         node.phys_plan.agg_dispatch = AggDispatchKind::StarJoinAgg;
+    } else if (has_forced_variant && comp_plan != nullptr) {
+        SetPrebuiltCompositeCountDistinctPlan(node.phys_plan, std::move(comp_plan));
+        node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
     } else if (node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg) {
         node.phys_plan.agg_dispatch = AggDispatchKind::SubtreeMultiAgg;
     } else if (node.has_grouping_sets || has_extended_agg || has_m4_general) {
         node.phys_plan.agg_dispatch = AggDispatchKind::ExtendedOrGroupingSets;
-    } else if (has_distinct) {
+    } else if (comp_plan != nullptr) {
+        SetPrebuiltCompositeCountDistinctPlan(node.phys_plan, std::move(comp_plan));
         node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
     } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
                !node.phys_plan.fd_stripped_group_indices.empty()) {
@@ -1103,6 +1134,7 @@ void RunSelector3Recursive(ClientContext *client_ctx,
 
     node.opt_prefer_zeromat_star = false;
     node.phys_plan.prebuilt_scalar_dict_plan.reset();
+    node.phys_plan.prebuilt_composite_distinct_plan.reset();
 
     if (node.kind != ExecNodeKind::AGGREGATE && node.kind != ExecNodeKind::DISTINCT) {
         return;
@@ -1287,9 +1319,9 @@ void RunSelector3Recursive(ClientContext *client_ctx,
             }
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
             node.phys_plan.distribution_policy = "tier1_general";
-            StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct,
+            StampAggDispatchAndGate(node, tier, forced_variant, has_distinct,
                                     has_extended_agg, has_m4_general,
-                                    DataFeatureTrust::HardDomainBound);
+                                    DataFeatureTrust::HardDomainBound, report);
             return;
         }
         const bool forced_a3 = (forced_variant == "agg.a3_compressed_preagg");
@@ -1367,9 +1399,9 @@ void RunSelector3Recursive(ClientContext *client_ctx,
                 node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
             }
         }
-        StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct,
+        StampAggDispatchAndGate(node, tier, forced_variant, has_distinct,
                                 has_extended_agg, has_m4_general,
-                                DataFeatureTrust::HardDomainBound);
+                                DataFeatureTrust::HardDomainBound, report);
         if (node.opt_prefer_zeromat_star) {
             node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
         }
@@ -1434,8 +1466,8 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         DataFeatureTrust t1_trust = DataFeatureTrust::UnverifiedEstimate;
         uint64_t t1_bound = 0ULL;
         (void)HasVerifiedOrBoundedGroupNdv(node, t1_trust, t1_bound);
-        StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct,
-                                has_extended_agg, has_m4_general, t1_trust);
+        StampAggDispatchAndGate(node, tier, forced_variant, has_distinct,
+                                has_extended_agg, has_m4_general, t1_trust, report);
 
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
@@ -1582,8 +1614,8 @@ void RunSelector3Recursive(ClientContext *client_ctx,
         }
     }
 
-    StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct, has_extended_agg,
-                            has_m4_general, agg_trust);
+    StampAggDispatchAndGate(node, tier, forced_variant, has_distinct, has_extended_agg,
+                            has_m4_general, agg_trust, report);
     if (node.opt_prefer_zeromat_star) {
         node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
     }
@@ -1689,6 +1721,7 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
                     ShouldMarkStarZeroMatOnAgg(hw, node, peeled_star_joins, true, &peeled_eval);
                 if (cost_approved) {
                     node.opt_prefer_zeromat_star = true;
+                    node.phys_plan.prebuilt_composite_distinct_plan.reset();
                     node.phys_plan.agg_dispatch = AggDispatchKind::StarJoinAgg;
                     node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
                     node.phys_plan.shape_encoding_policy = "zeromat_shape";

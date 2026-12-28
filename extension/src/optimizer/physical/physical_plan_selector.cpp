@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Metadata cache sizing changes are licensed under LicenseRef-MITNAR-1.0.
+// Metadata cache sizing and fail-closed selector error propagation changes are licensed under LicenseRef-MITNAR-1.0.
 // Phase-2 Single-Pass O(N) PhysicalPlanSelector driver:
 //   (1) Bottom-up statistics propagation (`PropagatePlanStats`)
 //   (2) Rule-Based PhysicalPassManager (4 canonical physical rules)
@@ -651,14 +651,19 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
         physical_selectors::RunSelector1JoinOrderAndResidualGroup(root, hw, eff_tier, out);
         physical_selectors::RunSelector2JoinStrategyAndSip(root, hw, eff_tier, in.forced_variant,
                                                            out);
-        physical_selectors::RunSelector3AggStrategyAndAqe(in.client_ctx, in.device_id, root, hw,
-                                                          eff_tier, in.forced_variant,
-                                                          out.dag_summary, out);
-        if (!physical_selectors::RunSelector4ExecTierAndAot(root, hw, eff_tier, in.forced_variant,
-                                                            out)) {
+        if (out.ok) {
+            physical_selectors::RunSelector3AggStrategyAndAqe(in.client_ctx, in.device_id, root, hw,
+                                                              eff_tier, in.forced_variant,
+                                                              out.dag_summary, out);
+        }
+        if (!out.ok || !physical_selectors::RunSelector4ExecTierAndAot(
+                           root, hw, eff_tier, in.forced_variant, out)) {
             out.ok = false;
             out.selectors_us = ElapsedMicros(t3, std::chrono::steady_clock::now());
             out.total_planning_us = ElapsedMicros(t_total_start, std::chrono::steady_clock::now());
+            out.telemetry.stats_prop_us = out.stats_prop_us;
+            out.telemetry.physical_rules_us = out.physical_rules_us;
+            out.telemetry.selectors_us = out.selectors_us;
             out.telemetry.planning_us = std::max<uint64_t>(1ULL, out.total_planning_us);
             return false;
         }
@@ -667,6 +672,15 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
                                                        out);
         physical_selectors::RunSelector6MorselAndVramPrecheck(root, hw, eff_tier,
                                                               in.live_vram_budget_bytes, out);
+        if (!out.ok) {
+            out.selectors_us = ElapsedMicros(t3, std::chrono::steady_clock::now());
+            out.total_planning_us = ElapsedMicros(t_total_start, std::chrono::steady_clock::now());
+            out.telemetry.stats_prop_us = out.stats_prop_us;
+            out.telemetry.physical_rules_us = out.physical_rules_us;
+            out.telemetry.selectors_us = out.selectors_us;
+            out.telemetry.planning_us = std::max<uint64_t>(1ULL, out.total_planning_us);
+            return false;
+        }
 
         // Assemble GpuPipelineGraph (with stats_feedback_sink) & stage white-box telemetry.
         std::map<uint32_t, StageBuildBucket> stages_map;
@@ -709,8 +723,7 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
     out.telemetry.physical_rules_us = out.physical_rules_us;
     out.telemetry.selectors_us = out.selectors_us;
     out.telemetry.planning_us = std::max<uint64_t>(1ULL, out.total_planning_us);
-    out.ok = true;
-    return true;
+    return out.ok;
 }
 
 } // namespace tenzza

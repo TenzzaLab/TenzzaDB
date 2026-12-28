@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Optional statistics collection and scalar dictionary changes are licensed under LicenseRef-MITNAR-1.0.
+// Optional statistics collection, scalar dictionary, and composite distinct changes are licensed under LicenseRef-MITNAR-1.0.
 // Post-DuckDB GPU Optimizer Pass:
 //   1. Runs the Rule-Based LogicalPassManager (CanonicalizeFuncAliases Once batch +
 //      FixedPoint(4) batch of StripCompressShells, FoldSmallChunkGetToIn,
@@ -404,10 +404,13 @@ void ClearPrebuiltAggRewritesRecursive(ExecNode &node, int depth) {
     node.phys_plan.prebuilt_case_enum_plan.reset();
     node.phys_plan.prebuilt_fd_stripped_plan.reset();
     node.phys_plan.prebuilt_scalar_dict_plan.reset();
+    node.phys_plan.prebuilt_composite_distinct_plan.reset();
+    node.phys_plan.cost_selected = false;
     if (node.kind == ExecNodeKind::AGGREGATE &&
         (node.phys_plan.agg_dispatch == AggDispatchKind::CaseEnumAgg ||
          node.phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg ||
-         node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg)) {
+         node.phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg ||
+         node.phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct)) {
         node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
         if (node.groups.empty() &&
             node.phys_plan.agg_strategy == AggStrategy::TwoStageCompressed) {
@@ -422,6 +425,70 @@ void ClearPrebuiltAggRewritesRecursive(ExecNode &node, int depth) {
     }
 }
 
+bool AttachMandatoryCompositeDistinctPlansRecursive(ExecNode &node,
+                                                    ExecutionTier eff_tier,
+                                                    const std::string &forced_variant,
+                                                    std::string *error_out,
+                                                    int depth,
+                                                    bool preserve_existing_route = false) {
+    if (depth > 128) return true;
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i] &&
+            !AttachMandatoryCompositeDistinctPlansRecursive(*node.children[i], eff_tier,
+                                                            forced_variant, error_out,
+                                                            depth + 1, preserve_existing_route)) {
+            return false;
+        }
+    }
+    if (node.kind != ExecNodeKind::AGGREGATE ||
+        node.has_grouping_sets || node.has_extended_aggs || node.is_two_stage_gpu_agg ||
+        node.expressions.empty()) {
+        return true;
+    }
+    if (preserve_existing_route &&
+        node.phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct) {
+        const auto existing_comp = GetPrebuiltCompositeCountDistinctPlan(node.phys_plan);
+        if (existing_comp != nullptr && existing_comp->direct != nullptr &&
+            existing_comp->direct->requires_key_normalization) {
+            if (!forced_variant.empty()) {
+                std::string inelig_reason;
+                if (!IsForcedVariantCompatibleWithMandatoryComposite(
+                        node, *existing_comp->direct, eff_tier, forced_variant, &inelig_reason)) {
+                    if (error_out != nullptr && error_out->empty()) {
+                        *error_out = inelig_reason;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    auto comp_bundle = BuildMandatoryCompositeCountDistinctPlan(node);
+    if (comp_bundle != nullptr && comp_bundle->direct != nullptr) {
+        if (!forced_variant.empty()) {
+            std::string inelig_reason;
+            if (!IsForcedVariantCompatibleWithMandatoryComposite(
+                    node, *comp_bundle->direct, eff_tier, forced_variant, &inelig_reason)) {
+                if (error_out != nullptr && error_out->empty()) {
+                    *error_out = inelig_reason;
+                }
+                return false;
+            }
+            if (!preserve_existing_route) {
+                node.phys_plan.selected_variant = forced_variant;
+            }
+        }
+        SetPrebuiltCompositeCountDistinctPlan(node.phys_plan, std::move(comp_bundle));
+        node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
+        node.phys_plan.aot_gate_class = AotGateClass::ShapeOrEncodingOnly;
+        if (!preserve_existing_route) {
+            node.phys_plan.owner_component = OwnerComponent::PlannerLower;
+            node.phys_plan.cost_selected = true;
+        }
+    }
+    return true;
+}
+
 void InitDerivedRewriteNodePlan(ExecNode &derived, const ExecNode &orig) {
     derived.phys_plan.execution_tier = orig.phys_plan.execution_tier;
     derived.phys_plan.aqe_fallback = orig.phys_plan.aqe_fallback;
@@ -432,6 +499,7 @@ void InitDerivedRewriteNodePlan(ExecNode &derived, const ExecNode &orig) {
     derived.phys_plan.prebuilt_case_enum_plan.reset();
     derived.phys_plan.prebuilt_fd_stripped_plan.reset();
     derived.phys_plan.prebuilt_scalar_dict_plan.reset();
+    derived.phys_plan.prebuilt_composite_distinct_plan.reset();
     (void)CompilePhysicalExprPlanForNode(derived);
     if (!derived.children.empty() && derived.children[0] &&
         (orig.children.empty() || derived.children[0].get() != orig.children[0].get())) {
@@ -517,6 +585,36 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
             node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
         }
     }
+    const bool allow_bound_composite =
+        node.kind == ExecNodeKind::AGGREGATE &&
+        !node.has_grouping_sets && !node.has_extended_aggs && !node.is_two_stage_gpu_agg &&
+        node.phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct;
+    if (allow_bound_composite) {
+        const auto existing_comp = GetPrebuiltCompositeCountDistinctPlan(node.phys_plan);
+        const bool existing_has_direct =
+            existing_comp != nullptr && existing_comp->direct != nullptr;
+        const bool existing_is_mandatory =
+            existing_has_direct && existing_comp->direct->requires_key_normalization;
+        if (!existing_has_direct || (!forced_variant.empty() && !existing_is_mandatory)) {
+            auto comp_bundle = forced_variant.empty()
+                                   ? BuildPrebuiltCompositeCountDistinctPlan(node)
+                                   : BuildMandatoryCompositeCountDistinctPlan(node);
+            if (comp_bundle != nullptr && comp_bundle->direct != nullptr) {
+                SetPrebuiltCompositeCountDistinctPlan(node.phys_plan, std::move(comp_bundle));
+            } else {
+                node.phys_plan.prebuilt_composite_distinct_plan.reset();
+                node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+                node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+            }
+        }
+    } else {
+        node.phys_plan.prebuilt_composite_distinct_plan.reset();
+        if (node.kind == ExecNodeKind::AGGREGATE &&
+            node.phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+            node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+        }
+    }
     if (node.kind != ExecNodeKind::AGGREGATE || eff_tier != ExecutionTier::Tier2Spec ||
         !forced_variant.empty()) {
         if (node.kind == ExecNodeKind::AGGREGATE &&
@@ -567,6 +665,17 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
                     SetPrebuiltFdStrippedAggPlan(cand->rewritten_agg.phys_plan, std::move(ce_fd));
                 }
             }
+            if (prev_disp == AggDispatchKind::CompositeCountDistinct) {
+                auto ce_comp = BuildPrebuiltCompositeCountDistinctPlan(cand->rewritten_agg);
+                if (ce_comp) {
+                    SetPrebuiltCompositeCountDistinctPlan(cand->rewritten_agg.phys_plan,
+                                                          std::move(ce_comp));
+                    cand->rewritten_agg.phys_plan.agg_dispatch =
+                        AggDispatchKind::CompositeCountDistinct;
+                    cand->rewritten_agg.phys_plan.aot_gate_class =
+                        ClassifyAotGateClass(cand->rewritten_agg.phys_plan);
+                }
+            }
             if (cand->requires_uncomputed_child) {
                 std::shared_ptr<PrebuiltCaseEnumAggPlan> direct(new PrebuiltCaseEnumAggPlan());
                 bool ok_dir = false;
@@ -579,6 +688,18 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
                 if (ok_dir) {
                     direct->requires_uncomputed_child = false;
                     InitDerivedRewriteNodePlan(direct->rewritten_agg, node);
+                    if (prev_disp == AggDispatchKind::CompositeCountDistinct) {
+                        auto dir_comp =
+                            BuildPrebuiltCompositeCountDistinctPlan(direct->rewritten_agg);
+                        if (dir_comp) {
+                            SetPrebuiltCompositeCountDistinctPlan(direct->rewritten_agg.phys_plan,
+                                                                  std::move(dir_comp));
+                            direct->rewritten_agg.phys_plan.agg_dispatch =
+                                AggDispatchKind::CompositeCountDistinct;
+                            direct->rewritten_agg.phys_plan.aot_gate_class =
+                                ClassifyAotGateClass(direct->rewritten_agg.phys_plan);
+                        }
+                    }
                     cand->direct_only_for_precomp = std::move(direct);
                 }
             }
@@ -589,6 +710,7 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
 
     if (ce_plan) {
         node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
+        node.phys_plan.prebuilt_composite_distinct_plan.reset();
     } else if (prev_disp == AggDispatchKind::CaseEnumAgg) {
         reset_dispatch_to_fallback();
     }
@@ -705,15 +827,6 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
                                            PlanningTelemetry *telemetry_out,
                                            std::string *error_out) {
     GpuPostOptStats local_stats;
-    if (IsPostOptDisabledByEnv()) {
-        ClearPrebuiltAggRewritesRecursive(root, 0);
-        (void)CompilePhysicalExprPlansForTree(root);
-        if (stats_out != nullptr) {
-            *stats_out = local_stats;
-        }
-        return true;
-    }
-
     bool eff_tier1 = (execution_tier == ExecutionTier::Tier1Base) ||
                      (ResolveEnvExecutionTier() == ExecutionTier::Tier1Base) ||
                      IsNativeTier1BaseThreadActive();
@@ -721,6 +834,17 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
         (context != nullptr)
             ? ResolveClientExecutionTier(*context, eff_tier1)
             : (eff_tier1 ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec);
+
+    if (IsPostOptDisabledByEnv()) {
+        ClearPrebuiltAggRewritesRecursive(root, 0);
+        const bool mand_ok = AttachMandatoryCompositeDistinctPlansRecursive(
+            root, eff_tier, forced_variant, error_out, 0);
+        (void)CompilePhysicalExprPlansForTree(root);
+        if (stats_out != nullptr) {
+            *stats_out = local_stats;
+        }
+        return mand_ok;
+    }
 
     PhysicalSelectorInput sel_in;
     sel_in.client_ctx = context;
@@ -806,51 +930,66 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
         }
     }
 
-    // Pre-build & attach CaseEnumAgg and FdStrippedAgg rewrite plans once at plan time
-    // so executor/ consumes them directly without runtime AST probing.
-    const bool fd_strip_disabled =
-        std::find(sel_in.disabled_rules.begin(), sel_in.disabled_rules.end(),
-                  std::string("FunctionalDependencyStrip")) != sel_in.disabled_rules.end();
-    AttachPrebuiltAggRewritesRecursive(context, root, report.effective_tier, forced_variant,
-                                       fd_strip_disabled, false, 0);
+    bool final_ok = ok;
+    if (ok) {
+        // Pre-build & attach CaseEnumAgg and FdStrippedAgg rewrite plans once at plan time
+        // so executor/ consumes them directly without runtime AST probing.
+        const bool fd_strip_disabled =
+            std::find(sel_in.disabled_rules.begin(), sel_in.disabled_rules.end(),
+                      std::string("FunctionalDependencyStrip")) != sel_in.disabled_rules.end();
+        AttachPrebuiltAggRewritesRecursive(context, root, report.effective_tier, forced_variant,
+                                           fd_strip_disabled, false, 0);
+
+        if (!forced_variant.empty()) {
+            std::string mand_err;
+            if (!AttachMandatoryCompositeDistinctPlansRecursive(
+                    root, report.effective_tier, forced_variant, &mand_err, 0, true)) {
+                final_ok = false;
+                if (error_out != nullptr) {
+                    *error_out = mand_err;
+                }
+            }
+        }
+    }
 
     // Pre-compile PhysicalExprPlan once AFTER all logical/structural rewrites complete
     // so every ExecNode carries a 1:1 deterministic expression dispatch plan.
-    std::string expr_plan_err;
-    const bool expr_plan_ok = CompilePhysicalExprPlansForTree(root, &expr_plan_err);
-    bool final_ok = ok;
-    if (ok && !expr_plan_ok) {
-        struct AdmittedUncompiledChecker {
-            static bool Check(const ExecNode &n, int depth) {
-                if (depth > 128) return false;
-                for (size_t i = 0u; i < n.children.size(); ++i) {
-                    if (n.children[i] && Check(*n.children[i], depth + 1)) return true;
-                }
-                if (n.phys_plan.expr_plan && !n.phys_plan.expr_plan->compiled) {
-                    for (size_t i = 0u; i < n.phys_plan.expr_plan->root_exprs.size(); ++i) {
-                        const auto &cn = n.phys_plan.expr_plan->root_exprs[i];
-                        if (cn && CompiledExprTreeHasUnset(*cn) && cn->source_expr != nullptr) {
-                            plan::ExprCapabilityOptions cap_opts;
-                            cap_opts.reject_volatile = false;
-                            if (plan::ClassifyExprGpuCapability(*cn->source_expr, nullptr,
-                                                                cap_opts) !=
-                                plan::ExprGpuCapability::UNSUPPORTED) {
-                                return true;
+    if (final_ok) {
+        std::string expr_plan_err;
+        const bool expr_plan_ok = CompilePhysicalExprPlansForTree(root, &expr_plan_err);
+        if (!expr_plan_ok) {
+            struct AdmittedUncompiledChecker {
+                static bool Check(const ExecNode &n, int depth) {
+                    if (depth > 128) return false;
+                    for (size_t i = 0u; i < n.children.size(); ++i) {
+                        if (n.children[i] && Check(*n.children[i], depth + 1)) return true;
+                    }
+                    if (n.phys_plan.expr_plan && !n.phys_plan.expr_plan->compiled) {
+                        for (size_t i = 0u; i < n.phys_plan.expr_plan->root_exprs.size(); ++i) {
+                            const auto &cn = n.phys_plan.expr_plan->root_exprs[i];
+                            if (cn && CompiledExprTreeHasUnset(*cn) && cn->source_expr != nullptr) {
+                                plan::ExprCapabilityOptions cap_opts;
+                                cap_opts.reject_volatile = false;
+                                if (plan::ClassifyExprGpuCapability(*cn->source_expr, nullptr,
+                                                                    cap_opts) !=
+                                    plan::ExprGpuCapability::UNSUPPORTED) {
+                                    return true;
+                                }
                             }
                         }
                     }
+                    return false;
                 }
-                return false;
-            }
-        };
-        if (AdmittedUncompiledChecker::Check(root, 0)) {
-            root.phys_plan.owner_component = OwnerComponent::PlannerLower;
-            final_ok = false;
-            if (error_out != nullptr) {
-                *error_out = expr_plan_err.empty()
-                                 ? std::string("[OWNER:PLANNER_LOWER] Admitted expression failed "
-                                               "PhysicalExprPlan pre-compilation")
-                                 : expr_plan_err;
+            };
+            if (AdmittedUncompiledChecker::Check(root, 0)) {
+                root.phys_plan.owner_component = OwnerComponent::PlannerLower;
+                final_ok = false;
+                if (error_out != nullptr) {
+                    *error_out = expr_plan_err.empty()
+                                     ? std::string("[OWNER:PLANNER_LOWER] Admitted expression failed "
+                                                   "PhysicalExprPlan pre-compilation")
+                                     : expr_plan_err;
+                }
             }
         }
     }

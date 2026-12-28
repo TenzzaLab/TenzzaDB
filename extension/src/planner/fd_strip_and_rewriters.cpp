@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Temporal cast safety in group-key rewrites: MITNAR-1.0, TenzzaLab 2026.
+// Temporal cast safety and prebound composite COUNT(DISTINCT) planning: MITNAR-1.0, TenzzaLab 2026.
 // Consolidated pure planner AST rewriters and plan-time expression validators:
 //   1. Functional-Dependency & Constant Group-Key Stripping (ZoneMap interval proofs)
 //   2. Constant-String CASE Enum-Key & Compressed-Materialization CASE Rewriting
@@ -12,8 +12,11 @@
 
 #include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
+#include "planner/composite_distinct_plan_helpers.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/regexp_literal.hpp"
 #include "storage/row_group_pruner.hpp"
@@ -625,22 +628,15 @@ bool TryExtractConstIntervalInt64Local(const Expression &expr, int64_t &out_val)
     }
 }
 
-bool TryMatchRowStructPackPlanner(const Expression &expr, std::vector<const Expression *> &fields_out) {
-    fields_out.clear();
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
-        expr.return_type.id() != LogicalTypeId::STRUCT) return false;
-    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    const std::string fn_name = CanonicalFuncName(fn);
-    if ((fn_name != "row" && fn_name != "struct_pack") || fn.children.size() < 2u) return false;
-    fields_out.reserve(fn.children.size());
-    for (size_t i = 0u; i < fn.children.size(); ++i) {
-        if (!fn.children[i]) return false;
-        ThrowIfNonBinaryCollation(*fn.children[i]);
-        if (!ResolveColumnType(fn.children[i]->return_type).Supported()) return false;
-        fields_out.push_back(fn.children[i].get());
-    }
-    return true;
-}
+using composite_distinct_detail::CanGpuNormalizeTemporalTypeLocal;
+using composite_distinct_detail::GetStaticTwoFieldPackBitsLocal;
+using composite_distinct_detail::HasTemporalKeyLeafLocal;
+using composite_distinct_detail::IsInspectableProjectionLayer;
+using composite_distinct_detail::IsNormalizableTemporalStructType;
+using composite_distinct_detail::IsSiblingAggSingleShotCompatibleLocal;
+using composite_distinct_detail::ResolveThroughPassthroughProjChain;
+using composite_distinct_detail::TryBuildTwoStageSiblingSpecLocal;
+using composite_distinct_detail::TryMatchRowStructPackPlanner;
 
 } // namespace
 
@@ -1371,99 +1367,541 @@ bool TryMatchCompositeCountDistinctAggPlan(const ExecNode &node, bool has_precom
                                            CompositeCountDistinctPlan &plan_out) {
     plan_out = CompositeCountDistinctPlan();
     const size_t num_keys = node.groups.size(), num_aggs = node.expressions.size();
-    if (num_aggs == 0u || node.has_grouping_sets) return false;
+    if (node.kind != ExecNodeKind::AGGREGATE || num_aggs == 0u || node.has_grouping_sets ||
+        node.has_extended_aggs || node.is_two_stage_gpu_agg || num_keys > TENZZA_AGG_MAX_KEYS ||
+        node.output_bindings.size() != num_keys + num_aggs ||
+        node.output_types.size() != num_keys + num_aggs) {
+        return false;
+    }
+    if (!has_precomputed_input && (node.children.size() != 1u || !node.children[0])) return false;
 
-    const ExecNode *peeled_proj = nullptr;
-    std::unordered_map<uint64_t, size_t> proj_bmap;
-    if (!has_precomputed_input && node.children.size() == 1u && node.children[0] &&
-        node.children[0]->kind == ExecNodeKind::PROJECTION && node.children[0]->children.size() == 1u &&
-        node.children[0]->children[0] && node.children[0]->expressions.size() == node.children[0]->output_bindings.size()) {
-        peeled_proj = node.children[0].get();
-        proj_bmap.reserve(peeled_proj->output_bindings.size());
-        for (size_t i = 0u; i < peeled_proj->output_bindings.size(); ++i) {
-            proj_bmap[PackBindingKeyLocal(peeled_proj->output_bindings[i])] = i;
+    bool any_temporal_group_key = false;
+    for (size_t k = 0u; k < num_keys; ++k) {
+        if (!node.groups[k]) return false;
+        ThrowIfNonBinaryCollation(*node.groups[k]);
+        if (!ResolveColumnType(node.groups[k]->return_type).Supported()) return false;
+        const LogicalTypeId gid = node.groups[k]->return_type.id();
+        if (gid == LogicalTypeId::INTERVAL || gid == LogicalTypeId::TIME_TZ) {
+            any_temporal_group_key = true;
         }
     }
 
-    auto resolve_struct = [&](const Expression &e, const Expression *&sexpr, bool &via_p) -> bool {
-        sexpr = nullptr; via_p = false;
+    const ExecNode *peeled_proj = nullptr;
+    if (!has_precomputed_input && node.children.size() == 1u &&
+        IsInspectableProjectionLayer(node.children[0].get())) {
+        peeled_proj = node.children[0].get();
+    }
+
+    auto is_normalized_interval_group_expr = [&](const Expression &e) -> bool {
+        if (e.return_type.id() != LogicalTypeId::INTERVAL) return false;
+        size_t hops = 0u, first_slot = 0u;
+        const Expression *resolved =
+            ResolveThroughPassthroughProjChain(e, peeled_proj, 8u, hops, first_slot);
+        return resolved != nullptr && resolved->return_type.id() == LogicalTypeId::INTERVAL &&
+               resolved->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+               CanonicalFuncName(resolved->Cast<BoundFunctionExpression>()) == "normalized_interval";
+    };
+    bool any_unnormalized_temporal_group_key = false;
+    if (any_temporal_group_key) {
+        for (size_t k = 0u; k < num_keys; ++k) {
+            const LogicalTypeId gid = node.groups[k]->return_type.id();
+            if ((gid == LogicalTypeId::INTERVAL || gid == LogicalTypeId::TIME_TZ) &&
+                !is_normalized_interval_group_expr(*node.groups[k])) {
+                any_unnormalized_temporal_group_key = true;
+                break;
+            }
+        }
+    }
+
+    auto resolve_struct_ctor = [&](const Expression &e, const Expression *&sexpr, bool &via_p,
+                                   size_t &proj_slot_out) -> bool {
+        sexpr = nullptr; via_p = false; proj_slot_out = 0u;
         if (e.return_type.id() != LogicalTypeId::STRUCT) return false;
         if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) { sexpr = &e; return true; }
-        if (!peeled_proj) return false;
-        size_t ps = 0u; bool found = false;
-        if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            const auto &cr = e.Cast<BoundColumnRefExpression>();
-            if (cr.depth == 0) { auto it = proj_bmap.find(PackBindingKeyLocal(cr.binding)); if (it != proj_bmap.end()) { ps = it->second; found = true; } }
-        } else if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) {
-            const idx_t idx = e.Cast<BoundReferenceExpression>().index;
-            if (idx < peeled_proj->expressions.size()) { ps = static_cast<size_t>(idx); found = true; }
-        }
-        if (found && peeled_proj->expressions[ps] && peeled_proj->expressions[ps]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-            sexpr = peeled_proj->expressions[ps].get(); via_p = true; return true;
+        if (peeled_proj == nullptr) return false;
+        size_t hops = 0u, first_slot = 0u;
+        const Expression *resolved =
+            ResolveThroughPassthroughProjChain(e, peeled_proj, 1u, hops, first_slot);
+        if (hops == 1u && resolved != nullptr &&
+            resolved->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+            resolved->return_type == e.return_type) {
+            sexpr = resolved;
+            via_p = true;
+            proj_slot_out = first_slot;
+            return true;
         }
         return false;
     };
 
-    size_t comp_idx = num_aggs, comp_cnt = 0u;
-    std::vector<const Expression *> comp_fields;
-    const Expression *comp_filter = nullptr;
-    bool comp_via_proj = false, any_non_decomp = false;
+    size_t row_comp_idx = num_aggs, row_comp_cnt = 0u, row_comp_proj_slot = 0u;
+    std::vector<const Expression *> row_comp_fields;
+    const Expression *row_comp_child_expr = nullptr;
+    const Expression *row_comp_filter = nullptr;
+    bool row_comp_via_proj = false;
+
+    std::vector<size_t> temp_comp_indices;
+    std::vector<uint8_t> is_temp_comp(num_aggs, 0u);
+    std::vector<const Expression *> temp_first_fields;
+    const Expression *temp_first_child_expr = nullptr;
+    const Expression *temp_first_filter = nullptr;
+    bool temp_first_via_proj = false;
+    bool temp_first_eval_struct = false;
+    bool any_unnorm_temp_struct_distinct = false;
+
     for (size_t a = 0u; a < num_aggs; ++a) {
         if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
         const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
+        ThrowIfNonBinaryCollation(agg);
         if (agg.order_bys && !agg.order_bys->orders.empty()) return false;
         const std::string lname = CanonicalFuncName(agg);
         if (lname == "count" && agg.IsDistinct() && agg.children.size() == 1u && agg.children[0]) {
-            const Expression *sexpr = nullptr; bool vp = false; std::vector<const Expression *> flds;
-            if (resolve_struct(*agg.children[0], sexpr, vp) && TryMatchRowStructPackPlanner(*sexpr, flds)) {
-                ++comp_cnt; comp_idx = a; comp_fields = std::move(flds); comp_filter = agg.filter.get(); comp_via_proj = vp; continue;
+            const Expression *sexpr = nullptr; bool vp = false; size_t ps = 0u;
+            std::vector<const Expression *> flds;
+            const bool matched_row =
+                resolve_struct_ctor(*agg.children[0], sexpr, vp, ps) &&
+                TryMatchRowStructPackPlanner(*sexpr, flds);
+            if (matched_row) {
+                ++row_comp_cnt;
+                row_comp_idx = a;
+                row_comp_proj_slot = ps;
+                row_comp_fields = flds;
+                row_comp_child_expr = agg.children[0].get();
+                row_comp_filter = agg.filter.get();
+                row_comp_via_proj = vp;
+            }
+            const LogicalType &child_t = agg.children[0]->return_type;
+            if (child_t.id() == LogicalTypeId::STRUCT && HasTemporalKeyLeafLocal(child_t)) {
+                if (IsNormalizableTemporalStructType(child_t) &&
+                    agg.return_type.id() == LogicalTypeId::BIGINT) {
+                    if (temp_comp_indices.empty()) {
+                        temp_first_fields = std::move(flds);
+                        temp_first_child_expr = agg.children[0].get();
+                        temp_first_filter = agg.filter.get();
+                        temp_first_via_proj = matched_row && vp;
+                        temp_first_eval_struct = !matched_row;
+                    }
+                    temp_comp_indices.push_back(a);
+                    is_temp_comp[a] = 1u;
+                } else {
+                    any_unnorm_temp_struct_distinct = true;
+                }
             }
         }
-        if (agg.IsDistinct() || agg.filter ||
-            (lname != "count_star" && lname != "count" && lname != "sum" &&
-             lname != "sum_no_overflow" && lname != "min" && lname != "max")) any_non_decomp = true;
+    }
+
+    size_t comp_idx = num_aggs, comp_proj_slot = 0u;
+    std::vector<const Expression *> comp_fields;
+    const Expression *comp_child_expr = nullptr;
+    const Expression *comp_filter = nullptr;
+    bool comp_via_proj = false;
+    bool comp_eval_struct = false;
+    bool single_row_modes_allowed = false;
+    if (temp_comp_indices.empty()) {
+        if (any_unnorm_temp_struct_distinct || row_comp_cnt != 1u ||
+            row_comp_fields.size() < 2u ||
+            node.expressions[row_comp_idx]->return_type.id() != LogicalTypeId::BIGINT) {
+            return false;
+        }
+        single_row_modes_allowed = true;
+        comp_idx = row_comp_idx;
+        comp_proj_slot = row_comp_proj_slot;
+        comp_fields = std::move(row_comp_fields);
+        comp_child_expr = row_comp_child_expr;
+        comp_filter = row_comp_filter;
+        comp_via_proj = row_comp_via_proj;
+        comp_eval_struct = false;
+    } else {
+        if (any_unnorm_temp_struct_distinct) return false;
+        if (temp_comp_indices.size() == 1u && row_comp_cnt == 1u && !temp_first_eval_struct) {
+            single_row_modes_allowed = true;
+            comp_idx = row_comp_idx;
+            comp_proj_slot = row_comp_proj_slot;
+            comp_fields = std::move(row_comp_fields);
+            comp_child_expr = row_comp_child_expr;
+            comp_filter = row_comp_filter;
+            comp_via_proj = row_comp_via_proj;
+            comp_eval_struct = false;
+        } else {
+            single_row_modes_allowed = false;
+            comp_idx = temp_comp_indices[0];
+            comp_proj_slot = 0u;
+            comp_child_expr = temp_first_child_expr;
+            comp_filter = temp_first_filter;
+            comp_via_proj = (temp_comp_indices.size() == 1u) && temp_first_via_proj;
+            comp_eval_struct =
+                (temp_comp_indices.size() > 1u) || temp_first_eval_struct || temp_first_via_proj;
+            if (!comp_eval_struct) {
+                comp_fields = std::move(temp_first_fields);
+            } else {
+                comp_fields.clear();
+            }
+        }
     }
     const size_t M = comp_fields.size();
-    if (comp_cnt != 1u || M < 2u || num_keys + M > TENZZA_AGG_MAX_KEYS ||
-        (num_aggs > 1u && (any_non_decomp || comp_filter)) || (num_keys > 0u && comp_filter)) return false;
 
+    bool skip_comp_proj_slot = false;
+    if (single_row_modes_allowed && comp_via_proj && peeled_proj != nullptr) {
+        std::unordered_set<uint64_t> used_binds;
+        std::unordered_set<idx_t> used_refs;
+        bool bad_ref = false;
+        for (size_t k = 0u; k < num_keys; ++k) {
+            (void)CollectExprRefsLocal(*node.groups[k], used_binds, used_refs, bad_ref);
+        }
+        if (comp_filter != nullptr) {
+            (void)CollectExprRefsLocal(*comp_filter, used_binds, used_refs, bad_ref);
+        }
+        for (size_t a = 0u; a < num_aggs; ++a) {
+            if (a == comp_idx) continue;
+            const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
+            for (size_t c = 0u; c < agg.children.size(); ++c) {
+                if (agg.children[c]) {
+                    (void)CollectExprRefsLocal(*agg.children[c], used_binds, used_refs, bad_ref);
+                }
+            }
+            if (agg.filter) {
+                (void)CollectExprRefsLocal(*agg.filter, used_binds, used_refs, bad_ref);
+            }
+        }
+        const uint64_t comp_bkey = PackBindingKeyLocal(peeled_proj->output_bindings[comp_proj_slot]);
+        skip_comp_proj_slot =
+            !bad_ref && used_binds.count(comp_bkey) == 0u &&
+            used_refs.count(static_cast<idx_t>(comp_proj_slot)) == 0u;
+    }
+
+    // Precompute active-row compaction demand BEFORE any branch moves `comp_fields`.
+    bool requires_active_rows_direct = false;
+    for (size_t i = 0u; !requires_active_rows_direct && i < comp_fields.size(); ++i) {
+        if (comp_fields[i] && condition_policy::NeedsActiveRows(*comp_fields[i])) {
+            requires_active_rows_direct = true;
+        }
+    }
+    if (!requires_active_rows_direct && comp_child_expr != nullptr &&
+        condition_policy::NeedsActiveRows(*comp_child_expr)) {
+        requires_active_rows_direct = true;
+    }
+    for (size_t k = 0u; !requires_active_rows_direct && k < num_keys; ++k) {
+        if (node.groups[k] && condition_policy::NeedsActiveRows(*node.groups[k])) {
+            requires_active_rows_direct = true;
+        }
+    }
+    if (!requires_active_rows_direct && comp_filter != nullptr &&
+        condition_policy::NeedsActiveRows(*comp_filter)) {
+        requires_active_rows_direct = true;
+    }
+    for (size_t a = 0u; !requires_active_rows_direct && a < num_aggs; ++a) {
+        const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
+        for (size_t c = 0u; !requires_active_rows_direct && c < agg.children.size(); ++c) {
+            if (agg.children[c] && condition_policy::NeedsActiveRows(*agg.children[c])) {
+                requires_active_rows_direct = true;
+            }
+        }
+        if (!requires_active_rows_direct && agg.filter &&
+            condition_policy::NeedsActiveRows(*agg.filter)) {
+            requires_active_rows_direct = true;
+        }
+    }
+    bool requires_active_rows_peeled = requires_active_rows_direct;
+    if (!requires_active_rows_peeled && single_row_modes_allowed && comp_via_proj &&
+        peeled_proj != nullptr) {
+        for (size_t s = 0u; s < peeled_proj->expressions.size(); ++s) {
+            if (skip_comp_proj_slot && s == comp_proj_slot) continue;
+            if (peeled_proj->expressions[s] &&
+                condition_policy::NeedsActiveRows(*peeled_proj->expressions[s])) {
+                requires_active_rows_peeled = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<uint8_t> agg_zero_on_empty(num_aggs, 0u);
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        if (a == comp_idx || is_temp_comp[a] != 0u) {
+            agg_zero_on_empty[a] = 1u;
+            continue;
+        }
+        const std::string lname =
+            CanonicalFuncName(node.expressions[a]->Cast<BoundAggregateExpression>());
+        if (lname == "count" || lname == "count_star") {
+            agg_zero_on_empty[a] = 1u;
+        }
+    }
+
+    bool any_temporal_comp_field = !temp_comp_indices.empty();
+    bool all_comp_fields_gpu_norm = !any_unnorm_temp_struct_distinct;
+    for (size_t i = 0u; i < M; ++i) {
+        if (HasTemporalKeyLeafLocal(comp_fields[i]->return_type)) {
+            any_temporal_comp_field = true;
+        }
+        if (!CanGpuNormalizeTemporalTypeLocal(comp_fields[i]->return_type)) {
+            all_comp_fields_gpu_norm = false;
+        }
+    }
+
+    // Mode 1: Ungrouped single COUNT(DISTINCT row/struct_pack(...)) [FILTER (...)]
+    if (single_row_modes_allowed && !comp_eval_struct && num_keys == 0u && num_aggs == 1u) {
+        if (M > TENZZA_AGG_MAX_KEYS) return false;
+        plan_out.mode = CompositeCountDistinctMode::UngroupedSingleStage;
+        plan_out.peeled_proj = comp_via_proj ? peeled_proj : nullptr;
+        plan_out.comp_idx = comp_idx;
+        plan_out.comp_proj_slot = comp_proj_slot;
+        plan_out.skip_comp_proj_slot = skip_comp_proj_slot;
+        plan_out.comp_fields = std::move(comp_fields);
+        plan_out.comp_filter = comp_filter;
+        plan_out.comp_via_proj = comp_via_proj;
+        plan_out.eval_struct_expr = false;
+        plan_out.requires_active_rows =
+            comp_via_proj ? requires_active_rows_peeled : requires_active_rows_direct;
+        plan_out.has_temporal_group_key = false;
+        plan_out.has_temporal_comp_field = any_temporal_comp_field;
+        plan_out.requires_key_normalization = any_temporal_comp_field;
+        plan_out.agg_zero_on_empty = std::move(agg_zero_on_empty);
+        return true;
+    }
+
+    // Mode 2: Statically bit-packable 2-field key with explicit null bits in a single pass
+    // (supports arbitrary single-shot siblings including float SUM, AVG, STDDEV, FILTER).
+    if (single_row_modes_allowed && temp_comp_indices.empty() && !comp_eval_struct &&
+        !comp_via_proj && M == 2u && !any_temporal_group_key) {
+        const uint8_t b0 = GetStaticTwoFieldPackBitsLocal(comp_fields[0]->return_type);
+        const uint8_t b1 = GetStaticTwoFieldPackBitsLocal(comp_fields[1]->return_type);
+        if (b0 > 0u && b1 > 0u &&
+            static_cast<uint32_t>(b0) + 1u + static_cast<uint32_t>(b1) + 1u <= 64u) {
+            bool all_sibs_ok = true;
+            for (size_t a = 0u; all_sibs_ok && a < num_aggs; ++a) {
+                if (a == comp_idx) continue;
+                const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
+                if (!IsSiblingAggSingleShotCompatibleLocal(agg)) all_sibs_ok = false;
+            }
+            if (all_sibs_ok) {
+                plan_out.mode = CompositeCountDistinctMode::PackedTwoFieldSinglePass;
+                plan_out.peeled_proj = nullptr;
+                plan_out.comp_idx = comp_idx;
+                plan_out.comp_proj_slot = 0u;
+                plan_out.skip_comp_proj_slot = false;
+                plan_out.comp_fields = std::move(comp_fields);
+                plan_out.comp_filter = comp_filter;
+                plan_out.comp_via_proj = false;
+                plan_out.eval_struct_expr = false;
+                plan_out.requires_active_rows = requires_active_rows_direct;
+                plan_out.has_temporal_group_key = false;
+                plan_out.has_temporal_comp_field = false;
+                plan_out.requires_key_normalization = false;
+                plan_out.pack_bits0 = b0;
+                plan_out.pack_bits1 = b1;
+                plan_out.pack_with_null_bits = true;
+                plan_out.agg_zero_on_empty = std::move(agg_zero_on_empty);
+                return true;
+            }
+        }
+    }
+
+    // Mode 3: GPU-only normalized dense rank-ID single-pass for composite COUNT(DISTINCT)
+    // containing temporal (INTERVAL / TIME_TZ) leaves (scalar or nested STRUCT fields),
+    // supporting one or more temporal COUNT(DISTINCT STRUCT) operands alongside ordinary
+    // single-shot siblings (including non-temporal COUNT(DISTINCT STRUCT) and float SUM),
+    // keeping original row order for floating-point siblings, normalizing temporal group
+    // keys (restoring original representatives via rep row IDs if projected), and avoiding
+    // CPU CreateSortKeyWithValidity host downloads in abi/nested_column_bridge.cpp.
+    if (any_temporal_comp_field && all_comp_fields_gpu_norm && !temp_comp_indices.empty()) {
+        bool all_sibs_ok = true;
+        size_t single_shot_agg_slots = num_aggs;
+        for (size_t a = 0u; all_sibs_ok && a < num_aggs; ++a) {
+            if (is_temp_comp[a] != 0u) continue;
+            const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
+            if (!IsSiblingAggSingleShotCompatibleLocal(agg)) {
+                all_sibs_ok = false;
+                break;
+            }
+            if (CanonicalFuncName(agg) == "avg" && !agg.children.empty() && agg.children[0]) {
+                const LogicalTypeId cid = agg.children[0]->return_type.id();
+                if (cid == LogicalTypeId::DECIMAL || cid == LogicalTypeId::SMALLINT) {
+                    ++single_shot_agg_slots;
+                }
+            }
+        }
+        if (all_sibs_ok &&
+            (!any_temporal_group_key ||
+             single_shot_agg_slots <= static_cast<size_t>(TENZZA_AGG_MAX_AGGS))) {
+            const bool use_struct_eval =
+                comp_eval_struct || comp_via_proj || (temp_comp_indices.size() > 1u);
+            plan_out.mode = CompositeCountDistinctMode::NormalizedDenseIdSinglePass;
+            plan_out.peeled_proj = nullptr;
+            plan_out.comp_idx = temp_comp_indices[0];
+            plan_out.comp_proj_slot = 0u;
+            plan_out.skip_comp_proj_slot = false;
+            if (!use_struct_eval) {
+                plan_out.comp_fields = std::move(comp_fields);
+            } else {
+                plan_out.comp_fields.clear();
+            }
+            plan_out.normalized_comp_indices = std::move(temp_comp_indices);
+            plan_out.comp_filter = comp_filter;
+            plan_out.comp_via_proj = comp_via_proj;
+            plan_out.eval_struct_expr = use_struct_eval;
+            plan_out.requires_active_rows = requires_active_rows_direct;
+            plan_out.has_temporal_group_key = any_temporal_group_key;
+            plan_out.has_temporal_comp_field = true;
+            plan_out.requires_key_normalization = true;
+            plan_out.agg_zero_on_empty = std::move(agg_zero_on_empty);
+            return true;
+        }
+    }
+
+    // Mode 4: Exact two-stage rollup for grouped / multi-agg composite COUNT(DISTINCT)
+    // with strictly order- and overflow-invariant decomposable siblings (no comp_filter).
+    if (!single_row_modes_allowed || comp_eval_struct || comp_filter != nullptr ||
+        num_keys + M > TENZZA_AGG_MAX_KEYS || num_aggs > TENZZA_AGG_MAX_AGGS) {
+        return false;
+    }
     std::vector<CompositeSiblingAggSpec> sibs(num_aggs);
     for (size_t a = 0u; a < num_aggs; ++a) {
         if (a == comp_idx) continue;
         const auto &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
-        const std::string lname = CanonicalFuncName(agg);
-        CompositeSiblingAggSpec &sp = sibs[a];
-        if (lname == "count_star" || (lname == "count" && agg.children.empty())) {
-            sp.s1_op = TENZZA_AGG_OP_COUNT_STAR; sp.s2_op = TENZZA_AGG_OP_SUM_I128;
-            sp.s1_type = LogicalType::BIGINT; sp.s1_dtype = TENZZA_DTYPE_I64;
-            sp.s2_type = LogicalType::HUGEINT; sp.s2_dtype = TENZZA_DTYPE_I128;
-        } else {
-            if (agg.children.empty() || !agg.children[0]) return false;
-            sp.has_value_child = true;
-            if (lname == "count") {
-                sp.s1_op = TENZZA_AGG_OP_COUNT; sp.s2_op = TENZZA_AGG_OP_SUM_I128;
-                sp.s1_type = LogicalType::BIGINT; sp.s1_dtype = TENZZA_DTYPE_I64;
-                sp.s2_type = LogicalType::HUGEINT; sp.s2_dtype = TENZZA_DTYPE_I128;
-            } else if (lname == "sum" || lname == "sum_no_overflow") {
-                const bool is_f = (agg.return_type.id() == LogicalTypeId::DOUBLE || agg.return_type.id() == LogicalTypeId::FLOAT);
-                sp.cast_decimal_to_f64 = is_f;
-                sp.s1_op = sp.s2_op = is_f ? TENZZA_AGG_OP_SUM_F64 : TENZZA_AGG_OP_SUM_I128;
-                sp.s1_type = sp.s2_type = is_f ? LogicalType::DOUBLE : LogicalType::HUGEINT;
-                sp.s1_dtype = sp.s2_dtype = is_f ? TENZZA_DTYPE_F64 : TENZZA_DTYPE_I128;
-            } else {
-                const ColumnTypeInfo ci = ResolveColumnType(agg.return_type);
-                if (!ci.Supported()) return false;
-                sp.s1_op = sp.s2_op = (lname == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
-                sp.s1_type = sp.s2_type = agg.return_type;
-                sp.s1_dtype = sp.s2_dtype = ci.dtype;
-            }
-        }
+        if (!TryBuildTwoStageSiblingSpecLocal(agg, sibs[a])) return false;
     }
 
-    plan_out.peeled_proj = peeled_proj; plan_out.comp_idx = comp_idx;
-    plan_out.comp_fields = std::move(comp_fields); plan_out.comp_filter = comp_filter;
-    plan_out.comp_via_proj = comp_via_proj; plan_out.sibling_specs = std::move(sibs);
+    plan_out.mode = CompositeCountDistinctMode::TwoStageRollup;
+    plan_out.peeled_proj = comp_via_proj ? peeled_proj : nullptr;
+    plan_out.comp_idx = comp_idx;
+    plan_out.comp_proj_slot = comp_proj_slot;
+    plan_out.skip_comp_proj_slot = skip_comp_proj_slot;
+    plan_out.comp_fields = std::move(comp_fields);
+    plan_out.comp_filter = nullptr;
+    plan_out.comp_via_proj = comp_via_proj;
+    plan_out.eval_struct_expr = false;
+    plan_out.requires_active_rows =
+        comp_via_proj ? requires_active_rows_peeled : requires_active_rows_direct;
+    plan_out.has_temporal_group_key = any_temporal_group_key;
+    plan_out.has_temporal_comp_field = any_temporal_comp_field;
+    plan_out.requires_key_normalization =
+        any_temporal_comp_field || any_unnormalized_temporal_group_key;
+    plan_out.agg_zero_on_empty = std::move(agg_zero_on_empty);
+    plan_out.sibling_specs = std::move(sibs);
     return true;
+}
+
+std::shared_ptr<PrebuiltCompositeCountDistinctPlan>
+BuildPrebuiltCompositeCountDistinctPlan(const ExecNode &node) {
+    if (node.kind != ExecNodeKind::AGGREGATE || node.has_grouping_sets ||
+        node.has_extended_aggs || node.is_two_stage_gpu_agg || node.expressions.empty()) {
+        return nullptr;
+    }
+    std::shared_ptr<CompositeCountDistinctPlan> direct(new CompositeCountDistinctPlan());
+    if (!TryMatchCompositeCountDistinctAggPlan(node, false, *direct)) {
+        return nullptr;
+    }
+    std::shared_ptr<CompositeCountDistinctPlan> precomp;
+    if (!direct->comp_via_proj ||
+        direct->mode == CompositeCountDistinctMode::NormalizedDenseIdSinglePass) {
+        precomp = direct;
+    } else {
+        precomp.reset(new CompositeCountDistinctPlan());
+        if (!TryMatchCompositeCountDistinctAggPlan(node, true, *precomp)) {
+            precomp.reset();
+        }
+    }
+    std::shared_ptr<PrebuiltCompositeCountDistinctPlan> bundle(
+        new PrebuiltCompositeCountDistinctPlan());
+    bundle->direct = std::move(direct);
+    if (precomp) bundle->precomputed = std::move(precomp);
+    const bool needs_ext_ordinary =
+        (!node.has_grouping_sets && NodeHasM4GeneralAggregates(node)) ||
+        node.has_extended_aggs || node.has_grouping_sets ||
+        NeedsCustomDistinctAggExec(node) ||
+        node.groups.size() > static_cast<size_t>(TENZZA_AGG_MAX_KEYS);
+    bundle->ordinary_dispatch =
+        needs_ext_ordinary ? AggDispatchKind::ExtendedOrGroupingSets
+                           : AggDispatchKind::StandardAgg;
+    return bundle;
+}
+
+std::shared_ptr<PrebuiltCompositeCountDistinctPlan>
+BuildMandatoryCompositeCountDistinctPlan(const ExecNode &node) {
+    if (node.kind != ExecNodeKind::AGGREGATE || node.has_grouping_sets ||
+        node.has_extended_aggs || node.is_two_stage_gpu_agg ||
+        node.expressions.empty() || NodeHasM4GeneralAggregates(node)) {
+        return nullptr;
+    }
+    auto bundle = BuildPrebuiltCompositeCountDistinctPlan(node);
+    if (!bundle || !bundle->direct) return nullptr;
+    return bundle->direct->requires_key_normalization ? bundle : nullptr;
+}
+
+bool IsForcedVariantCompatibleWithMandatoryComposite(
+    const ExecNode &node, const CompositeCountDistinctPlan &plan, ExecutionTier tier,
+    const std::string &forced_variant, std::string *ineligible_reason_out) {
+    if (forced_variant.empty()) return true;
+    auto reject = [&](const std::string &detail) -> bool {
+        if (ineligible_reason_out != nullptr) {
+            *ineligible_reason_out =
+                "INELIGIBLE_FORCED_VARIANT: '" + forced_variant + "' " + detail;
+        }
+        return false;
+    };
+    if (!plan.requires_key_normalization) {
+        return reject("cannot run optional composite distinct rewrite under forced variant");
+    }
+    const bool is_agg_variant = (forced_variant.compare(0u, 4u, "agg.") == 0);
+    const bool is_star_zeromat = (forced_variant == "join.partitioned_zeromat");
+    const bool is_short_key128 = (forced_variant == "str.short_key128");
+    if (!is_agg_variant && !is_star_zeromat && !is_short_key128) {
+        return true;
+    }
+    if (is_star_zeromat) {
+        return reject("is incompatible with mandatory temporal composite key normalization");
+    }
+    const bool is_tier1 = (tier == ExecutionTier::Tier1Base);
+    const size_t num_keys = node.groups.size();
+    if (is_short_key128) {
+        if (!is_tier1 && plan.mode == CompositeCountDistinctMode::NormalizedDenseIdSinglePass &&
+            !plan.has_temporal_group_key && num_keys == 1u && node.groups[0] &&
+            node.groups[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+            return true;
+        }
+        return reject("is incompatible with mandatory temporal composite key normalization");
+    }
+
+    if (plan.mode == CompositeCountDistinctMode::NormalizedDenseIdSinglePass) {
+        if (forced_variant == "agg.a4_global_hash") {
+            return (num_keys > 0u || is_tier1)
+                       ? true
+                       : reject("requires grouped aggregation under Tier2Spec");
+        }
+        if (forced_variant == "agg.a5_radix_partitioned" || forced_variant == "agg.l2_radix") {
+            return (num_keys > 0u) ? true : reject("requires grouped aggregation");
+        }
+        if (forced_variant == "agg.a1_smem_direct" || forced_variant == "agg.a2_smem_spill" ||
+            forced_variant == "agg.a6_sort_radix257" || forced_variant == "agg.a7_bloom_topk" ||
+            forced_variant == "agg.a8_unordered_limit") {
+            return (!is_tier1 && num_keys > 0u)
+                       ? true
+                       : reject("is incompatible with mandatory temporal composite key normalization");
+        }
+        if (forced_variant == "agg.a0_tree_rle") {
+            return (!is_tier1 && num_keys == 0u)
+                       ? true
+                       : reject("requires ungrouped aggregation under Tier2Spec");
+        }
+        return reject("is incompatible with mandatory temporal composite key normalization");
+    }
+    if (plan.mode == CompositeCountDistinctMode::TwoStageRollup) {
+        if (forced_variant == "agg.a4_global_hash") {
+            return (num_keys > 0u || is_tier1)
+                       ? true
+                       : reject("requires grouped aggregation under Tier2Spec");
+        }
+        if (forced_variant == "agg.a5_radix_partitioned" || forced_variant == "agg.l2_radix") {
+            return (num_keys > 0u) ? true : reject("requires grouped aggregation");
+        }
+        return reject("is incompatible with mandatory temporal composite key normalization");
+    }
+    if (plan.mode == CompositeCountDistinctMode::UngroupedSingleStage) {
+        if (forced_variant == "agg.a4_global_hash") {
+            return is_tier1 ? true : reject("requires grouped aggregation under Tier2Spec");
+        }
+        return reject("is incompatible with mandatory temporal composite key normalization");
+    }
+    return reject("is incompatible with mandatory temporal composite key normalization");
 }
 
 // ===========================================================================

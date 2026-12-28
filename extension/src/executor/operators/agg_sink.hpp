@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Scalar dictionary route execution changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Scalar dictionary and composite distinct route execution changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet Push-Based GPU Aggregate Sink (`GpuAggSink` / `GpuAggSinkOperator`) with Single
 // `switch (agg_dispatch)`, `IAqeAdaptable`, zero `Try*`, and zero static estimates (ZT-05).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO mutable statics;
@@ -55,6 +55,8 @@ namespace ast_analysis {
 struct LocalDictPreAggPlanAst;
 } // namespace ast_analysis
 
+struct CompositeCountDistinctPlan;
+
 namespace ops_detail {
 bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
 #ifdef TENZZA_PACKED_VARCHAR_130
@@ -68,7 +70,7 @@ DeviceTable ExecuteScalarDictPreAgg(ExecRuntimeState &state, const ExecNode &agg
 bool CountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out);
 bool ExecuteAggregateWithStrippedGroupKeys(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
-bool ExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node, const DeviceTable *precomputed_input_or_null, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
+DeviceTable ExecuteStampedCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node, const CompositeCountDistinctPlan &plan, const DeviceTable *precomputed_input_or_null);
 } // namespace ops_detail
 
 namespace agg_sink_detail {
@@ -398,7 +400,8 @@ private:
     DeviceTable RetEmptyResult(ops_detail::CapturedAggWorkTable *cap_out);
     DeviceTable ExecuteSingleShotCore(DeviceTable &&input, ops_detail::CapturedAggWorkTable *captured_work_out);
     DeviceTable ExecuteDirectByDispatch(uint32_t tried_mask, const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
-    DeviceTable ExecuteStandardAggDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
+    DeviceTable ExecuteStandardAggDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null, const CompositeCountDistinctPlan *single_pass_composite_opt = nullptr, bool direct_child_only = false);
+    DeviceTable ExecuteStampedCompositeCountDistinctDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
     DeviceTable ExecuteStampedScalarDictDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
     DeviceTable ExecuteLocalDictOrFallback(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
 

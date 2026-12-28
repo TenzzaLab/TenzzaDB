@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Prebound composite COUNT(DISTINCT) planning changes: MITNAR-1.0, TenzzaLab 2026.
 // Consolidated pure planner AST rewriters and plan-time expression validators:
 //   1. Functional-Dependency & Constant Group-Key Stripping (with ZoneMap interval proofs)
 //   2. Constant-String CASE Enum-Key & Compressed-Materialization CASE Rewriting
@@ -159,6 +160,7 @@ struct CompositeSiblingAggSpec {
     int32_t s2_op;
     bool has_value_child;
     bool cast_decimal_to_f64;
+    const Expression *value_expr;
     LogicalType s1_type;
     TenzzaDType s1_dtype;
     LogicalType s2_type;
@@ -166,25 +168,90 @@ struct CompositeSiblingAggSpec {
 
     CompositeSiblingAggSpec()
         : s1_op(TENZZA_AGG_OP_COUNT_STAR), s2_op(TENZZA_AGG_OP_SUM_I128),
-          has_value_child(false), cast_decimal_to_f64(false),
+          has_value_child(false), cast_decimal_to_f64(false), value_expr(nullptr),
           s1_type(LogicalType::BIGINT), s1_dtype(TENZZA_DTYPE_I64),
           s2_type(LogicalType::HUGEINT), s2_dtype(TENZZA_DTYPE_I128) {}
 };
 
+enum class CompositeCountDistinctMode : uint8_t {
+    UngroupedSingleStage = 0u,
+    PackedTwoFieldSinglePass = 1u,
+    TwoStageRollup = 2u,
+    NormalizedDenseIdSinglePass = 3u,
+};
+
 struct CompositeCountDistinctPlan {
+    CompositeCountDistinctMode mode;
     const ExecNode *peeled_proj;
     size_t comp_idx;
+    size_t comp_proj_slot;
+    bool skip_comp_proj_slot;
     std::vector<const Expression *> comp_fields;
+    std::vector<size_t> normalized_comp_indices;
     const Expression *comp_filter;
     bool comp_via_proj;
+    bool eval_struct_expr;
+    bool requires_active_rows;
+    bool has_temporal_group_key;
+    bool has_temporal_comp_field;
+    bool requires_key_normalization;
+    uint8_t pack_bits0;
+    uint8_t pack_bits1;
+    bool pack_with_null_bits;
+    std::vector<uint8_t> agg_zero_on_empty;
     std::vector<CompositeSiblingAggSpec> sibling_specs;
 
     CompositeCountDistinctPlan()
-        : peeled_proj(nullptr), comp_idx(0u), comp_filter(nullptr), comp_via_proj(false) {}
+        : mode(CompositeCountDistinctMode::UngroupedSingleStage),
+          peeled_proj(nullptr), comp_idx(0u), comp_proj_slot(0u),
+          skip_comp_proj_slot(false), comp_filter(nullptr), comp_via_proj(false),
+          eval_struct_expr(false), requires_active_rows(false),
+          has_temporal_group_key(false), has_temporal_comp_field(false),
+          requires_key_normalization(false), pack_bits0(0u), pack_bits1(0u),
+          pack_with_null_bits(true) {}
 };
+
+struct PrebuiltCompositeCountDistinctPlan {
+    std::shared_ptr<CompositeCountDistinctPlan> direct;
+    std::shared_ptr<CompositeCountDistinctPlan> precomputed;
+    // Explicitly pre-bound ordinary dispatch used when caller provides
+    // override_opts/capture or precomputed input without a precomputed composite form.
+    AggDispatchKind ordinary_dispatch;
+
+    PrebuiltCompositeCountDistinctPlan()
+        : ordinary_dispatch(AggDispatchKind::StandardAgg) {}
+};
+
+inline std::shared_ptr<const PrebuiltCompositeCountDistinctPlan>
+GetPrebuiltCompositeCountDistinctPlan(const PhysicalNodePlan &plan) {
+    return std::static_pointer_cast<const PrebuiltCompositeCountDistinctPlan>(
+        plan.prebuilt_composite_distinct_plan);
+}
+
+inline void SetPrebuiltCompositeCountDistinctPlan(
+    PhysicalNodePlan &plan, std::shared_ptr<PrebuiltCompositeCountDistinctPlan> payload) {
+    plan.prebuilt_composite_distinct_plan =
+        std::static_pointer_cast<const void>(std::move(payload));
+}
 
 bool TryMatchCompositeCountDistinctAggPlan(const ExecNode &node, bool has_precomputed_input,
                                            CompositeCountDistinctPlan &plan_out);
+
+std::shared_ptr<PrebuiltCompositeCountDistinctPlan>
+BuildPrebuiltCompositeCountDistinctPlan(const ExecNode &node);
+
+// Shape-only mandatory binding for aggregates requiring temporal physical key
+// normalization (e.g., temporal COUNT(DISTINCT tuple) fields or unnormalized
+// temporal group keys), active even when optional post-optimization is disabled.
+std::shared_ptr<PrebuiltCompositeCountDistinctPlan>
+BuildMandatoryCompositeCountDistinctPlan(const ExecNode &node);
+
+// Validates whether a non-empty `forced_variant` can honestly execute alongside a
+// mandatory temporal key-normalization composite plan under `tier`. Returns false
+// and fills `ineligible_reason_out` with `INELIGIBLE_FORCED_VARIANT: ...` otherwise.
+bool IsForcedVariantCompatibleWithMandatoryComposite(
+    const ExecNode &node, const CompositeCountDistinctPlan &plan, ExecutionTier tier,
+    const std::string &forced_variant, std::string *ineligible_reason_out = nullptr);
 
 // ---------------------------------------------------------------------------
 // 4. Plan-Time Expression Validators (STRFTIME, REGEXP, SPLIT_PART, INTERVAL)
