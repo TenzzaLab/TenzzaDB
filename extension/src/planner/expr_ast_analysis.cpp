@@ -16,7 +16,6 @@
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_compiler/condition_policy.hpp"
 #include "planner/fragment_expr_validation.hpp"
-#include "planner/subtree_multi_agg_internal.hpp"
 #include "storage/gpu_column_store_loader.hpp"
 #include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
@@ -2255,11 +2254,26 @@ bool TryMapStarJoinStage(const ExecNode &node, TenzzaJoinKind &out_kind, bool &o
     return true;
 }
 bool IsEligibleStarEquiJoin(const ExecNode &node) { TenzzaJoinKind jk = TENZZA_JOIN_INNER; bool f = false, b = false; return TryMapStarJoinStage(node, jk, f, b); }
+bool IsLosslessWideningIntCastLocal(LogicalTypeId src, LogicalTypeId dst) {
+    auto sr = [](LogicalTypeId t) -> int {
+        return t == LogicalTypeId::TINYINT ? 1 : t == LogicalTypeId::SMALLINT ? 2 :
+               t == LogicalTypeId::INTEGER ? 3 : t == LogicalTypeId::BIGINT ? 4 :
+               t == LogicalTypeId::HUGEINT ? 5 : 0;
+    };
+    auto ur = [](LogicalTypeId t) -> int {
+        return t == LogicalTypeId::UTINYINT ? 1 : t == LogicalTypeId::USMALLINT ? 2 :
+               t == LogicalTypeId::UINTEGER ? 3 : t == LogicalTypeId::UBIGINT ? 4 :
+               t == LogicalTypeId::UHUGEINT ? 5 : 0;
+    };
+    const int s = sr(src), u = ur(src);
+    if (src == dst) return (s >= 1 && s <= 4) || (u >= 1 && u <= 3);
+    return s > 0 ? (sr(dst) >= s) : (u >= 1 && u <= 3 && (ur(dst) >= u || sr(dst) > u));
+}
 const BoundColumnRefExpression *StarKeyInput(const Expression &key, bool allow_w) {
     const Expression *src = &key;
     if (allow_w && key.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
         const auto &cast = key.Cast<BoundCastExpression>(); const LogicalTypeId dst = key.return_type.id();
-        if (cast.try_cast || !cast.child || dst == LogicalTypeId::HUGEINT || dst == LogicalTypeId::UHUGEINT || !subtree_multi_agg_detail::IsLosslessWideningIntCast(cast.child->return_type.id(), dst)) return nullptr;
+        if (cast.try_cast || !cast.child || dst == LogicalTypeId::HUGEINT || dst == LogicalTypeId::UHUGEINT || !IsLosslessWideningIntCastLocal(cast.child->return_type.id(), dst)) return nullptr;
         src = cast.child.get();
     }
     if (src->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return nullptr;

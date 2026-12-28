@@ -637,55 +637,8 @@ void WalkMixedModeBottomUp(ClientContext &context, unique_ptr<LogicalOperator> &
         return;
     }
 
-    // 0. Fast-path resident GPU fixed multi-agg / Top-N leaf subtree replacement
-    //    (supersedes legacy LogicalGpuFragment without ever opening libtenzza_engine.so).
-    //    Bypassed under AC-M4.5 Tier1Base execution tier.
-    if (options.allow_leaf_source && FragmentPushdown::IsSubtreePushdownEnabled() &&
-        ResolveTenzzaExecutionTier(context) == ExecutionTier::Tier2Spec) {
-        shared_ptr<const FragmentSubtreeMultiAggSpec> multi_agg_spec;
-        vector<ColumnBinding> out_bindings;
-        vector<LogicalType> out_types;
-        idx_t out_est = 0;
-        if (TryMatchLeafSubtreeMultiAgg(context, *node, multi_agg_spec, out_bindings, out_types,
-                                        out_est)) {
-            TenzzaSupportDecision graph_decision;
-            unique_ptr<FragmentNode> ir_root =
-                FragmentPushdown::BuildFragmentGraph(*node, graph_decision);
-            shared_ptr<FragmentPlan> frag_plan(new FragmentPlan());
-            frag_plan->ownership_mode = FragmentOwnershipMode::LEAF_SOURCE;
-            frag_plan->backend = FragmentExecutionBackend::FAST_GPU_NATIVE;
-            frag_plan->operator_family = "subtree_grouped_fixed_multi_agg";
-            frag_plan->selected_variant =
-                KernelRegistry::Instance().DefaultVariantForLegacyFamily(
-                    "subtree_grouped_fixed_multi_agg");
-            if (frag_plan->selected_variant.empty()) {
-                frag_plan->selected_variant = "agg.a4_global_hash";
-            }
-            frag_plan->root = std::move(ir_root);
-            frag_plan->output_types = out_types;
-            frag_plan->support_code = TenzzaSupportCode::SUPPORTED;
-            frag_plan->support_message = "resident GPU leaf multi-agg subtree pushdown";
-            frag_plan->native_physical_children = 0;
-            frag_plan->is_multi_stage = false;
-            frag_plan->subtree_multi_agg_spec = std::move(multi_agg_spec);
-            frag_plan->gpu_device_id = options.gpu_device_id;
-
-            node = make_uniq<LogicalGpuFragment>(
-                std::move(out_bindings), std::move(out_types), out_est, frag_plan,
-                shared_ptr<FragmentLeafSourceSpec>(), hook_state);
-            result.leaf_sources_pushed++;
-            result.pushed_fragments.push_back(frag_plan);
-            return;
-        }
-    }
-
     if (options.prefer_resident_multi_agg_only) {
-        // Recurse into children to find resident GPU multi-agg / Top-N leaf subtrees
-        // (e.g. AGGREGATE beneath HAVING / TOP_N / WINDOW / CTE / JOIN) without wrapping
-        // unmatched linear chains in host CPU FragmentLeafSourceSpec.
-        for (size_t i = 0; i < node->children.size(); ++i) {
-            WalkMixedModeBottomUp(context, node->children[i], options, hook_state, result);
-        }
+        // Do not wrap unmatched linear chains in host CPU FragmentLeafSourceSpec.
         return;
     }
 

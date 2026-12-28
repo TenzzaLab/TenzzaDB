@@ -2030,14 +2030,6 @@ inline ExprGpuCapability ClassifyExprGpuCapability(
 // Plan-time admission & matcher declarations (canonical duckdb::tenzza API)
 // ============================================================================
 
-// Inspects `op` to determine if it is an eligible read-only leaf multi-agg or Top-N subtree
-// meeting the configured row-count threshold (`TENZZA_GPU_SUBTREE_MIN_ROWS`).
-bool TryMatchLeafSubtreeMultiAgg(ClientContext &context, LogicalOperator &op,
-                                 shared_ptr<const FragmentSubtreeMultiAggSpec> &spec_out,
-                                 vector<ColumnBinding> &bindings_out,
-                                 vector<LogicalType> &types_out,
-                                 idx_t &estimated_rows_out);
-
 // Plan-time helper: returns true iff `expr` matches DuckDB 1.3.0's SQL macro expansion for
 // `split_part(src, delim, idx)`:
 //   COALESCE(array_extract/list_extract(string_split/str_split/string_to_array/split(src, delim), idx), '')
