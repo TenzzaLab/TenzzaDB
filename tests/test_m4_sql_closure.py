@@ -23,6 +23,7 @@ Covers all M4 SQL features:
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 from pathlib import Path
@@ -55,6 +56,13 @@ def _cell_equal(a: Any, b: Any, rel_tol: float = 1e-6, abs_tol: float = 1e-6) ->
         return a is None and b is None
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, datetime.time) or isinstance(b, datetime.time):
+        return (
+            isinstance(a, datetime.time)
+            and isinstance(b, datetime.time)
+            and a.isoformat() == b.isoformat()
+            and a.utcoffset() == b.utcoffset()
+        )
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_cell_equal(x, y, rel_tol, abs_tol) for x, y in zip(a, b))
     if isinstance(a, int) and isinstance(b, int):
@@ -528,8 +536,7 @@ def test_m4_reviewer_audit_regressions() -> None:
         ):
             assert gpu.execute(sql).fetchall() == oracle.execute(sql).fetchall(), f"P0-2/3 mismatch: {sql}"
 
-        # P0-4: QUANTILE_CONT on FLOAT/DECIMAL/DATE are now natively supported on GPU (exact parity);
-        # genuinely unsupported TIMETZ multi-point QUANTILE_CONT still fails closed cleanly (NEVER invalidates DB!).
+        # P0-4: QUANTILE_CONT on FLOAT/DECIMAL/DATE/TIMETZ are natively supported on GPU (exact parity).
         setup_q = (
             "CREATE TABLE q_reg AS SELECT (i % 2) AS g, i * 20 AS vi, "
             "CAST(i AS FLOAT) AS vf, CAST(i * 1.25 AS DECIMAL(10, 2)) AS vd, "
@@ -544,9 +551,30 @@ def test_m4_reviewer_audit_regressions() -> None:
             "SELECT g, QUANTILE_CONT(vdt, [0.25, 0.75]) FROM q_reg GROUP BY g ORDER BY g",
         ):
             assert gpu.execute(ok_q).fetchall() == oracle.execute(ok_q).fetchall(), f"P0-4 parity mismatch: {ok_q}"
-        with pytest.raises(duckdb.NotImplementedException):
-            gpu.execute("SELECT g, QUANTILE_CONT(vttz, [0.25, 0.75]) FROM q_reg GROUP BY g").fetchall()
-        # Verify DB is completely healthy after fail-closed rejections!
+        q_timetz_sql = "SELECT g, QUANTILE_CONT(vttz, [0.25, 0.75]) FROM q_reg GROUP BY g ORDER BY g"
+        st_ttz = _assert_parity(
+            gpu,
+            oracle,
+            q_timetz_sql,
+            label="p0_4_timetz_multi_quantile_cont",
+        )
+        assert int(st_ttz["cpu_fallback_executions"]) == 0, f"P0-4 TIMETZ fallback={st_ttz}"
+        setup_q_ttz_mix = (
+            "CREATE TABLE q_ttz_mix(g INT, vttz TIMETZ); INSERT INTO q_ttz_mix VALUES "
+            "(0, TIMETZ '01:02:03.123456+03:00'), (0, TIMETZ '04:05:06.654320-03:00'), "
+            "(0, TIMETZ '09:10:11.250000+08:00'), (0, TIMETZ '14:15:16.875124-11:00'), (0, NULL), "
+            "(1, TIMETZ '05:00:00.250000-03:00'), (1, TIMETZ '10:00:00.750000+08:00'), (1, NULL), (2, NULL)"
+        )
+        oracle.execute(setup_q_ttz_mix)
+        gpu.execute(setup_q_ttz_mix)
+        st_ttz_mix = _assert_parity(
+            gpu,
+            oracle,
+            "SELECT g, QUANTILE_CONT(vttz, [0.25, 0.5, 0.75]) FROM q_ttz_mix GROUP BY g ORDER BY g",
+            label="p0_4_timetz_mixed_offsets_multi_quantile_cont",
+        )
+        assert int(st_ttz_mix["cpu_fallback_executions"]) == 0, f"P0-4 TIMETZ mixed fallback={st_ttz_mix}"
+        # Verify DB is completely healthy after grouped multi-point QUANTILE_CONT checks!
         assert gpu.execute("SELECT COUNT(*) FROM q_reg").fetchall() == [(20,)]
 
         # P0-5: QUANTILE_DISC FMA-free exact parity (n=10, q=0.9)
