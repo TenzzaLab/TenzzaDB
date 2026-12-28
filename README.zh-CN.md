@@ -6,11 +6,9 @@
   <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="520">
 </picture>
 
-## 一行 Python，DuckDB 提速 10 倍。
+## 一行 Python，DuckDB 提速 10 倍以上。
 
 **Mac、NVIDIA、AMD 通吃的 DuckDB GPU 加速。**
-
-比 DuckDB 快 15 倍 · 比 ClickHouse 快 24 倍 · 结果分毫不差 <sup>[性能数据](#性能)</sup>
 
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
@@ -18,25 +16,33 @@
 [![GPUs](https://img.shields.io/badge/GPU-Apple%20Silicon%20%7C%20NVIDIA%20%7C%20AMD-10b981.svg)](#支持平台)
 [![License](https://img.shields.io/badge/license-MITNAR--1.0-0ea5e9.svg)](LICENSE)
 
-[官网](https://tenzzalab.github.io/tenzzadb-website/) · [文档](docs/README.md) · [性能测试](docs/benchmarks.md) · [常见问题](#常见问题) · [English](README.md)
+[官网](https://tenzzalab.github.io/tenzzadb-website/) · [文档](docs/README.md) · [性能](#性能) · [常见问题](#常见问题) · [English](README.md)
 
 <sub>本文是英文版 [README.md](README.md) 的中文翻译，内容以英文版为准。</sub>
 
 </div>
 
-TenzzaDB 用你手头现成的 GPU 跑 DuckDB SQL：Mac 里的 **Apple Silicon** GPU，或者 **NVIDIA**、**AMD** 显卡都行。它就运行在你正在用的 DuckDB 进程里。不换数据库、不改 SQL、不搬数据，调用 `tenzza.enable()` 就行。GPU 跑不了的部分自动交回原版 DuckDB，答案永远不会变。
+TenzzaDB 把你手头现成的 GPU 变成 DuckDB 加速器。SQL、数据文件、工具链全都不用换，加一行 Python，分析查询就能快 10 倍以上，结果完全一致。
 
 ```python
 import duckdb
 import tenzza
 
-tenzza.enable()  # 此后所有 duckdb.connect() 都在 GPU 上运行
+tenzza.enable()  # 就这一行：此后所有 duckdb.connect() 都跑在 GPU 上
 
 con = duckdb.connect("analytics.duckdb", read_only=True)
 con.sql("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id").show()
 ```
 
-在 1 亿行的 ClickBench 上，**单张 GPU 只需 0.196 秒就能跑完全部 43 条查询：比 192 vCPU 服务器上的 DuckDB 快 15 倍、比 ClickHouse 快 7.9 倍，也比公开榜单上最快的成绩快 2.6 倍。**
+## 为什么选择 TenzzaDB
+
+- **快 10 倍以上，一行不用改。** 同样的 SQL、同样的 `duckdb` API、同样的 DuckDB 和 Parquet 文件，Arrow、Polars、pandas 照常使用。你只加一行，DuckDB 就有了 GPU。
+- **你有什么 GPU 就用什么 GPU。** Apple Silicon Mac、NVIDIA、AMD，同一份代码全支持。Mac 上 CPU 和 GPU 共享内存，你的笔记本就是一台零拷贝的 GPU 数据库。
+- **答案和 DuckDB 一模一样。** 每个结果都与 DuckDB 一致，每个算子都逐行验证过。查询绝不会因为 GPU 而失败：GPU 没覆盖到的部分直接由 DuckDB 执行。
+- **不只比 DuckDB 快，还比 ClickHouse 快。** 同一台机器上，无论 ClickBench 还是从没见过的大模型生成查询，都比 ClickHouse 更快。
+- **直接在压缩数据上计算。** 列在显存里保持压缩，原地完成过滤、连接和聚合，装得下更多数据，搬运的数据少得多。
+- **轻量。** 只有一个原生库，不依赖 PyTorch、RAPIDS 或 JVM。不用起服务，不用管集群。
+- **为 AI Agent 打造。** Agent 回答一个问题往往要连发几十条 DuckDB 查询。TenzzaDB 让每一轮都更快，循环一直跑下去。
 
 <div align="center">
 <picture>
@@ -44,18 +50,8 @@ con.sql("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id"
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/clickbench-hot-comparison-light.svg">
   <img alt="ClickBench 1 亿行热跑：单卡 TenzzaDB 与公开榜单上最快的系统对比" src="docs/assets/clickbench-hot-comparison-light.svg" width="860">
 </picture>
-<br><sub>ClickBench，1 亿行，43 条查询，未调优。TenzzaDB 的成绩来自单张 GPU；其他系统为 ClickBench 公开榜单上各自最快的成绩，硬件见图中标注。方法与原始结果见 <a href="docs/benchmarks.md">docs/benchmarks.md</a>。</sub>
+<br><sub>ClickBench，1 亿行，热跑：单张 GPU 对比公开榜单上最快的系统。<a href="#性能">完整结果</a></sub>
 </div>
-
-## 亮点
-
-- **DuckDB 快 10 倍，还是那个 DuckDB。** `tenzza.enable()` 挂接 `duckdb.connect()`，返回的就是普通的 `duckdb.DuckDBPyConnection`。SQL、Arrow、Polars、pandas、ADBC 代码一行不用改。
-- **你的 Mac 现在就是 GPU 数据库。** Apple Silicon 的 CPU 和 GPU 共享内存，TenzzaDB 直接用 Mac 的 GPU 跑查询，零拷贝。同一份代码在 NVIDIA、AMD 服务器上照样跑。
-- **结果分毫不差，有测试兜底。** 每个 GPU 算子都与 DuckDB 1.3.0 逐行比对，NULL、NaN、并列排序和溢出也不例外。不支持的部分自动回到 DuckDB。
-- **陌生查询一样快。** 在 30 条大模型生成的陌生查询上，TenzzaDB 在同一台机器上有 28 条快于 ClickHouse，几何平均快 3.0 倍。
-- **直接在压缩数据上计算。** 位压缩、RLE、字典、FSST 编码的列原样传到 GPU，不解压就过滤、连接和聚合，同样的显存装下更多数据。
-- **一个小小的原生库。** `libtenzza_engine.so`（macOS 上是 `.dylib`）由同一份代码构建 Metal、CUDA、ROCm 三个后端，不依赖 PyTorch、RAPIDS 或 JVM。
-- **为 AI Agent 打造。** 编码和数据分析 Agent 整天在写 DuckDB SQL。加一行就让每一轮探索都更快；有自动回退兜底，奇怪的查询也不会让循环中断。
 
 ## 安装
 
