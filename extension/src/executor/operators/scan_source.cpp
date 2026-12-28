@@ -477,17 +477,60 @@ public:
         return ScanStorePinStatus::Pinned;
     }
 
+    bool PinStoreRefColumn(const StoreScanSource &src, const DeviceColumn &col) {
+        if (!col.IsStoreRef()) return true;
+        if (col.ref_table_hash != src.table_hash || col.ref_table_rows != src.total_rows ||
+            col.row_count != src.total_rows) {
+            return false;
+        }
+        return Pin(src, col.ref_col_idx, col.dtype == TENZZA_DTYPE_VARCHAR) ==
+               ScanStorePinStatus::Pinned;
+    }
+
     bool PinTableRefs(const StoreScanSource &src, const DeviceTable &tbl) {
         for (size_t c = 0u; c < tbl.columns.size(); ++c) {
-            const DeviceColumn &col = tbl.columns[c];
-            if (!col.IsStoreRef()) continue;
-            if (col.ref_table_hash != src.table_hash) return false;
-            if (Pin(src, col.ref_col_idx, col.dtype == TENZZA_DTYPE_VARCHAR) !=
-                ScanStorePinStatus::Pinned) {
+            if (!PinStoreRefColumn(src, tbl.columns[c])) {
                 return false;
             }
         }
         return true;
+    }
+
+    bool PinLoadedRef(const StoreScanSource &src, const DeviceColumn &col,
+                      const StoreColSpec &sp) {
+        if (col.row_count != src.total_rows || col.dtype != sp.dtype ||
+            (col.dtype == TENZZA_DTYPE_VARCHAR) != sp.is_varchar) {
+            return false;
+        }
+        if (!col.IsStoreRef()) {
+            if (!col.IsFlat()) return false;
+            if (src.total_rows > 0ULL) {
+                if (col.dtype == TENZZA_DTYPE_VARCHAR) {
+                    const uint64_t off_bytes = SaturatingMulU64(
+                        SaturatingAddU64(src.total_rows, 1ULL), sizeof(uint32_t));
+                    if (col.offsets.Empty() || col.offsets.SizeBytes() < off_bytes ||
+                        (col.byte_count > 0ULL &&
+                         (col.data.Empty() || col.data.SizeBytes() < col.byte_count))) {
+                        return false;
+                    }
+                } else {
+                    const uint64_t elem_bytes = DTypeElementBytes(col.dtype);
+                    if (col.data.Empty() || elem_bytes == 0ULL ||
+                        col.data.SizeBytes() < SaturatingMulU64(src.total_rows, elem_bytes)) {
+                        return false;
+                    }
+                }
+                if (col.has_nulls &&
+                    (col.valid_bits.Empty() ||
+                     col.valid_bits.SizeBytes() <
+                         SaturatingMulU64(BitmaskWordCount(src.total_rows), sizeof(uint64_t)))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (col.ref_col_idx != sp.cidx) return false;
+        return PinStoreRefColumn(src, col);
     }
 
     void ReleaseOwnedPins() {
@@ -2137,9 +2180,9 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
                         "ensure_filtered_scan_base_col_refs_failed", false);
         }
         for (size_t i = 0u; i < all_specs.size(); ++i) {
-            if (rrefs.find(all_specs[i].cidx) == rrefs.end() ||
-                active_pin.Pin(src, all_specs[i].cidx, all_specs[i].is_varchar) !=
-                    ScanStorePinStatus::Pinned) {
+            auto rit = rrefs.find(all_specs[i].cidx);
+            if (rit == rrefs.end() ||
+                !active_pin.PinLoadedRef(src, rit->second, all_specs[i])) {
                 return fail(AqeScanDeclineReason::LiveStoreRejectedBeforeRows,
                             "pin_loaded_filtered_scan_cols_failed", false);
             }
@@ -2171,8 +2214,13 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
     if (has_filters) {
         for (size_t i = 0u; i < fos.size(); ++i) {
             if (fos[i].is_row_id) continue;
-            if (rrefs.find(fos[i].cidx) != rrefs.end() &&
-                active_pin.Pin(src, fos[i].cidx, fos[i].is_varchar) != ScanStorePinStatus::Pinned) {
+            auto rit = rrefs.find(fos[i].cidx);
+            if (whole_filtered_mode && rit == rrefs.end()) {
+                return fail(AqeScanDeclineReason::FailedAfterScanStarted,
+                            "post_filter_pin_output_col_failed", true);
+            }
+            if (rit != rrefs.end() &&
+                !active_pin.PinLoadedRef(src, rit->second, fos[i])) {
                 return fail(AqeScanDeclineReason::FailedAfterScanStarted,
                             "post_filter_pin_output_col_failed", true);
             }
