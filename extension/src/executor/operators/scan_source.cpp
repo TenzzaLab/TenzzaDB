@@ -33,7 +33,9 @@
 #include "executor/ops_pruner_helpers.hpp"
 #include "executor/ops_scan_limit.hpp"
 #include "executor/ops_window_ext.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -509,7 +511,7 @@ DeviceTable ExecuteScanLeafViaSource(ExecRuntimeState &state, const ExecNode &no
     if (node.kind == ExecNodeKind::SEQ_SCAN) {
         if (!node.table_function.function) throw NotImplementedException("TableFunction without scan function is unsupported");
         DeviceTable fo;
-        if (state.use_morsel_pipeline && ExecuteMorselScanFilterProjPipeline(state, node, fo)) return fo;
+        if (state.use_morsel_pipeline && ExecuteMorselScanFilterProjPipeline(state, node, fo, &plan)) return fo;
 #ifdef TENZZA_PACKED_VARCHAR_130
         if (allow_direct_resident && !state.use_morsel_pipeline &&
             scan_source_detail::ExecuteStoreScanOrFilterCore(state, node, nullptr, fo, true, &plan)) return fo;
@@ -532,7 +534,7 @@ DeviceTable ExecuteFusedFilterDispatch(ExecRuntimeState &state, const ExecNode &
                                        const PhysicalNodePlan &plan, const PipelineNodeExecCallback *child_cb) {
     CheckQueryCancelled(state.exec_ctx.client);
     DeviceTable out;
-    if (state.use_morsel_pipeline && ExecuteMorselScanFilterProjPipeline(state, node, out)) return out;
+    if (state.use_morsel_pipeline && ExecuteMorselScanFilterProjPipeline(state, node, out, &plan)) return out;
     const bool child_dag_cached =
         (node.children.size() == 1u && node.children[0] && state.dag_cte_cache != nullptr &&
          state.dag_cte_cache->FindBinding(*node.children[0]) != nullptr);
@@ -576,7 +578,7 @@ DeviceTable ExecuteFusedProjectionDispatch(ExecRuntimeState &state, const ExecNo
                                            const PhysicalNodePlan &plan, const PipelineNodeExecCallback *child_cb) {
     CheckQueryCancelled(state.exec_ctx.client);
     DeviceTable out;
-    if (state.use_morsel_pipeline && ExecuteMorselScanFilterProjPipeline(state, node, out)) return out;
+    if (state.use_morsel_pipeline && ExecuteMorselScanFilterProjPipeline(state, node, out, &plan)) return out;
     if (node.is_scalar_subquery_error_guard && ExecuteScalarSubqueryErrorGuardProjection(state, node, out)) return out;
 #ifdef TENZZA_PACKED_VARCHAR_130
     const bool child_dag_cached =
@@ -618,8 +620,12 @@ DeviceTable ExecuteFusedProjectionDispatch(ExecRuntimeState &state, const ExecNo
 // GpuScanSourceDesc & 3-Facet GpuScanSource Implementation
 // ============================================================================
 
-GpuScanSourceDesc BuildGpuScanSourceDesc(ExecRuntimeState &state, const ExecNode &sn, const PhysicalNodePlan *plan_opt) {
+GpuScanSourceDesc BuildGpuScanSourceDesc(ExecRuntimeState &state, const ExecNode &sn,
+                                         const PhysicalNodePlan *plan_opt,
+                                         const AqeScanModeDecision *preselected_mode_opt,
+                                         AqeScanModeDecision *resolved_mode_out) {
     GpuScanSourceDesc d;
+    if (resolved_mode_out != nullptr) *resolved_mode_out = AqeScanModeDecision();
     const PhysicalNodePlan *ep = plan_opt ? plan_opt : &sn.phys_plan;
     d.allow_sip_bloom = !IsScanTier1Base(state, ep) && (!ep || ep->use_sip_bloom);
     d.pushed_filter_count = static_cast<uint32_t>(sn.expressions.size() + (sn.table_filters ? sn.table_filters->filters.size() : 0u));
@@ -633,20 +639,26 @@ GpuScanSourceDesc BuildGpuScanSourceDesc(ExecRuntimeState &state, const ExecNode
     case ExecNodeKind::SEQ_SCAN: break;
     default: d.source_kind = GpuScanSourceKind::DUCKDB_MVCC_STREAM; return d;
     }
-    bool is_res = false; uint64_t rrows = 0ULL;
+    bool is_res = false;
 #ifdef TENZZA_PACKED_VARCHAR_130
     StoreScanSource ssrc;
-    if (scan_source_detail::ResolveStoreScanSourceCore(state, sn, ssrc)) { d.mvcc_status = TableMvccCacheStatus::CLEAN_COMMITTED; d.committed_epoch = ssrc.table_hash; is_res = true; rrows = ssrc.total_rows; }
+    if (scan_source_detail::ResolveStoreScanSourceCore(state, sn, ssrc)) { d.mvcc_status = TableMvccCacheStatus::CLEAN_COMMITTED; d.committed_epoch = ssrc.table_hash; is_res = true; }
 #endif
     d.source_kind = is_res ? GpuScanSourceKind::RESIDENT_STORE : GpuScanSourceKind::DUCKDB_MVCC_STREAM;
-    if (is_res && !state.use_morsel_pipeline && !scan_source_detail::ReadConfiguredMorselRows(state.exec_ctx.client) &&
-        !HasExplicitTightVramBudget(GetPrimitivesApi(), static_cast<DeviceId>(state.device_id)) &&
-        QueryLiveArbitratorHeadroomBytes(state.device_id) != 0ULL) {
-        d.morsel_mode = MorselMode::WholeResident; d.initial_morsel_rows = rrows; d.num_streams = 2u; return d;
-    }
-    MorselMode mode = MorselMode::WholeResident; uint64_t mrows = 0ULL; uint32_t ns = 2u;
-    if (scan_source_detail::ResolveUnifiedMorselPlan(state, sn, mode, mrows, ns)) { d.morsel_mode = mode; d.initial_morsel_rows = mrows; }
-    d.num_streams = ns; return d;
+    const AqeScanModeDecision dec =
+        (preselected_mode_opt != nullptr)
+            ? *preselected_mode_opt
+            : scan_source_detail::SelectScanMorselMode(state, sn, ep, false);
+    if (resolved_mode_out != nullptr) *resolved_mode_out = dec;
+    d.aqe_planned_choice = dec.mode;
+    d.morsel_mode = (dec.mode == AqeScanMorselChoice::StreamingRowGroup)
+                        ? MorselMode::StreamingRowGroup
+                        : MorselMode::WholeResident;
+    d.switched_from_streaming =
+        dec.aqe_switched_to_resident_passthrough || dec.aqe_switched_to_compressed_cold_load;
+    d.initial_morsel_rows = dec.morsel_rows;
+    d.num_streams = dec.num_streams;
+    return d;
 }
 
 ScanOperatorDescriptor GpuScanSource::Describe(const ExecNode &node) {
@@ -704,11 +716,25 @@ DeviceTable GpuScanSource::ExecuteDispatch(ExecRuntimeState &state, const ExecNo
     throw InternalException(std::string(OwnerTag(OwnerComponent::ExecutorExec)) + " unreachable ScanDispatchKind in GpuScanSource::ExecuteDispatch");
 }
 
-GpuScanSource::GpuScanSource(ExecRuntimeState &state, const ExecNode &sn, const ExecNode *sf, const PhysicalNodePlan *po, bool alvm)
+GpuScanSource::GpuScanSource(ExecRuntimeState &state, const ExecNode &sn, const ExecNode *sf,
+                             const PhysicalNodePlan *po, bool alvm,
+                             const AqeScanModeDecision *preselected_mode_opt)
     : state_(state), node_(sn), stacked_filter_opt_(sf), phys_plan_(po ? *po : sn.phys_plan),
-      allow_lazy_varchar_mask_(alvm), desc_(BuildGpuScanSourceDesc(state, sn, &phys_plan_)),
+      allow_lazy_varchar_mask_(alvm), has_pending_aqe_trigger_(false),
       next_morsel_id_(0ULL), emitted_rows_(0ULL), initialized_(false), eof_(false),
-      mvcc_pushdown_proj_(sn.table_function.projection_pushdown), has_cached_whole_table_(false), cached_slice_offset_(0ULL) {}
+      mvcc_pushdown_proj_(sn.table_function.projection_pushdown), has_cached_whole_table_(false),
+      cached_slice_offset_(0ULL) {
+    AqeScanModeDecision resolved_dec;
+    desc_ = BuildGpuScanSourceDesc(state, sn, &phys_plan_, preselected_mode_opt, &resolved_dec);
+    if (resolved_dec.has_trigger) {
+        if (resolved_dec.mode == AqeScanMorselChoice::StreamingRowGroup) {
+            AqeRuntimeDriver::RecordScanTrigger(resolved_dec.trigger, state_.profiler, state_.aqe_driver);
+        } else {
+            has_pending_aqe_trigger_ = true;
+            pending_aqe_trigger_ = resolved_dec.trigger;
+        }
+    }
+}
 GpuScanSource::~GpuScanSource() {}
 
 void GpuScanSource::InitDuckDbMvccStream() {
@@ -766,8 +792,15 @@ bool GpuScanSource::NextDuckDbMvccMorsel(DeviceId dev_id, uint64_t target_rows, 
     tout = std::move(tbl); return true;
 }
 
-bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool &is_res) {
-    is_res = false; const int32_t dev = static_cast<int32_t>(dev_id);
+bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool &is_res,
+                                        AqeScanDeclineReason &decline_reason_out,
+                                        std::string &decline_detail_out,
+                                        bool &scan_work_started_out) {
+    is_res = false;
+    decline_reason_out = AqeScanDeclineReason::None;
+    decline_detail_out.clear();
+    scan_work_started_out = false;
+    const int32_t dev = static_cast<int32_t>(dev_id);
     switch (desc_.source_kind) {
     case GpuScanSourceKind::EMPTY_RESULT: tout = MakeEmptyNodeTable(node_, dev); is_res = true; return true;
     case GpuScanSourceKind::DUMMY_SCAN: {
@@ -817,15 +850,33 @@ bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool
     }
     case GpuScanSourceKind::RESIDENT_STORE: {
 #ifdef TENZZA_PACKED_VARCHAR_130
+        bool is_duck_non_tzdb = false;
         {
             ScopedActivePlanGuard rg(state_, stacked_filter_opt_ ? &stacked_filter_opt_->phys_plan : &phys_plan_);
-            if (scan_source_detail::ExecuteStoreScanOrFilterCore(state_, node_, stacked_filter_opt_, tout, allow_lazy_varchar_mask_, &phys_plan_)) { is_res = true; return true; }
+            if (scan_source_detail::ExecuteStoreScanOrFilterCore(
+                    state_, node_, stacked_filter_opt_, tout, allow_lazy_varchar_mask_, &phys_plan_,
+                    &decline_reason_out, &decline_detail_out, &scan_work_started_out,
+                    &is_duck_non_tzdb)) {
+                if (has_pending_aqe_trigger_) {
+                    AqeRuntimeDriver::RecordScanTrigger(pending_aqe_trigger_, state_.profiler, state_.aqe_driver);
+                    has_pending_aqe_trigger_ = false;
+                }
+                is_res = true;
+                return true;
+            }
         }
-        StoreScanSource fb;
-        if (!stacked_filter_opt_ && scan_source_detail::ResolveStoreScanSourceCore(state_, node_, fb) && fb.dt && !fb.tz)
-            for (size_t ci = 0u; ci < node_.column_ids.size(); ++ci) if (!node_.column_ids[ci].IsVirtualColumn()) { AddStorageRgScanFallback(1); break; }
+        if (!stacked_filter_opt_ && is_duck_non_tzdb) {
+            for (size_t ci = 0u; ci < node_.column_ids.size(); ++ci) {
+                if (!node_.column_ids[ci].IsVirtualColumn()) { AddStorageRgScanFallback(1); break; }
+            }
+        }
+#else
+        decline_reason_out = AqeScanDeclineReason::StaticPlanViolation;
+        decline_detail_out = "resident_store_disabled_at_compile_time";
 #endif
-        desc_.source_kind = GpuScanSourceKind::DUCKDB_MVCC_STREAM; return false;
+        has_pending_aqe_trigger_ = false;
+        desc_.source_kind = GpuScanSourceKind::DUCKDB_MVCC_STREAM;
+        return false;
     }
     default: return false;
     }
@@ -837,7 +888,10 @@ bool GpuScanSource::NextDeviceTableMorsel(DeviceId dev_id, TenzzaStream, uint32_
         const uint64_t rem = (cached_slice_offset_ < cached_whole_table_.row_count) ? (cached_whole_table_.row_count - cached_slice_offset_) : 0ULL;
         if (!rem) { cached_whole_table_ = DeviceTable(); has_cached_whole_table_ = false; eof_ = true; return false; }
         const uint64_t step = target_rows ? std::min<uint64_t>(rem, target_rows) : rem;
-        tout = SliceTable(cached_whole_table_, cached_slice_offset_, step, static_cast<int32_t>(dev_id));
+        {
+            ops_detail::ScopedStoreRefPinGuard slice_pin(cached_whole_table_, nullptr);
+            tout = SliceTable(cached_whole_table_, cached_slice_offset_, step, static_cast<int32_t>(dev_id));
+        }
         cached_slice_offset_ += step; emitted_rows_ += tout.row_count; ++next_morsel_id_;
         if (cached_slice_offset_ >= cached_whole_table_.row_count) { cached_whole_table_ = DeviceTable(); has_cached_whole_table_ = false; eof_ = true; }
         return true;
@@ -845,19 +899,55 @@ bool GpuScanSource::NextDeviceTableMorsel(DeviceId dev_id, TenzzaStream, uint32_
     const bool ftz = (desc_.source_kind == GpuScanSourceKind::RESIDENT_STORE && IsZeroRowTzdbCompanionShell(state_, node_));
     if (desc_.source_kind != GpuScanSourceKind::DUCKDB_MVCC_STREAM && (desc_.morsel_mode == MorselMode::WholeResident || desc_.source_kind != GpuScanSourceKind::RESIDENT_STORE || ftz)) {
         DeviceTable w; bool ir = false;
-        if (NextSingleShotTable(dev_id, w, ir)) {
+        AqeScanDeclineReason decline_reason = AqeScanDeclineReason::None;
+        std::string decline_detail;
+        bool scan_work_started = false;
+        if (NextSingleShotTable(dev_id, w, ir, decline_reason, decline_detail, scan_work_started)) {
             if ((desc_.morsel_mode == MorselMode::WholeResident && !ftz) || !target_rows || w.row_count <= target_rows || w.has_filter_bitmask || IsHostBackedTable(w)) {
                 tout = std::move(w); sres = ir; emitted_rows_ += tout.row_count; ++next_morsel_id_; eof_ = true; return true;
             }
             cached_whole_table_ = std::move(w); has_cached_whole_table_ = true; cached_slice_offset_ = 0ULL;
             return NextDeviceTableMorsel(dev_id, nullptr, 0u, target_rows, tout, sres);
         }
+        if (desc_.source_kind == GpuScanSourceKind::DUCKDB_MVCC_STREAM &&
+            desc_.morsel_mode == MorselMode::WholeResident && desc_.switched_from_streaming) {
+            AqeScanDeclineInput din;
+            din.attempted_mode = desc_.aqe_planned_choice;
+            din.decline_reason = decline_reason;
+            din.switched_from_streaming = desc_.switched_from_streaming;
+            din.rows_already_emitted = (emitted_rows_ > 0ULL || next_morsel_id_ > 0ULL);
+            din.scan_already_started = scan_work_started;
+            din.observed_rows = desc_.initial_morsel_rows;
+            din.live_headroom_bytes = QueryLiveArbitratorHeadroomBytes(state_.device_id);
+            din.fallback_morsel_rows = state_.morsel_rows;
+            din.stage_id = phys_plan_.pipeline_stage_id;
+            din.policy = phys_plan_.aqe_fallback;
+            din.detail = decline_detail;
+            const AqeScanDeclineDecision ddec =
+                AqeRuntimeDriver::AuthorizeScanSingleShotDecline(din, state_.profiler, state_.aqe_driver);
+            desc_.morsel_mode = (ddec.authorized_mode == AqeScanMorselChoice::StreamingRowGroup)
+                                    ? MorselMode::StreamingRowGroup
+                                    : MorselMode::WholeResident;
+            desc_.aqe_planned_choice = ddec.authorized_mode;
+            desc_.initial_morsel_rows = ddec.morsel_rows;
+            desc_.switched_from_streaming = false;
+        } else if (scan_work_started || decline_reason == AqeScanDeclineReason::FailedAfterScanStarted) {
+            throw InternalException(
+                "%s scan single-shot declined after scan work started (%s); refusing second scan",
+                OwnerTag(OwnerComponent::ExecutorExec),
+                decline_detail.empty() ? std::string("unspecified") : decline_detail);
+        } else if (decline_reason == AqeScanDeclineReason::StaticPlanViolation &&
+                   decline_detail == "filter_projection_map_oob") {
+            throw InternalException(
+                "%s scan static plan precondition violated (%s)",
+                OwnerTag(OwnerComponent::PlannerLower), decline_detail);
+        }
     }
     const uint64_t eff_t = (desc_.morsel_mode == MorselMode::WholeResident && !target_rows) ? 0ULL
                          : (target_rows ? target_rows : (desc_.initial_morsel_rows ? desc_.initial_morsel_rows : kDefaultStreamingMorselRows));
     DeviceTable mt;
     if (!NextDuckDbMvccMorsel(dev_id, eff_t, mt)) {
-        eof_ = true; if (!next_morsel_id_) { tout = MakeEmptyNodeTable(node_, static_cast<int32_t>(dev_id)); ++next_morsel_id_; return true; }
+        eof_ = true; if (!next_morsel_id_) { tout = MakeEmptyNodeTable(stacked_filter_opt_ ? *stacked_filter_opt_ : node_, static_cast<int32_t>(dev_id)); ++next_morsel_id_; return true; }
         return false;
     }
     if (stacked_filter_opt_ && mt.row_count > 0ULL) {
@@ -888,61 +978,160 @@ uint64_t ReadConfiguredMorselRows(const ClientContext &client) {
     return 0ULL;
 }
 
-bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &sn, MorselMode &mode, uint64_t &mrows, uint32_t &ns) {
-    mode = MorselMode::WholeResident; mrows = 0ULL; ns = 2u;
-    if (IsZeroRowTzdbCompanionShell(state, sn)) return false;
-    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    const bool tight_hr = (live_hr == 0ULL);
-    const auto &papi = GetPrimitivesApi(); const uint64_t eo = ReadConfiguredMorselRows(state.exec_ctx.client);
-    const bool et = (eo > 0ULL);
-    if (!et && !tight_hr && !state.use_morsel_pipeline) return false;
-    bool is_res = false;
-    uint64_t exact_rows = ResolveExactLeafRows(state, sn);
+AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode &sn,
+                                         const PhysicalNodePlan *plan_opt, bool record_aqe_trigger) {
+    const PhysicalNodePlan &plan = (plan_opt != nullptr) ? *plan_opt : sn.phys_plan;
+    const auto &papi = GetPrimitivesApi();
+    AqeScanModeInput in;
+    in.streaming_requested = state.use_morsel_pipeline;
+    in.is_zero_row_tzdb_shell = IsZeroRowTzdbCompanionShell(state, sn);
+    in.explicit_morsel_rows = ReadConfiguredMorselRows(state.exec_ctx.client);
+    in.live_headroom_bytes = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    in.observed_rows = ResolveExactLeafRows(state, sn);
+    in.fallback_morsel_rows = state.morsel_rows;
+    in.stage_id = plan.pipeline_stage_id;
+    in.policy = plan.aqe_fallback;
+    if (!sn.scan_lowering.CanPassThroughResidentRefs()) {
+        in.policy.allow_whole_resident_passthrough = false;
+    }
+    if (!sn.scan_lowering.CanWholeCompressedStoreColdLoad()) {
+        in.policy.allow_whole_compressed_store_cold_load = false;
+    }
+
+    GpuProfileCollector *prof_opt = record_aqe_trigger ? state.profiler : nullptr;
+    AqeRuntimeDriver *drv_opt = record_aqe_trigger ? state.aqe_driver : nullptr;
+    if (in.is_zero_row_tzdb_shell) {
+        return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
+    }
+
+    const bool tight_hr = (in.live_headroom_bytes == 0ULL);
+    const bool et = (in.explicit_morsel_rows > 0ULL);
+    if (!et && !tight_hr && !in.streaming_requested) {
+        return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
+    }
+
 #ifdef TENZZA_PACKED_VARCHAR_130
     if (!et) {
         StoreScanSource src;
         if (ResolveStoreScanSourceCore(state, sn, src)) {
-            is_res = true;
-            exact_rows = src.total_rows;
-            if (!tight_hr && !HasExplicitTightVramBudget(papi, static_cast<DeviceId>(state.device_id))) { mrows = src.total_rows; return false; }
-            // Splitting an unfiltered hot scan into flat morsels only to
-            // concatenate them again duplicates the input under pressure.
-            // The ordinary resident path can pass through the store refs.
-            if (!tight_hr && sn.expressions.empty() && (!sn.table_filters || sn.table_filters->filters.empty())) {
+            in.is_resident_store_source = true;
+            in.is_tzdb_store_source = (src.tz != nullptr);
+            in.observed_rows = src.total_rows;
+            in.has_explicit_tight_budget =
+                HasExplicitTightVramBudget(papi, static_cast<DeviceId>(state.device_id));
+            if (!tight_hr && (in.policy.allow_whole_resident_passthrough ||
+                              in.policy.allow_whole_compressed_store_cold_load)) {
                 std::vector<StoreColSpec> columns;
-                if (ResolveScanOutputSpecs(src, sn, columns) && !columns.empty() &&
-                    std::all_of(columns.begin(), columns.end(), [&](const StoreColSpec &col) {
-                        return !col.is_row_id && IsStoreColResident(src, col, nullptr);
-                    })) {
-                    mrows = src.total_rows;
-                    return false;
+                if (ResolveScanOutputSpecs(src, sn, columns) && !columns.empty()) {
+                    bool any_rowid = false;
+                    bool any_cold = false;
+                    const bool can_size_cold =
+                        in.policy.allow_whole_compressed_store_cold_load &&
+                        !in.has_explicit_tight_budget &&
+                        in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+                        src.tz != nullptr && src.tz->rg_count() > 0u;
+                    bool cold_bytes_ok = can_size_cold;
+                    uint64_t cold_bytes = 0ULL;
+                    std::unordered_set<uint32_t> seen_cold_cidxs;
+                    for (size_t i = 0u; i < columns.size(); ++i) {
+                        const StoreColSpec &col = columns[i];
+                        if (col.is_row_id) {
+                            any_rowid = true;
+                            break;
+                        }
+                        if (IsStoreColResident(src, col, nullptr)) {
+                            continue;
+                        }
+                        any_cold = true;
+                        if (!cold_bytes_ok) {
+                            continue;
+                        }
+                        if (col.cidx >= src.tz->num_cols()) {
+                            cold_bytes_ok = false;
+                            continue;
+                        }
+                        if (!seen_cold_cidxs.insert(col.cidx).second) {
+                            continue;
+                        }
+                        const uint64_t col_bytes = EstimateTzdbFullColGpuBytes(*src.tz, col);
+                        if (col_bytes == 0ULL ||
+                            col_bytes == std::numeric_limits<uint64_t>::max()) {
+                            cold_bytes_ok = false;
+                            continue;
+                        }
+                        cold_bytes = SaturatingAddU64(cold_bytes, col_bytes);
+                        if (cold_bytes == std::numeric_limits<uint64_t>::max()) {
+                            cold_bytes_ok = false;
+                        }
+                    }
+                    if (!any_rowid) {
+                        if (!any_cold) {
+                            in.all_outputs_resident = true;
+                        } else if (src.tz != nullptr) {
+                            in.has_cold_tzdb_columns = true;
+                            if (cold_bytes_ok && cold_bytes > 0ULL &&
+                                cold_bytes < std::numeric_limits<uint64_t>::max()) {
+                                in.cold_upload_bytes_known = true;
+                                in.cold_upload_bytes = cold_bytes;
+                                const uint64_t cur_res = GetStoreResidentBytesSafe(src);
+                                in.cold_upload_fits_vram =
+                                    !IsVramTightForColdBaseLoadStorage(
+                                        state.device_id, cur_res, cold_bytes);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 #endif
-    const uint32_t bpr = EstimateNodeBytesPerRow(sn);
-    const uint64_t safe_rows = (bpr > 0u && exact_rows > std::numeric_limits<uint64_t>::max() / bpr)
-                                   ? (std::numeric_limits<uint64_t>::max() / bpr) : exact_rows;
-    if (papi.morsel_plan_compute) {
+
+    const bool passthrough_ready =
+        !et && !tight_hr && in.streaming_requested && in.is_resident_store_source &&
+        in.policy.allow_whole_resident_passthrough && in.all_outputs_resident &&
+        in.observed_rows > 0ULL;
+    const bool cold_load_ready =
+        !et && !tight_hr &&
+        in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+        !in.has_explicit_tight_budget && in.streaming_requested &&
+        in.is_resident_store_source && in.is_tzdb_store_source &&
+        !in.all_outputs_resident && in.has_cold_tzdb_columns &&
+        in.policy.allow_whole_compressed_store_cold_load &&
+        in.cold_upload_bytes_known && in.cold_upload_bytes > 0ULL &&
+        in.cold_upload_bytes < std::numeric_limits<uint64_t>::max() &&
+        in.cold_upload_fits_vram &&
+        in.cold_upload_bytes < in.live_headroom_bytes &&
+        in.observed_rows > 0ULL;
+    const bool need_native_plan =
+        !passthrough_ready && !cold_load_ready && (et || in.policy.allow_morsel_chunking);
+    if (need_native_plan && papi.morsel_plan_compute) {
+        const uint32_t bpr =
+            sn.scan_lowering.populated ? sn.scan_lowering.est_output_row_bytes : EstimateNodeBytesPerRow(sn);
+        const uint64_t safe_rows =
+            (bpr > 0u && in.observed_rows > std::numeric_limits<uint64_t>::max() / bpr)
+                ? (std::numeric_limits<uint64_t>::max() / bpr)
+                : in.observed_rows;
         TenzzaMorselPlan pl{};
-        if (papi.morsel_plan_compute(state.device_id, safe_rows, bpr, is_res ? 1u : 0u, (et || tight_hr) ? 1u : 0u, &pl) == TENZZA_PRIM_OK) {
-            if (pl.num_streams >= 2u && pl.num_streams <= 3u) ns = pl.num_streams;
-            if (!et && !tight_hr && pl.adaptive_resident_fast_path && exact_rows > 0ULL) { mrows = exact_rows; return false; }
-            if (!et && pl.morsel_rows) {
-                mode = MorselMode::StreamingRowGroup;
-                mrows = tight_hr ? std::min<uint64_t>(pl.morsel_rows, kAqeRowGroupRows) : pl.morsel_rows;
-                return true;
-            }
+        if (papi.morsel_plan_compute(state.device_id, safe_rows, bpr,
+                                     in.is_resident_store_source ? 1u : 0u,
+                                     1u, &pl) == TENZZA_PRIM_OK) {
+            if (pl.num_streams >= 2u && pl.num_streams <= 3u) in.native_num_streams = pl.num_streams;
+            in.native_resident_fast_path = (pl.adaptive_resident_fast_path != 0u);
+            in.native_morsel_rows = pl.morsel_rows;
         }
     }
-    const uint64_t ch = et ? eo : (tight_hr ? kAqeRowGroupRows : state.morsel_rows);
-    if (ch && (et || tight_hr || state.use_morsel_pipeline)) {
-        mode = MorselMode::StreamingRowGroup;
-        mrows = tight_hr ? std::min<uint64_t>(ch, kAqeRowGroupRows) : ch;
-        return true;
-    }
-    return false;
+
+    return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
+}
+
+bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &sn, MorselMode &mode, uint64_t &mrows, uint32_t &ns) {
+    const AqeScanModeDecision dec = SelectScanMorselMode(state, sn, &sn.phys_plan, false);
+    mode = (dec.mode == AqeScanMorselChoice::StreamingRowGroup)
+               ? MorselMode::StreamingRowGroup
+               : MorselMode::WholeResident;
+    mrows = dec.morsel_rows;
+    ns = dec.num_streams;
+    return dec.mode == AqeScanMorselChoice::StreamingRowGroup;
 }
 
 bool UnwindLinearScanFilterProjChain(const ExecNode &start, std::vector<const ExecNode *> &ops_bu, const ExecNode *&leaf) {
@@ -964,6 +1153,7 @@ bool UnwindLinearScanFilterProjChain(const ExecNode &start, std::vector<const Ex
 
 DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode &node, DeviceTable in) {
     EnsureHostTableUploadedToGpu(state, in); const DeviceId dev = static_cast<DeviceId>(state.device_id);
+    ops_detail::ScopedStoreRefPinGuard in_pin(in, nullptr);
     if (!in.row_count) return MakeEmptyNodeTable(node, state.device_id);
     if (node.expressions.empty()) return ApplyFilterProjectionMap(in, node, dev);
     vector<unique_ptr<Expression>> preds;
@@ -1040,11 +1230,19 @@ DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode 
     return out;
 }
 
-DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bu, DeviceTable m) {
+DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bu,
+                                        DeviceTable m, bool preserve_single_shot_meta) {
     for (size_t i = 0u; i < ops_bu.size() && m.row_count > 0ULL; ++i) {
         ScopedActivePlanGuard og(state, &ops_bu[i]->phys_plan);
-        if (ops_bu[i]->kind == ExecNodeKind::FILTER) m = ApplyFilterNodeOnMorselCore(state, *ops_bu[i], std::move(m));
-        else if (ops_bu[i]->kind == ExecNodeKind::PROJECTION) { m = ExecuteUnifiedProjectionNodeWithInput(state, *ops_bu[i], std::move(m)); EnsureHostTableUploadedToGpu(state, m); EnsureCompactedOnGpu(m, state.device_id); }
+        if (ops_bu[i]->kind == ExecNodeKind::FILTER) {
+            m = ApplyFilterNodeOnMorselCore(state, *ops_bu[i], std::move(m));
+        } else if (ops_bu[i]->kind == ExecNodeKind::PROJECTION) {
+            m = ExecuteUnifiedProjectionNodeWithInput(state, *ops_bu[i], std::move(m));
+            if (!preserve_single_shot_meta) {
+                EnsureHostTableUploadedToGpu(state, m);
+                EnsureCompactedOnGpu(m, state.device_id);
+            }
+        }
     }
     return m;
 }
@@ -1055,12 +1253,17 @@ bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNod
     std::vector<const ExecNode *> ops_bu; const ExecNode *leaf = nullptr;
     if (!UnwindLinearScanFilterProjChain(root, ops_bu, leaf) || !leaf) return false;
     const PhysicalNodePlan &root_plan = (plan_opt != nullptr) ? *plan_opt : root.phys_plan;
+    const PhysicalNodePlan *leaf_plan = (leaf == &root && plan_opt != nullptr) ? plan_opt : &leaf->phys_plan;
     const DeviceId dev = sctx.GetDeviceId(); const int32_t d32 = static_cast<int32_t>(dev); const auto &papi = GetPrimitivesApi();
-    MorselMode mode = MorselMode::WholeResident; uint64_t imrows = 0ULL; uint32_t ns = 2u;
-    const bool sreq = ResolveUnifiedMorselPlan(state, *leaf, mode, imrows, ns);
-    if (!sreq && state.use_morsel_pipeline) return false;
+    const AqeScanModeDecision scan_dec = SelectScanMorselMode(state, *leaf, leaf_plan, false);
+    const bool sreq = (scan_dec.mode == AqeScanMorselChoice::StreamingRowGroup);
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (!sreq && root.kind == ExecNodeKind::PROJECTION && ExecuteFusedStoreScanProjection(state, root, out, &root_plan)) return true;
+    if (!sreq && root.kind == ExecNodeKind::PROJECTION && ExecuteFusedStoreScanProjection(state, root, out, &root_plan)) {
+        if (scan_dec.has_trigger) {
+            AqeRuntimeDriver::RecordScanTrigger(scan_dec.trigger, state.profiler, state.aqe_driver);
+        }
+        return true;
+    }
 #endif
     const ExecNode *fflt = (!sreq && !ops_bu.empty() && ops_bu[0]->kind == ExecNodeKind::FILTER && leaf->kind == ExecNodeKind::SEQ_SCAN) ? ops_bu[0] : nullptr;
     std::vector<const ExecNode *> rem(fflt ? (ops_bu.begin() + 1) : ops_bu.begin(), ops_bu.end());
@@ -1074,35 +1277,46 @@ bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNod
     std::unique_ptr<PipelineStreamContext> local_stream_ctx;
     PipelineStreamContext *eff_sctx = &sctx;
     if (sreq && !sctx.HasActiveRing()) {
-        local_stream_ctx.reset(new PipelineStreamContext(dev, ns, state.cancel_token_handle));
+        local_stream_ctx.reset(new PipelineStreamContext(dev, scan_dec.num_streams, state.cancel_token_handle));
         eff_sctx = local_stream_ctx.get();
     }
-    const PhysicalNodePlan *leaf_plan = (leaf == &root && plan_opt != nullptr) ? plan_opt : &leaf->phys_plan;
-    GpuScanSource source(state, *leaf, fflt, leaf_plan, allow_lazy_vc);
+    GpuScanSource source(state, *leaf, fflt, leaf_plan, allow_lazy_vc, &scan_dec);
     ScopedScanMorselRecursionGuard rg(state);
-    uint64_t cmr = (source.Desc().morsel_mode == MorselMode::WholeResident) ? 0ULL : (imrows ? imrows : kDefaultStreamingMorselRows);
+    uint64_t cmr = (source.Desc().morsel_mode == MorselMode::WholeResident) ? 0ULL : (scan_dec.morsel_rows ? scan_dec.morsel_rows : kDefaultStreamingMorselRows);
     std::vector<DeviceTable> outs; uint32_t midx = 0u;
     const FusedStageOp stage_op(state, &root_plan);
     try {
         DeviceTable m; pipeline_detail::ScopedStreamSyncFirstGuard sg(*eff_sctx); bool sr = false;
         while (source.NextDeviceTableMorsel(dev, eff_sctx->GetStream(midx % eff_sctx->NumStreams()), midx % eff_sctx->NumStreams(), cmr, m, sr)) {
+            if (cmr == 0ULL && source.Desc().morsel_mode == MorselMode::StreamingRowGroup) {
+                cmr = source.Desc().initial_morsel_rows ? source.Desc().initial_morsel_rows : kDefaultStreamingMorselRows;
+            }
             CheckScanCancelled(state, papi); const uint32_t sl = midx % eff_sctx->NumStreams();
             if (sr && rem.empty()) { out = std::move(m); out.bindings = root.output_bindings; eff_sctx->SyncSlot(sl); return true; }
             bool ov_em = false;
+            const bool single_shot = sr && source.IsExhausted() && outs.empty();
             if (m.row_count > 0ULL && !rem.empty()) {
-                try { m = ApplyLinearUnaryOpsOnMorsel(state, rem, ShareTable(m)); }
-                catch (const FlatVarcharOverflowException &) {
+                ops_detail::ScopedStoreRefPinGuard morsel_pin(m, nullptr);
+                try {
+                    m = ApplyLinearUnaryOpsOnMorsel(state, rem, ShareTable(m), single_shot);
+                } catch (const FlatVarcharOverflowException &) {
                     EnsureHostTableUploadedToGpu(state, m); EnsureCompactedOnGpu(m, d32);
                     const uint64_t tm = m.row_count, isub = std::max<uint64_t>(kOverflowFloorRows, ((tm / 2ULL) / kOverflowAlignRows) * kOverflowAlignRows);
                     stage_op.ExecuteChunked(tm, isub, kOverflowFloorRows, kOverflowAlignRows, "scan_filter_proj_morsel", [&](uint64_t pos, uint64_t cn) {
-                        DeviceTable sub = ApplyLinearUnaryOpsOnMorsel(state, rem, SliceTable(m, pos, cn, d32)); if (sub.row_count > 0ULL) outs.push_back(std::move(sub));
+                        DeviceTable sub = ApplyLinearUnaryOpsOnMorsel(state, rem, SliceTable(m, pos, cn, d32), false);
+                        if (sub.row_count > 0ULL) outs.push_back(std::move(sub));
                     });
                     if (cmr > kOverflowFloorRows) cmr = std::max<uint64_t>(kOverflowFloorRows, ((cmr / 2ULL) / kOverflowAlignRows) * kOverflowAlignRows);
                     m = DeviceTable(); ov_em = true;
+                } catch (...) {
+                    eff_sctx->SyncAllNoThrow();
+                    throw;
                 }
+                eff_sctx->SyncSlot(sl);
+            } else {
+                eff_sctx->SyncSlot(sl);
             }
-            eff_sctx->SyncSlot(sl);
-            if (!ov_em && sr && source.IsExhausted() && outs.empty()) { out = std::move(m); out.bindings = root.output_bindings; return true; }
+            if (!ov_em && single_shot && (rem.empty() || m.row_count > 0ULL)) { out = std::move(m); out.bindings = root.output_bindings; return true; }
             if (!ov_em && m.row_count > 0ULL) outs.push_back(std::move(m));
             m = DeviceTable(); ++midx;
         }
@@ -1139,6 +1353,7 @@ DeviceTable ExecuteUnifiedProjectionNodeWithInput(ExecRuntimeState &state, const
         }
     }
     if (ih) EnsureHostTableUploadedToGpu(state, in);
+    ops_detail::ScopedStoreRefPinGuard in_pin(in, nullptr);
     if (in.has_filter_bitmask) {
         bool nc = false, hcv = false, hcf = false;
         for (size_t i = 0u; i < node.expressions.size(); ++i) {
@@ -1287,10 +1502,26 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
                                          const ExecNode *ef_opt, const std::vector<StoreColSpec> &sos,
                                          std::unordered_map<uint32_t, DeviceColumn> &rrefs, bool &hsel, DeviceBuffer &d_surv,
                                          uint64_t &surv, DeviceColumn *pout, bool skip_snz, bool alvm, bool defer_lazy,
-                                         DeviceBuffer *bm_out, const PhysicalNodePlan *plan_opt) {
+                                         DeviceBuffer *bm_out, const PhysicalNodePlan *plan_opt,
+                                         AqeScanDeclineReason *decline_reason_out,
+                                         std::string *decline_detail_out,
+                                         bool *scan_work_started_out) {
     hsel = false; surv = src.total_rows; if (bm_out) bm_out->Reset();
+    bool work_started = false;
+    auto set_fail = [&](AqeScanDeclineReason r, const char *detail) -> bool {
+        if (decline_reason_out) *decline_reason_out = r;
+        if (decline_detail_out) *decline_detail_out = detail ? detail : "";
+        if (scan_work_started_out) *scan_work_started_out = work_started;
+        return false;
+    };
+    auto finish_ok = [&](bool res) -> bool {
+        if (scan_work_started_out) *scan_work_started_out = work_started;
+        return res;
+    };
     std::vector<StoreColSpec> fspecs; vector<ColumnBinding> fbinds; vector<unique_ptr<Expression>> preds; std::vector<uint8_t> fused;
-    if (!CollectStoreScanFilterSpecsAndPredsCore(src, sn, ef_opt, sos, fspecs, fbinds, preds, fused)) return false;
+    if (!CollectStoreScanFilterSpecsAndPredsCore(src, sn, ef_opt, sos, fspecs, fbinds, preds, fused)) {
+        return set_fail(AqeScanDeclineReason::StaticPlanViolation, "invalid_store_filter_specs_or_preds");
+    }
 
     const PhysicalNodePlan &splan = (plan_opt != nullptr) ? *plan_opt : sn.phys_plan;
     const bool allow_sip = !IsScanTier1Base(state, &splan) && splan.use_sip_bloom;
@@ -1306,32 +1537,33 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
                 try { ok = EvalBitmaskWithLiveSipOnGpu(state, ft, preds, rit->second, e, ExprLoweringSite::WHERE_FILTER, ib, bits, pop); }
                 catch (const OutOfRangeException &) { ok = false; } catch (const ConversionException &) { ok = false; }
                 if (!ok) break;
+                work_started = true;
                 FinalizeLiveSipBitmaskSelection(state, src.total_rows, std::move(bits), pop, skip_snz, alvm, defer_lazy, kLazyVarcharBitmaskMinRows, hsel, d_surv, surv, pout, bm_out);
                 return true;
             }
         }
         return false;
     };
-    if (preds.empty()) { if (try_sip(DeviceTable(), nullptr)) return true; d_surv.Reset(); return true; }
+    if (preds.empty()) { if (try_sip(DeviceTable(), nullptr)) return finish_ok(true); d_surv.Reset(); return finish_ok(true); }
 
     auto emit_ids = [&](DeviceBuffer &&ib, uint64_t sv) -> bool {
-        if (!sv) { hsel = true; surv = 0ULL; d_surv.Reset(); if (pout) *pout = DeviceColumn(); return true; }
-        if (sv == src.total_rows) { hsel = false; surv = src.total_rows; d_surv.Reset(); if (pout) *pout = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN, src.total_rows, state.device_id); return true; }
+        if (!sv) { hsel = true; surv = 0ULL; d_surv.Reset(); if (pout) *pout = DeviceColumn(); return finish_ok(true); }
+        if (sv == src.total_rows) { hsel = false; surv = src.total_rows; d_surv.Reset(); if (pout) *pout = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN, src.total_rows, state.device_id); return finish_ok(true); }
         hsel = true; surv = sv; d_surv = std::move(ib);
         if (pout) { if (sv > src.total_rows / 4ULL || (alvm && sv > kMaxDirectRowIdsCompactVarcharRows)) (void)ScatterRowIdsToBoolMaskOnGpu(state, d_surv, sv, src.total_rows, *pout); else *pout = DeviceColumn(); }
-        return true;
+        return finish_ok(true);
     };
     auto fin_bits = [&](DeviceBuffer &&bits, bool hs, uint64_t ks, bool tpop, const char *tag) -> bool {
-        if (skip_snz && bm_out) { hsel = true; surv = hs ? ks : src.total_rows; d_surv.Reset(); *bm_out = std::move(bits); return true; }
-        if (skip_snz && pout && !bm_out && hs) { hsel = true; surv = ks; d_surv.Reset(); *pout = DeviceColumn(); return true; }
+        if (skip_snz && bm_out) { hsel = true; surv = hs ? ks : src.total_rows; d_surv.Reset(); *bm_out = std::move(bits); return finish_ok(true); }
+        if (skip_snz && pout && !bm_out && hs) { hsel = true; surv = ks; d_surv.Reset(); *pout = DeviceColumn(); return finish_ok(true); }
         uint64_t pop = ks; const bool hp = hs || (tpop && CountBitmaskSetBitsOnGpu(state, bits, src.total_rows, pop));
         if (hp) {
             if (!pop) return emit_ids(DeviceBuffer(), 0ULL);
-            if (pop == src.total_rows) { hsel = false; surv = src.total_rows; d_surv.Reset(); return true; }
-            if (defer_lazy && bm_out && (pop > src.total_rows / 16ULL || (alvm && pop > kLazyVarcharBitmaskMinRows))) { hsel = true; surv = pop; d_surv.Reset(); *bm_out = std::move(bits); return true; }
+            if (pop == src.total_rows) { hsel = false; surv = src.total_rows; d_surv.Reset(); return finish_ok(true); }
+            if (defer_lazy && bm_out && (pop > src.total_rows / 16ULL || (alvm && pop > kLazyVarcharBitmaskMinRows))) { hsel = true; surv = pop; d_surv.Reset(); *bm_out = std::move(bits); return finish_ok(true); }
         }
         const uint64_t fs = SelectNonzeroU32OnGpu(state, nullptr, bits.As<uint64_t>(), src.total_rows, hp ? pop : src.total_rows, d_surv, tag);
-        hsel = (fs < src.total_rows); surv = fs; if (bm_out) *bm_out = std::move(bits); return true;
+        hsel = (fs < src.total_rows); surv = fs; if (bm_out) *bm_out = std::move(bits); return finish_ok(true);
     };
 
     DeviceBuffer zm_ids, zm_bits; uint64_t zm_s = 0ULL; bool hzi = false, hzb = false, zall = false;
@@ -1361,8 +1593,13 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
             }
             if (sok && !s1p.empty() && !s2p.empty()) {
                 for (size_t i = 0u; i < preds.size(); ++i) if (preds[i]) CheckNonBinaryCollationOrThrow(*preds[i]);
-                if (!EnsureStoreBaseColumnRefs(state, src, s1s, rrefs)) return false;
-                DeviceTable s1t; if (!BuildStoreTableFromRefs(src, fspecs, fbinds, s1m, rrefs, state.device_id, s1t)) return false;
+                if (!EnsureStoreBaseColumnRefs(state, src, s1s, rrefs)) {
+                    return set_fail(AqeScanDeclineReason::LiveStoreRejectedBeforeRows, "s1_ensure_base_col_refs_failed");
+                }
+                DeviceTable s1t; if (!BuildStoreTableFromRefs(src, fspecs, fbinds, s1m, rrefs, state.device_id, s1t)) {
+                    return set_fail(AqeScanDeclineReason::StaticPlanViolation, "s1_build_store_table_missing_ref");
+                }
+                work_started = true;
                 DeviceBuffer s1i; uint64_t s1s_n = 0ULL;
                 if (!EvalConjunctionToRowIdsOnGpu(state, s1t, s1p, ExprLoweringSite::WHERE_FILTER, hzi ? &zm_ids : nullptr, zm_s, s1i, s1s_n)) {
                     DeviceColumn fp = EvaluateConjunctionOnGpu(state, s1t, s1p, ExprLoweringSite::WHERE_FILTER); if (fp.IsStoreRef()) EnsureFlatOnGpu(fp, state.device_id);
@@ -1388,7 +1625,7 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
                             CheckPrimStatus(GetPrimitivesApi().gather(&sv, subi.As<int32_t>(), fs, 0u, &dv, state.device_id), "StoreScanS2:map_ids"); state.RecordKernelLaunch(1ULL);
                         }
                         if (pout) *pout = DeviceColumn();
-                        return true;
+                        return finish_ok(true);
                     }
                 }
                 if (SaturatingMulU64(s1s_n, 2ULL) < src.total_rows) { zm_ids = std::move(s1i); zm_s = s1s_n; hzi = true; preds = std::move(s2p); }
@@ -1397,10 +1634,20 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
     }
 
     std::vector<StoreColSpec> aspecs; for (size_t i = 0u; i < fspecs.size(); ++i) if (fused[i]) aspecs.push_back(fspecs[i]);
-    if (!EnsureStoreBaseColumnRefs(state, src, aspecs, rrefs)) return false;
-    DeviceTable ftbl; if (!BuildStoreTableFromRefs(src, fspecs, fbinds, fused, rrefs, state.device_id, ftbl)) return false;
-    if (!hzi && try_sip(ftbl, hzb ? &zm_bits : nullptr)) return true;
+    if (!EnsureStoreBaseColumnRefs(state, src, aspecs, rrefs)) {
+        return set_fail(work_started ? AqeScanDeclineReason::FailedAfterScanStarted
+                                     : AqeScanDeclineReason::LiveStoreRejectedBeforeRows,
+                        work_started ? "s2_ensure_base_col_refs_after_s1_scan"
+                                     : "filter_ensure_base_col_refs_failed");
+    }
+    DeviceTable ftbl; if (!BuildStoreTableFromRefs(src, fspecs, fbinds, fused, rrefs, state.device_id, ftbl)) {
+        return set_fail(work_started ? AqeScanDeclineReason::FailedAfterScanStarted
+                                     : AqeScanDeclineReason::StaticPlanViolation,
+                        "filter_build_store_table_missing_ref");
+    }
+    if (!hzi && try_sip(ftbl, hzb ? &zm_bits : nullptr)) return finish_ok(true);
 
+    work_started = true;
     std::vector<uint64_t> col_est(fspecs.size(), 0ULL); std::vector<uint8_t> col_enc(fspecs.size(), STORE_FENC_UNKNOWN);
     for (size_t i = 0u; i < fspecs.size(); ++i) {
         if (src.tz) { col_est[i] = EstimateTzdbFullColGpuBytes(*src.tz, fspecs[i]); col_enc[i] = ClassifyTzdbFilterColEncoding(*src.tz, fspecs[i]); }
@@ -1416,32 +1663,66 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
         return fin_bits(std::move(co.bits), co.has_surviving, co.surviving, tpop, co.tag);
     }
     DeviceColumn pred = std::move(co.pred);
-    if (skip_snz && pout) { hsel = true; surv = src.total_rows; *pout = std::move(pred); return true; }
+    if (skip_snz && pout) { hsel = true; surv = src.total_rows; *pout = std::move(pred); return finish_ok(true); }
     if (defer_lazy && src.total_rows >= 262144ULL) {
         if (bm_out) { DeviceBuffer pk = PackBoolColumnToBitmaskOnGpu(pred, state.device_id); state.RecordKernelLaunch(1ULL); return fin_bits(std::move(pk), false, 0ULL, true, "StoreScanLateMat:select_packed"); }
         if (pout) {
             uint64_t pop = 0ULL;
             if (CountBoolTrueOnGpu(state, pred, pop)) {
                 if (!pop) return emit_ids(DeviceBuffer(), 0ULL);
-                if (pop == src.total_rows || pop > src.total_rows / 16ULL || (alvm && pop > kLazyVarcharBitmaskMinRows)) { hsel = (pop < src.total_rows); surv = pop; d_surv.Reset(); *pout = std::move(pred); return true; }
+                if (pop == src.total_rows || pop > src.total_rows / 16ULL || (alvm && pop > kLazyVarcharBitmaskMinRows)) { hsel = (pop < src.total_rows); surv = pop; d_surv.Reset(); *pout = std::move(pred); return finish_ok(true); }
             }
         }
     }
     surv = SelectBoolPredU32OnGpu(state, pred, src.total_rows, src.total_rows, d_surv, "StoreScanLateMat:select");
-    hsel = (surv < src.total_rows); if (pout) *pout = std::move(pred); return true;
+    hsel = (surv < src.total_rows); if (pout) *pout = std::move(pred); return finish_ok(true);
 }
 
 bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, const ExecNode *ef_opt,
-                                  DeviceTable &out_table, bool alvm, const PhysicalNodePlan *plan_opt) {
-    StoreScanSource src; if (!ResolveStoreScanSourceCore(state, sn, src)) return false;
-    std::vector<StoreColSpec> sos, fos; if (!ResolveScanOutputSpecs(src, sn, sos)) return false;
+                                  DeviceTable &out_table, bool alvm, const PhysicalNodePlan *plan_opt,
+                                  AqeScanDeclineReason *decline_reason_out,
+                                  std::string *decline_detail_out,
+                                  bool *scan_work_started_out,
+                                  bool *is_duck_non_tzdb_out) {
+    if (decline_reason_out) *decline_reason_out = AqeScanDeclineReason::None;
+    if (decline_detail_out) decline_detail_out->clear();
+    if (scan_work_started_out) *scan_work_started_out = false;
+    if (is_duck_non_tzdb_out) *is_duck_non_tzdb_out = false;
+    StoreScanSource src;
+    auto fail = [&](AqeScanDeclineReason r, const std::string &detail, bool started) -> bool {
+        if (decline_reason_out) *decline_reason_out = r;
+        if (decline_detail_out) *decline_detail_out = detail;
+        if (scan_work_started_out) *scan_work_started_out = started;
+        if (is_duck_non_tzdb_out) *is_duck_non_tzdb_out = (src.dt != nullptr && !src.tz);
+        return false;
+    };
+    if (!ResolveStoreScanSourceCore(state, sn, src)) {
+        return fail(AqeScanDeclineReason::LiveStoreRejectedBeforeRows, "store_source_unavailable", false);
+    }
+    std::vector<StoreColSpec> sos, fos;
+    if (!ResolveScanOutputSpecs(src, sn, sos)) {
+        return fail(AqeScanDeclineReason::StaticPlanViolation, "invalid_scan_output_specs", false);
+    }
     const auto &fbinds = ef_opt ? ef_opt->output_bindings : sn.output_bindings;
     if (ef_opt && !ef_opt->projection_map.empty()) {
-        for (size_t i = 0u; i < ef_opt->projection_map.size(); ++i) { if (ef_opt->projection_map[i] >= sos.size()) return false; fos.push_back(sos[ef_opt->projection_map[i]]); }
+        for (size_t i = 0u; i < ef_opt->projection_map.size(); ++i) {
+            if (ef_opt->projection_map[i] >= sos.size()) {
+                return fail(AqeScanDeclineReason::StaticPlanViolation, "filter_projection_map_oob", false);
+            }
+            fos.push_back(sos[ef_opt->projection_map[i]]);
+        }
     } else fos = sos;
     bool av = false, arid = false; for (size_t i = 0u; i < fos.size(); ++i) { av = av || fos[i].is_varchar; arid = arid || fos[i].is_row_id; }
     std::unordered_map<uint32_t, DeviceColumn> rrefs; bool hsel = false; DeviceBuffer d_surv, dbm; uint64_t surv = src.total_rows; DeviceColumn pcol;
-    if (!EvalStoreScanFiltersToSelectionCore(state, src, sn, ef_opt, sos, rrefs, hsel, d_surv, surv, arid ? nullptr : &pcol, false, alvm && av, !arid, arid ? nullptr : &dbm, plan_opt)) return false;
+    AqeScanDeclineReason sub_reason = AqeScanDeclineReason::None;
+    std::string sub_detail;
+    bool work_started = false;
+    if (!EvalStoreScanFiltersToSelectionCore(state, src, sn, ef_opt, sos, rrefs, hsel, d_surv, surv,
+                                             arid ? nullptr : &pcol, false, alvm && av, !arid,
+                                             arid ? nullptr : &dbm, plan_opt,
+                                             &sub_reason, &sub_detail, &work_started)) {
+        return fail(sub_reason, sub_detail, work_started);
+    }
     const auto &ftypes = ef_opt ? ef_opt->output_types : sn.output_types;
     if (hsel && !surv) { out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
     bool pcold = false;
@@ -1461,17 +1742,30 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
         out_table = DeviceTable(); out_table.row_count = src.total_rows; out_table.device_id = state.device_id; out_table.bindings = fbinds; out_table.columns = std::move(oc);
         AttachLazyBitmaskMeta(out_table, std::move(lb), surv, &d_surv); return true;
     };
-    if (hsel && (!arid || (av && surv > vmin)) && !pcold && surv > 0ULL && hmask && ((src.total_rows > 4096ULL && surv > src.total_rows / 16ULL) || (alvm && av && surv > vmin))) return emit_lazy();
+    if (hsel && (!arid || (av && surv > vmin)) && !pcold && surv > 0ULL && hmask && ((src.total_rows > 4096ULL && surv > src.total_rows / 16ULL) || (alvm && av && surv > vmin))) {
+        return emit_lazy() ? true
+                           : fail(AqeScanDeclineReason::FailedAfterScanStarted,
+                                  "lazy_materialize_after_filter_failed", true);
+    }
     if (hsel && d_surv.Empty() && surv > 0ULL) {
         if (!dbm.Empty()) surv = SelectNonzeroU32OnGpu(state, nullptr, dbm.As<uint64_t>(), src.total_rows, surv, d_surv, "StoreScanOrFilter:select_bits");
         else if (pcol.row_count == src.total_rows && pcol.dtype == TENZZA_DTYPE_BOOL) surv = SelectBoolPredU32OnGpu(state, pcol, src.total_rows, surv, d_surv, "StoreScanOrFilter:select_fb");
-        else return false;
+        else return fail(AqeScanDeclineReason::FailedAfterScanStarted,
+                         "missing_selection_mask_after_filter", true);
         if (!surv) { out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
         hsel = (surv < src.total_rows);
     }
     if (hsel && MaterializeTinyTzdbRowsToHostTable(state, src, fos, ftypes, fbinds, d_surv.Data(), surv, "StoreScanOrFilter:host_point_rids", out_table)) return true;
     std::vector<DeviceColumn> oc;
-    try { if (!MaterializeSelectedStoreColsOnGpu(state, src, fos, hsel ? d_surv.As<int32_t>() : nullptr, hsel ? surv : src.total_rows, rrefs, oc, hsel ? &d_surv : nullptr)) return false; }
+    try {
+        if (!MaterializeSelectedStoreColsOnGpu(state, src, fos, hsel ? d_surv.As<int32_t>() : nullptr, hsel ? surv : src.total_rows, rrefs, oc, hsel ? &d_surv : nullptr)) {
+            return fail((work_started || hsel) ? AqeScanDeclineReason::FailedAfterScanStarted
+                                               : AqeScanDeclineReason::LiveStoreRejectedBeforeRows,
+                        (work_started || hsel) ? "materialize_after_filter_scan_failed"
+                                               : "ensure_base_col_refs_failed",
+                        work_started || hsel);
+        }
+    }
     catch (const OutOfRangeException &) { if (hsel && !arid && alvm && av && surv > 0ULL && emit_lazy()) return true; throw; }
     out_table = DeviceTable(); out_table.row_count = hsel ? surv : src.total_rows; out_table.device_id = state.device_id; out_table.bindings = fbinds; out_table.columns = std::move(oc);
     return true;
@@ -1486,16 +1780,23 @@ uint64_t GetConfiguredMorselRows(ClientContext &context) {
 }
 
 bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node,
-                                         DeviceTable &out_table) {
+                                         DeviceTable &out_table, const PhysicalNodePlan *plan_opt) {
     if (!state.use_morsel_pipeline) return false;
     std::vector<const ExecNode *> ops;
     const ExecNode *leaf = nullptr;
     if (!scan_source_detail::UnwindLinearScanFilterProjChain(root_node, ops, leaf) ||
         !leaf || leaf->kind != ExecNodeKind::SEQ_SCAN) return false;
-    MorselMode mode = MorselMode::WholeResident; uint64_t mrows = 0ULL; uint32_t ns = 2u;
-    if (!scan_source_detail::ResolveUnifiedMorselPlan(state, *leaf, mode, mrows, ns)) return false;
-    PipelineStreamContext stream_ctx(static_cast<DeviceId>(state.device_id), ns, state.cancel_token_handle);
-    return scan_source_detail::ExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table);
+    if (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u) {
+        if (leaf != &root_node && state.dag_cte_cache->FindBinding(*leaf) != nullptr) return false;
+        for (size_t i = 0u; i < ops.size(); ++i) {
+            if (ops[i] != &root_node && state.dag_cte_cache->FindBinding(*ops[i]) != nullptr) return false;
+        }
+    }
+    if (state.stream_ctx != nullptr) {
+        return scan_source_detail::ExecuteScanFilterProjStageOnPipeline(state, root_node, *state.stream_ctx, out_table, plan_opt);
+    }
+    PipelineStreamContext stream_ctx(static_cast<DeviceId>(state.device_id), 1u, state.cancel_token_handle);
+    return scan_source_detail::ExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table, plan_opt);
 }
 
 } // namespace tenzza

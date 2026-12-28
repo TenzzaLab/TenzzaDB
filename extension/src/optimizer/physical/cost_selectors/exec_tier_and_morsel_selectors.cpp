@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Scan/window lowering metadata and resident-passthrough AQE policy changes are licensed under LicenseRef-MITNAR-1.0.
 // Phase-2 Cost-Based Selectors 4 & 6 (strict -std=c++11; ZERO executor/ includes):
 //   - SINGLE centralized `ExecutionTier` (`Tier1Base` / `Tier2Spec`) planning gate
 //     with fail-closed `forced_variant` validation against `KernelRegistry`
@@ -922,6 +923,10 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::WINDOW: {
+            if (!node.window_lowering.has_scratch_facts ||
+                node.window_lowering.expr_scratch_facts.size() != node.expressions.size()) {
+                PopulateWindowScratchFacts(node);
+            }
             const uint64_t vram_budget =
                 EffectiveQueryVramBudgetBytes(hw, effective_vram_budget);
             const uint64_t est_scratch = EstimateBreakerVramBytes(node, node.est_stats);
@@ -940,6 +945,11 @@ void RunSelector4NodeRecursive(ExecNode &node,
             break;
         }
         case ExecNodeKind::SEQ_SCAN:
+            PopulateScanLoweringDesc(node);
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough =
+                node.scan_lowering.CanPassThroughResidentRefs();
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
+                node.scan_lowering.CanWholeCompressedStoreColdLoad();
             node.phys_plan.scan_strategy =
                 (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr)
                     ? ScanStrategy::TzdbNativeCpuOrGpu
@@ -956,6 +966,8 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::DIRECT_STORAGE_SCAN:
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough = false;
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load = false;
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageCpuDecode;
             node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant = "scan.filtered";
@@ -1002,6 +1014,16 @@ void RunSelector4NodeRecursive(ExecNode &node,
     node.phys_plan.set_disable_spec_expr_flag = false;
 
     if (node.kind == ExecNodeKind::SEQ_SCAN || node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+        if (node.kind == ExecNodeKind::SEQ_SCAN) {
+            PopulateScanLoweringDesc(node);
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough =
+                node.scan_lowering.CanPassThroughResidentRefs();
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
+                node.scan_lowering.CanWholeCompressedStoreColdLoad();
+        } else {
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough = false;
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load = false;
+        }
         if (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageGpuResident;
         } else if (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr) {
@@ -1183,6 +1205,10 @@ void RunSelector4NodeRecursive(ExecNode &node,
     }
 
     if (node.kind == ExecNodeKind::WINDOW) {
+        if (!node.window_lowering.has_scratch_facts ||
+            node.window_lowering.expr_scratch_facts.size() != node.expressions.size()) {
+            PopulateWindowScratchFacts(node);
+        }
         const uint64_t vram_budget =
             EffectiveQueryVramBudgetBytes(hw, effective_vram_budget);
         const uint64_t est_scratch = EstimateBreakerVramBytes(node, node.est_stats);

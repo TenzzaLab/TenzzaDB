@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Budget-source metadata reporting in GetStats is licensed under LicenseRef-MITNAR-1.0.
 // Per-device unified MemoryArbitrator implementation & C ABI exports (7 symbols).
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "runtime/memory_arbitrator.hpp"
@@ -26,6 +27,13 @@ constexpr uint64_t kPoolArenaAlignBytes = workspace::alignment;
 constexpr uint64_t kPoolMinBlockBytes = 4096ULL;
 constexpr uint64_t kPoolHeadroomCheckMinBytes = 32ULL << 20;
 constexpr uint64_t kLargeIdleSlabCheckBytes = 64ULL << 20;
+
+// Internal non-ABI budget-source metadata carried in TenzzaMemoryArbitratorStats::_pad[0].
+// Zero means legacy engine / Metal / unknown source -> caller conservatively forbids borrowing.
+constexpr uint8_t kArbBudgetMetaKnownFlag = 0x01u;
+constexpr uint8_t kArbBudgetMetaApiOverrideFlag = 0x02u;
+constexpr uint8_t kArbBudgetMetaEnvVramOnlyFlag = 0x04u;
+constexpr uint8_t kArbBudgetMetaEnvBaseBorrowPermittedFlag = 0x08u;
 
 uint64_t ParseEnvU64OrZero(const char *name) {
     const char *raw = std::getenv(name);
@@ -1336,8 +1344,32 @@ void MemoryArbitrator::GetStats(TenzzaMemoryArbitratorStats *out) const {
         store_arb = store_arb_live_bytes_;
     }
 
+    const uint64_t api_budget = explicit_budget_bytes_.load(std::memory_order_acquire);
+    const uint64_t env_vram_budget = MiBToBytesClamped(ParseEnvU64OrZero("TENZZA_VRAM_BUDGET_MB"));
+    const bool env_store_budget_present = (std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES") != nullptr);
+    uint64_t eff_explicit = (api_budget > 0ULL) ? api_budget : env_vram_budget;
+    if (eff_explicit > 0ULL && profile_.total_vram_bytes > 0ULL) {
+        eff_explicit = std::min<uint64_t>(eff_explicit, profile_.total_vram_bytes);
+    }
+    uint64_t eff_budget = eff_explicit;
+    if (eff_budget == 0ULL) {
+        const uint64_t total = profile_.total_vram_bytes;
+        eff_budget = (total == 0ULL)
+                         ? (8192ULL << 20)
+                         : ((total / 100ULL) * 78ULL + ((total % 100ULL) * 78ULL) / 100ULL);
+    }
+    uint8_t budget_meta = kArbBudgetMetaKnownFlag;
+    if (api_budget > 0ULL) {
+        budget_meta |= kArbBudgetMetaApiOverrideFlag;
+    } else if (env_vram_budget > 0ULL) {
+        budget_meta |= kArbBudgetMetaEnvVramOnlyFlag;
+        if (device_id_ == 0 && !env_store_budget_present) {
+            budget_meta |= kArbBudgetMetaEnvBaseBorrowPermittedFlag;
+        }
+    }
+
     out->total_vram_bytes = profile_.total_vram_bytes;
-    out->effective_budget_bytes = EffectiveBudgetBytes();
+    out->effective_budget_bytes = eff_budget;
     out->store_live_bytes = store_live_base + store_arb;
     out->store_pinned_bytes = store_pinned;
     out->query_live_bytes = q_live;
@@ -1354,6 +1386,7 @@ void MemoryArbitrator::GetStats(TenzzaMemoryArbitratorStats *out) const {
     out->reclaim_tier2_count = reclaim_tier2_count_.load(std::memory_order_relaxed);
     out->reclaim_tier3_spill_count = reclaim_tier3_spill_count_.load(std::memory_order_relaxed);
     out->unified_memory = profile_.unified_memory;
+    out->_pad[0] = budget_meta;
 }
 
 void GetGlobalDeviceVramStats(uint64_t *live_bytes_out, uint64_t *peak_bytes_out) {

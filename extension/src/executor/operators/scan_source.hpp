@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Preselected scan AQE mode and pin lifetime changes are licensed under LicenseRef-MITNAR-1.0.
 // 3-Facet Push-Based GPU Scan Source (`GpuScanSource` + `ScanOperatorDescriptor`) &
 // Single Exhaustive `switch (ScanDispatchKind)` Linear Scan/Filter/Projection Execution.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO mutable statics;
@@ -8,6 +9,7 @@
 #include "abi/column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "common/error_and_cancel.hpp"
+#include "executor/aqe_runtime.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/gpu_morsel.hpp"
 #include "executor/ops_internal.hpp"
@@ -51,26 +53,33 @@ enum class MorselMode : uint8_t { WholeResident = 0, StreamingRowGroup = 1 };
 struct GpuScanSourceDesc {
     GpuScanSourceKind source_kind;
     MorselMode morsel_mode;
+    AqeScanMorselChoice aqe_planned_choice;
     uint64_t initial_morsel_rows;
     uint32_t num_streams;
     bool allow_sip_bloom;
+    bool switched_from_streaming;
     std::vector<idx_t> projected_col_indices;
     uint32_t pushed_filter_count;
     CommittedEpoch committed_epoch;
     TableMvccCacheStatus mvcc_status;
     GpuScanSourceDesc()
         : source_kind(GpuScanSourceKind::DUCKDB_MVCC_STREAM), morsel_mode(MorselMode::WholeResident),
-          initial_morsel_rows(0ULL), num_streams(2u), allow_sip_bloom(false), pushed_filter_count(0u),
+          aqe_planned_choice(AqeScanMorselChoice::WholeResident),
+          initial_morsel_rows(0ULL), num_streams(2u), allow_sip_bloom(false),
+          switched_from_streaming(false), pushed_filter_count(0u),
           committed_epoch(0ULL), mvcc_status(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY) {}
 };
 
 GpuScanSourceDesc BuildGpuScanSourceDesc(ExecRuntimeState &state, const ExecNode &scan_node,
-                                         const PhysicalNodePlan *plan_opt = nullptr);
+                                         const PhysicalNodePlan *plan_opt = nullptr,
+                                         const AqeScanModeDecision *preselected_mode_opt = nullptr,
+                                         AqeScanModeDecision *resolved_mode_out = nullptr);
 
 class GpuScanSource final : public GpuSource {
 public:
     GpuScanSource(ExecRuntimeState &state, const ExecNode &scan_node, const ExecNode *stacked_filter_opt = nullptr,
-                  const PhysicalNodePlan *plan_opt = nullptr, bool allow_lazy_varchar_mask = true);
+                  const PhysicalNodePlan *plan_opt = nullptr, bool allow_lazy_varchar_mask = true,
+                  const AqeScanModeDecision *preselected_mode_opt = nullptr);
     ~GpuScanSource() override;
     GpuScanSource(const GpuScanSource &) = delete;
     GpuScanSource &operator=(const GpuScanSource &) = delete;
@@ -92,7 +101,9 @@ public:
 private:
     void InitDuckDbMvccStream();
     bool NextDuckDbMvccMorsel(DeviceId device_id, uint64_t target_morsel_rows, DeviceTable &table_out);
-    bool NextSingleShotTable(DeviceId device_id, DeviceTable &table_out, bool &is_resident_out);
+    bool NextSingleShotTable(DeviceId device_id, DeviceTable &table_out, bool &is_resident_out,
+                             AqeScanDeclineReason &decline_reason_out,
+                             std::string &decline_detail_out, bool &scan_work_started_out);
 
     ExecRuntimeState &state_;
     const ExecNode &node_;
@@ -100,6 +111,8 @@ private:
     const PhysicalNodePlan &phys_plan_;
     bool allow_lazy_varchar_mask_;
     GpuScanSourceDesc desc_;
+    bool has_pending_aqe_trigger_;
+    AqeTriggerRecord pending_aqe_trigger_;
     uint64_t next_morsel_id_, emitted_rows_;
     bool initialized_, eof_, mvcc_pushdown_proj_;
     vector<LogicalType> mvcc_scan_types_;
@@ -187,7 +200,8 @@ bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNo
 
 uint64_t GetConfiguredMorselRows(ClientContext &context);
 bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node,
-                                         DeviceTable &out_table);
+                                         DeviceTable &out_table,
+                                         const PhysicalNodePlan *plan_opt = nullptr);
 
 namespace ops_detail {
 bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input,
@@ -226,12 +240,16 @@ bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_node
 
 namespace scan_source_detail {
 uint64_t ReadConfiguredMorselRows(const ClientContext &client);
+AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode &scan_node,
+                                         const PhysicalNodePlan *plan_opt = nullptr,
+                                         bool record_aqe_trigger = false);
 bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &scan_node, MorselMode &mode_out,
                               uint64_t &morsel_rows_out, uint32_t &num_streams_out);
 bool UnwindLinearScanFilterProjChain(const ExecNode &start_node, std::vector<const ExecNode *> &ops_bottom_up,
                                      const ExecNode *&leaf_scan_out);
 DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode &node, DeviceTable input);
-DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bottom_up, DeviceTable morsel);
+DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bottom_up,
+                                        DeviceTable morsel, bool preserve_single_shot_meta = false);
 bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx,
                                           DeviceTable &out_table, const PhysicalNodePlan *plan_opt = nullptr);
 DeviceTable ExecuteUnifiedScanNode(ExecRuntimeState &state, const ExecNode &node);
@@ -251,9 +269,16 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const ops_deta
                                          std::unordered_map<uint32_t, DeviceColumn> &resident_refs, bool &has_selection_out,
                                          DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null,
                                          bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask,
-                                         DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt = nullptr);
+                                         DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt = nullptr,
+                                         AqeScanDeclineReason *decline_reason_out = nullptr,
+                                         std::string *decline_detail_out = nullptr,
+                                         bool *scan_work_started_out = nullptr);
 bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &scan_node, const ExecNode *extra_filter_or_null,
-                                  DeviceTable &out_table, bool allow_lazy_varchar_mask = true, const PhysicalNodePlan *plan_opt = nullptr);
+                                  DeviceTable &out_table, bool allow_lazy_varchar_mask = true, const PhysicalNodePlan *plan_opt = nullptr,
+                                  AqeScanDeclineReason *decline_reason_out = nullptr,
+                                  std::string *decline_detail_out = nullptr,
+                                  bool *scan_work_started_out = nullptr,
+                                  bool *is_duck_non_tzdb_out = nullptr);
 #endif
 } // namespace scan_source_detail
 

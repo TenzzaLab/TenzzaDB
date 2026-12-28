@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Cold-load budget, upper-bound footprint, and upload-pin changes are licensed under LicenseRef-MITNAR-1.0.
 // Unified pure-storage TZDB row-group GPU loader, VRAM budget/metadata/ZoneMap tautology
 // pruner, verified min-max metadata extractor, and reusable RG-slice GPU column loaders.
 // Strict -std=c++11; ZERO executor/, optimizer/, or planner/ includes (SC-12).
@@ -7,6 +8,7 @@
 #include "abi/column_bridge.hpp"
 #include "plan/exec_ir.hpp"
 #include "storage/tzdb_store.hpp"
+#include "tenzza_primitives_api.h"
 #include "tenzza_storage_api.h"
 
 #include "duckdb/common/types.hpp"
@@ -44,13 +46,72 @@ struct TzdbGpuColSpec {
           is_varchar(is_v_p), is_row_id(is_rid_p) {}
 };
 
+enum class ColdStoreArbBudgetSource : uint8_t {
+    Unknown = 0,
+    AutoDefault = 1,
+    EnvVramOnly = 2,
+    ApiExplicit = 3,
+};
+
+struct ColdStoreBudgetInput {
+    uint64_t env_store_budget_bytes;
+    uint64_t env_vram_budget_bytes;
+    bool env_store_budget_present;
+    bool has_arb_stats;
+    ColdStoreArbBudgetSource arb_budget_source;
+    bool arb_env_base_borrow_permitted;
+    uint64_t arb_effective_budget_bytes;
+    uint64_t arb_total_vram_bytes;
+    uint64_t arb_store_live_bytes;
+    uint64_t arb_query_live_bytes;
+    uint64_t arb_scratch_live_bytes;
+    uint64_t fallback_total_vram_bytes;
+    uint64_t fallback_free_vram_bytes;
+    bool allow_env_base_borrowing;
+
+    ColdStoreBudgetInput()
+        : env_store_budget_bytes(0ULL), env_vram_budget_bytes(0ULL),
+          env_store_budget_present(false), has_arb_stats(false),
+          arb_budget_source(ColdStoreArbBudgetSource::Unknown),
+          arb_env_base_borrow_permitted(false), arb_effective_budget_bytes(0ULL),
+          arb_total_vram_bytes(0ULL), arb_store_live_bytes(0ULL), arb_query_live_bytes(0ULL),
+          arb_scratch_live_bytes(0ULL), fallback_total_vram_bytes(0ULL),
+          fallback_free_vram_bytes(0ULL), allow_env_base_borrowing(false) {}
+};
+
+struct ColdStoreBudgetBounds {
+    bool budget_known;
+    bool borrowing_active;
+    uint64_t store_share_cap_bytes;
+    uint64_t effective_admission_cap_bytes;
+    uint64_t borrow_reserve_bytes;
+
+    ColdStoreBudgetBounds()
+        : budget_known(false), borrowing_active(false), store_share_cap_bytes(0ULL),
+          effective_admission_cap_bytes(0ULL), borrow_reserve_bytes(0ULL) {}
+};
+
+typedef bool (*ColdColUploadFn)(void *ctx, const TzdbGpuColSpec &spec);
+
 // GPU VRAM budget, store layout mapping, and base column resident upload helpers.
+void PopulateColdStoreBudgetFromArbStats(const TenzzaMemoryArbitratorStats &st,
+                                         ColdStoreBudgetInput &in_io);
+ColdStoreBudgetBounds ResolveColdStoreBudgetBounds(const ColdStoreBudgetInput &in);
+bool EvaluateColdColVramTight(const ColdStoreBudgetInput &in, uint64_t running_resident_bytes,
+                              uint64_t est_col_bytes, uint64_t explicit_budget_override = 0ULL);
 bool IsVramTightForColdColStorage(uint64_t running_resident_bytes, uint64_t est_col_bytes,
                                   uint64_t budget_bytes);
+bool IsVramTightForColdBaseLoadStorage(int32_t device_id, uint64_t running_resident_bytes,
+                                       uint64_t est_col_bytes);
 uint64_t EstimateCoordinatedStoreBudgetBytesStorage();
 uint64_t GetStoreResidentBytesSafeStorage(const TenzzaColumnStoreAPI *store);
 bool MapTzdbStoreLayoutToStorageKind(int32_t layout, bool is_varchar,
                                      TenzzaColumnStorageKind &out_kind);
+bool EnsureStoreBaseColumnRefsWithUploader(int32_t device_id, const TenzzaColumnStoreAPI *store,
+                                           uint64_t table_hash, uint64_t total_rows,
+                                           const std::vector<TzdbGpuColSpec> &specs,
+                                           ColdColUploadFn upload_fn, void *upload_ctx,
+                                           std::unordered_map<uint32_t, DeviceColumn> &refs_out);
 bool EnsureStoreBaseColumnRefsStorage(ClientContext &client, int32_t device_id,
                                       const TzdbTableHandle *tz_or_null,
                                       DuckTableEntry *dt_or_null, const TenzzaColumnStoreAPI *store,
@@ -58,12 +119,18 @@ bool EnsureStoreBaseColumnRefsStorage(ClientContext &client, int32_t device_id,
                                       const std::vector<TzdbGpuColSpec> &specs,
                                       std::unordered_map<uint32_t, DeviceColumn> &refs_out);
 
-// TZDB storage metadata, column GPU footprint, touched RGs, and selective row-ID fetch.
+// TZDB storage metadata, saturating upper-bound column GPU footprint, touched RGs, and selective fetch.
 void SetTzdbStorageStatsMeta(const TzdbTableHandle &tz);
 void CollectTouchedTzdbRowGroups(const TzdbTableHandle &tz, const std::vector<uint32_t> &h_rids,
                                  std::vector<uint32_t> &touched_out);
 uint64_t SumTouchedTzdbUncompBytes(const TzdbTableHandle &tz, uint32_t cidx,
                                    const std::vector<uint32_t> &touched);
+uint64_t BoundTzdbFixedColGpuBytesUpper(const TzdbFixedDecodeChunkDesc *chunks, uint32_t num_chunks,
+                                        uint8_t type_width, bool is_signed, bool is_floating,
+                                        bool stream_upload_available = true);
+uint64_t BoundTzdbVarcharColGpuBytesUpper(const TzdbVarcharDecodeChunkDesc *chunks,
+                                          uint32_t num_chunks,
+                                          bool stream_upload_available = true);
 uint64_t EstimateTzdbFullColGpuBytesStorage(const TzdbTableHandle &tz, uint32_t cidx,
                                             bool is_varchar, bool is_row_id);
 bool ShouldSelectiveFetchColdTzdbColStorage(const TzdbTableHandle &tz, uint32_t cidx,

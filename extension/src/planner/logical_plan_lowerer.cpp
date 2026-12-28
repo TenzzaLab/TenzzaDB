@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// The ASOF partition lowering change is licensed under LicenseRef-MITNAR-1.0.
+// The ASOF partition lowering and scan/window lowering metadata changes are licensed under LicenseRef-MITNAR-1.0.
 // Plan-time logical-plan lowering & forced-variant capability validation ([OWNER:PLANNER_LOWER]):
 //   - CanLowerLogicalPlanToExec
 //   - LowerLogicalPlanToExecTree
@@ -28,6 +28,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -53,6 +54,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -471,6 +473,11 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 node->table_filters = std::move(remapped);
             }
         }
+        PopulateScanLoweringDesc(*node);
+        node->phys_plan.aqe_fallback.allow_whole_resident_passthrough =
+            node->scan_lowering.CanPassThroughResidentRefs();
+        node->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
+            node->scan_lowering.CanWholeCompressedStoreColdLoad();
         return node;
     }
 
@@ -1015,6 +1022,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->expressions.push_back(win.expressions[i]->Copy());
         }
         node->window_lowering.all_frames_supported = true;
+        PopulateWindowScratchFacts(*node);
         return FinishLowerChildren(context, op, std::move(node), 1u,
                                    "LogicalWindow must have exactly 1 child", fail_reason);
     }
@@ -1429,7 +1437,219 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
     }
 }
 
+bool ExprTouchesVarcharStatic(const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::VARCHAR) {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &ch) {
+        if (!found && ExprTouchesVarcharStatic(ch)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+uint32_t FixedBridgeElementBytes(TenzzaDType dt) {
+    switch (dt) {
+    case TENZZA_DTYPE_BOOL:
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_U8:
+        return 1u;
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_U16:
+        return 2u;
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_F32:
+        return 4u;
+    case TENZZA_DTYPE_I64:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_F64:
+        return 8u;
+    case TENZZA_DTYPE_I128:
+        return 16u;
+    default:
+        return 0u;
+    }
+}
+
+bool IsFixedFastWinPartType(const LogicalType &lt, uint32_t max_bytes) {
+    if (lt.IsNested() || lt.id() == LogicalTypeId::VARCHAR || lt.id() == LogicalTypeId::BLOB) {
+        return false;
+    }
+    const ColumnTypeInfo info = ResolveColumnType(lt);
+    if (!info.Supported() || info.dtype == TENZZA_DTYPE_VARCHAR || info.dtype == TENZZA_DTYPE_I128) {
+        return false;
+    }
+    const uint32_t eb = FixedBridgeElementBytes(info.dtype);
+    return eb > 0u && eb <= max_bytes;
+}
+
+WindowExprScratchFacts ComputeWindowExprScratchFactsStatic(const Expression *expr_ptr) {
+    WindowExprScratchFacts facts;
+    if (!expr_ptr || expr_ptr->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+        return facts;
+    }
+    facts.valid_window = true;
+    const BoundWindowExpression &we = expr_ptr->Cast<BoundWindowExpression>();
+    const LogicalType &rt = we.return_type;
+    facts.return_is_i128 =
+        (rt.id() == LogicalTypeId::HUGEINT || rt.id() == LogicalTypeId::UHUGEINT);
+
+    if (!rt.IsNested() && rt.id() != LogicalTypeId::VARCHAR && rt.id() != LogicalTypeId::BLOB) {
+        const ColumnTypeInfo info = ResolveColumnType(rt);
+        const uint32_t eb = FixedBridgeElementBytes(info.dtype);
+        if (info.Supported() && info.dtype != TENZZA_DTYPE_VARCHAR && eb > 0u) {
+            facts.is_fixed_width_output = true;
+            facts.fixed_output_elem_bytes = eb;
+        }
+    }
+
+    for (size_t i = 0u; !facts.touches_varchar_key && i < we.partitions.size(); ++i) {
+        if (we.partitions[i] && ExprTouchesVarcharStatic(*we.partitions[i])) {
+            facts.touches_varchar_key = true;
+        }
+    }
+    for (size_t i = 0u; !facts.touches_varchar_key && i < we.orders.size(); ++i) {
+        if (we.orders[i].expression && ExprTouchesVarcharStatic(*we.orders[i].expression)) {
+            facts.touches_varchar_key = true;
+        }
+    }
+    for (size_t i = 0u; !facts.touches_varchar_val && i < we.children.size(); ++i) {
+        if (we.children[i] && ExprTouchesVarcharStatic(*we.children[i])) {
+            facts.touches_varchar_val = true;
+        }
+    }
+    if (rt.id() == LogicalTypeId::VARCHAR) {
+        facts.touches_varchar_val = true;
+    }
+
+    facts.is_heavy_frame =
+        we.distinct || we.exclude_clause != WindowExcludeMode::NO_OTHER || we.ignore_nulls ||
+        we.filter_expr != nullptr || !we.arg_orders.empty() ||
+        we.start == WindowBoundary::EXPR_PRECEDING_ROWS ||
+        we.start == WindowBoundary::EXPR_FOLLOWING_ROWS ||
+        we.end == WindowBoundary::EXPR_PRECEDING_ROWS ||
+        we.end == WindowBoundary::EXPR_FOLLOWING_ROWS ||
+        we.start == WindowBoundary::EXPR_PRECEDING_RANGE ||
+        we.start == WindowBoundary::EXPR_FOLLOWING_RANGE ||
+        we.end == WindowBoundary::EXPR_PRECEDING_RANGE ||
+        we.end == WindowBoundary::EXPR_FOLLOWING_RANGE ||
+        we.start == WindowBoundary::EXPR_PRECEDING_GROUPS ||
+        we.start == WindowBoundary::EXPR_FOLLOWING_GROUPS ||
+        we.end == WindowBoundary::EXPR_PRECEDING_GROUPS ||
+        we.end == WindowBoundary::EXPR_FOLLOWING_GROUPS;
+
+    facts.qualify_top1_shape_ok =
+        we.GetExpressionType() == ExpressionType::WINDOW_ROW_NUMBER && !we.distinct &&
+        !we.filter_expr;
+
+    if (we.partitions.empty()) {
+        facts.hash_part_key_role = WindowHashPartKeyRole::FIXED_FAST;
+    } else if (we.partitions.size() == 1u && we.partitions[0]) {
+        if (IsFixedFastWinPartType(we.partitions[0]->return_type, 8u)) {
+            facts.hash_part_key_role = WindowHashPartKeyRole::FIXED_FAST;
+        } else if (we.partitions[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+            const ExpressionClass pcls = we.partitions[0]->GetExpressionClass();
+            if (pcls == ExpressionClass::BOUND_COLUMN_REF) {
+                facts.hash_part_key_role = WindowHashPartKeyRole::SINGLE_VARCHAR_COL_REF;
+                facts.hash_part_varchar_binding =
+                    we.partitions[0]->Cast<BoundColumnRefExpression>().binding;
+            } else if (pcls == ExpressionClass::BOUND_REF) {
+                facts.hash_part_key_role = WindowHashPartKeyRole::SINGLE_VARCHAR_BOUND_REF;
+                facts.hash_part_varchar_ref_idx =
+                    we.partitions[0]->Cast<BoundReferenceExpression>().index;
+            }
+        }
+    } else if (we.partitions.size() == 2u && we.partitions[0] && we.partitions[1] &&
+               IsFixedFastWinPartType(we.partitions[0]->return_type, 4u) &&
+               IsFixedFastWinPartType(we.partitions[1]->return_type, 4u)) {
+        facts.hash_part_key_role = WindowHashPartKeyRole::FIXED_FAST;
+    }
+
+    const bool fp = we.orders.empty() && we.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+                    (we.end == WindowBoundary::UNBOUNDED_FOLLOWING ||
+                     we.end == WindowBoundary::CURRENT_ROW_RANGE) &&
+                    !we.distinct && !we.ignore_nulls && !we.filter_expr && we.arg_orders.empty() &&
+                    we.exclude_clause == WindowExcludeMode::NO_OTHER &&
+                    we.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && we.aggregate;
+    if (fp && !facts.touches_varchar_val) {
+        const std::string fn = CanonicalizeDuckDbFuncName(we.aggregate->name);
+        facts.is_unord_fast_agg_shape =
+            (fn == "count_star" || fn == "count" || fn == "sum" ||
+             fn == "avg" || fn == "min" || fn == "max");
+    }
+    return facts;
+}
+
 } // namespace
+
+void PopulateScanLoweringDesc(ExecNode &node) {
+    ScanLoweringDesc desc;
+    if (node.kind != ExecNodeKind::SEQ_SCAN) {
+        node.scan_lowering = desc;
+        return;
+    }
+    desc.populated = true;
+    desc.has_scan_filters =
+        !node.expressions.empty() ||
+        (node.table_filters && !node.table_filters->filters.empty());
+    desc.has_outputs = !node.output_bindings.empty();
+    desc.has_virtual_or_rowid_output = false;
+
+    const size_t n_out = node.output_bindings.size();
+    const bool use_proj =
+        (node.table_function.projection_pushdown && !node.projection_ids.empty());
+    if (n_out > 0u) {
+        if (node.column_ids.empty()) {
+            desc.has_virtual_or_rowid_output = true;
+        } else {
+            for (size_t i = 0u; i < n_out; ++i) {
+                if (use_proj && i >= node.projection_ids.size()) {
+                    desc.has_virtual_or_rowid_output = true;
+                    break;
+                }
+                const idx_t rel = use_proj ? node.projection_ids[i] : static_cast<idx_t>(i);
+                if (rel >= node.column_ids.size()) {
+                    desc.has_virtual_or_rowid_output = true;
+                    break;
+                }
+                const ColumnIndex &ci = node.column_ids[rel];
+                if (ci.IsRowIdColumn() || ci.IsVirtualColumn() || ci.IsEmptyColumn()) {
+                    desc.has_virtual_or_rowid_output = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint32_t bpr = 0u;
+    for (size_t i = 0u; i < node.output_types.size(); ++i) {
+        const ColumnTypeInfo info = ResolveColumnType(node.output_types[i]);
+        if (info.Supported()) {
+            bpr += (info.dtype == TENZZA_DTYPE_VARCHAR) ? 32u : FixedBridgeElementBytes(info.dtype);
+        } else {
+            bpr += 8u;
+        }
+    }
+    desc.est_output_row_bytes = std::max<uint32_t>(8u, std::min<uint32_t>(1024u, bpr));
+    node.scan_lowering = desc;
+}
+
+void PopulateWindowScratchFacts(ExecNode &node) {
+    node.window_lowering.expr_scratch_facts.clear();
+    node.window_lowering.has_scratch_facts = false;
+    if (node.kind != ExecNodeKind::WINDOW) {
+        return;
+    }
+    node.window_lowering.expr_scratch_facts.reserve(node.expressions.size());
+    for (size_t w = 0u; w < node.expressions.size(); ++w) {
+        node.window_lowering.expr_scratch_facts.push_back(
+            ComputeWindowExprScratchFactsStatic(node.expressions[w].get()));
+    }
+    node.window_lowering.has_scratch_facts = true;
+}
 
 bool CanLowerLogicalPlanToExec(ClientContext &context, const LogicalOperator &root,
                                   std::string &fail_reason) {

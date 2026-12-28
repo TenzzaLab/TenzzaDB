@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
+// Partition mask and precomputed window scratch-bound changes are licensed under LicenseRef-MITNAR-1.0.
 // Hash-partitioned memory-bounded GPU WINDOW execution (and QUALIFY filter-in-partition)
 // driven via `AqeReason::LiveVramHeadroom` and explicit `partition_depth` (ZERO TLS / statics).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO SC-07/SC-08 hits.
@@ -88,30 +88,39 @@ inline bool ExprTouchesVarcharWin(const Expression &expr) {
     return found;
 }
 
-inline bool IsWinHashFastPartKeys(const BoundWindowExpression &we, const DeviceTable *in_opt) {
-    if (we.partitions.empty()) return true;
-    auto fixed_dt = [](const LogicalType &lt, uint32_t mb) {
-        TenzzaDType dt = TENZZA_DTYPE_I64;
-        return !lt.IsNested() && lt.id() != LogicalTypeId::VARCHAR && lt.id() != LogicalTypeId::BLOB &&
-               TryMapLogicalTypeToBridgeDType(lt, dt) && dt != TENZZA_DTYPE_VARCHAR && dt != TENZZA_DTYPE_I128 && DTypeElementBytes(dt) <= mb;
-    };
-    if (we.partitions.size() == 1u && we.partitions[0]) {
-        if (fixed_dt(we.partitions[0]->return_type, 8u)) return true;
-        if (in_opt && we.partitions[0]->return_type.id() == LogicalTypeId::VARCHAR) {
-            idx_t sl = in_opt->columns.size();
-            const ExpressionClass cls = we.partitions[0]->GetExpressionClass();
-            if (cls == ExpressionClass::BOUND_COLUMN_REF) { if (!in_opt->FindColumnByBinding(we.partitions[0]->Cast<BoundColumnRefExpression>().binding, sl)) sl = in_opt->columns.size(); }
-            else if (cls == ExpressionClass::BOUND_REF) sl = we.partitions[0]->Cast<BoundReferenceExpression>().index;
-            if (sl < in_opt->columns.size()) {
-                const auto &c = in_opt->columns[sl];
-                return (c.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF || c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) &&
-                       (c.IsDirectStoreRef() || c.CanUseIndexedFlexStr());
-            }
+struct WindowScratchBounds {
+    uint64_t candidate_bytes;
+    uint64_t sort_bytes;
+
+    WindowScratchBounds() : candidate_bytes(0ULL), sort_bytes(0ULL) {}
+};
+
+inline bool IsWinHashFastPartKeyLive(const WindowExprScratchFacts &facts, const DeviceTable *in_opt) {
+    switch (facts.hash_part_key_role) {
+    case WindowHashPartKeyRole::FIXED_FAST:
+        return true;
+    case WindowHashPartKeyRole::SINGLE_VARCHAR_COL_REF: {
+        if (!in_opt) return false;
+        idx_t sl = in_opt->columns.size();
+        if (!in_opt->FindColumnByBinding(facts.hash_part_varchar_binding, sl) || sl >= in_opt->columns.size()) {
+            return false;
         }
+        const auto &c = in_opt->columns[sl];
+        return (c.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+                c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) &&
+               (c.IsDirectStoreRef() || c.CanUseIndexedFlexStr());
+    }
+    case WindowHashPartKeyRole::SINGLE_VARCHAR_BOUND_REF: {
+        if (!in_opt || facts.hash_part_varchar_ref_idx >= in_opt->columns.size()) return false;
+        const auto &c = in_opt->columns[facts.hash_part_varchar_ref_idx];
+        return (c.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+                c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) &&
+               (c.IsDirectStoreRef() || c.CanUseIndexedFlexStr());
+    }
+    case WindowHashPartKeyRole::NONE:
+    default:
         return false;
     }
-    return we.partitions.size() == 2u && we.partitions[0] && we.partitions[1] &&
-           fixed_dt(we.partitions[0]->return_type, 4u) && fixed_dt(we.partitions[1]->return_type, 4u);
 }
 
 inline DeviceTable GatherPartitionSliceTableOnGpu(const DeviceTable &in, const std::vector<uint8_t> &used,
@@ -123,48 +132,69 @@ inline DeviceTable GatherPartitionSliceTableOnGpu(const DeviceTable &in, const s
     return sl;
 }
 
-inline uint64_t EstimateWindowScratchBytes(const ExecNode &node, const DeviceTable *input_opt,
-                                           const std::vector<uint8_t> *win_needed_or_null,
-                                           uint64_t row_count, bool is_qualify_top1 = false,
-                                           bool is_tier1 = false) {
-    bool any_vkey = false, any_vval = false, any_heavy = false, any_i128 = false, all_unord_fast = !is_tier1;
-    size_t active_wins = 0u; const BoundWindowExpression *first_we = nullptr;
-    for (size_t w = 0u; w < node.expressions.size(); ++w) {
+inline WindowScratchBounds ComputeWindowScratchBounds(const ExecNode &node, const DeviceTable *input_opt,
+                                                      const std::vector<uint8_t> *win_needed_or_null,
+                                                      uint64_t row_count, bool is_qualify_top1 = false,
+                                                      bool is_tier1 = false) {
+    const WindowLoweringDesc &wl = node.window_lowering;
+    if (!wl.has_scratch_facts || wl.expr_scratch_facts.size() != node.expressions.size()) {
+        throw InternalException(
+            std::string(OwnerTag(OwnerComponent::PlannerLower)) +
+            " WINDOW node missing precomputed WindowExprScratchFacts");
+    }
+    bool any_vkey = false, any_vval = false, any_heavy = false, any_i128 = false;
+    bool all_unord_fast = true;
+    size_t active_wins = 0u;
+    const WindowExprScratchFacts *first_facts = nullptr;
+
+    for (size_t w = 0u; w < wl.expr_scratch_facts.size(); ++w) {
         if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
-        if (!node.expressions[w] || node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) continue;
-        ++active_wins; const auto &we = node.expressions[w]->Cast<BoundWindowExpression>(); if (!first_we) first_we = &we;
-        if (we.return_type.id() == LogicalTypeId::HUGEINT || we.return_type.id() == LogicalTypeId::UHUGEINT) any_i128 = true;
-        for (size_t i = 0u; !any_vkey && i < we.partitions.size(); ++i) if (we.partitions[i] && ExprTouchesVarcharWin(*we.partitions[i])) any_vkey = true;
-        for (size_t i = 0u; !any_vkey && i < we.orders.size(); ++i) if (we.orders[i].expression && ExprTouchesVarcharWin(*we.orders[i].expression)) any_vkey = true;
-        for (size_t i = 0u; !any_vval && i < we.children.size(); ++i) if (we.children[i] && ExprTouchesVarcharWin(*we.children[i])) any_vval = true;
-        if (we.return_type.id() == LogicalTypeId::VARCHAR) any_vval = true;
-        if (we.distinct || we.exclude_clause != WindowExcludeMode::NO_OTHER || we.ignore_nulls || we.filter_expr != nullptr || !we.arg_orders.empty() ||
-            we.start == WindowBoundary::EXPR_PRECEDING_ROWS || we.start == WindowBoundary::EXPR_FOLLOWING_ROWS ||
-            we.end == WindowBoundary::EXPR_PRECEDING_ROWS || we.end == WindowBoundary::EXPR_FOLLOWING_ROWS ||
-            we.start == WindowBoundary::EXPR_PRECEDING_RANGE || we.start == WindowBoundary::EXPR_FOLLOWING_RANGE ||
-            we.end == WindowBoundary::EXPR_PRECEDING_RANGE || we.end == WindowBoundary::EXPR_FOLLOWING_RANGE ||
-            we.start == WindowBoundary::EXPR_PRECEDING_GROUPS || we.start == WindowBoundary::EXPR_FOLLOWING_GROUPS ||
-            we.end == WindowBoundary::EXPR_PRECEDING_GROUPS || we.end == WindowBoundary::EXPR_FOLLOWING_GROUPS) any_heavy = true;
-        if (all_unord_fast) {
-            const bool fp = we.orders.empty() && we.start == WindowBoundary::UNBOUNDED_PRECEDING &&
-                            (we.end == WindowBoundary::UNBOUNDED_FOLLOWING || we.end == WindowBoundary::CURRENT_ROW_RANGE) &&
-                            !we.distinct && !we.ignore_nulls && !we.filter_expr && we.arg_orders.empty() &&
-                            we.exclude_clause == WindowExcludeMode::NO_OTHER && we.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && we.aggregate;
-            const std::string fn = fp ? CanonicalizeDuckDbFuncName(we.aggregate->name) : std::string();
-            if (!fp || any_vval || !IsWinHashFastPartKeys(we, input_opt) ||
-                !(fn == "count_star" || fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max")) all_unord_fast = false;
+        const WindowExprScratchFacts &f = wl.expr_scratch_facts[w];
+        if (!f.valid_window) continue;
+        ++active_wins;
+        if (!first_facts) first_facts = &f;
+        any_i128 = any_i128 || f.return_is_i128;
+        any_vkey = any_vkey || f.touches_varchar_key;
+        any_vval = any_vval || f.touches_varchar_val;
+        any_heavy = any_heavy || f.is_heavy_frame;
+        if (all_unord_fast &&
+            (!f.is_unord_fast_agg_shape || f.touches_varchar_val ||
+             !IsWinHashFastPartKeyLive(f, input_opt))) {
+            all_unord_fast = false;
         }
     }
-    if (!is_tier1 && is_qualify_top1 && active_wins == 1u && first_we && !first_we->distinct && !first_we->filter_expr && IsWinHashFastPartKeys(*first_we, input_opt))
-        return std::min<uint64_t>(any_vkey ? (1024ULL << 20) : (512ULL << 20), window_sort_setop_detail::SaturatingMulU64(row_count, any_vkey ? 24ULL : 16ULL));
-    if (all_unord_fast && active_wins >= 1u) return std::min<uint64_t>(512ULL << 20, window_sort_setop_detail::SaturatingMulU64(row_count, 16ULL));
+
     uint64_t bpr = any_i128 ? 96ULL : 64ULL;
     if (any_vkey) bpr = std::max<uint64_t>(bpr, 160ULL);
     if (any_heavy) bpr = std::max<uint64_t>(bpr, any_vval ? 224ULL : 160ULL);
     if (any_vval) bpr += 64ULL;
     if (active_wins > 1u) bpr += static_cast<uint64_t>(active_wins - 1u) * 24ULL;
-    if (node.expressions.size() > active_wins && active_wins >= 1u) bpr += 32ULL;
-    return window_sort_setop_detail::SaturatingMulU64(row_count, bpr);
+    if (wl.expr_scratch_facts.size() > active_wins && active_wins >= 1u) bpr += 32ULL;
+
+    WindowScratchBounds bounds;
+    bounds.sort_bytes = window_sort_setop_detail::SaturatingMulU64(row_count, bpr);
+    bounds.candidate_bytes = bounds.sort_bytes;
+
+    if (!is_tier1) {
+        if (is_qualify_top1 && active_wins == 1u && first_facts &&
+            first_facts->qualify_top1_shape_ok && IsWinHashFastPartKeyLive(*first_facts, input_opt)) {
+            bounds.candidate_bytes = std::min<uint64_t>(
+                any_vkey ? (1024ULL << 20) : (512ULL << 20),
+                window_sort_setop_detail::SaturatingMulU64(row_count, any_vkey ? 24ULL : 16ULL));
+        } else if (all_unord_fast && active_wins >= 1u) {
+            bounds.candidate_bytes = std::min<uint64_t>(
+                512ULL << 20, window_sort_setop_detail::SaturatingMulU64(row_count, 16ULL));
+        }
+    }
+    return bounds;
+}
+
+inline uint64_t EstimateWindowScratchBytes(const ExecNode &node, const DeviceTable *input_opt,
+                                           const std::vector<uint8_t> *win_needed_or_null,
+                                           uint64_t row_count, bool is_qualify_top1 = false,
+                                           bool is_tier1 = false) {
+    return ComputeWindowScratchBounds(node, input_opt, win_needed_or_null, row_count,
+                                      is_qualify_top1, is_tier1).candidate_bytes;
 }
 
 inline void CollectWinInputColsLocal(const DeviceTable &input, const Expression &expr, std::vector<uint8_t> &used) {
@@ -358,23 +388,23 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
     const bool is_t1 = window_sort_setop_detail::IsWssTier1Base(state, &phys_plan);
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool hr_known = (headroom != plan::MemoryBoundedPolicy::kHeadroomUnknown);
-    const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count, false, is_t1 || retry_sort);
+    const WindowScratchBounds bounds =
+        ComputeWindowScratchBounds(node, &input, win_needed_or_null, input.row_count, false, is_t1 || retry_sort);
+    const uint64_t est_scratch = bounds.candidate_bytes;
     const bool fast_fits = hr_known && headroom > 0ULL && est_scratch <= (1024ULL << 20) && est_scratch <= headroom;
     const bool planner_part = force_partitioned || (!fast_fits && phys_plan.cost_selected &&
                               (phys_plan.window_strategy == WindowStrategy::ScratchPartitioned ||
                                phys_plan.window_dispatch == WindowDispatchKind::PartitionedWindow));
     const uint64_t total_n = input.row_count;
-    const size_t n_win = node.expressions.size();
+    const auto &scratch_facts = node.window_lowering.expr_scratch_facts;
+    const size_t n_win = scratch_facts.size();
     std::vector<uint8_t> is_fixed_win(n_win, 0u);
     uint64_t fixed_win_bpr = 0ULL;
     for (size_t w = 0u; w < n_win; ++w) {
         if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
-        TenzzaDType dt = TENZZA_DTYPE_I64;
-        const LogicalType &rt = node.expressions[w]->return_type;
-        if (!rt.IsNested() && rt.id() != LogicalTypeId::VARCHAR && rt.id() != LogicalTypeId::BLOB &&
-            TryMapLogicalTypeToBridgeDType(rt, dt) && dt != TENZZA_DTYPE_VARCHAR) {
+        if (scratch_facts[w].is_fixed_width_output) {
             is_fixed_win[w] = 1u;
-            fixed_win_bpr += std::max<uint64_t>(8ULL, DTypeElementBytes(dt)) * 2ULL + 1ULL;
+            fixed_win_bpr += std::max<uint64_t>(8ULL, static_cast<uint64_t>(scratch_facts[w].fixed_output_elem_bytes)) * 2ULL + 1ULL;
         }
     }
 #if defined(__linux__)
@@ -387,12 +417,10 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
 #endif
     const uint64_t harness_bytes = window_sort_setop_detail::SaturatingMulU64(total_n, spill ? (12ULL + n_win) : (9ULL + fixed_win_bpr));
     // A partition cannot recursively retry if the hash path declines.
-    // Once partitioning is required, size each slice for the sort and
-    // frame workspace even when the initial hash candidate looked cheap.
+    // Once partitioning is required, size each slice using the conservative
+    // sort/frame bound computed from precomputed planner facts.
     const bool slices = spill || planner_part || (hr_known && est_scratch > headroom);
-    const uint64_t slice_scratch = slices && !is_t1 && !retry_sort
-        ? EstimateWindowScratchBytes(node, &input, win_needed_or_null, total_n, false, true)
-        : est_scratch;
+    const uint64_t slice_scratch = slices ? bounds.sort_bytes : est_scratch;
     const AqePartitionModeDecision aqe_dec = AqeRuntimeDriver::SelectAqeWindowMode(
         total_n, slice_scratch, headroom, harness_bytes, planner_part, retry_sort, spill,
         phys_plan.pipeline_stage_id, nullptr);
@@ -531,7 +559,10 @@ inline bool ExecutePartitionedQualifyFilter(ExecRuntimeState &state, const ExecN
     if (!papi.library_loaded || !papi.select_nonzero) return false;
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool is_t1 = window_sort_setop_detail::IsWssTier1Base(state, &win_node.phys_plan);
-    const uint64_t est_scratch = EstimateWindowScratchBytes(win_node, &base_in, nullptr, base_in.row_count, false, is_t1);
+    const WindowScratchBounds bounds =
+        ComputeWindowScratchBounds(win_node, &base_in, nullptr, base_in.row_count, false, is_t1 || retry_sort);
+    const uint64_t est_scratch =
+        (retry_sort || bounds.candidate_bytes > headroom) ? bounds.sort_bytes : bounds.candidate_bytes;
     const AqePartitionModeDecision qdec = AqeRuntimeDriver::SelectAqeWindowMode(
         base_in.row_count, est_scratch, headroom, window_sort_setop_detail::SaturatingMulU64(base_in.row_count, 5ULL),
         false, retry_sort, false, win_node.phys_plan.pipeline_stage_id, nullptr);

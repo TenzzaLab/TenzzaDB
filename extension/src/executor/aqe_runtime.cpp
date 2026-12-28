@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Distinct slice sizing changes are licensed under LicenseRef-MITNAR-1.0.
+// Distinct slice sizing and live scan AQE mode selection changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // Per-query Adaptive Query Execution (AQE) runtime driver implementation.
 // Strictly measured runtime signals only (`SC-19b`); zero `Try*` probes (`SC-19a`).
@@ -372,6 +372,212 @@ AqePartitionModeDecision AqeRuntimeDriver::SelectAqeSortTopKMode(
                           "StreamingChunkedTopK", observed_rows,
                           "AqeReason::LiveVramHeadroom (chunk_rows=" +
                               std::to_string(dec.chunk_rows) + ")");
+    return dec;
+}
+
+AqeScanModeDecision AqeRuntimeDriver::SelectAqeScanMode(
+    const AqeScanModeInput &input,
+    GpuProfileCollector *profile_opt,
+    AqeRuntimeDriver *driver_opt) {
+    AqeScanModeDecision dec;
+    dec.num_streams =
+        (input.native_num_streams >= 2u && input.native_num_streams <= 3u)
+            ? input.native_num_streams
+            : 2u;
+
+    auto emit_scan_trigger = [&](const char *from_s, const char *to_s, const std::string &detail) {
+        dec.has_trigger = true;
+        dec.trigger = MakeAqeTrigger(
+            input.stage_id, "LiveVramHeadroom", from_s, to_s,
+            input.observed_rows, input.observed_rows, detail);
+        RecordScanTrigger(dec.trigger, profile_opt, driver_opt);
+    };
+
+    if (input.is_zero_row_tzdb_shell) {
+        dec.mode = AqeScanMorselChoice::WholeResident;
+        dec.morsel_rows = 0ULL;
+        return dec;
+    }
+
+    const bool tight_hr = (input.live_headroom_bytes == 0ULL);
+    const bool explicit_override = (input.explicit_morsel_rows > 0ULL);
+    if (explicit_override) {
+        dec.mode = AqeScanMorselChoice::StreamingRowGroup;
+        dec.morsel_rows = tight_hr ? std::min<uint64_t>(input.explicit_morsel_rows, kAqeRowGroupRows)
+                                   : input.explicit_morsel_rows;
+        return dec;
+    }
+
+    // Native `MorselScheduler::ComputePlan` sets `pl.morsel_rows = total_rows` when
+    // `adaptive_resident_fast_path == 1`, so never reuse `native_morsel_rows` as a chunk
+    // size if a native resident suggestion is rejected.
+    auto select_safe_chunk_rows = [&]() -> uint64_t {
+        const uint64_t native_chunk =
+            (!input.native_resident_fast_path && input.native_morsel_rows > 0ULL)
+                ? input.native_morsel_rows
+                : 0ULL;
+        const uint64_t base_chunk =
+            (native_chunk > 0ULL)
+                ? native_chunk
+                : ((input.fallback_morsel_rows > 0ULL) ? input.fallback_morsel_rows
+                                                       : kAqeRowGroupRows);
+        return tight_hr ? std::min<uint64_t>(base_chunk, kAqeRowGroupRows) : base_chunk;
+    };
+
+    if (!input.streaming_requested) {
+        if (!tight_hr) {
+            dec.mode = AqeScanMorselChoice::WholeResident;
+            dec.morsel_rows = input.observed_rows;
+            return dec;
+        }
+        if (!input.policy.allow_morsel_chunking) {
+            throw GpuVramBudgetExceeded(
+                1ULL, 0ULL,
+                std::string(OwnerTag(OwnerComponent::AqeRuntime)) +
+                    " live VRAM headroom exhausted (0 bytes) and "
+                    "AqeFallbackPolicy::allow_morsel_chunking is false; "
+                    "no authorized safe scan mode");
+        }
+        dec.mode = AqeScanMorselChoice::StreamingRowGroup;
+        dec.morsel_rows = select_safe_chunk_rows();
+        emit_scan_trigger(
+            "WholeResident", "StreamingRowGroup",
+            "AqeReason::LiveVramHeadroom (exhausted_headroom_streaming; morsel_rows=" +
+                std::to_string(dec.morsel_rows) + ")");
+        return dec;
+    }
+
+    // Path 1: Zero-copy warm-only passthrough (StreamingRowGroup -> WholeResident).
+    // Requires policy authorization AND live proof that every projected output column is
+    // already resident in the GPU store (native_resident_fast_path is never sufficient).
+    if (!tight_hr && input.is_resident_store_source &&
+        input.policy.allow_whole_resident_passthrough &&
+        input.all_outputs_resident && input.observed_rows > 0ULL) {
+        dec.mode = AqeScanMorselChoice::WholeResident;
+        dec.morsel_rows = input.observed_rows;
+        dec.aqe_switched_to_resident_passthrough = true;
+        const std::string hr_label =
+            (input.live_headroom_bytes == plan::MemoryBoundedPolicy::kHeadroomUnknown)
+                ? std::string("unknown")
+                : std::to_string(input.live_headroom_bytes);
+        emit_scan_trigger(
+            "StreamingRowGroup", "WholeResident",
+            "AqeReason::LiveVramHeadroom (resident_store_passthrough; headroom=" + hr_label +
+                (input.has_explicit_tight_budget ? "; tight_budget=1)" : "; tight_budget=0)"));
+        return dec;
+    }
+
+    // Path 2: Plan-authorized whole compressed TZDB store read including cold-column upload
+    // (StreamingRowGroup -> WholeCompressedColdLoad). Strictly distinct from warm-only
+    // passthrough: never claims warm residency and requires separate policy authorization,
+    // genuine TZDB cold columns, bounded non-overflowing upper-bound cold bytes, no explicit
+    // tight budget, measured live headroom exceeding cold bytes, and live VRAM fit.
+    const bool hr_known = (input.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    const bool cold_bytes_valid =
+        input.cold_upload_bytes_known && input.cold_upload_bytes > 0ULL &&
+        input.cold_upload_bytes < std::numeric_limits<uint64_t>::max();
+    if (!tight_hr && hr_known && !input.has_explicit_tight_budget &&
+        input.is_resident_store_source && input.is_tzdb_store_source &&
+        !input.all_outputs_resident && input.has_cold_tzdb_columns &&
+        input.policy.allow_whole_compressed_store_cold_load &&
+        cold_bytes_valid && input.cold_upload_fits_vram &&
+        input.cold_upload_bytes < input.live_headroom_bytes &&
+        input.observed_rows > 0ULL) {
+        dec.mode = AqeScanMorselChoice::WholeCompressedColdLoad;
+        dec.morsel_rows = input.observed_rows;
+        dec.aqe_switched_to_compressed_cold_load = true;
+        emit_scan_trigger(
+            "StreamingRowGroup", "WholeCompressedColdLoad",
+            "AqeReason::LiveVramHeadroom (compressed_store_cold_load; cold_bytes=" +
+                std::to_string(input.cold_upload_bytes) + "; headroom=" +
+                std::to_string(input.live_headroom_bytes) + ")");
+        return dec;
+    }
+
+    if (!input.policy.allow_morsel_chunking) {
+        throw GpuVramBudgetExceeded(
+            1ULL, 0ULL,
+            std::string(OwnerTag(OwnerComponent::AqeRuntime)) +
+                (tight_hr
+                     ? " live VRAM headroom exhausted (0 bytes) and "
+                       "AqeFallbackPolicy::allow_morsel_chunking is false; "
+                       "no authorized safe scan mode"
+                     : " streaming scan cannot switch to WholeResident or WholeCompressedColdLoad "
+                       "without authorized policy and live fit, and "
+                       "AqeFallbackPolicy::allow_morsel_chunking is false; "
+                       "no authorized safe scan mode"));
+    }
+
+    dec.mode = AqeScanMorselChoice::StreamingRowGroup;
+    dec.morsel_rows = select_safe_chunk_rows();
+    return dec;
+}
+
+void AqeRuntimeDriver::RecordScanTrigger(
+    const AqeTriggerRecord &rec,
+    GpuProfileCollector *profile_opt,
+    AqeRuntimeDriver *driver_opt) {
+    if (driver_opt != nullptr) {
+        driver_opt->RecordTrigger(rec);
+        if (profile_opt != nullptr && profile_opt != driver_opt->profile_opt_) {
+            profile_opt->RecordAqeTrigger(rec);
+        }
+    } else if (profile_opt != nullptr) {
+        profile_opt->RecordAqeTrigger(rec);
+    }
+}
+
+AqeScanDeclineDecision AqeRuntimeDriver::AuthorizeScanSingleShotDecline(
+    const AqeScanDeclineInput &input,
+    GpuProfileCollector *profile_opt,
+    AqeRuntimeDriver *driver_opt) {
+    const std::string detail = input.detail.empty() ? std::string("unspecified") : input.detail;
+    if (input.decline_reason == AqeScanDeclineReason::StaticPlanViolation) {
+        throw InternalException(
+            "%s scan single-shot static plan precondition violated (%s); refusing runtime downgrade",
+            OwnerTag(OwnerComponent::PlannerLower), detail);
+    }
+    if (input.rows_already_emitted || input.scan_already_started ||
+        input.decline_reason == AqeScanDeclineReason::FailedAfterScanStarted) {
+        throw InternalException(
+            "%s scan single-shot declined after scan work or row emission started (%s); "
+            "refusing second scan",
+            OwnerTag(OwnerComponent::ExecutorExec), detail);
+    }
+    if (!input.switched_from_streaming ||
+        input.decline_reason != AqeScanDeclineReason::LiveStoreRejectedBeforeRows) {
+        throw InternalException(
+            "%s unauthorized scan single-shot downgrade (%s)",
+            OwnerTag(OwnerComponent::AqeRuntime), detail);
+    }
+    if (!input.policy.allow_morsel_chunking) {
+        throw GpuVramBudgetExceeded(
+            1ULL, 0ULL,
+            std::string(OwnerTag(OwnerComponent::AqeRuntime)) +
+                " live store scan rejected before rows (" + detail +
+                ") and AqeFallbackPolicy::allow_morsel_chunking is false; "
+                "no authorized safe scan mode");
+    }
+
+    AqeScanDeclineDecision dec;
+    dec.authorized_mode = AqeScanMorselChoice::StreamingRowGroup;
+    const uint64_t base_rows =
+        (input.fallback_morsel_rows > 0ULL) ? input.fallback_morsel_rows : kAqeRowGroupRows;
+    const bool zero_hr = (input.live_headroom_bytes == 0ULL);
+    dec.morsel_rows = zero_hr ? std::min<uint64_t>(base_rows, kAqeRowGroupRows) : base_rows;
+
+    const char *from_label =
+        (input.attempted_mode == AqeScanMorselChoice::WholeCompressedColdLoad)
+            ? "WholeCompressedColdLoad"
+            : "WholeResident";
+    dec.has_trigger = true;
+    dec.trigger = MakeAqeTrigger(
+        input.stage_id, "LiveScanDecline", from_label, "StreamingRowGroup",
+        input.observed_rows, input.observed_rows,
+        "AqeReason::LiveScanDecline (" + detail +
+            "; new_mode=StreamingRowGroup; morsel_rows=" +
+            std::to_string(dec.morsel_rows) + ")");
+    RecordScanTrigger(dec.trigger, profile_opt, driver_opt);
     return dec;
 }
 
