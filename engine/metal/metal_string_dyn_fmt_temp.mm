@@ -196,7 +196,7 @@ struct StrReader {
         return true;
     }
 
-    bool read(uint64_t row, const uint8_t *&ptrOut, uint32_t &lenOut) const {
+    bool read(uint64_t row, const uint8_t *&ptrOut, uint32_t &lenOut, bool *invalid = nullptr) const {
         if (isConstNull || rowCount == 0ull) return false;
         uint64_t r = (rowCount == 1ull) ? 0ull : row;
         if (view.d_indexed_row_ids) {
@@ -214,7 +214,11 @@ struct StrReader {
         }
         const uint32_t off = view.d_offs[entry];
         const uint32_t len = view.d_lens ? view.d_lens[entry] : (view.d_offs[entry + 1u] - off);
-        ptrOut = (len > 0u && view.d_data) ? (static_cast<const uint8_t *>(view.d_data) + off) : nullptr;
+        if (off > view.byte_count || len > view.byte_count - off || (len && !view.d_data)) {
+            if (invalid) *invalid = true;
+            return false;
+        }
+        ptrOut = len ? static_cast<const uint8_t *>(view.d_data) + off : nullptr;
         lenOut = len;
         return true;
     }
@@ -1355,8 +1359,10 @@ int32_t evalIntervalTryCast(const TenzzaColumnView &src, TenzzaColumnView &dst) 
         uint8_t error = 0;
         TenzzaI128 value{};
         const bool active = bitValid(filter, r);
-        const bool parsed = active && reader.read(r, ptr, size) &&
-                            sem::ParseIntervalDuckDB(ptr, size, value, error);
+        bool invalid = false;
+        const bool present = active && reader.read(r, ptr, size, &invalid);
+        if (invalid) return TENZZA_EXPR_ERR_INVALID_ARG;
+        const bool parsed = present && sem::ParseIntervalDuckDB(ptr, size, value, error);
         if (error && !dst._reserved_m2) dst._reserved_m2 = static_cast<uint64_t>(error) << 8u;
         if (nullTest) static_cast<uint8_t *>(dst.d_data)[r] = !parsed;
         else static_cast<TenzzaI128 *>(dst.d_data)[r] = value;

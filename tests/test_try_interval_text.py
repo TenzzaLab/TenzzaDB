@@ -144,3 +144,31 @@ def test_interval_try_cast_errors(tmp_path, monkeypatch, disabled):
         for expr, pattern in expected.items():
             rows = _native(gpu, f"SELECT i, {expr} FROM intervals ORDER BY i")
             assert rows == [(i, pattern[i%10]) for i in range(2049)], expr
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_implicit_seconds_checked_before_trailing_syntax(tmp_path, monkeypatch, disabled):
+    device = os.getenv("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("Native GPU required")
+    db = str(tmp_path / "seconds.db")
+    sql = "SELECT TRY_CAST(s AS INTERVAL) FROM tails WHERE i=?"
+    wrapped = "SELECT TRY(TRY_CAST(s AS INTERVAL) IS NULL) FROM tails"
+    with duckdb.connect(db, config={"threads": 2}) as cpu:
+        cpu.execute("""CREATE TABLE tails AS SELECT * FROM (VALUES
+            (0, '9999999999999-02'), (1, '12345678901234 23'),
+            (2, '9223372036854775807!'), (3, '1.5!'), (4, '1.5 '),
+            (5, '1!'), (6, '12345678901234 unknown')) t(i,s)""")
+        for i in range(3):
+            with pytest.raises(duckdb.OutOfRangeException):
+                cpu.execute(sql, [i]).fetchall()
+        expected = [cpu.execute(wrapped + " WHERE i=?", [i]).fetchone() for i in range(7)]
+        assert expected == [(None,), (None,), (None,), (True,), (False,), (True,), (True,)]
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    with tenzza.connect(db, device=device, mode="gpu", require_native=True,
+                        read_only=True, cpu_threads=2) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations={disabled}")
+        for i in range(3):
+            with pytest.raises(duckdb.OutOfRangeException):
+                gpu.execute(sql, [i]).fetchall()
+        assert _native(gpu, wrapped + " ORDER BY i") == expected

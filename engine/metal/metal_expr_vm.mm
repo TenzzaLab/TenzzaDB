@@ -611,8 +611,37 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *col
     if (device || !col || !out || col->dtype != TENZZA_DTYPE_VARCHAR || col->row_count > UINT32_MAX)
         return TENZZA_EXPR_ERR_INVALID_ARG;
     if (target == tenzza::common::semantics::kIntervalCastKind) {
-        if (width || scale) return TENZZA_EXPR_ERR_INVALID_ARG;
-        return tenzza::m8::evalIntervalTryCast(*col, *out);
+        const auto rows = col->row_count;
+        if (width || scale || out->storage_kind != TENZZA_STORAGE_FLAT ||
+            (out->dtype != TENZZA_DTYPE_I128 && out->dtype != TENZZA_DTYPE_BOOL) ||
+            (out->row_count && out->row_count != rows)) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (!rows) {
+            out->row_count = out->byte_count = out->_reserved_m2 = 0;
+            out->has_nulls = 0u;
+            return TENZZA_EXPR_OK;
+        }
+        const size_t maskBytes = ((rows + 63u) / 64u) * sizeof(uint64_t);
+        const auto *filter = reinterpret_cast<const uint64_t *>(col->_reserved_m2);
+        if (!spans(out->d_data, rows * widths[out->dtype]) ||
+            !spans(out->d_valid_bits, maskBytes) || (filter && !spans(filter, maskBytes)))
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        // Apply the same column contract as the other fixed-width VM
+        // results, keeping any resolved dictionary pinned until completion.
+        TenzzaColumnView source = *col;
+        std::vector<std::shared_ptr<const void>> pins;
+        if (source.d_indexed_row_ids) return TENZZA_EXPR_ERR_UNSUPPORTED;
+        if (source.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
+            source.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+            auto pin = m8::pinVarchar(source);
+            if (!pin) return TENZZA_EXPR_ERR_INVALID_ARG;
+            m8::fillVarcharView(*pin, source);
+            pins.push_back(std::move(pin));
+        }
+        VmColumn descriptor{};
+        if (source.row_count != rows || !buildDirectColumn(source, descriptor, pins))
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        source._reserved_m2 = col->_reserved_m2;
+        return tenzza::m8::evalIntervalTryCast(source, *out);
     }
     if (target < 0 || target > 13) return TENZZA_EXPR_ERR_UNSUPPORTED;
     if (target == 13) {

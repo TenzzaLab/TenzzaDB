@@ -76,7 +76,7 @@ struct IntervalParser {
         return true;
     }
 
-    TENZZA_HD bool Unit(uint32_t start, int64_t number, int64_t fraction, bool first) {
+    TENZZA_HD bool Unit(uint32_t start, int64_t number, int64_t fraction) {
         const auto matches = [&](const char *word) {
             for (uint32_t index = start; index < pos; ++index) {
                 if ((*word == 0) || (data[index] | 32) != *word++) return false;
@@ -108,7 +108,7 @@ struct IntervalParser {
             scale = 3600 * million;
         else if (matches("minute") || matches("minutes") || matches("min") || matches("mins") || matches("m"))
             scale = 60 * million;
-        else if ((first && start == size) || matches("second") || matches("seconds") || matches("sec") ||
+        else if (matches("second") || matches("seconds") || matches("sec") ||
                  matches("secs") || matches("s")) scale = million;
         else if (matches("millisecond") || matches("milliseconds") || matches("ms") || matches("msec") ||
                  matches("msecs") || matches("msecond") || matches("mseconds")) scale = 1000;
@@ -155,7 +155,13 @@ struct IntervalParser {
             Spaces();
             const uint32_t unit = pos;
             while (pos < size && (data[pos] | 32) >= 'a' && (data[pos] | 32) <= 'z') ++pos;
-            if (!Unit(unit, negative ? -number : number, negative ? -fraction : fraction, !found)) return false;
+            const int64_t whole = negative ? -number : number;
+            const int64_t part = negative ? -fraction : fraction;
+            // An empty first specifier means implicit seconds. DuckDB
+            // checks the numeric value before rejecting trailing junk.
+            if (!found && unit == pos)
+                return AddUnits(micros, whole, million, INT64_MAX) && Add(micros, part) && pos == size;
+            if (!Unit(unit, whole, part)) return false;
             found = true;
         }
     }
