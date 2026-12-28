@@ -670,3 +670,257 @@ def test_tzdb_cold_load_caching_and_tight_budget_gating(tmp_path, monkeypatch, d
         f"Cold-load positive proof subprocess failed (rc={proc.returncode}):\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+_ROWID_FILTERED_AND_ROLLUP_AQE_WORKER = """
+import json
+import os
+import sys
+import tenzza
+
+cfg = json.loads(sys.argv[1])
+db = cfg["db"]
+device = cfg["device"]
+disabled = cfg["disabled"]
+rows = cfg["rows"]
+
+def _norm_rows(rs):
+    return [[[type(v).__name__, str(v)] for v in r] for r in rs]
+
+def _has_trigger(prof, to_strat, substr=""):
+    return any(
+        t.get("to_strategy") == to_strat
+        and "[OWNER:AQE_RUNTIME]" in t.get("reason", "")
+        and (not substr or substr in t.get("reason", ""))
+        for t in prof.get("aqe_triggers", [])
+    )
+
+with tenzza.connect(
+    db,
+    mode="gpu",
+    read_only=True,
+    require_native=True,
+    device=device,
+    cpu_threads=2,
+) as gpu:
+    gpu.execute("SET tenzza_profile = true")
+    gpu.execute(f"SET tenzza_disable_specializations = {str(disabled).lower()}")
+
+    # Warm all columns used in filtered-rowid and low-NDV ROLLUP tests.
+    gpu.execute(
+        "SELECT sum(hash(c1)), sum(hash(c2)), sum(hash(c3)), sum(hash(k_flt)), "
+        "sum(hash(ord_col)), sum(hash(v1)), sum(hash(v2)), sum(hash(tag)) FROM t_univ"
+    ).fetchall()
+    ev0 = tenzza.storage_stats(gpu)["eviction_count"]
+    live = gpu.execute(
+        "SELECT store_live_bytes + scratch_live_bytes FROM tenzza_memory_stats()"
+    ).fetchone()[0]
+    assert live > 0
+
+    # Set budget giving 160 MiB live headroom:
+    # - filtered 2M-row scan/agg working set (~200+ MiB est) > 65% budget => streaming requested,
+    #   while actual 131K-row surviving set + warm filtered eval (~13 MiB <= 80 MiB) fits with 0 evictions;
+    # - raw 2M-row low-NDV ROLLUP (eff_rows * 64 = 128 MiB > 80 MiB headroom/2) WOULD trigger A5/
+    #   PartitionedExtAgg without bounded-NDV AQE, whereas bounded NDV (<=108 groups) stays in-VRAM!
+    budget_mb = (live + (160 << 20) + (1 << 20) - 1) >> 20
+    os.environ["TENZZA_VRAM_BUDGET_MB"] = str(budget_mb)
+
+    # 1. Filtered scan projecting rowid (+ physical col, rowid-only, and 0 surviving rows)
+    #    authorizes WholeFilteredCompressedScan with exact parity and 0 evictions.
+    for sql, expected, expect_wfcs in cfg["filtered_rowid_cases"]:
+        actual = _norm_rows(gpu.execute(sql).fetchall())
+        assert actual == expected, (sql, actual, expected)
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], (sql, st)
+        assert tenzza.storage_stats(gpu)["eviction_count"] == ev0, (sql, tenzza.storage_stats(gpu))
+        assert not _has_trigger(prof, "WholeResident"), (sql, prof)
+        if expect_wfcs:
+            assert _has_trigger(prof, "WholeFilteredCompressedScan", "filtered_compressed_store_scan"), (sql, prof)
+
+    # 2. Filter ON rowid (WHERE rowid < ...) never triggers WholeResident or WholeFilteredCompressedScan.
+    sql_rf, exp_rf = cfg["rowid_filter_case"]
+    assert _norm_rows(gpu.execute(sql_rf).fetchall()) == exp_rf
+    st = tenzza.status(gpu)
+    prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+    assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], st
+    assert tenzza.storage_stats(gpu)["eviction_count"] == ev0
+    assert not _has_trigger(prof, "WholeResident"), prof
+    assert not _has_trigger(prof, "WholeFilteredCompressedScan"), prof
+
+    # 3. Late-materialization SELECT * ... ORDER BY ... LIMIT 10 (RowIdPointLookup) stays exact & 0 evictions.
+    sql_lm, exp_lm = cfg["late_mat_case"]
+    assert _norm_rows(gpu.execute(sql_lm).fetchall()) == exp_lm
+    st = tenzza.status(gpu)
+    assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], st
+    assert tenzza.storage_stats(gpu)["eviction_count"] == ev0
+
+    # 4. Plain ROLLUP over low-NDV SMALLINT keys under tight VRAM must NOT unnecessarily
+    #    trigger HashGroupedPartitioned (A5) or PartitionedExtAgg, preserving exact parity & 0 evictions.
+    sql_ru, exp_ru = cfg["low_ndv_rollup_case"]
+    assert _norm_rows(gpu.execute(sql_ru).fetchall()) == exp_ru
+    st = tenzza.status(gpu)
+    prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+    assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], st
+    assert tenzza.storage_stats(gpu)["eviction_count"] == ev0
+    assert not _has_trigger(prof, "HashGroupedPartitioned"), prof
+    assert not _has_trigger(prof, "PartitionedExtAgg"), prof
+    agg_nodes = [n for n in prof.get("nodes", []) if n.get("op_name") == "AGGREGATE"]
+    assert agg_nodes and all(n.get("chosen_variant") != "agg.a5_radix_partitioned" for n in agg_nodes), prof
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="CUDA/HIP warm-store AQE regression")
+@pytest.mark.parametrize("disabled", [False, True])
+def test_rowid_filtered_scan_late_mat_and_low_ndv_rollup_aqe(tmp_path, monkeypatch, disabled):
+    device = os.getenv("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("GPU required")
+    monkeypatch.delenv("TENZZA_VRAM_BUDGET_MB", raising=False)
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disabled)))
+
+    rows = 1 << 21
+    src_db = tmp_path / "univ_src.db"
+    db_path = tmp_path / "univ_warm.db"
+    tzdb_path = db_path.with_suffix(".tzdb")
+
+    q_rowid_and_col = """
+        SELECT count(*), sum(c0), sum(sr), sum(so), min(mn_r), max(mx_r), min(mn_o), max(mx_o)
+        FROM (
+            SELECT ord_col,
+                   k_flt,
+                   count(*) AS c0,
+                   sum(rowid) AS sr,
+                   sum(ord_col) AS so,
+                   min(rowid) AS mn_r,
+                   max(rowid) AS mx_r,
+                   min(ord_col) AS mn_o,
+                   max(ord_col) AS mx_o
+            FROM t_univ
+            WHERE k_flt = 1
+            GROUP BY CUBE(ord_col, k_flt)
+        ) g
+    """
+    q_rowid_only = """
+        SELECT count(*), sum(c0), sum(sr), min(mn_r), max(mx_r), sum(cr), sum(s1), sum(s2)
+        FROM (
+            SELECT rowid AS r,
+                   (rowid % 2) AS parity,
+                   count(*) AS c0,
+                   sum(rowid) AS sr,
+                   min(rowid) AS mn_r,
+                   max(rowid) AS mx_r,
+                   count(rowid) AS cr,
+                   sum(rowid + 1) AS s1,
+                   sum(rowid + 2) AS s2
+            FROM t_univ
+            WHERE k_flt = 1
+            GROUP BY CUBE(rowid, rowid % 2)
+        ) g
+    """
+    q_rowid_empty = """
+        SELECT count(*), sum(c0), sum(s1), min(s2), max(s3), sum(s5), sum(s6)
+        FROM (
+            SELECT rowid AS r, ord_col,
+                   count(*) AS c0,
+                   sum(rowid) AS s1,
+                   min(rowid) AS s2,
+                   max(rowid) AS s3,
+                   sum(ord_col) AS s5,
+                   sum(rowid + ord_col) AS s6
+            FROM t_univ
+            WHERE k_flt = 1 AND c2 = 1
+            GROUP BY CUBE(rowid, ord_col)
+        ) g
+    """
+    q_rowid_filter = """
+        SELECT count(*), sum(rowid), sum(ord_col)
+        FROM t_univ
+        WHERE rowid < 10000
+    """
+    q_late_mat = """
+        SELECT *
+        FROM t_univ
+        WHERE k_flt = 1 AND tag LIKE '%7%'
+        ORDER BY ord_col DESC, rowid ASC
+        LIMIT 10
+    """
+    q_low_ndv_rollup = """
+        SELECT c1, c2, c3, GROUPING(c1, c2, c3) AS gm,
+               COUNT(*) AS cnt,
+               SUM(CAST(v1 AS BIGINT)) AS s1,
+               AVG(CAST(v2 AS DOUBLE)) AS a2
+        FROM t_univ
+        GROUP BY ROLLUP(c1, c2, c3)
+        ORDER BY gm DESC, cnt DESC, c1 ASC NULLS LAST, c2 ASC NULLS LAST, c3 ASC NULLS LAST
+    """
+
+    def _norm(rs):
+        return [[[type(v).__name__, str(v)] for v in r] for r in rs]
+
+    with duckdb.connect(str(src_db), config={"threads": 1}) as cpu:
+        cpu.execute(
+            f"""
+            CREATE TABLE t_univ AS SELECT
+                CAST((i % 10) - 1 AS SMALLINT) AS c1,
+                CAST(i % 2 AS SMALLINT) AS c2,
+                CAST((i // 3) % 2 AS SMALLINT) AS c3,
+                CAST(CASE WHEN i % 16 = 0 THEN 1 ELSE 0 END AS INTEGER) AS k_flt,
+                CAST(i * 7 % 1000003 AS BIGINT) AS ord_col,
+                CAST(i % 5 AS SMALLINT) AS v1,
+                CAST((i * 11) % 37 AS SMALLINT) AS v2,
+                'row_' || CAST(i % 1024 AS VARCHAR) AS tag,
+                CAST(i AS BIGINT) AS p1,
+                CAST(i * 3 AS BIGINT) AS p2,
+                CAST(i * 5 AS BIGINT) AS p3,
+                CAST(i * 7 AS BIGINT) AS p4
+            FROM range({rows}) s(i)
+            """
+        )
+        cpu.execute("CHECKPOINT")
+        exp_rowid_col = _norm(cpu.execute(q_rowid_and_col).fetchall())
+        exp_rowid_only = _norm(cpu.execute(q_rowid_only).fetchall())
+        exp_rowid_empty = _norm(cpu.execute(q_rowid_empty).fetchall())
+        exp_rowid_filter = _norm(cpu.execute(q_rowid_filter).fetchall())
+        exp_late_mat = _norm(cpu.execute(q_late_mat).fetchall())
+        exp_rollup = _norm(cpu.execute(q_low_ndv_rollup).fetchall())
+
+    shutil.copyfile(src_db, db_path)
+    with tenzza.connect(
+        str(src_db), mode="auto", read_only=True, device=device, cpu_threads=1
+    ) as writer:
+        writer.execute(f"COPY t_univ TO '{tzdb_path}' (FORMAT tenzza)")
+    db_stat = os.stat(db_path)
+    tz_stat = os.stat(tzdb_path)
+    if tz_stat.st_mtime_ns < db_stat.st_mtime_ns:
+        os.utime(tzdb_path, ns=(db_stat.st_atime_ns, db_stat.st_mtime_ns + 1000))
+
+    sub_env = os.environ.copy()
+    sub_env.pop("TENZZA_VRAM_BUDGET_MB", None)
+    sub_env.pop("TENZZA_GPU_STORE_BUDGET_BYTES", None)
+    sub_env["TENZZA_DISABLE_SPECIALIZATIONS"] = str(int(disabled))
+    payload = {
+        "db": str(db_path),
+        "device": device,
+        "disabled": disabled,
+        "rows": rows,
+        "filtered_rowid_cases": [
+            [q_rowid_and_col, exp_rowid_col, True],
+            [q_rowid_only, exp_rowid_only, True],
+            [q_rowid_empty, exp_rowid_empty, True],
+        ],
+        "rowid_filter_case": [q_rowid_filter, exp_rowid_filter],
+        "late_mat_case": [q_late_mat, exp_late_mat],
+        "low_ndv_rollup_case": [q_low_ndv_rollup, exp_rollup],
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", _ROWID_FILTERED_AND_ROLLUP_AQE_WORKER, json.dumps(payload)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Rowid filtered scan + low-NDV rollup AQE subprocess failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )

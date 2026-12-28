@@ -590,15 +590,38 @@ ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfi
     }
     const double hbm_bytes_per_ms = std::max(50.0, hw.est_hbm_bw_gbps) * 1.0e6;
     const uint32_t out_row_bytes = EstimateTypesRowBytes(node.output_types);
-    res.max_row_bytes = out_row_bytes;
+    const bool is_rowid_lookup =
+        node.kind == ExecNodeKind::COMPARISON_JOIN &&
+        node.phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+        node.children.size() == 2u && node.children[0] && node.children[1] &&
+        node.phys_plan.row_id_lookup.probe_side <= 1u;
+    bool rowid_point_fetch_only = false;
+    res.max_row_bytes = is_rowid_lookup ? 0u : out_row_bytes;
 
-    std::vector<ExecWalkResult> child_res;
-    child_res.reserve(node.children.size());
-    for (size_t i = 0u; i < node.children.size(); ++i) {
-        if (node.children[i]) {
-            child_res.push_back(WalkExecTreeCost(*node.children[i], hw, depth + 1));
+    std::vector<ExecWalkResult> child_res(node.children.size());
+    if (is_rowid_lookup) {
+        const size_t probe_idx = static_cast<size_t>(node.phys_plan.row_id_lookup.probe_side);
+        const size_t build_idx = 1u - probe_idx;
+        child_res[build_idx] = WalkExecTreeCost(*node.children[build_idx], hw, depth + 1);
+        if (child_res[build_idx].rows_out <= 65536ULL) {
+            rowid_point_fetch_only = true;
+            const uint32_t probe_w = EstimateTypesRowBytes(node.children[probe_idx]->output_types);
+            const uint64_t fetch_bytes =
+                SaturatingMul(child_res[build_idx].rows_out, static_cast<uint64_t>(probe_w));
+            child_res[probe_idx].rows_out = child_res[build_idx].rows_out;
+            child_res[probe_idx].max_rows = child_res[build_idx].rows_out;
+            child_res[probe_idx].max_row_bytes = 0u;
+            child_res[probe_idx].live_out = fetch_bytes;
+            child_res[probe_idx].peak_vram = fetch_bytes;
         } else {
-            child_res.push_back(ExecWalkResult());
+            res.max_row_bytes = out_row_bytes;
+            child_res[probe_idx] = WalkExecTreeCost(*node.children[probe_idx], hw, depth + 1);
+        }
+    } else {
+        for (size_t i = 0u; i < node.children.size(); ++i) {
+            if (node.children[i]) {
+                child_res[i] = WalkExecTreeCost(*node.children[i], hw, depth + 1);
+            }
         }
     }
 
@@ -608,6 +631,9 @@ ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfi
         res.max_row_bytes = std::max<uint32_t>(res.max_row_bytes, child_res[i].max_row_bytes);
         res.prefer_zeromat_star = res.prefer_zeromat_star || child_res[i].prefer_zeromat_star;
         res.prefer_sip_pushdown = res.prefer_sip_pushdown || child_res[i].prefer_sip_pushdown;
+    }
+    if (rowid_point_fetch_only && res.max_row_bytes < 8u) {
+        res.max_row_bytes = 8u;
     }
 
     switch (node.kind) {
@@ -731,7 +757,14 @@ ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfi
         uint64_t probe_rows = lhs.rows_out;
         uint32_t build_w = r_width;
         uint32_t probe_w = l_width;
-        if (node.join_type == JoinType::RIGHT || node.join_type == JoinType::RIGHT_SEMI ||
+        if (is_rowid_lookup) {
+            const size_t probe_idx = static_cast<size_t>(node.phys_plan.row_id_lookup.probe_side);
+            const size_t build_idx = 1u - probe_idx;
+            build_rows = child_res[build_idx].rows_out;
+            probe_rows = child_res[probe_idx].rows_out;
+            build_w = (build_idx == 0u) ? l_width : r_width;
+            probe_w = (probe_idx == 0u) ? l_width : r_width;
+        } else if (node.join_type == JoinType::RIGHT || node.join_type == JoinType::RIGHT_SEMI ||
             node.join_type == JoinType::RIGHT_ANTI) {
             build_rows = lhs.rows_out;
             probe_rows = rhs.rows_out;

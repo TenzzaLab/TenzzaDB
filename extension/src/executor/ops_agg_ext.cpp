@@ -9,6 +9,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/aqe_runtime.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
+#include "executor/ops_internal.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/agg_temporal_quantile.hpp"
 #include "executor/gpu_micro_ops.hpp"
@@ -166,6 +167,51 @@ bool PreferSharedIntegerGroup(const ExecNode &node) {
     return arith && (shared || node.expressions.size() >= 3u);
 }
 
+uint64_t ComputeKeySpecsFixedDomainCap(const DeviceTable &work_table,
+                                       const std::vector<TenzzaAggKeySpec> &key_specs,
+                                       uint64_t row_cap) {
+    if (key_specs.empty() || row_cap == 0ULL) return row_cap;
+    uint64_t prod = 1ULL;
+    for (size_t k = 0u; k < key_specs.size(); ++k) {
+        if (key_specs[k].col_idx >= work_table.columns.size()) return row_cap;
+        const DeviceColumn &col = work_table.columns[key_specs[k].col_idx];
+        if (col.IsNativeNested()) return row_cap;
+        uint64_t dom = 0ULL;
+        switch (col.dtype) {
+        case TENZZA_DTYPE_BOOL: dom = 2ULL; break;
+        case TENZZA_DTYPE_I8:
+        case TENZZA_DTYPE_U8: dom = 256ULL; break;
+        case TENZZA_DTYPE_I16:
+        case TENZZA_DTYPE_U16: dom = 65536ULL; break;
+        default: return row_cap;
+        }
+        if (prod > 65536ULL / dom) return row_cap;
+        prod *= dom;
+    }
+    return std::min<uint64_t>(prod, row_cap);
+}
+
+uint64_t ComputeKeyExprsFixedDomainCap(const std::vector<const Expression *> &kexprs,
+                                       uint64_t row_cap) {
+    if (kexprs.empty() || row_cap == 0ULL) return row_cap;
+    uint64_t prod = 1ULL;
+    for (size_t k = 0u; k < kexprs.size(); ++k) {
+        if (!kexprs[k]) return row_cap;
+        uint64_t dom = 0ULL;
+        switch (kexprs[k]->return_type.id()) {
+        case LogicalTypeId::BOOLEAN: dom = 2ULL; break;
+        case LogicalTypeId::TINYINT:
+        case LogicalTypeId::UTINYINT: dom = 256ULL; break;
+        case LogicalTypeId::SMALLINT:
+        case LogicalTypeId::USMALLINT: dom = 65536ULL; break;
+        default: return row_cap;
+        }
+        if (prod > 65536ULL / dom) return row_cap;
+        prod *= dom;
+    }
+    return std::min<uint64_t>(prod, row_cap);
+}
+
 void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &work_table, const std::vector<TenzzaAggKeySpec> &key_specs,
                                   const ExtAggSpecBatch &batch, uint64_t ndv_hint, bool materialize_keys,
                                   std::vector<DeviceColumn> &out_key_cols, std::vector<DeviceColumn> &out_agg_cols,
@@ -204,9 +250,23 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
     bool need_rep = false; uint64_t bytes_per_group = 0ULL;
     uint64_t cap = agg_sink_detail::ComputeInitialAggGroupCap(state.device_id, eff_rows, ndv_hint, false, 0ULL, false, materialize_keys,
         reps_out != nullptr, key_specs, key_specs, enc_nested, eff_cols, eff_dts, nullptr, nullptr, init_floor, false, need_rep, bytes_per_group);
-    if (!batch.has_ext && !has_nested_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg()) {
+    const uint64_t dom_cap = ComputeKeySpecsFixedDomainCap(work_table, key_specs, eff_rows);
+    bool any_varchar_key = false;
+    for (size_t k = 0u; k < key_specs.size(); ++k) {
+        if (key_specs[k].col_idx < work_table.columns.size() &&
+            work_table.columns[key_specs[k].col_idx].dtype == TENZZA_DTYPE_VARCHAR) {
+            any_varchar_key = true;
+            break;
+        }
+    }
+    const bool tiny_fixed_domain = (!any_varchar_key && dom_cap <= 65536ULL);
+    const uint64_t bounded_r = std::min<uint64_t>(eff_rows, dom_cap);
+    const uint64_t eff_g = tiny_fixed_domain
+                               ? bounded_r
+                               : ((ndv_hint > 0ULL) ? std::min<uint64_t>(ndv_hint, bounded_r) : bounded_r);
+    if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg()) {
         const AqeAggModeDecision aqe_dec = AqeRuntimeDriver::SelectAqeAggMode(
-            eff_rows, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
+            eff_g, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
             false, 0ULL, state.active_node_plan ? state.active_node_plan->pipeline_stage_id : 0u,
             state.profiler);
         if (aqe_dec.use_radix_partition) {
@@ -237,6 +297,18 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
             if (!agg_sink_detail::HandleAggBufferTooSmall(final_res.out_num_groups, max_grps, any_vc, max_vc, false, cap, vboost, false, &okv, &oav, &alloc_kvc, &alloc_avc, &min_kvc, &min_avc)) {
                 if (any_vc) throw NotImplementedException("Extended GPU grouped aggregation VARCHAR output exceeds 32-bit flat buffer limit");
                 ThrowOnAggStatus(rc);
+            }
+            if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys &&
+                state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg() &&
+                plan.variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
+                const AqeAggModeDecision retry_aqe = AqeRuntimeDriver::SelectAqeAggMode(
+                    cap, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
+                    false, 0ULL, state.active_node_plan ? state.active_node_plan->pipeline_stage_id : 0u,
+                    state.profiler);
+                if (retry_aqe.use_radix_partition) {
+                    eff_ext = false;
+                    plan.variant_hint = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+                }
             }
             out_key_cols.clear(); out_agg_cols.clear(); d_rep.Reset();
             continue;
@@ -445,8 +517,17 @@ bool ExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, Devic
         }
     })) return false;
 
+    const uint64_t f_eff_n = (input.has_filter_bitmask && input.has_filter_surviving_count && input.filter_surviving_count <= input.row_count)
+                                 ? input.filter_surviving_count : input.row_count;
+    std::vector<const Expression *> fkexprs;
+    fkexprs.reserve(fgrps.size());
+    for (idx_t gi : fgrps) fkexprs.push_back(node.groups[gi].get());
+    const uint64_t f_domain_ndv = ops_detail::EstimateKeyExprsNdv(
+        state, (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr,
+        fkexprs, f_eff_n, 0ULL);
+    const uint64_t f_ndv_hint = (f_domain_ndv > 0ULL) ? std::min<uint64_t>(f_eff_n, f_domain_ndv) : 0ULL;
     std::vector<DeviceColumn> fk_cols, fp_cols; TenzzaAggResultDesc fres{};
-    RunExtendedAggBatchWithRetry(state, fwork, fks, fbatch, 0ULL, true, fk_cols, fp_cols, fres);
+    RunExtendedAggBatchWithRetry(state, fwork, fks, fbatch, f_ndv_hint, true, fk_cols, fp_cols, fres);
     const uint64_t frows = fres.out_num_groups;
     if (frows == 0ULL) {
         std::vector<DeviceTable> egs; std::unordered_map<idx_t, size_t> epos; std::vector<DeviceColumn> nk;
@@ -546,6 +627,18 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
     CompactInputIfErrorExpr(state, node, act_grps, input, cache);
     if (input.row_count == 0ULL) { emit_empty(); return; }
 
+    const uint64_t eff_n = (input.has_filter_bitmask && input.has_filter_surviving_count && input.filter_surviving_count <= input.row_count)
+                               ? input.filter_surviving_count : input.row_count;
+    std::vector<const Expression *> active_kexprs;
+    active_kexprs.reserve(nk);
+    for (size_t k = 0u; k < nk; ++k) active_kexprs.push_back(node.groups[act_grps[k]].get());
+    const uint64_t domain_ndv =
+        (nk > 0u && measured_group_hint == 0ULL)
+            ? ops_detail::EstimateKeyExprsNdv(
+                  state, (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr,
+                  active_kexprs, eff_n, 0ULL)
+            : 0ULL;
+
     if (partition_depth == 0 && nk > 0u && nk <= 32u && (node.has_extended_aggs || node.has_grouping_sets) &&
         input.row_count >= 4096ULL && input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && state.forced_variant.empty()) {
         const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
@@ -553,14 +646,20 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
         bool any_vk = false, any_va = false, kvalid = (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && papi.library_loaded && papi.select_nonzero);
         std::vector<const Expression *> kexprs; kexprs.reserve(nk);
         for (size_t k = 0u; kvalid && k < nk; ++k) {
-            const Expression *ge = node.groups[act_grps[k]].get();
+            const Expression *ge = active_kexprs[k];
             if (!ge || ge->IsVolatile() || ge->HasSubquery() || ExprContainsErrorFunction(*ge)) { kvalid = false; break; }
             CheckNonBinaryCollationOrThrow(*ge); if (ops_detail::ExprTouchesVarcharWin(*ge)) any_vk = true;
             kexprs.push_back(ge);
         }
         for (size_t a = 0u; kvalid && !any_va && a < na; ++a) if (node.expressions[a] && ops_detail::ExprTouchesVarcharWin(*node.expressions[a])) any_va = true;
-        const uint64_t eff_n = (input.has_filter_bitmask && input.has_filter_surviving_count && input.filter_surviving_count <= input.row_count) ? input.filter_surviving_count : input.row_count;
-        const uint64_t est = eff_n * ((any_vk ? 160ULL : 64ULL) + (node.has_extended_aggs ? 48ULL : 0ULL) + (any_va ? 64ULL : 0ULL));
+        uint64_t est = eff_n * ((any_vk ? 160ULL : 64ULL) + (node.has_extended_aggs ? 48ULL : 0ULL) + (any_va ? 64ULL : 0ULL));
+        if (kvalid && !node.has_extended_aggs && !any_vk && !any_va) {
+            const uint64_t key_dom = ComputeKeyExprsFixedDomainCap(kexprs, eff_n);
+            uint64_t eff_g = std::min<uint64_t>(eff_n, key_dom);
+            const uint64_t hint_g = (measured_group_hint > 0ULL) ? measured_group_hint : domain_ndv;
+            if (hint_g > 0ULL) eff_g = std::min<uint64_t>(eff_g, hint_g);
+            est = eff_g * 64ULL;
+        }
         const AqeAggModeDecision part_dec =
             kvalid ? AqeRuntimeDriver::SelectAqeAggMode(
                          eff_n, 0ULL, hr, true, est, node.phys_plan.pipeline_stage_id,
@@ -764,7 +863,10 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
     const bool need_rep_keys = wide_keys || has_interval_gk;
     if (need_rep_keys && input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
         throw NotImplementedException("Temporal/wide group keys exceed 32-bit gather row capacity");
-    const uint64_t ndv_hint = (measured_group_hint > 0ULL) ? std::min<uint64_t>(input.row_count, measured_group_hint) : 0ULL;
+    const uint64_t ndv_hint =
+        (measured_group_hint > 0ULL)
+            ? std::min<uint64_t>(input.row_count, measured_group_hint)
+            : ((domain_ndv > 0ULL) ? std::min<uint64_t>(input.row_count, domain_ndv) : 0ULL);
     std::vector<DeviceColumn> rk, ra; DeviceBuffer reps; uint64_t og = 0ULL;
     if (full.aggs.size() <= TENZZA_AGG_MAX_AGGS) {
         TenzzaAggResultDesc res{};

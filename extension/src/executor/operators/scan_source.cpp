@@ -1376,7 +1376,6 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
                     }
                 }
                 if (specs_ok) {
-                    bool any_rowid = false;
                     bool any_cold = false;
                     const bool hr_known =
                         (in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
@@ -1388,7 +1387,6 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
                     std::unordered_set<uint32_t> seen_cidxs;
                     auto inspect_col = [&](const StoreColSpec &col) {
                         if (col.is_row_id) {
-                            any_rowid = true;
                             return;
                         }
                         if (!seen_cidxs.insert(col.cidx).second) {
@@ -1416,33 +1414,31 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
                             cold_bytes_ok = false;
                         }
                     };
-                    for (size_t i = 0u; i < out_cols.size() && !any_rowid; ++i) {
+                    for (size_t i = 0u; i < out_cols.size(); ++i) {
                         inspect_col(out_cols[i]);
                     }
-                    for (size_t i = 0u; i < flt_cols.size() && !any_rowid; ++i) {
+                    for (size_t i = 0u; i < flt_cols.size(); ++i) {
                         inspect_col(flt_cols[i]);
                     }
-                    if (!any_rowid) {
-                        const uint64_t eval_bytes =
-                            ComputeFilteredCompressedScanEvalBytes(src.total_rows, out_cols, flt_cols);
-                        if (eval_bytes > 0ULL &&
-                            eval_bytes < std::numeric_limits<uint64_t>::max()) {
-                            in.filtered_eval_bytes_known = true;
-                            in.filtered_eval_bytes = eval_bytes;
-                        }
-                        if (!any_cold) {
-                            in.all_filtered_scan_cols_resident = true;
-                        } else if (src.tz != nullptr) {
-                            in.has_cold_filtered_scan_tzdb_columns = true;
-                            if (cold_bytes_ok && cold_bytes > 0ULL &&
-                                cold_bytes < std::numeric_limits<uint64_t>::max()) {
-                                in.cold_upload_bytes_known = true;
-                                in.cold_upload_bytes = cold_bytes;
-                                const uint64_t cur_res = GetStoreResidentBytesSafe(src);
-                                in.cold_upload_fits_vram =
-                                    !IsVramTightForColdBaseLoadStorage(
-                                        state.device_id, cur_res, cold_bytes);
-                            }
+                    const uint64_t eval_bytes =
+                        ComputeFilteredCompressedScanEvalBytes(src.total_rows, out_cols, flt_cols);
+                    if (eval_bytes > 0ULL &&
+                        eval_bytes < std::numeric_limits<uint64_t>::max()) {
+                        in.filtered_eval_bytes_known = true;
+                        in.filtered_eval_bytes = eval_bytes;
+                    }
+                    if (!any_cold) {
+                        in.all_filtered_scan_cols_resident = true;
+                    } else if (src.tz != nullptr) {
+                        in.has_cold_filtered_scan_tzdb_columns = true;
+                        if (cold_bytes_ok && cold_bytes > 0ULL &&
+                            cold_bytes < std::numeric_limits<uint64_t>::max()) {
+                            in.cold_upload_bytes_known = true;
+                            in.cold_upload_bytes = cold_bytes;
+                            const uint64_t cur_res = GetStoreResidentBytesSafe(src);
+                            in.cold_upload_fits_vram =
+                                !IsVramTightForColdBaseLoadStorage(
+                                    state.device_id, cur_res, cold_bytes);
                         }
                     }
                 }
@@ -2210,7 +2206,7 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
     std::unordered_map<uint32_t, DeviceColumn> rrefs;
     WholeFilteredScanPreflightState wf_pre;
     if (whole_filtered_mode) {
-        if (arid || fos.empty()) {
+        if (fos.empty()) {
             return fail(AqeScanDeclineReason::StaticPlanViolation,
                         "invalid_whole_filtered_scan_outputs", false);
         }
@@ -2225,6 +2221,7 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
         std::unordered_set<uint32_t> seen_all_cidxs;
         all_specs.reserve(fos.size() + wf_pre.fspecs.size());
         for (size_t i = 0u; i < fos.size(); ++i) {
+            if (fos[i].is_row_id) continue;
             if (seen_all_cidxs.insert(fos[i].cidx).second) {
                 all_specs.push_back(fos[i]);
             }

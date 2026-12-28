@@ -73,6 +73,7 @@ struct ScanLoweringDesc {
     bool has_bound_pushed_predicates;
     bool scan_filters_gpu_eligible;
     bool has_virtual_or_rowid_output;
+    bool has_non_rowid_virtual_output;
     bool has_virtual_or_rowid_filter;
     bool has_outputs;
     bool scan_filters_need_active_rows;
@@ -85,6 +86,7 @@ struct ScanLoweringDesc {
           has_bound_pushed_predicates(false),
           scan_filters_gpu_eligible(false),
           has_virtual_or_rowid_output(false),
+          has_non_rowid_virtual_output(false),
           has_virtual_or_rowid_filter(false),
           has_outputs(false),
           scan_filters_need_active_rows(true),
@@ -100,7 +102,7 @@ struct ScanLoweringDesc {
 
     bool CanWholeFilteredCompressedScan() const {
         return populated && has_scan_filters && has_bound_pushed_predicates &&
-               scan_filters_gpu_eligible && !has_virtual_or_rowid_output &&
+               scan_filters_gpu_eligible && !has_non_rowid_virtual_output &&
                !has_virtual_or_rowid_filter && has_outputs;
     }
 

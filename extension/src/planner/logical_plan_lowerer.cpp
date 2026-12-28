@@ -1623,6 +1623,7 @@ void PopulateScanLoweringDesc(ExecNode &node) {
         (node.table_filters && !node.table_filters->filters.empty());
     desc.has_outputs = !node.output_bindings.empty();
     desc.has_virtual_or_rowid_output = false;
+    desc.has_non_rowid_virtual_output = false;
 
     const size_t n_out = node.output_bindings.size();
     const bool use_proj =
@@ -1630,20 +1631,26 @@ void PopulateScanLoweringDesc(ExecNode &node) {
     if (n_out > 0u) {
         if (node.column_ids.empty()) {
             desc.has_virtual_or_rowid_output = true;
+            desc.has_non_rowid_virtual_output = true;
         } else {
             for (size_t i = 0u; i < n_out; ++i) {
                 if (use_proj && i >= node.projection_ids.size()) {
                     desc.has_virtual_or_rowid_output = true;
+                    desc.has_non_rowid_virtual_output = true;
                     break;
                 }
                 const idx_t rel = use_proj ? node.projection_ids[i] : static_cast<idx_t>(i);
                 if (rel >= node.column_ids.size()) {
                     desc.has_virtual_or_rowid_output = true;
+                    desc.has_non_rowid_virtual_output = true;
                     break;
                 }
                 const ColumnIndex &ci = node.column_ids[rel];
-                if (ci.IsRowIdColumn() || ci.IsVirtualColumn() || ci.IsEmptyColumn()) {
+                if (ci.IsRowIdColumn()) {
                     desc.has_virtual_or_rowid_output = true;
+                } else if (ci.IsVirtualColumn() || ci.IsEmptyColumn()) {
+                    desc.has_virtual_or_rowid_output = true;
+                    desc.has_non_rowid_virtual_output = true;
                     break;
                 }
             }

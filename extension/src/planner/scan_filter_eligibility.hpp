@@ -269,13 +269,18 @@ inline void PopulateScanFilterEligibility(const ExecNode &node, ScanLoweringDesc
         (node.table_function.projection_pushdown && !node.projection_ids.empty());
 
     bool outputs_ok =
-        desc.has_outputs && !desc.has_virtual_or_rowid_output &&
+        desc.has_outputs && !desc.has_non_rowid_virtual_output &&
         node.output_types.size() == n_out;
     for (size_t i = 0u; outputs_ok && i < n_out; ++i) {
         const idx_t rel = use_proj ? node.projection_ids[i] : static_cast<idx_t>(i);
-        if (rel >= node.column_ids.size() ||
-            !IsPhysicalStoreColumnIndex(node.column_ids[rel]) ||
-            !IsStoreScanColumnTypeEligible(node.output_types[i])) {
+        if (rel >= node.column_ids.size()) {
+            outputs_ok = false;
+            break;
+        }
+        const ColumnIndex &ci = node.column_ids[rel];
+        const bool col_idx_ok =
+            IsPhysicalStoreColumnIndex(ci) || (ci.IsRowIdColumn() && !ci.HasChildren());
+        if (!col_idx_ok || !IsStoreScanColumnTypeEligible(node.output_types[i])) {
             outputs_ok = false;
         }
     }

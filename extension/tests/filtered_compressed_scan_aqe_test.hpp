@@ -208,20 +208,48 @@ void TestFilteredScanStaticPlanEligibility() {
                    "mixed fixed + VARCHAR pushed filter records both distinct filter-only columns");
     }
 
-    // 1d. rowid projected output with pushed filter fails closed.
-    {
+    // 1d. rowid projected output with pushed filter authorizes WholeFilteredCompressedScan
+    //     in both tiers while keeping passthrough and unfiltered cold-load disabled.
+    for (size_t t = 0u; t < 2u; ++t) {
         shared_ptr<ExecNode> root;
         PhysicalPlanSelectionReport rep;
         CHECK_TRUE(lower_and_select("SELECT rowid, val FROM t_flt WHERE flag_a = 1",
-                                    ExecutionTier::Tier2Spec, root, rep),
-                   "lower+select rowid filtered scan ok");
+                                    tiers[t], root, rep),
+                   "lower+select rowid+val filtered scan ok");
         std::vector<const ExecNode *> scans;
         CollectExecNodesByKind(root.get(), ExecNodeKind::SEQ_SCAN, scans);
         CHECK_TRUE(scans.size() == 1u &&
                        scans[0]->scan_lowering.has_virtual_or_rowid_output &&
-                       !scans[0]->scan_lowering.CanWholeFilteredCompressedScan() &&
-                       !scans[0]->phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan,
-                   "rowid output disqualifies WholeFilteredCompressedScan");
+                       !scans[0]->scan_lowering.has_non_rowid_virtual_output &&
+                       !scans[0]->scan_lowering.has_virtual_or_rowid_filter &&
+                       !scans[0]->scan_lowering.CanPassThroughResidentRefs() &&
+                       !scans[0]->scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       scans[0]->scan_lowering.CanWholeFilteredCompressedScan() &&
+                       scans[0]->scan_lowering.filter_column_ids.size() == 1u &&
+                       HasFilterPrimaryCol(scans[0]->scan_lowering, 2u) &&
+                       !scans[0]->phys_plan.aqe_fallback.allow_whole_resident_passthrough &&
+                       !scans[0]->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load &&
+                       scans[0]->phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan,
+                   "rowid+val output with physical pushed filter authorizes WholeFilteredCompressedScan only");
+
+        shared_ptr<ExecNode> root_only_rid;
+        PhysicalPlanSelectionReport rep_only_rid;
+        CHECK_TRUE(lower_and_select("SELECT rowid FROM t_flt WHERE flag_a = 1",
+                                    tiers[t], root_only_rid, rep_only_rid),
+                   "lower+select rowid-only filtered scan ok");
+        std::vector<const ExecNode *> scans_only_rid;
+        CollectExecNodesByKind(root_only_rid.get(), ExecNodeKind::SEQ_SCAN, scans_only_rid);
+        CHECK_TRUE(scans_only_rid.size() == 1u &&
+                       scans_only_rid[0]->scan_lowering.has_virtual_or_rowid_output &&
+                       !scans_only_rid[0]->scan_lowering.has_non_rowid_virtual_output &&
+                       !scans_only_rid[0]->scan_lowering.has_virtual_or_rowid_filter &&
+                       !scans_only_rid[0]->scan_lowering.CanPassThroughResidentRefs() &&
+                       !scans_only_rid[0]->scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       scans_only_rid[0]->scan_lowering.CanWholeFilteredCompressedScan() &&
+                       scans_only_rid[0]->scan_lowering.filter_column_ids.size() == 1u &&
+                       HasFilterPrimaryCol(scans_only_rid[0]->scan_lowering, 2u) &&
+                       scans_only_rid[0]->phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan,
+                   "rowid-only output with physical pushed filter authorizes WholeFilteredCompressedScan");
     }
 
     // 1e. Synthetic static-eligibility boundary checks (all fail closed except real bound predicates).
@@ -351,8 +379,34 @@ void TestFilteredScanStaticPlanEligibility() {
             make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, Value::INTEGER(1)));
         PopulateScanLoweringDesc(empty_out);
         CHECK_TRUE(empty_out.scan_lowering.has_virtual_or_rowid_output &&
+                       empty_out.scan_lowering.has_non_rowid_virtual_output &&
                        !empty_out.scan_lowering.CanWholeFilteredCompressedScan(),
                    "virtual empty output column disqualifies WholeFilteredCompressedScan");
+
+        // Mixed rowid + empty virtual output must NOT break early on rowid -> still fails closed.
+        ExecNode rowid_plus_empty;
+        rowid_plus_empty.kind = ExecNodeKind::SEQ_SCAN;
+        rowid_plus_empty.table_function.projection_pushdown = true;
+        rowid_plus_empty.output_bindings.push_back(ColumnBinding(0, 0));
+        rowid_plus_empty.output_bindings.push_back(ColumnBinding(0, 1));
+        rowid_plus_empty.output_types.push_back(LogicalType::BIGINT);
+        rowid_plus_empty.output_types.push_back(LogicalType::BIGINT);
+        rowid_plus_empty.column_ids.push_back(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID));
+        rowid_plus_empty.column_ids.push_back(ColumnIndex(COLUMN_IDENTIFIER_EMPTY));
+        rowid_plus_empty.column_ids.push_back(ColumnIndex(2));
+        rowid_plus_empty.projection_ids.push_back(0);
+        rowid_plus_empty.projection_ids.push_back(1);
+        rowid_plus_empty.scan_returned_types = {LogicalType::BIGINT, LogicalType::DATE,
+                                                LogicalType::INTEGER};
+        rowid_plus_empty.table_filters = make_uniq<TableFilterSet>();
+        rowid_plus_empty.table_filters->PushFilter(
+            ColumnIndex(2),
+            make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, Value::INTEGER(1)));
+        PopulateScanLoweringDesc(rowid_plus_empty);
+        CHECK_TRUE(rowid_plus_empty.scan_lowering.has_virtual_or_rowid_output &&
+                       rowid_plus_empty.scan_lowering.has_non_rowid_virtual_output &&
+                       !rowid_plus_empty.scan_lowering.CanWholeFilteredCompressedScan(),
+                   "rowid followed by non-rowid virtual output still fails closed");
 
         // ExpressionFilter and InFilter on filter-only column -> eligible.
         ExecNode expr_in_flt;
@@ -497,6 +551,171 @@ void TestFilteredScanStaticPlanEligibility() {
             }
             CHECK_TRUE(!split_allowed,
                        "lowered checked cast query disables hot/cold split in both tiers");
+        }
+    }
+
+    // 1g. RowIdPointLookup Selector 6 working-set & build-side estimation:
+    //     wide RHS (100 cols x 100M rows) must NOT trigger use_morsel_streaming or inflate
+    //     join breaker VRAM when LHS build_rows <= 65536; build_rows > 65536 stays conservative.
+    {
+        auto build_rowid_join_tree = [&](uint64_t lhs_build_rows, bool with_rhs_proj,
+                                         shared_ptr<ExecNode> &rhs_scan_out,
+                                         shared_ptr<ExecNode> &rhs_child_out) -> shared_ptr<ExecNode> {
+            shared_ptr<ExecNode> lhs_scan = make_shared_ptr<ExecNode>();
+            lhs_scan->kind = ExecNodeKind::SEQ_SCAN;
+            lhs_scan->original_type = LogicalOperatorType::LOGICAL_GET;
+            lhs_scan->table_index = 10;
+            lhs_scan->estimated_cardinality = 10000000ULL;
+            lhs_scan->has_estimated_cardinality = true;
+            lhs_scan->output_bindings.push_back(ColumnBinding(10, 0));
+            lhs_scan->output_bindings.push_back(ColumnBinding(10, 1));
+            lhs_scan->output_types.push_back(LogicalType::BIGINT);
+            lhs_scan->output_types.push_back(LogicalType::BIGINT);
+            lhs_scan->column_ids.push_back(ColumnIndex(0));
+            lhs_scan->column_ids.push_back(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID));
+            lhs_scan->scan_returned_types.push_back(LogicalType::BIGINT);
+            lhs_scan->table_function.projection_pushdown = true;
+            PopulateScanLoweringDesc(*lhs_scan);
+
+            shared_ptr<ExecNode> topn = make_shared_ptr<ExecNode>();
+            topn->kind = ExecNodeKind::TOP_N;
+            topn->original_type = LogicalOperatorType::LOGICAL_TOP_N;
+            topn->has_limit = true;
+            topn->limit_val = static_cast<int64_t>(lhs_build_rows);
+            topn->offset_val = 0;
+            topn->estimated_cardinality = lhs_build_rows;
+            topn->has_estimated_cardinality = true;
+            topn->output_bindings = lhs_scan->output_bindings;
+            topn->output_types = lhs_scan->output_types;
+            ExecOrderSpec ord;
+            ord.type = OrderType::ASCENDING;
+            ord.null_order = OrderByNullType::NULLS_LAST;
+            ord.expression = make_uniq<BoundColumnRefExpression>(
+                LogicalType::BIGINT, ColumnBinding(10, 0));
+            topn->orders.push_back(std::move(ord));
+            topn->children.push_back(lhs_scan);
+            shared_ptr<ExecNode> lhs_root = topn;
+
+            shared_ptr<ExecNode> rhs_scan = make_shared_ptr<ExecNode>();
+            rhs_scan->kind = ExecNodeKind::SEQ_SCAN;
+            rhs_scan->original_type = LogicalOperatorType::LOGICAL_GET;
+            rhs_scan->table_index = 20;
+            rhs_scan->estimated_cardinality = 100000000ULL;
+            rhs_scan->has_estimated_cardinality = true;
+            rhs_scan->table_function.projection_pushdown = true;
+            const size_t kWideCols = 100u;
+            for (size_t c = 0u; c < kWideCols; ++c) {
+                rhs_scan->output_bindings.push_back(ColumnBinding(20, static_cast<idx_t>(c)));
+                rhs_scan->output_types.push_back(
+                    (c % 4u == 0u) ? LogicalType::VARCHAR : LogicalType::BIGINT);
+                rhs_scan->column_ids.push_back(ColumnIndex(static_cast<idx_t>(c)));
+                rhs_scan->scan_returned_types.push_back(
+                    (c % 4u == 0u) ? LogicalType::VARCHAR : LogicalType::BIGINT);
+            }
+            rhs_scan->output_bindings.push_back(ColumnBinding(20, static_cast<idx_t>(kWideCols)));
+            rhs_scan->output_types.push_back(LogicalType::BIGINT);
+            rhs_scan->column_ids.push_back(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID));
+            PopulateScanLoweringDesc(*rhs_scan);
+            rhs_scan_out = rhs_scan;
+
+            shared_ptr<ExecNode> rhs_child = rhs_scan;
+            if (with_rhs_proj) {
+                shared_ptr<ExecNode> rproj = make_shared_ptr<ExecNode>();
+                rproj->kind = ExecNodeKind::PROJECTION;
+                rproj->original_type = LogicalOperatorType::LOGICAL_PROJECTION;
+                rproj->table_index = 21;
+                rproj->estimated_cardinality = 100000000ULL;
+                rproj->has_estimated_cardinality = true;
+                for (size_t c = 0u; c < rhs_scan->output_bindings.size(); ++c) {
+                    rproj->output_bindings.push_back(ColumnBinding(21, static_cast<idx_t>(c)));
+                    rproj->output_types.push_back(rhs_scan->output_types[c]);
+                    rproj->expressions.push_back(make_uniq<BoundColumnRefExpression>(
+                        rhs_scan->output_types[c], rhs_scan->output_bindings[c]));
+                }
+                rproj->children.push_back(rhs_scan);
+                rhs_child = rproj;
+            }
+            rhs_child_out = rhs_child;
+
+            shared_ptr<ExecNode> join = make_shared_ptr<ExecNode>();
+            join->kind = ExecNodeKind::COMPARISON_JOIN;
+            join->original_type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+            join->join_type = JoinType::INNER;
+            join->estimated_cardinality = lhs_build_rows;
+            join->has_estimated_cardinality = true;
+            join->children.push_back(lhs_root);
+            join->children.push_back(rhs_child);
+            for (size_t c = 0u; c < rhs_child->output_bindings.size(); ++c) {
+                join->output_bindings.push_back(rhs_child->output_bindings[c]);
+                join->output_types.push_back(rhs_child->output_types[c]);
+            }
+            ExecJoinCondSpec jc;
+            jc.comparison = ExpressionType::COMPARE_EQUAL;
+            jc.left = make_uniq<BoundColumnRefExpression>(
+                LogicalType::BIGINT, lhs_root->output_bindings[1]);
+            jc.right = make_uniq<BoundColumnRefExpression>(
+                LogicalType::BIGINT, rhs_child->output_bindings[kWideCols]);
+            join->join_conditions.push_back(std::move(jc));
+            return join;
+        };
+
+        GpuHardwareCostProfile hw;
+        hw.total_vram_bytes = 24ULL << 30;
+        hw.l2_cache_bytes = 72ULL << 20;
+        hw.sm_count = 128u;
+        hw.est_hbm_bw_gbps = 1000.0;
+
+        for (size_t t = 0u; t < 2u; ++t) {
+            for (int proj_mode = 0; proj_mode < 2; ++proj_mode) {
+                shared_ptr<ExecNode> rhs_scan, rhs_child;
+                shared_ptr<ExecNode> join =
+                    build_rowid_join_tree(10ULL, proj_mode == 1, rhs_scan, rhs_child);
+                PhysicalSelectorInput sel_in;
+                sel_in.hw = hw;
+                sel_in.hw_explicit = true;
+                sel_in.live_vram_budget_bytes = 8ULL << 30;
+                sel_in.execution_tier = tiers[t];
+                PhysicalPlanSelectionReport rep;
+                CHECK_TRUE(PhysicalPlanSelector::Select(*join, sel_in, rep) && rep.ok,
+                           "RowIdPointLookup small-LHS selector succeeds");
+                CHECK_TRUE(join->phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+                               join->phys_plan.row_id_lookup.probe_side == 1u &&
+                               !rep.skip_gpu_over_vram && !rep.use_morsel_streaming &&
+                               !join->phys_plan.use_morsel_streaming &&
+                               !rhs_child->phys_plan.use_morsel_streaming &&
+                               !rhs_scan->phys_plan.use_morsel_streaming &&
+                               rep.total_working_set_bytes < (1ULL << 30) &&
+                               join->phys_plan.estimated_vram_bytes < (1ULL << 20) &&
+                               rhs_child->phys_plan.estimated_vram_bytes < (1ULL << 20) &&
+                               rhs_scan->phys_plan.estimated_vram_bytes < (1ULL << 20),
+                           "RowIdPointLookup with build_rows<=65536 avoids 100-col RHS working-set blowup and morsel streaming");
+                const GpuCostEstimate tree_est = EstimateExecTreeGpuCost(*join, 0);
+                CHECK_TRUE(tree_est.estimated_vram_bytes < (1ULL << 30) &&
+                               !tree_est.prefer_morsel_pipeline,
+                           "EstimateExecTreeGpuCost avoids 100-col RHS blowup for RowIdPointLookup build_rows<=65536");
+            }
+
+            // Fail-safe: build_rows > 65536 conservatively recurses into wide RHS and enables streaming.
+            shared_ptr<ExecNode> rhs_scan_big, rhs_child_big;
+            shared_ptr<ExecNode> join_big =
+                build_rowid_join_tree(100000ULL, false, rhs_scan_big, rhs_child_big);
+            PhysicalSelectorInput sel_big;
+            sel_big.hw = hw;
+            sel_big.hw_explicit = true;
+            sel_big.live_vram_budget_bytes = 8ULL << 30;
+            sel_big.execution_tier = tiers[t];
+            PhysicalPlanSelectionReport rep_big;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*join_big, sel_big, rep_big) && rep_big.ok,
+                       "RowIdPointLookup large-LHS selector succeeds");
+            CHECK_TRUE(join_big->phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+                           join_big->phys_plan.row_id_lookup.probe_side == 1u &&
+                           rep_big.use_morsel_streaming &&
+                           rep_big.total_working_set_bytes > (8ULL << 30),
+                       "RowIdPointLookup with build_rows>65536 conservatively includes wide RHS and enables streaming");
+            const GpuCostEstimate tree_est_big = EstimateExecTreeGpuCost(*join_big, 0);
+            CHECK_TRUE(tree_est_big.estimated_vram_bytes > (8ULL << 30) &&
+                           tree_est_big.prefer_morsel_pipeline,
+                       "EstimateExecTreeGpuCost conservatively includes wide RHS for RowIdPointLookup build_rows>65536");
         }
     }
 
