@@ -70,14 +70,21 @@ struct DirectStorageScanSpec {
 struct ScanLoweringDesc {
     bool populated;
     bool has_scan_filters;
+    bool has_bound_pushed_predicates;
+    bool scan_filters_gpu_eligible;
     bool has_virtual_or_rowid_output;
+    bool has_virtual_or_rowid_filter;
     bool has_outputs;
     uint32_t est_output_row_bytes;
+    std::vector<ColumnIndex> filter_column_ids;
 
     ScanLoweringDesc()
         : populated(false),
           has_scan_filters(false),
+          has_bound_pushed_predicates(false),
+          scan_filters_gpu_eligible(false),
           has_virtual_or_rowid_output(false),
+          has_virtual_or_rowid_filter(false),
           has_outputs(false),
           est_output_row_bytes(8u) {}
 
@@ -87,6 +94,12 @@ struct ScanLoweringDesc {
 
     bool CanWholeCompressedStoreColdLoad() const {
         return populated && !has_scan_filters && !has_virtual_or_rowid_output && has_outputs;
+    }
+
+    bool CanWholeFilteredCompressedScan() const {
+        return populated && has_scan_filters && has_bound_pushed_predicates &&
+               scan_filters_gpu_eligible && !has_virtual_or_rowid_output &&
+               !has_virtual_or_rowid_filter && has_outputs;
     }
 };
 
@@ -749,6 +762,7 @@ struct AqeFallbackPolicy {
     bool allow_runtime_sip;
     bool allow_whole_resident_passthrough;
     bool allow_whole_compressed_store_cold_load;
+    bool allow_whole_filtered_compressed_scan;
     uint64_t vram_trigger_bytes;
     uint64_t row_count_trigger;
     std::vector<JoinStrategy> allowed_join_strategies;
@@ -763,6 +777,7 @@ struct AqeFallbackPolicy {
           allow_runtime_sip(true),
           allow_whole_resident_passthrough(false),
           allow_whole_compressed_store_cold_load(false),
+          allow_whole_filtered_compressed_scan(false),
           vram_trigger_bytes(0ULL),
           row_count_trigger(0ULL) {}
 };

@@ -1428,6 +1428,8 @@ void TestScanAndWindowLoweringScratchFacts() {
 
 } // namespace
 
+#include "filtered_compressed_scan_aqe_test.hpp"
+
 int main() {
     TestDelimJoinAndHelpersLowering();
     TestMaterializedCteLowering();
@@ -1438,6 +1440,8 @@ int main() {
     TestKernelVariantsAndCostModel();
     TestStatusExceptionMappingAndBridgePolicy();
     TestScanAndWindowLoweringScratchFacts();
+    TestFilteredScanStaticPlanEligibility();
+    TestFilteredScanAqeModeAndDeclinePolicy();
 
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s) failed." << std::endl;

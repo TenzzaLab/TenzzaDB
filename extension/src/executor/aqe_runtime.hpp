@@ -138,11 +138,13 @@ struct AqePartitionModeDecision {
         : use_partitioned(false), num_partitions(1u), chunk_rows(2097152ULL) {}
 };
 
-// Measured-only scan morsel vs zero-copy resident-store passthrough vs compressed TZDB cold-load AQE choice.
+// Measured-only scan morsel vs zero-copy resident-store passthrough vs compressed TZDB cold-load
+// vs filtered compressed store scan AQE choice.
 enum class AqeScanMorselChoice : uint8_t {
     WholeResident = 0,
     StreamingRowGroup = 1,
     WholeCompressedColdLoad = 2,
+    WholeFilteredCompressedScan = 3,
 };
 
 struct AqeScanModeInput {
@@ -153,10 +155,14 @@ struct AqeScanModeInput {
     bool has_cold_tzdb_columns;
     bool cold_upload_bytes_known;
     bool cold_upload_fits_vram;
+    bool all_filtered_scan_cols_resident;
+    bool has_cold_filtered_scan_tzdb_columns;
+    bool filtered_eval_bytes_known;
     bool has_explicit_tight_budget;
     bool is_zero_row_tzdb_shell;
     bool native_resident_fast_path;
     uint64_t cold_upload_bytes;
+    uint64_t filtered_eval_bytes;
     uint64_t explicit_morsel_rows;
     uint64_t observed_rows;
     uint64_t live_headroom_bytes;
@@ -174,10 +180,14 @@ struct AqeScanModeInput {
           has_cold_tzdb_columns(false),
           cold_upload_bytes_known(false),
           cold_upload_fits_vram(false),
+          all_filtered_scan_cols_resident(false),
+          has_cold_filtered_scan_tzdb_columns(false),
+          filtered_eval_bytes_known(false),
           has_explicit_tight_budget(false),
           is_zero_row_tzdb_shell(false),
           native_resident_fast_path(false),
           cold_upload_bytes(0ULL),
+          filtered_eval_bytes(0ULL),
           explicit_morsel_rows(0ULL),
           observed_rows(0ULL),
           live_headroom_bytes(0ULL),
@@ -194,6 +204,8 @@ struct AqeScanModeDecision {
     uint32_t num_streams;
     bool aqe_switched_to_resident_passthrough;
     bool aqe_switched_to_compressed_cold_load;
+    bool aqe_switched_to_filtered_compressed_scan;
+    bool filtered_scan_cold_load_authorized;
     bool has_trigger;
     AqeTriggerRecord trigger;
 
@@ -203,6 +215,8 @@ struct AqeScanModeDecision {
           num_streams(2u),
           aqe_switched_to_resident_passthrough(false),
           aqe_switched_to_compressed_cold_load(false),
+          aqe_switched_to_filtered_compressed_scan(false),
+          filtered_scan_cold_load_authorized(false),
           has_trigger(false),
           trigger() {}
 };

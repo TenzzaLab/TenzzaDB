@@ -494,6 +494,43 @@ AqeScanModeDecision AqeRuntimeDriver::SelectAqeScanMode(
         return dec;
     }
 
+    // Path 3: Plan-authorized whole filtered compressed store scan
+    // (StreamingRowGroup -> WholeFilteredCompressedScan). Strictly distinct from unfiltered
+    // warm passthrough and unfiltered cold-load: evaluates pushed predicates/masks on GPU in
+    // ExecuteStoreScanOrFilterCore once, requiring separate policy authorization, live residency
+    // and cold-upload measurements across both projected and filter-only columns, bounded live
+    // eval/mask/selected-output memory, and store-cap + headroom fit for any cold TZDB columns.
+    const bool eval_bytes_valid =
+        input.filtered_eval_bytes_known && input.filtered_eval_bytes > 0ULL &&
+        input.filtered_eval_bytes < std::numeric_limits<uint64_t>::max();
+    const bool filtered_warm_ok =
+        input.all_filtered_scan_cols_resident && !input.has_cold_filtered_scan_tzdb_columns &&
+        input.filtered_eval_bytes <= input.live_headroom_bytes / 2ULL;
+    const bool filtered_cold_ok =
+        !input.all_filtered_scan_cols_resident && input.has_cold_filtered_scan_tzdb_columns &&
+        !input.has_explicit_tight_budget && input.is_tzdb_store_source &&
+        cold_bytes_valid && input.cold_upload_fits_vram &&
+        input.cold_upload_bytes < input.live_headroom_bytes &&
+        input.filtered_eval_bytes <= (input.live_headroom_bytes - input.cold_upload_bytes) / 2ULL;
+    if (!tight_hr && hr_known && input.is_resident_store_source &&
+        input.policy.allow_whole_filtered_compressed_scan &&
+        eval_bytes_valid && input.observed_rows > 0ULL &&
+        (filtered_warm_ok || filtered_cold_ok)) {
+        const uint64_t cold_used = filtered_cold_ok ? input.cold_upload_bytes : 0ULL;
+        dec.mode = AqeScanMorselChoice::WholeFilteredCompressedScan;
+        dec.morsel_rows = input.observed_rows;
+        dec.aqe_switched_to_filtered_compressed_scan = true;
+        dec.filtered_scan_cold_load_authorized = filtered_cold_ok;
+        emit_scan_trigger(
+            "StreamingRowGroup", "WholeFilteredCompressedScan",
+            "AqeReason::LiveVramHeadroom (filtered_compressed_store_scan; " +
+                std::string(filtered_warm_ok ? "all_warm=1; " : "all_warm=0; ") +
+                "cold_bytes=" + std::to_string(cold_used) +
+                "; eval_bytes=" + std::to_string(input.filtered_eval_bytes) +
+                "; headroom=" + std::to_string(input.live_headroom_bytes) + ")");
+        return dec;
+    }
+
     if (!input.policy.allow_morsel_chunking) {
         throw GpuVramBudgetExceeded(
             1ULL, 0ULL,
@@ -502,9 +539,9 @@ AqeScanModeDecision AqeRuntimeDriver::SelectAqeScanMode(
                      ? " live VRAM headroom exhausted (0 bytes) and "
                        "AqeFallbackPolicy::allow_morsel_chunking is false; "
                        "no authorized safe scan mode"
-                     : " streaming scan cannot switch to WholeResident or WholeCompressedColdLoad "
-                       "without authorized policy and live fit, and "
-                       "AqeFallbackPolicy::allow_morsel_chunking is false; "
+                     : " streaming scan cannot switch to WholeResident, WholeCompressedColdLoad, "
+                       "or WholeFilteredCompressedScan without authorized policy and live fit, "
+                       "and AqeFallbackPolicy::allow_morsel_chunking is false; "
                        "no authorized safe scan mode"));
     }
 
@@ -569,7 +606,9 @@ AqeScanDeclineDecision AqeRuntimeDriver::AuthorizeScanSingleShotDecline(
     const char *from_label =
         (input.attempted_mode == AqeScanMorselChoice::WholeCompressedColdLoad)
             ? "WholeCompressedColdLoad"
-            : "WholeResident";
+            : ((input.attempted_mode == AqeScanMorselChoice::WholeFilteredCompressedScan)
+                   ? "WholeFilteredCompressedScan"
+                   : "WholeResident");
     dec.has_trigger = true;
     dec.trigger = MakeAqeTrigger(
         input.stage_id, "LiveScanDecline", from_label, "StreamingRowGroup",

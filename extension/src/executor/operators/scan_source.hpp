@@ -58,6 +58,7 @@ struct GpuScanSourceDesc {
     uint32_t num_streams;
     bool allow_sip_bloom;
     bool switched_from_streaming;
+    bool filtered_scan_cold_load_authorized;
     std::vector<idx_t> projected_col_indices;
     uint32_t pushed_filter_count;
     CommittedEpoch committed_epoch;
@@ -66,7 +67,8 @@ struct GpuScanSourceDesc {
         : source_kind(GpuScanSourceKind::DUCKDB_MVCC_STREAM), morsel_mode(MorselMode::WholeResident),
           aqe_planned_choice(AqeScanMorselChoice::WholeResident),
           initial_morsel_rows(0ULL), num_streams(2u), allow_sip_bloom(false),
-          switched_from_streaming(false), pushed_filter_count(0u),
+          switched_from_streaming(false), filtered_scan_cold_load_authorized(false),
+          pushed_filter_count(0u),
           committed_epoch(0ULL), mvcc_status(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY) {}
 };
 
@@ -278,7 +280,9 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &scan_
                                   AqeScanDeclineReason *decline_reason_out = nullptr,
                                   std::string *decline_detail_out = nullptr,
                                   bool *scan_work_started_out = nullptr,
-                                  bool *is_duck_non_tzdb_out = nullptr);
+                                  bool *is_duck_non_tzdb_out = nullptr,
+                                  bool whole_filtered_mode = false,
+                                  bool allow_filtered_cold_load = false);
 #endif
 } // namespace scan_source_detail
 

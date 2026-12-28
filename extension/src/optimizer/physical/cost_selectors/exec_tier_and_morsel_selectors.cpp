@@ -950,6 +950,8 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 node.scan_lowering.CanPassThroughResidentRefs();
             node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
                 node.scan_lowering.CanWholeCompressedStoreColdLoad();
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan =
+                node.scan_lowering.CanWholeFilteredCompressedScan();
             node.phys_plan.scan_strategy =
                 (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr)
                     ? ScanStrategy::TzdbNativeCpuOrGpu
@@ -968,6 +970,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         case ExecNodeKind::DIRECT_STORAGE_SCAN:
             node.phys_plan.aqe_fallback.allow_whole_resident_passthrough = false;
             node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load = false;
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan = false;
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageCpuDecode;
             node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant = "scan.filtered";
@@ -1020,9 +1023,12 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 node.scan_lowering.CanPassThroughResidentRefs();
             node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
                 node.scan_lowering.CanWholeCompressedStoreColdLoad();
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan =
+                node.scan_lowering.CanWholeFilteredCompressedScan();
         } else {
             node.phys_plan.aqe_fallback.allow_whole_resident_passthrough = false;
             node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load = false;
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan = false;
         }
         if (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageGpuResident;

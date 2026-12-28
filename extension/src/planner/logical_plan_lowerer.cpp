@@ -16,6 +16,7 @@
 #include "planner/fragment_pushdown.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/func_alias_canonical.hpp"
+#include "planner/scan_filter_eligibility.hpp"
 #include "storage/direct_storage_plan_capture.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -478,6 +479,8 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->scan_lowering.CanPassThroughResidentRefs();
         node->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
             node->scan_lowering.CanWholeCompressedStoreColdLoad();
+        node->phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan =
+            node->scan_lowering.CanWholeFilteredCompressedScan();
         return node;
     }
 
@@ -1634,6 +1637,7 @@ void PopulateScanLoweringDesc(ExecNode &node) {
         }
     }
     desc.est_output_row_bytes = std::max<uint32_t>(8u, std::min<uint32_t>(1024u, bpr));
+    scan_filter_detail::PopulateScanFilterEligibility(node, desc);
     node.scan_lowering = desc;
 }
 
