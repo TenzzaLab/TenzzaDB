@@ -1088,25 +1088,44 @@ int32_t TryEvalUnorderedFullPartitionFast(const TenzzaWindowSpec *specs,
     const uint64_t bytes_per_slot =
         sizeof(uint64_t) + static_cast<uint64_t>(count) * sizeof(WinHashAggSlot);
     if (soft_cap <= (4ULL << 20)) return TENZZA_WIN_OK;
+    const bool small_direct = (n <= kWinSampleMaxRows);
+    const uint64_t direct_cap =
+        small_direct ? WinNextPow2(std::max<uint64_t>(n * 2ULL, 64ULL)) : 0ULL;
+    const uint64_t cap_ceiling =
+        small_direct ? direct_cap : WinNextPow2(std::min<uint64_t>(n, 64ULL << 20));
     const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(
-        WinNextPow2(std::min<uint64_t>(n, 64ULL << 20)),
+        cap_ceiling,
         std::min<uint64_t>(64ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
     if (max_ht_cap < 256ULL) return TENZZA_WIN_OK;
 
+    uint64_t ht_cap = 0ULL;
+    size_t init_acquire = 2ULL << 20;
+    if (small_direct) {
+        ht_cap = std::min<uint64_t>(max_ht_cap, direct_cap);
+        const uint64_t tot_slots = ht_cap + 2ULL;
+        init_acquire = AlignUp((count + 1u) * sizeof(uint32_t)) +
+                       AlignUp(count * sizeof(WinHashAggItem)) +
+                       AlignUp(static_cast<size_t>(ht_cap) * sizeof(uint64_t)) +
+                       AlignUp(static_cast<size_t>(tot_slots) * static_cast<size_t>(count) *
+                               sizeof(WinHashAggSlot));
+    }
+
     DefaultStreamFence fence;
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 2ULL << 20,
-                                                   device_id);
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        LaneForBytes(init_acquire), init_acquire, device_id);
     if (!sc) return TENZZA_WIN_OK;
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
 
-    uint64_t est_ndv = n;
-    if (!EstimateWinPartNdvViaSample(pk, n, device_id, sc, est_ndv)) return TENZZA_WIN_OK;
-    if (est_ndv > max_ht_cap / 2ULL) {
-        return TENZZA_WIN_OK; // High NDV: bail immediately to radix sort with zero 100M overflow storm!
+    if (!small_direct) {
+        uint64_t est_ndv = n;
+        if (!EstimateWinPartNdvViaSample(pk, n, device_id, sc, est_ndv)) return TENZZA_WIN_OK;
+        if (est_ndv > max_ht_cap / 2ULL) {
+            return TENZZA_WIN_OK; // High NDV: bail immediately to radix sort with zero 100M overflow storm!
+        }
+        ht_cap = WinNextPow2(
+            std::min<uint64_t>(max_ht_cap, std::max<uint64_t>(256ULL, est_ndv * 3ULL)));
     }
-    uint64_t ht_cap = WinNextPow2(
-        std::min<uint64_t>(max_ht_cap, std::max<uint64_t>(256ULL, est_ndv * 3ULL)));
 
     WinHashAggItem h_items[kWinHashMaxBatch]{};
     WinHashEmitOutDesc out_desc{};
@@ -1514,25 +1533,15 @@ int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDev
     const uint64_t soft_cap = prof.ScratchSoftCapBytes(fallback_budget);
     const uint64_t bytes_per_slot = packed32_ord ? 16ULL : 20ULL;
     if (soft_cap <= (4ULL << 20)) return TENZZA_WIN_OK;
+    const bool small_direct = (n <= kWinSampleMaxRows);
+    const uint64_t direct_cap =
+        small_direct ? WinNextPow2(std::max<uint64_t>(n * 2ULL, 64ULL)) : 0ULL;
+    const uint64_t cap_ceiling =
+        small_direct ? direct_cap : WinNextPow2(std::min<uint64_t>(n, 64ULL << 20));
     const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(
-        WinNextPow2(std::min<uint64_t>(n, 64ULL << 20)),
+        cap_ceiling,
         std::min<uint64_t>(64ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
     if (max_ht_cap < 256ULL) return TENZZA_WIN_OK;
-
-    DefaultStreamFence fence;
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 2ULL << 20,
-                                                   device_id);
-    if (!sc) return TENZZA_WIN_OK;
-    hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-
-    uint64_t est_ndv = n;
-    if (!EstimateWinPartNdvViaSample(pk, n, device_id, sc, est_ndv)) return TENZZA_WIN_OK;
-    if (est_ndv > max_ht_cap / 2ULL) {
-        return TENZZA_WIN_OK; // High NDV: bail directly to multi-pass LSD radix sort!
-    }
-    uint64_t ht_cap = WinNextPow2(
-        std::min<uint64_t>(max_ht_cap, std::max<uint64_t>(256ULL, est_ndv * 3ULL)));
 
     const bool need_gen_ord = (!packed32_ord && !single64_ord);
     const size_t ord_cols_bytes =
@@ -1541,6 +1550,36 @@ int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDev
         need_gen_ord ? AlignUp(spec->num_order_keys * sizeof(uint32_t)) : 0u;
     const size_t meta_bytes = AlignUp(64u) + ord_cols_bytes + ord_flags_bytes;
     const size_t meta_host_bytes = std::max<size_t>(256u, 64u + ord_cols_bytes + ord_flags_bytes);
+
+    uint64_t ht_cap = 0ULL;
+    size_t init_acquire = 2ULL << 20;
+    if (small_direct) {
+        ht_cap = std::min<uint64_t>(max_ht_cap, direct_cap);
+        const uint64_t tot_slots = ht_cap + 2ULL;
+        const size_t key_b = static_cast<size_t>(ht_cap) * sizeof(uint64_t);
+        const size_t win_b =
+            static_cast<size_t>(tot_slots) * (packed32_ord ? sizeof(uint64_t) : sizeof(uint32_t));
+        const size_t bnd_b =
+            packed32_ord ? 0u : (static_cast<size_t>(tot_slots) * sizeof(uint64_t));
+        init_acquire = meta_bytes + AlignUp(key_b) + AlignUp(win_b) + AlignUp(bnd_b);
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        LaneForBytes(init_acquire), init_acquire, device_id);
+    if (!sc) return TENZZA_WIN_OK;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+
+    if (!small_direct) {
+        uint64_t est_ndv = n;
+        if (!EstimateWinPartNdvViaSample(pk, n, device_id, sc, est_ndv)) return TENZZA_WIN_OK;
+        if (est_ndv > max_ht_cap / 2ULL) {
+            return TENZZA_WIN_OK; // High NDV: bail directly to multi-pass LSD radix sort!
+        }
+        ht_cap = WinNextPow2(
+            std::min<uint64_t>(max_ht_cap, std::max<uint64_t>(256ULL, est_ndv * 3ULL)));
+    }
 
     const uint32_t persist_grid = std::max<uint32_t>(1u, prof.multiprocessor_count * 8u);
     const uint32_t bgrid = std::min<uint32_t>(GridBlocksFor(n), persist_grid);

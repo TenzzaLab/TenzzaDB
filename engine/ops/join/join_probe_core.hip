@@ -47,6 +47,20 @@ __device__ inline int CheckCandidateGerman(
     return EvalResidual3Valued(pm.res_expr, pm.cols, rids, pm.ovf_flag);
 }
 
+template <bool kDirBkt>
+__device__ inline int CheckCandidateDualFixed(
+    const CoreProbeParams &pm, uint32_t cur, uint64_t ph, uint64_t prow,
+    const JoinFixedKeyView &bkey0, const JoinFixedKeyView &bkey1,
+    uint64_t probe_k0, uint64_t probe_k1, uint64_t &bo) {
+    if constexpr (kDirBkt) if (pm.dir_hashes[cur] != ph) return 0;
+    bo = pm.brow_map ? static_cast<uint64_t>(pm.brow_map[cur]) : static_cast<uint64_t>(cur);
+    if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0 ||
+        LoadCanonicalFixedKey64Fast(bkey1, bo) != probe_k1) return 0;
+    if (pm.tail_count && !MatchJoinKeyTail(pm, bo, prow)) return 0;
+    const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
+    return EvalResidual3Valued(pm.res_expr, pm.cols, rids, pm.ovf_flag);
+}
+
 __global__ void BuildInlineAntiBloomKernel(const JoinKeyColumnDevice *d_bkeys, uint32_t nk,
                                            uint64_t brows, uint32_t *d_bloom_words,
                                            uint64_t num_blocks) {
@@ -372,6 +386,12 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
     const bool single_fixed =
         (pm.nk == 1u && IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.ndf_mask == 0u &&
          pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u);
+    const bool dual_fixed =
+        (pm.nk == 2u && pm.ndf_mask == 0u &&
+         IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.pkeys[0].dtype == pm.bkeys[0].dtype &&
+         IsFixed64JoinKeyDType(pm.pkeys[1].dtype) && pm.pkeys[1].dtype == pm.bkeys[1].dtype &&
+         pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u &&
+         pm.pkeys[1].is_not_distinct_from == 0u && pm.bkeys[1].is_not_distinct_from == 0u);
     const bool single_varchar =
         (pm.nk == 1u && pm.pkeys[0].dtype == TENZZA_DTYPE_VARCHAR &&
          pm.bkeys[0].dtype == TENZZA_DTYPE_VARCHAR && pm.ndf_mask == 0u &&
@@ -379,9 +399,13 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
     const tenzza::string::german::TenzzaGermanStr16 *b_german0 =
         single_varchar ? pm.bkeys[0].str.german_view : nullptr;
     const JoinFixedKeyView pkey0 =
-        single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
+        (single_fixed || dual_fixed) ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
     const JoinFixedKeyView bkey0 =
-        single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
+        (single_fixed || dual_fixed) ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
+    const JoinFixedKeyView pkey1 =
+        dual_fixed ? MakeJoinFixedKeyView(pm.pkeys[1]) : JoinFixedKeyView{};
+    const JoinFixedKeyView bkey1 =
+        dual_fixed ? MakeJoinFixedKeyView(pm.bkeys[1]) : JoinFixedKeyView{};
     const bool bloom_zm_signed =
         pm.bloom.enabled && pm.bloom.has_zonemap && single_fixed &&
         (pkey0.dtype == TENZZA_DTYPE_I8 || pkey0.dtype == TENZZA_DTYPE_I16 ||
@@ -407,7 +431,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
         const uint64_t prow = act ? (pm.prow_map ? static_cast<uint64_t>(pm.prow_map[idx]) : idx) : 0ULL;
         const bool row_alive = act && (eff_fmask == nullptr || RowIsValid(eff_fmask, prow));
         uint32_t emit = 0u, head = kEmptyRowId, snext = kNoNextDup;
-        int32_t first_b = -1; uint64_t ph = 0ULL, probe_k0 = 0ULL;
+        int32_t first_b = -1; uint64_t ph = 0ULL, probe_k0 = 0ULL, probe_k1 = 0ULL;
         tenzza::string::german::TenzzaGermanStr16 probe_gstr{};
         bool has_probe_gstr = false;
         bool keep = false;
@@ -424,6 +448,13 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                     probe_k0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
                     if (nr) skip = true;
                     else ph = HashSingleFixedKey(probe_k0);
+                } else if (dual_fixed) {
+                    bool nr1 = false;
+                    probe_k0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
+                    probe_k1 = nr ? 0ULL : ReadCanonicalFixedKey64Fast(pkey1, prow, nr1);
+                    nr = nr || nr1;
+                    if (nr) skip = true;
+                    else ph = HashDualFixedKeys(probe_k0, probe_k1);
                 } else if (single_varchar) {
                     const JoinKeyColumnDevice &pk0 = pm.pkeys[0];
                     if (dict_pp.dict_mode != 0u) {
@@ -570,12 +601,15 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                                 const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
                                 const bool eq = single_fixed
                                     ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0)
-                                    : (has_probe_gstr
-                                           ? tenzza::string::german::GermanStrEqual(
-                                                 tenzza::string::german::LoadGermanStr16(b_german0, bo),
-                                                 probe_gstr)
-                                           : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow,
-                                                                        pm.nk, pm.ndf_mask));
+                                    : (dual_fixed
+                                           ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0 &&
+                                              LoadCanonicalFixedKey64Fast(bkey1, bo) == probe_k1)
+                                           : (has_probe_gstr
+                                                  ? tenzza::string::german::GermanStrEqual(
+                                                        tenzza::string::german::LoadGermanStr16(b_german0, bo),
+                                                        probe_gstr)
+                                                  : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow,
+                                                                               pm.nk, pm.ndf_mask)));
                                 if (eq) {
                                     first_b = static_cast<int32_t>(bo);
                                     mcnt = 1u;
@@ -605,14 +639,20 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                     }
                     for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                         uint64_t bo = 0ULL;
-                        const int rv = has_probe_gstr
-                            ? CheckCandidateGerman<kDirBkt>(pm, cur, ph, prow, b_german0, probe_gstr, bo)
-                            : CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
+                        const int rv = dual_fixed
+                            ? CheckCandidateDualFixed<kDirBkt>(pm, cur, ph, prow, bkey0, bkey1, probe_k0, probe_k1, bo)
+                            : (has_probe_gstr
+                                   ? CheckCandidateGerman<kDirBkt>(pm, cur, ph, prow, b_german0, probe_gstr, bo)
+                                   : CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo));
                         if (rv == 1) {
                             if (mcnt == 0u) first_b = static_cast<int32_t>(bo);
                             ++mcnt;
                             if (pm.bmatched_bits && (pm.join_kind == TENZZA_JOIN_RIGHT || pm.join_kind == TENZZA_JOIN_FULL)) {
-                                atomicOr(&pm.bmatched_bits[bo >> 5u], 1u << (bo & 31u));
+                                const uint64_t word_idx = bo >> 5u;
+                                const uint32_t bit = 1u << (static_cast<uint32_t>(bo) & 31u);
+                                if ((pm.bmatched_bits[word_idx] & bit) == 0u) {
+                                    atomicOr(&pm.bmatched_bits[word_idx], bit);
+                                }
                             }
                             if constexpr (kZeroMat) {
                                 if (pm.join_kind != TENZZA_JOIN_ANTI && pm.join_kind != TENZZA_JOIN_MARK && pm.join_kind != TENZZA_JOIN_SINGLE) {
@@ -737,9 +777,11 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                         uint64_t d = s_base + mo;
                         for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                             uint64_t bo = 0ULL;
-                            const int rv = has_probe_gstr
-                                ? CheckCandidateGerman<kDirBkt>(pm, cur, ph, prow, b_german0, probe_gstr, bo)
-                                : CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
+                            const int rv = dual_fixed
+                                ? CheckCandidateDualFixed<kDirBkt>(pm, cur, ph, prow, bkey0, bkey1, probe_k0, probe_k1, bo)
+                                : (has_probe_gstr
+                                       ? CheckCandidateGerman<kDirBkt>(pm, cur, ph, prow, b_german0, probe_gstr, bo)
+                                       : CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo));
                             if (rv == 1) {
                                 if (d < pm.max_out_cap) {
                                     pm.p_out[d] = static_cast<int32_t>(prow);
@@ -1185,9 +1227,28 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         }
     }
     const auto &german_prof = tenzza::runtime::hw::GetGpuDeviceProfile(dev);
+    bool anti_equi_no_ndf = (equi_nk >= 1u && (tail_count ? 0u : plan->is_not_distinct_from_mask) == 0u);
+    for (uint32_t k = 0u; anti_equi_no_ndf && k < equi_nk; ++k) {
+        if (hb[k].is_not_distinct_from != 0u || hp[k].is_not_distinct_from != 0u) {
+            anti_equi_no_ndf = false;
+        }
+    }
+    const uint64_t anti_max_blks = std::max<uint64_t>(1ULL, german_prof.SipBloomMaxBytes() / 64ULL);
+    const uint64_t anti_want_blks = std::max<uint64_t>(1ULL, (brows * 10ULL + 511ULL) / 512ULL);
+    const uint64_t anti_bl_blocks = std::min<uint64_t>(anti_want_blks, anti_max_blks);
+    const bool want_inline_anti_bloom_shape =
+        (plan->join_kind == TENZZA_JOIN_ANTI) && (plan->bloom_pushdown_or_null == nullptr) &&
+        (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO) && !use_smem && anti_equi_no_ndf &&
+        (brows > 4096ULL) && (prows >= 32768ULL) && (brows * 10ULL <= prows * 7ULL) &&
+        (brows <= anti_bl_blocks * 48ULL);
+    const bool need_vram_query =
+        is_j3 ||
+        (single_varchar_host && (dict_pp_mode != 0u || (hb[0].str.encoding_kind == 0u && brows > 0ULL))) ||
+        want_inline_anti_bloom_shape;
     uint64_t arb_rem = UINT64_MAX;
-    const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(dev, &arb_rem);
-    const bool tight_arb = (arb_rem < (4ULL << 30)) || (eff_free < (4ULL << 30));
+    const uint64_t eff_free =
+        need_vram_query ? tenzza::runtime::QueryEffectiveFreeVramBytes(dev, &arb_rem) : 0ULL;
+    const bool tight_arb = need_vram_query && ((arb_rem < (4ULL << 30)) || (eff_free < (4ULL << 30)));
     const uint64_t german_b_bytes =
         brows * static_cast<uint64_t>(sizeof(tenzza::string::german::TenzzaGermanStr16));
     const uint64_t german_vram_cap =
@@ -1198,22 +1259,10 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         single_varchar_host && (dict_pp_mode == 0u) && (hb[0].str.encoding_kind == 0u) &&
         (brows > 0ULL) && (german_b_bytes <= german_vram_cap) &&
         (plan->vram_budget_bytes == 0ULL || german_b_bytes * 4ULL <= plan->vram_budget_bytes);
-    bool anti_equi_no_ndf = (equi_nk >= 1u && (tail_count ? 0u : plan->is_not_distinct_from_mask) == 0u);
-    for (uint32_t k = 0u; anti_equi_no_ndf && k < equi_nk; ++k) {
-        if (hb[k].is_not_distinct_from != 0u || hp[k].is_not_distinct_from != 0u) {
-            anti_equi_no_ndf = false;
-        }
-    }
-    const uint64_t anti_max_blks = std::max<uint64_t>(1ULL, german_prof.SipBloomMaxBytes() / 64ULL);
-    const uint64_t anti_want_blks = std::max<uint64_t>(1ULL, (brows * 10ULL + 511ULL) / 512ULL);
-    const uint64_t anti_bl_blocks = std::min<uint64_t>(anti_want_blks, anti_max_blks);
     // Ephemeral L2-resident Bloom fast-accept pass for ANTI joins lacking a caller Bloom:
     // probe rows missing the Bloom are guaranteed unmatched and survive without touching the HT!
     const bool use_inline_anti_bloom =
-        (plan->join_kind == TENZZA_JOIN_ANTI) && (plan->bloom_pushdown_or_null == nullptr) &&
-        (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO) && !use_smem && anti_equi_no_ndf &&
-        (brows > 4096ULL) && (prows >= 32768ULL) && (brows * 10ULL <= prows * 7ULL) &&
-        (brows <= anti_bl_blocks * 48ULL) &&
+        want_inline_anti_bloom_shape &&
         (eff_free > 0ULL && anti_bl_blocks * 64ULL * 4ULL <= eff_free) &&
         (plan->vram_budget_bytes == 0ULL || anti_bl_blocks * 64ULL * 4ULL <= plan->vram_budget_bytes);
     uint32_t pbits = is_j3 ? ChooseJ3PartBits(plan, brows, dedup_build, dev) : 0u;

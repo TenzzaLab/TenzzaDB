@@ -717,6 +717,10 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         const bool is_outer = (exec_join_kind == TENZZA_JOIN_LEFT || exec_join_kind == TENZZA_JOIN_RIGHT || exec_join_kind == TENZZA_JOIN_FULL);
         const uint64_t headroom = (base_rows >= 33554432ULL) ? (is_outer ? (base_rows >> 3u) : (base_rows >> 4u)) : 16777216ULL;
         cap_pairs = std::max<uint64_t>(64ULL, std::min<uint64_t>(2ULL * base_rows, base_rows + headroom));
+        if (base_rows > 0ULL && base_rows <= 65536ULL && QueryLiveArbitratorHeadroomBytes(state_.device_id) >= (64ULL << 20)) {
+            const uint64_t small_cap = std::min<uint64_t>(262144ULL, eff_probe_rows * build_rows + eff_probe_rows + build_rows);
+            cap_pairs = std::max<uint64_t>(cap_pairs, small_cap);
+        }
     }
     DeviceBuffer d_probe_ids, d_build_ids, d_mark_vals, d_mark_valid, d_semi_bitmask;
     if (use_bitmask_out && probe_rows > 0ULL) {

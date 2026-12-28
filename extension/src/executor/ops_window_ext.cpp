@@ -251,9 +251,11 @@ struct WindowBatch {
             ShouldExecuteViaFramedWindowOnGpu(*exprs.front(), ig)) return false;
         if (!e.children.empty()) {
             TenzzaDType dt = TENZZA_DTYPE_I64;
+            const uint64_t val_cap = (work.row_count <= 262144ULL && QueryLiveArbitratorHeadroomBytes(work.device_id) >= (128ULL << 20)) ? (8u * sizeof(uint64_t)) : (2u * sizeof(uint64_t));
             if (!e.children[0] || !TryMapLogicalTypeToBridgeDType(e.children[0]->return_type, dt) ||
-                (val_bytes + DTypeElementBytes(dt) > 2u * sizeof(uint64_t) && !SharedVal(*e.children[0]))) return false;
+                (val_bytes + DTypeElementBytes(dt) > val_cap && !SharedVal(*e.children[0]))) return false;
         }
+        if (exprs.front()->orders.empty() && specs.size() >= 8u) return false;
         return SameWinKeys(*exprs.front(), e);
     }
     void ShareKeys(DeviceTable &target, TenzzaWindowSpec &spec) const {
