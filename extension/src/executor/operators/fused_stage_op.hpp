@@ -2,7 +2,7 @@
 // First-Class Fused Stage Operator (`FusedStageOp` + `FusedStageDescriptor`) & Shared Helpers:
 //   - Consumes planner-stamped `PhysicalNodePlan` (`ExecutionTier`, `ExprExecTier`,
 //     `AotTemplateId`, `fallback_expr_tier`, `StringStrategy`)
-//   - Dispatches Planner-Selected AOT (`TinyAlu`, E2 AOT, E1 Lift) / E5 JIT / E4 / E3
+//   - Dispatches Planner-Selected AOT (`TinyAlu`) / E5 JIT / E4 / E3
 //     with automatic E3/E4 fallback on `TENZZA_EXPR_ERR_UNSUPPORTED` (Metal 4 / stub parity)
 //   - Enforces SC-06 fail-closed `INELIGIBLE_FORCED_VARIANT` & 1-ULP DECIMAL->F64 guard
 //   - Consolidates `AqeOverflowRetry` + `FlatVarcharOverflowException` chunked streaming
@@ -118,18 +118,6 @@ struct RuntimeExprDispatchPlan {
           block_e5_jit_compile(false) {}
 };
 
-struct AotStageExecParams {
-    const TenzzaExprLiftSpec *lift_spec;
-    int64_t aot_param0;
-    int64_t aot_param1;
-    bool has_explicit_aot_params;
-    double *h_scalar_sum_out;
-
-    AotStageExecParams()
-        : lift_spec(nullptr), aot_param0(0LL), aot_param1(0LL), has_explicit_aot_params(false),
-          h_scalar_sum_out(nullptr) {}
-};
-
 struct CompiledExprStageResult {
     int32_t rc;
     const char *variant_id;
@@ -206,14 +194,8 @@ inline RuntimeExprDispatchPlan ResolveRuntimeExprDispatchPlan(
         }
         if (ctx.plan->expr_tier == ExprExecTier::AotCompiled &&
             ctx.plan->aot_template != AotTemplateId::None) {
-            if (ctx.plan->aot_template == AotTemplateId::TinyAlu) {
-                if (try_tiny) { dp.expr_tier = ExprExecTier::AotCompiled; dp.aot_template = AotTemplateId::TinyAlu; }
-                else dp.expr_tier = dp.fallback_expr_tier;
-            } else {
-                dp.expr_tier = ExprExecTier::AotCompiled;
-                dp.aot_template = ctx.plan->aot_template;
-                dp.allow_tiny_alu_fallback = try_tiny;
-            }
+            if (try_tiny) { dp.expr_tier = ExprExecTier::AotCompiled; dp.aot_template = AotTemplateId::TinyAlu; }
+            else dp.expr_tier = dp.fallback_expr_tier;
             return dp;
         }
         return dp;
@@ -239,7 +221,7 @@ inline CompiledExprStageResult ExecuteCompiledExprStage(
     const StringExprEngineApiTable &api, const TenzzaExprProgramDesc &prog,
     const std::vector<const DeviceColumn *> &compact_inputs,
     std::vector<TenzzaColumnView> &in_views, bool any_fixed_store_ref, DeviceColumn &dst,
-    TenzzaColumnView &dst_view, const AotStageExecParams *aot_params = nullptr) {
+    TenzzaColumnView &dst_view) {
     TenzzaExprProgramDesc eff_prog = prog;
     if (dispatch.set_tier1_expr_flag) eff_prog.flags |= TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS;
     else eff_prog.flags &= ~static_cast<uint32_t>(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS);
@@ -283,61 +265,8 @@ inline CompiledExprStageResult ExecuteCompiledExprStage(
     int32_t rc = TENZZA_EXPR_ERR_UNSUPPORTED;
     switch (dispatch.expr_tier) {
     case ExprExecTier::AotCompiled: {
-        switch (dispatch.aot_template) {
-        case AotTemplateId::TinyAlu:
+        if (dispatch.aot_template == AotTemplateId::TinyAlu || dispatch.allow_tiny_alu_fallback) {
             rc = run_tiny_alu();
-            break;
-        case AotTemplateId::CondAffineSum:
-        case AotTemplateId::ExtractYear:
-        case AotTemplateId::DateTruncMin:
-        case AotTemplateId::DecimalDiscountRevenue: {
-            if (api.expr_eval_aot != nullptr) {
-                int32_t c_tpl = -1; int64_t p0 = 0LL, p1 = 0LL;
-                if (aot_params != nullptr && aot_params->has_explicit_aot_params) {
-                    p0 = aot_params->aot_param0; p1 = aot_params->aot_param1;
-                    c_tpl = (dispatch.aot_template == AotTemplateId::CondAffineSum)
-                                ? TENZZA_AOT_CONDITIONAL_AFFINE_SUM
-                                : ((dispatch.aot_template == AotTemplateId::ExtractYear)
-                                       ? TENZZA_AOT_TEMPORAL_EXTRACT_YEAR
-                                       : ((dispatch.aot_template == AotTemplateId::DateTruncMin)
-                                              ? TENZZA_AOT_TEMPORAL_DATE_TRUNC_MIN
-                                              : TENZZA_AOT_DECIMAL_DISCOUNT_REVENUE));
-                } else if (dispatch.aot_template == AotTemplateId::DateTruncMin && num_in == 1u &&
-                           eff_prog.num_instructions == 2u &&
-                           eff_prog.instructions[0].opcode == TENZZA_EOP_COLUMN &&
-                           eff_prog.instructions[1].opcode == TENZZA_EOP_DATE_TRUNC_MINUTE &&
-                           in_views[0].storage_kind == TENZZA_STORAGE_FLAT &&
-                           in_views[0].dtype == TENZZA_DTYPE_I64 &&
-                           dst_view.dtype == TENZZA_DTYPE_I64) {
-                    c_tpl = TENZZA_AOT_TEMPORAL_DATE_TRUNC_MIN;
-                }
-                if (c_tpl >= 0) {
-                    std::vector<TenzzaColumnView> aot_views = in_views;
-                    for (size_t i = 0u; i < aot_views.size(); ++i)
-                        if (aot_views[i].has_nulls == 0u) aot_views[i].d_valid_bits = nullptr;
-                    const TenzzaColumnView *aot_in_ptr = aot_views.empty() ? nullptr : &aot_views[0];
-                    rc = finalize_tier(
-                        api.expr_eval_aot(c_tpl, aot_in_ptr, num_in, p0, p1, &dst_view,
-                                          aot_params ? aot_params->h_scalar_sum_out : nullptr, dev_id),
-                        "expr.e2_tilelang_aot", "expression_get");
-                }
-            }
-            if (rc == TENZZA_EXPR_ERR_UNSUPPORTED && dispatch.allow_tiny_alu_fallback) rc = run_tiny_alu();
-            break;
-        }
-        case AotTemplateId::LinearSumLift:
-        case AotTemplateId::RleEvalLift:
-        case AotTemplateId::DictDomainLift: {
-            if (api.expr_eval_lift != nullptr && aot_params != nullptr && aot_params->lift_spec != nullptr) {
-                rc = finalize_tier(
-                    api.expr_eval_lift(&eff_prog, aot_params->lift_spec, in_ptr, num_in, &dst_view,
-                                       aot_params->h_scalar_sum_out, dev_id),
-                    "expr.e1_lift", "expression_get");
-            }
-            if (rc == TENZZA_EXPR_ERR_UNSUPPORTED && dispatch.allow_tiny_alu_fallback) rc = run_tiny_alu();
-            break;
-        }
-        default: break;
         }
         break;
     }
@@ -389,10 +318,6 @@ struct StringExecPolicy {
     StringStrategy strategy;
     bool force_flat_str;
     bool allow_transient_dict;
-    bool allow_fused_string_chain;
-    bool allow_compressed_slice_chain;
-    bool allow_compressed_empty_bitmask;
-    bool allow_direct_slice_stream;
     bool allow_anchored_delim_capture;
     bool allow_literal_regexp_replace;
     bool force_unicode_case_2pass;
@@ -411,10 +336,6 @@ inline StringExecPolicy ResolveStringExecPolicy(const FusedStageExecContext &ctx
                      : ((is_t1 || p.force_flat_str) ? StringStrategy::FlatMaterialized
                                                     : StringStrategy::CompressedNative);
     p.allow_transient_dict = !is_t1 && !p.force_flat_str;
-    p.allow_fused_string_chain = !is_t1 && fv.empty();
-    p.allow_compressed_slice_chain = !is_t1 && !p.force_flat_str && fv.empty();
-    p.allow_compressed_empty_bitmask = !is_t1 && (fv.empty() || fv == "str.s1_compressed");
-    p.allow_direct_slice_stream = !is_t1 && fv.empty();
     p.allow_anchored_delim_capture = !is_t1;
     p.allow_literal_regexp_replace = !is_t1;
     p.force_unicode_case_2pass = is_t1 || (fv == "str.unicode_case_2pass");
@@ -609,43 +530,6 @@ inline bool EvalConstScalarOpt(ClientContext *client_opt, const Expression &expr
     return ExpressionExecutor::TryEvaluateScalar(*client_opt, expr, val_out);
 }
 
-inline bool ExtractConstVarcharOpt(ClientContext *client_opt, const Expression &expr,
-                                   bool &is_null, std::string &out_str) {
-    if (expr_lower_detail::TryExtractConstVarchar(expr, is_null, out_str)) return true;
-    Value v;
-    if (!EvalConstScalarOpt(client_opt, expr, v)) return false;
-    if (v.IsNull()) { is_null = true; out_str.clear(); return true; }
-    if (v.type().id() != LogicalTypeId::VARCHAR) return false;
-    is_null = false; out_str = StringValue::Get(v);
-    return true;
-}
-
-inline bool ExtractConstInt64Opt(ClientContext *client_opt, const Expression &expr,
-                                 bool &is_null, int64_t &out_val) {
-    if (expr_lower_detail::IsNullConstExpr(expr)) { is_null = true; out_val = 0LL; return true; }
-    is_null = false;
-    if (expr_lower_detail::TryExtractConstInt64(expr, out_val)) return true;
-    Value v;
-    if (!EvalConstScalarOpt(client_opt, expr, v)) return false;
-    if (v.IsNull()) { is_null = true; out_val = 0LL; return true; }
-    switch (v.type().id()) {
-    case LogicalTypeId::TINYINT:  out_val = static_cast<int64_t>(TinyIntValue::Get(v));  return true;
-    case LogicalTypeId::SMALLINT: out_val = static_cast<int64_t>(SmallIntValue::Get(v)); return true;
-    case LogicalTypeId::INTEGER:  out_val = static_cast<int64_t>(IntegerValue::Get(v));  return true;
-    case LogicalTypeId::BIGINT:   out_val = BigIntValue::Get(v);                         return true;
-    case LogicalTypeId::UTINYINT: out_val = static_cast<int64_t>(UTinyIntValue::Get(v)); return true;
-    case LogicalTypeId::USMALLINT: out_val = static_cast<int64_t>(USmallIntValue::Get(v)); return true;
-    case LogicalTypeId::UINTEGER: out_val = static_cast<int64_t>(UIntegerValue::Get(v)); return true;
-    case LogicalTypeId::UBIGINT: {
-        const uint64_t u = UBigIntValue::Get(v);
-        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
-        out_val = static_cast<int64_t>(u);
-        return true;
-    }
-    default: return false;
-    }
-}
-
 inline bool ResolveBoundColSlot(const DeviceTable &tbl, const Expression &expr, size_t &slot_out) {
     idx_t ci = 0;
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
@@ -656,16 +540,6 @@ inline bool ResolveBoundColSlot(const DeviceTable &tbl, const Expression &expr, 
     } else return false;
     if (ci >= tbl.columns.size()) return false;
     slot_out = static_cast<size_t>(ci);
-    return true;
-}
-
-inline bool ResolveDirectStoreRefVarcharCol(const DeviceTable &tbl, const Expression &expr,
-                                            size_t &slot_out) {
-    size_t ci = 0u;
-    if (!ResolveBoundColSlot(tbl, expr, ci)) return false;
-    const DeviceColumn &col = tbl.columns[ci];
-    if (col.dtype != TENZZA_DTYPE_VARCHAR || !col.IsDirectStoreRef()) return false;
-    slot_out = ci;
     return true;
 }
 
@@ -830,9 +704,9 @@ public:
         const fused_stage_op::RuntimeExprDispatchPlan &dispatch, const StringExprEngineApiTable &api,
         const TenzzaExprProgramDesc &prog, const std::vector<const DeviceColumn *> &compact_inputs,
         std::vector<TenzzaColumnView> &in_views, bool any_fixed_store_ref, DeviceColumn &dst,
-        TenzzaColumnView &dst_view, const fused_stage_op::AotStageExecParams *aot_params = nullptr) const {
+        TenzzaColumnView &dst_view) const {
         return fused_stage_op::ExecuteCompiledExprStage(
-            ctx_, dispatch, api, prog, compact_inputs, in_views, any_fixed_store_ref, dst, dst_view, aot_params);
+            ctx_, dispatch, api, prog, compact_inputs, in_views, any_fixed_store_ref, dst, dst_view);
     }
     fused_stage_op::StringExecPolicy ResolveStringPolicy() const { return fused_stage_op::ResolveStringExecPolicy(ctx_); }
     template <typename ChunkFn>

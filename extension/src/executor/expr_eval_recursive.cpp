@@ -618,7 +618,7 @@ DeviceColumn EvalComparisonOp(ExecRuntimeState &state, const DeviceTable &input,
     const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
     const ExpressionType et = cmp.GetExpressionType();
     DeviceColumn fast_c;
-    if (EvalTsDiffIntervalCmpOnGpu(state, input, cmp, csite, fast_c) || EvalFusedStringComparisonOnGpu(state, input, cmp, csite, fast_c)) return fast_c;
+    if (EvalTsDiffIntervalCmpOnGpu(state, input, cmp, csite, fast_c)) return fast_c;
     const fused_stage_op::FusedStageExecContext sc(state); TenzzaExprOp sop = TENZZA_EOP_EQUAL;
     if (fused_stage_op::ResolveStringExecPolicy(sc).allow_transient_dict && cmp.left && cmp.right &&
         cmp.left->return_type.id() == LogicalTypeId::VARCHAR && cmp.right->return_type.id() == LogicalTypeId::VARCHAR && MapStandardCompareOp(et, sop)) {
@@ -905,8 +905,7 @@ DeviceColumn EvalDynamicStringOp(ExecRuntimeState &state, const DeviceTable &inp
     DeviceColumn r;
     if (dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node)) return r;
     if (NeedsKeyEncodedHostFallback(fn, lname)) return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
-    if ((sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) ||
-        (sp.allow_fused_string_chain && EvalFusedStringChainOnGpu(state, input, fn, csite, r))) return r;
+    if (sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) return r;
 
     if ((lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*" || lname == "prefix" || lname == "suffix" || lname == "contains") &&
         (fn.children.size() == 2u || (lname == "contains" && fn.children.size() == 3u && fn.children[2] && fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR)) &&
@@ -1077,8 +1076,7 @@ DeviceColumn EvalUnicodeCaseOp(ExecRuntimeState &state, const DeviceTable &input
     const fused_stage_op::FusedStageExecContext sc(state);
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
     DeviceColumn r;
-    if ((sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) ||
-        (sp.allow_fused_string_chain && EvalFusedStringChainOnGpu(state, input, fn, csite, r))) return r;
+    if (sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) return r;
     if ((lname == "lower" || lname == "upper") && fn.children.size() == 1u && fn.children[0] &&
         fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR && fn.return_type.id() == LogicalTypeId::VARCHAR) {
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type); CheckNonBinaryCollationInTypeOrThrow(fn.return_type);

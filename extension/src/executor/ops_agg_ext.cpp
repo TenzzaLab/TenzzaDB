@@ -67,7 +67,6 @@ void PrepareNestedExtAggRewrite(ExecRuntimeState &state, const DeviceTable &work
 
 namespace {
 
-// Kept visible in anonymous namespace for included `executor/agg_ext_peel.hpp`.
 inline const Expression &PeelLosslessFloatCast(const Expression &expr) { return agg_sink_detail::PeelLosslessFloatCast(expr); }
 inline void ShareInputFilterBitmask(const DeviceTable &src, DeviceTable &dst) { ops_detail::ShareFilterBitmaskMeta(src, dst); }
 
@@ -802,13 +801,6 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
 }
 
 } // namespace
-} // namespace tenzza
-} // namespace duckdb
-
-#include "executor/agg_ext_peel.hpp"
-
-namespace duckdb {
-namespace tenzza {
 
 DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state, std::vector<DeviceTable> &tables,
                                     const vector<LogicalType> &output_types, const vector<ColumnBinding> &output_bindings) {
@@ -908,7 +900,7 @@ bool ExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state, const ExecN
 
     DeviceTable input;
     if (precomputed_input_or_null) input = std::move(*precomputed_input_or_null);
-    else if (!EvalPeeledProjInput(state, node, input)) input = ExecuteExecNode(state, *node.children[0]);
+    else input = ExecuteExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input);
     ops_detail::ScopedStoreRefPinGuard input_pin_guard(input, nullptr);
 

@@ -16,7 +16,6 @@
 #include "plan/func_alias_canonical.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/fd_strip_and_rewriters.hpp"
-#include "planner/fused_string_chain_matcher.hpp"
 #include "planner/regexp_literal.hpp"
 #include "tenzza_execution_mode.hpp"
 
@@ -52,9 +51,8 @@ const DeviceColumn *FlattenIfIndexedOrDict(const DeviceColumn &src, DeviceColumn
 }
 
 void AdoptRawStringResult(ExecRuntimeState &state, int32_t rc, ScopedRawViewGuard &rg, const LogicalType &out_lt,
-                          TenzzaDType out_dt, const char *ctx, const char *vid, const char *fam, DeviceColumn &out_col,
-                          bool chk_ov = true) {
-    if (chk_ov && rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) {
+                          TenzzaDType out_dt, const char *ctx, const char *vid, const char *fam, DeviceColumn &out_col) {
+    if (rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) {
         throw FlatVarcharOverflowException(std::string("NATIVE_PLAN_UNAVAILABLE: ") + ctx + ": materialized flat VARCHAR output exceeds 32-bit offset limit");
     }
     if (rc != TENZZA_STRING_OK) MapStringEngineStatusToDuckDBException(rc, ctx);
@@ -149,26 +147,25 @@ bool RunReplaceSplitWithFlatRetry(ExecRuntimeState &state, const StringExprEngin
     return false;
 }
 
-bool RunRegexpReplaceRawOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, const std::string &pat,
-                              const std::string &rew, const std::string &opts, uint64_t roff, uint64_t rcnt,
-                              bool len_mode, bool is_bytes, const LogicalType &out_lt, DeviceColumn &out_col) {
+bool RunRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, const std::string &pat,
+                           const std::string &rew, const std::string &opts,
+                           const LogicalType &out_lt, DeviceColumn &out_col) {
     TenzzaStringRegexpReplaceFn rx_fn = GetStringRegexpReplaceFn();
     if (!rx_fn) return false;
-    const TenzzaDType odt = len_mode ? TENZZA_DTYPE_I64 : TENZZA_DTYPE_VARCHAR;
-    if (src_col.row_count == 0ULL) { out_col = AllocateDeviceColumn(out_lt, odt, 0ULL, 0ULL, true, state.device_id); return true; }
-    DeviceColumn fh; const TenzzaColumnView sv = FlattenIfIndexedOrDict(src_col, fh, state.device_id)->MakeView();
-    ScopedRawViewGuard rg(state.device_id);
-    if (len_mode) {
-        rg.view.dtype = TENZZA_DTYPE_I64; rg.view.store_table_hash = TENZZA_RXREP_OUT_MODE_MAGIC;
-        rg.view.store_col_idx = is_bytes ? TENZZA_RXREP_OUT_LENGTH_BYTES : TENZZA_RXREP_OUT_LENGTH_UTF8;
+    if (src_col.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(out_lt, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, state.device_id);
+        return true;
     }
+    DeviceColumn fh;
+    const TenzzaColumnView sv = FlattenIfIndexedOrDict(src_col, fh, state.device_id)->MakeView();
+    ScopedRawViewGuard rg(state.device_id);
     const int32_t rc = rx_fn(&sv, pat.empty() ? nullptr : pat.data(), static_cast<uint32_t>(pat.size()),
                              rew.empty() ? nullptr : rew.data(), static_cast<uint32_t>(rew.size()),
                              opts.empty() ? nullptr : opts.data(), static_cast<uint32_t>(opts.size()),
-                             roff, rcnt, &rg.view, state.device_id);
+                             0ULL, 0ULL, &rg.view, state.device_id);
     if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return false;
-    AdoptRawStringResult(state, rc, rg, out_lt, odt, len_mode ? "tenzza_string_regexp_replace:len" : "tenzza_string_regexp_replace",
-                         len_mode ? "str.fused_regexp_replace_len" : "str.regexp_replace", "string_regexp_replace", out_col, !len_mode);
+    AdoptRawStringResult(state, rc, rg, out_lt, TENZZA_DTYPE_VARCHAR, "tenzza_string_regexp_replace",
+                         "str.regexp_replace", "string_regexp_replace", out_col);
     return true;
 }
 
@@ -248,33 +245,6 @@ bool EvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_code, 
     const bool is_comp = eff->IsDirectStoreRef() && (eff->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
                                                      eff->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF);
     const bool is_case = (op_code == TENZZA_STR_OP_LOWER_UTF8_BMP || op_code == TENZZA_STR_OP_UPPER_UTF8_BMP);
-    if (is_comp && sp.allow_compressed_slice_chain) {
-        if (TenzzaStringFusedChainFn cfn = GetStringFusedChainFn()) {
-            TenzzaFusedStringChainDesc d; std::memset(&d, 0, sizeof(d)); bool mapped = true;
-            if (is_case) d.chain_kind = (op_code == TENZZA_STR_OP_LOWER_UTF8_BMP) ? TENZZA_STR_CHAIN_SLICE_LOWER : TENZZA_STR_CHAIN_SLICE_UPPER;
-            else if ((op_code == TENZZA_STR_OP_TRIM_CHARS || op_code == TENZZA_STR_OP_LTRIM_CHARS || op_code == TENZZA_STR_OP_RTRIM_CHARS) && pat_ptr) {
-                d.chain_kind = TENZZA_STR_CHAIN_SLICE_TRIM_CHARS;
-                d.trim_side_flags = op_code == TENZZA_STR_OP_LTRIM_CHARS ? 1u : (op_code == TENZZA_STR_OP_RTRIM_CHARS ? 2u : 3u);
-                d.arg0_bytes = pat_ptr->pattern_bytes; d.arg0_len = pat_ptr->total_pattern_bytes;
-            } else if ((op_code == TENZZA_STR_OP_LEFT_UTF8 || op_code == TENZZA_STR_OP_RIGHT_UTF8) && slice_ptr) {
-                d.chain_kind = TENZZA_STR_CHAIN_SLICE_SUBSTR;
-                d.slice_mode = op_code == TENZZA_STR_OP_LEFT_UTF8 ? 1u : 2u; d.slice_len = slice_ptr->slice_len;
-            } else mapped = false;
-            if (mapped) {
-                const TenzzaColumnView sv = eff->MakeView(); ScopedRawViewGuard rg(state.device_id);
-                const int32_t crc = cfn(&sv, &d, &rg.view, state.device_id);
-                if (crc == TENZZA_STRING_OK || crc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) {
-                    AdoptRawStringResult(state, crc, rg, out_ltype, TENZZA_DTYPE_VARCHAR, op_name ? op_name : "string_op",
-                                         "str.s1_compressed", "string_fused_chain", out_col);
-                    return true;
-                }
-                if (crc == TENZZA_STRING_ERR_UNSUPPORTED_OP && is_case) {
-                    return EvalUnicodeCase2PassFallback(state, src_col, op_code, out_ltype, out_col) ||
-                           HandleExtendedOpUnsupportedOrThrow(state, op_name, "input outside native GPU string support");
-                }
-            }
-        }
-    }
     if ((is_comp && !api.string_eval_compressed_capture && !api.string_eval_compressed) ||
         (!is_comp && !api.string_eval_flat_capture && !api.string_eval_flat)) {
         return HandleExtendedOpUnsupportedOrThrow(state, op_name, "string engine unavailable");
@@ -656,27 +626,8 @@ bool EvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     out_col = std::move(run_else); return true;
 }
 
-bool RunFusedChainDescOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, const TenzzaFusedStringChainDesc &desc,
-                               const LogicalType &out_ltype, TenzzaDType out_dtype, const char *vtag, DeviceColumn &out_col) {
-    TenzzaStringFusedChainFn cfn = GetStringFusedChainFn();
-    if (!cfn) return false;
-    if (src_col.row_count == 0ULL) { out_col = AllocateDeviceColumn(out_ltype, out_dtype, 0ULL, 0ULL, true, state.device_id); return true; }
-    DeviceColumn fh; const TenzzaColumnView sv = FlattenIfIndexedOrDict(src_col, fh, state.device_id)->MakeView();
-    ScopedRawViewGuard rg(state.device_id);
-    const int32_t rc = cfn(&sv, &desc, &rg.view, state.device_id);
-    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return false;
-    AdoptRawStringResult(state, rc, rg, out_ltype, out_dtype, "tenzza_string_fused_chain", vtag ? vtag : "str.fused_chain", "string_fused_chain", out_col);
-    return true;
-}
-
-bool RunGeneralRegexpReplaceSliceOnGpu(ExecRuntimeState &state, const DeviceColumn &src, const std::string &pat,
-                                          const std::string &rew, const std::string &opts, uint64_t roff, uint64_t rcnt,
-                                          const LogicalType &out_lt, DeviceColumn &out_col) {
-    return RunRegexpReplaceRawOnGpu(state, src, pat, rew, opts, roff, rcnt, false, false, out_lt, out_col);
-}
-
 bool EvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                                      ExprLoweringSite site, DeviceColumn &out_col, bool allow_unicode_fallback) {
+                                   ExprLoweringSite site, DeviceColumn &out_col, bool allow_unicode_fallback) {
     std::string p, r, o, err; bool nr = false;
     if (!ExtractRegexpReplaceConstArgs(&state.exec_ctx.client, fn, true, p, r, o, nr) || !GetStringRegexpReplaceFn()) return false;
     if (nr) {
@@ -685,79 +636,9 @@ bool EvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &i
     }
     if (!ValidateGeneralRegexpReplace(p, r, o, err)) return false;
     DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-    return RunGeneralRegexpReplaceSliceOnGpu(state, src, p, r, o, 0ULL, 0ULL, fn.return_type, out_col) ||
+    return RunRegexpReplaceOnGpu(state, src, p, r, o, fn.return_type, out_col) ||
            (allow_unicode_fallback &&
             dyn_dispatch::EvalRegexUnicodeOnGpu(state, input, 3u, 0u, 0u, p, o, r, src, nullptr, fn.return_type, TENZZA_DTYPE_VARCHAR, "str.regex_unicode", out_col));
-}
-
-bool EvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                                  ExprLoweringSite site, DeviceColumn &out_col) {
-    const fused_stage_op::FusedStageExecContext sc(state);
-    fused_chain_detail::MatchedFusedChainSpec spec;
-    if (!fused_stage_op::ResolveStringExecPolicy(sc).allow_fused_string_chain ||
-        !fused_chain_detail::MatchFusedStringChain(&state.exec_ctx.client, fn, spec) || !spec.base_src ||
-        (spec.is_regexp_replace_len ? !GetStringRegexpReplaceFn() : !GetStringFusedChainFn())) return false;
-    if (spec.const_null_result) {
-        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
-        state.RecordVariant(spec.is_regexp_replace_len ? "str.fused_regexp_replace_len" : "str.fused_chain",
-                            spec.is_regexp_replace_len ? "string_regexp_replace" : "string_fused_chain");
-        state.RecordKernelLaunch(1ULL); return true;
-    }
-    DeviceColumn src = EvaluateExprOnGpu(state, input, *spec.base_src, site);
-    if (spec.require_non_null_src && src.has_nulls) return false;
-    return spec.is_regexp_replace_len
-               ? RunRegexpReplaceRawOnGpu(state, src, spec.arg0_store, spec.arg1_store, spec.rx_opts_store, 0ULL, 0ULL, true, spec.rx_is_bytes, fn.return_type, out_col)
-               : RunFusedChainDescOnGpu(state, src, spec.desc, fn.return_type, spec.out_dtype, "str.fused_chain", out_col);
-}
-
-bool EvalFusedStringComparisonOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundComparisonExpression &cmp,
-                                       ExprLoweringSite site, DeviceColumn &out_col) {
-    const fused_stage_op::FusedStageExecContext sc(state);
-    fused_chain_detail::MatchedFusedChainSpec spec;
-    if (!fused_stage_op::ResolveStringExecPolicy(sc).allow_fused_string_chain || !GetStringFusedChainFn() ||
-        !fused_chain_detail::MatchFusedStringComparison(&state.exec_ctx.client, cmp, spec) || !spec.base_src) return false;
-    if (spec.const_null_result) {
-        out_col = MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
-        state.RecordVariant("str.fused_chain", "string_fused_chain"); state.RecordKernelLaunch(1ULL); return true;
-    }
-    return RunFusedChainDescOnGpu(state, EvaluateExprOnGpu(state, input, *spec.base_src, site),
-                                     spec.desc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, "str.fused_chain", out_col);
-}
-
-bool IsZeroIntermediateFusedVarcharExpr(const Expression &expr) {
-    fused_chain_detail::MatchedFusedChainSpec spec;
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
-        return fused_chain_detail::MatchFusedStringComparison(nullptr, expr.Cast<BoundComparisonExpression>(), spec) &&
-               spec.base_src && !ExprHasComputedVarcharTransform(*spec.base_src, true);
-    }
-    return expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-           fused_chain_detail::MatchFusedStringChain(nullptr, expr.Cast<BoundFunctionExpression>(), spec) &&
-           spec.base_src && !ExprHasComputedVarcharTransform(*spec.base_src, true) &&
-           (spec.is_regexp_replace_len || spec.out_dtype != TENZZA_DTYPE_VARCHAR ||
-            spec.desc.chain_kind == TENZZA_STR_CHAIN_LEFT_TRIM_WS || spec.desc.chain_kind == TENZZA_STR_CHAIN_LEFT_TRIM_CHARS);
-}
-
-bool CanEvalFusedStringChainOnStoreRef(const DeviceTable &base_table, const BoundFunctionExpression &fn, size_t &src_col_idx_out) {
-    fused_chain_detail::MatchedFusedChainSpec spec;
-    return fused_chain_detail::MatchFusedStringChain(nullptr, fn, spec) && spec.base_src &&
-           (spec.is_regexp_replace_len ? (GetStringRegexpReplaceFn() != nullptr) : (GetStringFusedChainFn() != nullptr)) &&
-           fused_stage_op::ResolveDirectStoreRefVarcharCol(base_table, *spec.base_src, src_col_idx_out);
-}
-
-bool EvalFusedStringChainSliceOnGpu(ExecRuntimeState &state, const DeviceTable &base_table, const BoundFunctionExpression &fn,
-                                       uint64_t row_offset, uint64_t row_count, DeviceColumn &out_col) {
-    fused_chain_detail::MatchedFusedChainSpec spec; size_t sci = 0u;
-    if (!fused_chain_detail::MatchFusedStringChain(&state.exec_ctx.client, fn, spec) || !spec.base_src ||
-        !fused_stage_op::ResolveDirectStoreRefVarcharCol(base_table, *spec.base_src, sci) ||
-        (spec.is_regexp_replace_len ? !GetStringRegexpReplaceFn() : !GetStringFusedChainFn())) return false;
-    if (spec.const_null_result) { out_col = MakeAllNullColumnOnGpu(fn.return_type, row_count, state.device_id); return true; }
-    if (spec.is_regexp_replace_len) {
-        return RunRegexpReplaceRawOnGpu(state, base_table.columns[sci], spec.arg0_store, spec.arg1_store, spec.rx_opts_store,
-                                        row_offset, row_count, true, spec.rx_is_bytes, fn.return_type, out_col);
-    }
-    if (spec.require_non_null_src && base_table.columns[sci].has_nulls) return false;
-    spec.desc.slice_row_offset = row_offset; spec.desc.slice_row_count = row_count;
-    return RunFusedChainDescOnGpu(state, base_table.columns[sci], spec.desc, fn.return_type, spec.out_dtype, "str.slice_stream", out_col);
 }
 
 } // namespace tenzza
