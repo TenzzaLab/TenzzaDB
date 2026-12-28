@@ -77,6 +77,8 @@ def _create_build_tables(con: duckdb.DuckDBPyConnection) -> None:
         INSERT INTO build_empty
         SELECT 2000000 + i AS k, CAST(i % 4 AS INTEGER) AS grp
         FROM range(128) t(i)
+        UNION ALL
+        SELECT 1::BIGINT AS k, -1::INTEGER AS grp
         """
     )
 
@@ -157,7 +159,7 @@ def _create_build_tables(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def _build_reference_db(db_path: Path, total_rows: int = TOTAL_ROWS) -> None:
-    con = duckdb.connect(str(db_path), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    con = duckdb.connect(str(db_path), config={"threads": "1"})
     try:
         con.execute(
             """
@@ -189,6 +191,7 @@ def _build_reference_db(db_path: Path, total_rows: int = TOTAL_ROWS) -> None:
                     ELSE 'tag-' || CAST(i // 16384 AS VARCHAR) || '-k' || CAST(i % 256 AS VARCHAR)
                 END AS payload_tag
             FROM range({total_rows}) t(i)
+            ORDER BY i
             """
         )
         _create_build_tables(con)
@@ -227,6 +230,7 @@ def _query_suite() -> list[tuple[str, str, bool]]:
             SELECT COUNT(*), SUM(p.payload_val), MIN(p.payload_tag)
             FROM probe_events p
             JOIN build_empty b ON p.join_key = b.k
+            WHERE b.grp >= 0
             """,
             True,
         ),
@@ -337,7 +341,8 @@ def _query_suite() -> list[tuple[str, str, bool]]:
             FROM probe_events p
             RIGHT JOIN build_moderate b ON p.join_key = b.k
             """,
-            True,
+            # Optimizer IsSipEligibleJoinType currently disables SIP on outer joins (LEFT/RIGHT/OUTER).
+            False,
         ),
         (
             "moderate_50pct_swapped_order",
@@ -402,7 +407,8 @@ def _query_suite() -> list[tuple[str, str, bool]]:
             FROM probe_events p
             RIGHT JOIN build_multispan_moderate b ON p.band_key = b.k
             """,
-            True,
+            # Optimizer IsSipEligibleJoinType currently disables SIP on outer joins (LEFT/RIGHT/OUTER).
+            False,
         ),
         (
             "multispan_moderate_8rg_tail_swapped",
@@ -504,10 +510,10 @@ def test_sip_resident_rg_pruning_cold_warm_and_ds_parity(tmp_path: Path) -> None
     _build_reference_db(ref_db, total_rows=TOTAL_ROWS)
     _build_companion_shell_db(shell_db)
 
-    writer = tenzza.connect(str(ref_db), mode="gpu", device=device)
+    writer = tenzza.connect(str(ref_db), mode="gpu", device=device, cpu_threads=1)
     try:
         writer.execute(
-            f"COPY (SELECT * FROM probe_events) TO '{tzdb_path}' "
+            f"COPY (SELECT * FROM probe_events ORDER BY rowid) TO '{tzdb_path}' "
             f"(FORMAT tenzza, CODEC 'zstd', RG_SIZE {RG_SIZE})"
         )
         info_rows = writer.execute("SELECT * FROM tenzza_tzdb_info(?)", [str(tzdb_path)]).fetchall()

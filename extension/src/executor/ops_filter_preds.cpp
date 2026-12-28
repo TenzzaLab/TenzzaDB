@@ -16,6 +16,7 @@
 #include "executor/ops_pruner_helpers.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -74,7 +75,8 @@ bool ExprHasRegexOrUnicodeCaseOrIlike(const Expression &expr) {
     return found;
 }
 
-bool PredMayThrowAtRuntime(const Expression &expr) {
+bool PredMayThrowAtRuntimeImpl(const Expression &expr) {
+    if (condition_policy::NeedsActiveRows(expr)) return true;
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_CAST) {
         const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
@@ -83,7 +85,7 @@ bool PredMayThrowAtRuntime(const Expression &expr) {
         return TryCastMayThrow(src, dst) ||
                (!bc.try_cast && src != dst && !ast_analysis::IsLosslessIntWidening(src, dst, true) &&
                 !(dst.id() == LogicalTypeId::DOUBLE && (src.id() == LogicalTypeId::FLOAT || ast_analysis::IsIntegralTypeId(src.id())))) ||
-               PredMayThrowAtRuntime(*bc.child);
+               PredMayThrowAtRuntimeImpl(*bc.child);
     }
     if (expr.CanThrow()) return true;
     if (cls == ExpressionClass::BOUND_FUNCTION) {
@@ -107,7 +109,7 @@ bool PredMayThrowAtRuntime(const Expression &expr) {
     }
     bool risky = false;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) {
-        if (!risky && PredMayThrowAtRuntime(c)) risky = true;
+        if (!risky && PredMayThrowAtRuntimeImpl(c)) risky = true;
     });
     return risky;
 }
@@ -154,12 +156,12 @@ uint8_t ResolveFilterSlotEncoding(size_t slot, const DeviceTable &input, const s
 struct CostOrderedPred {
     int hw_cost_x10, tier, sub_rank;
     uint64_t est_bytes;
-    size_t orig_idx;
+    size_t orig_idx, seg_id;
     bool touches_varchar, has_compressed_varchar, may_throw;
     const Expression *expr;
     std::vector<size_t> ref_slots;
     CostOrderedPred()
-        : hw_cost_x10(12), tier(2), sub_rank(0), est_bytes(0ULL), orig_idx(0u),
+        : hw_cost_x10(12), tier(2), sub_rank(0), est_bytes(0ULL), orig_idx(0u), seg_id(0u),
           touches_varchar(false), has_compressed_varchar(false), may_throw(false), expr(nullptr) {}
 };
 
@@ -168,7 +170,7 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
                                         const std::vector<size_t> &ref_slots) {
     CostOrderedPred r;
     r.orig_idx = orig_idx; r.expr = &expr; r.ref_slots = ref_slots;
-    r.may_throw = PredMayThrowAtRuntime(expr);
+    r.may_throw = PredMayThrowAtRuntimeImpl(expr);
     bool touches_vc = dyn_dispatch::ExprTouchesVarcharType(expr), has_comp_vc = false;
     uint64_t vc_b = 0ULL, fx_b = 0ULL;
     uint8_t worst_fx = FENC_FIXED_CONST_RLE;
@@ -250,6 +252,8 @@ bool RunCatchingOverflowOrConv(Fn &&fn) {
 
 namespace ops_detail {
 
+bool PredMayThrowAtRuntime(const Expression &expr) { return PredMayThrowAtRuntimeImpl(expr); }
+
 // Retired narrow StoreRef empty-pred shortcut (Wave S2); link-compat stubs until callers are pruned.
 bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &, const DeviceTable &, const Expression &, DeviceBuffer &) { return false; }
 bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &, const DeviceTable &, const vector<unique_ptr<Expression>> &, DeviceBuffer &) { return false; }
@@ -300,6 +304,8 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
     }
 
     std::vector<CostOrderedPred> ranked; ranked.reserve(flat_preds.size());
+    size_t cur_seg = 0u;
+    bool seg_has_nonthrowing = false;
     for (size_t i = 0u; i < flat_preds.size(); ++i) {
         const Expression *pe = flat_preds[i];
         if (!pe) return result;
@@ -319,9 +325,19 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         }
         std::vector<size_t> ref_slots(ss.begin(), ss.end());
         std::sort(ref_slots.begin(), ref_slots.end());
-        ranked.push_back(ClassifyCostOrderedPred(*pe, i, input, col_est_bytes, ref_slots));
+        CostOrderedPred cp = ClassifyCostOrderedPred(*pe, i, input, col_est_bytes, ref_slots);
+        if (cp.may_throw) {
+            if (seg_has_nonthrowing) { ++cur_seg; seg_has_nonthrowing = false; }
+            cp.seg_id = cur_seg;
+            ++cur_seg;
+        } else {
+            cp.seg_id = cur_seg;
+            seg_has_nonthrowing = true;
+        }
+        ranked.push_back(std::move(cp));
     }
     std::stable_sort(ranked.begin(), ranked.end(), [](const CostOrderedPred &a, const CostOrderedPred &b) {
+        if (a.seg_id != b.seg_id) return a.seg_id < b.seg_id;
         if (a.may_throw != b.may_throw) return !a.may_throw;
         if (a.may_throw) return a.orig_idx < b.orig_idx;
         if (a.hw_cost_x10 != b.hw_cost_x10) return a.hw_cost_x10 < b.hw_cost_x10;
@@ -333,13 +349,14 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
 
     struct StageUnit {
         int tier, sub_rank;
+        size_t seg_id;
         bool touches_varchar, has_compressed_varchar, has_fused_str_ops, has_bitmask_tree, may_throw;
         size_t str_slot;
         std::vector<LoweredStringOp> str_ops;
         bitmask_filter::BitmaskFilterNode bitmask_tree;
         std::vector<const Expression *> preds;
         std::vector<size_t> ref_slots;
-        StageUnit() : tier(2), sub_rank(0), touches_varchar(false), has_compressed_varchar(false),
+        StageUnit() : tier(2), sub_rank(0), seg_id(0u), touches_varchar(false), has_compressed_varchar(false),
                       has_fused_str_ops(false), has_bitmask_tree(false), may_throw(false), str_slot(0u) {}
     };
     auto merge_slots = [](std::vector<size_t> &dst, const std::vector<size_t> &src) {
@@ -349,9 +366,20 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
 
     std::vector<StageUnit> units;
     size_t idx = 0u;
-    {
+    while (idx < ranked.size()) {
+        const size_t seg = ranked[idx].seg_id;
+        if (ranked[idx].may_throw) {
+            const CostOrderedPred &rp = ranked[idx++];
+            StageUnit vu; vu.seg_id = seg; vu.tier = rp.tier; vu.sub_rank = rp.sub_rank;
+            vu.touches_varchar = rp.touches_varchar;
+            vu.has_compressed_varchar = rp.has_compressed_varchar; vu.may_throw = true;
+            vu.preds.push_back(rp.expr); vu.ref_slots = rp.ref_slots;
+            units.push_back(std::move(vu));
+            continue;
+        }
         StageUnit cheap_u, extra_u;
-        while (idx < ranked.size() && !ranked[idx].may_throw && !ranked[idx].touches_varchar) {
+        cheap_u.seg_id = seg; extra_u.seg_id = seg;
+        while (idx < ranked.size() && ranked[idx].seg_id == seg && !ranked[idx].may_throw && !ranked[idx].touches_varchar) {
             StageUnit &du = pruner_helpers::IsCheapFusableFixedPred(*ranked[idx].expr) ? cheap_u : extra_u;
             if (ranked[idx].tier < du.tier) du.tier = ranked[idx].tier;
             du.preds.push_back(ranked[idx].expr); merge_slots(du.ref_slots, ranked[idx].ref_slots);
@@ -359,36 +387,37 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         }
         if (!cheap_u.preds.empty()) units.push_back(std::move(cheap_u));
         if (!extra_u.preds.empty()) units.push_back(std::move(extra_u));
-    }
-    while (idx < ranked.size()) {
-        const CostOrderedPred &rp = ranked[idx++];
-        size_t s_slot = 0u; LoweredStringOp s_op;
-        if (!rp.may_throw && pruner_helpers::ExtractDirectStringPredOp(*rp.expr, input, bind_to_slot, s_slot, s_op)) {
-            size_t mu_i = units.size();
-            for (size_t ui = 0u; ui < units.size(); ++ui) {
-                if (units[ui].has_fused_str_ops && !units[ui].may_throw && units[ui].str_slot == s_slot &&
-                    units[ui].str_ops.size() < TENZZA_STRING_MASK_PRED_MAX_OPS) { mu_i = ui; break; }
+        while (idx < ranked.size() && ranked[idx].seg_id == seg) {
+            const CostOrderedPred &rp = ranked[idx++];
+            size_t s_slot = 0u; LoweredStringOp s_op;
+            if (!rp.may_throw && pruner_helpers::ExtractDirectStringPredOp(*rp.expr, input, bind_to_slot, s_slot, s_op)) {
+                size_t mu_i = units.size();
+                for (size_t ui = 0u; ui < units.size(); ++ui) {
+                    if (units[ui].seg_id == rp.seg_id && units[ui].has_fused_str_ops &&
+                        !units[ui].may_throw && units[ui].str_slot == s_slot &&
+                        units[ui].str_ops.size() < TENZZA_STRING_MASK_PRED_MAX_OPS) { mu_i = ui; break; }
+                }
+                if (mu_i < units.size()) {
+                    StageUnit &mu = units[mu_i];
+                    mu.preds.push_back(rp.expr); merge_slots(mu.ref_slots, rp.ref_slots);
+                    const bool npos = (s_op.op_kind != TENZZA_STR_OP_NEQ && s_op.like_desc.negated == 0u);
+                    const bool fneg = !mu.str_ops.empty() && (mu.str_ops[0].op_kind == TENZZA_STR_OP_NEQ || mu.str_ops[0].like_desc.negated != 0u);
+                    mu.str_ops.push_back(std::move(s_op));
+                    if (npos && fneg) std::swap(mu.str_ops[0], mu.str_ops.back());
+                    continue;
+                }
+                StageUnit vu; vu.seg_id = rp.seg_id; vu.tier = rp.tier; vu.sub_rank = rp.sub_rank; vu.touches_varchar = true;
+                vu.has_compressed_varchar = rp.has_compressed_varchar; vu.has_fused_str_ops = true; vu.str_slot = s_slot;
+                vu.str_ops.push_back(std::move(s_op)); vu.preds.push_back(rp.expr); vu.ref_slots = rp.ref_slots;
+                units.push_back(std::move(vu)); continue;
             }
-            if (mu_i < units.size()) {
-                StageUnit &mu = units[mu_i];
-                mu.preds.push_back(rp.expr); merge_slots(mu.ref_slots, rp.ref_slots);
-                const bool npos = (s_op.op_kind != TENZZA_STR_OP_NEQ && s_op.like_desc.negated == 0u);
-                const bool fneg = !mu.str_ops.empty() && (mu.str_ops[0].op_kind == TENZZA_STR_OP_NEQ || mu.str_ops[0].like_desc.negated != 0u);
-                mu.str_ops.push_back(std::move(s_op));
-                if (npos && fneg) std::swap(mu.str_ops[0], mu.str_ops.back());
-                continue;
-            }
-            StageUnit vu; vu.tier = rp.tier; vu.sub_rank = rp.sub_rank; vu.touches_varchar = true;
-            vu.has_compressed_varchar = rp.has_compressed_varchar; vu.has_fused_str_ops = true; vu.str_slot = s_slot;
-            vu.str_ops.push_back(std::move(s_op)); vu.preds.push_back(rp.expr); vu.ref_slots = rp.ref_slots;
-            units.push_back(std::move(vu)); continue;
+            StageUnit vu; vu.seg_id = rp.seg_id; vu.tier = rp.tier; vu.sub_rank = rp.sub_rank;
+            vu.touches_varchar = rp.touches_varchar;
+            vu.has_compressed_varchar = rp.has_compressed_varchar; vu.may_throw = rp.may_throw;
+            vu.preds.push_back(rp.expr); vu.ref_slots = rp.ref_slots;
+            if (!rp.may_throw) vu.has_bitmask_tree = pruner_helpers::BuildBitmaskFilterTreeForTable(*rp.expr, input, bind_to_slot, site, vu.bitmask_tree);
+            units.push_back(std::move(vu));
         }
-        StageUnit vu; vu.tier = rp.tier; vu.sub_rank = rp.sub_rank;
-        vu.touches_varchar = rp.may_throw ? rp.touches_varchar : true;
-        vu.has_compressed_varchar = rp.has_compressed_varchar; vu.may_throw = rp.may_throw;
-        vu.preds.push_back(rp.expr); vu.ref_slots = rp.ref_slots;
-        if (!rp.may_throw) vu.has_bitmask_tree = pruner_helpers::BuildBitmaskFilterTreeForTable(*rp.expr, input, bind_to_slot, site, vu.bitmask_tree);
-        units.push_back(std::move(vu));
     }
 
     bool single_direct_ok = false;
@@ -517,7 +546,7 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
             const bool want_pop = !(is_last && skip_final_popcnt);
             if ((u.has_fused_str_ops && pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, 0u)) ||
                 (u.has_bitmask_tree && pruner_helpers::EvalBitmaskFilterTreeOnGpu(state, input, u.bitmask_tree, site, nullptr, dbits, want_pop ? &dpop : nullptr, want_pop ? &hdpop : nullptr)) ||
-                (!u.touches_varchar && pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(
+                (!u.may_throw && !u.touches_varchar && pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(
                                            state, input, u.preds, site, dbits, nullptr, want_pop ? &dpop : nullptr, want_pop ? &hdpop : nullptr))) {
                 cur_bits = std::move(dbits);
             } else {

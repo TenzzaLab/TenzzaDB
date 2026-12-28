@@ -860,6 +860,7 @@ int32_t GatherSingleColumnByRowIds(hipStream_t stream, uint8_t *h_meta, const Ga
         std::memcpy(&hm, h_meta, sizeof(VmMeta));
         const uint64_t total_bytes = static_cast<uint64_t>(hm.total_bytes);
         if (dst_out->byte_count > 0ULL && total_bytes > dst_out->byte_count) {
+            dst_out->byte_count = total_bytes;
             return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
         }
         if (total_bytes > 0ULL && !dst_out->d_data) return TENZZA_AGG_ERR_INVALID_ARG;

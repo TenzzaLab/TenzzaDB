@@ -68,7 +68,7 @@ def build_create_table_sql(n_rows: int) -> str:
         "CASE WHEN (i % 13) = 0 THEN NULL ELSE (i * 7 - 500)::BIGINT END AS v_i64, "
         "CASE WHEN (i % 17) = 0 THEN NULL ELSE ((i % 1000) * 0.25)::DOUBLE END AS v_f64, "
         "CASE WHEN (i % 19) = 0 THEN NULL ELSE (i * 11)::HUGEINT END AS v_h128 "
-        f"FROM range({int(n_rows)}) t(i)"
+        f"FROM range({int(n_rows)}) t(i) ORDER BY i"
     )
 
 
@@ -303,12 +303,12 @@ def _get_sources(cache_pair, n_rows: int, device: str) -> tuple[Path, Path]:
         src_dir.mkdir(parents=True, exist_ok=True)
         duck_db = src_dir / "ref.db"
         tzdb_archive = src_dir / "source.tzdb"
-        with duckdb.connect(str(duck_db), config={"threads": 2}) as cpu:
+        with duckdb.connect(str(duck_db), config={"threads": 1}) as cpu:
             cpu.execute(build_create_table_sql(n_rows))
             cpu.execute("CHECKPOINT")
         quoted = str(tzdb_archive).replace("'", "''")
-        with tenzza.connect(str(duck_db), mode="auto", device=device, read_only=True, cpu_threads=2) as w:
-            w.execute(f"COPY t_events TO '{quoted}' (FORMAT tenzza, RG_SIZE 32768)")
+        with tenzza.connect(str(duck_db), mode="auto", device=device, read_only=True, cpu_threads=1) as w:
+            w.execute(f"COPY (SELECT * FROM t_events ORDER BY id) TO '{quoted}' (FORMAT tenzza, RG_SIZE 32768)")
         cache[n_rows] = (duck_db, tzdb_archive)
     return cache[n_rows]
 

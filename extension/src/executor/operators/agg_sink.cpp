@@ -626,13 +626,18 @@ DeviceTable ExecuteSingleShotWithHints(
                                 auto cit = vcse ? eval_cache.find(&ve) : eval_cache.end();
                                 if (cit != eval_cache.end()) {
                                     item.value_col_idx = cit->second;
-                                    if (item.kernel_out_dtype == TENZZA_DTYPE_VARCHAR) {
-                                        item.varchar_out_cap = std::max<uint64_t>(4096ULL, work_table.columns[cit->second].byte_count);
+                                    const DeviceColumn &cached_col = work_table.columns[cit->second];
+                                    if (item.kernel_out_dtype == TENZZA_DTYPE_VARCHAR &&
+                                        !cached_col.IsStoreRef() && !cached_col.IsTransientDict() &&
+                                        cached_col.byte_count > 0ULL) {
+                                        item.varchar_out_cap = std::max<uint64_t>(4096ULL, cached_col.byte_count);
                                     }
                                 } else {
                                     DeviceColumn vcol = EvaluateExprOnGpu(state, input, ve, ExprLoweringSite::AGG_INPUT);
                                     if (need_dec_f64) vcol = CastColumnOnGpu(state, vcol, LogicalType::DOUBLE);
-                                    if (item.kernel_out_dtype == TENZZA_DTYPE_VARCHAR) {
+                                    if (item.kernel_out_dtype == TENZZA_DTYPE_VARCHAR &&
+                                        !vcol.IsStoreRef() && !vcol.IsTransientDict() &&
+                                        vcol.byte_count > 0ULL) {
                                         item.varchar_out_cap = std::max<uint64_t>(4096ULL, vcol.byte_count);
                                     }
                                     item.value_col_idx = static_cast<uint32_t>(work_table.columns.size());

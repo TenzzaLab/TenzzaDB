@@ -2031,13 +2031,18 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
         if (hdef && !s1s.empty() && (!skip_snz || ares)) {
             std::unordered_map<uint64_t, size_t> fbs; for (size_t i = 0u; i < fbinds.size() && i < fspecs.size(); ++i) fbs[PackBindingKey(fbinds[i])] = i;
             std::vector<const Expression *> fa; for (size_t i = 0u; i < preds.size(); ++i) if (preds[i]) ast_analysis::FlattenConjunctionAnd(*preds[i], fa);
-            vector<unique_ptr<Expression>> s1p, s2p; bool sok = true;
+            vector<unique_ptr<Expression>> s1p, s2p; bool sok = true, seen_throwing_s2 = false;
             for (size_t i = 0u; i < fa.size() && sok; ++i) {
                 std::unordered_set<uint64_t> pb; std::unordered_set<idx_t> pr; bool bad = false, td = false;
                 if (!fa[i] || fa[i]->IsVolatile() || fa[i]->HasSubquery() || ExprContainsErrorFunction(*fa[i]) || !ast_analysis::CollectExprRefsAst(*fa[i], pb, pr, bad) || bad) { sok = false; break; }
                 for (auto it = pb.begin(); it != pb.end(); ++it) { auto s = fbs.find(*it); if (s == fbs.end()) { sok = false; break; } if (def[s->second]) td = true; }
                 for (auto it = pr.begin(); sok && it != pr.end(); ++it) { if (*it >= fspecs.size()) { sok = false; break; } if (def[*it]) td = true; }
-                if (sok) (td ? s2p : s1p).push_back(fa[i]->Copy());
+                if (sok) {
+                    const bool may_throw = ops_detail::PredMayThrowAtRuntime(*fa[i]);
+                    if (seen_throwing_s2 || (!s2p.empty() && may_throw)) td = true;
+                    if (td && may_throw) seen_throwing_s2 = true;
+                    (td ? s2p : s1p).push_back(fa[i]->Copy());
+                }
             }
             if (sok && !s1p.empty() && !s2p.empty()) {
                 for (size_t i = 0u; i < preds.size(); ++i) if (preds[i]) CheckNonBinaryCollationOrThrow(*preds[i]);

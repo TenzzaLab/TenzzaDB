@@ -291,6 +291,9 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
 
+    constexpr uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+    const uint64_t out_cap = dst_out->byte_count;
+    bool overflowed = false;
     std::vector<uint32_t> h_lens(static_cast<size_t>(chunk_cap));
     std::vector<uint32_t> h_offs(static_cast<size_t>(chunk_cap));
     std::vector<uint8_t> h_chunk_val(static_cast<size_t>(chunk_cap));
@@ -317,16 +320,22 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         for (uint64_t i = 0ULL; i < m; ++i) {
-            h_offs[static_cast<size_t>(i)] = static_cast<uint32_t>(running_bytes);
+            if (!overflowed) {
+                h_offs[static_cast<size_t>(i)] = static_cast<uint32_t>(running_bytes);
+                h_all_val[static_cast<size_t>(off + i)] = h_chunk_val[static_cast<size_t>(i)];
+            }
             running_bytes += static_cast<uint64_t>(h_lens[static_cast<size_t>(i)]);
-            h_all_val[static_cast<size_t>(off + i)] = h_chunk_val[static_cast<size_t>(i)];
         }
-        if (running_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-            return TENZZA_AGG_ERR_OVERFLOW;
-        }
-        if (dst_out->byte_count > 0ULL && running_bytes > dst_out->byte_count) {
+        if (running_bytes > kMaxFlatVarcharCap) {
+            dst_out->byte_count = running_bytes;
             return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
         }
+        if ((out_cap > 0ULL && running_bytes > out_cap) ||
+            (running_bytes > 0ULL && !dst_out->d_data)) {
+            overflowed = true;
+            continue;
+        }
+        if (overflowed) continue;
         if (HipFail(hipMemcpyAsync(d_offs.ptr, h_offs.data(),
                                    static_cast<size_t>(m) * sizeof(uint32_t),
                                    hipMemcpyHostToDevice, stream)) ||
@@ -343,16 +352,16 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
             }
         }
         if (running_bytes > 0ULL) {
-            if (!dst_out->d_data) {
-                dst_out->byte_count = running_bytes;
-                return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
-            }
             A5VarcharCopyChunkKernel<<<std::max<uint32_t>(1u, GridBlocksFor(m)), kBlockThreads, 0,
                                        stream>>>(src, d_rids.As<uint32_t>(), d_offs.As<uint32_t>(),
                                                  d_lens.As<uint32_t>(), m,
                                                  static_cast<uint8_t *>(dst_out->d_data));
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
+    }
+    if (overflowed) {
+        dst_out->byte_count = std::max<uint64_t>(running_bytes, out_cap + 1ULL);
+        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
     }
     const uint32_t final_off = static_cast<uint32_t>(running_bytes);
     if (HipFail(hipMemcpyAsync(dst_out->d_offs + n, &final_off, sizeof(uint32_t),
@@ -1728,6 +1737,27 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
 
     uint64_t total_out_groups = 0ULL;
     uint32_t partitions_processed = 0u;
+    auto normalize_a5_vshort = [&](int32_t rc) -> int32_t {
+        if (rc != TENZZA_AGG_ERR_BUFFER_TOO_SMALL) return rc;
+        constexpr uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+        if (result->out_key_cols != nullptr) {
+            for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
+                if (ctx.keys.cols[k].dtype == TENZZA_DTYPE_VARCHAR &&
+                    result->out_key_cols[k].byte_count > kMaxFlatVarcharCap) {
+                    return TENZZA_AGG_ERR_UNSUPPORTED;
+                }
+            }
+        }
+        if (result->out_agg_cols != nullptr) {
+            for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                if (IsVarcharMinMaxAgg(ctx.aggs.aggs[a]) &&
+                    result->out_agg_cols[a].byte_count > kMaxFlatVarcharCap) {
+                    return TENZZA_AGG_ERR_UNSUPPORTED;
+                }
+            }
+        }
+        return rc;
+    };
 
     if (pure_gpu_mode) {
         // Pure-GPU Phase 2: reduce contiguous VRAM partitions directly with zero CPU round-trips.
@@ -1956,6 +1986,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                     static_cast<size_t>(ctx.aggs.num_aggs) * sizeof(uint32_t));
         d_agg_any_null.Reset();
 
+        result->out_num_groups = total_out_groups;
         for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = ctx.aggs.aggs[a];
             TenzzaColumnView *dst = &result->out_agg_cols[a];
@@ -1965,7 +1996,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                         ? GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, d_vbest_ptrs[a],
                                                      total_out_groups, dst, tracker)
                         : A5StreamGatherVarchar(stream, ad.val_col, h_varchar_best[a], dst, tracker);
-                if (vrc != TENZZA_AGG_OK) return vrc;
+                if (vrc != TENZZA_AGG_OK) return normalize_a5_vshort(vrc);
                 d_owned_vbest[a].Reset();
             } else {
                 dst->row_count = total_out_groups;
@@ -1987,7 +2018,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                               : A5StreamGatherFixed(stream, ctx.keys.cols[k], h_all_rep_rows,
                                                     &result->out_key_cols[k], tracker);
                 }
-                if (krc != TENZZA_AGG_OK) return krc;
+                if (krc != TENZZA_AGG_OK) return normalize_a5_vshort(krc);
             }
         }
 
@@ -2122,13 +2153,14 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
         return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
     }
 
+    result->out_num_groups = total_out_groups;
     for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = ctx.aggs.aggs[a];
         TenzzaColumnView *dst = &result->out_agg_cols[a];
         if (IsVarcharMinMaxAgg(ad)) {
             const int32_t vrc =
                 A5StreamGatherVarchar(stream, ad.val_col, h_varchar_best[a], dst, tracker);
-            if (vrc != TENZZA_AGG_OK) return vrc;
+            if (vrc != TENZZA_AGG_OK) return normalize_a5_vshort(vrc);
         } else {
             uint8_t has_nulls = 0u;
             const int32_t vrc =
@@ -2147,7 +2179,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                                             &result->out_key_cols[k], tracker)
                     : A5StreamGatherFixed(stream, ctx.keys.cols[k], h_all_rep_rows,
                                           &result->out_key_cols[k], tracker);
-            if (krc != TENZZA_AGG_OK) return krc;
+            if (krc != TENZZA_AGG_OK) return normalize_a5_vshort(krc);
         }
     }
 

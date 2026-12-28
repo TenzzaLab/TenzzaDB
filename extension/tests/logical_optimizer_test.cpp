@@ -1376,8 +1376,9 @@ void TestLeftJoinIsNullToAntiRule() {
                    "Remaining A-only conjunct must remain in FILTER above ANTI JOIN with non-equi condition preserved");
     }
 
-    // 9b_pred_guard. Negative test: LEFT JOIN with non-null join->predicate referencing RHS
-    //                columns must NOT be rewritten to ANTI (illegal in DuckDB ColumnBindingResolver).
+    // 9b_pred_guard. Negative test: LEFT JOIN with non-null join->predicate must NOT be
+    //                rewritten to ANTI (DuckDB 1.3.0 resolves LogicalComparisonJoin::predicate
+    //                strictly against LHS bindings).
     {
         auto scan_a = MakeBaseChunkScan(*con.context, 212u, {LogicalType::INTEGER, LogicalType::BIGINT});
         auto scan_b = MakeBaseChunkScan(*con.context, 213u, {LogicalType::INTEGER, LogicalType::BIGINT});
@@ -1388,7 +1389,7 @@ void TestLeftJoinIsNullToAntiRule() {
         ljoin->predicate = make_uniq<BoundComparisonExpression>(
             ExpressionType::COMPARE_GREATERTHAN,
             make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(212u, 1u)),
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(213u, 1u)));
+            make_uniq<BoundConstantExpression>(Value::BIGINT(5)));
 
         auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(213u, 0u), LogicalType::INTEGER));
         flt->expressions.push_back(make_uniq<BoundComparisonExpression>(

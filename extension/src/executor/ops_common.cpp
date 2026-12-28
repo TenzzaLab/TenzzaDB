@@ -97,11 +97,11 @@ uint64_t EstimateFixedDTypeOutBytes(TenzzaDType dt) {
 
 uint64_t ComputeVarcharOutCapForAgg(uint64_t cap_groups, uint64_t vboost, const DeviceColumn *src_opt, uint64_t exp_cap) {
     static const uint64_t kInitCap = 256ULL << 20;
-    const bool src_exact = (src_opt && !src_opt->IsStoreRef() && src_opt->byte_count > 0ULL);
+    const bool src_exact = (src_opt && !src_opt->IsStoreRef() && !src_opt->IsTransientDict() && src_opt->byte_count > 0ULL);
     uint64_t est = (cap_groups <= kMaxFlatVarcharOutCap / 128ULL) ? std::max<uint64_t>(1048576ULL, cap_groups * 128ULL) : kMaxFlatVarcharOutCap;
     const uint64_t bcap = (vboost <= kMaxFlatVarcharOutCap / kInitCap) ? (kInitCap * vboost) : kMaxFlatVarcharOutCap;
     if (vboost == 1ULL) { if (est > kInitCap) est = kInitCap; }
-    else est = std::max<uint64_t>((est <= kMaxFlatVarcharOutCap / vboost) ? (est * vboost) : kMaxFlatVarcharOutCap, bcap);
+    else est = std::min<uint64_t>((est <= kMaxFlatVarcharOutCap / vboost) ? (est * vboost) : kMaxFlatVarcharOutCap, bcap);
     if (src_exact) {
         const uint64_t sb = std::min<uint64_t>(kMaxFlatVarcharOutCap, src_opt->byte_count);
         if (est > sb && (vboost == 1ULL || sb >= bcap)) est = std::max<uint64_t>(4096ULL, sb);
@@ -248,7 +248,9 @@ void AllocateAggOutputCols(int32_t dev, uint64_t cap, uint64_t vboost, bool mat_
                            const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc,
                            const TenzzaAggFusedExprInput *fused, const std::vector<LogicalType> *fkt, const std::vector<TenzzaDType> *fkd,
                            std::vector<DeviceColumn> &okc, std::vector<TenzzaColumnView> &okv,
-                           std::vector<DeviceColumn> &oac, std::vector<TenzzaColumnView> &oav, bool &any_v, uint64_t &max_vc) {
+                           std::vector<DeviceColumn> &oac, std::vector<TenzzaColumnView> &oav, bool &any_v, uint64_t &max_vc,
+                           const std::vector<uint64_t> *min_key_vcaps_or_null,
+                           const std::vector<uint64_t> *min_agg_vcaps_or_null) {
     any_v = false; max_vc = 0ULL; okc.clear(); okv.clear();
     if (mat_keys && !ks.empty()) {
         okc.reserve(ks.size()); okv.reserve(ks.size());
@@ -259,7 +261,13 @@ void AllocateAggOutputCols(int32_t dev, uint64_t cap, uint64_t vboost, bool mat_
                 okc.push_back(AllocateDeviceColumn(kl, kdt, cap, 0ULL, true, dev));
             } else {
                 const DeviceColumn &sk = *ec[ks[k].col_idx]; uint64_t vc = 0ULL;
-                if (sk.dtype == TENZZA_DTYPE_VARCHAR) { any_v = true; vc = ComputeVarcharOutCapForAgg(cap, vboost, &sk, 0ULL); max_vc = std::max(max_vc, vc); }
+                if (sk.dtype == TENZZA_DTYPE_VARCHAR) {
+                    any_v = true; vc = ComputeVarcharOutCapForAgg(cap, vboost, &sk, 0ULL);
+                    if (min_key_vcaps_or_null && k < min_key_vcaps_or_null->size() && (*min_key_vcaps_or_null)[k] > vc) {
+                        vc = std::min<uint64_t>(kMaxFlatVarcharOutCap, (*min_key_vcaps_or_null)[k]);
+                    }
+                    max_vc = std::max(max_vc, vc);
+                }
                 okc.push_back(AllocateDeviceColumn(sk.logical_type, sk.dtype, cap, vc, true, dev));
             }
             okv.push_back(okc.back().MakeMutableView());
@@ -272,14 +280,57 @@ void AllocateAggOutputCols(int32_t dev, uint64_t cap, uint64_t vboost, bool mat_
             any_v = true;
             const bool ia = fused && fused->agg_progs_or_null && fused->agg_progs_or_null[a];
             const DeviceColumn *sa = (!ia && as[a].agg_op != TENZZA_AGG_OP_COUNT_STAR && as[a].value_col_idx < ec.size()) ? ec[as[a].value_col_idx] : nullptr;
-            vc = ComputeVarcharOutCapForAgg(cap, vboost, sa, oavc[a]); max_vc = std::max(max_vc, vc);
+            vc = ComputeVarcharOutCapForAgg(cap, vboost, sa, oavc[a]);
+            if (min_agg_vcaps_or_null && a < min_agg_vcaps_or_null->size() && (*min_agg_vcaps_or_null)[a] > vc) {
+                vc = std::min<uint64_t>(kMaxFlatVarcharOutCap, (*min_agg_vcaps_or_null)[a]);
+            }
+            max_vc = std::max(max_vc, vc);
         }
         oac.push_back(AllocateDeviceColumn(oat[a], oad[a], cap, vc, true, dev)); oav.push_back(oac.back().MakeMutableView());
     }
 }
 
 bool HandleAggBufferTooSmall(uint64_t og, uint64_t max_g, bool any_v, uint64_t max_vc, bool throw_ov,
-                             uint64_t &cap, uint64_t &vboost, bool lim_bounds) {
+                             uint64_t &cap, uint64_t &vboost, bool lim_bounds,
+                             const std::vector<TenzzaColumnView> *out_key_views_or_null,
+                             const std::vector<TenzzaColumnView> *out_agg_views_or_null,
+                             const std::vector<uint64_t> *alloc_key_vcaps_or_null,
+                             const std::vector<uint64_t> *alloc_agg_vcaps_or_null,
+                             std::vector<uint64_t> *min_key_vcaps_io,
+                             std::vector<uint64_t> *min_agg_vcaps_io) {
+    bool any_hint_grown = false;
+    auto apply_hints = [&](const std::vector<TenzzaColumnView> *views,
+                           const std::vector<uint64_t> *alloc_caps,
+                           std::vector<uint64_t> *min_caps) -> bool {
+        if (!views || !alloc_caps || !min_caps) return true;
+        if (min_caps->size() < views->size()) min_caps->resize(views->size(), 0ULL);
+        for (size_t i = 0u; i < views->size() && i < alloc_caps->size(); ++i) {
+            if ((*views)[i].dtype != TENZZA_DTYPE_VARCHAR) continue;
+            const uint64_t alloc_c = (*alloc_caps)[i];
+            const uint64_t rep_c = (*views)[i].byte_count;
+            if (rep_c > alloc_c) {
+                if (rep_c > kMaxFlatVarcharOutCap) return false;
+                const uint64_t headroom = rep_c / 8ULL;
+                const uint64_t target = (rep_c <= kMaxFlatVarcharOutCap - headroom) ? (rep_c + headroom) : kMaxFlatVarcharOutCap;
+                const uint64_t clamped = std::min<uint64_t>(kMaxFlatVarcharOutCap, std::max<uint64_t>(4096ULL, target));
+                if (clamped > (*min_caps)[i]) { (*min_caps)[i] = clamped; any_hint_grown = true; }
+            }
+        }
+        return true;
+    };
+    if (!apply_hints(out_key_views_or_null, alloc_key_vcaps_or_null, min_key_vcaps_io) ||
+        !apply_hints(out_agg_views_or_null, alloc_agg_vcaps_or_null, min_agg_vcaps_io)) {
+        if (!throw_ov) return false;
+        throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit offset capacity");
+    }
+    if (any_hint_grown) {
+        if (og > cap) {
+            uint64_t nxt = std::max<uint64_t>(cap * 2ULL, og);
+            if (nxt > max_g) nxt = max_g;
+            if (nxt > cap) cap = nxt;
+        }
+        return true;
+    }
     const bool vshort = any_v && ((og > 0ULL && og <= cap) || lim_bounds);
     if (vshort && max_vc < kMaxFlatVarcharOutCap && vboost < 4096ULL) { vboost *= 4ULL; return true; }
     if (vshort && max_vc >= kMaxFlatVarcharOutCap) {
@@ -287,7 +338,7 @@ bool HandleAggBufferTooSmall(uint64_t og, uint64_t max_g, bool any_v, uint64_t m
         throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit offset capacity");
     }
     uint64_t nxt = std::max<uint64_t>(cap * 2ULL, og);
-    if (nxt > max_g && max_g > cap) nxt = max_g;
+    if (nxt > max_g) nxt = max_g;
     if (nxt <= cap) {
         if (any_v && max_vc < kMaxFlatVarcharOutCap && vboost < 4096ULL) { vboost *= 4ULL; return true; }
         if (!throw_ov) return false;
@@ -671,17 +722,24 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, co
         }
     }
     uint64_t vboost = 1ULL; bool saw_v = false;
+    std::vector<uint64_t> min_kvc, min_avc;
     for (int att = 0; att < 24; ++att) {
         plan.ndv_hint = (att > 0) ? cap : (opts.estimated_ndv ? std::min<uint64_t>(max_g, opts.estimated_ndv) : 0ULL);
         if (nrep) d_rep_out.Allocate(cap * sizeof(uint32_t), state.device_id); else d_rep_out.Reset();
         std::vector<TenzzaColumnView> okv, oav; bool any_v = false; uint64_t max_vc = 0ULL;
-        agg_sink_detail::AllocateAggOutputCols(state.device_id, cap, vboost, mat_keys, eks, eas, ec, eot, eod, oavc, fused, fkt, fkd, okc, okv, oac, oav, any_v, max_vc);
+        agg_sink_detail::AllocateAggOutputCols(state.device_id, cap, vboost, mat_keys, eks, eas, ec, eot, eod, oavc, fused, fkt, fkd, okc, okv, oac, oav, any_v, max_vc, &min_kvc, &min_avc);
+        std::vector<uint64_t> alloc_kvc(okv.size(), 0ULL), alloc_avc(oav.size(), 0ULL);
+        for (size_t k = 0u; k < okv.size(); ++k) alloc_kvc[k] = okv[k].byte_count;
+        for (size_t a = 0u; a < oav.size(); ++a) alloc_avc[a] = oav[a].byte_count;
         fres = TenzzaAggResultDesc{}; fres.capacity_groups = cap; fres.d_rep_row_ids_out = nrep ? d_rep_out.As<uint32_t>() : nullptr;
         fres.out_key_cols = okv.empty() ? nullptr : &okv[0]; fres.out_agg_cols = oav.empty() ? nullptr : &oav[0];
         const int32_t rc = use_next ? api.agg_eval_ext(&wd, &plan, &nes[0], &fres, state.device_id)
                                     : (fused ? api.agg_eval_fused(&wd, &plan, fused, &fres, state.device_id) : api.agg_eval(&wd, &plan, &fres, state.device_id));
         if (any_v) saw_v = true;
-        if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) { agg_sink_detail::HandleAggBufferTooSmall(fres.out_num_groups, max_g, any_v, max_vc, true, cap, vboost, lbo); continue; }
+        if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
+            agg_sink_detail::HandleAggBufferTooSmall(fres.out_num_groups, max_g, any_v, max_vc, true, cap, vboost, lbo, &okv, &oav, &alloc_kvc, &alloc_avc, &min_kvc, &min_avc);
+            okc.clear(); oac.clear(); d_rep_out.Reset(); continue;
+        }
         if (rc == TENZZA_AGG_ERR_UNSUPPORTED && has_td) {
             for (size_t c = 0u; c < wtbl.columns.size(); ++c) if (ec[c] && ec[c]->IsTransientDict()) { mh[c] = MaterializeTransientDictToFlatOnGpu(*ec[c], state.device_id); ec[c] = &mh[c]; wv[c] = mh[c].MakeView(); }
             has_td = false; continue;

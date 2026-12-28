@@ -248,10 +248,18 @@ void AllocateAggOutputCols(int32_t device_id, uint64_t cap_groups, uint64_t varc
                            const std::vector<LogicalType> *fused_ktypes, const std::vector<TenzzaDType> *fused_kdtypes,
                            std::vector<DeviceColumn> &out_key_cols, std::vector<TenzzaColumnView> &out_key_views,
                            std::vector<DeviceColumn> &out_agg_cols, std::vector<TenzzaColumnView> &out_agg_views,
-                           bool &any_out_varchar_out, uint64_t &max_vcap_out);
+                           bool &any_out_varchar_out, uint64_t &max_vcap_out,
+                           const std::vector<uint64_t> *min_key_vcaps_or_null = nullptr,
+                           const std::vector<uint64_t> *min_agg_vcaps_or_null = nullptr);
 bool HandleAggBufferTooSmall(uint64_t out_num_groups, uint64_t max_possible_groups, bool any_out_varchar,
                              uint64_t max_vcap_alloc, bool throw_on_overflow, uint64_t &cap_groups,
-                             uint64_t &varchar_out_boost, bool limit_bounds_output = false);
+                             uint64_t &varchar_out_boost, bool limit_bounds_output = false,
+                             const std::vector<TenzzaColumnView> *out_key_views_or_null = nullptr,
+                             const std::vector<TenzzaColumnView> *out_agg_views_or_null = nullptr,
+                             const std::vector<uint64_t> *alloc_key_vcaps_or_null = nullptr,
+                             const std::vector<uint64_t> *alloc_agg_vcaps_or_null = nullptr,
+                             std::vector<uint64_t> *min_key_vcaps_io = nullptr,
+                             std::vector<uint64_t> *min_agg_vcaps_io = nullptr);
 void FinalizeOutColsBasic(std::vector<DeviceColumn> &cols, const std::vector<TenzzaColumnView> &views,
                           uint64_t out_n, int32_t device_id);
 

@@ -215,6 +215,7 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
         }
     }
     uint64_t vboost = 1ULL; DeviceBuffer d_rep;
+    std::vector<uint64_t> min_kvc, min_avc;
 
     for (int att = 0; att < 24; ++att) {
         plan.ndv_hint = (att > 0) ? cap : ((ndv_hint > 0ULL) ? std::min<uint64_t>(max_grps, ndv_hint) : 0ULL);
@@ -223,17 +224,21 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
         bool any_vc = false; uint64_t max_vc = 0ULL;
         std::vector<TenzzaColumnView> okv, oav;
         agg_sink_detail::AllocateAggOutputCols(state.device_id, cap, vboost, materialize_keys, key_specs, eff_aggs, eff_cols,
-            eff_types, eff_dts, batch.vcaps, nullptr, nullptr, nullptr, out_key_cols, okv, out_agg_cols, oav, any_vc, max_vc);
+            eff_types, eff_dts, batch.vcaps, nullptr, nullptr, nullptr, out_key_cols, okv, out_agg_cols, oav, any_vc, max_vc, &min_kvc, &min_avc);
+        std::vector<uint64_t> alloc_kvc(okv.size(), 0ULL), alloc_avc(oav.size(), 0ULL);
+        for (size_t k = 0u; k < okv.size(); ++k) alloc_kvc[k] = okv[k].byte_count;
+        for (size_t a = 0u; a < oav.size(); ++a) alloc_avc[a] = oav[a].byte_count;
         final_res = TenzzaAggResultDesc{}; final_res.capacity_groups = cap;
         final_res.d_rep_row_ids_out = need_rep ? d_rep.As<uint32_t>() : nullptr;
         final_res.out_key_cols = okv.empty() ? nullptr : okv.data(); final_res.out_agg_cols = oav.empty() ? nullptr : oav.data();
         const int32_t rc = eff_ext ? api.agg_eval_ext(&wdesc, &plan, eff_exts.empty() ? nullptr : eff_exts.data(), &final_res, state.device_id)
                                    : api.agg_eval(&wdesc, &plan, &final_res, state.device_id);
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
-            if (!agg_sink_detail::HandleAggBufferTooSmall(final_res.out_num_groups, max_grps, any_vc, max_vc, false, cap, vboost)) {
+            if (!agg_sink_detail::HandleAggBufferTooSmall(final_res.out_num_groups, max_grps, any_vc, max_vc, false, cap, vboost, false, &okv, &oav, &alloc_kvc, &alloc_avc, &min_kvc, &min_avc)) {
                 if (any_vc) throw NotImplementedException("Extended GPU grouped aggregation VARCHAR output exceeds 32-bit flat buffer limit");
                 ThrowOnAggStatus(rc);
             }
+            out_key_cols.clear(); out_agg_cols.clear(); d_rep.Reset();
             continue;
         }
         ThrowOnAggStatus(rc);

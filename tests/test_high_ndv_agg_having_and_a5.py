@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import duckdb
@@ -531,3 +532,123 @@ def test_all_or_nothing_varchar_dict_lift_parity_ds0_ds1(
     device = _require_gpu()
     src_db, shell_db = _materialize_tzdb(tmp_path, device)
     _run_matrix_on_gpu(src_db, shell_db, device, monkeypatch, DICT_LIFT_QUERIES)
+
+
+def test_a5_storeref_varchar_minmax_distinct_and_buffer_growth_retry_ds0_ds1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: forced A5 MIN/MAX(StoreRef VARCHAR) + COUNT(DISTINCT) must not clamp
+    StoreRef byte_count to 4096 B, double cap_groups unboundedly, stall, or OOM VRAM.
+    Covers both k=600 (> 4096 B) and genuine > 1 MiB long-string buffer-growth retry.
+    """
+    import tenzza
+
+    device = _require_gpu()
+    k600_dir = tmp_path / "k600"
+    k600_dir.mkdir(parents=True, exist_ok=True)
+    src_db, shell_db = _materialize_tzdb(k600_dir, device)
+
+    # Also build a compact .tzdb table with 2048 groups x 600 B strings (~1.23 MiB > 1 MiB
+    # initial VARCHAR output buffer) so A5 genuinely hits BUFFER_TOO_SMALL and retries cleanly.
+    long_dir = tmp_path / "long_str"
+    long_dir.mkdir(parents=True, exist_ok=True)
+    long_src = str(long_dir / "long_src.db")
+    long_shell = long_dir / "long_a5.db"
+    long_tzdb = long_shell.with_name(f"{long_shell.stem}.long_str_a5_t.tzdb")
+    with duckdb.connect(long_src, config={"threads": 1}) as cpu:
+        cpu.execute(
+            """
+            CREATE TABLE long_str_a5_t AS
+            SELECT
+                CAST(i % 2048 AS INTEGER) AS k,
+                CASE
+                    WHEN i % 101 = 0 THEN NULL
+                    ELSE 'grp_' || lpad(CAST(i % 2048 AS VARCHAR), 5, '0')
+                         || '_' || CASE WHEN (i // 2048) % 2 = 0 THEN 'a' ELSE 'z' END
+                         || '_' || repeat('x', 588)
+                END AS long_v,
+                CAST(i % 7 AS INTEGER) AS dist_v
+            FROM range(0, 4096) t(i)
+            ORDER BY i
+            """
+        )
+        cols = cpu.execute("DESCRIBE long_str_a5_t").fetchall()
+        cpu.execute("CHECKPOINT")
+    col_defs = ", ".join(
+        f'"{c[0]}" {c[1]}' + (" NOT NULL" if str(c[2]).upper() == "NO" else "")
+        for c in cols
+    )
+    with duckdb.connect(str(long_shell), config={"threads": 1}) as db:
+        db.execute(f"CREATE TABLE long_str_a5_t({col_defs})")
+        db.execute("CHECKPOINT")
+    with tenzza.connect(long_src, mode="auto", device=device, cpu_threads=1) as writer:
+        writer.execute(
+            f"COPY (SELECT * FROM long_str_a5_t) TO '{long_tzdb}' (FORMAT tenzza, RG_SIZE 1024)"
+        )
+
+    cases = [
+        (
+            "a5_k600_storeref_gt4096",
+            src_db,
+            shell_db,
+            """
+            SELECT item_sk % 600 AS k,
+                   COUNT(*) AS cnt,
+                   MIN(v_val) AS min_v,
+                   MAX(v_val) AS max_v,
+                   COUNT(DISTINCT dist_v) AS cd_v
+            FROM high_ndv_t
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        (
+            "a5_long_str_gt1mib_retry",
+            long_src,
+            long_shell,
+            """
+            SELECT k,
+                   COUNT(*) AS cnt,
+                   MIN(long_v) AS min_v,
+                   MAX(long_v) AS max_v,
+                   COUNT(DISTINCT dist_v) AS cd_v
+            FROM long_str_a5_t
+            GROUP BY k
+            ORDER BY k
+            """,
+        ),
+    ]
+
+    expected_map: dict[str, list[tuple[Any, ...]]] = {}
+    for label, sdb, _, sql in cases:
+        with duckdb.connect(sdb, read_only=True, config={"threads": 2}) as cpu:
+            expected_map[label] = cpu.execute(sql).fetchall()
+
+    monkeypatch.setenv("TENZZA_FORCE_VARIANT", "agg.a5_radix_partitioned")
+    for ds in (0, 1):
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(ds))
+        for label, _, shdb, sql in cases:
+            with tenzza.connect(
+                str(shdb),
+                device=device,
+                mode="gpu",
+                require_native=True,
+                read_only=True,
+                cpu_threads=2,
+            ) as gpu:
+                gpu.execute(f"SET tenzza_disable_specializations={ds}")
+                ev0 = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+                t0 = time.monotonic()
+                actual = gpu.execute(sql).fetchall()
+                elapsed = time.monotonic() - t0
+                ctx = f"{label}[ds={ds}]"
+                assert elapsed < 2.0, f"{ctx} stalled: elapsed={elapsed:.3f}s"
+                _assert_rows_equal(actual, expected_map[label], ctx, order_sensitive=True)
+                st = tenzza.status(gpu)
+                assert st.get("selected_engine") == "tenzza", (ctx, st)
+                assert st.get("support_code") == "SUPPORTED", (ctx, st)
+                assert st.get("cpu_fallback_executions", 0) == 0, (ctx, st)
+                assert st.get("native_physical_children", 0) == 0, (ctx, st)
+                assert st.get("physical_variant") == "agg.a5_radix_partitioned", (ctx, st)
+                ev1 = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+                assert ev1 == ev0, (ctx, ev0, ev1)

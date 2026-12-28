@@ -299,7 +299,16 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
         ScopedActivePlanGuard rp(state, nullptr);
         switch (inner ? inner->kind : ExecNodeKind::PROJECTION) {
         case ExecNodeKind::AGGREGATE:
-            if (can_t2) { try { if (ExecuteTopNOverAggregate(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
+            if (can_t2) {
+                const std::vector<std::string> prev_variants = state.stats.executed_variants;
+                const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
+                try { if (ExecuteTopNOverAggregate(state, node, out_table)) return true; }
+                catch (const FlatVarcharOverflowException &) {
+                    state.stats.executed_variants = prev_variants;
+                    state.stats.primary_variant = prev_primary;
+                    state.stats.primary_operator_family = prev_family;
+                }
+            }
             if (ExecutePartitionedChunkedTopNOverAgg(state, node, out_table) || ExecutePartitionedTopNOverDistinctAgg(state, node, out_table)) return true;
             break;
         default: break;
@@ -307,7 +316,15 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
     }
     if (!hto && allow_fused_expr && !t1) {
         ScopedActivePlanGuard rp(state, nullptr);
-        try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
+        const std::vector<std::string> prev_variants = state.stats.executed_variants;
+        const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
+        try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; }
+        catch (const FlatVarcharOverflowException &) {
+            has_fb = false;
+            state.stats.executed_variants = prev_variants;
+            state.stats.primary_variant = prev_primary;
+            state.stats.primary_operator_family = prev_family;
+        }
     }
     if (node.kind == ExecNodeKind::TOP_N && !has_fb && !node.children.empty() && node.children[0]) {
         std::vector<const ExecNode *> peeled; const ExecNode *bc = node.children[0].get();
@@ -477,7 +494,15 @@ DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
             if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out;
         } else if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant.empty()) {
             ScopedActivePlanGuard rp(state_, nullptr);
-            try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
+            const std::vector<std::string> prev_variants = state_.stats.executed_variants;
+            const std::string prev_primary = state_.stats.primary_variant, prev_family = state_.stats.primary_operator_family;
+            try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; }
+            catch (const FlatVarcharOverflowException &) {
+                has_fb = false;
+                state_.stats.executed_variants = prev_variants;
+                state_.stats.primary_variant = prev_primary;
+                state_.stats.primary_operator_family = prev_family;
+            }
         }
         break;
     case SortTopNDispatchKind::FusedExprSortTopN:
