@@ -681,8 +681,12 @@ bool TryRewriteFilterOverLeftJoin(LogicalOperator &root_plan,
         return false;
     }
 
+    // DuckDB 1.3.0's ColumnBindingResolver resolves LogicalComparisonJoin::predicate against the
+    // join's output bindings (LHS-only for JoinType::ANTI), so an ANTI join with a non-null
+    // predicate referencing RHS columns is invalid (non-equi JoinConditions in join->conditions
+    // remain valid and are preserved).
     if (!IsValidPlainComparisonJoin(*join) || join->join_type != JoinType::LEFT ||
-        JoinExprsVolatile(*join)) {
+        join->predicate != nullptr || JoinExprsVolatile(*join)) {
         return false;
     }
 

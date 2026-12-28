@@ -145,9 +145,29 @@ void RecordPrunedAllTzdbRgs(const SipProbeTzdbPlan *active_tz) {
 
 bool CanColdLoadPrunedRgs(ExecRuntimeState &state, const TzdbTableHandle &tz, const std::vector<TzdbGpuColSpec> &gspecs,
                           const std::vector<uint32_t> &rgs, uint64_t rows) {
-    if (!(rows <= 250000ULL || rgs.size() * 4u <= static_cast<size_t>(tz.rg_count()))) return false;
+    const bool selective_rg_ratio = (rgs.size() * 4u <= static_cast<size_t>(tz.rg_count()));
     const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    return (hr == std::numeric_limits<uint64_t>::max()) || (hr > 0ULL && EstimateTzdbRgsColdGpuBytes(tz, gspecs, rgs, rows) <= hr / 2ULL);
+    const bool hr_known = (hr != std::numeric_limits<uint64_t>::max());
+    const bool small_surviving = (rows <= 250000ULL) || (rows <= 2000000ULL && selective_rg_ratio);
+    bool full_table_exceeds_vram = false;
+    if (!small_surviving && selective_rg_ratio && hr_known) {
+        uint64_t full_compressed_est = 0ULL;
+        std::unordered_set<uint32_t> seen_cidxs;
+        for (size_t i = 0u; i < gspecs.size(); ++i) {
+            if (gspecs[i].is_row_id || gspecs[i].cidx >= tz.num_cols()) continue;
+            if (!seen_cidxs.insert(gspecs[i].cidx).second) continue;
+            const uint64_t col_est = EstimateTzdbFullColGpuBytesStorage(tz, gspecs[i].cidx, gspecs[i].is_varchar, false);
+            if (col_est == std::numeric_limits<uint64_t>::max() ||
+                full_compressed_est > std::numeric_limits<uint64_t>::max() - col_est) {
+                full_compressed_est = std::numeric_limits<uint64_t>::max();
+                break;
+            }
+            full_compressed_est += col_est;
+        }
+        full_table_exceeds_vram = (full_compressed_est > hr / 2ULL);
+    }
+    if (!small_surviving && !full_table_exceeds_vram) return false;
+    return !hr_known || (hr > 0ULL && EstimateTzdbRgsColdGpuBytes(tz, gspecs, rgs, rows) <= hr / 2ULL);
 }
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool ResolveResidentSipSource(ExecRuntimeState &state, const SipProbeTzdbPlan &plan, const std::vector<TzdbGpuColSpec> &gspecs,

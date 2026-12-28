@@ -648,9 +648,10 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
         out.effective_vram_budget_bytes =
             EffectiveQueryVramBudgetBytes(hw, in.live_vram_budget_bytes);
 
-        physical_selectors::RunSelector1JoinOrderAndResidualGroup(root, hw, eff_tier, out);
+        physical_selectors::RunSelector1JoinOrderAndResidualGroup(root, hw, eff_tier, out,
+                                                                  in.client_ctx);
         physical_selectors::RunSelector2JoinStrategyAndSip(root, hw, eff_tier, in.forced_variant,
-                                                           out);
+                                                           out, in.client_ctx);
         if (out.ok) {
             physical_selectors::RunSelector3AggStrategyAndAqe(in.client_ctx, in.device_id, root, hw,
                                                               eff_tier, in.forced_variant,

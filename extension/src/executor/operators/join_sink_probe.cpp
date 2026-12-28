@@ -840,6 +840,22 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         break;
     }
     RecordExecutedJoinVariant(state_, res.executed_variant); state_.RecordKernelLaunch(1ULL); const uint64_t out_n = res.out_match_count;
+    // Preserve the executed `join.*` variant on the active join profiler node so post-filter
+    // residual evaluation, presence-flag construction, or row-id remapping never clobbers it.
+    const char *const executed_join_variant_id =
+        JoinVariantToRegistryId(static_cast<TenzzaJoinVariant>(res.executed_variant));
+    struct ScopedKeepJoinProfileVariant {
+        GpuProfileCollector *profiler;
+        const char *variant_id;
+        ~ScopedKeepJoinProfileVariant() noexcept {
+            if (profiler != nullptr && variant_id != nullptr && variant_id[0] != '\0') {
+                try {
+                    profiler->RecordVariantOnActiveNode(variant_id);
+                } catch (...) {
+                }
+            }
+        }
+    } keep_join_variant{state_.profiler, executed_join_variant_id};
     if (post_filter_non_inner) {
         return FinishPostFilterNonInnerJoinOnGpu(state_, node_, join_kind, flipped_sides, lhs_table, rhs_table, extra_probe_keys,
             extra_build_keys, key_specs, opts.late_override, opts.late_mat_opt, d_probe_ids, d_build_ids, out_n);

@@ -4,6 +4,7 @@
 // Strict -std=c++11; ZERO TLS; ZERO optimizer/ includes; ZERO Try* defs (SC-19a).
 
 #include "executor/ops_join_residual_rewrite.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/join_runtime_aqe.hpp"
@@ -84,6 +85,20 @@ bool IsExtremalValueType(const LogicalType &lt) {
 bool IsOrderOrNeqComparison(ExpressionType c) {
     return c == ExpressionType::COMPARE_LESSTHAN || c == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
            c == ExpressionType::COMPARE_GREATERTHAN || c == ExpressionType::COMPARE_GREATERTHANOREQUALTO || c == ExpressionType::COMPARE_NOTEQUAL;
+}
+
+std::string CaptureLastExecutedJoinVariant(const ExecRuntimeState &state) {
+    for (size_t i = state.stats.executed_variants.size(); i > 0u; --i) {
+        const std::string &v = state.stats.executed_variants[i - 1u];
+        if (v.compare(0u, 5u, "join.") == 0) return v;
+    }
+    return std::string();
+}
+
+void RestoreJoinProfileVariantIfPresent(ExecRuntimeState &state, const std::string &join_var) {
+    if (state.profiler != nullptr && !join_var.empty()) {
+        state.profiler->RecordVariantOnActiveNode(join_var);
+    }
 }
 
 void FlattenConjunctionOrExprs(const Expression &expr, std::vector<const Expression *> &out) {
@@ -456,6 +471,7 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
     const DeviceTable &psrc = flipped ? rhs : lhs, &bsrc = flipped ? lhs : rhs; const uint64_t prows = psrc.row_count;
     if (!prows || !bsrc.row_count) return false;
     const ColumnBinding rbind(AllocateDisjointTableIndex(lhs, rhs), 0); DeviceBuffer umask; bool hum = false, mall = false;
+    std::string last_join_var;
     for (size_t b = 0u; b < branches.size(); ++b) {
         const auto &bp = branches[b]; ExecNode bn = MakeSynthJoinNode(node, flipped ? JoinType::RIGHT_SEMI : JoinType::SEMI, false);
         CopyEquiConds(bp.equi_conds, bn.join_conditions); std::vector<unique_ptr<Expression>> pt;
@@ -470,6 +486,7 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
         bn.output_bindings.push_back(rbind); bn.output_types.push_back(LogicalType::INTEGER);
         JoinExecOptions so; so.rewrite_depth = rdepth + 1;
         DeviceTable br = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, bsrc, pw, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, pw, bsrc, so);
+        last_join_var = CaptureLastExecutedJoinVariant(state);
         if (!br.row_count) continue;
         DeviceBuffer bm;
         if (!comp && br.has_filter_bitmask) bm = std::move(br.filter_bitmask);
@@ -489,10 +506,11 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
         DeviceTable out; out.row_count = prows; out.device_id = state.device_id; out.bindings = node.output_bindings;
         if (hplo) AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, (flipped ? *late_ov->d_rhs_orig_ids : *late_ov->d_lhs_orig_ids).As<int32_t>(), prows, false, state.device_id, out);
         else { AppendProjectedClonedCols(psrc, pmap, state.device_id, out); ShareFilterBitmaskMeta(psrc, out); }
+        RestoreJoinProfileVariantIfPresent(state, last_join_var);
         out_table = std::move(out); return true;
     };
-    if (mall) { if (!is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
-    if (!hum) { if (is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
+    if (mall) { RestoreJoinProfileVariantIfPresent(state, last_join_var); if (!is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
+    if (!hum) { RestoreJoinProfileVariantIfPresent(state, last_join_var); if (is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
     DeviceBuffer bmask = is_semi ? std::move(umask) : BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_NOT, umask, nullptr, prows, "JoinAlgebraicRewrite:VALIDITY_NOT");
     DeviceBuffer fmask = psrc.has_filter_bitmask ? IntersectBitmasksOnGpu(bmask, psrc.filter_bitmask, prows, state.device_id) : std::move(bmask);
     uint64_t surv = 0ULL;
@@ -501,18 +519,21 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, tmp.As<uint32_t>(), &surv, state.device_id), "JoinAlgebraicRewrite:semi_anti_count");
         state.RecordKernelLaunch(1ULL);
     }
-    if (!surv) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+    if (!surv) { RestoreJoinProfileVariantIfPresent(state, last_join_var); out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     if (hplo) {
         DeviceBuffer sids(prows * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, sids.As<uint32_t>(), &sn, state.device_id), "JoinAlgebraicRewrite:semi_anti_select");
         state.RecordKernelLaunch(1ULL);
         DeviceBuffer mp = MapCompactedJoinRowIdsOnGpu(state, flipped ? *late_ov->d_rhs_orig_ids : *late_ov->d_lhs_orig_ids, flipped ? late_ov->rhs_compacted_rows : late_ov->lhs_compacted_rows, sids.As<int32_t>(), sn, false);
         DeviceTable out; out.row_count = sn; out.device_id = state.device_id; out.bindings = node.output_bindings;
-        AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, mp.As<int32_t>(), sn, false, state.device_id, out); out_table = std::move(out); return true;
+        AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, mp.As<int32_t>(), sn, false, state.device_id, out);
+        RestoreJoinProfileVariantIfPresent(state, last_join_var);
+        out_table = std::move(out); return true;
     }
     DeviceTable out; out.row_count = prows; out.device_id = state.device_id; out.bindings = node.output_bindings;
     AppendProjectedClonedCols(psrc, pmap, state.device_id, out);
     if (surv < prows) { out.has_filter_bitmask = out.has_filter_surviving_count = true; out.filter_bitmask = std::move(fmask); out.filter_surviving_count = surv; }
+    RestoreJoinProfileVariantIfPresent(state, last_join_var);
     out_table = std::move(out); return true;
 }
 
@@ -526,14 +547,16 @@ bool ExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &
     if (!BuildDisjointBindingSets(lhs, rhs, lb, rb) || !ParseDisjunctiveEquiBranches(*node.join_predicate, lb, rb, !mk, branches, shared)) return false;
     if (sa) return EvalDisjunctiveSemiAntiOnGpu(state, node, lhs, rhs, jkind == TENZZA_JOIN_SEMI, flipped, branches, shared, late_ov, rdepth, out_table);
     if (mk) {
-        DeviceColumn acc; bool ha = false;
+        DeviceColumn acc; bool ha = false; std::string last_join_var;
         for (size_t b = 0u; b < branches.size(); ++b) {
             ExecNode bn = MakeSynthJoinNode(node, JoinType::MARK); CopyEquiConds(branches[b].equi_conds, bn.join_conditions);
             std::vector<unique_ptr<Expression>> pt; for (size_t p = 0u; p < branches[b].extra_preds.size(); ++p) pt.push_back(branches[b].extra_preds[p]->Copy());
             bn.join_predicate = BuildConjunctionFromList(pt); JoinExecOptions so; so.rewrite_depth = rdepth + 1;
             DeviceTable br = GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, lhs, rhs, so); if (br.columns.empty()) return false;
+            last_join_var = CaptureLastExecutedJoinVariant(state);
             acc = ha ? gpu_micro::EvalBinaryOp(state, acc, br.columns.back(), TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN) : std::move(br.columns.back()); ha = true;
         }
+        RestoreJoinProfileVariantIfPresent(state, last_join_var);
         DeviceTable out; out.row_count = lhs.row_count; out.device_id = state.device_id; out.bindings = node.output_bindings;
         AppendProjectedClonedCols(lhs, node.left_projection_map, state.device_id, out); ShareFilterBitmaskMeta(lhs, out);
         out.columns.push_back(std::move(acc)); out_table = std::move(out); return true;
@@ -550,6 +573,7 @@ bool ExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &
         if (!ntp[b]) return false;
     }
     std::vector<DeviceTable> parts; parts.reserve(branches.size() + 1u);
+    std::string last_join_var;
     for (size_t b = 0u; b < branches.size(); ++b) {
         ExecNode bn = MakeSynthJoinNode(node, JoinType::INNER); CopyEquiConds(branches[b].equi_conds, bn.join_conditions);
         std::vector<unique_ptr<Expression>> pt;
@@ -558,6 +582,7 @@ bool ExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &
         for (size_t prev = 0u; prev < b; ++prev) pt.push_back(ntp[prev]->Copy());
         bn.join_predicate = BuildConjunctionFromList(pt); JoinExecOptions so; so.late_override = late_ov; so.rewrite_depth = rdepth + 1;
         DeviceTable br = GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, lhs, rhs, so); EnsureCompactedOnGpu(br, state.device_id);
+        last_join_var = CaptureLastExecutedJoinVariant(state);
         if (br.row_count > 0ULL) parts.push_back(std::move(br));
     }
     if (node.join_type == JoinType::LEFT || node.join_type == JoinType::RIGHT) {
@@ -579,6 +604,7 @@ bool ExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &
             parts.push_back(std::move(pad));
         }
     }
+    RestoreJoinProfileVariantIfPresent(state, last_join_var);
     if (parts.empty()) out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
     else if (parts.size() == 1u) { parts[0].bindings = node.output_bindings; out_table = std::move(parts[0]); }
     else out_table = ConcatDeviceTablesOnGpu(state, parts, node.output_types, node.output_bindings);

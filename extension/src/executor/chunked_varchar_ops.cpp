@@ -1162,9 +1162,74 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
     DeviceTable base = ExecuteExecNode(state, *bch); EnsureHostTableUploadedToGpu(state, base);
     const uint64_t phr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool phr_known = (phr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
-    if (base.row_count <= kProactiveChunkThreshold &&
-        (!phr_known || base.row_count < 4096ULL || SaturatingMulU64(base.row_count, bpr) <= phr / 2ULL)) return false;
-    if (!plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(phr, t2_ok)) return false;
+    const bool skip_partition =
+        (base.row_count <= kProactiveChunkThreshold &&
+         (!phr_known || base.row_count < 4096ULL || SaturatingMulU64(base.row_count, bpr) <= phr / 2ULL)) ||
+        !plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(phr, t2_ok);
+    if (skip_partition) {
+        if (bch->kind == ExecNodeKind::SEQ_SCAN) return false;
+        // Reuse the already-materialized non-scan child directly instead of discarding it
+        // and forcing the caller to re-execute the child subtree.
+        if (base.row_count == 0ULL) {
+            ops_detail::RecordEmptyGroupedAggVariant(state, nullptr);
+            out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id);
+            return true;
+        }
+        DeviceTable stage;
+        bool direct_ok = false;
+        {
+            std::vector<uint8_t> used; CollectChunkUsedCols(base, bprojs, &an, used);
+            ScopedStoreRefPinGuard pin_g(base, used);
+            bool overflowed = false;
+            try {
+                DeviceTable agg_in = ShareTable(base);
+                for (size_t i = bprojs.size(); i > 0u; --i) {
+                    agg_in = ExecuteProjectionNodeWithInput(state, *bprojs[i - 1u], std::move(agg_in));
+                }
+                stage = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, an, nullptr, nullptr, &agg_in, 0);
+                direct_ok = true;
+            } catch (const FlatVarcharOverflowException &) {
+                overflowed = true;
+            }
+            if (overflowed) {
+                direct_ok = ExecuteChunkedVarcharAggregateOnBase(state, an, bprojs, base, stage);
+            }
+        }
+        if (direct_ok) {
+            base = DeviceTable();
+            if (stage.row_count == 0ULL) {
+                out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id);
+                return true;
+            }
+            EnsureHostTableUploadedToGpu(state, stage);
+            ScopedStoreRefPinGuard stage_pin(stage, nullptr);
+            for (size_t i = lprojs.size(); i > 0u; --i) {
+                stage = ExecuteProjectionNodeWithInput(state, *lprojs[i - 1u], std::move(stage));
+            }
+            if (having_filter) {
+                stage = ApplyHavingFilterChunked(state, *having_filter, std::move(stage));
+                if (stage.row_count == 0ULL) {
+                    out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id);
+                    return true;
+                }
+            }
+            for (size_t i = uprojs.size(); i > 0u; --i) {
+                stage = ExecuteProjectionNodeWithInput(state, *uprojs[i - 1u], std::move(stage));
+            }
+            if (is_topn) {
+                out_table = ExecuteSortOrTopNNodeOnTable(state, tn, std::move(stage));
+            } else {
+                EnsureCompactedOnGpu(stage, state.device_id);
+                const uint64_t eff_off = std::min<uint64_t>(off, stage.row_count);
+                const uint64_t eff_lim = std::min<uint64_t>(lim, stage.row_count - eff_off);
+                out_table = (eff_lim == 0ULL)
+                                ? gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id)
+                                : SliceTable(stage, eff_off, eff_lim, state.device_id);
+                out_table.bindings = tn.output_bindings;
+            }
+            return true;
+        }
+    }
 
     const ExecNode &in_schema = *tn.children[0];
     ExecNode ptn;

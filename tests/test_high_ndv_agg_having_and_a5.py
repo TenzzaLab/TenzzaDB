@@ -373,15 +373,21 @@ def _materialize_tzdb(tmp_path: Path, device: str, n_rows: int = 160_000) -> tup
 
     src = str(tmp_path / "high_ndv_src.db")
     shell = tmp_path / "high_ndv.db"
+    tzdb_path = shell.with_name(f"{shell.stem}.high_ndv_t.tzdb")
     with duckdb.connect(src, config={"threads": 2}) as cpu:
         cpu.execute(f"CREATE TABLE high_ndv_t AS {_seed_high_ndv_dataset_sql(n_rows)}")
+        cols = cpu.execute("DESCRIBE high_ndv_t").fetchall()
         cpu.execute("CHECKPOINT")
+    col_defs = ", ".join(
+        f'"{c[0]}" {c[1]}' + (" NOT NULL" if str(c[2]).upper() == "NO" else "")
+        for c in cols
+    )
     with duckdb.connect(str(shell), config={"threads": 2}) as db:
-        db.execute("CREATE TABLE high_ndv_t(v VARCHAR)")
+        db.execute(f"CREATE TABLE high_ndv_t({col_defs})")
         db.execute("CHECKPOINT")
     with tenzza.connect(src, mode="auto", device=device, cpu_threads=2) as writer:
         writer.execute(
-            f"COPY high_ndv_t TO '{shell.with_suffix('.tzdb')}' (FORMAT tenzza, RG_SIZE 16384)"
+            f"COPY high_ndv_t TO '{tzdb_path}' (FORMAT tenzza, RG_SIZE 16384)"
         )
     return src, shell
 

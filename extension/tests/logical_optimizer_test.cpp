@@ -1339,7 +1339,7 @@ void TestLeftJoinIsNullToAntiRule() {
         CHECK_TRUE(!rule->Apply(*con.context, plan), "LeftJoinIsNullToAnti must be idempotent");
     }
 
-    // 9b. FILTER with extra A-only conjunct + residual predicate on LEFT JOIN + non-empty
+    // 9b. FILTER with extra A-only conjunct + non-equi JoinCondition on LEFT JOIN + non-empty
     //     projection_map on FILTER: drops only b.k IS NULL, keeps A-only conjunct & projection_map.
     {
         auto scan_a = MakeBaseChunkScan(*con.context, 210u, {LogicalType::INTEGER, LogicalType::BIGINT});
@@ -1348,10 +1348,11 @@ void TestLeftJoinIsNullToAntiRule() {
                                     ColumnBinding(210u, 0u), LogicalType::INTEGER,
                                     ColumnBinding(211u, 0u), LogicalType::INTEGER,
                                     ExpressionType::COMPARE_EQUAL, 10000u);
-        ljoin->predicate = make_uniq<BoundComparisonExpression>(
-            ExpressionType::COMPARE_GREATERTHAN,
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(210u, 1u)),
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(211u, 1u)));
+        JoinCondition non_equi;
+        non_equi.left = make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(210u, 1u));
+        non_equi.right = make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(211u, 1u));
+        non_equi.comparison = ExpressionType::COMPARE_GREATERTHAN;
+        ljoin->conditions.push_back(std::move(non_equi));
 
         auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(211u, 0u), LogicalType::INTEGER));
         flt->expressions.push_back(make_uniq<BoundComparisonExpression>(
@@ -1366,12 +1367,47 @@ void TestLeftJoinIsNullToAntiRule() {
         uint32_t rewritten = 0u;
         auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
         CHECK_TRUE(rule->Apply(*con.context, plan) && rewritten == 1u,
-                   "LeftJoinIsNullToAnti must fire with residual pred, extra A conjunct, and filter projection_map");
+                   "LeftJoinIsNullToAnti must fire with non-equi JoinCondition, extra A conjunct, and filter projection_map");
         VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9b");
         CHECK_TRUE(plan->type == LogicalOperatorType::LOGICAL_FILTER &&
                        plan->expressions.size() == 1u &&
-                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI,
-                   "Remaining A-only conjunct must remain in FILTER above ANTI JOIN");
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::ANTI &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().conditions.size() == 2u,
+                   "Remaining A-only conjunct must remain in FILTER above ANTI JOIN with non-equi condition preserved");
+    }
+
+    // 9b_pred_guard. Negative test: LEFT JOIN with non-null join->predicate referencing RHS
+    //                columns must NOT be rewritten to ANTI (illegal in DuckDB ColumnBindingResolver).
+    {
+        auto scan_a = MakeBaseChunkScan(*con.context, 212u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto scan_b = MakeBaseChunkScan(*con.context, 213u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        auto ljoin = MakeSimpleJoin(JoinType::LEFT, std::move(scan_a), std::move(scan_b),
+                                    ColumnBinding(212u, 0u), LogicalType::INTEGER,
+                                    ColumnBinding(213u, 0u), LogicalType::INTEGER,
+                                    ExpressionType::COMPARE_EQUAL, 10000u);
+        ljoin->predicate = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(212u, 1u)),
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(213u, 1u)));
+
+        auto flt = make_uniq<LogicalFilter>(MakeIsNullExpr(ColumnBinding(213u, 0u), LogicalType::INTEGER));
+        flt->expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(212u, 1u)),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(10))));
+        flt->projection_map.push_back(0u);
+        flt->children.push_back(std::move(ljoin));
+        unique_ptr<LogicalOperator> plan(flt.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t rewritten = 0u;
+        auto rule = MakeLeftJoinIsNullToAntiRule(&rewritten);
+        CHECK_TRUE(!rule->Apply(*con.context, plan) && rewritten == 0u,
+                   "LeftJoinIsNullToAnti must decline when LEFT JOIN has non-null join->predicate");
+        VerifyLogicalPlanInvariants(*plan, "LeftJoinIsNullToAnti_9b_pred_guard");
+        CHECK_TRUE(plan->type == LogicalOperatorType::LOGICAL_FILTER &&
+                       plan->children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT,
+                   "Declined LEFT JOIN with predicate must remain JoinType::LEFT");
     }
 
     // 9c. FILTER with non-empty projection_map and NO remaining conjuncts composes into

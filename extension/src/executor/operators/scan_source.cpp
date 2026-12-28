@@ -1067,7 +1067,11 @@ bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool
     scan_work_started_out = false;
     const int32_t dev = static_cast<int32_t>(dev_id);
     switch (desc_.source_kind) {
-    case GpuScanSourceKind::EMPTY_RESULT: tout = MakeEmptyNodeTable(node_, dev); is_res = true; return true;
+    case GpuScanSourceKind::EMPTY_RESULT:
+        if (std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(node_.bind_data.get())) {
+            SetTzdbStorageStatsMeta(*tz);
+        }
+        tout = MakeEmptyNodeTable(node_, dev); is_res = true; return true;
     case GpuScanSourceKind::DUMMY_SCAN: {
         DeviceTable t; t.row_count = 1ULL; t.device_id = dev; t.bindings = node_.output_bindings;
         for (size_t i = 0u; i < node_.output_types.size(); ++i) {
@@ -1940,6 +1944,7 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
         return false;
     };
     auto finish_ok = [&](bool res) -> bool {
+        if (res && src.tz) SetTzdbStorageStatsMeta(*src.tz);
         if (scan_work_started_out) *scan_work_started_out = work_started;
         return res;
     };
@@ -2330,7 +2335,7 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
         return fail(sub_reason, sub_detail, work_started);
     }
     const auto &ftypes = ef_opt ? ef_opt->output_types : sn.output_types;
-    if (hsel && !surv) { out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
+    if (hsel && !surv) { if (src.tz) SetTzdbStorageStatsMeta(*src.tz); out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
     if (has_filters) {
         for (size_t i = 0u; i < fos.size(); ++i) {
             if (fos[i].is_row_id) continue;
@@ -2374,7 +2379,7 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
         else if (pcol.row_count == src.total_rows && pcol.dtype == TENZZA_DTYPE_BOOL) surv = SelectBoolPredU32OnGpu(state, pcol, src.total_rows, surv, d_surv, "StoreScanOrFilter:select_fb");
         else return fail(AqeScanDeclineReason::FailedAfterScanStarted,
                          "missing_selection_mask_after_filter", true);
-        if (!surv) { out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
+        if (!surv) { if (src.tz) SetTzdbStorageStatsMeta(*src.tz); out_table = MakeEmptyTableFromSchema(ftypes, fbinds, state.device_id); return true; }
         hsel = (surv < src.total_rows);
     }
     std::vector<DeviceColumn> oc;

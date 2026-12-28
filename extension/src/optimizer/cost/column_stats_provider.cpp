@@ -2285,6 +2285,12 @@ BoundScanStats::BoundScanStats(const ColumnStatsProvider &source, ClientContext 
     const bool identify = request == Request::Columns || request == Request::Identity;
     const FunctionData *bind = ActiveScanBindData(scan);
     tz = GetTzdbHandleFromBindData(bind);
+    const auto *ts = !tz ? dynamic_cast<const TableScanBindData *>(bind) : nullptr;
+    auto *dt = ts ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
+    if (!tz && dt && !HasUncommittedLocalStorage(ctx, *dt)) {
+        tz = ctx ? TzdbRegistry::Instance().FindForDuckTable(*ctx, *dt)
+                 : TzdbRegistry::Instance().FindForDuckTable(*dt);
+    }
     if (tz) {
         exact = true;
         rows = tz->total_rows();
@@ -2298,8 +2304,6 @@ BoundScanStats::BoundScanStats(const ColumnStatsProvider &source, ClientContext 
         }
         return;
     }
-    const auto *ts = dynamic_cast<const TableScanBindData *>(bind);
-    auto *dt = ts ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
     if (dt && !HasUncommittedLocalStorage(ctx, *dt)) {
         exact = true;
         rows = static_cast<uint64_t>(dt->GetStorage().GetTotalRows());

@@ -7,6 +7,7 @@
 #include "executor/dag_cte_cache.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/scan_source.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -66,6 +67,25 @@ inline DeviceColumn EvalFilterPredBoolOnGpu(ExecRuntimeState &state, const Devic
 
 inline bool IsNodeCteCachedTopNAgg(const ExecRuntimeState &state, const ExecNode &node) {
     return state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(node) != nullptr;
+}
+
+bool IsNonScanPipelineBreakerChild(const ExecNode *node) {
+    const ExecNode *cur = node;
+    for (size_t d = 0u; cur && d < 16u; ++d) {
+        if (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER) {
+            if (cur->children.size() != 1u || !cur->children[0]) return false;
+            cur = cur->children[0].get();
+            continue;
+        }
+        return cur->kind != ExecNodeKind::SEQ_SCAN &&
+               cur->kind != ExecNodeKind::DIRECT_STORAGE_SCAN &&
+               cur->kind != ExecNodeKind::CHUNK_GET &&
+               cur->kind != ExecNodeKind::DUMMY_SCAN &&
+               cur->kind != ExecNodeKind::EMPTY_RESULT &&
+               cur->kind != ExecNodeKind::EXPRESSION_GET &&
+               cur->kind != ExecNodeKind::DELIM_GET;
+    }
+    return false;
 }
 
 uint64_t ExtractHavingMinCountMultiProj(const ExecNode &agg_node, const std::vector<const ExecNode *> &lower_projs,
@@ -388,8 +408,36 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
     const std::vector<std::string> prev_variants = state.stats.executed_variants;
     const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
 
-    DeviceTable agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, nullptr);
-    if (agg_out.row_count == 0ULL) return return_empty();
+    const bool reuse_breaker_child =
+        !use_direct_a7_limit && agg_node->children.size() == 1u && agg_node->children[0] &&
+        IsNonScanPipelineBreakerChild(agg_node->children[0].get());
+
+    DeviceTable pre_in;
+    std::unique_ptr<ScopedStoreRefPinGuard> pre_pin;
+    DeviceTable agg_out;
+    bool a7_overflow_fallback = false;
+    if (reuse_breaker_child) {
+        try {
+            pre_in = ExecuteExecNode(state, *agg_node->children[0]);
+            EnsureHostTableUploadedToGpu(state, pre_in);
+        } catch (const FlatVarcharOverflowException &) {
+            return false;
+        }
+        if (pre_in.row_count == 0ULL) {
+            RecordEmptyGroupedAggVariant(state, &a7_opts);
+            return return_empty();
+        }
+        pre_pin.reset(new ScopedStoreRefPinGuard(pre_in, nullptr));
+        DeviceTable pre_copy = ShareTable(pre_in);
+        try {
+            agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, nullptr, &pre_copy);
+        } catch (const FlatVarcharOverflowException &) {
+            a7_overflow_fallback = true;
+        }
+    } else {
+        agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, nullptr);
+    }
+    if (!a7_overflow_fallback && agg_out.row_count == 0ULL) return return_empty();
 
     auto apply_post_agg_chain = [&](DeviceTable stage) {
         stage = ApplyProjChain(state, lower_projs, std::move(stage));
@@ -401,7 +449,8 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
         out_table = ApplyProjectionMapOrRebind(std::move(stage), topn_node.projection_map, topn_node.output_bindings, state.device_id); return true;
     }
 
-    if (agg_out.row_count >= cand_k && need_top > 0ULL && need_top < agg_out.row_count) {
+    bool need_exact_fallback = a7_overflow_fallback;
+    if (!need_exact_fallback && agg_out.row_count >= cand_k && need_top > 0ULL && need_top < agg_out.row_count) {
         const DeviceColumn &pri_col = agg_out.columns[num_keys + order_agg_idx];
         Vector v_cut(pri_col.logical_type), v_last(pri_col.logical_type);
         DownloadColumnToVector(pri_col, need_top - 1ULL, 1ULL, state.device_id, v_cut);
@@ -409,9 +458,19 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
         const Value cut_val = v_cut.GetValue(0);
         const bool plateau_excluded = (having_filter && having_min_cnt > 1ULL && !cut_val.IsNull() && cut_val.GetValue<int64_t>() < static_cast<int64_t>(having_min_cnt));
         if (!plateau_excluded && ast_analysis::ValuesOrderEqual(cut_val, v_last.GetValue(0))) {
-            state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family;
-            return false;
+            need_exact_fallback = true;
         }
+    }
+    if (need_exact_fallback) {
+        state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family;
+        if (!reuse_breaker_child) return false;
+        agg_out = ExecuteAggregateNodeImpl(state, *agg_node, nullptr, nullptr, &pre_in);
+        pre_pin.reset();
+        pre_in = DeviceTable();
+        if (agg_out.row_count == 0ULL) return return_empty();
+    } else if (reuse_breaker_child) {
+        pre_pin.reset();
+        pre_in = DeviceTable();
     }
     DeviceTable stage = apply_post_agg_chain(std::move(agg_out));
     if (stage.row_count == 0ULL) return return_empty();
