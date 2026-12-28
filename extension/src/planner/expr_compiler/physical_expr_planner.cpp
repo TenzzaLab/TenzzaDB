@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
@@ -576,6 +577,12 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         if (et == ExpressionType::OPERATOR_TRY) {
             node->kind = ExprOpDispatchKind::SqlTryOperator;
             if (op.children.size() == 1u && op.children[0]) {
+                auto text = nullable_operands::PlanIntervalParse(*op.children[0], node->interval_parse);
+                if (text) {
+                    node->nullable_retry.reset(text.release());
+                    node->children.push_back(CompileExprRecursive(*node->nullable_retry, true, depth + 1, error_out));
+                    return node;
+                }
                 auto retry = nullable_operands::PlanRetry(*op.children[0], node->nullable_first, node->nullable_cast_spec);
                 if (retry) {
                     node->nullable_input = !node->nullable_cast_spec &&

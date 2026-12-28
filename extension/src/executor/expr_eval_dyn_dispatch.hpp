@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified table-driven dynamic GPU scalar/string/temporal dispatcher,
 // active-mask & masked-try scopes, and shared filter/conjunction helpers.
@@ -94,7 +95,8 @@ bool EvalNullableTemporalOnGpu(ExecRuntimeState &, const DeviceTable &, const Bo
 bool QueryFixedSessionTz(ClientContext &, int32_t &, uint8_t &, std::string &);
 bool RunTzdbZoneEvalOnGpu(ExecRuntimeState &, const DeviceColumn &, int32_t, const std::string &, const LogicalType &, DeviceColumn &, int32_t = 0, bool = false);
 bool EvalUnicodeCase2PassMaskedOnGpu(ExecRuntimeState &, const DeviceTable &, const DeviceColumn &, bool, const LogicalType &, DeviceColumn &);
-bool EvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &, const DeviceTable &, const DeviceColumn &, const LogicalType &, bool, DeviceColumn &);
+bool EvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &, const DeviceTable &, const DeviceColumn &, const LogicalType &,
+                                   bool, DeviceColumn &, IntervalParseOp = IntervalParseOp::None);
 bool EvalExtendedCastOnGpu(ExecRuntimeState &, const DeviceTable &, const DeviceColumn &, const LogicalType &, bool, DeviceColumn &);
 bool EvalSingleStrftimeOnGpu(ExecRuntimeState &, const DeviceColumn &, const std::string &, const LogicalType &, DeviceColumn &);
 bool EvalDynamicStrftimeOnGpu(ExecRuntimeState &, const DeviceColumn &, const DeviceColumn &, const LogicalType &, DeviceColumn &);

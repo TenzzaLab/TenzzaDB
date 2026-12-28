@@ -1338,7 +1338,8 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
 // indexed-row selection. The expression bridge owns both output buffers.
 int32_t evalIntervalTryCast(const TenzzaColumnView &src, TenzzaColumnView &dst) {
     const uint64_t rows = src.row_count;
-    if (dst.dtype != TENZZA_DTYPE_I128 || dst.storage_kind != TENZZA_STORAGE_FLAT ||
+    const bool nullTest = dst.dtype == TENZZA_DTYPE_BOOL;
+    if ((!nullTest && dst.dtype != TENZZA_DTYPE_I128) || dst.storage_kind != TENZZA_STORAGE_FLAT ||
         (rows && (!dst.d_data || !dst.d_valid_bits))) return TENZZA_EXPR_ERR_INVALID_ARG;
     StrReader reader;
     bool pending = false;
@@ -1346,22 +1347,25 @@ int32_t evalIntervalTryCast(const TenzzaColumnView &src, TenzzaColumnView &dst) 
     const auto *filter = reinterpret_cast<const uint64_t *>(src._reserved_m2);
     if (!::m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     if (rows) std::memset(dst.d_valid_bits, 0, ((rows + 63u) / 64u) * sizeof(uint64_t));
-    auto *values = static_cast<TenzzaI128 *>(dst.d_data);
     dst.has_nulls = 0u;
+    dst._reserved_m2 = 0ULL;
     for (uint64_t r = 0; r < rows; ++r) {
         const uint8_t *ptr = nullptr;
         uint32_t size = 0;
-        if (bitValid(filter, r) && reader.read(r, ptr, size) &&
-            sem::ParseIntervalDuckDB(ptr, size, values[r])) {
+        uint8_t error = 0;
+        TenzzaI128 value{};
+        const bool active = bitValid(filter, r);
+        const bool parsed = active && reader.read(r, ptr, size) &&
+                            sem::ParseIntervalDuckDB(ptr, size, value, error);
+        if (error && !dst._reserved_m2) dst._reserved_m2 = static_cast<uint64_t>(error) << 8u;
+        if (nullTest) static_cast<uint8_t *>(dst.d_data)[r] = !parsed;
+        else static_cast<TenzzaI128 *>(dst.d_data)[r] = value;
+        if (nullTest ? active && !error : parsed)
             dst.d_valid_bits[r >> 6u] |= 1ULL << (r & 63u);
-        } else {
-            values[r] = {};
-            dst.has_nulls = 1u;
-        }
+        else dst.has_nulls = 1u;
     }
     dst.row_count = rows;
-    dst.byte_count = rows * sizeof(TenzzaI128);
-    dst._reserved_m2 = 0ULL;
+    dst.byte_count = rows * (nullTest ? sizeof(uint8_t) : sizeof(TenzzaI128));
     return TENZZA_EXPR_OK;
 }
 

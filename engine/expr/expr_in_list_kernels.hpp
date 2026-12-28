@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Decimal exponent and compressed date parsing changes are licensed under MITNAR-1.0.
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // GPU device helpers and kernels for extended expression operators:
 //   - Large-list `col [NOT] IN (list_col)` (fixed-width, INT128, FLAT/compressed VARCHAR)
 //   - `TRY_CAST(VARCHAR AS target)` (FLAT, VARCHAR_NATIVE_REF, VARCHAR_DICT_REF)
@@ -1081,7 +1082,7 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
                                              int32_t dec_scale, uint8_t out_dtype,
                                              uint8_t is_tstz, int32_t default_tz_off_sec,
                                              TenzzaI128 &out128, uint64_t &out64,
-                                             bool &row_unsup, bool &row_fsst_ovf) {
+                                             bool &row_unsup, bool &row_fsst_ovf, uint8_t &numeric_error) {
     out128 = TenzzaI128{0ULL, 0LL};
     out64 = 0ULL;
     row_unsup = false;
@@ -1096,9 +1097,18 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
         if (!dec_ok && target_kind == kIntervalCastKind) row_fsst_ovf = true;
         p = dec_buf;
     }
+    if (target_kind == kIntervalCastKind && !row_fsst_ovf) {
+        const bool valid = dec_ok && ParseIntervalDuckDB(p, plen, out128, numeric_error);
+        if (out_dtype == TENZZA_DTYPE_BOOL) {
+            // TRY(TRY_CAST(...) IS NULL) reports syntax failure as true
+            // and a raised numeric error as a NULL boolean.
+            out64 = valid ? 0ULL : 1ULL;
+            return numeric_error == 0u;
+        }
+        return valid;
+    }
     if (!dec_ok) return false;
     if (out_dtype == TENZZA_DTYPE_I128) {
-        if (target_kind == kIntervalCastKind) return ParseIntervalDuckDB(p, plen, out128);
         if (dec_width > 0) {
             return ParseDecimal128DuckDB(p, plen, static_cast<uint8_t>(dec_width),
                                          static_cast<uint8_t>(dec_scale), out128);
@@ -1110,6 +1120,14 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
         return ParseTimestampDuckDB(p, plen, out64, default_tz_off_sec, &row_unsup);
     }
     return EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale, out_dtype, out64);
+}
+
+// The first active failing row determines the exception. Dictionary
+// entries are evaluated out of row order, so reduce after the lookup.
+__device__ inline void RecordIntervalError(uint32_t *flags, uint64_t rows, uint64_t row, uint8_t code) {
+    if (!code) return;
+    const unsigned long long key = ((rows - 1ULL - row) << 2u) | code;
+    atomicMax(reinterpret_cast<unsigned long long *>(flags + 4u), key);
 }
 
 __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
@@ -1143,7 +1161,10 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                 const uint64_t *sym = nullptr;
                 const uint8_t *slen = nullptr;
                 const VarcharNativeRowSpan sp = ReadVarcharSrcRowDev(src, row, sym, slen);
-                if (sp.is_null != 0u) {
+                if (sp.is_null && target_kind == kIntervalCastKind && out_dtype == TENZZA_DTYPE_BOOL) {
+                    tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 1ULL);
+                    vf = 1u;
+                } else if (sp.is_null != 0u) {
                     if (out_dtype == TENZZA_DTYPE_I128) {
                         static_cast<TenzzaI128 *>(dst_data)[row] = TenzzaI128{0ULL, 0LL};
                     } else {
@@ -1155,9 +1176,11 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                     uint64_t out64 = 0ULL;
                     bool row_unsup = false;
                     bool row_fsst_ovf = false;
+                    uint8_t numeric_error = 0u;
                     const bool ok = EvalTryCastRowSpanDev(
                         sp, sym, slen, target_kind, dec_width, dec_scale, out_dtype, is_tstz,
-                        default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf);
+                        default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf, numeric_error);
+                    RecordIntervalError(d_flags, row_count, row, numeric_error);
                     if (out_dtype == TENZZA_DTYPE_I128) {
                         static_cast<TenzzaI128 *>(dst_data)[row] =
                             ok ? out128 : TenzzaI128{0ULL, 0LL};
@@ -1308,12 +1331,14 @@ __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesTryCastKernel(
         uint64_t out64 = 0ULL;
         if (sp.is_null == 0u) {
             bool row_unsup = false, row_fsst_ovf = false;
+            uint8_t numeric_error = 0u;
             const bool ok = EvalTryCastRowSpanDev(
                 sp, sym, slen, target_kind, dec_width, dec_scale, out_dtype, is_tstz,
-                default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf);
+                default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf, numeric_error);
             if (ok) {
                 state = 0x80u;
             } else {
+                state |= static_cast<uint8_t>(numeric_error << 3u);
                 if (row_fsst_ovf) state |= 4u;
                 if (row_unsup) state |= 2u;
                 if (strict_mode != 0u && !row_fsst_ovf) state |= 1u;
@@ -1410,7 +1435,8 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictTryCastKernel(
                 }
             }
             const uint8_t st = has_eid ? d_entry_state[eid] : 0u;
-            if (has_eid) local_err |= static_cast<uint32_t>(st & 0x7Fu);
+            local_err |= static_cast<uint32_t>(st & 7u);
+            RecordIntervalError(d_flags, row_count, row, static_cast<uint8_t>((st >> 3u) & 3u));
             const bool ok = has_eid && ((st & 0x80u) != 0u);
             if (out_dtype == TENZZA_DTYPE_I128) {
                 static_cast<TenzzaI128 *>(dst_data)[row] =

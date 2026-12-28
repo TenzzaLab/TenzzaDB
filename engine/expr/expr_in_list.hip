@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU Extended Expression Operators:
 //   1. `tenzza_expr_eval_in_list`: Large-list `col [NOT] IN (list_col)` with exact
 //      SQL 3-valued NULL & DuckDB 1.3.0 total-order float (NaN == NaN, -0.0 == +0.0)
@@ -863,7 +864,8 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
         if (dst_out->dtype != eff_kind) return TENZZA_EXPR_ERR_INVALID_ARG;
         break;
     case kIntervalCastKind:
-        if (dst_out->dtype != TENZZA_DTYPE_I128 || is_tstz || decimal_width || decimal_scale)
+        if ((dst_out->dtype != TENZZA_DTYPE_I128 && dst_out->dtype != TENZZA_DTYPE_BOOL) ||
+            is_tstz || decimal_width || decimal_scale)
             return TENZZA_EXPR_ERR_INVALID_ARG;
         break;
     case 14: /* Extended TRYCAST I128 (HUGEINT / DECIMAL128; avoids collision with TIMESTAMP=12) */
@@ -934,15 +936,19 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     if (!fence.Wait(stream)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(4u);
+    // [0..1] validity and parser flags, [2..3] active-row count,
+    // [4..5] reverse row index and first interval error category.
+    constexpr uint32_t flag_count = 6u;
+    uint32_t *d_flags = ba.Alloc<uint32_t>(flag_count);
     if (!d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 4u, stream))) {
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * flag_count, stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
 
     const auto *d_filter_bits = reinterpret_cast<const uint64_t *>(str_col->_reserved_m2);
     bool ran_dict = false;
-    if (dict_meta.eligible && dict_meta.total_entries > 0u) {
+    const bool interval_null_test = eff_kind == kIntervalCastKind && dst_out->dtype == TENZZA_DTYPE_BOOL;
+    if (!interval_null_test && dict_meta.eligible && dict_meta.total_entries > 0u) {
         const size_t val_sz = (dst_out->dtype == TENZZA_DTYPE_I128) ? sizeof(TenzzaI128)
                                                                     : sizeof(uint64_t);
         const uint64_t dict_bytes =
@@ -997,7 +1003,7 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
                     dst_out->d_valid_bits, d_flags);
                 if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
                 auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
-                if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u,
+                if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count,
                                            hipMemcpyDeviceToHost, stream)) ||
                     HipFail(hipStreamSynchronize(stream))) {
                     return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
@@ -1014,7 +1020,7 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
             d_filter_bits, dst_out->d_data, dst_out->d_valid_bits, d_flags);
         if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
         auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
-        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count, hipMemcpyDeviceToHost,
                                    stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
@@ -1025,7 +1031,8 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
 
     dst_out->row_count = rows;
     dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
-    dst_out->_reserved_m2 = static_cast<uint64_t>(h_flags[1]);
+    dst_out->_reserved_m2 = static_cast<uint64_t>(h_flags[1]) |
+                            (static_cast<uint64_t>(h_flags[4] & 3u) << 8u);
     if ((h_flags[1] & (2u | 4u)) != 0u || (strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }

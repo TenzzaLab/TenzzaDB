@@ -12,6 +12,9 @@ struct IntervalParser {
     const uint8_t *data;
     uint32_t size;
     uint32_t pos = 0;
+    // Ordinary syntax rejection has no error. DuckDB's TRY_CAST still
+    // throws on checked numeric conversion and accumulation failures.
+    calendar::TemporalStatus error = calendar::TemporalStatus::Ok;
     int64_t months = 0, days = 0, micros = 0;
     static constexpr int64_t million = 1000000;
 
@@ -39,12 +42,25 @@ struct IntervalParser {
         return field < 60;
     }
 
-    TENZZA_HD static bool Add(int64_t &field, int64_t delta, int64_t high = INT64_MAX) {
+    TENZZA_HD bool Fail(calendar::TemporalStatus status) {
+        error = status;
+        return false;
+    }
+
+    TENZZA_HD bool Add(int64_t &field, int64_t delta, int64_t high = INT64_MAX) {
         const int64_t low = -high - 1;
-        if (delta < low || delta > high || (delta > 0 && field > high - delta) ||
-            (delta < 0 && field < low - delta)) return false;
+        if (delta < low || delta > high) return Fail(calendar::TemporalStatus::InvalidInput);
+        if ((delta > 0 && field > high - delta) || (delta < 0 && field < low - delta))
+            return Fail(calendar::TemporalStatus::Range);
         field += delta;
         return true;
+    }
+
+    TENZZA_HD bool AddUnits(int64_t &field, int64_t value, int64_t scale, int64_t high) {
+        int64_t product;
+        if (!calendar::detail::CheckedMulI64Cal(value, scale, product))
+            return Fail(calendar::TemporalStatus::Range);
+        return Add(field, product, high);
     }
 
     TENZZA_HD bool Clock(int64_t hours, bool negative) {
@@ -76,16 +92,16 @@ struct IntervalParser {
         else if (matches("quarter") || matches("quarters")) scale = 3;
         else if (matches("month") || matches("months") || matches("mon") || matches("mons")) scale = 1;
         if (scale) {
-            if (number < INT32_MIN / scale || number > INT32_MAX / scale ||
-                !Add(months, number * scale, INT32_MAX) || !Add(months, fraction * scale / million, INT32_MAX))
+            if (!AddUnits(months, number, scale, INT32_MAX) ||
+                !Add(months, fraction * scale / million, INT32_MAX))
                 return false;
             return scale > 3 || Add(days, (fraction * scale % million) * 30 / million, INT32_MAX);
         }
         if (matches("day") || matches("days") || matches("d") || matches("dayofmonth")) scale = 1;
         else if (matches("week") || matches("weeks") || matches("w") || matches("weekofyear")) scale = 7;
         if (scale) {
-            return number >= INT32_MIN / scale && number <= INT32_MAX / scale &&
-                   Add(days, number * scale, INT32_MAX) && Add(days, fraction * scale / million, INT32_MAX) &&
+            return AddUnits(days, number, scale, INT32_MAX) &&
+                   Add(days, fraction * scale / million, INT32_MAX) &&
                    Add(micros, (fraction * scale % million) * 86400);
         }
         if (matches("hour") || matches("hours") || matches("hr") || matches("hrs") || matches("h"))
@@ -101,8 +117,8 @@ struct IntervalParser {
             const auto rounded = static_cast<uint64_t>(number) + static_cast<uint64_t>(fraction * 2 / million);
             return Add(micros, static_cast<int64_t>(rounded));
         } else return false;
-        return number >= INT64_MIN / scale && number <= INT64_MAX / scale &&
-               Add(micros, number * scale) && Add(micros, fraction * scale / million);
+        return AddUnits(micros, number, scale, INT64_MAX) &&
+               Add(micros, fraction * scale / million);
     }
 
     TENZZA_HD bool Parse() {
@@ -132,8 +148,9 @@ struct IntervalParser {
                 else number = number * 10 + digit;
             }
             if (pos == size) return found;
-            if (start == pos || overflow) return false;
+            if (start == pos) return false;
             if (data[pos] == ':') return pos - start <= 9 && Clock(number, negative);
+            if (overflow) return Fail(calendar::TemporalStatus::InvalidInput);
             const int64_t fraction = Fraction();
             Spaces();
             const uint32_t unit = pos;
@@ -144,9 +161,12 @@ struct IntervalParser {
     }
 };
 
-TENZZA_HD inline bool ParseIntervalDuckDB(const uint8_t *data, uint32_t size, TenzzaI128 &result) {
+TENZZA_HD inline bool ParseIntervalDuckDB(const uint8_t *data, uint32_t size, TenzzaI128 &result,
+                                           uint8_t &numeric_error) {
     IntervalParser parser{data, size};
-    if (!parser.Parse()) return false;
+    const bool valid = parser.Parse();
+    numeric_error = static_cast<uint8_t>(parser.error);
+    if (!valid) return false;
     tenzza::common::calendar::PackIntervalToWords(static_cast<int32_t>(parser.months),
         static_cast<int32_t>(parser.days), parser.micros, result.lo, result.hi);
     return true;

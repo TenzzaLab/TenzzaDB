@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Temporal TRY routing changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU evaluator for DuckDB 1.3.0 SQL TRY(...) (`BoundOperatorExpression::OPERATOR_TRY`).
@@ -156,6 +157,18 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
         return MakeAllNullColumnOnGpu(op.return_type, 0ULL, state.device_id);
     }
 
+    if (compiled_opt && compiled_opt->interval_parse != IntervalParseOp::None) {
+        const auto mode = compiled_opt->interval_parse;
+        auto source = EvaluateExprOnGpu(state, input, *compiled_opt->nullable_retry, site,
+                                        compiled_opt->children[0].get());
+        DeviceColumn parsed;
+        if (!dyn_dispatch::EvalCastOrTryCastVarcharOnGpu(state, input, source, op.return_type,
+                                                         true, parsed, mode))
+            throw NotImplementedException("[OWNER:EXECUTOR_EXEC] Native interval parser unavailable");
+        if (mode == IntervalParseOp::IsNotNull)
+            return expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_NOT, parsed, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+        return parsed;
+    }
     const bool nullable_input = compiled_opt && compiled_opt->nullable_input;
     const Expression &child = nullable_input ? *compiled_opt->nullable_retry : *op.children[0];
     const CompiledExprNode *child_compiled =

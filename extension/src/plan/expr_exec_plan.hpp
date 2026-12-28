@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
@@ -132,6 +133,9 @@ struct CompiledFormatPlan {
     bool always_null = false;
 };
 
+// SQL TRY may need either the parsed value or a three-valued NULL test.
+enum class IntervalParseOp : uint8_t { None, Value, IsNull, IsNotNull };
+
 // Single pre-lowered expression node with deterministic dispatch kind and metadata.
 struct CompiledExprNode {
     ExprOpDispatchKind kind;
@@ -144,6 +148,7 @@ struct CompiledExprNode {
     uint8_t interval_unit = 0u;
     bool nullable_first = false;
     bool nullable_input = false;
+    IntervalParseOp interval_parse = IntervalParseOp::None;
     uint64_t nullable_cast_spec = 0u;
     std::string canonical_name;
     LogicalType return_type;

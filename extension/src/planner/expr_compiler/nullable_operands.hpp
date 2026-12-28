@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 // Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Original cast lowering from expr_eval_try_op.hpp: Apache-2.0.
@@ -7,6 +8,7 @@
 #pragma once
 
 #include "plan/func_alias_canonical.hpp"
+#include "plan/expr_exec_plan.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_compiler/condition_policy.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -22,6 +24,32 @@ inline unique_ptr<Expression> Unary(ExpressionType op, unique_ptr<Expression> in
                                                         ? input->return_type : LogicalType::BOOLEAN);
     result->children.push_back(std::move(input));
     return result;
+}
+
+// Treat a NULL test on TRY_CAST as a parser result in its own right:
+// missing input or invalid syntax is true, numeric failure is SQL NULL.
+inline unique_ptr<Expression> PlanIntervalParse(const Expression &expr, IntervalParseOp &op) {
+    const Expression *input = &expr;
+    const auto type = expr.GetExpressionType();
+    const bool test = type == ExpressionType::OPERATOR_IS_NULL ||
+                      type == ExpressionType::OPERATOR_IS_NOT_NULL;
+    if (test) {
+        if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) return nullptr;
+        const auto &args = expr.Cast<BoundOperatorExpression>().children;
+        if (args.size() != 1u || !args[0]) return nullptr;
+        input = args[0].get();
+    }
+    if (!plan::detail::IsIntervalTextCast(*input)) return nullptr;
+    const auto &cast = input->Cast<BoundCastExpression>();
+    if (test && !cast.try_cast) return nullptr;
+    const bool isolate = cast.child->GetExpressionType() != ExpressionType::OPERATOR_TRY &&
+                         condition_policy::NeedsActiveRows(*cast.child);
+    if (test && isolate) return nullptr;
+    op = !test ? IntervalParseOp::Value :
+         type == ExpressionType::OPERATOR_IS_NULL ? IntervalParseOp::IsNull : IntervalParseOp::IsNotNull;
+    auto source = cast.child->Copy();
+    if (isolate) return Unary(ExpressionType::OPERATOR_TRY, std::move(source));
+    return source;
 }
 
 inline bool HasIntervalOperand(const Expression &expr) {
@@ -130,6 +158,17 @@ inline unique_ptr<Expression> InputNulls(const Expression &expr, vector<unique_p
         const auto &cast = expr.Cast<BoundCastExpression>();
         nullable_result = cast.try_cast && !TimestampCastMayThrow(cast.child->return_type, cast.return_type);
         nulls = InputNulls(*cast.child, guards, false, has_interval);
+        if (nulls && cast.try_cast && plan::detail::IsIntervalTextCast(cast)) {
+            auto check = expr.Copy();
+            auto &arg = check->Cast<BoundCastExpression>().child;
+            if (arg->GetExpressionType() != ExpressionType::OPERATOR_TRY &&
+                condition_policy::NeedsActiveRows(*arg)) {
+                arg = Unary(ExpressionType::OPERATOR_TRY, std::move(arg));
+            }
+            auto test = Unary(ExpressionType::OPERATOR_TRY, Unary(ExpressionType::OPERATOR_IS_NULL, std::move(check)));
+            if (!root) guards.push_back(Unary(ExpressionType::OPERATOR_IS_NOT_NULL, test->Copy()));
+            return test;
+        }
     } else if (cls == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         if (fn.function.null_handling != FunctionNullHandling::DEFAULT_NULL_HANDLING) return nullptr;

@@ -78,3 +78,69 @@ def test_native_interval_parser_in_try(tmp_path, monkeypatch, disabled):
         for expr, pattern in expected.items():
             rows = _native(gpu, f"SELECT i, {expr} FROM dates WHERE i%3<>1 ORDER BY i")
             assert rows == [(i, pattern[i%8]) for i in range(2051) if i%3 != 1], expr
+
+
+_CHECKED = """
+    CREATE TABLE intervals AS SELECT i, CASE i%10
+        WHEN 0 THEN 'invalid'
+        WHEN 1 THEN '2147483648 days'
+        WHEN 2 THEN '2147483647 days 1 day'
+        WHEN 3 THEN '9223372036854775807 hours'
+        WHEN 4 THEN NULL
+        WHEN 5 THEN '1 day 1:02:03'
+        WHEN 6 THEN '999999999999999999999999 seconds'
+        WHEN 7 THEN '9223372036854775807 microseconds 1 microsecond'
+        WHEN 8 THEN ''
+        ELSE '1.5 months' END AS s
+    FROM range(2049) t(i)
+"""
+_NULLABLE = (
+    "TRY(TRY_CAST(s AS INTERVAL))::VARCHAR",
+    "TRY(TRY_CAST(s AS INTERVAL) IS NULL)",
+    "TRY(TRY_CAST(s AS INTERVAL) IS NOT NULL)",
+    "TRY(coalesce(TRY_CAST(s AS INTERVAL), INTERVAL '3 days'))::VARCHAR",
+    "TRY(coalesce(s::INTERVAL, INTERVAL '3 days'))::VARCHAR",
+    "TRY(coalesce(day(TRY_CAST(s AS INTERVAL)), -1))",
+    "TRY(CASE WHEN i%2=0 THEN TRY_CAST(s AS INTERVAL) ELSE INTERVAL '3 hours' END)::VARCHAR",
+)
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_interval_try_cast_errors(tmp_path, monkeypatch, disabled):
+    device = os.getenv("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("Native GPU required")
+    db = str(tmp_path / "checked.db")
+    failures = [
+        ("i < 10", duckdb.InvalidInputException),
+        ("i BETWEEN 2 AND 9", duckdb.OutOfRangeException),
+        ("i%10=3", duckdb.OutOfRangeException),
+        ("i%10=6", duckdb.InvalidInputException),
+        ("i%10=7", duckdb.OutOfRangeException),
+    ]
+    checked = "SELECT TRY_CAST(s AS INTERVAL) FROM intervals WHERE "
+    filtered = "SELECT i, TRY_CAST(s AS INTERVAL)::VARCHAR FROM intervals WHERE i%10 IN (0,4,5,8,9) ORDER BY i"
+    with duckdb.connect(db, config={"threads": 2}) as cpu:
+        cpu.execute(_CHECKED)
+        expected = {expr: [
+            cpu.execute(f"SELECT {expr} FROM intervals WHERE i={i}").fetchone()[0] for i in range(10)
+        ] for expr in _NULLABLE}
+        assert expected[_NULLABLE[3]][:5] == ["3 days", None, None, None, "3 days"]
+        assert expected[_NULLABLE[4]][:5] == [None, None, None, None, "3 days"]
+        filtered_rows = cpu.execute(filtered).fetchall()
+        for pred, error in failures:
+            with pytest.raises(error):
+                cpu.execute(checked + pred).fetchall()
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
+    with tenzza.connect(db, device=device, mode="gpu", require_native=True,
+                        read_only=True, cpu_threads=2) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations={disabled}")
+        for pred, error in failures:
+            with pytest.raises(error):
+                gpu.execute(checked + pred).fetchall()
+        assert _native(gpu, filtered) == filtered_rows
+        for expr, pattern in expected.items():
+            rows = _native(gpu, f"SELECT i, {expr} FROM intervals ORDER BY i")
+            assert rows == [(i, pattern[i%10]) for i in range(2049)], expr

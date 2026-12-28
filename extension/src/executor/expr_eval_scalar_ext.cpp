@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Interval division changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
@@ -1021,7 +1022,8 @@ bool RunTzdbZoneEvalOnGpu(ExecRuntimeState &state, const DeviceColumn &src, int3
 }
 
 bool EvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &state, const DeviceTable &input, const DeviceColumn &src_col,
-                                   const LogicalType &target_type, bool try_cast, DeviceColumn &out_col) {
+                                   const LogicalType &target_type, bool try_cast, DeviceColumn &out_col,
+                                   IntervalParseOp interval_op) {
     CheckNonBinaryCollationInTypeOrThrow(src_col.logical_type); CheckNonBinaryCollationInTypeOrThrow(target_type);
     if (src_col.dtype != TENZZA_DTYPE_VARCHAR || (!try_cast && target_type.id() == LogicalTypeId::INTERVAL)) return false;
     if (target_type.id() == LogicalTypeId::VARCHAR) { out_col = ShareColumn(src_col); out_col.logical_type = target_type; return true; }
@@ -1053,6 +1055,7 @@ bool EvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &state, const DeviceTable &i
     }
     if (!matched) return false;
     if (src_col.row_count == 0ULL) { out_col = AllocateDeviceColumn(target_type, phys_dt, 0ULL, 0ULL, true, state.device_id); return true; }
+    if (interval_op != IntervalParseOp::None) kind = 24;
     if (!try_cast) kind |= 0x100;
     const DeviceColumn *eff = &src_col; DeviceColumn flat_h;
     if (src_col.IsIndexedStoreRef()) { flat_h = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id); eff = &flat_h; }
@@ -1068,6 +1071,11 @@ bool EvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &state, const DeviceTable &i
             return false;
         }
         if (rc != TENZZA_EXPR_OK) MapExprEngineStatusToDuckDBException(rc, "tenzza_expr_eval_try_cast_varchar");
+        if (kind == 24 && interval_op == IntervalParseOp::None) {
+            const auto numeric_error = (dv._reserved_m2 >> 8u) & 3ULL;
+            if (numeric_error == 3u) throw InvalidInputException("Interval field conversion out of range");
+            if (numeric_error == 2u) throw OutOfRangeException("Interval value is out of range");
+        }
         dst.row_count = dv.row_count; dst.has_nulls = (dv.has_nulls != 0u);
         state.RecordVariant(try_cast ? "expr.try_cast_varchar" : "expr.cast_varchar", "expr_try_cast_varchar");
         state.RecordKernelLaunch(1ULL); out_col = std::move(dst); return true;

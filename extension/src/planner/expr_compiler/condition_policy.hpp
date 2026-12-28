@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // Original CASE checks: Apache-2.0. Selection policy: MITNAR-1.0, TenzzaLab 2026.
 #pragma once
 
@@ -32,7 +33,7 @@ inline bool NeedsDeviceCheck(const Expression &expr) {
         if (!cast.child) return true;
         const auto &src = cast.child->return_type;
         const auto &dst = cast.return_type;
-        if (TimestampCastMayThrow(src, dst)) return true;
+        if (TryCastMayThrow(src, dst)) return true;
         if (!cast.try_cast && src != dst) {
             // A common supertype need not be either operand, notably for
             // signed and unsigned integers with the same physical width.
