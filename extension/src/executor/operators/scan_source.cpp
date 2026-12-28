@@ -543,8 +543,9 @@ private:
 };
 
 // Saturating live-VRAM bound for mask/predicate evaluation and selected output materialization
-// inside ExecuteStoreScanOrFilterCore (above N/16 emit_lazy retains zero-copy StoreRef + bitmask;
-// at or below N/16 MaterializeSelectedStoreColsOnGpu compacts at most ceil(N/16) rows).
+// inside ExecuteStoreScanOrFilterCore (above N/16 emit_lazy retains zero-copy StoreRef + bitmask,
+// synthesizing only rowid when projected; at or below N/16 MaterializeSelectedStoreColsOnGpu
+// compacts at most ceil(N/16) rows).
 uint64_t ComputeFilteredCompressedScanEvalBytes(uint64_t total_rows,
                                                 const std::vector<StoreColSpec> &out_cols,
                                                 const std::vector<StoreColSpec> &flt_cols) {
@@ -555,7 +556,12 @@ uint64_t ComputeFilteredCompressedScanEvalBytes(uint64_t total_rows,
     uint64_t eval_bytes =
         SaturatingAddU64(SaturatingAddU64(mask_bytes, bool_pred_bytes), rids_bytes);
 
-    const uint64_t compact_rows = (total_rows <= 4096ULL) ? total_rows : ((total_rows + 15ULL) / 16ULL);
+    bool any_rowid = false;
+    for (size_t i = 0u; i < out_cols.size(); ++i) {
+        if (out_cols[i].is_row_id) any_rowid = true;
+    }
+    const uint64_t compact_rows =
+        (total_rows <= 4096ULL) ? total_rows : ((total_rows + 15ULL) / 16ULL);
     const uint64_t compact_valid_bytes =
         SaturatingMulU64(BitmaskWordCount(compact_rows), sizeof(uint64_t));
     uint64_t out_bytes = 0ULL;
@@ -563,10 +569,15 @@ uint64_t ComputeFilteredCompressedScanEvalBytes(uint64_t total_rows,
         const uint64_t elem_b =
             out_cols[i].is_varchar ? 32ULL : static_cast<uint64_t>(DTypeElementBytes(out_cols[i].dtype));
         const uint64_t col_out =
-            SaturatingAddU64(SaturatingMulU64(compact_rows, elem_b), compact_valid_bytes);
+            SaturatingAddU64(SaturatingMulU64(compact_rows, elem_b),
+                             out_cols[i].is_row_id ? 0ULL : compact_valid_bytes);
         out_bytes = SaturatingAddU64(out_bytes, col_out);
     }
-    eval_bytes = SaturatingAddU64(eval_bytes, std::max<uint64_t>(mask_bytes, out_bytes));
+    const uint64_t full_rowid_synth_bytes =
+        any_rowid ? SaturatingAddU64(SaturatingMulU64(total_rows, 16ULL), total_rows) : 0ULL;
+    eval_bytes = SaturatingAddU64(
+        eval_bytes,
+        std::max<uint64_t>(mask_bytes, std::max<uint64_t>(out_bytes, full_rowid_synth_bytes)));
 
     std::unordered_set<uint32_t> seen_vflt;
     const uint64_t vflt_chunk_bytes =
@@ -2371,7 +2382,20 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
         out_table = DeviceTable(); out_table.row_count = src.total_rows; out_table.device_id = state.device_id; out_table.bindings = fbinds; out_table.columns = std::move(oc);
         AttachLazyBitmaskMeta(out_table, std::move(lb), surv, &d_surv); return true;
     };
-    if (hsel && (!arid || (av && surv > vmin)) && !pcold && surv > 0ULL && hmask && ((src.total_rows > 4096ULL && surv > src.total_rows / 16ULL) || (alvm && av && surv > vmin))) {
+    auto rowid_compact_exceeds_lazy = [&]() -> bool {
+        if (!whole_filtered_mode || !arid) return false;
+        if (av) return true;
+        const uint64_t valid_b = SaturatingMulU64(BitmaskWordCount(surv), sizeof(uint64_t));
+        uint64_t comp_b = 0ULL;
+        for (size_t i = 0u; i < fos.size(); ++i) {
+            const uint64_t elem_b = static_cast<uint64_t>(DTypeElementBytes(fos[i].dtype));
+            comp_b = SaturatingAddU64(
+                comp_b,
+                SaturatingAddU64(SaturatingMulU64(surv, elem_b), fos[i].is_row_id ? 0ULL : valid_b));
+        }
+        return comp_b > SaturatingMulU64(src.total_rows, 16ULL);
+    };
+    if (hsel && (!arid || rowid_compact_exceeds_lazy() || (av && surv > vmin)) && !pcold && surv > 0ULL && hmask && ((src.total_rows > 4096ULL && surv > src.total_rows / 16ULL) || (alvm && av && surv > vmin))) {
         return emit_lazy() ? true
                            : fail(AqeScanDeclineReason::FailedAfterScanStarted,
                                   "lazy_materialize_after_filter_failed", true);

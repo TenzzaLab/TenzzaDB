@@ -706,10 +706,12 @@ with tenzza.connect(
     gpu.execute("SET tenzza_profile = true")
     gpu.execute(f"SET tenzza_disable_specializations = {str(disabled).lower()}")
 
-    # Warm all columns used in filtered-rowid and low-NDV ROLLUP tests.
+    # Warm core columns for steps 1-4 first so total budget (~live + 160 MiB) stays below the
+    # filtered CUBE's static working-set estimate and reliably exercises streaming -> WholeFilteredCompressedScan.
     gpu.execute(
-        "SELECT sum(hash(c1)), sum(hash(c2)), sum(hash(c3)), sum(hash(k_flt)), "
-        "sum(hash(ord_col)), sum(hash(v1)), sum(hash(v2)), sum(hash(tag)) FROM t_univ"
+        "SELECT sum(hash(c1)), sum(hash(c1_null)), sum(hash(c2)), sum(hash(c3)), "
+        "sum(hash(k_flt)), sum(hash(ord_col)), sum(hash(v1)), sum(hash(v2)), "
+        "sum(hash(tag)) FROM t_univ"
     ).fetchall()
     ev0 = tenzza.storage_stats(gpu)["eviction_count"]
     live = gpu.execute(
@@ -717,15 +719,16 @@ with tenzza.connect(
     ).fetchone()[0]
     assert live > 0
 
-    # Set budget giving 160 MiB live headroom:
-    # - filtered 2M-row scan/agg working set (~200+ MiB est) > 65% budget => streaming requested,
-    #   while actual 131K-row surviving set + warm filtered eval (~13 MiB <= 80 MiB) fits with 0 evictions;
-    # - raw 2M-row low-NDV ROLLUP (eff_rows * 64 = 128 MiB > 80 MiB headroom/2) WOULD trigger A5/
-    #   PartitionedExtAgg without bounded-NDV AQE, whereas bounded NDV (<=108 groups) stays in-VRAM!
-    budget_mb = (live + (160 << 20) + (1 << 20) - 1) >> 20
+    # Set budget giving ~192 MiB raw delta (~150 MiB arbitrator live headroom -> hr/2 ~ 75 MiB):
+    # - filtered 2M-row scan/agg working set (~190+ MiB est) > 65% budget => streaming requested,
+    #   while warm filtered rowid eval (~42-51 MiB <= 75 MiB) fits with 0 evictions;
+    # - raw 2M-row low-NDV ROLLUP (eff_rows * 64 = 128 MiB > 75 MiB headroom/2) WOULD trigger A5/
+    #   PartitionedExtAgg without bounded-NDV AQE, whereas verified exact domain NDV stays in-VRAM!
+    budget_mb = (live + (192 << 20) + (1 << 20) - 1) >> 20
     os.environ["TENZZA_VRAM_BUDGET_MB"] = str(budget_mb)
 
-    # 1. Filtered scan projecting rowid (+ physical col, rowid-only, and 0 surviving rows)
+    # 1. Filtered scan projecting rowid (+ physical col, rowid-only, 0 surviving rows,
+    #    high-selectivity 15/16 emit_lazy, and 100%-selectivity full rowid synthesis)
     #    authorizes WholeFilteredCompressedScan with exact parity and 0 evictions.
     for sql, expected, expect_wfcs in cfg["filtered_rowid_cases"]:
         actual = _norm_rows(gpu.execute(sql).fetchall())
@@ -737,6 +740,17 @@ with tenzza.connect(
         assert not _has_trigger(prof, "WholeResident"), (sql, prof)
         if expect_wfcs:
             assert _has_trigger(prof, "WholeFilteredCompressedScan", "filtered_compressed_store_scan"), (sql, prof)
+
+    # 1b. High-selectivity (15/16 -> emit_lazy rowid) and 100%-selectivity (full rowid synth)
+    #     under sufficient headroom (~75 MiB hr/2 > 44.5 MiB eval_bytes) execute cleanly with 0 evictions.
+    for sql_hs, exp_hs in cfg["high_sel_rowid_cases"]:
+        actual = _norm_rows(gpu.execute(sql_hs).fetchall())
+        assert actual == exp_hs, (sql_hs, actual, exp_hs)
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], (sql_hs, st)
+        assert tenzza.storage_stats(gpu)["eviction_count"] == ev0, (sql_hs, tenzza.storage_stats(gpu))
+        assert not _has_trigger(prof, "WholeResident"), (sql_hs, prof)
 
     # 2. Filter ON rowid (WHERE rowid < ...) never triggers WholeResident or WholeFilteredCompressedScan.
     sql_rf, exp_rf = cfg["rowid_filter_case"]
@@ -755,18 +769,64 @@ with tenzza.connect(
     assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], st
     assert tenzza.storage_stats(gpu)["eviction_count"] == ev0
 
-    # 4. Plain ROLLUP over low-NDV SMALLINT keys under tight VRAM must NOT unnecessarily
-    #    trigger HashGroupedPartitioned (A5) or PartitionedExtAgg, preserving exact parity & 0 evictions.
-    sql_ru, exp_ru = cfg["low_ndv_rollup_case"]
-    assert _norm_rows(gpu.execute(sql_ru).fetchall()) == exp_ru
+    # 4. Plain ROLLUP over low-NDV SMALLINT keys (both non-null and nullable) under tight VRAM must
+    #    NOT unnecessarily trigger HashGroupedPartitioned (A5) or PartitionedExtAgg.
+    for sql_ru, exp_ru in cfg["low_ndv_rollup_cases"]:
+        assert _norm_rows(gpu.execute(sql_ru).fetchall()) == exp_ru
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], (sql_ru, st)
+        assert tenzza.storage_stats(gpu)["eviction_count"] == ev0
+        assert not _has_trigger(prof, "HashGroupedPartitioned"), (sql_ru, prof)
+        assert not _has_trigger(prof, "PartitionedExtAgg"), (sql_ru, prof)
+        agg_nodes = [n for n in prof.get("nodes", []) if n.get("op_name") == "AGGREGATE"]
+        assert agg_nodes and all(n.get("chosen_variant") != "agg.a5_radix_partitioned" for n in agg_nodes), (sql_ru, prof)
+
+    # 5. Warm payload/sparse columns under uncapped budget, then drop to tight headroom (48 MiB -> hr/2 = 24 MiB)
+    #    for P1 #2, P1 #3, and P1 #4 safety regressions:
+    os.environ.pop("TENZZA_VRAM_BUDGET_MB", None)
+    gpu.execute(
+        "SELECT sum(hash(p1)), sum(hash(p2)), sum(hash(p3)), sum(hash(p4)), "
+        "sum(hash(p_sparse)) FROM t_univ"
+    ).fetchall()
+    ev0 = tenzza.storage_stats(gpu)["eviction_count"]
+    live = gpu.execute(
+        "SELECT store_live_bytes + scratch_live_bytes FROM tenzza_memory_stats()"
+    ).fetchone()[0]
+    tight_budget_mb = (live + (72 << 20) + (1 << 20) - 1) >> 20
+    os.environ["TENZZA_VRAM_BUDGET_MB"] = str(tight_budget_mb)
+
+    # 5a (P1 #2): High-selectivity (15/16) and 100%-selectivity rowid filtered scans exceed hr/2
+    #             under tight headroom (~36 MiB < 42.75 MiB) and MUST safely decline WholeFilteredCompressedScan.
+    for sql_hs, exp_hs in cfg["high_sel_rowid_cases"]:
+        actual = _norm_rows(gpu.execute(sql_hs).fetchall())
+        assert actual == exp_hs, (sql_hs, actual, exp_hs)
+        st = tenzza.status(gpu)
+        prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], (sql_hs, st)
+        assert tenzza.storage_stats(gpu)["eviction_count"] == ev0, (sql_hs, tenzza.storage_stats(gpu))
+        assert not _has_trigger(prof, "WholeResident"), (sql_hs, prof)
+        assert not _has_trigger(prof, "WholeFilteredCompressedScan"), (sql_hs, prof)
+
+    # 5b (P1 #4): Multi-filter / expression-heavy GROUPING SETS over 2M rows under 72 MiB headroom
+    #             accounts for per-row expression/filter scratch (~52 MiB > 36 MiB) and triggers PartitionedExtAgg.
+    sql_expr_gs, exp_expr_gs = cfg["expr_scratch_gsets_case"]
+    assert _norm_rows(gpu.execute(sql_expr_gs).fetchall()) == exp_expr_gs
     st = tenzza.status(gpu)
     prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
     assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], st
-    assert tenzza.storage_stats(gpu)["eviction_count"] == ev0
-    assert not _has_trigger(prof, "HashGroupedPartitioned"), prof
-    assert not _has_trigger(prof, "PartitionedExtAgg"), prof
-    agg_nodes = [n for n in prof.get("nodes", []) if n.get("op_name") == "AGGREGATE"]
-    assert agg_nodes and all(n.get("chosen_variant") != "agg.a5_radix_partitioned" for n in agg_nodes), prof
+    assert tenzza.storage_stats(gpu)["eviction_count"] == ev0, (tenzza.storage_stats(gpu), prof)
+    assert _has_trigger(prof, "PartitionedExtAgg"), prof
+
+    # 5c (P1 #3): Sparse wide-span BIGINT key (low heuristic max_zm=50, wide TZDB min..max=49M)
+    #             must NOT let heuristic max_zm suppress PartitionedExtAgg/A5 under tight headroom.
+    sql_sp, exp_sp = cfg["unverified_sparse_gsets_case"]
+    assert _norm_rows(gpu.execute(sql_sp).fetchall()) == exp_sp
+    st = tenzza.status(gpu)
+    prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+    assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"], st
+    assert tenzza.storage_stats(gpu)["eviction_count"] == ev0, (tenzza.storage_stats(gpu), prof)
+    assert _has_trigger(prof, "PartitionedExtAgg") or _has_trigger(prof, "HashGroupedPartitioned"), prof
 """
 
 
@@ -854,6 +914,49 @@ def test_rowid_filtered_scan_late_mat_and_low_ndv_rollup_aqe(tmp_path, monkeypat
         GROUP BY ROLLUP(c1, c2, c3)
         ORDER BY gm DESC, cnt DESC, c1 ASC NULLS LAST, c2 ASC NULLS LAST, c3 ASC NULLS LAST
     """
+    q_nullable_rollup = """
+        SELECT c1_null, c2, c3, GROUPING(c1_null, c2, c3) AS gm,
+               COUNT(*) AS cnt,
+               SUM(CAST(v1 AS BIGINT)) AS s1
+        FROM t_univ
+        GROUP BY ROLLUP(c1_null, c2, c3)
+        ORDER BY gm DESC, cnt DESC, c1_null ASC NULLS LAST, c2 ASC NULLS LAST, c3 ASC NULLS LAST
+    """
+    q_high_sel_rowid = """
+        SELECT count(*), sum(rowid), sum(ord_col), sum(v1), sum(v2)
+        FROM t_univ
+        WHERE k_flt = 0
+    """
+    q_full_sel_rowid = """
+        SELECT count(*), sum(rowid), sum(ord_col), sum(v1), sum(v2)
+        FROM t_univ
+        WHERE k_flt >= 0
+    """
+    q_expr_scratch_gsets = """
+        SELECT c1, c2, c3,
+               COUNT(*) FILTER (WHERE p1 >= 0) AS f1,
+               COUNT(*) FILTER (WHERE p2 >= 0) AS f2,
+               COUNT(*) FILTER (WHERE p3 >= 0) AS f3,
+               COUNT(*) FILTER (WHERE p4 >= 0) AS f4,
+               SUM(p1) FILTER (WHERE k_flt = 0) AS f5,
+               SUM(p2) FILTER (WHERE k_flt = 1) AS f6,
+               SUM(p3) FILTER (WHERE v1 >= 0) AS f7,
+               SUM(p4) FILTER (WHERE v2 >= 0) AS f8,
+               SUM(p1) FILTER (WHERE v1 > 1) AS f9,
+               SUM(p2) FILTER (WHERE v2 > 5) AS f10,
+               SUM(p3) FILTER (WHERE c2 = 0) AS f11,
+               SUM(p4) FILTER (WHERE c3 = 1) AS f12,
+               SUM(p1) FILTER (WHERE ord_col >= 0) AS f13
+        FROM t_univ
+        GROUP BY GROUPING SETS ((c1, c2), (c2, c3))
+        ORDER BY c1 ASC NULLS LAST, c2 ASC NULLS LAST, c3 ASC NULLS LAST
+    """
+    q_unverified_sparse_gsets = """
+        SELECT p_sparse, c2, c3, COUNT(*) AS cnt, SUM(CAST(v1 AS BIGINT)) AS sv
+        FROM t_univ
+        GROUP BY GROUPING SETS ((p_sparse, c2), (c2, c3))
+        ORDER BY p_sparse ASC NULLS LAST, c2 ASC NULLS LAST, c3 ASC NULLS LAST
+    """
 
     def _norm(rs):
         return [[[type(v).__name__, str(v)] for v in r] for r in rs]
@@ -863,6 +966,7 @@ def test_rowid_filtered_scan_late_mat_and_low_ndv_rollup_aqe(tmp_path, monkeypat
             f"""
             CREATE TABLE t_univ AS SELECT
                 CAST((i % 10) - 1 AS SMALLINT) AS c1,
+                CAST(CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 10) - 1 END AS SMALLINT) AS c1_null,
                 CAST(i % 2 AS SMALLINT) AS c2,
                 CAST((i // 3) % 2 AS SMALLINT) AS c3,
                 CAST(CASE WHEN i % 16 = 0 THEN 1 ELSE 0 END AS INTEGER) AS k_flt,
@@ -873,7 +977,8 @@ def test_rowid_filtered_scan_late_mat_and_low_ndv_rollup_aqe(tmp_path, monkeypat
                 CAST(i AS BIGINT) AS p1,
                 CAST(i * 3 AS BIGINT) AS p2,
                 CAST(i * 5 AS BIGINT) AS p3,
-                CAST(i * 7 AS BIGINT) AS p4
+                CAST(i * 7 AS BIGINT) AS p4,
+                CAST((i % 50) * 1000000 AS BIGINT) AS p_sparse
             FROM range({rows}) s(i)
             """
         )
@@ -884,6 +989,11 @@ def test_rowid_filtered_scan_late_mat_and_low_ndv_rollup_aqe(tmp_path, monkeypat
         exp_rowid_filter = _norm(cpu.execute(q_rowid_filter).fetchall())
         exp_late_mat = _norm(cpu.execute(q_late_mat).fetchall())
         exp_rollup = _norm(cpu.execute(q_low_ndv_rollup).fetchall())
+        exp_null_rollup = _norm(cpu.execute(q_nullable_rollup).fetchall())
+        exp_high_sel_rowid = _norm(cpu.execute(q_high_sel_rowid).fetchall())
+        exp_full_sel_rowid = _norm(cpu.execute(q_full_sel_rowid).fetchall())
+        exp_expr_scratch_gsets = _norm(cpu.execute(q_expr_scratch_gsets).fetchall())
+        exp_unverified_sparse = _norm(cpu.execute(q_unverified_sparse_gsets).fetchall())
 
     shutil.copyfile(src_db, db_path)
     with tenzza.connect(
@@ -911,7 +1021,16 @@ def test_rowid_filtered_scan_late_mat_and_low_ndv_rollup_aqe(tmp_path, monkeypat
         ],
         "rowid_filter_case": [q_rowid_filter, exp_rowid_filter],
         "late_mat_case": [q_late_mat, exp_late_mat],
-        "low_ndv_rollup_case": [q_low_ndv_rollup, exp_rollup],
+        "low_ndv_rollup_cases": [
+            [q_low_ndv_rollup, exp_rollup],
+            [q_nullable_rollup, exp_null_rollup],
+        ],
+        "high_sel_rowid_cases": [
+            [q_high_sel_rowid, exp_high_sel_rowid],
+            [q_full_sel_rowid, exp_full_sel_rowid],
+        ],
+        "expr_scratch_gsets_case": [q_expr_scratch_gsets, exp_expr_scratch_gsets],
+        "unverified_sparse_gsets_case": [q_unverified_sparse_gsets, exp_unverified_sparse],
     }
     proc = subprocess.run(
         [sys.executable, "-c", _ROWID_FILTERED_AND_ROLLUP_AQE_WORKER, json.dumps(payload)],

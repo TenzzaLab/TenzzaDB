@@ -176,16 +176,17 @@ uint64_t ComputeKeySpecsFixedDomainCap(const DeviceTable &work_table,
         if (key_specs[k].col_idx >= work_table.columns.size()) return row_cap;
         const DeviceColumn &col = work_table.columns[key_specs[k].col_idx];
         if (col.IsNativeNested()) return row_cap;
-        uint64_t dom = 0ULL;
+        uint64_t base = 0ULL;
         switch (col.dtype) {
-        case TENZZA_DTYPE_BOOL: dom = 2ULL; break;
+        case TENZZA_DTYPE_BOOL: base = 2ULL; break;
         case TENZZA_DTYPE_I8:
-        case TENZZA_DTYPE_U8: dom = 256ULL; break;
+        case TENZZA_DTYPE_U8: base = 256ULL; break;
         case TENZZA_DTYPE_I16:
-        case TENZZA_DTYPE_U16: dom = 65536ULL; break;
+        case TENZZA_DTYPE_U16: base = 65536ULL; break;
         default: return row_cap;
         }
-        if (prod > 65536ULL / dom) return row_cap;
+        const uint64_t dom = col.has_nulls ? (base + 1ULL) : base;
+        if (prod > 65537ULL / dom) return row_cap;
         prod *= dom;
     }
     return std::min<uint64_t>(prod, row_cap);
@@ -199,14 +200,14 @@ uint64_t ComputeKeyExprsFixedDomainCap(const std::vector<const Expression *> &ke
         if (!kexprs[k]) return row_cap;
         uint64_t dom = 0ULL;
         switch (kexprs[k]->return_type.id()) {
-        case LogicalTypeId::BOOLEAN: dom = 2ULL; break;
+        case LogicalTypeId::BOOLEAN: dom = 3ULL; break;
         case LogicalTypeId::TINYINT:
-        case LogicalTypeId::UTINYINT: dom = 256ULL; break;
+        case LogicalTypeId::UTINYINT: dom = 257ULL; break;
         case LogicalTypeId::SMALLINT:
-        case LogicalTypeId::USMALLINT: dom = 65536ULL; break;
+        case LogicalTypeId::USMALLINT: dom = 65537ULL; break;
         default: return row_cap;
         }
-        if (prod > 65536ULL / dom) return row_cap;
+        if (prod > 65537ULL / dom) return row_cap;
         prod *= dom;
     }
     return std::min<uint64_t>(prod, row_cap);
@@ -215,7 +216,8 @@ uint64_t ComputeKeyExprsFixedDomainCap(const std::vector<const Expression *> &ke
 void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &work_table, const std::vector<TenzzaAggKeySpec> &key_specs,
                                   const ExtAggSpecBatch &batch, uint64_t ndv_hint, bool materialize_keys,
                                   std::vector<DeviceColumn> &out_key_cols, std::vector<DeviceColumn> &out_agg_cols,
-                                  TenzzaAggResultDesc &final_res, DeviceBuffer *reps_out = nullptr, bool shared_std_a4 = false) {
+                                  TenzzaAggResultDesc &final_res, DeviceBuffer *reps_out = nullptr, bool shared_std_a4 = false,
+                                  uint64_t exact_ndv_bound = 0ULL) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     const bool batch_ext = batch.has_ext || shared_std_a4;
     if (batch_ext && !api.HasGroupedAggExt()) throw NotImplementedException("Native GPU tenzza_agg_eval_ext symbol unavailable");
@@ -259,11 +261,12 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
             break;
         }
     }
-    const bool tiny_fixed_domain = (!any_varchar_key && dom_cap <= 65536ULL);
+    const bool tiny_fixed_domain = (!any_varchar_key && dom_cap <= 65537ULL);
     const uint64_t bounded_r = std::min<uint64_t>(eff_rows, dom_cap);
-    const uint64_t eff_g = tiny_fixed_domain
-                               ? bounded_r
-                               : ((ndv_hint > 0ULL) ? std::min<uint64_t>(ndv_hint, bounded_r) : bounded_r);
+    const uint64_t eff_g =
+        tiny_fixed_domain
+            ? bounded_r
+            : ((exact_ndv_bound > 0ULL) ? std::min<uint64_t>(exact_ndv_bound, bounded_r) : bounded_r);
     if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg()) {
         const AqeAggModeDecision aqe_dec = AqeRuntimeDriver::SelectAqeAggMode(
             eff_g, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
@@ -298,6 +301,7 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
                 if (any_vc) throw NotImplementedException("Extended GPU grouped aggregation VARCHAR output exceeds 32-bit flat buffer limit");
                 ThrowOnAggStatus(rc);
             }
+            out_key_cols.clear(); out_agg_cols.clear(); d_rep.Reset();
             if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys &&
                 state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg() &&
                 plan.variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
@@ -310,7 +314,6 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
                     plan.variant_hint = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
                 }
             }
-            out_key_cols.clear(); out_agg_cols.clear(); d_rep.Reset();
             continue;
         }
         ThrowOnAggStatus(rc);
@@ -522,12 +525,14 @@ bool ExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, Devic
     std::vector<const Expression *> fkexprs;
     fkexprs.reserve(fgrps.size());
     for (idx_t gi : fgrps) fkexprs.push_back(node.groups[gi].get());
+    uint64_t f_exact_ndv = 0ULL;
     const uint64_t f_domain_ndv = ops_detail::EstimateKeyExprsNdv(
         state, (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr,
-        fkexprs, f_eff_n, 0ULL);
+        fkexprs, f_eff_n, 0ULL, &f_exact_ndv);
     const uint64_t f_ndv_hint = (f_domain_ndv > 0ULL) ? std::min<uint64_t>(f_eff_n, f_domain_ndv) : 0ULL;
     std::vector<DeviceColumn> fk_cols, fp_cols; TenzzaAggResultDesc fres{};
-    RunExtendedAggBatchWithRetry(state, fwork, fks, fbatch, f_ndv_hint, true, fk_cols, fp_cols, fres);
+    RunExtendedAggBatchWithRetry(state, fwork, fks, fbatch, f_ndv_hint, true, fk_cols, fp_cols, fres,
+                                 nullptr, false, f_exact_ndv);
     const uint64_t frows = fres.out_num_groups;
     if (frows == 0ULL) {
         std::vector<DeviceTable> egs; std::unordered_map<idx_t, size_t> epos; std::vector<DeviceColumn> nk;
@@ -596,7 +601,8 @@ bool ExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, Devic
             std::vector<TenzzaAggKeySpec> sks;
             for (idx_t gi : act) { TenzzaAggKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(fpos[gi]); sks.push_back(ks); }
             std::vector<DeviceColumn> rp; TenzzaAggResultDesc sres{};
-            RunExtendedAggBatchWithRetry(state, ftbl, sks, rbatch, std::min<uint64_t>(frows, 65536ULL), true, sk, rp, sres);
+            RunExtendedAggBatchWithRetry(state, ftbl, sks, rbatch, std::min<uint64_t>(frows, 65536ULL), true,
+                                         sk, rp, sres, nullptr, false, frows);
             sr = sres.out_num_groups; if (sr == 0ULL) continue;
             CastKeysToExpectedOutputTypes(state, node, act, sk); sa = finalize_partials(rp);
         }
@@ -604,6 +610,118 @@ bool ExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, Devic
     }
     out_table = ConcatDeviceTablesOnGpu(state, per_set, node.output_types, node.output_bindings);
     return true;
+}
+
+uint64_t EstimateExprMaterializedRowBytes(const LogicalType &lt) {
+    TenzzaDType dt = TENZZA_DTYPE_I64;
+    if (TryMapLogicalTypeToBridgeDType(lt, dt)) {
+        return (dt == TENZZA_DTYPE_VARCHAR) ? 32ULL : static_cast<uint64_t>(DTypeElementBytes(dt));
+    }
+    return 16ULL;
+}
+
+uint64_t EstimateSingleSetPerRowScratchBytes(const ExecNode &node, const DeviceTable &input,
+                                             const std::vector<const Expression *> &kexprs,
+                                             bool wide_keys) {
+    uint64_t per_row = wide_keys ? 8ULL : 0ULL;
+    size_t slot = 0u;
+    for (size_t k = 0u; k < kexprs.size(); ++k) {
+        const Expression *ge = kexprs[k];
+        if (!ge) continue;
+        if (!fused_stage_op::ResolveBoundColSlot(input, *ge, slot)) {
+            per_row = fused_stage_op::SaturatingAddU64(per_row, EstimateExprMaterializedRowBytes(ge->return_type));
+        }
+        if (ge->return_type.id() == LogicalTypeId::INTERVAL) {
+            per_row = fused_stage_op::SaturatingAddU64(per_row, 16ULL);
+        }
+    }
+    const size_t na = node.expressions.size();
+    auto preflat = [](const DeviceColumn &c) {
+        return (c.IsIndexedStoreRef() && !c.CanUseIndexedFlexStr()) ||
+               (c.IsDirectStoreRef() && c.dtype == TENZZA_DTYPE_I128);
+    };
+    if (na >= 2u && input.row_count > 0ULL && std::any_of(input.columns.begin(), input.columns.end(), preflat)) {
+        const size_t ic = input.columns.size();
+        std::vector<uint32_t> refs(ic, 0u);
+        for (size_t a = 0u; a < na; ++a) {
+            if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
+            const auto &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
+            std::vector<uint8_t> nd(ic, 0u);
+            for (size_t ch = 0u; ch < ba.children.size(); ++ch) {
+                if (ba.children[ch]) fused_stage_op::CollectExprColRefs(input, *ba.children[ch], nd, nullptr);
+            }
+            if (ba.filter) fused_stage_op::CollectExprColRefs(input, *ba.filter, nd, nullptr);
+            for (size_t c = 0u; c < ic; ++c) refs[c] += nd[c] ? 1u : 0u;
+        }
+        for (size_t c = 0u; c < ic; ++c) {
+            if (refs[c] >= 2u && preflat(input.columns[c])) {
+                per_row = fused_stage_op::SaturatingAddU64(per_row, EstimateExprMaterializedRowBytes(input.columns[c].logical_type));
+            }
+        }
+    }
+    auto pos_dec = [](const unique_ptr<Expression> &ce) {
+        return ce && ce->return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(ce->return_type) > 0u;
+    };
+    for (size_t a = 0u; a < na; ++a) {
+        if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
+        const auto &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
+        ExecExtendedAggSpec lspec;
+        if (!ResolveExtendedAggSpecForNode(node, a, ba, lspec)) continue;
+        const TenzzaAggOpKind op = lspec.agg_op;
+        const bool is_biv = (op == TENZZA_AGG_OP_CORR || op == TENZZA_AGG_OP_COVAR_POP || op == TENZZA_AGG_OP_COVAR_SAMP);
+        const bool need_dec_f64 =
+            ((op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_FSUM || op == TENZZA_AGG_OP_FAVG ||
+              op == TENZZA_AGG_OP_VAR_SAMP || op == TENZZA_AGG_OP_VAR_POP || op == TENZZA_AGG_OP_STDDEV_SAMP ||
+              op == TENZZA_AGG_OP_STDDEV_POP ||
+              (op == TENZZA_AGG_OP_SUM_DISTINCT &&
+               (ba.return_type.id() == LogicalTypeId::DOUBLE || ba.return_type.id() == LogicalTypeId::FLOAT))) &&
+             !ba.children.empty() && pos_dec(ba.children[0])) ||
+            (is_biv && !ba.children.empty() && ba.children[0] && ba.children[0]->return_type.id() == LogicalTypeId::DECIMAL);
+        const bool need_d2ts =
+            (op == TENZZA_AGG_OP_QUANTILE_CONT && !ba.children.empty() && ba.children[0] &&
+             IsTemporalTypeCastToTsForQuantileCont(ba.children[0]->return_type.id()) &&
+             ba.return_type.id() == LogicalTypeId::TIMESTAMP);
+        const bool cast_to_ret =
+            (op == TENZZA_AGG_OP_ARG_MIN || op == TENZZA_AGG_OP_ARG_MAX ||
+             op == TENZZA_AGG_OP_ARG_MIN_NULL || op == TENZZA_AGG_OP_ARG_MAX_NULL ||
+             op == TENZZA_AGG_OP_BIT_AND || op == TENZZA_AGG_OP_BIT_OR || op == TENZZA_AGG_OP_BIT_XOR);
+        if (op != TENZZA_AGG_OP_COUNT_STAR && !ba.children.empty() && ba.children[0]) {
+            const bool peel_v = !need_dec_f64 && !need_d2ts && !cast_to_ret &&
+                                (is_biv || op == TENZZA_AGG_OP_VAR_SAMP || op == TENZZA_AGG_OP_VAR_POP ||
+                                 op == TENZZA_AGG_OP_STDDEV_SAMP || op == TENZZA_AGG_OP_STDDEV_POP ||
+                                 op == TENZZA_AGG_OP_QUANTILE_CONT || op == TENZZA_AGG_OP_QUANTILE_DISC);
+            const Expression &ev = peel_v ? PeelLosslessFloatCast(*ba.children[0]) : *ba.children[0];
+            if (!fused_stage_op::ResolveBoundColSlot(input, ev, slot)) {
+                per_row = fused_stage_op::SaturatingAddU64(per_row, EstimateExprMaterializedRowBytes(ev.return_type));
+            }
+            TenzzaDType vdt = TENZZA_DTYPE_I64, rdt = TENZZA_DTYPE_I64;
+            if (need_dec_f64 || need_d2ts) {
+                per_row = fused_stage_op::SaturatingAddU64(per_row, 8ULL);
+            } else if (cast_to_ret && TryMapLogicalTypeToBridgeDType(ev.return_type, vdt) &&
+                       TryMapLogicalTypeToBridgeDType(ba.return_type, rdt) && vdt != rdt) {
+                per_row = fused_stage_op::SaturatingAddU64(per_row, EstimateExprMaterializedRowBytes(ba.return_type));
+            }
+            if (ev.return_type.id() == LogicalTypeId::INTERVAL &&
+                (op == TENZZA_AGG_OP_COUNT_DISTINCT || op == TENZZA_AGG_OP_MIN ||
+                 op == TENZZA_AGG_OP_MAX || op == TENZZA_AGG_OP_QUANTILE_DISC)) {
+                per_row = fused_stage_op::SaturatingAddU64(per_row, 16ULL);
+            }
+        }
+        if ((is_biv || op == TENZZA_AGG_OP_ARG_MIN || op == TENZZA_AGG_OP_ARG_MAX ||
+             op == TENZZA_AGG_OP_ARG_MIN_NULL || op == TENZZA_AGG_OP_ARG_MAX_NULL) &&
+            ba.children.size() >= 2u && ba.children[1]) {
+            const bool need_ord_dec = (is_biv && ba.children[1]->return_type.id() == LogicalTypeId::DECIMAL);
+            const Expression &eo = (is_biv && !need_ord_dec) ? PeelLosslessFloatCast(*ba.children[1]) : *ba.children[1];
+            if (!fused_stage_op::ResolveBoundColSlot(input, eo, slot)) {
+                per_row = fused_stage_op::SaturatingAddU64(per_row, EstimateExprMaterializedRowBytes(eo.return_type));
+            }
+            if (need_ord_dec) per_row = fused_stage_op::SaturatingAddU64(per_row, 8ULL);
+        }
+        if (ba.filter) {
+            per_row = fused_stage_op::SaturatingAddU64(per_row, 2ULL);
+        }
+    }
+    return per_row;
 }
 
 void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
@@ -632,11 +750,12 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
     std::vector<const Expression *> active_kexprs;
     active_kexprs.reserve(nk);
     for (size_t k = 0u; k < nk; ++k) active_kexprs.push_back(node.groups[act_grps[k]].get());
+    uint64_t exact_domain_ndv = 0ULL;
     const uint64_t domain_ndv =
         (nk > 0u && measured_group_hint == 0ULL)
             ? ops_detail::EstimateKeyExprsNdv(
                   state, (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr,
-                  active_kexprs, eff_n, 0ULL)
+                  active_kexprs, eff_n, 0ULL, &exact_domain_ndv)
             : 0ULL;
 
     if (partition_depth == 0 && nk > 0u && nk <= 32u && (node.has_extended_aggs || node.has_grouping_sets) &&
@@ -656,9 +775,13 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
         if (kvalid && !node.has_extended_aggs && !any_vk && !any_va) {
             const uint64_t key_dom = ComputeKeyExprsFixedDomainCap(kexprs, eff_n);
             uint64_t eff_g = std::min<uint64_t>(eff_n, key_dom);
-            const uint64_t hint_g = (measured_group_hint > 0ULL) ? measured_group_hint : domain_ndv;
-            if (hint_g > 0ULL) eff_g = std::min<uint64_t>(eff_g, hint_g);
-            est = eff_g * 64ULL;
+            const uint64_t exact_g = (measured_group_hint > 0ULL) ? measured_group_hint : exact_domain_ndv;
+            if (exact_g > 0ULL) eff_g = std::min<uint64_t>(eff_g, exact_g);
+            const uint64_t per_row_expr_bytes =
+                EstimateSingleSetPerRowScratchBytes(node, input, kexprs, wide_keys);
+            est = fused_stage_op::SaturatingAddU64(
+                fused_stage_op::SaturatingMulU64(eff_g, 64ULL),
+                fused_stage_op::SaturatingMulU64(input.row_count, per_row_expr_bytes));
         }
         const AqeAggModeDecision part_dec =
             kvalid ? AqeRuntimeDriver::SelectAqeAggMode(
@@ -867,10 +990,15 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
         (measured_group_hint > 0ULL)
             ? std::min<uint64_t>(input.row_count, measured_group_hint)
             : ((domain_ndv > 0ULL) ? std::min<uint64_t>(input.row_count, domain_ndv) : 0ULL);
+    const uint64_t exact_ndv_bound =
+        (measured_group_hint > 0ULL)
+            ? std::min<uint64_t>(input.row_count, measured_group_hint)
+            : ((exact_domain_ndv > 0ULL) ? std::min<uint64_t>(eff_n, exact_domain_ndv) : 0ULL);
     std::vector<DeviceColumn> rk, ra; DeviceBuffer reps; uint64_t og = 0ULL;
     if (full.aggs.size() <= TENZZA_AGG_MAX_AGGS) {
         TenzzaAggResultDesc res{};
-        RunExtendedAggBatchWithRetry(state, work, kspecs, full, ndv_hint, !need_rep_keys, rk, ra, res, need_rep_keys ? &reps : nullptr, shared_a4);
+        RunExtendedAggBatchWithRetry(state, work, kspecs, full, ndv_hint, !need_rep_keys, rk, ra, res,
+                                     need_rep_keys ? &reps : nullptr, shared_a4, exact_ndv_bound);
         og = res.out_num_groups;
     } else {
         std::vector<TenzzaSortKeySpec> akeys; const TenzzaSortPlanDesc aplan = agg_sink_detail::BuildAscAlignSortPlan(kspecs.size(), akeys);
@@ -885,7 +1013,8 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
             std::vector<DeviceColumn> sk, sa; TenzzaAggResultDesc sres{};
             RunExtendedAggBatchWithRetry(state, tail_gid ? gid_work : work, tail_gid ? gid_kspecs : kspecs, full.Slice(off, end, bext),
                                          (nk == 0u) ? 0ULL : ((off == 0u) ? ndv_hint : og), (nk > 0u) && !(off > 0u && og == 1ULL),
-                                         sk, sa, sres, (need_rep_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4);
+                                         sk, sa, sres, (need_rep_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4,
+                                         (nk == 0u) ? 0ULL : ((off == 0u) ? exact_ndv_bound : og));
             if (nk == 0u) { og = sres.out_num_groups; for (auto &c : sa) ra.push_back(std::move(c)); continue; }
             if (off == 0u) {
                 og = sres.out_num_groups; if (og == 0ULL) break;

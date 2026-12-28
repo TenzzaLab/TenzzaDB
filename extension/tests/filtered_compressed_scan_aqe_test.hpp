@@ -13,8 +13,11 @@
 
 #include "executor/aqe_runtime.hpp"
 #include "plan/memory_bounded_policy.hpp"
+#include "planner/expr_ast_analysis.hpp"
 
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
@@ -716,7 +719,179 @@ void TestFilteredScanStaticPlanEligibility() {
             CHECK_TRUE(tree_est_big.estimated_vram_bytes > (8ULL << 30) &&
                            tree_est_big.prefer_morsel_pipeline,
                        "EstimateExecTreeGpuCost conservatively includes wide RHS for RowIdPointLookup build_rows>65536");
+
+            // P1 #1: SEMI (probe_side==1) & RIGHT_SEMI (probe_side==0) with build_rows > 65536
+            // must fall back to standard join build-side VRAM/cost matching ExecuteJoinOnTables.
+            {
+                shared_ptr<ExecNode> semi_rhs_scan, semi_rhs_child;
+                shared_ptr<ExecNode> semi_join =
+                    build_rowid_join_tree(100000ULL, false, semi_rhs_scan, semi_rhs_child);
+                semi_join->join_type = JoinType::SEMI;
+                semi_join->output_bindings = semi_join->children[0]->output_bindings;
+                semi_join->output_types = semi_join->children[0]->output_types;
+                PhysicalPlanSelectionReport rep_semi;
+                CHECK_TRUE(PhysicalPlanSelector::Select(*semi_join, sel_big, rep_semi) && rep_semi.ok,
+                           "RowIdPointLookup SEMI large-LHS selector succeeds");
+                CHECK_TRUE(semi_join->phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+                               semi_join->phys_plan.row_id_lookup.probe_side == 1u &&
+                               !semi_join->phys_plan.swap_join_sides &&
+                               semi_join->phys_plan.estimated_vram_bytes > (8ULL << 30) &&
+                               rep_semi.use_morsel_streaming,
+                           "SEMI RowIdPointLookup with build_rows>65536 sizes join breaker from standard RHS build side");
+                const GpuCostEstimate semi_est = EstimateExecTreeGpuCost(*semi_join, 0);
+                CHECK_TRUE(semi_est.estimated_vram_bytes > (8ULL << 30) &&
+                               semi_est.prefer_morsel_pipeline,
+                           "EstimateExecTreeGpuCost sizes SEMI build_rows>65536 from standard RHS build side");
+
+                shared_ptr<ExecNode> rsemi_probe_scan, rsemi_probe_child;
+                shared_ptr<ExecNode> rsemi_base =
+                    build_rowid_join_tree(100000ULL, false, rsemi_probe_scan, rsemi_probe_child);
+                // Swap children so LHS=100M wide SEQ_SCAN (probe_side=0), RHS=100K TOP_N (build_side=1).
+                std::swap(rsemi_base->children[0], rsemi_base->children[1]);
+                std::swap(rsemi_base->join_conditions[0].left, rsemi_base->join_conditions[0].right);
+                rsemi_base->join_type = JoinType::RIGHT_SEMI;
+                rsemi_base->output_bindings = rsemi_base->children[1]->output_bindings;
+                rsemi_base->output_types = rsemi_base->children[1]->output_types;
+                PhysicalPlanSelectionReport rep_rsemi;
+                CHECK_TRUE(PhysicalPlanSelector::Select(*rsemi_base, sel_big, rep_rsemi) && rep_rsemi.ok,
+                           "RowIdPointLookup RIGHT_SEMI large-RHS selector succeeds");
+                CHECK_TRUE(rsemi_base->phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+                               rsemi_base->phys_plan.row_id_lookup.probe_side == 0u &&
+                               rsemi_base->phys_plan.estimated_vram_bytes > (8ULL << 30) &&
+                               rep_rsemi.use_morsel_streaming,
+                           "RIGHT_SEMI RowIdPointLookup with build_rows>65536 sizes join breaker from standard LHS build side");
+                const GpuCostEstimate rsemi_est = EstimateExecTreeGpuCost(*rsemi_base, 0);
+                CHECK_TRUE(rsemi_est.estimated_vram_bytes > (8ULL << 30) &&
+                               rsemi_est.prefer_morsel_pipeline,
+                           "EstimateExecTreeGpuCost sizes RIGHT_SEMI build_rows>65536 from standard LHS build side");
+            }
+
+            // P2 #7: projected==true where underlying SEQ_SCAN is wider than PROJECTION must use
+            // max(proj_width, scan_width) for point_fetch_vram.
+            {
+                shared_ptr<ExecNode> wide_scan, narrow_proj;
+                shared_ptr<ExecNode> join_np =
+                    build_rowid_join_tree(1000ULL, true, wide_scan, narrow_proj);
+                // Narrow PROJECTION to just 2 BIGINT columns (col 0 + rowid = 16 B/row) while
+                // underlying wide_scan still reads 101 columns (>1,000 B/row).
+                const idx_t rid_pos = wide_scan->output_bindings.size() - 1u;
+                narrow_proj->output_bindings.clear();
+                narrow_proj->output_types.clear();
+                narrow_proj->expressions.clear();
+                narrow_proj->output_bindings.push_back(ColumnBinding(21, 0));
+                narrow_proj->output_types.push_back(wide_scan->output_types[0]);
+                narrow_proj->expressions.push_back(make_uniq<BoundColumnRefExpression>(
+                    wide_scan->output_types[0], wide_scan->output_bindings[0]));
+                narrow_proj->output_bindings.push_back(ColumnBinding(21, 1));
+                narrow_proj->output_types.push_back(LogicalType::BIGINT);
+                narrow_proj->expressions.push_back(make_uniq<BoundColumnRefExpression>(
+                    LogicalType::BIGINT, wide_scan->output_bindings[rid_pos]));
+                join_np->output_bindings = narrow_proj->output_bindings;
+                join_np->output_types = narrow_proj->output_types;
+                join_np->join_conditions[0].right = make_uniq<BoundColumnRefExpression>(
+                    LogicalType::BIGINT, narrow_proj->output_bindings[1]);
+                PhysicalSelectorInput sel_np;
+                sel_np.hw = hw;
+                sel_np.hw_explicit = true;
+                sel_np.live_vram_budget_bytes = 8ULL << 30;
+                sel_np.execution_tier = tiers[t];
+                PhysicalPlanSelectionReport rep_np;
+                CHECK_TRUE(PhysicalPlanSelector::Select(*join_np, sel_np, rep_np) && rep_np.ok,
+                           "RowIdPointLookup narrow-proj-over-wide-scan selector succeeds");
+                CHECK_TRUE(join_np->phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+                               join_np->phys_plan.row_id_lookup.projected &&
+                               narrow_proj->phys_plan.estimated_vram_bytes >= 1000ULL * 1000ULL &&
+                               wide_scan->phys_plan.estimated_vram_bytes >= 1000ULL * 1000ULL &&
+                               !rep_np.use_morsel_streaming,
+                           "RowIdPointLookup projected==true point_fetch_vram uses max(proj_width, scan_width)");
+            }
         }
+    }
+
+    // 1h. P1 #3: EstimateKeyExprsExactDomainUpperBoundAst strictly separates exact mathematical /
+    //     storage-metadata upper bounds from unverified heuristics and accounts for +1 NULL.
+    {
+        ExecNode scan_exact;
+        scan_exact.kind = ExecNodeKind::SEQ_SCAN;
+        scan_exact.output_bindings.push_back(ColumnBinding(30, 0));
+        scan_exact.output_bindings.push_back(ColumnBinding(30, 1));
+        scan_exact.output_bindings.push_back(ColumnBinding(30, 2));
+        scan_exact.output_types.push_back(LogicalType::INTEGER);
+        scan_exact.output_types.push_back(LogicalType::INTEGER);
+        scan_exact.output_types.push_back(LogicalType::SMALLINT);
+        scan_exact.est_stats.populated = true;
+        scan_exact.est_stats.col_stats.resize(3u);
+        // Col 0: verified exact bound (12 distinct values including NULL).
+        scan_exact.est_stats.col_stats[0].ndv_trust = DataFeatureTrust::StorageMetadataExact;
+        scan_exact.est_stats.col_stats[0].exact_ndv_upper_bound = 12ULL;
+        scan_exact.est_stats.col_stats[0].distinct_count = 10ULL;
+        // Col 1: unverified heuristic estimate only (must NEVER produce exact bound).
+        scan_exact.est_stats.col_stats[1].ndv_trust = DataFeatureTrust::UnverifiedEstimate;
+        scan_exact.est_stats.col_stats[1].exact_ndv_upper_bound = 0ULL;
+        scan_exact.est_stats.col_stats[1].distinct_count = 50ULL;
+        // Col 2: SMALLINT hard domain (65537 with NULL).
+        scan_exact.est_stats.col_stats[2].ndv_trust = DataFeatureTrust::UnverifiedEstimate;
+
+        BoundColumnRefExpression k_exact(LogicalType::INTEGER, ColumnBinding(30, 0));
+        BoundColumnRefExpression k_unverified(LogicalType::INTEGER, ColumnBinding(30, 1));
+        BoundColumnRefExpression k_smallint(LogicalType::SMALLINT, ColumnBinding(30, 2));
+        BoundColumnRefExpression k_bool(LogicalType::BOOLEAN, ColumnBinding(30, 99));
+        BoundCastExpression k_try_bool(make_uniq<BoundColumnRefExpression>(
+                                           LogicalType::BOOLEAN, ColumnBinding(30, 99)),
+                                       LogicalType::INTEGER, BoundCastInfo(nullptr), true);
+
+        const uint64_t exact_single = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, &scan_exact, {&k_exact}, 1000000ULL);
+        CHECK_TRUE(exact_single == 12ULL,
+                   "Exact domain bound uses StorageMetadataExact exact_ndv_upper_bound");
+
+        const uint64_t exact_prod = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, &scan_exact, {&k_exact, &k_bool}, 1000000ULL);
+        CHECK_TRUE(exact_prod == 36ULL,
+                   "Exact domain bound multiplies exact column bound by BOOL (+1 NULL = 3)");
+
+        const uint64_t exact_smallint = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, &scan_exact, {&k_smallint}, 1000000ULL);
+        CHECK_TRUE(exact_smallint == 65537ULL,
+                   "Exact domain bound for SMALLINT includes +1 NULL (65537)");
+
+        const uint64_t exact_try_bool = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, &scan_exact, {&k_try_bool}, 1000000ULL);
+        CHECK_TRUE(exact_try_bool == 4ULL,
+                   "Exact domain bound for TRY_CAST(BOOLEAN AS INTEGER) accounts for TRY_CAST NULL");
+
+        const uint64_t exact_mixed = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, &scan_exact, {&k_exact, &k_unverified}, 1000000ULL);
+        CHECK_TRUE(exact_mixed == 0ULL,
+                   "Exact domain bound returns 0 when any key lacks a verified exact bound");
+
+        // Temporal EXTRACT(HOUR FROM TIMESTAMP) -> 26ULL; EXTRACT(HOUR FROM INTERVAL) -> 0ULL.
+        CHECK_TRUE(!con.Query("CREATE TABLE t_ts_ndv (ts TIMESTAMP, iv INTERVAL)")->HasError(),
+                   "create temporal ndv table");
+        shared_ptr<ExecNode> ts_root, iv_root;
+        PhysicalPlanSelectionReport ts_rep, iv_rep;
+        CHECK_TRUE(lower_and_select(
+                       "SELECT EXTRACT(HOUR FROM ts) AS h, COUNT(*) FROM t_ts_ndv GROUP BY 1",
+                       ExecutionTier::Tier2Spec, ts_root, ts_rep),
+                   "lower EXTRACT(HOUR FROM TIMESTAMP)");
+        CHECK_TRUE(lower_and_select(
+                       "SELECT EXTRACT(HOUR FROM iv) AS h, COUNT(*) FROM t_ts_ndv GROUP BY 1",
+                       ExecutionTier::Tier2Spec, iv_root, iv_rep),
+                   "lower EXTRACT(HOUR FROM INTERVAL)");
+        std::vector<const ExecNode *> ts_aggs, iv_aggs;
+        CollectExecNodesByKind(ts_root.get(), ExecNodeKind::AGGREGATE, ts_aggs);
+        CollectExecNodesByKind(iv_root.get(), ExecNodeKind::AGGREGATE, iv_aggs);
+        CHECK_TRUE(ts_aggs.size() == 1u && ts_aggs[0]->groups.size() == 1u &&
+                       iv_aggs.size() == 1u && iv_aggs[0]->groups.size() == 1u,
+                   "temporal extract queries have single-key AGGREGATE");
+        con.BeginTransaction();
+        const uint64_t ts_hr_ub = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, ts_aggs[0]->children[0].get(), {ts_aggs[0]->groups[0].get()}, 1000000ULL);
+        const uint64_t iv_hr_ub = ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+            *con.context, iv_aggs[0]->children[0].get(), {iv_aggs[0]->groups[0].get()}, 1000000ULL);
+        con.Commit();
+        CHECK_TRUE(ts_hr_ub == 26ULL && iv_hr_ub == 0ULL,
+                   "EXTRACT(HOUR FROM TIMESTAMP) has exact bound 26 while INTERVAL has no static bound");
     }
 
     std::cout << "[PASS] Filtered compressed scan static plan eligibility unit tests" << std::endl;

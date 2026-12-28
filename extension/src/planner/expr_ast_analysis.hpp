@@ -182,7 +182,11 @@ bool AnalyzeDictLiftProjPlanAst(const ExecNode &agg_node, bool has_sec_tb, uint8
 bool IsAllCountStarAggNode(const ExecNode &node, bool require_single_expr);
 uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_node,
                                 const std::vector<const Expression *> &key_exprs,
-                                uint64_t input_row_count, uint64_t opt_card_hint);
+                                uint64_t input_row_count, uint64_t opt_card_hint,
+                                uint64_t *exact_upper_bound_out = nullptr);
+uint64_t EstimateKeyExprsExactDomainUpperBoundAst(ClientContext &client, const ExecNode *child_node,
+                                                  const std::vector<const Expression *> &key_exprs,
+                                                  uint64_t input_row_count);
 
 // --- 4. TopN-Agg, Star-Join/Agg Shape & DAG Superset Synthesis ---
 struct SingletonSecOrderTarget {

@@ -460,7 +460,11 @@ bool RewriteExprForHostBatchSchema(unique_ptr<Expression> &expr_ptr,
 
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
-                             uint64_t input_row_count, uint64_t opt_card_hint);
+                             uint64_t input_row_count, uint64_t opt_card_hint,
+                             uint64_t *exact_upper_bound_out = nullptr);
+uint64_t EstimateKeyExprsExactDomainUpperBound(ExecRuntimeState &state, const ExecNode *child_node,
+                                               const std::vector<const Expression *> &key_exprs,
+                                               uint64_t input_row_count);
 
 void RecordEmptyGroupedAggVariant(ExecRuntimeState &state, const GroupedAggExecOptions *override_opts);
 bool LiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, uint32_t max_card, DeviceColumn &td_out);

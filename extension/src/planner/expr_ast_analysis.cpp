@@ -349,19 +349,39 @@ bool ValidatePeelNodeExprs(const ExecNode &n) {
     }
     return true;
 }
+bool IsBoundedCalendarClockTypeAst(const LogicalType &lt) {
+    switch (lt.id()) {
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return true;
+    default:
+        return false;
+    }
+}
 uint64_t TemporalExtractUpper(const std::string &u) {
     if (u == "dow" || u == "dayofweek" || u == "isodow") return 8ULL;
     if (u == "quarter" || u == "quarters") return 5ULL;
     if (u == "month" || u == "mon" || u == "months" || u == "mons") return 13ULL;
-    if (u == "hour" || u == "hr" || u == "hours" || u == "hrs") return 25ULL;
+    if (u == "hour" || u == "hr" || u == "hours" || u == "hrs") return 26ULL;
     if (u == "day" || u == "dayofmonth" || u == "days") return 32ULL;
-    if (u == "week" || u == "weeks") return 55ULL;
+    if (u == "week" || u == "weeks" || u == "wk" || u == "weekofyear") return 55ULL;
     if (u == "minute" || u == "min" || u == "minutes" || u == "mins" || u == "second" || u == "sec" || u == "seconds" || u == "secs") return 61ULL;
     return (u == "doy" || u == "dayofyear") ? 367ULL : 0ULL;
 }
 uint64_t InferStaticExprNdvUpper(const Expression *e) {
     uint64_t best = 0ULL;
-    auto upd = [&](uint64_t u) { if (u > 0ULL && (best == 0ULL || u < best)) best = u; };
+    bool saw_try_cast = false;
+    auto upd = [&](uint64_t u) {
+        if (u == 0ULL) return;
+        const uint64_t eff = (saw_try_cast && u < std::numeric_limits<uint64_t>::max()) ? (u + 1ULL) : u;
+        if (best == 0ULL || eff < best) best = eff;
+    };
     for (int d = 0; d < 8 && e; ++d) {
         const LogicalTypeId id = e->return_type.id();
         if (id == LogicalTypeId::BOOLEAN) upd(3ULL);
@@ -369,13 +389,22 @@ uint64_t InferStaticExprNdvUpper(const Expression *e) {
         else if (id == LogicalTypeId::SMALLINT || id == LogicalTypeId::USMALLINT) upd(65537ULL);
         const ExpressionClass ec = e->GetExpressionClass();
         if (ec == ExpressionClass::BOUND_CONSTANT) { upd(1ULL); break; }
-        if (ec == ExpressionClass::BOUND_CAST) { e = e->Cast<BoundCastExpression>().child.get(); continue; }
+        if (ec == ExpressionClass::BOUND_CAST) {
+            const auto &bc = e->Cast<BoundCastExpression>();
+            if (bc.try_cast) saw_try_cast = true;
+            e = bc.child.get();
+            continue;
+        }
         if (ec == ExpressionClass::BOUND_FUNCTION) {
             const auto &fn = e->Cast<BoundFunctionExpression>(); const std::string c = CanonicalFuncName(fn);
             if (c == "__internal_compress_integral_utinyint") upd(257ULL);
             else if (c == "__internal_compress_integral_usmallint") upd(65537ULL);
-            else if (fn.children.size() == 1u && fn.children[0]) upd(TemporalExtractUpper(c));
-            else if ((c == "date_part" || c == "extract") && fn.children.size() == 2u && fn.children[0] && fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            else if (c != "date_part" && c != "extract" && fn.children.size() == 1u && fn.children[0] &&
+                     IsBoundedCalendarClockTypeAst(fn.children[0]->return_type)) {
+                upd(TemporalExtractUpper(c));
+            } else if ((c == "date_part" || c == "extract") && fn.children.size() == 2u && fn.children[0] &&
+                       fn.children[1] && IsBoundedCalendarClockTypeAst(fn.children[1]->return_type) &&
+                       fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
                 const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
                 if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) upd(TemporalExtractUpper(StringUtil::Lower(StringValue::Get(uv))));
             }
@@ -1414,8 +1443,11 @@ bool IsAllCountStarAggNode(const ExecNode &node, bool require_single_expr) {
     }
     return true;
 }
-uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_node, const std::vector<const Expression *> &key_exprs, uint64_t input_row_count, uint64_t opt_card_hint) {
-    if (key_exprs.empty() || input_row_count == 0ULL) return 1ULL;
+uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_node, const std::vector<const Expression *> &key_exprs, uint64_t input_row_count, uint64_t opt_card_hint, uint64_t *exact_upper_bound_out) {
+    if (key_exprs.empty() || input_row_count == 0ULL) {
+        if (exact_upper_bound_out != nullptr) *exact_upper_bound_out = (input_row_count == 0ULL) ? 0ULL : 1ULL;
+        return 1ULL;
+    }
     uint64_t est = (opt_card_hint > 0ULL) ? std::min<uint64_t>(input_row_count, opt_card_hint) : 0ULL;
     const ExecNode *cur = child_node; bool has_filter = false; std::vector<const ExecNode *> proj_chain;
     while (cur && (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER)) {
@@ -1472,8 +1504,10 @@ uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_nod
             if (cidx < tz->num_cols()) {
                 uint64_t max_rg = 0ULL, sum_rg = 0ULL; bool all_mm = true; int64_t gmin = std::numeric_limits<int64_t>::max(), gmax = std::numeric_limits<int64_t>::min();
                 for (uint32_t rg = 0u; rg < tz->rg_count(); ++rg) {
-                    const auto &zm = tz->chunk(cidx, rg).zone_map; max_rg = std::max(max_rg, zm.distinct_count);
+                    const auto &cd = tz->chunk(cidx, rg);
+                    const auto &zm = cd.zone_map; max_rg = std::max(max_rg, zm.distinct_count);
                     sum_rg = (sum_rg <= input_row_count - zm.distinct_count) ? (sum_rg + zm.distinct_count) : input_row_count;
+                    if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL) continue;
                     if (zm.has_min_max != 0u && zm.is_floating == 0u && zm.is_unsigned == 0u) { gmin = std::min(gmin, zm.min_i64); gmax = std::max(gmax, zm.max_i64); } else all_mm = false;
                 }
                 if (max_rg > 0ULL) {
@@ -1482,7 +1516,19 @@ uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_nod
                     else if (sum_rg > max_rg * 8ULL && est > max_rg) ze = std::max<uint64_t>(est, max_rg * 2ULL);
                     zm_k = std::min<uint64_t>(input_row_count, ze);
                 }
-                if (all_mm && gmin <= gmax) { const uint64_t sp = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin); if (tdiv > 0ULL) upd_u((sp / tdiv) + 3ULL); else if (sp < std::numeric_limits<uint64_t>::max() - 2ULL) upd_u(sp + 2ULL); }
+                if (all_mm) {
+                    if (gmin <= gmax) {
+                        const uint64_t sp = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin);
+                        if (tdiv > 0ULL) {
+                            const uint64_t q = sp / tdiv;
+                            if (q <= std::numeric_limits<uint64_t>::max() - 3ULL) upd_u(q + 3ULL);
+                        } else if (sp <= std::numeric_limits<uint64_t>::max() - 2ULL) {
+                            upd_u(sp + 2ULL);
+                        }
+                    } else {
+                        upd_u(1ULL);
+                    }
+                }
             }
         } else if (cur && (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) &&
                    cur->est_stats.populated && ke && IsBareColOrBoundRef(*ke)) {
@@ -1507,9 +1553,20 @@ uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_nod
         max_zm = std::max(max_zm, zm_k);
         if (up_k == 0ULL) all_up = false; else if (!up_ovf) { if (prod_up > std::numeric_limits<uint64_t>::max() / up_k) up_ovf = true; else prod_up *= up_k; }
     }
+    const uint64_t exact_ub =
+        (all_up && !up_ovf && prod_up > 0ULL) ? std::min<uint64_t>(input_row_count, prod_up) : 0ULL;
+    if (exact_upper_bound_out != nullptr) *exact_upper_bound_out = exact_ub;
     if (max_zm > 0ULL) est = std::max<uint64_t>(est, std::min<uint64_t>(input_row_count, max_zm));
-    if (all_up && !up_ovf && prod_up > 0ULL && (est == 0ULL || prod_up < est)) est = std::min<uint64_t>(input_row_count, prod_up);
+    if (exact_ub > 0ULL && (est == 0ULL || exact_ub < est)) est = exact_ub;
     return est;
+}
+
+uint64_t EstimateKeyExprsExactDomainUpperBoundAst(ClientContext &client, const ExecNode *child_node,
+                                                  const std::vector<const Expression *> &key_exprs,
+                                                  uint64_t input_row_count) {
+    uint64_t exact_ub = 0ULL;
+    (void)EstimateKeyExprsNdvAst(client, child_node, key_exprs, input_row_count, 0ULL, &exact_ub);
+    return exact_ub;
 }
 
 // --- 4. TopN-Agg, Star-Join/Agg Shape & DAG Superset Synthesis ---

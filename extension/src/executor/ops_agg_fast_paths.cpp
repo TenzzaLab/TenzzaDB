@@ -299,9 +299,18 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
 
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
-                             uint64_t input_row_count, uint64_t opt_card_hint) {
+                             uint64_t input_row_count, uint64_t opt_card_hint,
+                             uint64_t *exact_upper_bound_out) {
     return ast_analysis::EstimateKeyExprsNdvAst(state.exec_ctx.client, child_node, key_exprs,
-                                                input_row_count, opt_card_hint);
+                                                input_row_count, opt_card_hint,
+                                                exact_upper_bound_out);
+}
+
+uint64_t EstimateKeyExprsExactDomainUpperBound(ExecRuntimeState &state, const ExecNode *child_node,
+                                               const std::vector<const Expression *> &key_exprs,
+                                               uint64_t input_row_count) {
+    return ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+        state.exec_ctx.client, child_node, key_exprs, input_row_count);
 }
 
 } // namespace ops_detail

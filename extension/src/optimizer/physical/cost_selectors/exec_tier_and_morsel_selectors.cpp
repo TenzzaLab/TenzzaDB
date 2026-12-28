@@ -1676,6 +1676,14 @@ bool IsRowIdPointLookupJoin(const ExecNode &node) {
            node.phys_plan.row_id_lookup.probe_side <= 1u;
 }
 
+bool IsRowIdPointFetchActive(const ExecNode &node) {
+    if (!IsRowIdPointLookupJoin(node)) {
+        return false;
+    }
+    const size_t build_idx = 1u - static_cast<size_t>(node.phys_plan.row_id_lookup.probe_side);
+    return NodeEstRows(*node.children[build_idx]) <= kRowIdPointLookupMaxBuildRows;
+}
+
 uint64_t SaturatingAddU64(uint64_t a, uint64_t b) {
     const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
     return (a > max_u64 - b) ? max_u64 : (a + b);
@@ -1686,7 +1694,7 @@ uint64_t EstimateEffectiveJoinBreakerVramBytes(const ExecNode &node) {
         return EstimateBreakerVramBytes(node, node.est_stats);
     }
     const bool build_is_left =
-        IsRowIdPointLookupJoin(node)
+        IsRowIdPointFetchActive(node)
             ? (node.phys_plan.row_id_lookup.probe_side == 1u)
             : (node.phys_plan.swap_join_sides ||
                node.join_type == JoinType::RIGHT ||
@@ -1798,8 +1806,14 @@ void InspectVramAndBreakersRecursive(ExecNode &node,
         if (build_rows <= kRowIdPointLookupMaxBuildRows) {
             rowid_point_fetch_only = true;
             ExecNode &probe_child = *node.children[probe_idx];
+            uint32_t probe_row_bytes = NodeEstRowBytes(probe_child);
+            if (node.phys_plan.row_id_lookup.projected && !probe_child.children.empty() &&
+                probe_child.children[0]) {
+                probe_row_bytes =
+                    std::max(probe_row_bytes, NodeEstRowBytes(*probe_child.children[0]));
+            }
             point_fetch_vram = cost_detail::SaturatingMulU64(
-                build_rows, static_cast<uint64_t>(NodeEstRowBytes(probe_child)));
+                build_rows, static_cast<uint64_t>(probe_row_bytes));
             probe_child.phys_plan.estimated_vram_bytes = point_fetch_vram;
             probe_child.opt_estimated_vram_bytes = point_fetch_vram;
             probe_child.phys_plan.skip_gpu_over_vram = false;
