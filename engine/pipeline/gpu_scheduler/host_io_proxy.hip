@@ -21,6 +21,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -274,15 +275,33 @@ struct ProxyExtSessionState {
     bool active = false;
     AlignedIoScratch io_bounce;
     AlignedIoScratch aux_bounce;
+    AlignedIoScratch spill_bounce;
     std::unordered_map<ChunkCacheKey, CachedOuterChunkInfo, ChunkCacheKeyHash> outer_cache;
     std::unordered_map<ChunkCacheKey, std::vector<uint8_t>, ChunkCacheKeyHash> inner_hdr_cache;
     std::vector<uint8_t> work_tmp;
+    int spill_tmp_fd = -1;
+    bool spill_tmp_direct = false;
+    uint64_t spill_tmp_next_off = 0ULL;
+    std::unordered_map<uint64_t, uint64_t> spill_file_offs;
+
+    void CloseSpillFile() noexcept {
+        if (spill_tmp_fd >= 0) {
+            ::close(spill_tmp_fd);
+            spill_tmp_fd = -1;
+        }
+        spill_tmp_direct = false;
+        spill_tmp_next_off = 0ULL;
+        spill_file_offs.clear();
+    }
 
     void ClearCaches() {
         outer_cache.clear();
         inner_hdr_cache.clear();
         work_tmp.clear();
+        CloseSpillFile();
     }
+
+    ~ProxyExtSessionState() { CloseSpillFile(); }
 };
 
 struct ProxyExtRegistry {
@@ -713,6 +732,9 @@ void HostIoProxy::ReleaseAllSpillRecords() {
     }
     spill_records_.clear();
     pinned_spill_used_ = 0ULL;
+    if (ProxyExtSessionState *ext = GetActiveExtState(this)) {
+        ext->CloseSpillFile();
+    }
 }
 
 int32_t HostIoProxy::BeginQuerySession(const ProxySessionMeta &meta) {
@@ -2046,14 +2068,24 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
 }
 
 void HostIoProxy::ProcessSpillOp(const GpuIoSqEntry &sqe) {
-    if (sqe.byte_length == 0ULL || sqe.dst_gpu_ptr == 0ULL) {
+    if (session_aborted_ || __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+        const int32_t err = (session_last_errno_ != 0) ? session_last_errno_ : EIO;
+        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
+        return;
+    }
+    if (sqe.byte_length == 0ULL || sqe.byte_length > (512ULL << 20) || sqe.dst_gpu_ptr == 0ULL) {
         HandleAbort(EINVAL);
         EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
         return;
     }
+    const uint64_t spill_id = (sqe.file_offset != 0ULL) ? sqe.file_offset : next_spill_id_++;
+    if (spill_records_.find(spill_id) != spill_records_.end()) {
+        HandleAbort(EEXIST);
+        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EEXIST, 0ULL);
+        return;
+    }
     SpillRecord rec{};
     rec.bytes = sqe.byte_length;
-    const uint64_t spill_id = next_spill_id_++;
 
     if (sqe.byte_length <= cfg_.host_spill_cap_bytes &&
         pinned_spill_used_ <= cfg_.host_spill_cap_bytes - sqe.byte_length) {
@@ -2080,50 +2112,102 @@ void HostIoProxy::ProcessSpillOp(const GpuIoSqEntry &sqe) {
         }
     }
 
-    std::string tmpl = spill_dir_ + "/tenzza_gpusched_spill_XXXXXX";
-    std::vector<char> path_buf(tmpl.begin(), tmpl.end());
-    path_buf.push_back('\0');
-    const int tfd = ::mkstemp(path_buf.data());
-    if (tfd < 0) {
-        const int err = errno;
-        HandleAbort(err);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
+    ProxyExtSessionState *ext = GetActiveExtState(this);
+    if (ext == nullptr) {
+        HandleAbort(EIO);
+        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EIO, 0ULL);
         return;
     }
-    (void)::unlink(path_buf.data());
+    if (ext->spill_tmp_fd < 0) {
+        std::string tmpl = spill_dir_ + "/tenzza_gpusched_spill_XXXXXX";
+        std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+        path_buf.push_back('\0');
+        int tfd = ::mkstemp(path_buf.data());
+        if (tfd < 0) {
+            const int err = errno;
+            HandleAbort(err);
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
+            return;
+        }
+        bool use_direct = false;
+#ifdef O_DIRECT
+        if (cfg_.prefer_o_direct != 0u) {
+            const int dfd = ::open(path_buf.data(), O_RDWR | O_DIRECT);
+            if (dfd >= 0) {
+                ::close(tfd);
+                tfd = dfd;
+                use_direct = true;
+            }
+        }
+#endif
+        (void)::unlink(path_buf.data());
+        ext->spill_tmp_fd = tfd;
+        ext->spill_tmp_direct = use_direct;
+        ext->spill_tmp_next_off = 0ULL;
+    }
 
-    std::vector<uint8_t> bounce(static_cast<size_t>(sqe.byte_length));
-    if (hipMemcpyAsync(bounce.data(), reinterpret_cast<const void *>(sqe.dst_gpu_ptr),
-                       bounce.size(), hipMemcpyDeviceToHost, s_dma_) != hipSuccess) {
+    const uint64_t aligned_bytes = AlignUp4K(sqe.byte_length);
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (aligned_bytes < sqe.byte_length || aligned_bytes > max_off ||
+        ext->spill_tmp_next_off > max_off - aligned_bytes) {
+        HandleAbort(EFBIG);
+        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EFBIG, 0ULL);
+        return;
+    }
+    if (!ext->spill_bounce.Ensure(static_cast<size_t>(aligned_bytes))) {
+        HandleAbort(ENOMEM);
+        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, ENOMEM, 0ULL);
+        return;
+    }
+    if (aligned_bytes > sqe.byte_length) {
+        std::memset(ext->spill_bounce.ptr + sqe.byte_length, 0,
+                    static_cast<size_t>(aligned_bytes - sqe.byte_length));
+    }
+    if (hipMemcpyAsync(ext->spill_bounce.ptr, reinterpret_cast<const void *>(sqe.dst_gpu_ptr),
+                       static_cast<size_t>(sqe.byte_length), hipMemcpyDeviceToHost,
+                       s_dma_) != hipSuccess) {
         (void)hipGetLastError();
-        ::close(tfd);
         HandleAbort(EIO);
         EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EIO, 0ULL);
         return;
     }
     tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
 
-    size_t written = 0u;
-    while (written < bounce.size()) {
-        const ssize_t n = ::pwrite(tfd, bounce.data() + written, bounce.size() - written,
-                                   static_cast<off_t>(written));
+    const uint64_t base_off = ext->spill_tmp_next_off;
+    uint64_t target_write = ext->spill_tmp_direct ? aligned_bytes : sqe.byte_length;
+    uint64_t written = 0ULL;
+    while (written < target_write) {
+        const ssize_t n = ::pwrite(ext->spill_tmp_fd, ext->spill_bounce.ptr + written,
+                                   static_cast<size_t>(target_write - written),
+                                   static_cast<off_t>(base_off + written));
         if (n < 0) {
             if (errno == EINTR) continue;
+#ifdef O_DIRECT
+            if (errno == EINVAL && ext->spill_tmp_direct) {
+                const int fl = ::fcntl(ext->spill_tmp_fd, F_GETFL);
+                if (fl >= 0 && ::fcntl(ext->spill_tmp_fd, F_SETFL, fl & ~O_DIRECT) == 0) {
+                    ext->spill_tmp_direct = false;
+                    target_write = sqe.byte_length;
+                    written = 0ULL;
+                    continue;
+                }
+            }
+#endif
             const int err = errno;
-            ::close(tfd);
             HandleAbort(err);
             EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
             return;
         }
         if (n == 0) {
-            ::close(tfd);
             HandleAbort(ENOSPC);
             EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, ENOSPC, 0ULL);
             return;
         }
-        written += static_cast<size_t>(n);
+        written += static_cast<uint64_t>(n);
     }
-    rec.tmp_fd = tfd;
+    ext->spill_tmp_next_off = base_off + aligned_bytes;
+    ext->spill_file_offs[spill_id] = base_off;
+    rec.tmp_fd = -1;
     spill_records_[spill_id] = rec;
     session_spill_bytes_ += sqe.byte_length;
     __atomic_store_n(&h_hdr_->host_spill_bytes, session_spill_bytes_, __ATOMIC_RELEASE);
@@ -2131,6 +2215,11 @@ void HostIoProxy::ProcessSpillOp(const GpuIoSqEntry &sqe) {
 }
 
 void HostIoProxy::ProcessUnspillOp(const GpuIoSqEntry &sqe) {
+    if (session_aborted_ || __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+        const int32_t err = (session_last_errno_ != 0) ? session_last_errno_ : EIO;
+        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
+        return;
+    }
     const uint64_t spill_id = sqe.file_offset;
     auto it = spill_records_.find(spill_id);
     if (it == spill_records_.end() || sqe.dst_gpu_ptr == 0ULL) {
@@ -2140,13 +2229,14 @@ void HostIoProxy::ProcessUnspillOp(const GpuIoSqEntry &sqe) {
     }
     SpillRecord rec = it->second;
     spill_records_.erase(it);
+    ProxyExtSessionState *ext = GetActiveExtState(this);
 
     if (sqe.byte_length != 0ULL && sqe.byte_length < rec.bytes) {
         if (rec.pinned_buf != nullptr) {
             if (pinned_spill_used_ >= rec.bytes) pinned_spill_used_ -= rec.bytes;
             (void)hipHostFree(rec.pinned_buf);
         }
-        if (rec.tmp_fd >= 0) ::close(rec.tmp_fd);
+        if (ext != nullptr) ext->spill_file_offs.erase(spill_id);
         HandleAbort(EINVAL);
         EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
         return;
@@ -2166,35 +2256,60 @@ void HostIoProxy::ProcessUnspillOp(const GpuIoSqEntry &sqe) {
         }
         if (pinned_spill_used_ >= rec.bytes) pinned_spill_used_ -= rec.bytes;
         (void)hipHostFree(rec.pinned_buf);
-    } else if (rec.tmp_fd >= 0) {
-        std::vector<uint8_t> bounce(static_cast<size_t>(rec.bytes));
-        size_t got = 0u;
-        ok = true;
-        while (got < bounce.size()) {
-            const ssize_t n = ::pread(rec.tmp_fd, bounce.data() + got, bounce.size() - got,
-                                      static_cast<off_t>(got));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                err = errno;
-                ok = false;
-                break;
-            }
-            if (n == 0) {
-                err = EIO;
-                ok = false;
-                break;
-            }
-            got += static_cast<size_t>(n);
-        }
-        ::close(rec.tmp_fd);
-        if (ok) {
-            if (hipMemcpyAsync(reinterpret_cast<void *>(sqe.dst_gpu_ptr), bounce.data(),
-                               bounce.size(), hipMemcpyHostToDevice, s_dma_) == hipSuccess) {
-                tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
+    } else if (ext != nullptr && ext->spill_tmp_fd >= 0) {
+        auto oit = ext->spill_file_offs.find(spill_id);
+        if (oit == ext->spill_file_offs.end()) {
+            err = EIO;
+        } else {
+            const uint64_t base_off = oit->second;
+            ext->spill_file_offs.erase(oit);
+            const uint64_t aligned_bytes = AlignUp4K(rec.bytes);
+            if (!ext->spill_bounce.Ensure(static_cast<size_t>(aligned_bytes))) {
+                err = ENOMEM;
             } else {
-                (void)hipGetLastError();
-                err = EIO;
-                ok = false;
+                uint64_t target_read = ext->spill_tmp_direct ? aligned_bytes : rec.bytes;
+                uint64_t got = 0ULL;
+                ok = true;
+                while (got < target_read) {
+                    const ssize_t n = ::pread(ext->spill_tmp_fd, ext->spill_bounce.ptr + got,
+                                              static_cast<size_t>(target_read - got),
+                                              static_cast<off_t>(base_off + got));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+#ifdef O_DIRECT
+                        if (errno == EINVAL && ext->spill_tmp_direct) {
+                            const int cur_fl = ::fcntl(ext->spill_tmp_fd, F_GETFL);
+                            if (cur_fl >= 0 && ::fcntl(ext->spill_tmp_fd, F_SETFL, cur_fl & ~O_DIRECT) == 0) {
+                                ext->spill_tmp_direct = false;
+                                target_read = rec.bytes;
+                                got = 0ULL;
+                                continue;
+                            }
+                        }
+#endif
+                        err = errno;
+                        ok = false;
+                        break;
+                    }
+                    if (n == 0) {
+                        if (got >= rec.bytes) break;
+                        err = EIO;
+                        ok = false;
+                        break;
+                    }
+                    got += static_cast<uint64_t>(n);
+                }
+                if (ok) {
+                    if (hipMemcpyAsync(reinterpret_cast<void *>(sqe.dst_gpu_ptr), ext->spill_bounce.ptr,
+                                       static_cast<size_t>(rec.bytes), hipMemcpyHostToDevice,
+                                       s_dma_) == hipSuccess) {
+                        tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
+                    } else {
+                        (void)hipGetLastError();
+                        err = EIO;
+                        ok = false;
+                    }
+                }
             }
         }
     }
@@ -2234,6 +2349,7 @@ void HostIoProxy::WorkerLoop() {
 
             read_batch.clear();
             bool saw_shutdown = false;
+            bool did_work = false;
             while (read_batch.size() < cfg_.max_in_flight_ios) {
                 const uint32_t idx = sq_head_local_ & ring_mask_;
                 if (__atomic_load_n(&h_sq_[idx].ready, __ATOMIC_ACQUIRE) == 0u) break;
@@ -2241,6 +2357,7 @@ void HostIoProxy::WorkerLoop() {
                 __atomic_store_n(&h_sq_[idx].ready, 0u, __ATOMIC_RELEASE);
                 ++sq_head_local_;
                 __atomic_store_n(&h_hdr_->sq_head, sq_head_local_, __ATOMIC_RELEASE);
+                did_work = true;
 
                 if (sqe.opcode == OP_SHUTDOWN) {
                     saw_shutdown = true;
@@ -2265,7 +2382,6 @@ void HostIoProxy::WorkerLoop() {
                 }
             }
 
-            const bool did_work = !read_batch.empty();
             if (!read_batch.empty()) {
                 ProcessReadBatch(read_batch);
                 read_batch.clear();
