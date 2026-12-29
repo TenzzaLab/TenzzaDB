@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
@@ -43,17 +44,12 @@ namespace {
 
 static const uint32_t kPredFlagFloat = 1u << 0u, kPredFlagUnsigned = 1u << 1u, kNoE3IdxVal = 0xFFFFFFFFu;
 static const uint64_t kMaxSipBuildRows = 8000000ULL, kSipDefaultHashSeed = 0x517CC1B727220A95ULL;
-
 bool FailLower(std::string &e, const std::string &m) { e = std::string(OwnerTag(OwnerComponent::PlannerLower)) + " " + m; return false; }
 uint64_t PackBindKey(const ColumnBinding &b) { return (static_cast<uint64_t>(b.table_index) << 32u) ^ static_cast<uint64_t>(b.column_index); }
 uint64_t NextPow2U64(uint64_t v) { if (v <= 1ULL) return 1ULL; --v; v |= v >> 1u; v |= v >> 2u; v |= v >> 4u; v |= v >> 8u; v |= v >> 16u; v |= v >> 32u; return v + 1ULL; }
 uint64_t SipMix64Host(uint64_t x) { x ^= x >> 30u; x *= 0xBF58476D1CE4E5B9ULL; x ^= x >> 27u; x *= 0x94D049BB133111EBULL; return x ^ (x >> 31u); }
 bool IsFloatSqlType(const LogicalType &lt) { return lt.id() == LogicalTypeId::FLOAT || lt.id() == LogicalTypeId::DOUBLE; }
-bool IsUnsignedSqlType(const LogicalType &lt) {
-    const auto id = lt.id();
-    return id == LogicalTypeId::BOOLEAN || id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT ||
-           id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT;
-}
+bool IsUnsignedSqlType(const LogicalType &lt) { const auto id = lt.id(); return id == LogicalTypeId::BOOLEAN || id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT || id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT; }
 bool IsCompressShellName(const std::string &c, bool &is_comp) {
     if (c.compare(0u, 29u, "__internal_compress_integral_") == 0) { is_comp = true; return true; }
     if (c.compare(0u, 31u, "__internal_decompress_integral_") == 0) { is_comp = false; return true; }
@@ -167,11 +163,7 @@ bool MapCompOp(ExpressionType et, bool flip, TenzzaGpuSchedPredOp &out) {
     default: return false;
     }
 }
-
-uint32_t InternColSlot(std::vector<uint32_t> &cols, uint32_t cidx) {
-    for (size_t i = 0u; i < cols.size(); ++i) if (cols[i] == cidx) return static_cast<uint32_t>(i);
-    cols.push_back(cidx); return static_cast<uint32_t>(cols.size() - 1u);
-}
+uint32_t InternColSlot(std::vector<uint32_t> &cols, uint32_t cidx) { for (size_t i = 0u; i < cols.size(); ++i) if (cols[i] == cidx) return static_cast<uint32_t>(i); cols.push_back(cidx); return static_cast<uint32_t>(cols.size() - 1u); }
 
 struct PredLowerCtx {
     GpuSchedulerLoweredPlan &plan;
@@ -336,8 +328,11 @@ bool LowerTzdbScanChain(ClientContext &ctx, const ExecNode &subroot, PredLowerCt
             if (cidx >= tz_out->num_cols()) return FailLower(err_out, "tf_col_oob");
             if (touched_out) (void)InternColSlot(*touched_out, cidx);
             if (pctx) {
+                const TableFilter *tfp = it->second.get();
+                while (tfp && tfp->filter_type == TableFilterType::OPTIONAL_FILTER) tfp = tfp->Cast<OptionalFilter>().child_filter.get();
+                if (!tfp) continue;
                 const LogicalType &ct = tz_out->duckdb_types()[cidx];
-                auto tf_expr = it->second->ToExpression(BoundReferenceExpression(ct, 0u));
+                auto tf_expr = tfp->ToExpression(BoundReferenceExpression(ct, 0u));
                 if (!tf_expr) return FailLower(err_out, "tf_to_expr_null");
                 std::unordered_map<uint64_t, ResolvedColSource> smap; ResolvedColSource rs; rs.tzdb_col_idx = cidx; rs.src_type = ct;
                 const ColumnBinding sb(0xFFFFFFFEu, 0u); smap[PackBindKey(sb)] = rs; vector<ColumnBinding> sbinds(1u, sb);
@@ -501,13 +496,14 @@ bool PeelTopSpine(const ExecNode &root, std::vector<const ExecNode *> &op, const
 
 void PinProbeKeyToSlot0(GpuSchedulerLoweredPlan &out, uint32_t pk_cidx) {
     auto it = std::find(out.filter_tzdb_cols.begin(), out.filter_tzdb_cols.end(), pk_cidx);
-    auto remap = [&](uint32_t old_s) -> uint32_t {
-        if (it == out.filter_tzdb_cols.end()) return old_s + 1u;
-        const uint32_t s = static_cast<uint32_t>(it - out.filter_tzdb_cols.begin()); return (old_s == 0u) ? s : ((old_s == s) ? 0u : old_s);
-    };
-    if (it == out.filter_tzdb_cols.end()) out.filter_tzdb_cols.insert(out.filter_tzdb_cols.begin(), pk_cidx);
-    else if (it != out.filter_tzdb_cols.begin()) std::swap(out.filter_tzdb_cols[0], *it);
+    const bool was_absent = (it == out.filter_tzdb_cols.end());
+    const uint32_t old_pos = was_absent ? 0u : static_cast<uint32_t>(it - out.filter_tzdb_cols.begin());
+    if (was_absent) out.filter_tzdb_cols.insert(out.filter_tzdb_cols.begin(), pk_cidx);
+    else if (old_pos != 0u) std::swap(out.filter_tzdb_cols[0], out.filter_tzdb_cols[old_pos]);
     else return;
+    auto remap = [was_absent, old_pos](uint32_t old_s) -> uint32_t {
+        return was_absent ? (old_s + 1u) : ((old_s == 0u) ? old_pos : ((old_s == old_pos) ? 0u : old_s));
+    };
     for (size_t p = 0u; p < out.preds.size(); ++p) if (out.pred_e3_indices[p] == kNoE3IdxVal) out.preds[p].col_slot = remap(out.preds[p].col_slot);
     for (size_t e = 0u; e < out.e3_progs.size(); ++e) {
         for (uint16_t pc = 0u; pc < out.e3_progs[e].num_instructions; ++pc)
@@ -795,7 +791,8 @@ bool LowerExecTreeForGpuScheduler(ClientContext &ctx, const ExecNode &root, GpuS
         } else if (oe && oe->GetExpressionClass() == ExpressionClass::BOUND_REF) {
             const idx_t r = oe->Cast<BoundReferenceExpression>().index; if (r >= agg.groups.size() && (r - agg.groups.size()) < agg.expressions.size()) { aidx = r - agg.groups.size(); matched = true; }
         }
-        if (!matched) return FailLower(err_out, "topn_order");
+        if (!matched || (aidx < out.agg_outs.size() && out.agg_outs[aidx].has_shell_delta && out.agg_outs[aidx].kind == GpuSchedAggOutKind::SUM_I128))
+            return FailLower(err_out, "topn_order");
         out.order_agg_slot = agg_to_slot[aidx];
     }
     if (pctx.always_false) {
@@ -824,9 +821,15 @@ bool BuildSipHostTables(const GpuSchedulerLoweredPlan &plan, const ColumnDataCol
             if (!ExtractBuildKeyOrPayload(ch, plan.sip_build_key_col_idx, r, plan.sip_join_key_type, true, kv, kn)) return FailLower(err_out, "sip_bkey_ext");
             if (kn) continue;
             if (plan.sip_key_has_delta) {
-                const __int128 adj = static_cast<__int128>(kv) + plan.sip_build_to_probe_key_delta;
-                if (adj < static_cast<__int128>(std::numeric_limits<int64_t>::min()) || adj > static_cast<__int128>(std::numeric_limits<int64_t>::max())) return FailLower(err_out, "sip_kdelta_ovf");
-                kv = static_cast<int64_t>(adj);
+                if (plan.sip_join_key_type.id() == LogicalTypeId::UBIGINT) {
+                    const __int128 adj = static_cast<__int128>(static_cast<unsigned __int128>(static_cast<uint64_t>(kv))) + plan.sip_build_to_probe_key_delta;
+                    if (adj < 0 || adj > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) return FailLower(err_out, "sip_kdelta_ovf");
+                    kv = static_cast<int64_t>(static_cast<uint64_t>(adj));
+                } else {
+                    const __int128 adj = static_cast<__int128>(kv) + plan.sip_build_to_probe_key_delta;
+                    if (adj < static_cast<__int128>(std::numeric_limits<int64_t>::min()) || adj > static_cast<__int128>(std::numeric_limits<int64_t>::max())) return FailLower(err_out, "sip_kdelta_ovf");
+                    kv = static_cast<int64_t>(adj);
+                }
             }
             if (plan.sip_pair_mode) pv = static_cast<int64_t>(grow);
             else if (plan.sip_has_build_payload) {

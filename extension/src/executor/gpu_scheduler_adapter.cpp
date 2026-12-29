@@ -128,7 +128,8 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
             if (!res) { all_res = false; cold_b += ComputeTzdbColMeasuredBytes(*probe.tz_handle, cidx); }
         }
         sin.all_cols_resident_in_store = all_res; sin.cold_col_bytes = cold_b;
-        const char *eb = std::getenv("TENZZA_VRAM_BUDGET_MB"); sin.has_explicit_tight_budget = (eb && eb[0]);
+        const char *eb = std::getenv("TENZZA_VRAM_BUDGET_MB");
+        if (eb && eb[0]) { char *ep = nullptr; const long mb = std::strtol(eb, &ep, 10); sin.has_explicit_tight_budget = (ep != eb && mb > 0L && mb <= 2048L); }
         TenzzaMemoryArbitratorStats mst{};
         if (papi.mem_arbitrator_stats && papi.mem_arbitrator_stats(dev_i32, &mst) == TENZZA_PRIM_OK) {
             sin.live_effective_budget_bytes = mst.effective_budget_bytes;
@@ -177,7 +178,6 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
             bufs.Allocate(ng, na, mg);
             TenzzaGpuSchedScanAggDesc d; FillGpuSchedScanAggDesc(plan, opts.query_id, opts.cancel_token_handle, mg, bufs, d);
             rc = papi.gpu_scheduler_exec_scan_agg(sh.Handle(), &d, &res);
-            if (rc == TENZZA_PRIM_ERR_IO && res.stats.io_error_count == 0u) rc = TENZZA_PRIM_ERR_OVERFLOW;
             HandlePrimStatus(rc, sh);
         }
         if (rc == TENZZA_PRIM_ERR_OVERFLOW && plan.supports_spill) { if (!run_spill_agg()) return false; }

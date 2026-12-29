@@ -620,7 +620,10 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
             s_item_id = 0u;
 
             if (DeviceAbortTripped(hdr, d_cancel_flag, st)) {
-                tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
+                if (tenzza_dev_atomic_load_u32(&st->group_overflow) == 0u &&
+                    tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u) {
+                    tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
+                }
             } else {
                 // Step A: Drain completed CQEs from Host Proxy into GPU ready queues.
                 for (int d = 0; d < 16; ++d) {
@@ -636,7 +639,10 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                             if (DeviceAbortTripped(hdr, d_cancel_flag, st)) break;
                         }
                         if (cstatus == CQ_STATUS_PENDING) {
-                            tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
+                            if (tenzza_dev_atomic_load_u32(&st->group_overflow) == 0u &&
+                                tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u) {
+                                tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
+                            }
                             break;
                         }
                         const uint32_t op = cq[idx].opcode;
@@ -1823,7 +1829,8 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         }
         SyncStreamOnDevice(device_id, s_comp);
 
-        if (snap.expr_overflow != 0u) {
+        if (snap.expr_overflow != 0u || snap.group_overflow != 0u) {
+            proxy.SignalAbort(TENZZA_PRIM_ERR_OVERFLOW);
             run_status = TENZZA_PRIM_ERR_OVERFLOW;
             break;
         }
@@ -1837,10 +1844,6 @@ int32_t RunScanAggWaveSession(int32_t device_id,
             } else {
                 run_status = TENZZA_PRIM_ERR_IO;
             }
-            break;
-        }
-        if (snap.group_overflow != 0u) {
-            run_status = TENZZA_PRIM_ERR_OVERFLOW;
             break;
         }
 

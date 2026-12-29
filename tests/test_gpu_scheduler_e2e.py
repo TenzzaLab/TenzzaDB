@@ -56,7 +56,7 @@ def _run_isolated_python(
     )
 
 
-def _create_rich_tzdb(tmp_path: Path, row_count: int = 200_000) -> tuple[Path, Path, Path]:
+def _create_rich_tzdb(tmp_path: Path, row_count: int = 368_640) -> tuple[Path, Path, Path]:
     """Creates a multi-RG .tzdb table + DuckDB reference DB + companion shell DB."""
     import tenzza
 
@@ -73,7 +73,7 @@ def _create_rich_tzdb(tmp_path: Path, row_count: int = 200_000) -> tuple[Path, P
                 CAST(i AS BIGINT) AS id,
                 CASE WHEN i % 37 = 0 THEN NULL ELSE CAST(i % 64 AS INTEGER) END AS grp,
                 CASE WHEN i >= 12000 AND i < 14000 AND (i % 5 = 0) THEN 7 ELSE CAST((i % 1000) + 100 AS INTEGER) END AS sel_k,
-                CASE WHEN i % 19 = 0 THEN NULL ELSE CAST(((i % 2001) - 1000) * 13 AS BIGINT) END AS amt_i64,
+                CASE WHEN i % 19 = 0 THEN NULL ELSE CAST((((i * 2654435761) % 2000001) - 1000000) AS BIGINT) END AS amt_i64,
                 CASE WHEN i % 23 = 0 THEN NULL ELSE CAST((CAST(1 AS UBIGINT) << 58) + CAST(i % 10000 AS UBIGINT) AS UBIGINT) END AS amt_u64,
                 CASE WHEN i % 29 = 0 THEN NULL ELSE CAST(((i % 5000) - 2500) / 100.0 AS DECIMAL(12, 2)) END AS amt_dec,
                 CASE
@@ -132,6 +132,49 @@ def _create_rich_tzdb(tmp_path: Path, row_count: int = 200_000) -> tuple[Path, P
         writer.close()
 
     return ref_db, shell_db, tzdb_path
+
+
+def _create_dense_coalesce_tzdb(tmp_path: Path, row_count: int = 491_520) -> tuple[Path, Path]:
+    """Creates a 4-RG (64 sub-page) CONTIGUOUS_INNER .tzdb table guaranteeing dense coalesced I/O."""
+    import tenzza
+
+    ref_db = tmp_path / "dense_ref.duckdb"
+    shell_db = tmp_path / "dense_shell.duckdb"
+    tzdb_path = tmp_path / "dense_shell.tzdb"
+
+    con = duckdb.connect(str(ref_db), config={"threads": "4"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE facts_dense AS
+            SELECT
+                CAST(i AS BIGINT) AS id,
+                CAST(i % 32 AS INTEGER) AS grp,
+                CAST(((i * 2654435761) % 2000001) - 1000000 AS BIGINT) AS val
+            FROM range({row_count}) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    shell = duckdb.connect(str(shell_db), config={"threads": "4"})
+    try:
+        shell.execute("CREATE TABLE facts_dense (id BIGINT, grp INTEGER, val BIGINT); CHECKPOINT;")
+    finally:
+        shell.close()
+
+    writer = tenzza.connect(ref_db, mode="auto", device="cpu", cpu_threads=4)
+    try:
+        row = writer.execute(
+            "SELECT * FROM tenzza_write_tzdb(?, 'facts_dense', 'SELECT * FROM facts_dense', 'none')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert row is not None and row[0] == row_count
+    finally:
+        writer.close()
+
+    return ref_db, shell_db
 
 
 def _create_sip_dbs(tmp_path: Path, row_count: int = 200_000) -> tuple[Path, Path]:
@@ -353,7 +396,8 @@ def test_gpu_scheduler_scan_agg_selective_dense_types_and_ds_parity(tmp_path, ds
     if gpu_device is None:
         pytest.skip("GPU device unavailable")
 
-    ref_db, shell_db, _ = _create_rich_tzdb(tmp_path, row_count=200_000)
+    ref_db, shell_db, _ = _create_rich_tzdb(tmp_path, row_count=368_640)
+    dense_ref_db, dense_shell_db = _create_dense_coalesce_tzdb(tmp_path, row_count=491_520)
 
     script = f"""
 {_COMMON_HELPER_SNIPPET}
@@ -362,6 +406,9 @@ import duckdb, tenzza
 ref_con = duckdb.connect({str(ref_db)!r}, read_only=True)
 gpu_con = tenzza.connect({str(shell_db)!r}, mode="auto", device={gpu_device!r}, scheduler="gpu", read_only=True, cpu_threads=4)
 cpu_con = tenzza.connect({str(shell_db)!r}, mode="auto", device={gpu_device!r}, scheduler="cpu", read_only=True, cpu_threads=4)
+dense_ref_con = duckdb.connect({str(dense_ref_db)!r}, read_only=True)
+dense_gpu_con = tenzza.connect({str(dense_shell_db)!r}, mode="auto", device={gpu_device!r}, scheduler="gpu", read_only=True, cpu_threads=4)
+dense_cpu_con = tenzza.connect({str(dense_shell_db)!r}, mode="auto", device={gpu_device!r}, scheduler="cpu", read_only=True, cpu_threads=4)
 
 queries = [
     ("pure_count_star_with_col", "SELECT COUNT(*), COUNT(id) FROM facts", False, False, False),
@@ -417,18 +464,36 @@ try:
         assert st.gpu_fallback_to_cpu_count == 0, (name, st)
         assert st.gpu_queries_executed == q_idx, (name, q_idx, st)
         assert st.waves_executed > 0, (name, st)
+        assert st.io_transport in {{"io_uring", "pread", "gds", "metal_uma"}}, (name, st)
         if expect_skip:
             assert st.subpages_skipped > 0, (name, st)
         if expect_dense:
             assert st.subpages_read > 0, (name, st)
-            assert st.coalesced_ios >= 0, (name, st)
         assert_rows_equal(gpu_rows, ref_rows, ordered=ordered, label=f"gpu_vs_duckdb:{{name}}")
         assert_rows_equal(gpu_rows, cpu_rows, ordered=ordered, label=f"gpu_vs_cpu:{{name}}")
+
+    # Dedicated 4-RG (64 sub-page) CONTIGUOUS_INNER dense scan proving coalesced_ios > 0.
+    dense_sql = "SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM facts_dense WHERE id >= 1 GROUP BY grp"
+    d_ref = dense_ref_con.execute(dense_sql).fetchall()
+    d_gpu = dense_gpu_con.execute(dense_sql).fetchall()
+    d_cpu = dense_cpu_con.execute(dense_sql).fetchall()
+    d_st = tenzza.scheduler_stats(dense_gpu_con)
+    assert d_st.active_scheduler == "gpu", d_st
+    assert d_st.gpu_fallback_to_cpu_count == 0, d_st
+    assert d_st.waves_executed > 0, d_st
+    assert d_st.io_transport in {{"io_uring", "pread", "gds", "metal_uma"}}, d_st
+    assert d_st.subpages_read >= 32, d_st
+    assert d_st.coalesced_ios > 0, d_st
+    assert_rows_equal(d_gpu, d_ref, label="dense_coalesce:gpu_vs_duckdb")
+    assert_rows_equal(d_gpu, d_cpu, label="dense_coalesce:gpu_vs_cpu")
     assert query_live_vram_bytes(0) == 0
 finally:
     ref_con.close()
     gpu_con.close()
     cpu_con.close()
+    dense_ref_con.close()
+    dense_gpu_con.close()
+    dense_cpu_con.close()
 print("SCAN_AGG_PARITY_OK")
 """
     res = _run_isolated_python(script, env_overrides={"TENZZA_DIRECT_STORAGE": ds_flag})
@@ -493,6 +558,18 @@ gpu_sip_queries = [
     ("float_negzero_nan_join",
      "SELECT p.pgrp, COUNT(*), SUM(p.pval) FROM probe p JOIN dim_flt d ON p.pfk = d.fk GROUP BY p.pgrp",
      False),
+    ("inner_probe_1_nonkey_pred",
+     "SELECT p.pgrp, COUNT(*), SUM(p.pval), SUM(d.dpay) FROM probe p JOIN dim_sel d ON p.pk = d.k WHERE p.pval > 100 GROUP BY p.pgrp",
+     True),
+    ("inner_probe_2_nonkey_preds",
+     "SELECT p.pgrp, COUNT(*), SUM(p.pval), SUM(d.dpay) FROM probe p JOIN dim_sel d ON p.pk = d.k WHERE p.pval > 100 AND p.pgrp IN (1, 2, 3) GROUP BY p.pgrp",
+     True),
+    ("inner_probe_e3_nonkey_pred",
+     "SELECT p.pgrp, COUNT(*), SUM(p.pval), SUM(d.dpay) FROM probe p JOIN dim_sel d ON p.pk = d.k WHERE (p.pval + p.pgrp) > 200 GROUP BY p.pgrp",
+     True),
+    ("bare_probe_2_nonkey_preds",
+     "SELECT p.pk, p.pval, d.dpay FROM probe p JOIN dim_sel d ON p.pk = d.k WHERE p.pval > 100 AND p.pgrp IN (1, 2, 3)",
+     True),
 ]
 
 try:
@@ -504,6 +581,7 @@ try:
         assert st.gpu_fallback_to_cpu_count == 0, (name, st)
         assert st.gpu_queries_executed == q_idx, (name, q_idx, st)
         assert st.waves_executed > 0, (name, st)
+        assert st.io_transport in {{"io_uring", "pread", "gds", "metal_uma"}}, (name, st)
         if expect_skip:
             assert st.subpages_skipped > 0, (name, st)
         assert_rows_equal(gpu_rows, ref_rows, label=f"sip:{{name}}")
@@ -551,6 +629,7 @@ try:
     assert st.active_scheduler == "gpu", st
     assert st.gpu_fallback_to_cpu_count == 0, st
     assert st.waves_executed > 0, st
+    assert st.io_transport in {{"io_uring", "pread", "gds", "metal_uma"}}, st
     assert st.spill_bytes > 0, st
     assert st.unspill_bytes > 0, st
     assert query_live_vram_bytes(0) == 0
@@ -662,7 +741,7 @@ def test_gpu_scheduler_prepare_execute_mode_switch(tmp_path):
     if gpu_device is None:
         pytest.skip("GPU device unavailable")
 
-    ref_db, shell_db, _ = _create_rich_tzdb(tmp_path, row_count=200_000)
+    ref_db, shell_db, _ = _create_rich_tzdb(tmp_path, row_count=368_640)
 
     script = f"""
 {_COMMON_HELPER_SNIPPET}
@@ -787,6 +866,7 @@ def worker(tid: int):
                 assert st.active_scheduler == "gpu", (tid, it, st)
                 assert st.gpu_fallback_to_cpu_count == 0, (tid, it, st)
                 assert st.waves_executed > 0, (tid, it, st)
+                assert st.io_transport in {{"io_uring", "pread", "gds", "metal_uma"}}, (tid, it, st)
     except Exception as exc:  # noqa: BLE001
         with err_lock:
             errors.append(f"thread {{tid}}: {{exc!r}}")

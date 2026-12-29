@@ -786,6 +786,17 @@ def test_gpu_scheduler_c_api_end_to_end() -> None:
         assert lib.tenzza_gpu_scheduler_exec_scan_agg(tiny_h, ctypes.byref(desc), ctypes.byref(res_tiny)) == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS
         assert lib.tenzza_gpu_scheduler_destroy(tiny_h) == TENZZA_PRIM_OK
 
+        # 3b. Group hash-table overflow -> exact TENZZA_PRIM_ERR_OVERFLOW (never misclassified as ERR_IO)
+        desc.filter_chunks = bp_flt_arr
+        desc.payload_chunks = bp_pay_arr
+        desc.preds = ctypes.pointer(bp_pred)
+        desc.max_groups = 4
+        res_ovf = TenzzaGpuSchedScanAggResult()
+        rc_ovf = lib.tenzza_gpu_scheduler_exec_scan_agg(handle, ctypes.byref(desc), ctypes.byref(res_ovf))
+        assert rc_ovf == TENZZA_PRIM_ERR_OVERFLOW and res_ovf.status == TENZZA_PRIM_ERR_OVERFLOW
+        assert res_ovf.stats.io_error_count == 0
+        desc.max_groups = 32
+
         # 4. Injected bad fd error abort (< 100 ms) + clean recovery
         bad_flt = [TenzzaGpuSchedColChunkMeta.from_buffer_copy(x) for x in raw_flt_list]
         bad_flt[1].fd = -1
