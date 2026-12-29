@@ -180,6 +180,10 @@ bool EmitRowFiltersCommon(BrickEmitContext &ctx,
 bool EmitBlockTopKSink(BrickEmitContext &ctx,
                        uint32_t &approx_smem_bytes_out,
                        std::string &error_out) {
+    if (ctx.dialect.Kind() != DialectKind::CUDA_HIP) {
+        error_out = "BlockTopKSink: requires DialectKind::CUDA_HIP";
+        return false;
+    }
     const StageIR &ir = ctx.ir;
     const auto &sink = ir.sink;
     if (sink.kind != StageKind::TOPN_BLOCK) {
@@ -470,6 +474,10 @@ bool EmitBlockTopKSink(BrickEmitContext &ctx,
 bool EmitRadixScatterSink(BrickEmitContext &ctx,
                           uint32_t &approx_smem_bytes_out,
                           std::string &error_out) {
+    if (ctx.dialect.Kind() != DialectKind::CUDA_HIP) {
+        error_out = "RadixScatterSink: requires DialectKind::CUDA_HIP";
+        return false;
+    }
     const StageIR &ir = ctx.ir;
     const auto &sink = ir.sink;
     if (sink.kind != StageKind::RADIX_SCATTER) {
@@ -530,15 +538,17 @@ bool EmitRadixScatterSink(BrickEmitContext &ctx,
     decls += in_decls;
 
     block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n";
-    block_setup += "    if (pass_mode > 1u) { if (tid == 0u && d_flags) " +
-                   ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; return; }\n";
+    block_setup += "    if (pass_mode > 1u || num_rows > 0xFFFFFFFFULL || (pass_mode == 0u && !d_block_hist) || (pass_mode == 1u && !d_block_offsets)) {\n"
+                   "        if (tid == 0u && d_flags) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + ";\n"
+                   "        return;\n"
+                   "    }\n";
     if (ctx.use_comp_cache) block_setup += "    initCompCache(s_comp);\n";
     block_setup += "    if (tid == 0u) s_stop = 0u;\n";
     block_setup += "    const Word bbase = Word(" + ctx.dialect.BlockIdxX() + ") * " + to_string(num_buckets) + "ULL;\n";
     block_setup += "    if (pass_mode == 0u) {\n";
     block_setup += "        for (uint32_t b = tid; b < " + to_string(num_buckets) + "u; b += 256u) s_buck[b] = 0u;\n";
     block_setup += "    } else {\n";
-    block_setup += "        for (uint32_t b = tid; b < " + to_string(num_buckets) + "u; b += 256u) s_buck[b] = d_block_offsets ? d_block_offsets[bbase + Word(b)] : 0u;\n";
+    block_setup += "        for (uint32_t b = tid; b < " + to_string(num_buckets) + "u; b += 256u) s_buck[b] = d_block_offsets[bbase + Word(b)];\n";
     block_setup += "    }\n";
     block_setup += in_setup;
     block_setup += "    " + bar + "\n";

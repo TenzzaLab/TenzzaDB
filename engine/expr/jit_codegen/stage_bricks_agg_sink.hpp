@@ -50,27 +50,36 @@ static_assert(sizeof(StageAggSoaDev) == 320u, "StageAggSoaDev ABI size");
 // FusedFinalKeyDesc-compatible metadata for each packed grouped key field.
 struct StageKeyPackField {
     int32_t dtype = TENZZA_DTYPE_I64;
-    uint8_t val_bits = 0u;      // 1..64 (or 128 for 1-key I128)
-    uint8_t bit_offset = 0u;    // Bit offset in packed words (0..63 / 0..127 / 0..191)
-    uint8_t has_null_bit = 0u;  // 1 iff validity bit (1=valid, 0=null) packed in key words
-    uint8_t null_bit_pos = 0u;  // Bit position of validity bit in key words
-    uint8_t has_bias = 0u;      // 1 iff integer stored biased by bias_u64
-    uint8_t is_dict_code = 0u;  // 1 iff uint32_t DictCodeU32 (0xFFFFFFFFu = NULL)
-    uint8_t single_direct = 0u; // 1 iff num_keys==1 && key_words==1 (ht_cap+1 null slot)
-    uint8_t _pad = 0u;
+    uint8_t val_bits = 0u;            // 1..64 (or 128 for 1-key I128)
+    uint8_t bit_offset = 0u;          // Bit offset in packed words (0..63 / 0..127 / 0..191)
+    uint8_t has_null_bit = 0u;        // 1 iff validity bit (1=valid, 0=null) packed in key words
+    uint8_t null_bit_pos = 0u;        // Bit position of validity bit in key words
+    uint8_t has_bias = 0u;            // 1 iff integer stored biased by bias_u64
+    uint8_t is_dict_code = 0u;        // 1 iff uint32_t DictCodeU32 (0xFFFFFFFFu = NULL)
+    uint8_t single_direct = 0u;       // 1 iff num_keys==1 && key_words==1 (ht_cap+1 null slot)
+    uint8_t requires_rep_gather = 0u; // 1 iff F32/F64 key must be gathered via d_ht_rep to preserve negative zero
     uint64_t bias_u64 = 0ULL;
 
     bool operator==(const StageKeyPackField &) const = default;
 };
 
 // Packed grouped key layout across 1 (64b), 2 (128b + 8b nmask in header), or 3 (192b) words.
+// Finalization contract for J3b:
+//   - fused_finalize_compat == 1u iff key_words <= 2u, no key is I128, and no key has
+//     requires_rep_gather == 1u (F32/F64). Such plans can unpack keys directly with
+//     FusedBFinalizeFromSlotsKernel in fused_agg_finalize.hip.
+//   - fused_finalize_compat == 0u requires extended J3b finalization: rep-row gather for
+//     F32/F64 keys (preserving negative zero bit-exactness while grouping signed zeros
+//     together), 1-key I128 unpack from (d_ht_k1, d_ht_k2), or 3-word 192-bit unpack.
 struct StageKeyPackPlan {
     uint8_t num_keys = 0u;
-    uint8_t key_words = 0u;     // 1, 2, or 3
-    uint8_t key_is_128 = 0u;    // 1 iff key_words == 2 (matches FusedBFinalPlan.key_is_128)
-    uint8_t key_has_nulls = 0u; // 1 iff nullable keys are tracked
-    uint8_t single_direct = 0u; // 1 iff num_keys == 1 && key_words == 1
-    uint8_t extra_slots = 0u;   // Extra sentinel/null slots appended past ht_cap
+    uint8_t key_words = 0u;             // 1, 2, or 3
+    uint8_t key_is_128 = 0u;            // 1 iff key_words == 2 (matches FusedBFinalPlan.key_is_128)
+    uint8_t key_has_nulls = 0u;         // 1 iff nullable keys are tracked
+    uint8_t single_direct = 0u;         // 1 iff num_keys == 1 && key_words == 1
+    uint8_t extra_slots = 0u;           // Extra sentinel/null slots appended past ht_cap
+    uint8_t fused_finalize_compat = 0u; // 1 iff directly compatible with fused_agg_finalize.hip
+    uint8_t _pad = 0u;
     uint16_t total_bits = 0u;
     StageKeyPackField fields[kStageMaxKeys]{};
 

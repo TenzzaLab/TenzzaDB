@@ -80,7 +80,9 @@ void EmitTypedValueStore(const DialectOps &dialect,
 } // namespace
 
 StageEmitter::StageEmitter(const DialectOps &dialect) : dialect_(dialect) {
-    RegisterAllStageSinkEmitters(*this);
+    if (dialect_.Kind() == DialectKind::CUDA_HIP) {
+        RegisterAllStageSinkEmitters(*this);
+    }
 }
 
 void StageEmitter::RegisterSinkEmitter(StageKind kind, StageSinkEmitterFn fn) {

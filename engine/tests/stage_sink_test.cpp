@@ -103,6 +103,9 @@ void TestComputeStageKeyPackPlan() {
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 1u && plan.key_is_128 == 0u && plan.single_direct == 1u);
         assert(plan.extra_slots == 2u && plan.fields[0].val_bits == 64u);
+        const bool is_flt = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
+        assert(plan.fields[0].requires_rep_gather == (is_flt ? 1u : 0u));
+        assert(plan.fused_finalize_compat == (is_flt ? 0u : 1u));
         AssertNoBitOverlap(plan);
     }
     {
@@ -113,8 +116,9 @@ void TestComputeStageKeyPackPlan() {
         s.key_is_dict_u32[0] = 1u;
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 1u && plan.single_direct == 1u && plan.fields[0].is_dict_code == 1u);
+        assert(plan.fields[0].requires_rep_gather == 0u && plan.fused_finalize_compat == 1u);
     }
-    // 2. Single 1-key I128 -> key_words=2, key_is_128=1, extra_slots=0.
+    // 2. Single 1-key I128 -> key_words=2, key_is_128=1, extra_slots=0, fused_finalize_compat=0.
     {
         StageSinkSpec s{};
         s.kind = StageKind::AGG_GROUPED;
@@ -123,9 +127,10 @@ void TestComputeStageKeyPackPlan() {
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 2u && plan.key_is_128 == 1u && plan.single_direct == 0u);
         assert(plan.extra_slots == 0u && plan.fields[0].val_bits == 128u);
+        assert(plan.fields[0].requires_rep_gather == 0u && plan.fused_finalize_compat == 0u);
         AssertNoBitOverlap(plan);
     }
-    // 3. Multi-key 64b packed (I32 + I16 + I8 + BOOL = 57 + 4 = 61 <= 64).
+    // 3. Multi-key 64b packed (I32 + I16 + I8 + BOOL = 57 + 4 = 61 <= 64) & 64b with F32.
     {
         StageSinkSpec s{};
         s.kind = StageKind::AGG_GROUPED;
@@ -137,10 +142,24 @@ void TestComputeStageKeyPackPlan() {
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 1u && plan.key_is_128 == 0u && plan.single_direct == 0u);
         assert(plan.extra_slots == 1u && plan.total_bits == 61u);
-        for (uint32_t k = 0u; k < 4u; ++k) assert(plan.fields[k].has_null_bit == 1u);
+        assert(plan.fused_finalize_compat == 1u);
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            assert(plan.fields[k].has_null_bit == 1u && plan.fields[k].requires_rep_gather == 0u);
+        }
         AssertNoBitOverlap(plan);
     }
-    // 4. Multi-key 128b packed (3x I32 = 96b, 2x I64 = 128b, 8x I16 = 128b, Dict + F64 + F32 = 128b).
+    {
+        StageSinkSpec s{};
+        s.kind = StageKind::AGG_GROUPED;
+        s.num_keys = 2u;
+        s.key_dtypes[0] = TENZZA_DTYPE_F32;
+        s.key_dtypes[1] = TENZZA_DTYPE_I16;
+        assert(ComputeStageKeyPackPlan(s, plan, err));
+        assert(plan.key_words == 1u && plan.fused_finalize_compat == 0u);
+        assert(plan.fields[0].requires_rep_gather == 1u && plan.fields[1].requires_rep_gather == 0u);
+        AssertNoBitOverlap(plan);
+    }
+    // 4. Multi-key 128b packed (Dict + F64 + F32 = 128b -> rep_gather, 8x I16 = 128b -> compat).
     {
         StageSinkSpec s{};
         s.kind = StageKind::AGG_GROUPED;
@@ -150,7 +169,9 @@ void TestComputeStageKeyPackPlan() {
         s.key_dtypes[2] = TENZZA_DTYPE_F32;
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 2u && plan.key_is_128 == 1u && plan.extra_slots == 0u);
-        assert(plan.fields[0].is_dict_code == 1u);
+        assert(plan.fields[0].is_dict_code == 1u && plan.fields[0].requires_rep_gather == 0u);
+        assert(plan.fields[1].requires_rep_gather == 1u && plan.fields[2].requires_rep_gather == 1u);
+        assert(plan.fused_finalize_compat == 0u);
         AssertNoBitOverlap(plan);
     }
     {
@@ -160,6 +181,7 @@ void TestComputeStageKeyPackPlan() {
         for (uint32_t k = 0u; k < 8u; ++k) s.key_dtypes[k] = TENZZA_DTYPE_I16;
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 2u && plan.key_is_128 == 1u && plan.total_bits == 128u);
+        assert(plan.fused_finalize_compat == 1u);
         AssertNoBitOverlap(plan);
     }
     // 5. Multi-key 192b packed: with null bits (4x I32 + 2x I16 = 160 + 6 = 166 <= 192) & full 192b (6x I32).
@@ -175,7 +197,7 @@ void TestComputeStageKeyPackPlan() {
         s.key_dtypes[5] = TENZZA_DTYPE_I16;
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 3u && plan.key_is_128 == 0u && plan.key_has_nulls == 1u);
-        assert(plan.total_bits == 166u);
+        assert(plan.total_bits == 166u && plan.fused_finalize_compat == 0u);
         for (uint32_t k = 0u; k < 6u; ++k) assert(plan.fields[k].has_null_bit == 1u);
         AssertNoBitOverlap(plan);
     }
@@ -186,6 +208,7 @@ void TestComputeStageKeyPackPlan() {
         for (uint32_t k = 0u; k < 6u; ++k) s.key_dtypes[k] = TENZZA_DTYPE_I32;
         assert(ComputeStageKeyPackPlan(s, plan, err));
         assert(plan.key_words == 3u && plan.key_has_nulls == 0u && plan.total_bits == 192u);
+        assert(plan.fused_finalize_compat == 0u);
         AssertNoBitOverlap(plan);
     }
     // 6. Fail-closed cases.
@@ -262,13 +285,16 @@ void TestUngroupedReduceSink() {
     assert(res.source.find("reduceA0F64(") != std::string::npos);
     assert(res.source.find("reduceA0MinMax(") != std::string::npos);
     assert(res.source.find("reduceA0MinMaxI128(") != std::string::npos);
-    assert(res.source.find("if (sp[0].u2 != sign_ext) atomicOr(&d_flags[0], 1u);") != std::string::npos);
+    // P0-1: safe_i128_hi order-safety fallback guard, zero per-block d_flags[0] false-overflow check.
+    assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
+    assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; }") != std::string::npos);
+    assert(res.source.find("if (sp[0].u2 != sign_ext)") == std::string::npos);
     assert(res.source.find("af1_bits") != std::string::npos);
     assert(res.source.find("af4_bits") != std::string::npos);
     assert(res.source.find("s_in0_mask") != std::string::npos);
     assert(res.source.find("refreshCompCache") != std::string::npos);
 
-    // Fail-closed checks: unsupported agg_op, bad val_transform, SUM_I128 on F64.
+    // Fail-closed checks: unsupported agg_op, bad val_transform, SUM_I128 on F64, checked_i128 on non-I128.
     {
         StageIR bad = ir;
         bad.sink.num_aggs = 1u;
@@ -279,6 +305,12 @@ void TestUngroupedReduceSink() {
         assert(!CanonicalizeAndEmit(emitter, bad).ok);
 
         bad.sink.aggs[0] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_F64, TENZZA_DTYPE_I128, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        assert(!CanonicalizeAndEmit(emitter, bad).ok);
+
+        bad.sink.aggs[0] = {TENZZA_AGG_OP_SUM_CHECKED_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 0u, 1u, 0u, 0u, 1u, TENZZA_AGG_VAL_IDENTITY, {}};
+        assert(!CanonicalizeAndEmit(emitter, bad).ok);
+
+        bad.sink.aggs[0] = {TENZZA_AGG_OP_AVG_CHECKED_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_F64, 0u, 1u, 0u, 0u, 1u, TENZZA_AGG_VAL_IDENTITY, {}};
         assert(!CanonicalizeAndEmit(emitter, bad).ok);
     }
 }
@@ -322,9 +354,14 @@ void TestGroupedAggSinks() {
         assert(res.source.find("doubleOrderKey(") != std::string::npos);
         assert(res.source.find("doubleMinMaxOrderKey(") != std::string::npos);
         assert(res.source.find("0xFFFFFFFFu") != std::string::npos);
+        // P1-2: s_stop must capture local_ovf || local_fb even if d_flags == nullptr.
+        assert(res.source.find("if (local_ovf || local_fb || local_aborted) atomicOr(&s_stop, 1u);") != std::string::npos);
+        // P2: lookupSmem128 uses volatile stores + __threadfence_block() instead of 64-bit SMEM atomicExch.
+        assert(res.source.find("*reinterpret_cast<volatile Word*>(&rk0[s]) = k0;") != std::string::npos);
+        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s])") == std::string::npos);
     }
 
-    // 2. SmemHashAggSink: 6-key 192b + 8 I128 aggs stays <= 36 KiB SMEM.
+    // 2. SmemHashAggSink: 6-key 192b + 8 I128 aggs (with checked I128) stays <= 36 KiB SMEM.
     {
         StageIR ir{};
         ir.kind = StageKind::AGG_GROUPED;
@@ -342,9 +379,10 @@ void TestGroupedAggSinks() {
         ir.sink.num_keys = 6u;
         ir.sink.num_aggs = 8u;
         for (uint8_t a = 0u; a < 8u; ++a) {
-            ir.sink.aggs[a] = {(a % 2u == 0u) ? TENZZA_AGG_OP_SUM_I128 : TENZZA_AGG_OP_MAX,
-                               TENZZA_DTYPE_I128, TENZZA_DTYPE_I128, 6u, 1u, 0u, 0u, 0u,
-                               TENZZA_AGG_VAL_IDENTITY, {}};
+            const int32_t op = (a == 0u) ? TENZZA_AGG_OP_AVG_CHECKED_I128
+                                         : ((a % 2u == 0u) ? TENZZA_AGG_OP_SUM_I128 : TENZZA_AGG_OP_MAX);
+            ir.sink.aggs[a] = {op, TENZZA_DTYPE_I128, (a == 0u) ? TENZZA_DTYPE_F64 : TENZZA_DTYPE_I128,
+                               6u, 1u, 0u, 0u, static_cast<uint8_t>(a == 0u ? 1u : 0u), TENZZA_AGG_VAL_IDENTITY, {}};
         }
         const auto res = CanonicalizeAndEmit(emitter, ir);
         assert(res.ok && res.approx_smem_bytes <= 36864u);
@@ -352,6 +390,10 @@ void TestGroupedAggSinks() {
         assert(res.source.find("lookupSmem192(") != std::string::npos);
         assert(res.source.find("probeGlobal192(") != std::string::npos);
         assert(res.source.find("atomicMinMaxI128(") != std::string::npos);
+        assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
+        assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi)") != std::string::npos);
+        assert(res.source.find("*reinterpret_cast<volatile Word*>(&rk2[s]) = k2;") != std::string::npos);
+        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk2[s])") == std::string::npos);
 
         // Fail-closed when num_aggs > 8.
         ir.sink.num_aggs = 9u;
@@ -359,7 +401,7 @@ void TestGroupedAggSinks() {
         assert(!CanonicalizeAndEmit(emitter, ir).ok);
     }
 
-    // 3. GlobalHashAggSink: 1-key I128 + I128 SUM/MIN/MAX + F64 SUM/MIN/MAX, no SMEM HT.
+    // 3. GlobalHashAggSink: 1-key I128 + checked I128 SUM/AVG + I128 MIN/MAX + F64 SUM/MAX, no SMEM HT.
     {
         StageIR ir{};
         ir.kind = StageKind::AGG_GROUPED;
@@ -377,7 +419,7 @@ void TestGroupedAggSinks() {
         ir.sink.key_regs[0] = 0u;
         ir.sink.key_dtypes[0] = TENZZA_DTYPE_I128;
         ir.sink.num_aggs = 4u;
-        ir.sink.aggs[0] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I128, TENZZA_DTYPE_I128, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_SUM_CHECKED_I128, TENZZA_DTYPE_I128, TENZZA_DTYPE_I128, 0u, 1u, 0u, 0u, 1u, TENZZA_AGG_VAL_IDENTITY, {}};
         ir.sink.aggs[1] = {TENZZA_AGG_OP_MIN, TENZZA_DTYPE_I128, TENZZA_DTYPE_I128, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
         ir.sink.aggs[2] = {TENZZA_AGG_OP_SUM_F64, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
         ir.sink.aggs[3] = {TENZZA_AGG_OP_MAX, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
@@ -388,19 +430,21 @@ void TestGroupedAggSinks() {
         assert(res.source.find("probeGlobal128(") != std::string::npos);
         assert(res.source.find("lookupSmem") == std::string::npos);
         assert(res.source.find("atomicMinMaxI128(") != std::string::npos);
+        assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
+        assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi)") != std::string::npos);
     }
 
-    // 4. DirectArrayAggSink: positive + fail-closed checks.
+    // 4. DirectArrayAggSink: ABI alignment (extra_slots, Word direct_min_key, ht_cap+1/ht_cap, checked I128) + fail-closed checks.
     {
         StageIR ir{};
         ir.kind = StageKind::AGG_GROUPED;
         ir.columns = {
             {TENZZA_DTYPE_I32, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u},
-            {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I128, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u},
         };
         ir.instrs = {
             MakeColInstr(0u, 0u, TENZZA_DTYPE_I32),
-            MakeColInstr(1u, 1u, TENZZA_DTYPE_I64),
+            MakeColInstr(1u, 1u, TENZZA_DTYPE_I128),
         };
         ir.sink.kind = StageKind::AGG_GROUPED;
         ir.sink.agg_mode = StageAggMode::DIRECT_ARRAY;
@@ -409,22 +453,38 @@ void TestGroupedAggSinks() {
         ir.sink.key_dtypes[0] = TENZZA_DTYPE_I32;
         ir.sink.num_aggs = 2u;
         ir.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
-        ir.sink.aggs[1] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[1] = {TENZZA_AGG_OP_AVG_CHECKED_I128, TENZZA_DTYPE_I128, TENZZA_DTYPE_F64, 1u, 1u, 0u, 0u, 1u, TENZZA_AGG_VAL_IDENTITY, {}};
 
         const auto res = CanonicalizeAndEmit(emitter, ir);
         assert(res.ok);
         AssertPortableSource(res.source);
-        assert(res.source.find("Int direct_min_key") != std::string::npos);
+        assert(res.source.find("uint32_t extra_slots") != std::string::npos);
+        assert(res.source.find("Word direct_min_key") != std::string::npos);
         assert(res.source.find("Word direct_range") != std::string::npos);
-        assert(res.source.find("if (direct_range >= ht_cap)") != std::string::npos);
+        assert(res.source.find("if (extra_slots < 2u || ht_cap >= 0xFFFFFFFEULL)") != std::string::npos);
+        assert(res.source.find("slot = uint32_t(ht_cap + 1ULL);") != std::string::npos);
+        assert(res.source.find("if (extra_slots < 1u || ht_cap >= 0xFFFFFFFFULL)") != std::string::npos);
+        assert(res.source.find("slot = uint32_t(ht_cap);") != std::string::npos);
         assert(res.source.find("const Word _enc_k = encodeOrder64(") != std::string::npos);
         assert(res.source.find("d_ht_k0[slot] = _enc_k;") != std::string::npos);
+        assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
+        assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi)") != std::string::npos);
+
+        // Unsigned U64 high-range DirectArrayAggSink uses unsigned Word comparison (no < 0LL check).
+        StageIR u64_ir = ir;
+        u64_ir.columns[0].dtype = TENZZA_DTYPE_U64;
+        u64_ir.instrs[0].result_dtype = TENZZA_DTYPE_U64;
+        u64_ir.sink.key_dtypes[0] = TENZZA_DTYPE_U64;
+        const auto u64_res = CanonicalizeAndEmit(emitter, u64_ir);
+        assert(u64_res.ok);
+        assert(u64_res.source.find("if (_uv < direct_min_key)") != std::string::npos);
+        assert(u64_res.source.find("direct_min_key < 0LL") == std::string::npos);
 
         // Fail-closed: multi-key direct array or float key.
         StageIR bad_multi = ir;
         bad_multi.sink.num_keys = 2u;
-        bad_multi.sink.key_regs[1] = 1u;
-        bad_multi.sink.key_dtypes[1] = TENZZA_DTYPE_I64;
+        bad_multi.sink.key_regs[1] = 0u;
+        bad_multi.sink.key_dtypes[1] = TENZZA_DTYPE_I32;
         assert(!CanonicalizeAndEmit(emitter, bad_multi).ok);
 
         StageIR bad_flt = ir;
@@ -535,10 +595,127 @@ void TestRadixScatterSink() {
     assert(res.source.find("0xD1B54A32D192ED03ULL") != std::string::npos);
     assert(res.source.find("if (d_out_rids) d_out_rids[pos] = r;") != std::string::npos);
     assert(res.source.find("if (d_out_hashes) d_out_hashes[pos] = h;") != std::string::npos);
+    // P1-1: fail-closed entry guard covers pass_mode, 32-bit num_rows cap, and required pass buffers.
+    assert(res.source.find("pass_mode > 1u || num_rows > 0xFFFFFFFFULL || (pass_mode == 0u && !d_block_hist) || (pass_mode == 1u && !d_block_offsets)") != std::string::npos);
 
     // Fail-closed: num_radix_bits > 10 rejected cleanly.
     ir.sink.num_radix_bits = 11u;
     assert(!CanonicalizeAndEmit(emitter, ir).ok);
+}
+
+class StubMetalDialect final : public DialectOps {
+public:
+    DialectKind Kind() const noexcept override { return DialectKind::METAL; }
+    std::string ScalarTypeName(int32_t dt) const override { return base_.ScalarTypeName(dt); }
+    std::string WideTypeName() const override { return base_.WideTypeName(); }
+    std::string GlobalPtr(const std::string &t, bool c, bool r) const override { return base_.GlobalPtr(t, c, r); }
+    std::string ConstPtr(const std::string &t, bool r) const override { return base_.ConstPtr(t, r); }
+    std::string SharedDecl(const std::string &t, const std::string &n, const std::string &s) const override { return base_.SharedDecl(t, n, s); }
+    std::string KernelAttr(uint32_t bt, uint32_t mb) const override { return base_.KernelAttr(bt, mb); }
+    std::string KernelEntryHeader(const std::string &e, uint32_t bt, uint32_t mb, const std::vector<std::string> &p) const override { return base_.KernelEntryHeader(e, bt, mb, p); }
+    std::string ThreadIdxX() const override { return base_.ThreadIdxX(); }
+    std::string BlockIdxX() const override { return base_.BlockIdxX(); }
+    std::string BlockDimX() const override { return base_.BlockDimX(); }
+    std::string GridDimX() const override { return base_.GridDimX(); }
+    std::string BlockBarrier() const override { return base_.BlockBarrier(); }
+    void EmitWaveBallot64(const std::string &p, const std::string &d, const std::string &s, const std::string &t, const std::string &i, std::string &o) const override { base_.EmitWaveBallot64(p, d, s, t, i, o); }
+    void EmitFilterSubTileZeroSkip(const std::string &u, const std::string &a, const std::string &b, const std::string &t, const std::string &i, std::string &o) const override { base_.EmitFilterSubTileZeroSkip(u, a, b, t, i, o); }
+    void EmitFilterSubTileBallot(const std::string &p, const std::string &u, const std::string &r, const std::string &t, const std::string &i, std::string &o) const override { base_.EmitFilterSubTileBallot(p, u, r, t, i, o); }
+    void EmitFilterTileFlushWmask(const std::string &a, const std::string &b, const std::string &t, const std::string &i, std::string &o) const override { base_.EmitFilterTileFlushWmask(a, b, t, i, o); }
+    std::string AtomicAddU64(const std::string &p, const std::string &v) const override { return base_.AtomicAddU64(p, v); }
+    std::string AtomicOrU32(const std::string &p, const std::string &v) const override { return base_.AtomicOrU32(p, v); }
+    std::string AtomicAddF64(const std::string &p, const std::string &v) const override { return base_.AtomicAddF64(p, v); }
+    std::string BitsToFloatExpr(const std::string &b) const override { return base_.BitsToFloatExpr(b); }
+    std::string BitsToDoubleExpr(const std::string &b) const override { return base_.BitsToDoubleExpr(b); }
+    std::string CanonicalizeNegZeroExpr(int32_t dt, const std::string &v) const override { return base_.CanonicalizeNegZeroExpr(dt, v); }
+    std::string CanonicalizeNaNExpr(int32_t dt, const std::string &v) const override { return base_.CanonicalizeNaNExpr(dt, v); }
+    void EmitPrelude(const StagePreludeFlags &f, std::string &o) const override { base_.EmitPrelude(f, o); }
+    void EmitEpilogue(std::string &o) const override { base_.EmitEpilogue(o); }
+
+private:
+    CudaHipDialect base_;
+};
+
+void TestNonCudaHipDialectFailsClosed() {
+    StubMetalDialect metal;
+    StageEmitter metal_emitter(metal);
+
+    // 1. AGG_UNGROUPED
+    {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_UNGROUPED;
+        ir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::AGG_UNGROUPED;
+        ir.sink.agg_mode = StageAggMode::UNGROUPED_A0;
+        ir.sink.num_aggs = 1u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        const auto auto_res = CanonicalizeAndEmit(metal_emitter, ir);
+        assert(!auto_res.ok && auto_res.error.find("no sink emitter") != std::string::npos);
+
+        StageEmitOptions direct_opts{};
+        direct_opts.custom_sink_emitter = EmitUngroupedReduceSink;
+        const auto direct_res = CanonicalizeAndEmit(metal_emitter, ir, direct_opts);
+        assert(!direct_res.ok && direct_res.error.find("CUDA_HIP") != std::string::npos);
+    }
+
+    // 2. AGG_GROUPED (all 3 modes)
+    for (StageAggMode mode : {StageAggMode::SMEM_HASH, StageAggMode::GLOBAL_HASH, StageAggMode::DIRECT_ARRAY}) {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_GROUPED;
+        ir.columns = {{TENZZA_DTYPE_I32, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I32)};
+        ir.sink.kind = StageKind::AGG_GROUPED;
+        ir.sink.agg_mode = mode;
+        ir.sink.num_keys = 1u;
+        ir.sink.key_regs[0] = 0u;
+        ir.sink.key_dtypes[0] = TENZZA_DTYPE_I32;
+        ir.sink.num_aggs = 1u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        const auto auto_res = CanonicalizeAndEmit(metal_emitter, ir);
+        assert(!auto_res.ok);
+
+        StageEmitOptions direct_opts{};
+        direct_opts.custom_sink_emitter = EmitGroupedAggSink;
+        const auto direct_res = CanonicalizeAndEmit(metal_emitter, ir, direct_opts);
+        assert(!direct_res.ok && direct_res.error.find("CUDA_HIP") != std::string::npos);
+    }
+
+    // 3. TOPN_BLOCK
+    {
+        StageIR ir{};
+        ir.kind = StageKind::TOPN_BLOCK;
+        ir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::TOPN_BLOCK;
+        ir.sink.limit_k = 10u;
+        ir.sink.num_order_keys = 1u;
+        ir.sink.order_keys[0] = {0u, 0u, 0u, 0u, TENZZA_DTYPE_I64};
+        assert(!CanonicalizeAndEmit(metal_emitter, ir).ok);
+
+        StageEmitOptions direct_opts{};
+        direct_opts.custom_sink_emitter = EmitBlockTopKSink;
+        const auto direct_res = CanonicalizeAndEmit(metal_emitter, ir, direct_opts);
+        assert(!direct_res.ok && direct_res.error.find("CUDA_HIP") != std::string::npos);
+    }
+
+    // 4. RADIX_SCATTER
+    {
+        StageIR ir{};
+        ir.kind = StageKind::RADIX_SCATTER;
+        ir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::RADIX_SCATTER;
+        ir.sink.num_hash_keys = 1u;
+        ir.sink.num_radix_bits = 4u;
+        ir.sink.hash_key_regs[0] = 0u;
+        assert(!CanonicalizeAndEmit(metal_emitter, ir).ok);
+
+        StageEmitOptions direct_opts{};
+        direct_opts.custom_sink_emitter = EmitRadixScatterSink;
+        const auto direct_res = CanonicalizeAndEmit(metal_emitter, ir, direct_opts);
+        assert(!direct_res.ok && direct_res.error.find("CUDA_HIP") != std::string::npos);
+    }
 }
 
 void TestCustomSinkOverrideStillWorks() {
@@ -573,6 +750,7 @@ int main() {
     TestGroupedAggSinks();
     TestBlockTopKSink();
     TestRadixScatterSink();
+    TestNonCudaHipDialectFailsClosed();
     TestCustomSinkOverrideStillWorks();
     std::puts("stage_sink_test: ALL PASSED");
     return 0;
