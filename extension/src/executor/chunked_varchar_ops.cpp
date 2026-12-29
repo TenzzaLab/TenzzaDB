@@ -15,6 +15,7 @@
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_internal.hpp"
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
@@ -1128,6 +1129,18 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
     const ExecNode &an = *cur; std::vector<ChunkAggSpecInfo> infos; if (!AnalyzeDecomposableAggs(an, infos)) return false;
     const ExecNode *bch = CollectLinearProjChain(an.children[0].get(), bprojs); if (!bch) return false;
     if (!CanReplayAggregateInputs(an, bprojs)) return false;
+    bool allow_limit_early_break = true;
+    auto check_throw = [&](const vector<unique_ptr<Expression>> &es) {
+        for (size_t i = 0u; allow_limit_early_break && i < es.size(); ++i)
+            if (es[i] && ops_detail::PredMayThrowAtRuntime(*es[i])) allow_limit_early_break = false;
+    };
+    if (is_limit) {
+        for (size_t i = 0u; allow_limit_early_break && i < bprojs.size(); ++i) check_throw(bprojs[i]->expressions);
+        for (size_t i = 0u; allow_limit_early_break && i < lprojs.size(); ++i) check_throw(lprojs[i]->expressions);
+        for (size_t i = 0u; allow_limit_early_break && i < uprojs.size(); ++i) check_throw(uprojs[i]->expressions);
+        if (having_filter) check_throw(having_filter->expressions);
+        check_throw(an.groups); check_throw(an.expressions);
+    }
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     const auto &sapi = GetStringExprEngineApi();
     if (!papi.library_loaded || !papi.select_nonzero || !sapi.library_loaded || !sapi.string_concat) return false;
@@ -1287,10 +1300,12 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
             if (pt.row_count > 0ULL) pks.push_back(std::move(pt));
         } else {
             const uint64_t rem = (limit_target > limit_accum) ? (limit_target - limit_accum) : 0ULL;
-            if (ap.row_count > rem) ap = SliceTable(ap, 0ULL, rem, state.device_id);
-            limit_accum += ap.row_count;
-            pks.push_back(std::move(ap));
-            if (limit_accum >= limit_target) break;
+            if (rem > 0ULL) {
+                if (ap.row_count > rem) ap = SliceTable(ap, 0ULL, rem, state.device_id);
+                limit_accum += ap.row_count;
+                pks.push_back(std::move(ap));
+            }
+            if (allow_limit_early_break && limit_accum >= limit_target) break;
         }
     }
     part_u8 = DeviceColumn(); d_local_rids.Reset();

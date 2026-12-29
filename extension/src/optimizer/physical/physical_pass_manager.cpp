@@ -362,7 +362,6 @@ void PhysicalPassManager::AddRule(unique_ptr<IPhysicalRule> rule) {
 PhysicalPassManager PhysicalPassManager::CreateDefault() {
     PhysicalPassManager pm;
     pm.AddRule(MakeDagCteAndRollupShareRule());
-    pm.AddRule(MakeFunctionalDependencyStripRule());
     pm.AddRule(MakeDictPropagationRule());
     return pm;
 }

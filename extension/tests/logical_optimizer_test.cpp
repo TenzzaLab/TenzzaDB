@@ -2372,6 +2372,8 @@ void TestPushJoinBelowOuterJoinRule() {
     }
 }
 
+#include "logical_fd_strip_test.hpp"
+
 } // namespace
 
 int main() {
@@ -2388,12 +2390,13 @@ int main() {
     TestInlineCseCreateSortKeyAndThrowSafety();
     TestLeftJoinIsNullToAntiRule();
     TestPushJoinBelowOuterJoinRule();
+    TestLogicalFdAggregateStripRule();
 
     if (g_failures != 0) {
         std::cerr << "tenzza_logical_optimizer_test FAILED (" << g_failures << " failures)"
                   << std::endl;
         return 1;
     }
-    std::cout << "tenzza_logical_optimizer_test PASSED (all 10 suites)" << std::endl;
+    std::cout << "tenzza_logical_optimizer_test PASSED (all 11 suites)" << std::endl;
     return 0;
 }
