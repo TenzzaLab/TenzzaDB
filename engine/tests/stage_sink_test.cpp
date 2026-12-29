@@ -5,7 +5,6 @@
 //   - BlockTopKSink, RadixScatterSink, auto-registration, portability, and fail-closed guards.
 
 #include "expr/jit_codegen/cuda_hip_dialect.hpp"
-#include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "expr/jit_codegen/stage_bricks_agg_sink.hpp"
 #include "expr/jit_codegen/stage_bricks_topk_scatter_sink.hpp"
 #include "expr/jit_codegen/stage_emitter.hpp"
@@ -17,25 +16,38 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
 
 using namespace tenzza::jit;
 
-// Verify exact bit-for-bit ABI parity with fused_agg_jit.hpp / fused_agg_finalize.hip.
-static_assert(sizeof(StageA0Partial) == sizeof(FusedA0Partial));
-static_assert(offsetof(StageA0Partial, u0) == offsetof(FusedA0Partial, u0));
-static_assert(offsetof(StageA0Partial, u1) == offsetof(FusedA0Partial, u1));
-static_assert(offsetof(StageA0Partial, u2) == offsetof(FusedA0Partial, u2));
-static_assert(offsetof(StageA0Partial, u3) == offsetof(FusedA0Partial, u3));
-static_assert(sizeof(StageAggSoaSlotPtrs) == sizeof(FusedAggSoaSlotPtrs));
-static_assert(offsetof(StageAggSoaSlotPtrs, u64_a) == offsetof(FusedAggSoaSlotPtrs, u64_a));
-static_assert(offsetof(StageAggSoaSlotPtrs, u64_b) == offsetof(FusedAggSoaSlotPtrs, u64_b));
-static_assert(offsetof(StageAggSoaSlotPtrs, u64_c) == offsetof(FusedAggSoaSlotPtrs, u64_c));
-static_assert(offsetof(StageAggSoaSlotPtrs, u64_d) == offsetof(FusedAggSoaSlotPtrs, u64_d));
-static_assert(offsetof(StageAggSoaSlotPtrs, f64_a) == offsetof(FusedAggSoaSlotPtrs, f64_a));
-static_assert(sizeof(StageAggSoaDev) == sizeof(FusedAggSoaDev));
+// Verify exact bit-for-bit layout/ABI contract with fused_agg_finalize.hpp / emitted RTC structs.
+static_assert(std::is_standard_layout_v<StageA0Partial>);
+static_assert(std::is_trivially_copyable_v<StageA0Partial>);
+static_assert(sizeof(StageA0Partial) == 32u);
+static_assert(alignof(StageA0Partial) == 8u);
+static_assert(offsetof(StageA0Partial, u0) == 0u);
+static_assert(offsetof(StageA0Partial, u1) == 8u);
+static_assert(offsetof(StageA0Partial, u2) == 16u);
+static_assert(offsetof(StageA0Partial, u3) == 24u);
+static_assert(std::is_standard_layout_v<StageAggSoaSlotPtrs>);
+static_assert(std::is_trivially_copyable_v<StageAggSoaSlotPtrs>);
+static_assert(sizeof(StageAggSoaSlotPtrs) == 5u * sizeof(void *));
+static_assert(sizeof(StageAggSoaSlotPtrs) == 40u);
+static_assert(alignof(StageAggSoaSlotPtrs) == alignof(void *));
+static_assert(offsetof(StageAggSoaSlotPtrs, u64_a) == 0u);
+static_assert(offsetof(StageAggSoaSlotPtrs, u64_b) == 8u);
+static_assert(offsetof(StageAggSoaSlotPtrs, u64_c) == 16u);
+static_assert(offsetof(StageAggSoaSlotPtrs, u64_d) == 24u);
+static_assert(offsetof(StageAggSoaSlotPtrs, f64_a) == 32u);
+static_assert(std::is_standard_layout_v<StageAggSoaDev>);
+static_assert(std::is_trivially_copyable_v<StageAggSoaDev>);
+static_assert(sizeof(StageAggSoaDev) == kStageMaxGroupedAggs * sizeof(StageAggSoaSlotPtrs));
+static_assert(sizeof(StageAggSoaDev) == 320u);
+static_assert(alignof(StageAggSoaDev) == alignof(StageAggSoaSlotPtrs));
+static_assert(offsetof(StageAggSoaDev, ptrs) == 0u);
 
 void AssertPortableSource(const std::string &src) {
     assert(src.find("cudaMalloc") == std::string::npos);
