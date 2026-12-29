@@ -248,18 +248,12 @@ std::string GetJitDiskCacheRootDir() {
     return "/tmp/tenzza_jit_cache";
 }
 
-std::string GetJitSeedCacheRootDir() {
-    const char *explicit_seed = std::getenv("TENZZA_JIT_SEED_DIR");
-    if (explicit_seed && *explicit_seed) {
-        return std::string(explicit_seed);
-    }
-    // Strict B5 isolation: when an isolated user disk cache directory is configured without
-    // an explicit TENZZA_JIT_SEED_DIR, disable default installed seed fallback so isolated
-    // temp-dir tests observe real compilation and .bin creation.
-    const char *override_disk_dir = std::getenv("TENZZA_JIT_DISK_CACHE_DIR");
-    if (override_disk_dir && *override_disk_dir) {
-        return {};
-    }
+namespace {
+
+// Discovers all existing installed/default read-only seed cache directories without consulting
+// TENZZA_JIT_DISK_CACHE_DIR so ClearDiskCache() always protects them regardless of overrides.
+std::vector<std::filesystem::path> DiscoverInstalledSeedCacheDirs() {
+    std::vector<std::filesystem::path> dirs;
     try {
 #if defined(__linux__) || defined(__APPLE__)
         Dl_info info{};
@@ -273,7 +267,7 @@ std::string GetJitSeedCacheRootDir() {
                 const std::filesystem::path cand = base / "share" / "tenzza" / "jit_seed";
                 std::error_code st_ec;
                 if (std::filesystem::is_directory(cand, st_ec) && !st_ec) {
-                    return cand.string();
+                    dirs.push_back(cand);
                 }
                 const std::filesystem::path parent = base.parent_path();
                 if (parent == base) break;
@@ -287,13 +281,44 @@ std::string GetJitSeedCacheRootDir() {
             const std::filesystem::path home_seed =
                 std::filesystem::path(home) / ".cache" / "tenzza" / "jit_seed";
             if (std::filesystem::is_directory(home_seed, ec) && !ec) {
-                return home_seed.string();
+                dirs.push_back(home_seed);
             }
         }
     } catch (...) {
+        return dirs;
+    }
+    return dirs;
+}
+
+// Component-wise path prefix check on canonicalized paths (immune to partial-name prefix bugs).
+bool IsSameOrDescendantPath(const std::filesystem::path &canon_path,
+                            const std::filesystem::path &canon_prefix) {
+    auto pit = canon_prefix.begin();
+    auto cit = canon_path.begin();
+    for (; pit != canon_prefix.end(); ++pit, ++cit) {
+        if (cit == canon_path.end() || *cit != *pit) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::string GetJitSeedCacheRootDir() {
+    const char *explicit_seed = std::getenv("TENZZA_JIT_SEED_DIR");
+    if (explicit_seed && *explicit_seed) {
+        return std::string(explicit_seed);
+    }
+    // Strict B5 isolation: when an isolated user disk cache directory is configured without
+    // an explicit TENZZA_JIT_SEED_DIR, disable default installed seed fallback so isolated
+    // temp-dir tests observe real compilation and .bin creation.
+    const char *override_disk_dir = std::getenv("TENZZA_JIT_DISK_CACHE_DIR");
+    if (override_disk_dir && *override_disk_dir) {
         return {};
     }
-    return {};
+    const auto dirs = DiscoverInstalledSeedCacheDirs();
+    return dirs.empty() ? std::string{} : dirs.front().string();
 }
 
 bool LoadJitBinaryFromDisk(const std::string &gpu_arch,
@@ -417,25 +442,65 @@ void ClearDiskCache() {
         if (ec || !std::filesystem::is_directory(st) || std::filesystem::is_symlink(st)) {
             return;
         }
-        // Read-only seed protection: never delete files if root matches configured/installed seed dir.
-        const auto matches_seed = [&](const std::string &seed_path) -> bool {
-            if (seed_path.empty()) return false;
-            std::error_code eq_ec;
-            return std::filesystem::equivalent(root, std::filesystem::path(seed_path), eq_ec) && !eq_ec;
-        };
-        if (const char *env_seed = std::getenv("TENZZA_JIT_SEED_DIR")) {
-            if (matches_seed(env_seed)) return;
-        }
-        if (matches_seed(GetJitSeedCacheRootDir())) {
+        std::error_code canon_root_ec;
+        const std::filesystem::path canon_root = std::filesystem::canonical(root, canon_root_ec);
+        if (canon_root_ec || canon_root.empty()) {
             return;
         }
+
+        // Airtight read-only seed protection: collect all configured and installed seed roots
+        // independent of TENZZA_JIT_DISK_CACHE_DIR, refuse to clear any seed dir or descendant,
+        // and prune traversal if an ancestor directory contains a protected seed dir.
+        std::vector<std::filesystem::path> protected_seeds;
+        auto add_protected = [&](const std::filesystem::path &cand) {
+            if (cand.empty()) return;
+            std::error_code s_ec;
+            if (!std::filesystem::is_directory(cand, s_ec) || s_ec) return;
+            const std::filesystem::path canon = std::filesystem::canonical(cand, s_ec);
+            if (!s_ec && !canon.empty()) {
+                protected_seeds.push_back(canon);
+            }
+        };
+        if (const char *env_seed = std::getenv("TENZZA_JIT_SEED_DIR")) {
+            if (*env_seed) add_protected(std::filesystem::path(env_seed));
+        }
+        for (const auto &installed : DiscoverInstalledSeedCacheDirs()) {
+            add_protected(installed);
+        }
+
+        for (const auto &seed_canon : protected_seeds) {
+            std::error_code eq_ec;
+            const bool is_eq =
+                std::filesystem::equivalent(canon_root, seed_canon, eq_ec) && !eq_ec;
+            if (is_eq || IsSameOrDescendantPath(canon_root, seed_canon)) {
+                return;
+            }
+        }
+
         std::filesystem::recursive_directory_iterator it(
             root, std::filesystem::directory_options::skip_permission_denied, ec);
         std::filesystem::recursive_directory_iterator end;
         for (; !ec && it != end; it.increment(ec)) {
             std::error_code entry_ec;
             const auto est = it->symlink_status(entry_ec);
-            if (entry_ec || std::filesystem::is_symlink(est) || !std::filesystem::is_regular_file(est)) {
+            if (entry_ec || std::filesystem::is_symlink(est)) {
+                continue;
+            }
+            if (std::filesystem::is_directory(est)) {
+                bool is_protected = false;
+                for (const auto &seed_canon : protected_seeds) {
+                    std::error_code eq_ec;
+                    if (std::filesystem::equivalent(it->path(), seed_canon, eq_ec) && !eq_ec) {
+                        is_protected = true;
+                        break;
+                    }
+                }
+                if (is_protected) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (!std::filesystem::is_regular_file(est)) {
                 continue;
             }
             const std::string ext = it->path().extension().string();

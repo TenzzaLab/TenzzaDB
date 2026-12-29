@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -58,21 +60,68 @@ struct PrewarmItemResult {
 
 void PrintUsage(const char *prog) {
     std::cout << "Usage: " << prog << " [options]\n"
-              << "  --arch <sm_XX|compute_XX|gfxXXX|auto>  Target GPU architecture (default: auto)\n"
-              << "  --out-dir <path>                       Seed output root (default: share/tenzza/jit_seed)\n"
-              << "  --jobs <N>                             Parallel compile threads (default: min(4, hw))\n"
-              << "  --dry-run                              Validate & emit all StageIR skeletons without compiling\n"
-              << "  --verbose                              Print per-skeleton diagnostics\n"
-              << "  -h, --help                             Show this help message\n";
+              << "  --arch <sm_XX|compute_XX|gfxXXX[:feat...]|auto>  Target GPU architecture (default: auto)\n"
+              << "  --out-dir <path>                                 Seed output root (default: share/tenzza/jit_seed)\n"
+              << "  --jobs <N>                                       Parallel compile threads (default: min(4, hw))\n"
+              << "  --dry-run                                        Validate & emit all StageIR skeletons without compiling\n"
+              << "  --verbose                                        Print per-skeleton diagnostics\n"
+              << "  -h, --help                                       Show this help message\n";
 }
 
-bool IsValidArchToken(const std::string &arch) {
-    if (arch.empty() || arch.size() > 64u) return false;
-    for (char ch : arch) {
-        const unsigned char u = static_cast<unsigned char>(ch);
-        if (!std::isalnum(u) && ch != '_' && ch != '-') return false;
+bool MatchCudaArchPrefix(const std::string &arch, const std::string &prefix) {
+    if (arch.rfind(prefix, 0) != 0) return false;
+    const std::size_t start = prefix.size();
+    std::size_t pos = start;
+    while (pos < arch.size() && std::isdigit(static_cast<unsigned char>(arch[pos]))) {
+        ++pos;
+    }
+    const std::size_t ndigits = pos - start;
+    if (ndigits < 2u || ndigits > 3u) return false;
+    if (pos == arch.size()) return true;
+    // Allow optional single lowercase architecture variant suffix (e.g. sm_90a, sm_100a).
+    return (pos + 1u == arch.size()) &&
+           std::islower(static_cast<unsigned char>(arch[pos])) != 0;
+}
+
+bool MatchRocmGfxTarget(const std::string &arch) {
+    if (arch.rfind("gfx", 0) != 0 || arch.size() <= 3u) return false;
+    std::size_t pos = 3u;
+    const std::size_t base_start = pos;
+    while (pos < arch.size() && std::isalnum(static_cast<unsigned char>(arch[pos]))) {
+        ++pos;
+    }
+    if (pos == base_start) return false;
+    while (pos < arch.size()) {
+        if (arch[pos] != ':') return false;
+        ++pos;
+        const std::size_t feat_start = pos;
+        while (pos < arch.size() && arch[pos] != ':') {
+            const char ch = arch[pos];
+            const unsigned char u = static_cast<unsigned char>(ch);
+            if (!std::isalnum(u) && ch != '_' && ch != '+' && ch != '-') return false;
+            ++pos;
+        }
+        if (pos == feat_start) return false;
     }
     return true;
+}
+
+// Validates explicit GPU architecture target tokens:
+// - Must be non-empty, <= 64 chars, start with ASCII alphanumeric (blocks leading '-' flags)
+// - Restricted to [A-Za-z0-9_:+-] (supports ROCm target-IDs like gfx90a:sramecc+:xnack-)
+// - Must match sm_<digits>[a-z]?, compute_<digits>[a-z]?, or gfx<alnum>(:<feature>)*
+bool IsValidArchToken(const std::string &arch) {
+    if (arch.empty() || arch.size() > 64u) return false;
+    if (!std::isalnum(static_cast<unsigned char>(arch[0]))) return false;
+    for (char ch : arch) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (!std::isalnum(u) && ch != '_' && ch != ':' && ch != '+' && ch != '-') {
+            return false;
+        }
+    }
+    return MatchCudaArchPrefix(arch, "sm_") ||
+           MatchCudaArchPrefix(arch, "compute_") ||
+           MatchRocmGfxTarget(arch);
 }
 
 #ifndef TENZZA_GPU_BACKEND_ROCM
@@ -100,7 +149,8 @@ std::string NormalizeCudaArchFromEnv(const std::string &raw) {
         digits.push_back(ch);
     }
     if (digits.size() < 2u || digits.size() > 3u) return {};
-    return "sm_" + digits;
+    const std::string candidate = "sm_" + digits;
+    return IsValidArchToken(candidate) ? candidate : std::string{};
 }
 
 #else
@@ -158,20 +208,44 @@ bool ParseArgs(int argc, char **argv, PrewarmOptions &opts, std::string &err) {
                 return false;
             }
             opts.arch = argv[++i];
+            if (opts.arch.empty()) {
+                err = "--arch must not be empty";
+                return false;
+            }
+            if (opts.arch != "auto" && !IsValidArchToken(opts.arch)) {
+                err = "invalid --arch value: '" + opts.arch + "'";
+                return false;
+            }
         } else if (arg == "--out-dir") {
             if (i + 1 >= argc) {
                 err = "--out-dir requires a value";
                 return false;
             }
             opts.out_dir = argv[++i];
+            if (opts.out_dir.empty()) {
+                err = "--out-dir must not be empty";
+                return false;
+            }
         } else if (arg == "--jobs") {
             if (i + 1 >= argc) {
                 err = "--jobs requires a positive integer";
                 return false;
             }
+            const char *raw = argv[++i];
+            if (!raw || *raw == '\0') {
+                err = "--jobs must be a positive integer";
+                return false;
+            }
+            for (const char *p = raw; *p; ++p) {
+                if (!std::isdigit(static_cast<unsigned char>(*p))) {
+                    err = "--jobs must be a positive integer";
+                    return false;
+                }
+            }
+            errno = 0;
             char *end = nullptr;
-            const unsigned long parsed = std::strtoul(argv[++i], &end, 10);
-            if (!end || *end != '\0' || parsed == 0UL) {
+            const unsigned long parsed = std::strtoul(raw, &end, 10);
+            if (errno != 0 || end == raw || *end != '\0' || parsed == 0UL) {
                 err = "--jobs must be a positive integer";
                 return false;
             }
@@ -180,6 +254,10 @@ bool ParseArgs(int argc, char **argv, PrewarmOptions &opts, std::string &err) {
             err = "unknown option: " + arg;
             return false;
         }
+    }
+    if (opts.arch.empty()) {
+        err = "--arch must not be empty";
+        return false;
     }
     if (opts.out_dir.empty()) {
         err = "--out-dir must not be empty";
@@ -265,38 +343,67 @@ int main(int argc, char **argv) {
             auto &res = results[idx];
             const auto t0 = SteadyClock::now();
 
-            std::vector<uint8_t> binary;
-            std::string compile_log;
-            const bool compiled = tenzza::jit::CompileToBinaryBytes(
-                /*device=*/-1, arch, item.source, binary, &compile_log);
-            const auto t1 = SteadyClock::now();
-            res.elapsed_ms = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+            try {
+                std::vector<uint8_t> binary;
+                std::string compile_log;
+                const bool compiled = tenzza::jit::CompileToBinaryBytes(
+                    /*device=*/-1, arch, item.source, binary, &compile_log);
+                const auto t1 = SteadyClock::now();
+                res.elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
 
-            if (!compiled || binary.empty()) {
+                if (!compiled || binary.empty()) {
+                    res.ok = false;
+                    res.error = compile_log.empty() ? "RTC offline compile failed" : compile_log;
+                    continue;
+                }
+                if (!tenzza::jit::StoreJitBinaryToDir(opts.out_dir, arch, abi_ver,
+                                                      item.skel.ir_hash, item.skel.kernel_name,
+                                                      binary)) {
+                    res.ok = false;
+                    res.error = "StoreJitBinaryToDir failed for " + item.skel.ir_hash;
+                    continue;
+                }
+                res.ok = true;
+                res.binary_bytes = binary.size();
+            } catch (const std::exception &e) {
+                const auto t1 = SteadyClock::now();
+                res.elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
                 res.ok = false;
-                res.error = compile_log.empty() ? "RTC offline compile failed" : compile_log;
-                continue;
-            }
-            if (!tenzza::jit::StoreJitBinaryToDir(opts.out_dir, arch, abi_ver, item.skel.ir_hash,
-                                                  item.skel.kernel_name, binary)) {
+                res.error = std::string("worker exception: ") + e.what();
+            } catch (...) {
+                const auto t1 = SteadyClock::now();
+                res.elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
                 res.ok = false;
-                res.error = "StoreJitBinaryToDir failed for " + item.skel.ir_hash;
-                continue;
+                res.error = "unexpected non-standard worker exception";
             }
-            res.ok = true;
-            res.binary_bytes = binary.size();
         }
     };
 
     std::vector<std::thread> workers;
     workers.reserve(worker_count > 1u ? worker_count - 1u : 0u);
-    for (unsigned w = 1u; w < worker_count; ++w) {
-        workers.emplace_back(worker_fn);
+    bool pool_failed = false;
+    std::string pool_err;
+    try {
+        for (unsigned w = 1u; w < worker_count; ++w) {
+            workers.emplace_back(worker_fn);
+        }
+        worker_fn();
+    } catch (const std::exception &e) {
+        pool_failed = true;
+        pool_err = e.what();
+    } catch (...) {
+        pool_failed = true;
+        pool_err = "unexpected worker pool exception";
     }
-    worker_fn();
     for (auto &t : workers) {
         if (t.joinable()) t.join();
+    }
+    if (pool_failed) {
+        std::cerr << "[tenzza_jit_prewarm] worker pool error: " << pool_err << "\n";
+        return 1;
     }
 
     const auto t_end = SteadyClock::now();

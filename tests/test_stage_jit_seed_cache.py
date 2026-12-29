@@ -559,6 +559,10 @@ def test_cold_seed_cache_hit_real_sql_queries(tmp_path: Path) -> None:
             "TENZZA_E5_FUSED_AGG_MIN_ROWS": "1",
         },
     )
+    assert len(out["per_q"]) == 4, f"Expected 4 SQL query stats entries: {out}"
+    assert all(h >= 1 and c == 0 for _, h, _, c in out["per_q"]), (
+        f"Every SQL query must hit prewarmed seed cache with 0 compiles: {out['per_q']}"
+    )
     assert out["cache_hits"] >= 4, f"Expected all 4 cold SQL queries to hit prewarmed seed cache: {out}"
     assert out["compile_succeeded"] == 0, f"Expected 0 runtime compiles on seeded SQL queries: {out}"
     assert out["total_compile_us"] == 0, f"Expected 0 us runtime compile time on seeded SQL queries: {out}"
@@ -834,3 +838,115 @@ print(json.dumps({"fname": f"e5expr_{hi.value:016x}{lo.value:016x}.bin"}))
         assert out["st2"]["compile_succeeded"] >= 1
         assert list(user_dir.rglob(target_name)), f"[{label}] Clean compile must persist to user dir"
         assert hashlib.sha256(corrupt_file.read_bytes()).hexdigest() == before_corrupt_sha
+def test_prewarm_cli_argument_validation() -> None:
+    if not PREWARM_BIN.is_file():
+        pytest.skip(f"Missing {PREWARM_BIN}; build engine first")
+
+    invalid_cases = [
+        ["--jobs", "-1", "--dry-run"],
+        ["--jobs", "0", "--dry-run"],
+        ["--jobs", "abc", "--dry-run"],
+        ["--arch", "", "--dry-run"],
+        ["--arch", "--dry-run"],
+        ["--arch", "../bad", "--dry-run"],
+        ["--out-dir", "", "--dry-run"],
+    ]
+    for argv in invalid_cases:
+        proc = subprocess.run(
+            [str(PREWARM_BIN), *argv],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 2, (
+            f"Expected exit code 2 for invalid CLI args {argv!r}, got {proc.returncode}:\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+
+    # ROCm target-ID format (with :feature+/- suffixes) must pass CLI validation & dry-run.
+    rocm_proc = subprocess.run(
+        [str(PREWARM_BIN), "--arch", "gfx90a:sramecc+:xnack-", "--dry-run"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert rocm_proc.returncode == 0, (
+        f"Expected exit code 0 for ROCm target-ID dry-run, got {rocm_proc.returncode}:\n"
+        f"STDOUT:\n{rocm_proc.stdout}\nSTDERR:\n{rocm_proc.stderr}"
+    )
+    assert "arch=gfx90a:sramecc+:xnack-" in rocm_proc.stdout
+
+
+@_REQUIRES_GPU
+def test_clear_disk_cache_protects_installed_seed_and_parent_dir(tmp_path: Path) -> None:
+    fake_home = tmp_path / "fake_home"
+    cache_parent = fake_home / ".cache" / "tenzza"
+    installed_seed = cache_parent / "jit_seed"
+    sibling_user = cache_parent / "jit_cache"
+    sibling_user.mkdir(parents=True)
+
+    _prewarm_into(installed_seed)
+    seed_snap = _snapshot_tree(installed_seed)
+    assert len(seed_snap) >= 25
+
+    clear_script = r"""
+import ctypes as ct, json, os
+lib = ct.CDLL(os.environ["TENZZA_ENGINE_LIBRARY"])
+lib.tenzza_expr_jit_clear_cache.argtypes = []
+lib.tenzza_expr_jit_clear_cache.restype = None
+lib.tenzza_expr_jit_clear_cache()
+print(json.dumps({"cleared": True}))
+"""
+
+    # (a) TENZZA_JIT_DISK_CACHE_DIR == installed_seed (NO TENZZA_JIT_SEED_DIR set):
+    #     ClearDiskCache() must protect installed seed dir and leave 100% of files intact.
+    _run_py_subproc(
+        clear_script,
+        {
+            "HOME": str(fake_home),
+            "TENZZA_JIT_DISK_CACHE": "1",
+            "TENZZA_JIT_DISK_CACHE_CLEAR": "1",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(installed_seed),
+        },
+    )
+    assert _snapshot_tree(installed_seed) == seed_snap, (
+        "ClearDiskCache() deleted or modified files when disk cache dir equaled installed seed dir"
+    )
+
+    # (b) TENZZA_JIT_DISK_CACHE_DIR == descendant of installed_seed (NO TENZZA_JIT_SEED_DIR set):
+    #     ClearDiskCache() must refuse to clear any descendant inside installed seed dir.
+    seed_subdirs = [p for p in installed_seed.iterdir() if p.is_dir()]
+    assert seed_subdirs, f"Expected arch subdir under {installed_seed}"
+    _run_py_subproc(
+        clear_script,
+        {
+            "HOME": str(fake_home),
+            "TENZZA_JIT_DISK_CACHE": "1",
+            "TENZZA_JIT_DISK_CACHE_CLEAR": "1",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(seed_subdirs[0]),
+        },
+    )
+    assert _snapshot_tree(installed_seed) == seed_snap, (
+        "ClearDiskCache() deleted or modified files when disk cache dir was a seed descendant"
+    )
+
+    # (c) TENZZA_JIT_DISK_CACHE_DIR == parent_of_seed_dir (NO TENZZA_JIT_SEED_DIR set):
+    #     ClearDiskCache() must delete sibling user .bin files while skipping installed_seed/.
+    dummy_user_bin = sibling_user / "dummy_user_entry.bin"
+    dummy_user_bin.write_bytes(b"TZJC_dummy")
+    assert dummy_user_bin.is_file()
+    _run_py_subproc(
+        clear_script,
+        {
+            "HOME": str(fake_home),
+            "TENZZA_JIT_DISK_CACHE": "1",
+            "TENZZA_JIT_DISK_CACHE_CLEAR": "1",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(cache_parent),
+        },
+    )
+    assert not dummy_user_bin.exists(), (
+        "ClearDiskCache() did not clear sibling user .bin under parent directory"
+    )
+    assert _snapshot_tree(installed_seed) == seed_snap, (
+        "ClearDiskCache() descended into installed seed dir when clearing its parent directory"
+    )
