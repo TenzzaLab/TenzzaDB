@@ -441,12 +441,16 @@ bool ExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &lhs
     };
     if (lhs_is_super) {
         lhs_out = ExecuteJoinChildNode(state, lhs_node); EnsureHostTableUploadedToGpu(state, lhs_out);
-        if (lhs_out.columns.size() != sl.out_phys_cols.size()) { rhs_out = ExecuteJoinChildNode(state, rhs_node); EnsureHostTableUploadedToGpu(state, rhs_out); }
-        else rhs_out = derive(lhs_out, rhs_node);
+        if (lhs_out.columns.size() != sl.out_phys_cols.size()) {
+            ScopedStoreRefPinGuard lhs_pin(lhs_out, nullptr);
+            rhs_out = ExecuteJoinChildNode(state, rhs_node); EnsureHostTableUploadedToGpu(state, rhs_out);
+        } else rhs_out = derive(lhs_out, rhs_node);
     } else {
         rhs_out = ExecuteJoinChildNode(state, rhs_node); EnsureHostTableUploadedToGpu(state, rhs_out);
-        if (rhs_out.columns.size() != sr.out_phys_cols.size()) { lhs_out = ExecuteJoinChildNode(state, lhs_node); EnsureHostTableUploadedToGpu(state, lhs_out); }
-        else lhs_out = derive(rhs_out, lhs_node);
+        if (rhs_out.columns.size() != sr.out_phys_cols.size()) {
+            ScopedStoreRefPinGuard rhs_pin(rhs_out, nullptr);
+            lhs_out = ExecuteJoinChildNode(state, lhs_node); EnsureHostTableUploadedToGpu(state, lhs_out);
+        } else lhs_out = derive(rhs_out, lhs_node);
     }
     return true;
 }
@@ -516,6 +520,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     };
     auto finish_unmatched_probe_all = [&](const DeviceTable &btbl) -> bool {
         DeviceTable pt = ExecuteJoinChildNode(state, *node.children[probe_side]); EnsureHostTableUploadedToGpu(state, pt);
+        ScopedStoreRefPinGuard pt_pin(pt, nullptr);
         if (pt.row_count == 0ULL) return finish_empty_sip(false);
         DeviceTable res; res.row_count = pt.row_count; res.device_id = state.device_id; res.bindings = node.output_bindings;
         ShareFilterBitmaskMeta(pt, res);
@@ -570,6 +575,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
             build_table = std::move(slim);
         }
     }
+    ScopedStoreRefPinGuard build_pin(build_table, nullptr);
     EnsureCompactedOnGpu(build_table, state.device_id);
     JoinAqeBreakerDecision sip_breaker_dec; bool has_sip_breaker_dec = false;
     if (opts_opt != nullptr) {

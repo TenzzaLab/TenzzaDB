@@ -674,7 +674,15 @@ void ScratchArenaPool::SetBudgetEvictCallback(BudgetEvictCallback cb) {
 void ScratchArenaPool::SetArbitratorBudgetBytes(uint64_t budget_bytes) {
     arbitrator_budget_bytes_.store(budget_bytes, std::memory_order_release);
     if (budget_bytes > 0ULL) {
-        (void)TrimIdleHeavySlots(device_id_, /*aggressive=*/false);
+        int target_dev = 0;
+        {
+            std::unique_lock<std::mutex> lk(pool_mu_, std::try_to_lock);
+            if (lk.owns_lock() && device_id_ >= 0) {
+                target_dev = device_id_;
+            }
+        }
+        const bool aggressive = (ResidentScratchBytes() > budget_bytes / 4ULL);
+        (void)TrimIdleHeavySlots(target_dev, aggressive);
     }
 }
 
@@ -685,6 +693,9 @@ uint64_t ScratchArenaPool::ResidentScratchBytes() const noexcept {
 
 uint64_t ScratchArenaPool::TrimIdleHeavySlots(int device_id, bool aggressive) {
     const size_t heavy_base = HeavySlotBaseBytes(device_id);
+    const size_t eff_budget = EffectiveVramBudgetBytes();
+    const bool trim_all_idle =
+        aggressive || (eff_budget > 0u && ResidentScratchBytes() > eff_budget / 4u);
     std::vector<ExecContextSlot *> claimed;
     {
         // Use try_to_lock so VRAM-pressure reclamation from any lock level is deadlock-free.
@@ -693,7 +704,7 @@ uint64_t ScratchArenaPool::TrimIdleHeavySlots(int device_id, bool aggressive) {
         for (ExecContextSlot *slot : slots_) {
             if (!slot || slot->in_use.load(std::memory_order_relaxed)) continue;
             if (slot->d_base == nullptr || slot->device_id != device_id) continue;
-            if (aggressive || (slot->lane == ExecLane::HEAVY && slot->d_cap > heavy_base)) {
+            if (trim_all_idle || (slot->lane == ExecLane::HEAVY && slot->d_cap > heavy_base)) {
                 slot->in_use.store(true, std::memory_order_relaxed);
                 claimed.push_back(slot);
             }

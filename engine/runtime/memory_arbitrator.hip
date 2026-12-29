@@ -971,9 +971,12 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
 
             uint64_t tier1_freed = TrimIdleByBytes(excess);
             if (device_id_ == 0) {
+                const uint64_t eff_budget = EffectiveBudgetBytes();
+                const bool aggressive_scratch =
+                    (scratch_live > eff_budget / 4ULL) || (projected_tracked > eff_budget);
+                tier1_freed += tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(
+                    device_id_, aggressive_scratch);
                 tenzza::storage::internal::DrainIdleScratchPools();
-                tier1_freed +=
-                    tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/false);
             }
             if (tier1_freed > 0ULL) {
                 reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -1065,8 +1068,9 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
         // OOM Recovery Tier 1: drain all idle slabs, scratch slots, fast_pool, codec workspaces.
         uint64_t t1 = TrimIdleByBytes(std::numeric_limits<uint64_t>::max());
         if (device_id_ == 0) {
+            t1 += tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(
+                device_id_, /*aggressive=*/true);
             tenzza::storage::internal::DrainIdleScratchPools();
-            t1 += tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/true);
             if (use_pool) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (void *reclaimed = ArenaAllocLocked(query_id, pool_class, bytes, need_bytes)) {
@@ -1335,7 +1339,8 @@ int32_t MemoryArbitrator::Reclaim(uint64_t target_free_bytes, uint64_t *freed_by
 
         tenzza::storage::internal::DrainIdleScratchPools();
         const uint64_t scratch_freed =
-            tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/true);
+            tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(
+                device_id_, /*aggressive=*/true);
 
         uint64_t extra_freed = scratch_freed;
         if (had_before) {

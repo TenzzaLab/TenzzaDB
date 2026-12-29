@@ -20,6 +20,7 @@
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_agg_stats_regr.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/extended_op_classifiers.hpp"
 #include "tenzza_sort_api.h"
@@ -461,8 +462,10 @@ DeviceTable ExecutePositionalJoinNode(ExecRuntimeState &state, const ExecNode &n
     CheckQueryCancelled(state.exec_ctx.client);
     if (node.children.size() != 2u || !node.children[0] || !node.children[1])
         throw InternalException("POSITIONAL JOIN node requires exactly 2 children");
-    DeviceTable lhs = ExecuteExecNode(state, *node.children[0]), rhs = ExecuteExecNode(state, *node.children[1]);
-    EnsureHostTableUploadedToGpu(state, lhs); EnsureHostTableUploadedToGpu(state, rhs);
+    DeviceTable lhs = ExecuteExecNode(state, *node.children[0]); EnsureHostTableUploadedToGpu(state, lhs);
+    ops_detail::ScopedStoreRefPinGuard lhs_pin(lhs, nullptr);
+    DeviceTable rhs = ExecuteExecNode(state, *node.children[1]); EnsureHostTableUploadedToGpu(state, rhs);
+    ops_detail::ScopedStoreRefPinGuard rhs_pin(rhs, nullptr);
     EnsureCompactedOnGpu(lhs, state.device_id); EnsureCompactedOnGpu(rhs, state.device_id);
 
     const uint64_t out_rows = std::max<uint64_t>(lhs.row_count, rhs.row_count);

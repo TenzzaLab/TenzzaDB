@@ -12,6 +12,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_join_sip.hpp"
+#include "executor/ops_window_partitioned.hpp"
 
 #include "abi/column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -700,8 +701,10 @@ bool ExecuteDisjunctiveInnerCountStarOnGpu(ExecRuntimeState &state, const ExecNo
         }
     }
     if (teq > TENZZA_JOIN_MAX_KEYS) return false;
-    DeviceTable lhs = ExecuteJoinChildNode(state, *cur->children[0]), rhs = ExecuteJoinChildNode(state, *cur->children[1]);
-    EnsureHostTableUploadedToGpu(state, lhs); EnsureHostTableUploadedToGpu(state, rhs);
+    DeviceTable lhs = ExecuteJoinChildNode(state, *cur->children[0]); EnsureHostTableUploadedToGpu(state, lhs);
+    ScopedStoreRefPinGuard lhs_pin(lhs, nullptr);
+    DeviceTable rhs = ExecuteJoinChildNode(state, *cur->children[1]); EnsureHostTableUploadedToGpu(state, rhs);
+    ScopedStoreRefPinGuard rhs_pin(rhs, nullptr);
     const uint64_t le = EffectiveObservedRows(lhs), re = EffectiveObservedRows(rhs);
     if (!le || !re) { out_table = BuildCountStarResultTable(state, agg, 0LL); return true; }
     const bool bil = (le <= re); DeviceTable &btbl = bil ? lhs : rhs, &ptbl = bil ? rhs : lhs;

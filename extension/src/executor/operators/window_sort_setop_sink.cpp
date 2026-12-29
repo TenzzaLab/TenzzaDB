@@ -899,9 +899,10 @@ void GpuSetOpSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &
 // Single exhaustive switch over plan::SetOpDispatchKind.
 DeviceTable GpuSetOpSink::Execute(const PipelineNodeExecCallback *ccb) {
     ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
-    DeviceTable lhs = ExecuteWssChildNode(state_, *node_.children[0], ccb), rhs = ExecuteWssChildNode(state_, *node_.children[1], ccb);
-    EnsureHostTableUploadedToGpu(state_, lhs); EnsureHostTableUploadedToGpu(state_, rhs);
-    ScopedStoreRefPinGuard setop_pin_l(lhs, nullptr), setop_pin_r(rhs, nullptr);
+    DeviceTable lhs = ExecuteWssChildNode(state_, *node_.children[0], ccb); EnsureHostTableUploadedToGpu(state_, lhs);
+    ScopedStoreRefPinGuard setop_pin_l(lhs, nullptr);
+    DeviceTable rhs = ExecuteWssChildNode(state_, *node_.children[1], ccb); EnsureHostTableUploadedToGpu(state_, rhs);
+    ScopedStoreRefPinGuard setop_pin_r(rhs, nullptr);
     EnsureCompactedOnGpu(lhs, state_.device_id); EnsureCompactedOnGpu(rhs, state_.device_id);
     const size_t ncols = node_.output_types.size();
     if (!ncols || lhs.columns.size() != ncols || rhs.columns.size() != ncols)

@@ -956,9 +956,15 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
         if (ExecuteSipHashJoinWithOpts(state_, node_, &base_opts, sip_out)) return sip_out;
     }
     DeviceTable lhs, rhs;
+    std::unique_ptr<ScopedStoreRefPinGuard> lhs_pin, rhs_pin;
     if (!ExecuteIdenticalScanFilterPair(state_, *node_.children[0], *node_.children[1], lhs, rhs)) {
-        lhs = ExecuteJoinChildNode(state_, *node_.children[0]); rhs = ExecuteJoinChildNode(state_, *node_.children[1]);
-        EnsureHostTableUploadedToGpu(state_, lhs); EnsureHostTableUploadedToGpu(state_, rhs);
+        lhs = ExecuteJoinChildNode(state_, *node_.children[0]); EnsureHostTableUploadedToGpu(state_, lhs);
+        lhs_pin.reset(new ScopedStoreRefPinGuard(lhs, nullptr));
+        rhs = ExecuteJoinChildNode(state_, *node_.children[1]); EnsureHostTableUploadedToGpu(state_, rhs);
+        rhs_pin.reset(new ScopedStoreRefPinGuard(rhs, nullptr));
+    } else {
+        lhs_pin.reset(new ScopedStoreRefPinGuard(lhs, nullptr));
+        rhs_pin.reset(new ScopedStoreRefPinGuard(rhs, nullptr));
     }
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state_.device_id);
     const bool allow_swap = (node_.join_type == JoinType::INNER) && (!phys_plan_.cost_selected || phys_plan_.aqe_fallback.allow_side_swap);
@@ -1051,6 +1057,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
     }
     const size_t producer_idx = node_.delim_flipped ? 1u : 0u, consumer_idx = node_.delim_flipped ? 0u : 1u;
     DeviceTable producer_table = ExecuteJoinChildNode(state_, *node_.children[producer_idx]); EnsureHostTableUploadedToGpu(state_, producer_table);
+    ScopedStoreRefPinGuard producer_pin(producer_table, nullptr);
     bool delim_exprs_direct = true;
     for (size_t i = 0u; i < node_.duplicate_eliminated_columns.size(); ++i) {
         if (!node_.duplicate_eliminated_columns[i]) { delim_exprs_direct = false; break; }
@@ -1096,7 +1103,9 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
         ScopedDelimStackEntryGuard stack_guard(state_.delim_stack, &entry->table);
         consumer_table = ExecuteJoinChildNode(state_, *node_.children[consumer_idx]);
     }
-    EnsureHostTableUploadedToGpu(state_, consumer_table); EnsureCompactedOnGpu(consumer_table, state_.device_id);
+    EnsureHostTableUploadedToGpu(state_, consumer_table);
+    ScopedStoreRefPinGuard consumer_pin(consumer_table, nullptr);
+    EnsureCompactedOnGpu(consumer_table, state_.device_id);
     if (consumer_table.row_count == 0ULL && state_.forced_variant.empty()) {
         const bool empty_out = (node_.join_type == JoinType::INNER) || (node_.join_type == JoinType::SEMI && !node_.delim_flipped) ||
             (node_.join_type == JoinType::RIGHT_SEMI && node_.delim_flipped);
