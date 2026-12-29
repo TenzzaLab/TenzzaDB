@@ -10,32 +10,33 @@ Data and control flow strictly top-down — **zero reverse includes** (enforced 
 
 ```text
 DuckDB LogicalPlan
-  -> extension/src/plan/       [OWNER:PLAN_ADMIT]      Capability admission & pure Physical IR
-  -> extension/src/optimizer/  [OWNER:OPTIMIZER_ROUTE] Static route, cost, conservative AOT, AQE policy
-  -> extension/src/planner/    [OWNER:PLANNER_LOWER]   One-time PhysicalExprPlan & GpuPipelineGraph lowering
-  -> extension/src/executor/   [OWNER:EXECUTOR_EXEC]   Scheduler + AQE + 3-Facet Operators + ExprOp Table
-       |-> aqe_runtime.*       [OWNER:AQE_RUNTIME]     ONLY runtime adaptive decision maker
-       |-> abi/                Pure-C11 dynamic loader bridge to libtenzza_engine (184 symbols)
-       `-> storage/            [OWNER:STORAGE_IO]      .tzdb / DuckDB / Parquet / Vortex adapters
+  -> extension/src/common/     Pure leaf flags (`ExecutionTier`, `TenzzaSchedulerPolicy` + `TENZZA_SCHEDULER` `SettingScope::LOCAL`)
+  -> extension/src/plan/       [OWNER:PLAN_ADMIT]      Capability admission & pure Physical IR (`GpuSchedulerRouteKind`)
+  -> extension/src/optimizer/  [OWNER:OPTIMIZER_ROUTE] Static route, cost, conservative AOT, `gpu_scheduler_eligibility.*` (`DS=0`/`DS=1` symmetric + `skip_gpu_over_vram` suppression)
+  -> extension/src/planner/    [OWNER:PLANNER_LOWER]   One-time `PhysicalExprPlan`, `GpuPipelineGraph`, & stateless `gpu_scheduler_lowerer.*`
+  -> extension/src/executor/   [OWNER:EXECUTOR_EXEC]   Dual-Scheduler (`CpuScheduler` + `gpu_scheduler_adapter.*`) + AQE + 3-Facet Operators + ExprOp Table
+       |-> aqe_runtime.*       [OWNER:AQE_RUNTIME]     ONLY runtime adaptive & dual-scheduler decision maker (`SelectActiveScheduler`)
+       |-> abi/                Pure-C11 dynamic loader bridge to libtenzza_engine (191 symbols, exact 12 headers, 27 ColumnStore slots)
+       `-> storage/            [OWNER:STORAGE_IO]      .tzdb vNext (`tzdb_subpage.*` 16-way Sub-Page index) / DuckDB / Parquet / Vortex adapters
 ```
 
-- **Hard Include Rules**: `plan/` never includes `optimizer/`, `planner/`, or `executor/`. Neither `plan/`, `optimizer/`, nor `planner/` ever includes `executor/`. `executor/` NEVER includes `optimizer/`.
+- **Hard Include Rules**: `common/` has 0 upward includes. `plan/` never includes `optimizer/`, `planner/`, or `executor/`. Neither `plan/`, `optimizer/`, nor `planner/` ever includes `executor/`. `executor/` NEVER includes `optimizer/`.
 - **Compiler Standard**: Strict `-std=c++11`, `0` warnings on modified lines, **0 patches to `third_party/duckdb/`**.
-- **LOC Budget**: `extension/src/executor/` recursive total `.cpp` + `.hpp` MUST remain **`<= 55,000` LOC** (refactor target **`<= 52,000` LOC**); every file `<= 2,500` LOC (soft target `<= 1,500`), pure LF (`0` CR).
+- **LOC Budget (`SC-09`)**: `extension/src/executor/` recursive total `.cpp` + `.hpp` MUST remain **`<= 45,000` LOC** (combined 5-dir `common`+`plan`+`optimizer`+`planner`+`executor` **`<= 112,000` LOC**); every file `<= 2,500` LOC (soft target `<= 1,500`), pure LF (`0` CR).
 
 ---
 
-## 2. Executor Minimalist Contract: Scheduler + AQE + 3-Facet Operators
+## 2. Executor Minimalist Contract: Dual Scheduler + AQE + 3-Facet Operators
 
-Inside `extension/src/executor/`, **nothing except three clean components is permitted**:
+Inside `extension/src/executor/`, **nothing except clean scheduler dispatch, AQE, and 3-facet operators is permitted**:
 
-1. **Scheduler (`pipeline_executor.{hpp,cpp}`)**:
-   - Drives `GpuPipelineGraph` stages and breakers.
-   - Owns `PipelineStreamContext` (async stream ring; zero default-stream stalls), `PipelineBufferRegistry` (ref-counted VRAM buffers, multi-slot sync before free, 0-leak abort drain), cancellation, and breaker callbacks.
-2. **Runtime Adaptation — AQE Only (`aqe_runtime.{hpp,cpp}`)**:
-   - The **sole** runtime decision maker in `executor/`.
-   - Consumes **only measured runtime observations** (`MemoryArbitrator` live headroom, measured post-filter row/byte counts, measured join build cardinality, SMEM/hash overflow signals).
-   - Every transition MUST be authorized by `PhysicalNodePlan::aqe_fallback` and emit an `AqeTriggerRecord` for `EXPLAIN ANALYZE` attribution (`[OWNER:AQE_RUNTIME]`).
+1. **Dual-Scheduler Execution (`pipeline_executor.{hpp,cpp}` & `gpu_scheduler_adapter.{hpp,cpp}`)**:
+   - **`CpuScheduler` (`pipeline_executor.{hpp,cpp}`)**: Drives `GpuPipelineGraph` stages and breakers over `PipelineStreamContext` (async stream ring; zero default-stream stalls), `PipelineBufferRegistry` (ref-counted VRAM buffers, multi-slot sync before free, 0-leak abort drain), cancellation, and breaker callbacks, with single-owner telemetry recording into `TenzzaClientContextState`.
+   - **`GpuSchedulerAdapter` (`gpu_scheduler_adapter.{hpp,cpp}`, `[OWNER:EXECUTOR_EXEC]`)**: Thin deterministic C ABI bridge to the 7 `tenzza_gpu_scheduler_*` exports for `.tzdb` Scan+Agg, SIP Bloom Probe, and Spill Agg. Maintains a mutex-guarded idle handle pool (`<= 16` handles, `0` idle VRAM, per-query exclusive handle isolation for multi-threaded execution), delegates all AST/filter/chunk/SIP lowering to `extension/src/planner/gpu_scheduler_lowerer.{hpp,cpp}` (`[OWNER:PLANNER_LOWER]`) and `extension/src/storage/tzdb_subpage.{hpp,cpp}` (`[OWNER:STORAGE_IO]`), escalates `TENZZA_PRIM_ERR_OVERFLOW -> exec_spill_agg` when `supports_spill` is set, and pairs with bounded `ScopedGpuAdmission` slab-pool reservation + `query_id` wiring (`fragment_executor.cpp`) and `CheckSelectorVramPrecheckRecursive` bypass (`physical_gpu_fragment.cpp`).
+2. **Runtime Adaptation & Scheduler Arbitration — AQE Only (`aqe_runtime.{hpp,cpp}`)**:
+   - The **sole** runtime decision maker in `executor/` (including `AqeRuntimeDriver::SelectActiveScheduler` for the 3-way `auto` dual-scheduler precedence and Option Interaction Matrix).
+   - Consumes **only measured runtime observations** (`TenzzaSchedulerPolicy`, stamped `GpuSchedulerRouteKind`, live `StoreRef` residency, exact `.tzdb` column bytes, `MemoryArbitrator` live headroom, measured post-filter row/byte counts, measured join build cardinality, SMEM/hash overflow signals).
+   - Every transition MUST be authorized by `PhysicalNodePlan::aqe_fallback` (or the dual-scheduler Option Matrix) and emit an `AqeTriggerRecord` for `EXPLAIN ANALYZE` attribution (`[OWNER:AQE_RUNTIME]`).
 3. **3-Facet Physical Operators & Table-Driven `ExprOp`**:
    - **Dataflow Facet**: every physical operator implements `GpuSource` (`Produce`), `GpuOperator` (`Process`), and/or `GpuSink` (`Consume` + `Finalize`), dispatched at pipeline/morsel granularity (zero per-row virtual dispatch). Whole-stage GPU fusion (`E5 JIT` / fused AOT) is exposed as a first-class `FusedStageOp`.
    - **Descriptor Facet**: every operator variant publishes a pure declarative `OperatorDescriptor` (supported shapes/encodings, `AotGateClass`, required `DataFeatureTrust`, cost/memory model hooks) read exclusively by `plan/` and `optimizer/`.
@@ -59,6 +60,10 @@ Inside `extension/src/executor/`, **nothing except three clean components is per
    - Every overflow-checked expression/cast MUST intersect `input.filter_bitmask` so masked-out rows never throw spurious errors.
    - Zero unexpected `host_scalar_rows` (`TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR=1`); keep `levenshtein`/`editdist3` strictly `ALLOWED_MASKED_HOST`.
    - Any CUDA/ROCm-only capability not yet implemented in `engine/metal/` MUST be guarded with `#ifndef __APPLE__` in `extension/src/plan/gpu_capability_contract.hpp`.
+5. **Dual-Scheduler Observability & `.tzdb` vNext Sub-Page Contracts**:
+   - `tenzza_scheduler_stats()` (16 columns, `extension/src/tenzza_status.cpp`) MUST remain observer-safe, hook-exempt in BOTH `PlanContainsStatusFunction` and `PhysicalPlanContainsStatusFunction` (`tenzza_optimizer_hook.cpp`), and strictly **0 `dlopen`** before engine initialization (`IsGpuSchedulerAvailableNow()`), leaving 26-column `tenzza_status()` untouched.
+   - `ClassifyGpuSchedulerEligibility` (`extension/src/optimizer/physical/gpu_scheduler_eligibility.{hpp,cpp}`) MUST classify identically under `DS=0` (`Tier2Spec`) and `DS=1` (`Tier1Base`), and `physical_plan_selector.cpp` suppresses `skip_gpu_over_vram` on `GpuScheduler`-routed nodes only when `ResolveTenzzaSchedulerPolicy != CPU`.
+   - `.tzdb` vNext Sub-Page metadata (`extension/src/storage/tzdb_subpage.{hpp,cpp}`) uses `TZDB_FOOTER_FLAG_SUBPAGE_INDEX = 16u` at footer tail #7, enforces the per-RG `<= +2%` size-inflation gate across all 6 `TzdbSubPageLayoutKind`s (`0..5`), exposes column 8 `has_subpage_index` in `tenzza_tzdb_info()`, and preserves legacy flags across `tenzza_append_tzdb` and `PinDeltaView()`.
 
 ---
 
@@ -75,6 +80,8 @@ Inside `extension/src/executor/`, **nothing except three clean components is per
    flock /tmp/tenzza_gpu_test.lock ctest --test-dir extension/build/release/extension/tenzza --output-on-failure
    flock /tmp/tenzza_gpu_test.lock PYTHONPATH=python:. .venv/bin/python -m pytest -q \
      tests/test_arch_runtime_invariants.py tests/test_shape_first_aqe_no_cliff.py \
+     tests/test_gpu_scheduler_contract.py tests/test_gpu_scheduler_e2e.py \
+     tests/test_gpu_scheduler_diff_corpus.py tests/test_tzdb_subpage_format.py \
      verification/variants/test_dispatch_cliffs.py verification/generalization/test_antihack_metamorphic_and_host_leak.py \
      tests/test_poison_corpus_differential_fuzzer.py
    ```

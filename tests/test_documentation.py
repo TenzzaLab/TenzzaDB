@@ -153,15 +153,18 @@ def test_english_readme_is_source_of_truth_and_preserves_v2_content():
     assert "engine/tilelang/fused_ops.py" in architecture
     assert "tenzza_status()" in architecture
     assert "tenzza_storage_stats()" in architecture
+    assert "tenzza_scheduler_stats()" in architecture
     assert "operator-support-matrix.md" in architecture
 
     assert "tenzza sql" in sql_interface
     assert "tenzza_status()" in sql_interface
     assert "tenzza_storage_stats()" in sql_interface
+    assert "tenzza_scheduler_stats()" in sql_interface
     assert "kernel_tier" in sql_interface
     assert "operator_family" in sql_interface
     assert "physical_variant" in sql_interface
     assert "--read-only" in sql_interface
+    assert "--scheduler" in sql_interface
 
     assert "tenzza_status()" in troubleshooting
     assert "TENZZA_MAX_CPU_THREADS" in troubleshooting
@@ -228,7 +231,9 @@ def test_operator_support_matrix_covers_all_12_c_abi_headers_and_exports():
             f"Public C ABI exports from {rel_header} missing from support matrix: {missing_abi}"
         )
 
-    assert len(exported_total) >= 100
+    assert len(exported_total) == 191, (
+        f"Expected exact 191 exported tenzza_* C ABI declarations, found {len(exported_total)}"
+    )
     for key_sym in (
         "tenzza_device_count",
         "tenzza_device_available",
@@ -240,6 +245,13 @@ def test_operator_support_matrix_covers_all_12_c_abi_headers_and_exports():
         "tenzza_prim_abi_version",
         "tenzza_prim_gather",
         "tenzza_prim_reduce_by_key",
+        "tenzza_gpu_scheduler_probe",
+        "tenzza_gpu_scheduler_create",
+        "tenzza_gpu_scheduler_destroy",
+        "tenzza_gpu_scheduler_exec_scan_agg",
+        "tenzza_gpu_scheduler_exec_sip_probe",
+        "tenzza_gpu_scheduler_exec_spill_agg",
+        "tenzza_gpu_scheduler_stats",
         "tenzza_string_abi_version",
         "tenzza_string_eval_flat",
         "tenzza_expr_abi_version",
@@ -254,6 +266,133 @@ def test_operator_support_matrix_covers_all_12_c_abi_headers_and_exports():
         "duckdb_fallback",
     ):
         assert key_sym in matrix
+
+
+def test_dual_scheduler_and_vnext_subpage_docs_stay_in_sync():
+    architecture = (PROJECT_ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+    sql_interface = (PROJECT_ROOT / "docs/sql-interface.md").read_text(encoding="utf-8")
+    matrix = (PROJECT_ROOT / "docs/operator-support-matrix.md").read_text(encoding="utf-8")
+    engine_agents = (PROJECT_ROOT / "engine/AGENTS.md").read_text(encoding="utf-8")
+    ext_agents = (PROJECT_ROOT / "extension/AGENTS.md").read_text(encoding="utf-8")
+
+    # Lock exact 191 C ABI export count and forbid stale 184 totals across all synced docs.
+    for rel_path, text in (
+        ("docs/architecture.md", architecture),
+        ("docs/operator-support-matrix.md", matrix),
+        ("engine/AGENTS.md", engine_agents),
+        ("extension/AGENTS.md", ext_agents),
+    ):
+        assert "191" in text, f"{rel_path} must document exact 191 tenzza_* exports"
+        assert not re.search(r"\b184\b", text), (
+            f"{rel_path} still references stale 184 export count"
+        )
+    assert not re.search(r"\b184\b", sql_interface), (
+        "docs/sql-interface.md still references stale 184 export count"
+    )
+
+    # Pure LF endings and zero banned sprint-numbered wave tokens in all 4 updated docs.
+    for rel_path in (
+        "docs/architecture.md",
+        "docs/sql-interface.md",
+        "engine/AGENTS.md",
+        "extension/AGENTS.md",
+    ):
+        raw = (PROJECT_ROOT / rel_path).read_bytes()
+        assert b"\r" not in raw, f"{rel_path} contains CR byte"
+        text = raw.decode("utf-8")
+        assert not re.search(r"\bWaves?\s*[1-9](?![0-9])", text, re.IGNORECASE), (
+            f"{rel_path} contains banned wave-number token"
+        )
+
+    # Dual-scheduler six-layer architecture & .tzdb vNext Sub-Page coverage in architecture.md
+    for token in (
+        "TenzzaSchedulerPolicy",
+        "TENZZA_SCHEDULER",
+        "SettingScope::LOCAL",
+        "GpuSchedulerRouteKind",
+        "CpuOnly",
+        "GpuScanAgg",
+        "GpuSipProbe",
+        "GpuSpillAgg",
+        "gpu_scheduler_eligibility",
+        "skip_gpu_over_vram",
+        "gpu_scheduler_lowerer",
+        "aqe_runtime",
+        "SelectActiveScheduler",
+        "gpu_scheduler_adapter",
+        "engine/pipeline/gpu_scheduler/",
+        "metal_gpu_scheduler.mm",
+        "subpage_decode.hpp",
+        "scan_agg_wave.hip",
+        "sip_probe_wave.hip",
+        "spill_agg_wave.hip",
+        "TZDB_FOOTER_FLAG_SUBPAGE_INDEX",
+        "TzdbSubPageLayoutKind",
+        "TzdbSubPageColDirEntry",
+        "TzdbRgSubPageEntry",
+        "tzdb_subpage",
+        "tenzza_scheduler_stats()",
+    ):
+        assert token in architecture, f"docs/architecture.md missing {token!r}"
+
+    # SQL / Python / CLI dual-scheduler & .tzdb vNext Sub-Page surface in sql-interface.md
+    for token in (
+        "tenzza_scheduler",
+        "TENZZA_SCHEDULER",
+        "tenzza_scheduler_stats()",
+        "SCHEDULER_VALUES",
+        "SCHEDULER_STATS_COLUMNS",
+        "TenzzaSchedulerStats",
+        "tenzza.scheduler_stats",
+        "--scheduler",
+        "gpu_scheduler_waves_executed",
+        "gpu_scheduler_io_transport",
+        "SUBPAGE_INDEX",
+        "TENZZA_TZDB_EMIT_SUBPAGE_INDEX",
+        "has_subpage_index",
+        "tenzza_tzdb_info",
+        "tenzza_append_tzdb",
+        "tenzza_compact_tzdb",
+        "TZDB_FOOTER_FLAG_SUBPAGE_INDEX",
+        "WINDOW",
+        "PREPARE",
+    ):
+        assert token in sql_interface, f"docs/sql-interface.md missing {token!r}"
+
+    # All 16 tenzza_scheduler_stats() columns documented in lockstep with python/tenzza/connection.py
+    from tenzza.connection import SCHEDULER_STATS_COLUMNS
+
+    assert len(SCHEDULER_STATS_COLUMNS) == 16
+    for col in SCHEDULER_STATS_COLUMNS:
+        assert col in sql_interface, f"docs/sql-interface.md missing scheduler_stats col {col!r}"
+        assert col in architecture, f"docs/architecture.md missing scheduler_stats col {col!r}"
+
+    # Owner guide lockstep (engine/AGENTS.md & extension/AGENTS.md)
+    for token in (
+        "engine/pipeline/gpu_scheduler/",
+        "metal_gpu_scheduler.mm",
+        "subpage_decode.hpp",
+        "host_abort_flag",
+        "StreamScopedDeviceBuf",
+        "TZDB_FOOTER_FLAG_SUBPAGE_INDEX",
+        "TzdbSubPageLayoutKind",
+    ):
+        assert token in engine_agents, f"engine/AGENTS.md missing {token!r}"
+
+    for token in (
+        "TenzzaSchedulerPolicy",
+        "GpuSchedulerRouteKind",
+        "gpu_scheduler_eligibility",
+        "gpu_scheduler_lowerer",
+        "gpu_scheduler_adapter",
+        "SelectActiveScheduler",
+        "tenzza_scheduler_stats()",
+        "tzdb_subpage",
+        "has_subpage_index",
+        "45,000",
+        "112,000",
+    ):
+        assert token in ext_agents, f"extension/AGENTS.md missing {token!r}"
 
 
 def test_release_security_and_ci_metadata_are_consistent():
@@ -316,6 +455,7 @@ def test_documented_local_cli_entrypoints_have_working_help():
         [sys.executable, "scripts/evolve/verify_candidate.py", "--help"],
         [sys.executable, "scripts/ci/check_code_hygiene.py", "--help"],
         [sys.executable, "scripts/build/verify_packaging.py", "--help"],
+        [sys.executable, "scripts/bench/bench_gpu_scheduler_ooc.py", "--help"],
     ]
     for candidate in (
         Path(sys.executable).parent / "tenzza",
