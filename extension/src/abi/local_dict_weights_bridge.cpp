@@ -356,8 +356,9 @@ bool ExtractDictCodedWeightedDomainOnGpu(const DeviceColumn &src_col,
         td = ShareColumn(src_col);
     }
 
+    const uint32_t effective_max_card = std::min<uint32_t>(max_dict_card, 0x7FFFFFFEu);
     if (!td.IsTransientDict() || td.DictCodesPtr() == nullptr || td.dict_cardinality == 0u ||
-        td.dict_cardinality > max_dict_card ||
+        td.dict_cardinality > effective_max_card ||
         effective_rows <= static_cast<uint64_t>(td.dict_cardinality) * 4ULL) {
         return false;
     }
@@ -367,7 +368,7 @@ bool ExtractDictCodedWeightedDomainOnGpu(const DeviceColumn &src_col,
         td.dict_is_canonical = false;
         td = CanonicalizeTransientDictOnGpu(td, device_id);
         if (!td.IsTransientDict() || td.DictCodesPtr() == nullptr ||
-            td.dict_cardinality > max_dict_card ||
+            td.dict_cardinality > effective_max_card ||
             (td.dict_cardinality > 0u &&
              effective_rows <= static_cast<uint64_t>(td.dict_cardinality) * 4ULL)) {
             return false;

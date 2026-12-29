@@ -227,14 +227,14 @@ bool EvalDictPeeledExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     DeviceColumn mapped;
     if (needs_null) {
         DeviceColumn su32; su32.logical_type = LogicalType::UINTEGER; su32.dtype = TENZZA_DTYPE_U32; su32.row_count = n; su32.device_id = state.device_id; su32.storage_kind = TENZZA_STORAGE_FLAT;
-        su32.data = CopyOrShareDictCodesOnGpu(state, td); su32.valid_bits = CopyOrShareRowValidBitsOnGpu(td, state.device_id); su32.has_nulls = !su32.valid_bits.Empty();
+        su32.data = CopyOrShareDictCodesOnGpu(state, td); if (td.has_nulls) su32.valid_bits = CopyOrShareRowValidBitsOnGpu(td, state.device_id); su32.has_nulls = !su32.valid_bits.Empty();
         mapped = ops_detail::BuildMappedDictCodesOnGpu(state, su32, m, static_cast<int32_t>(m), !ret_vdict);
     }
     if (ret_vdict) {
         DeviceColumn res; res.logical_type = ed.logical_type; res.dtype = TENZZA_DTYPE_VARCHAR; res.row_count = n; res.byte_count = ed.byte_count;
         res.device_id = state.device_id; res.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT; res.dict_cardinality = static_cast<uint32_t>(tiny.row_count);
         res.data = ed.data.Share(); res.offsets = ed.offsets.Share(); res.lengths = ed.lengths.Share();
-        if (ed.has_nulls && !ed.valid_bits.Empty()) { res.dict_valid_bits = ed.valid_bits.Share(); res.has_nulls = true; }
+        if (ed.has_nulls && ed.ValidBitsPtr() != nullptr) { res.dict_valid_bits = CopyOrShareRowValidBitsOnGpu(ed, state.device_id); res.has_nulls = !res.dict_valid_bits.Empty(); }
         res.dict_codes = needs_null ? std::move(mapped.data) : CopyOrShareDictCodesOnGpu(state, td);
         out_col = std::move(res); return true;
     }

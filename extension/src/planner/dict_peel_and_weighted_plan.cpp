@@ -53,6 +53,48 @@ bool IsDeterministicBinaryExpr(const Expression &expr) {
     return true;
 }
 
+bool AllExprClassesScalarBoundAllowed(const Expression &expr) {
+    switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_COLUMN_REF:
+    case ExpressionClass::BOUND_REF:
+    case ExpressionClass::BOUND_CONSTANT:
+    case ExpressionClass::BOUND_FUNCTION:
+    case ExpressionClass::BOUND_CAST:
+    case ExpressionClass::BOUND_CASE:
+    case ExpressionClass::BOUND_COMPARISON:
+    case ExpressionClass::BOUND_CONJUNCTION:
+    case ExpressionClass::BOUND_OPERATOR:
+    case ExpressionClass::BOUND_BETWEEN:
+        break;
+    default:
+        return false;
+    }
+    bool all_ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (all_ok && !AllExprClassesScalarBoundAllowed(child)) {
+            all_ok = false;
+        }
+    });
+    return all_ok;
+}
+
+bool IsSupportedBitwiseAggIntegralType(const LogicalType &lt) {
+    switch (lt.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::HUGEINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool IsScalarGatherableType(const LogicalType &lt) {
     if (lt.IsNested() || lt.id() == LogicalTypeId::SQLNULL || lt.id() == LogicalTypeId::INVALID) {
         return false;
@@ -172,7 +214,8 @@ bool IsExprEligibleForDictPeel(const Expression &expr,
         cls == ExpressionClass::BOUND_CONSTANT) {
         return false;
     }
-    if (!IsDeterministicBinaryExpr(expr) || !IsScalarGatherableType(expr.return_type)) {
+    if (!AllExprClassesScalarBoundAllowed(expr) || !IsDeterministicBinaryExpr(expr) ||
+        !IsScalarGatherableType(expr.return_type)) {
         return false;
     }
     return ast_analysis::ResolveSingleReferencedSlot(bindings, col_count, expr, single_slot_out);
@@ -366,18 +409,38 @@ bool AnalyzeWeightedDomainAggPlan(const ExecNode &agg_node,
             synth_total += 2u;
         } else if (cname == "min" || cname == "max") {
             if (ba.IsDistinct() || ba.children.size() != 1u || !ba.children[0] ||
-                !IsScalarGatherableType(ba.children[0]->return_type)) {
+                !IsScalarGatherableType(ba.children[0]->return_type) ||
+                !IsScalarGatherableType(ba.return_type)) {
                 return false;
             }
             item.kind = WeightedAggKind::WEIGHT_INVARIANT;
             item.orig_arg_type = ba.children[0]->return_type;
+            if (item.orig_arg_type.id() == LogicalTypeId::INTERVAL) {
+                item.is_extended_op = true;
+                all_decomp = false;
+                has_ext = true;
+            }
             item.synth_agg_idx0 = synth_total;
             item.synth_agg_idx1 = synth_total;
             synth_total += 1u;
-        } else if (cname == "any_value" || cname == "arbitrary" || cname == "bit_and" ||
-                   cname == "bit_or") {
+        } else if (cname == "any_value") {
             if (ba.IsDistinct() || ba.children.size() != 1u || !ba.children[0] ||
-                !IsScalarGatherableType(ba.children[0]->return_type)) {
+                !IsScalarGatherableType(ba.children[0]->return_type) ||
+                !IsScalarGatherableType(ba.return_type)) {
+                return false;
+            }
+            item.kind = WeightedAggKind::WEIGHT_INVARIANT;
+            item.orig_arg_type = ba.children[0]->return_type;
+            item.is_extended_op = true;
+            all_decomp = false;
+            has_ext = true;
+            item.synth_agg_idx0 = synth_total;
+            item.synth_agg_idx1 = synth_total;
+            synth_total += 1u;
+        } else if (cname == "bit_and" || cname == "bit_or") {
+            if (ba.IsDistinct() || ba.children.size() != 1u || !ba.children[0] ||
+                !IsSupportedBitwiseAggIntegralType(ba.children[0]->return_type) ||
+                !IsSupportedBitwiseAggIntegralType(ba.return_type)) {
                 return false;
             }
             item.kind = WeightedAggKind::WEIGHT_INVARIANT;
