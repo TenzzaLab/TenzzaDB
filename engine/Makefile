@@ -57,7 +57,11 @@ BUILD_JOBS := $(if $(strip $(CMAKE_BUILD_PARALLEL_LEVEL)),$(CMAKE_BUILD_PARALLEL
 MOD_CMAKES := $(wildcard cmake/mod_*.cmake)
 ABI_HEADERS := $(sort $(wildcard include/tenzza_*.h))
 
-.PHONY: all configure build build-release-fatbin test canary-cxx23 clean
+JIT_SEED_DIR ?= $(REPO_ROOT)/share/tenzza/jit_seed
+JIT_PREWARM_ARCH ?= auto
+JIT_PREWARM_JOBS ?= 4
+
+.PHONY: all configure build build-release-fatbin prewarm-jit test canary-cxx23 clean
 
 all: build
 
@@ -75,9 +79,19 @@ $(BUILD_NINJA): CMakeLists.txt cmake/gpu_sources.cmake $(MOD_CMAKES)
 		-DCMAKE_BUILD_TYPE=Release
 
 build: configure
-	$(CMAKE) --build $(CURDIR)/build --target tenzza_engine --config Release --parallel $(BUILD_JOBS)
 ifeq ($(GPU_BACKEND),METAL)
+	$(CMAKE) --build $(CURDIR)/build --target tenzza_engine --config Release --parallel $(BUILD_JOBS)
 	test -f $(CURDIR)/build/libtenzza_engine.dylib
+else
+	$(CMAKE) --build $(CURDIR)/build --target tenzza_engine tenzza_jit_prewarm --config Release --parallel $(BUILD_JOBS)
+endif
+
+prewarm-jit: configure
+ifeq ($(GPU_BACKEND),METAL)
+	@echo "Skipping tenzza_jit_prewarm on Metal backend."
+else
+	$(CMAKE) --build $(CURDIR)/build --target tenzza_jit_prewarm --config Release --parallel $(BUILD_JOBS)
+	$(CURDIR)/build/tenzza_jit_prewarm --arch "$(JIT_PREWARM_ARCH)" --out-dir "$(JIT_SEED_DIR)" --jobs "$(JIT_PREWARM_JOBS)"
 endif
 
 build-release-fatbin:
@@ -108,6 +122,8 @@ canary-cxx23:
 	$(CANARY_BUILD_DIR)/stage_ir_test
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/stage_sink_test.cpp $(CURDIR)/expr/jit_codegen/stage_ir.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_dialect.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_core.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_agg_sink.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp $(CURDIR)/expr/jit_codegen/stage_emitter.cpp -o $(CANARY_BUILD_DIR)/stage_sink_test
 	$(CANARY_BUILD_DIR)/stage_sink_test
+	$(CXX) -std=c++23 -O2 -Wall -Wextra -Werror -pthread -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/expr/jit_codegen/rtc_loader.cpp $(CURDIR)/expr/jit_codegen/jit_disk_cache.cpp $(CURDIR)/expr/jit_codegen/stage_ir.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_dialect.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_core.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_agg_sink.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp $(CURDIR)/expr/jit_codegen/stage_emitter.cpp $(CURDIR)/expr/jit_codegen/stage_prewarm_catalog.cpp $(CURDIR)/expr/jit_codegen/stage_prewarm.cpp -o $(CANARY_BUILD_DIR)/tenzza_jit_prewarm_cxx23 -ldl
+	$(CANARY_BUILD_DIR)/tenzza_jit_prewarm_cxx23 --dry-run
 	@if [ -f "$(DUCKDB_INCLUDE_DIR)/duckdb.hpp" ]; then \
 		$(CXX) -std=c++23 -Wall -Wextra -Werror -isystem $(DUCKDB_INCLUDE_DIR) -c $(CURDIR)/server/tenzza_server.cpp -o $(CANARY_BUILD_DIR)/tenzza_server.o; \
 	else \

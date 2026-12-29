@@ -269,7 +269,7 @@ std::string GetJitSeedCacheRootDir() {
             std::filesystem::path base = std::filesystem::weakly_canonical(info.dli_fname, ec);
             if (ec) base = std::filesystem::path(info.dli_fname);
             base = base.parent_path();
-            for (int depth = 0; depth < 4 && !base.empty(); ++depth) {
+            for (int depth = 0; depth < 6 && !base.empty(); ++depth) {
                 const std::filesystem::path cand = base / "share" / "tenzza" / "jit_seed";
                 std::error_code st_ec;
                 if (std::filesystem::is_directory(cand, st_ec) && !st_ec) {
@@ -328,18 +328,19 @@ bool LoadJitBinaryFromDiskOrSeed(const std::string &gpu_arch,
     return false;
 }
 
-bool StoreJitBinaryToDisk(const std::string &gpu_arch,
-                          const std::string &abi_ver,
-                          const std::string &ir_hash,
-                          const std::string &kernel_name,
-                          const std::vector<uint8_t> &bytes) {
-    if (!IsJitDiskCacheEnabled() || gpu_arch.empty() || abi_ver.empty() || ir_hash.empty() ||
+bool StoreJitBinaryToDir(const std::string &root_dir,
+                         const std::string &gpu_arch,
+                         const std::string &abi_ver,
+                         const std::string &ir_hash,
+                         const std::string &kernel_name,
+                         const std::vector<uint8_t> &bytes) {
+    if (root_dir.empty() || gpu_arch.empty() || abi_ver.empty() || ir_hash.empty() ||
         kernel_name.empty() || bytes.empty() || bytes.size() > kMaxCachedBinaryBytes) {
         return false;
     }
     try {
         const std::filesystem::path dir =
-            ResolveEntryDir(GetJitDiskCacheRootDir(), gpu_arch, abi_ver);
+            ResolveEntryDir(std::filesystem::path(root_dir), gpu_arch, abi_ver);
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) return false;
@@ -398,12 +399,34 @@ bool StoreJitBinaryToDisk(const std::string &gpu_arch,
     }
 }
 
+bool StoreJitBinaryToDisk(const std::string &gpu_arch,
+                          const std::string &abi_ver,
+                          const std::string &ir_hash,
+                          const std::string &kernel_name,
+                          const std::vector<uint8_t> &bytes) {
+    if (!IsJitDiskCacheEnabled()) return false;
+    return StoreJitBinaryToDir(GetJitDiskCacheRootDir(), gpu_arch, abi_ver, ir_hash, kernel_name,
+                               bytes);
+}
+
 void ClearDiskCache() {
     try {
         const std::filesystem::path root(GetJitDiskCacheRootDir());
         std::error_code ec;
         const auto st = std::filesystem::symlink_status(root, ec);
         if (ec || !std::filesystem::is_directory(st) || std::filesystem::is_symlink(st)) {
+            return;
+        }
+        // Read-only seed protection: never delete files if root matches configured/installed seed dir.
+        const auto matches_seed = [&](const std::string &seed_path) -> bool {
+            if (seed_path.empty()) return false;
+            std::error_code eq_ec;
+            return std::filesystem::equivalent(root, std::filesystem::path(seed_path), eq_ec) && !eq_ec;
+        };
+        if (const char *env_seed = std::getenv("TENZZA_JIT_SEED_DIR")) {
+            if (matches_seed(env_seed)) return;
+        }
+        if (matches_seed(GetJitSeedCacheRootDir())) {
             return;
         }
         std::filesystem::recursive_directory_iterator it(

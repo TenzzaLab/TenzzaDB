@@ -36,7 +36,12 @@ CLICKBENCH_SUITE ?= 0
 
 PYTEST_QUICK_TESTS ?= tests/
 
-.PHONY: help setup build build-release-fatbin build-server verify-packaging lint 	verify-differential verify-quick verify-full verify-nightly verify-weekly 	verify-gpu-safety verify-general-bank verify-storage-truth 	test bench-clickbench clean
+TENZZA_PREWARM_JIT ?= 0
+JIT_SEED_DIR ?= $(CURDIR)/share/tenzza/jit_seed
+JIT_PREWARM_ARCH ?= auto
+JIT_PREWARM_JOBS ?= 4
+
+.PHONY: help setup build build-release-fatbin build-server prewarm-jit verify-packaging lint 	verify-differential verify-quick verify-full verify-nightly verify-weekly 	verify-gpu-safety verify-general-bank verify-storage-truth 	test bench-clickbench clean
 
 help:
 	@printf '%s\n' \
@@ -49,6 +54,7 @@ help:
 		'                           Options: CUDA_ARCH_LIST=8.9, TENZZA_RELEASE_FATBIN=ON' \
 		'  make build-release-fatbin Build multi-SM/multi-GFX release fatbin libtenzza_engine.so (engine/build-fatbin/).' \
 		'  make build-server        Build minimal C++ HTTP/1.1 server (engine/server/build/tenzza_server).' \
+		'  make prewarm-jit         Build & run offline StageIR seed prewarmer into share/tenzza/jit_seed/<arch>/.' \
 		'  make verify-packaging    Verify portable $$ORIGIN RPATH, zero heavy DT_NEEDED, and >=100 tenzza_* exports.' \
 		'  make lint                Run anti-hack, ROCm portability, code hygiene, TileLang sync, and static arch invariants.' \
 		'                           Options: REQUIRE_CODEGEN=1 CODEGEN_PYTHON=.venv-codegen/bin/python' \
@@ -85,6 +91,12 @@ build:
 	$(MAKE) -C engine PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
 	env PATH="$(VENV)/bin:$$PATH" CMAKE_BUILD_PARALLEL_LEVEL="$(CMAKE_BUILD_PARALLEL_LEVEL)" GEN=ninja $(MAKE) -C extension
 	$(MAKE) build-server
+	@if [ "$(TENZZA_PREWARM_JIT)" = "1" ]; then \
+		$(MAKE) prewarm-jit; \
+	fi
+
+prewarm-jit:
+	$(MAKE) -C engine prewarm-jit PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)" JIT_SEED_DIR="$(JIT_SEED_DIR)" JIT_PREWARM_ARCH="$(JIT_PREWARM_ARCH)" JIT_PREWARM_JOBS="$(JIT_PREWARM_JOBS)"
 
 build-release-fatbin:
 	$(MAKE) -C engine build-release-fatbin PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
