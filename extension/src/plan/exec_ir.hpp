@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Relational key, representative and scalar dictionary changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Relational key, representative, scalar dictionary, and composite distinct changes: MITNAR-1.0, TenzzaLab 2026.
 // Canonical Execution IR (`ExecNode`, `PhysicalNodePlan`, DAG-CTE plan summary,
 // direct storage scan spec, window lowering descriptor, leaf subtree multi-agg
 // spec, and plan-time lowering declarations).
@@ -65,6 +65,103 @@ struct DirectStorageScanSpec {
     DirectStorageScanSpec() : expected_backend(StorageBackendKind::DUCKDB) {}
 };
 
+// Scan/filter/window lowering metadata and AQE scan-policy changes are licensed under LicenseRef-MITNAR-1.0.
+// Static plan-time SEQ_SCAN lowering facts computed once by planner/ (zero runtime AST inspection).
+struct ScanLoweringDesc {
+    bool populated;
+    bool has_scan_filters;
+    bool has_bound_pushed_predicates;
+    bool scan_filters_gpu_eligible;
+    bool has_virtual_or_rowid_output;
+    bool has_non_rowid_virtual_output;
+    bool has_virtual_or_rowid_filter;
+    bool has_outputs;
+    bool scan_filters_need_active_rows;
+    uint32_t est_output_row_bytes;
+    std::vector<ColumnIndex> filter_column_ids;
+
+    ScanLoweringDesc()
+        : populated(false),
+          has_scan_filters(false),
+          has_bound_pushed_predicates(false),
+          scan_filters_gpu_eligible(false),
+          has_virtual_or_rowid_output(false),
+          has_non_rowid_virtual_output(false),
+          has_virtual_or_rowid_filter(false),
+          has_outputs(false),
+          scan_filters_need_active_rows(true),
+          est_output_row_bytes(8u) {}
+
+    bool CanPassThroughResidentRefs() const {
+        return populated && !has_scan_filters && !has_virtual_or_rowid_output && has_outputs;
+    }
+
+    bool CanWholeCompressedStoreColdLoad() const {
+        return populated && !has_scan_filters && !has_virtual_or_rowid_output && has_outputs;
+    }
+
+    bool CanWholeFilteredCompressedScan() const {
+        return populated && has_scan_filters && has_bound_pushed_predicates &&
+               scan_filters_gpu_eligible && !has_non_rowid_virtual_output &&
+               !has_virtual_or_rowid_filter && has_outputs;
+    }
+
+    bool CanSplitHotColdScanFilters() const {
+        return populated && !scan_filters_need_active_rows;
+    }
+};
+
+// Static plan-time FILTER lowering facts computed once by planner/ (zero runtime AST inspection).
+struct FilterLoweringDesc {
+    bool populated;
+    bool predicates_need_active_rows;
+
+    FilterLoweringDesc()
+        : populated(false),
+          predicates_need_active_rows(true) {}
+
+    bool CanSplitHotColdFilterPredicates() const {
+        return populated && !predicates_need_active_rows;
+    }
+};
+
+enum class WindowHashPartKeyRole : uint8_t {
+    NONE = 0,
+    FIXED_FAST = 1,
+    SINGLE_VARCHAR_COL_REF = 2,
+    SINGLE_VARCHAR_BOUND_REF = 3,
+};
+
+// Static per-window-expression width/role facts computed once by planner/ (zero runtime AST walk).
+struct WindowExprScratchFacts {
+    bool valid_window;
+    bool return_is_i128;
+    bool touches_varchar_key;
+    bool touches_varchar_val;
+    bool is_heavy_frame;
+    bool is_unord_fast_agg_shape;
+    bool qualify_top1_shape_ok;
+    bool is_fixed_width_output;
+    uint32_t fixed_output_elem_bytes;
+    WindowHashPartKeyRole hash_part_key_role;
+    ColumnBinding hash_part_varchar_binding;
+    idx_t hash_part_varchar_ref_idx;
+
+    WindowExprScratchFacts()
+        : valid_window(false),
+          return_is_i128(false),
+          touches_varchar_key(false),
+          touches_varchar_val(false),
+          is_heavy_frame(false),
+          is_unord_fast_agg_shape(false),
+          qualify_top1_shape_ok(false),
+          is_fixed_width_output(false),
+          fixed_output_elem_bytes(0u),
+          hash_part_key_role(WindowHashPartKeyRole::NONE),
+          hash_part_varchar_binding(0, 0),
+          hash_part_varchar_ref_idx(0) {}
+};
+
 struct WindowLoweringDesc {
     idx_t window_index;
     std::vector<TenzzaWindowSpec> window_specs;
@@ -73,6 +170,8 @@ struct WindowLoweringDesc {
     std::vector<uint8_t> has_bounded_frames;
     std::vector<TenzzaWindowExtFrameSpec> ext_frame_specs;
     std::vector<uint8_t> has_ext_frames;
+    std::vector<WindowExprScratchFacts> expr_scratch_facts;
+    bool has_scratch_facts;
     bool has_bounded_frame;
     TenzzaWindowBoundKind start_kind;
     TenzzaWindowBoundKind end_kind;
@@ -85,6 +184,7 @@ struct WindowLoweringDesc {
 
     WindowLoweringDesc()
         : window_index(0),
+          has_scratch_facts(false),
           has_bounded_frame(false),
           start_kind(TENZZA_WIN_BOUND_UNBOUNDED_PRECEDING),
           end_kind(TENZZA_WIN_BOUND_CURRENT_ROW),
@@ -682,6 +782,9 @@ struct AqeFallbackPolicy {
     bool allow_tier1_downgrade;
     bool allow_side_swap;
     bool allow_runtime_sip;
+    bool allow_whole_resident_passthrough;
+    bool allow_whole_compressed_store_cold_load;
+    bool allow_whole_filtered_compressed_scan;
     uint64_t vram_trigger_bytes;
     uint64_t row_count_trigger;
     std::vector<JoinStrategy> allowed_join_strategies;
@@ -694,6 +797,9 @@ struct AqeFallbackPolicy {
           allow_tier1_downgrade(true),
           allow_side_swap(true),
           allow_runtime_sip(true),
+          allow_whole_resident_passthrough(false),
+          allow_whole_compressed_store_cold_load(false),
+          allow_whole_filtered_compressed_scan(false),
           vram_trigger_bytes(0ULL),
           row_count_trigger(0ULL) {}
 };
@@ -761,14 +867,14 @@ struct PhysicalNodePlan {
     bool cost_selected;
     std::vector<uint32_t> fd_stripped_group_indices;
     std::vector<uint32_t> fd_passthrough_agg_indices;
-    // Plan-time pre-built rewrite payloads attached by planner/gpu_post_optimizer.cpp
-    // (type-erased via shared_ptr<void> to keep plan/ SC-12 acyclic; typed accessors
-    // live in planner/fd_strip_and_rewriters.hpp).
+    // Retired opaque rewrite payload slots (kept always-null for IR/test
+    // compatibility; reset unconditionally in planner/gpu_post_optimizer.cpp).
     std::shared_ptr<void> prebuilt_case_enum_plan;
     std::shared_ptr<void> prebuilt_fd_stripped_plan;
-    // Scalar dictionary eligibility and projection layout. The owner is
-    // ast_analysis::LocalDictPreAggPlanAst, with references into this tree.
+    // Retired opaque scalar-dictionary pre-agg slot (always null).
     std::shared_ptr<const void> prebuilt_scalar_dict_plan;
+    // Retired opaque composite COUNT(DISTINCT ...) route slot (always null).
+    std::shared_ptr<const void> prebuilt_composite_distinct_plan;
     DictPropagationMeta dict_meta;
     AqeFallbackPolicy aqe_fallback;
     std::string selected_variant;
@@ -844,6 +950,8 @@ struct ExecNode {
     vector<idx_t> projection_ids;
     vector<LogicalType> scan_returned_types;
     unique_ptr<TableFilterSet> table_filters;
+    ScanLoweringDesc scan_lowering;
+    FilterLoweringDesc filter_lowering;
 
     // DIRECT_STORAGE_SCAN payload (Parquet / Vortex via gpu_codec.hip)
     DirectStorageScanSpec direct_storage;
@@ -1156,6 +1264,10 @@ bool CanLowerLogicalPlanToExec(ClientContext &context, const LogicalOperator &ro
 shared_ptr<ExecNode> LowerLogicalPlanToExecTree(ClientContext &context,
                                                 const LogicalOperator &root,
                                                 std::string &fail_reason);
+
+void PopulateScanLoweringDesc(ExecNode &node);
+void PopulateFilterLoweringDesc(ExecNode &node);
+void PopulateWindowScratchFacts(ExecNode &node);
 
 bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
                                         const std::string &forced_variant);

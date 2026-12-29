@@ -21,7 +21,6 @@
 namespace duckdb {
 
 class BoundCaseExpression;
-class BoundComparisonExpression;
 class BoundFunctionExpression;
 class BoundOperatorExpression;
 
@@ -98,32 +97,6 @@ bool EvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 bool EvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                    const BoundFunctionExpression &fn, ExprLoweringSite site,
                                    DeviceColumn &out_col, bool allow_unicode_fallback = true);
-
-// Fused zero-intermediate string chains and comparisons via `tenzza_string_fused_chain`.
-bool EvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                               const BoundFunctionExpression &fn, ExprLoweringSite site,
-                               DeviceColumn &out_col);
-bool EvalFusedStringComparisonOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                    const BoundComparisonExpression &cmp, ExprLoweringSite site,
-                                    DeviceColumn &out_col);
-bool IsZeroIntermediateFusedVarcharExpr(const Expression &expr);
-
-// Low-level zero-copy StoreRef slice runners (used by chunked_varchar_ops.cpp & expr_eval).
-bool RunFusedChainDescOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col,
-                            const TenzzaFusedStringChainDesc &desc, const LogicalType &out_ltype,
-                            TenzzaDType out_dtype, const char *variant_tag,
-                            DeviceColumn &out_col);
-bool RunGeneralRegexpReplaceSliceOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col,
-                                       const std::string &pat, const std::string &rew,
-                                       const std::string &opts, uint64_t row_offset,
-                                       uint64_t row_count, const LogicalType &out_ltype,
-                                       DeviceColumn &out_col);
-bool EvalFusedStringChainSliceOnGpu(ExecRuntimeState &state, const DeviceTable &base_table,
-                                    const BoundFunctionExpression &fn, uint64_t row_offset,
-                                    uint64_t row_count, DeviceColumn &out_col);
-bool CanEvalFusedStringChainOnStoreRef(const DeviceTable &base_table,
-                                       const BoundFunctionExpression &fn,
-                                       size_t &src_col_idx_out);
 
 // Single-pass E3 VM helpers eliminating multi-pass 400-800 MB constant-column allocations.
 DeviceColumn EvalFusedScaleDecimalF64OnGpu(ExecRuntimeState &state,

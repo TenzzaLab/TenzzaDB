@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Observation identity and scan AQE mode selection changes: MITNAR-1.0, TenzzaLab 2026.
 // Per-query Adaptive Query Execution (AQE) runtime driver & optional `IAqeAdaptable` facet:
 //   - Strictly measured runtime observations (live `MemoryArbitrator` headroom, measured
 //     row/byte/group counts, measured bloom pass ratio, SMEM/hash/VRAM overflow signals)
@@ -138,6 +138,136 @@ struct AqePartitionModeDecision {
         : use_partitioned(false), num_partitions(1u), chunk_rows(2097152ULL) {}
 };
 
+// Measured-only scan morsel vs zero-copy resident-store passthrough vs compressed TZDB cold-load
+// vs filtered compressed store scan AQE choice.
+enum class AqeScanMorselChoice : uint8_t {
+    WholeResident = 0,
+    StreamingRowGroup = 1,
+    WholeCompressedColdLoad = 2,
+    WholeFilteredCompressedScan = 3,
+};
+
+struct AqeScanModeInput {
+    bool streaming_requested;
+    bool is_resident_store_source;
+    bool is_tzdb_store_source;
+    bool all_outputs_resident;
+    bool has_cold_tzdb_columns;
+    bool cold_upload_bytes_known;
+    bool cold_upload_fits_vram;
+    bool all_filtered_scan_cols_resident;
+    bool has_cold_filtered_scan_tzdb_columns;
+    bool filtered_eval_bytes_known;
+    bool has_explicit_tight_budget;
+    bool is_zero_row_tzdb_shell;
+    bool native_resident_fast_path;
+    uint64_t cold_upload_bytes;
+    uint64_t filtered_eval_bytes;
+    uint64_t explicit_morsel_rows;
+    uint64_t observed_rows;
+    uint64_t live_headroom_bytes;
+    uint64_t native_morsel_rows;
+    uint64_t fallback_morsel_rows;
+    uint32_t native_num_streams;
+    uint32_t stage_id;
+    AqeFallbackPolicy policy;
+
+    AqeScanModeInput()
+        : streaming_requested(false),
+          is_resident_store_source(false),
+          is_tzdb_store_source(false),
+          all_outputs_resident(false),
+          has_cold_tzdb_columns(false),
+          cold_upload_bytes_known(false),
+          cold_upload_fits_vram(false),
+          all_filtered_scan_cols_resident(false),
+          has_cold_filtered_scan_tzdb_columns(false),
+          filtered_eval_bytes_known(false),
+          has_explicit_tight_budget(false),
+          is_zero_row_tzdb_shell(false),
+          native_resident_fast_path(false),
+          cold_upload_bytes(0ULL),
+          filtered_eval_bytes(0ULL),
+          explicit_morsel_rows(0ULL),
+          observed_rows(0ULL),
+          live_headroom_bytes(0ULL),
+          native_morsel_rows(0ULL),
+          fallback_morsel_rows(0ULL),
+          native_num_streams(2u),
+          stage_id(0u),
+          policy() {}
+};
+
+struct AqeScanModeDecision {
+    AqeScanMorselChoice mode;
+    uint64_t morsel_rows;
+    uint32_t num_streams;
+    bool aqe_switched_to_resident_passthrough;
+    bool aqe_switched_to_compressed_cold_load;
+    bool aqe_switched_to_filtered_compressed_scan;
+    bool filtered_scan_cold_load_authorized;
+    bool has_trigger;
+    AqeTriggerRecord trigger;
+
+    AqeScanModeDecision()
+        : mode(AqeScanMorselChoice::WholeResident),
+          morsel_rows(0ULL),
+          num_streams(2u),
+          aqe_switched_to_resident_passthrough(false),
+          aqe_switched_to_compressed_cold_load(false),
+          aqe_switched_to_filtered_compressed_scan(false),
+          filtered_scan_cold_load_authorized(false),
+          has_trigger(false),
+          trigger() {}
+};
+
+// Classification for single-shot store scan decline handling (zero unauthorized downgrades).
+enum class AqeScanDeclineReason : uint8_t {
+    None = 0,
+    StaticPlanViolation = 1,
+    LiveStoreRejectedBeforeRows = 2,
+    FailedAfterScanStarted = 3,
+};
+
+struct AqeScanDeclineInput {
+    AqeScanMorselChoice attempted_mode;
+    AqeScanDeclineReason decline_reason;
+    bool switched_from_streaming;
+    bool rows_already_emitted;
+    bool scan_already_started;
+    uint64_t observed_rows;
+    uint64_t live_headroom_bytes;
+    uint64_t fallback_morsel_rows;
+    uint32_t stage_id;
+    AqeFallbackPolicy policy;
+    std::string detail;
+
+    AqeScanDeclineInput()
+        : attempted_mode(AqeScanMorselChoice::WholeResident),
+          decline_reason(AqeScanDeclineReason::None),
+          switched_from_streaming(false),
+          rows_already_emitted(false),
+          scan_already_started(false),
+          observed_rows(0ULL),
+          live_headroom_bytes(0ULL),
+          fallback_morsel_rows(0ULL),
+          stage_id(0u),
+          policy() {}
+};
+
+struct AqeScanDeclineDecision {
+    AqeScanMorselChoice authorized_mode;
+    uint64_t morsel_rows;
+    bool has_trigger;
+    AqeTriggerRecord trigger;
+
+    AqeScanDeclineDecision()
+        : authorized_mode(AqeScanMorselChoice::StreamingRowGroup),
+          morsel_rows(0ULL),
+          has_trigger(false),
+          trigger() {}
+};
+
 // Configuration & result for RowGroup-aligned VRAM overflow retry.
 struct AqeOverflowRetryConfig {
     uint32_t stage_id;
@@ -220,6 +350,21 @@ public:
         uint64_t observed_rows, uint64_t limit_plus_offset, uint64_t scratch_bytes,
         uint64_t live_headroom_bytes, bool has_limit, bool has_varchar_col,
         uint32_t stage_id = 0u, GpuProfileCollector *profile_opt = nullptr);
+
+    static AqeScanModeDecision SelectAqeScanMode(
+        const AqeScanModeInput &input,
+        GpuProfileCollector *profile_opt = nullptr,
+        AqeRuntimeDriver *driver_opt = nullptr);
+
+    static void RecordScanTrigger(
+        const AqeTriggerRecord &rec,
+        GpuProfileCollector *profile_opt = nullptr,
+        AqeRuntimeDriver *driver_opt = nullptr);
+
+    static AqeScanDeclineDecision AuthorizeScanSingleShotDecline(
+        const AqeScanDeclineInput &input,
+        GpuProfileCollector *profile_opt = nullptr,
+        AqeRuntimeDriver *driver_opt = nullptr);
 
     // Evaluates breaker-localized AQE adaptation, feeds measured metrics to
     // `stats_feedback_sink`, enforces `policy` + `execution_tier` fail-closed, and records triggers.

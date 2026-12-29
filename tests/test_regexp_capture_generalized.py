@@ -18,9 +18,16 @@ Covers every WS5 / AC-5.2 & AC-5.3 requirement:
     empty strings, NULLs, UTF-8 multi-byte chars, '\\n' before and after delimiter,
     sequential queries Pattern A -> Pattern B on the SAME column (proving zero VarcharHashIndex
     poisoning), and two distinct regexes on the SAME column in ONE query.
-  - AC-5.3 unsupported patterns failing closed cleanly to DuckDB in mode='auto' with 100% parity:
-    port capture, opt_lit containing stop_char, non-ASCII stop_char, delim != stop,
-    replacement '\\2', non-binary collation.
+  - General GPU regex native parity:
+      * Thompson-NFA capture shapes (mode='gpu', require_native=True): port capture
+        (`port_group`), opt_lit containing stop_char (`opt_lit_has_stop`), and delim != stop
+        (`delim_ne_stop`).
+      * Out-of-range capture reference (`replacement '\\2'` against 1 capture, single and global
+        `'g'` forms) leaving input unchanged with exact DuckDB parity in mode='auto' and strict
+        mode='gpu' across DS=0/1 with 0 CPU fallbacks and 0 host scalar rows.
+  - AC-5.3 unsupported patterns failing closed cleanly to DuckDB in mode='auto' (100% parity)
+    and raising in strict mode='gpu' (require_native=True): unicode property class (`\\p{L}`),
+    non-binary collation (`COLLATE NOCASE`).
 """
 
 from __future__ import annotations
@@ -158,6 +165,12 @@ def _assert_zero_fallbacks(status: dict[str, Any], sql: str) -> None:
         f"Expected childless native plan (native_physical_children == 0) on SQL: {sql}\n"
         f"status={status!r}"
     )
+
+
+def _extract_host_scalar_rows(status: dict[str, Any]) -> int:
+    msg = str(status.get("support_message") or "")
+    m = re.search(r"host_scalar_rows=(\d+)", msg)
+    return int(m.group(1)) if m else 0
 
 
 def _assert_rows_close(
@@ -436,7 +449,6 @@ def test_regexp_capture_writable_in_memory_mode_auto() -> None:
     "case_name,expr_sql",
     [
         ("unicode_property_class", r"REGEXP_REPLACE(s, '^(\p{L}+)/.*$', '\1')"),
-        ("replacement_2", r"REGEXP_REPLACE(s, '^https://([^/]+)/.*$', '\2')"),
         ("non_binary_collation", r"REGEXP_REPLACE(s COLLATE NOCASE, '^https://([^/]+)/.*$', '\1')"),
     ],
 )
@@ -473,6 +485,76 @@ def test_regexp_capture_unsupported_patterns_fail_closed(
             sql = f"SELECT id, {expr_sql} FROM t_dict WHERE id < {len(CORPUS_STRINGS)} ORDER BY id"
             with pytest.raises(duckdb.Error):
                 strict_conn.execute(sql).fetchall()
+    finally:
+        oracle.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["ds0", "ds1"])
+@pytest.mark.parametrize(
+    "mode,require_native",
+    [("auto", False), ("gpu", True)],
+    ids=["auto", "strict_gpu"],
+)
+@pytest.mark.parametrize(
+    "case_name,expr_sql",
+    [
+        ("replacement_2", r"REGEXP_REPLACE(s, '^https://([^/]+)/.*$', '\2')"),
+        ("replacement_2_global", r"REGEXP_REPLACE(s, '^https://([^/]+)/.*$', '\2', 'g')"),
+    ],
+    ids=["single", "global"],
+)
+def test_regexp_replace_out_of_range_capture_ref_gpu_parity(
+    regexp_db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    expr_sql: str,
+    mode: str,
+    require_native: bool,
+    disable_spec: bool,
+) -> None:
+    """Out-of-range capture ref ('\\2' against 1 capture) runs natively on GPU and leaves input unchanged."""
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1" if disable_spec else "0")
+    monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
+    sql = f"SELECT id, {expr_sql} FROM t_dict WHERE id < {len(CORPUS_STRINGS)} ORDER BY id"
+    orig_sql = f"SELECT id, s FROM t_dict WHERE id < {len(CORPUS_STRINGS)} ORDER BY id"
+    ctx = f"{case_name} [mode={mode}, require_native={require_native}, ds={int(disable_spec)}]: {sql}"
+
+    oracle = _open_pure_oracle(regexp_db_path)
+    try:
+        expected = oracle.execute(sql).fetchall()
+        unchanged = oracle.execute(orig_sql).fetchall()
+        assert len(expected) == len(CORPUS_STRINGS), (
+            f"Expected {len(CORPUS_STRINGS)} corpus rows on {ctx}, got {len(expected)}"
+        )
+        assert unchanged == list(enumerate(CORPUS_STRINGS)), (
+            f"Corpus fixture rows drifted on {ctx}"
+        )
+        assert expected == unchanged, (
+            f"Live DuckDB oracle did not leave input unchanged on {ctx}"
+        )
+
+        with tenzza.connect(
+            regexp_db_path,
+            mode=mode,
+            device=_GPU_DEVICE,
+            require_native=require_native,
+            read_only=True,
+        ) as gpu_conn:
+            gpu_conn.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            actual = gpu_conn.execute(sql).fetchall()
+            st = tenzza.status(gpu_conn)
+            _assert_zero_fallbacks(st, ctx)
+            assert st.get("native_query_executions", 0) >= 1, (
+                f"Expected native_query_executions >= 1 on {ctx}\nstatus={st!r}"
+            )
+            assert _extract_host_scalar_rows(st) == 0, (
+                f"Unexpected host_scalar_rows on {ctx}\nstatus={st!r}"
+            )
+            _assert_rows_close(actual, expected, ctx)
+            _assert_rows_close(actual, unchanged, f"{ctx} (unchanged)")
     finally:
         oracle.close()
 

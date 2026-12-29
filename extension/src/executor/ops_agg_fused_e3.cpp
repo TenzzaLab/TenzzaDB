@@ -149,8 +149,14 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     for (size_t k = 0u; k < num_keys; ++k) {
         if (!node.groups[k]) return false;
         CheckNonBinaryCollationOrThrow(*node.groups[k]);
-        if (node.groups[k]->IsVolatile() || node.groups[k]->HasSubquery() || ExprContainsErrorFunction(*node.groups[k])) return false;
+        if (node.groups[k]->return_type.id() == LogicalTypeId::INTERVAL || node.output_types[k].id() == LogicalTypeId::INTERVAL ||
+            node.groups[k]->IsVolatile() || node.groups[k]->HasSubquery() || ExprContainsErrorFunction(*node.groups[k])) return false;
     }
+    if (override_opts && override_opts->has_limit &&
+        (((override_opts->sec_tiebreak_flags & 0x01u) != 0u && override_opts->sec_tiebreak_key_idx < num_keys &&
+          node.groups[override_opts->sec_tiebreak_key_idx]->return_type.id() == LogicalTypeId::TIME_TZ) ||
+         (override_opts->order_by_agg_idx < num_aggs && node.expressions[override_opts->order_by_agg_idx] &&
+          node.expressions[override_opts->order_by_agg_idx]->return_type.id() == LogicalTypeId::TIME_TZ))) return false;
 
     std::vector<PreparedAggItem> items; items.reserve(eff_num_aggs);
     bool any_distinct = false, any_var = false, any_checked_i128 = false;
@@ -172,7 +178,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 if (agg.children.empty() || !agg.children[0] || agg.children[0]->IsVolatile() ||
                     agg.children[0]->HasSubquery() || ExprContainsErrorFunction(*agg.children[0])) return false;
                 const LogicalType &vt = agg.children[0]->return_type;
-                if ((item.agg_op == TENZZA_AGG_OP_MIN || item.agg_op == TENZZA_AGG_OP_MAX) && vt.id() == LogicalTypeId::INTERVAL) return false;
+                if ((item.agg_op == TENZZA_AGG_OP_MIN || item.agg_op == TENZZA_AGG_OP_MAX || item.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) && vt.id() == LogicalTypeId::INTERVAL) return false;
                 if (item.agg_op == TENZZA_AGG_OP_AVG && agg.return_type.id() != LogicalTypeId::DOUBLE) return false;
                 if (item.agg_op == TENZZA_AGG_OP_SUM_I128 && IsCheckedWideAggInputType(vt)) { item.agg_op = TENZZA_AGG_OP_SUM_CHECKED_I128; any_checked_i128 = true; }
                 else if (item.agg_op == TENZZA_AGG_OP_AVG && IsCheckedWideAggInputType(vt)) { item.agg_op = TENZZA_AGG_OP_AVG_CHECKED_I128; any_checked_i128 = true; }
@@ -437,13 +443,19 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     DeviceTable base_table;
     if (use_store_scan && !deferred_non_e3_store_filter) {
 #ifdef TENZZA_PACKED_VARCHAR_130
-        RowGroupPruneResult zm_pr; bool have_zm = false;
+        RowGroupPruneResult zm_pr; bool have_zm = false, zm_empty_ungrouped = false;
         if (store_src.tz && !all_preds.empty() && PruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs, base_store_bindings, all_preds, zm_pr)) {
             have_zm = true;
             if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
-            if (zm_pr.surviving.empty()) { SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind())); return (num_keys > 0u) ? emit_empty() : false; }
-            if (zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 10ULL < store_src.total_rows) return false;
+            if (zm_pr.surviving.empty()) {
+                SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind()));
+                if (num_keys > 0u) return emit_empty();
+                zm_empty_ungrouped = true; base_table.device_id = state.device_id; base_table.columns.resize(base_store_specs.size());
+                for (size_t i = 0u; i < base_store_specs.size(); ++i) { base_table.columns[i].logical_type = base_store_specs[i].logical_type; base_table.columns[i].dtype = base_store_specs[i].dtype; base_table.columns[i].device_id = state.device_id; }
+            }
+            if (!zm_empty_ungrouped && zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 10ULL < store_src.total_rows) return false;
         }
+        if (!zm_empty_ungrouped) {
         std::vector<uint8_t> active_slot(base_store_specs.size(), 0u);
         MarkActiveBaseSlots(&filter_prog, key_progs, plain_key_slots, items, agg_progs, plain_agg_slots, active_slot);
         std::vector<StoreColSpec> needed_specs;
@@ -472,6 +484,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         }
         if (have_zm && zm_pr.pruned_rgs > 0u && store_src.total_rows > 0ULL && zm_pr.surviving_rows * 4ULL < store_src.total_rows * 3ULL)
             BuildZoneMapBitmaskOnTable(store_src, zm_pr, state.device_id, base_table);
+        }
 #endif
     } else if ((use_store_scan && deferred_non_e3_store_filter) || (deferred_non_e3_generic_filter && mid_filter)) {
 #ifdef TENZZA_PACKED_VARCHAR_130
@@ -500,7 +513,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             for (size_t i = 0u; i < nslots; ++i) { if (needed[i] == 0u) continue; auto it = b2f.find(generic_base_col_indices[i]); if (it == b2f.end()) return false; s2f[i] = static_cast<int64_t>(it->second); }
         }
         DeviceTable ctbl; { ScopedActivePlanGuard g(state, nullptr); ctbl = ExecuteExecNode(state, *froot); }
-        EnsureHostTableUploadedToGpu(state, ctbl); if (ctbl.row_count == 0ULL) return (num_keys > 0u) ? emit_empty() : false;
+        EnsureHostTableUploadedToGpu(state, ctbl); if (num_keys > 0u && ctbl.row_count == 0ULL) return emit_empty();
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id; ShareFilterBitmaskMeta(ctbl, base_table); base_table.columns.resize(nslots);
         for (size_t i = 0u; i < nslots; ++i) { if (s2f[i] < 0LL) continue; if (static_cast<size_t>(s2f[i]) >= ctbl.columns.size()) return false; base_table.columns[i] = ShareColumn(ctbl.columns[static_cast<size_t>(s2f[i])]); }
     } else {
@@ -523,9 +536,11 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         }
         return true;
     };
+    const bool zero_ungrouped = (num_keys == 0u && base_table.row_count == 0ULL);
+    if (zero_ungrouped) filter_prog.active = false;
     if (!bind_views(filter_prog)) return false;
     for (size_t k = 0u; k < num_keys; ++k) if (!bind_views(key_progs[k])) return false;
-    for (size_t a = 0u; a < eff_num_aggs; ++a) if (!bind_views(agg_progs[a])) return false;
+    for (size_t a = 0u; !zero_ungrouped && a < eff_num_aggs; ++a) if (!bind_views(agg_progs[a])) return false;
 
     if (use_store_scan && !deferred_non_e3_store_filter && num_keys > 0u) {
         std::vector<idx_t> vns; std::unordered_set<idx_t> seen;
@@ -566,10 +581,16 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     std::vector<LogicalType> out_agg_types; std::vector<TenzzaDType> out_agg_dtypes; std::vector<uint64_t> out_agg_vcaps;
     for (size_t a = 0u; a < eff_num_aggs; ++a) {
         std::memset(&agg_specs[a], 0, sizeof(TenzzaAggSpec));
-        agg_specs[a].agg_op = static_cast<int32_t>(items[a].agg_op); agg_specs[a].distinct_tier_hint = TENZZA_AGG_DISTINCT_AUTO; agg_specs[a].val_transform = agg_vts[a];
+        int32_t eff_op = static_cast<int32_t>(items[a].agg_op);
+        if (zero_ungrouped && (eff_op == TENZZA_AGG_OP_SUM_CHECKED_I128 || eff_op == TENZZA_AGG_OP_AVG_CHECKED_I128))
+            eff_op = (eff_op == TENZZA_AGG_OP_SUM_CHECKED_I128) ? TENZZA_AGG_OP_SUM_I128 : TENZZA_AGG_OP_AVG;
+        agg_specs[a].agg_op = eff_op; agg_specs[a].distinct_tier_hint = TENZZA_AGG_DISTINCT_AUTO; agg_specs[a].val_transform = agg_vts[a];
         if (items[a].has_value_col) {
-            if (agg_progs[a].active) { ap_ptrs[a] = &agg_progs[a].program; ap_cols[a] = agg_progs[a].input_views.empty() ? nullptr : &agg_progs[a].input_views[0]; ap_ncols[a] = static_cast<uint32_t>(agg_progs[a].input_views.size()); }
-            else {
+            if (agg_progs[a].active && !zero_ungrouped) { ap_ptrs[a] = &agg_progs[a].program; ap_cols[a] = agg_progs[a].input_views.empty() ? nullptr : &agg_progs[a].input_views[0]; ap_ncols[a] = static_cast<uint32_t>(agg_progs[a].input_views.size()); }
+            else if (agg_progs[a].active) {
+                DeviceColumn zc; zc.logical_type = agg_progs[a].out_logical_type; zc.dtype = agg_progs[a].out_dtype; zc.device_id = state.device_id;
+                agg_specs[a].value_col_idx = static_cast<uint32_t>(work_table.columns.size()); work_table.columns.push_back(std::move(zc));
+            } else {
                 const uint32_t wi = ensure_wcol(plain_agg_slots[a]); agg_specs[a].value_col_idx = wi; const DeviceColumn &vc = work_table.columns[wi];
                 if ((items[a].agg_op == TENZZA_AGG_OP_MIN || items[a].agg_op == TENZZA_AGG_OP_MAX) && agg_vts[a] == static_cast<uint8_t>(TENZZA_AGG_VAL_IDENTITY) && vc.dtype == TENZZA_DTYPE_VARCHAR)
                     items[a].varchar_out_cap = vc.IsStoreRef() ? 0ULL : std::max<uint64_t>(16ULL, vc.byte_count);
@@ -603,7 +624,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     if (has_limit && !use_f2_topk && !can_a7_bm && !can_vt_dir) return false;
     GroupedAggExecOptions dopts = eff_opts; if (use_f2_topk) agg_sink_detail::ClearAggLimitOptions(dopts);
 
-    const bool has_fprog = filter_prog.active || any_inline_key || any_inline_agg;
+    const bool has_fprog = !zero_ungrouped && (filter_prog.active || any_inline_key || any_inline_agg);
     E5FusedSipDispatchOptions e5_opts; size_t msip_idx = 0u; uint32_t msip_wcol = 0u;
     const bool matched_sip = !has_limit && num_keys > 0u &&
         FindMatchingActiveSipBloom(state, node, base_node, use_store_scan, generic_base_col_indices, key_is_plain, plain_key_slots, base_types, &key_specs, &work_table, msip_idx, msip_wcol);
@@ -611,7 +632,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         e5_opts.sip_bloom_or_null = state.active_sip_blooms[msip_idx].bloom; e5_opts.sip_key_col_idx = msip_wcol;
         e5_opts.sip_only_entry = !filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key && !any_vt_agg && !any_checked_i128 && !pref_e5;
     }
-    e5_opts.prefer_e5_fused_api = has_fprog || any_checked_i128 || pref_e5 || matched_sip;
+    e5_opts.prefer_e5_fused_api = !zero_ungrouped && (has_fprog || any_checked_i128 || pref_e5 || matched_sip);
 
     std::vector<DeviceColumn> okc, oac; TenzzaAggResultDesc rdesc; std::memset(&rdesc, 0, sizeof(rdesc));
     const bool has_filt = filter_prog.active || base_table.has_filter_bitmask;

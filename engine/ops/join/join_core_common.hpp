@@ -10,6 +10,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/primitives_internal.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 
@@ -119,9 +120,8 @@ inline size_t FixedWidth(int32_t dt) {
     }
 }
 inline int32_t ValidateDevice(int32_t dev) {
-    int c = 0;
-    TENZZA_HJ_CHK(HipFail(hipGetDeviceCount(&c)) || c <= 0 || dev < 0 || dev >= c || HipFail(hipSetDevice(dev)),
-                TENZZA_JOIN_ERR_INVALID_ARG);
+    TENZZA_HJ_CHK(tenzza::runtime::prim_core::ValidateDeviceFast(dev, true) != TENZZA_PRIM_OK,
+                  TENZZA_JOIN_ERR_INVALID_ARG);
     return TENZZA_JOIN_OK;
 }
 inline tenzza::runtime::arena_pool::ExecLane LaneFor(size_t need) {

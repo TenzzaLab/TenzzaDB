@@ -7,7 +7,7 @@ list(
   EXTENSION_SOURCES
   src/storage/direct_storage_cpu_decode.cpp
   src/storage/direct_storage_plan_capture.cpp
-  src/executor/direct_storage_gpu_scan.cpp)
+  src/storage/direct_storage_scan.cpp)
 
 add_executable(
   tenzza_direct_storage_gpu_scan_test

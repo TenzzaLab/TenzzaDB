@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Global pinned-byte reporting in set_table_pinned is licensed under LicenseRef-MITNAR-1.0.
 #include "metal_column_store.hpp"
 #include "metal_context.hpp"
 #include "metal_fixed_comp.hpp"
@@ -715,7 +717,6 @@ const TenzzaColumnStoreAPI *residentStore() {
         };
         result.set_table_pinned = [](uint64_t hash, const uint32_t *colIds, uint32_t numCols,
                                      int32_t pinned, uint64_t *pinnedOut) {
-            uint64_t bytes = 0;
             {
                 auto &store = fixedStore();
                 std::lock_guard lock(store.mutex);
@@ -728,11 +729,10 @@ const TenzzaColumnStoreAPI *residentStore() {
                         if (!match) continue;
                     }
                     entry.second->pinned = (pinned != 0);
-                    if (pinned) bytes += entry.second->bytes;
                 }
             }
-            bytes += m8::varcharSetTablePinned(hash, colIds, numCols, pinned);
-            if (pinnedOut) *pinnedOut = bytes;
+            (void)m8::varcharSetTablePinned(hash, colIds, numCols, pinned);
+            if (pinnedOut) *pinnedOut = m8::pinnedStoreBytes();
             return 0;
         };
         result.pinned_bytes = []() -> uint64_t {

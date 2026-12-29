@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Local-dict weights API probe changes: MITNAR-1.0, TenzzaLab 2026.
 // Slim native engine C ABI loader & cross-platform library discovery (strict -std=c++11).
 // Supports Linux (.so), macOS Apple Silicon (.dylib), and lazy initialization.
 #pragma once
@@ -177,6 +178,10 @@ public:
 
     // Process-wide single-instance `.tzdb` codec API backed by libtenzza_engine.{so,dylib}.
     static const TenzzaTzdbCodecAPI *TzdbCodecAPI();
+
+    // Returns true iff libtenzza_engine.{so,dylib} exports all three local-dictionary
+    // weighted pre-aggregation ABI entrypoints (prepare, materialize, destroy).
+    static bool HasLocalDictWeightsApi();
 };
 
 } // namespace tenzza

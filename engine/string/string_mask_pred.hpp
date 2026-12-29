@@ -5,13 +5,21 @@
 // Features:
 //   1. Early input bitmask pushdown (`d_in_mask`): skips dead 64-bit words in 1 instruction and
 //      skips dead rows before FSST/flat decode.
-//   2. Direct bitmask output (`d_out_mask` with optional in-place `&=`) via portable
-//      `__syncthreads()` 64-bit word packing (zero byte-per-row BOOL/validity allocations).
+//   2. Direct bitmask output (`d_out_mask` with overwrite / in-place `&=` / in-place `|=`) via
+//      portable `__syncthreads()` 64-bit word packing (zero byte-per-row BOOL/validity allocations).
 //   3. Multi-predicate LocalDict & GlobalDict fusion: evaluates all 1..8 predicates in O(|dict|)
-//      with short-circuit AND (plus SWAR fast path for literal CONTAINS) and runs ONE masked
-//      bitmask broadcast pass, with automatic direct-entry bypass on ultra-sparse input masks.
+//      with short-circuit AND or disjunctive OR (plus SWAR fast path for literal CONTAINS),
+//      O(|dict|) zero-match short-circuit, and ONE masked bitmask broadcast pass, with automatic
+//      direct-entry bypass on ultra-sparse input masks.
 // 100% NVIDIA CUDA & AMD ROCm HIP portable (wave32/wave64 safe, zero warp-mask intrinsics).
 #pragma once
+
+constexpr uint8_t kMaskFlagIntersect = 0x01u;
+constexpr uint8_t kMaskFlagDisjunctive = 0x02u;
+constexpr uint8_t kMaskFlagUnionOut = 0x04u;
+constexpr int kMaskOutOverwrite = 0;
+constexpr int kMaskOutIntersect = 1;
+constexpr int kMaskOutUnion = 2;
 
 struct MaskPredOpsDev {
     uint32_t num_ops;
@@ -41,17 +49,24 @@ __device__ __forceinline__ void LoadMaskOpsToShared(const MaskPredOpsDev *__rest
     __syncthreads();
 }
 
+template <bool kDisjunctive>
 __device__ __forceinline__ bool EvalFlatMultiPred(const MaskPredOpsDev &ops, uint32_t start_k,
                                                   const uint8_t *ptr, uint32_t len,
                                                   const uint64_t *cm0_ptr) {
     for (uint32_t k = start_k; k < ops.num_ops; ++k) {
         const CompiledPatternDev &cp = ops.pats[k];
         const uint64_t *cm = (k == 0u && cm0_ptr) ? cm0_ptr : cp.d_char_mask;
-        if (!FlatEvalPredicate(ops.op_kinds[k], ptr, len, cp, cm)) return false;
+        const bool matched = FlatEvalPredicate(ops.op_kinds[k], ptr, len, cp, cm);
+        if constexpr (kDisjunctive) {
+            if (matched) return true;
+        } else {
+            if (!matched) return false;
+        }
     }
-    return true;
+    return !kDisjunctive;
 }
 
+template <bool kDisjunctive>
 __device__ __forceinline__ bool EvalFsstMultiPred(const MaskPredOpsDev &ops,
                                                   const uint8_t *seg_bytes, uint32_t coff,
                                                   uint32_t clen, const uint64_t *s_sym,
@@ -59,28 +74,29 @@ __device__ __forceinline__ bool EvalFsstMultiPred(const MaskPredOpsDev &ops,
     for (uint32_t k = 0u; k < ops.num_ops; ++k) {
         const int32_t op = ops.op_kinds[k];
         const CompiledPatternDev &cp = ops.pats[k];
+        bool matched = false;
         if (cp.total_len == 0u && op >= TENZZA_STR_OP_EQ && op <= TENZZA_STR_OP_GE) {
-            const bool matched = (op == TENZZA_STR_OP_EQ || op == TENZZA_STR_OP_LE)
-                                     ? (clen == 0u)
-                                     : ((op == TENZZA_STR_OP_NEQ || op == TENZZA_STR_OP_GT)
-                                            ? (clen > 0u)
-                                            : (op == TENZZA_STR_OP_GE));
-            if (!matched) return false;
-            continue;
-        }
-        if (cp.has_wildcard != 0u) {
-            if (!FsstEvalLikeWildcardUtf8(op, seg_bytes, coff, clen, s_sym, s_slen, cp)) {
-                return false;
-            }
+            matched = (op == TENZZA_STR_OP_EQ || op == TENZZA_STR_OP_LE)
+                          ? (clen == 0u)
+                          : ((op == TENZZA_STR_OP_NEQ || op == TENZZA_STR_OP_GT)
+                                 ? (clen > 0u)
+                                 : (op == TENZZA_STR_OP_GE));
+        } else if (cp.has_wildcard != 0u) {
+            matched = FsstEvalLikeWildcardUtf8(op, seg_bytes, coff, clen, s_sym, s_slen, cp);
         } else {
             const uint64_t *cm = (k == 0u && cm0_ptr) ? cm0_ptr : cp.d_char_mask;
-            if (!FsstEvalPredicate(op, seg_bytes, coff, clen, s_sym, s_slen, cp, cm)) return false;
+            matched = FsstEvalPredicate(op, seg_bytes, coff, clen, s_sym, s_slen, cp, cm);
+        }
+        if constexpr (kDisjunctive) {
+            if (matched) return true;
+        } else {
+            if (!matched) return false;
         }
     }
-    return true;
+    return !kDisjunctive;
 }
 
-template <bool kIntersect>
+template <int kOutMode>
 __device__ __forceinline__ void PackAndWriteMaskBits256(uint8_t *__restrict__ s_bits,
                                                         uint8_t match_bit, uint64_t w_base,
                                                         uint64_t n,
@@ -96,8 +112,10 @@ __device__ __forceinline__ void PackAndWriteMaskBits256(uint8_t *__restrict__ s_
             for (uint32_t b = 0u; b < 64u; ++b) {
                 if (s_bits[base + b] != 0u) word |= (1ULL << b);
             }
-            if constexpr (kIntersect) {
+            if constexpr (kOutMode == kMaskOutIntersect) {
                 d_out_mask[w] &= word;
+            } else if constexpr (kOutMode == kMaskOutUnion) {
+                d_out_mask[w] |= word;
             } else {
                 d_out_mask[w] = word;
             }
@@ -134,16 +152,21 @@ __global__ __launch_bounds__(kBlockThreads) void CountMaskActiveBitsKernel(
 
 // Multi-predicate O(|dict|) LocalDict evaluator.
 // When kAndExisting is true, skips entries already zeroed (e.g. by SWAR op 0) and starts at op 1.
-template <bool kAndExisting>
+template <bool kAndExisting, bool kDisjunctive>
 __global__ __launch_bounds__(kBlockThreads) void LocalDictEntryMultiPredKernel(
     NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles,
-    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred) {
+    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred,
+    uint32_t *__restrict__ d_any_match) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
+    __shared__ uint32_t s_blk_match;
     const uint64_t *cm0_ptr = nullptr;
     LoadMaskOpsToShared(d_ops, s_ops, s_cm0, cm0_ptr);
 
     const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s_blk_match = 0u;
+    __syncthreads();
+    uint32_t local_match = 0u;
     const uint32_t start_k = kAndExisting ? 1u : 0u;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
@@ -158,28 +181,41 @@ __global__ __launch_bounds__(kBlockThreads) void LocalDictEntryMultiPredKernel(
             }
             const auto sp = sv.ReadEntryRaw(code);
             const uint8_t ok =
-                (!sp.is_null && EvalFlatMultiPred(s_ops, start_k, sp.ptr, sp.len, cm0_ptr)) ? 1u
-                                                                                            : 0u;
+                (!sp.is_null &&
+                 EvalFlatMultiPred<kDisjunctive>(s_ops, start_k, sp.ptr, sp.len, cm0_ptr))
+                    ? 1u
+                    : 0u;
             if constexpr (kAndExisting) {
                 if (ok == 0u) d_epred[w_off + code] = 0u;
+                else local_match = 1u;
             } else {
                 d_epred[w_off + code] = ok;
+                if (ok != 0u) local_match = 1u;
             }
         }
     }
+    if (local_match != 0u) atomicOr(&s_blk_match, 1u);
+    __syncthreads();
+    if (tid == 0u && s_blk_match != 0u && d_any_match != nullptr) atomicOr(d_any_match, 1u);
 }
 
 // Multi-predicate O(|dict|) DICT_FSST evaluator (decodes each unique FSST dict entry once).
+template <bool kDisjunctive>
 __global__ __launch_bounds__(kBlockThreads) void DictFsstEntryMultiPredKernel(
     NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles,
-    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred) {
+    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred,
+    uint32_t *__restrict__ d_any_match) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
     __shared__ ::tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint32_t s_blk_match;
     const uint64_t *cm0_ptr = nullptr;
     LoadMaskOpsToShared(d_ops, s_ops, s_cm0, cm0_ptr);
 
     const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s_blk_match = 0u;
+    __syncthreads();
+    uint32_t local_match = 0u;
     uint32_t loaded_fsst_seg = ::tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
@@ -203,18 +239,24 @@ __global__ __launch_bounds__(kBlockThreads) void DictFsstEntryMultiPredKernel(
             }
             const uint32_t cl = (sv.IsFsst() && sp.ptr != nullptr) ? sp.len : 0u;
             const uint32_t co = (cl > 0u) ? static_cast<uint32_t>(sp.ptr - sv.seg_bytes) : 0u;
-            d_epred[w_off + code] =
-                EvalFsstMultiPred(s_ops, sv.seg_bytes, co, cl, s_fsst.sym, s_fsst.slen, cm0_ptr)
+            const uint8_t ok =
+                EvalFsstMultiPred<kDisjunctive>(s_ops, sv.seg_bytes, co, cl, s_fsst.sym,
+                                                s_fsst.slen, cm0_ptr)
                     ? 1u
                     : 0u;
+            d_epred[w_off + code] = ok;
+            if (ok != 0u) local_match = 1u;
         }
     }
+    if (local_match != 0u) atomicOr(&s_blk_match, 1u);
+    __syncthreads();
+    if (tid == 0u && s_blk_match != 0u && d_any_match != nullptr) atomicOr(d_any_match, 1u);
 }
 
 // Unified single-pass masked bitmask kernel over TENZZA_COL_VARCHAR_NATIVE_COMP (LocalDict/FSST/Uncomp).
 // Iterates block-contiguous 256-row chunks (4 aligned 64-bit words) so FSST symbol tables stay
 // resident in shared memory across consecutive chunks within a segment.
-template <bool kHasInMask, bool kIntersect>
+template <bool kHasInMask, int kOutMode, bool kDisjunctive>
 __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel(
     NativeS1View v, uint64_t n, const MaskPredOpsDev *__restrict__ d_ops,
     const uint8_t *__restrict__ d_epred, const uint64_t *__restrict__ d_in_mask,
@@ -256,9 +298,11 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             }
             __syncthreads();
             if ((s_in_w[0] | s_in_w[1] | s_in_w[2] | s_in_w[3]) == 0ULL) {
-                if (tid < 4u && d_out_mask != d_in_mask) {
-                    const uint64_t w = w_base + static_cast<uint64_t>(tid);
-                    if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                if constexpr (kOutMode != kMaskOutUnion) {
+                    if (tid < 4u && d_out_mask != d_in_mask) {
+                        const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                        if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                    }
                 }
                 __syncthreads();
                 continue;
@@ -305,7 +349,8 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                     v.d_idx + seg.idx_off, v.d_bytes + seg.bytes_off);
                                 match_bit =
                                     (!sp.is_null &&
-                                     EvalFlatMultiPred(s_ops, 0u, sp.ptr, sp.len, cm0_ptr))
+                                     EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, sp.ptr, sp.len,
+                                                                     cm0_ptr))
                                         ? 1u
                                         : 0u;
                             }
@@ -341,18 +386,20 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                             }
                             if (ok_v) {
                                 match_bit =
-                                    EvalFsstMultiPred(s_ops, v.d_bytes + seg.bytes_off, co, cl,
-                                                      s_fsst.sym, s_fsst.slen, cm0_ptr)
+                                    EvalFsstMultiPred<kDisjunctive>(s_ops, v.d_bytes + seg.bytes_off,
+                                                                    co, cl, s_fsst.sym, s_fsst.slen,
+                                                                    cm0_ptr)
                                         ? 1u
                                         : 0u;
                             }
                         }
                     } else {
                         const auto sp = ReadUncompRow(v, seg, r);
-                        match_bit =
-                            (!sp.is_null && EvalFlatMultiPred(s_ops, 0u, sp.ptr, sp.len, cm0_ptr))
-                                ? 1u
-                                : 0u;
+                        match_bit = (!sp.is_null &&
+                                     EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, sp.ptr, sp.len,
+                                                                     cm0_ptr))
+                                        ? 1u
+                                        : 0u;
                     }
                 }
             } else {
@@ -377,7 +424,8 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                         v.d_idx + rseg.idx_off, v.d_bytes + rseg.bytes_off);
                                     match_bit =
                                         (!sp.is_null &&
-                                         EvalFlatMultiPred(s_ops, 0u, sp.ptr, sp.len, cm0_ptr))
+                                         EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, sp.ptr, sp.len,
+                                                                         cm0_ptr))
                                             ? 1u
                                             : 0u;
                                 }
@@ -418,8 +466,9 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                     const uint8_t *gslen =
                                         rseg.has_symtable ? (v.d_fsst_slens + fbase) : nullptr;
                                     match_bit =
-                                        EvalFsstMultiPred(s_ops, v.d_bytes + rseg.bytes_off, co, cl,
-                                                          gsym, gslen, cm0_ptr)
+                                        EvalFsstMultiPred<kDisjunctive>(s_ops,
+                                                                        v.d_bytes + rseg.bytes_off,
+                                                                        co, cl, gsym, gslen, cm0_ptr)
                                             ? 1u
                                             : 0u;
                                 }
@@ -427,7 +476,8 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                         } else {
                             const auto sp = ReadUncompRow(v, rseg, rr);
                             match_bit = (!sp.is_null &&
-                                         EvalFlatMultiPred(s_ops, 0u, sp.ptr, sp.len, cm0_ptr))
+                                         EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, sp.ptr, sp.len,
+                                                                         cm0_ptr))
                                             ? 1u
                                             : 0u;
                         }
@@ -436,21 +486,27 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             }
         }
 
-        PackAndWriteMaskBits256<kIntersect>(s_bits, match_bit, w_base, n, d_out_mask);
+        PackAndWriteMaskBits256<kOutMode>(s_bits, match_bit, w_base, n, d_out_mask);
     }
 }
 
 // Multi-predicate O(|dict|) GlobalDict evaluator (codes 0..num_unique).
+template <bool kDisjunctive>
 __global__ __launch_bounds__(kBlockThreads) void GlobalDictEntryMultiPredKernel(
     const uint8_t *__restrict__ dict_bytes, const uint32_t *__restrict__ dict_off,
     const uint32_t *__restrict__ dict_len, uint32_t num_unique,
-    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred) {
+    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred,
+    uint32_t *__restrict__ d_any_match) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
+    __shared__ uint32_t s_blk_match;
     const uint64_t *cm0_ptr = nullptr;
     LoadMaskOpsToShared(d_ops, s_ops, s_cm0, cm0_ptr);
 
     const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s_blk_match = 0u;
+    __syncthreads();
+    uint32_t local_match = 0u;
     const uint64_t num_entries = static_cast<uint64_t>(num_unique) + 1ULL;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t c = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; c < num_entries;
@@ -458,12 +514,17 @@ __global__ __launch_bounds__(kBlockThreads) void GlobalDictEntryMultiPredKernel(
         const uint32_t off = (c > 0ULL && dict_off) ? dict_off[c] : 0u;
         const uint32_t len = (c > 0ULL && dict_len) ? dict_len[c] : 0u;
         const uint8_t *ptr = (len > 0u && dict_bytes) ? (dict_bytes + off) : nullptr;
-        d_epred[c] = EvalFlatMultiPred(s_ops, 0u, ptr, len, cm0_ptr) ? 1u : 0u;
+        const uint8_t ok = EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, ptr, len, cm0_ptr) ? 1u : 0u;
+        d_epred[c] = ok;
+        if (ok != 0u) local_match = 1u;
     }
+    if (local_match != 0u) atomicOr(&s_blk_match, 1u);
+    __syncthreads();
+    if (tid == 0u && s_blk_match != 0u && d_any_match != nullptr) atomicOr(d_any_match, 1u);
 }
 
 // Masked single-pass GlobalDict bitmask kernel (uses O(|dict|) LUT or direct entry eval on sparse mask).
-template <bool kHasInMask, bool kIntersect>
+template <bool kHasInMask, int kOutMode, bool kDisjunctive>
 __global__ __launch_bounds__(kBlockThreads) void GlobalDictMaskPredBitmaskKernel(
     const uint32_t *__restrict__ d_row_codes, const uint8_t *__restrict__ dict_bytes,
     const uint32_t *__restrict__ dict_off, const uint32_t *__restrict__ dict_len, uint64_t n,
@@ -496,9 +557,11 @@ __global__ __launch_bounds__(kBlockThreads) void GlobalDictMaskPredBitmaskKernel
             }
             __syncthreads();
             if ((s_in_w[0] | s_in_w[1] | s_in_w[2] | s_in_w[3]) == 0ULL) {
-                if (tid < 4u && d_out_mask != d_in_mask) {
-                    const uint64_t w = w_base + static_cast<uint64_t>(tid);
-                    if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                if constexpr (kOutMode != kMaskOutUnion) {
+                    if (tid < 4u && d_out_mask != d_in_mask) {
+                        const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                        if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                    }
                 }
                 __syncthreads();
                 continue;
@@ -521,16 +584,17 @@ __global__ __launch_bounds__(kBlockThreads) void GlobalDictMaskPredBitmaskKernel
                     const uint32_t off = (c > 0u && dict_off) ? dict_off[c] : 0u;
                     const uint32_t len = (c > 0u && dict_len) ? dict_len[c] : 0u;
                     const uint8_t *ptr = (len > 0u && dict_bytes) ? (dict_bytes + off) : nullptr;
-                    match_bit = EvalFlatMultiPred(s_ops, 0u, ptr, len, cm0_ptr) ? 1u : 0u;
+                    match_bit =
+                        EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, ptr, len, cm0_ptr) ? 1u : 0u;
                 }
             }
         }
-        PackAndWriteMaskBits256<kIntersect>(s_bits, match_bit, w_base, n, d_out_mask);
+        PackAndWriteMaskBits256<kOutMode>(s_bits, match_bit, w_base, n, d_out_mask);
     }
 }
 
 // Masked single-pass FLAT VARCHAR bitmask kernel (skips dead 64-bit words and dead rows).
-template <bool kHasInMask, bool kIntersect>
+template <bool kHasInMask, int kOutMode, bool kDisjunctive>
 __global__ __launch_bounds__(kBlockThreads) void FlatMaskPredBitmaskKernel(
     const uint8_t *__restrict__ chars, const uint32_t *__restrict__ offsets,
     const uint32_t *__restrict__ lengths, const uint64_t *__restrict__ valid_bits,
@@ -562,9 +626,11 @@ __global__ __launch_bounds__(kBlockThreads) void FlatMaskPredBitmaskKernel(
             }
             __syncthreads();
             if ((s_in_w[0] | s_in_w[1] | s_in_w[2] | s_in_w[3]) == 0ULL) {
-                if (tid < 4u && d_out_mask != d_in_mask) {
-                    const uint64_t w = w_base + static_cast<uint64_t>(tid);
-                    if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                if constexpr (kOutMode != kMaskOutUnion) {
+                    if (tid < 4u && d_out_mask != d_in_mask) {
+                        const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                        if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                    }
                 }
                 __syncthreads();
                 continue;
@@ -586,13 +652,89 @@ __global__ __launch_bounds__(kBlockThreads) void FlatMaskPredBitmaskKernel(
                     l_err = 1u;
                 } else {
                     const uint8_t *ptr = (len > 0u && chars) ? (chars + off) : nullptr;
-                    match_bit = EvalFlatMultiPred(s_ops, 0u, ptr, len, cm0_ptr) ? 1u : 0u;
+                    match_bit =
+                        EvalFlatMultiPred<kDisjunctive>(s_ops, 0u, ptr, len, cm0_ptr) ? 1u : 0u;
                 }
             }
         }
-        PackAndWriteMaskBits256<kIntersect>(s_bits, match_bit, w_base, n, d_out_mask);
+        PackAndWriteMaskBits256<kOutMode>(s_bits, match_bit, w_base, n, d_out_mask);
     }
     if (l_err != 0u && d_err != nullptr) atomicOr(d_err, 1u);
+}
+
+template <bool kHasInMask, bool kDisjunctive>
+inline void LaunchNativeCompMaskBitmask(uint32_t grid, hipStream_t stream, int out_mode,
+                                        NativeS1View nv, uint64_t n, const MaskPredOpsDev *d_ops,
+                                        const uint8_t *d_epred, const uint64_t *d_in_mask,
+                                        uint64_t *d_out_mask) {
+    if (out_mode == kMaskOutIntersect) {
+        NativeCompMaskPredBitmaskKernel<kHasInMask, kMaskOutIntersect, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(nv, n, d_ops, d_epred, d_in_mask, d_out_mask);
+    } else if (out_mode == kMaskOutUnion) {
+        NativeCompMaskPredBitmaskKernel<kHasInMask, kMaskOutUnion, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(nv, n, d_ops, d_epred, d_in_mask, d_out_mask);
+    } else {
+        NativeCompMaskPredBitmaskKernel<kHasInMask, kMaskOutOverwrite, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(nv, n, d_ops, d_epred, d_in_mask, d_out_mask);
+    }
+}
+
+template <bool kHasInMask, bool kDisjunctive>
+inline void LaunchGlobalDictMaskBitmask(uint32_t grid, hipStream_t stream, int out_mode,
+                                        const uint32_t *d_row_codes, const uint8_t *d_dict_bytes,
+                                        const uint32_t *d_dict_off, const uint32_t *d_dict_len,
+                                        uint64_t n, uint32_t num_unique,
+                                        const MaskPredOpsDev *d_ops, const uint8_t *d_epred,
+                                        const uint64_t *d_in_mask, uint64_t *d_out_mask) {
+    if (out_mode == kMaskOutIntersect) {
+        GlobalDictMaskPredBitmaskKernel<kHasInMask, kMaskOutIntersect, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(d_row_codes, d_dict_bytes, d_dict_off, d_dict_len,
+                                                 n, num_unique, d_ops, d_epred, d_in_mask,
+                                                 d_out_mask);
+    } else if (out_mode == kMaskOutUnion) {
+        GlobalDictMaskPredBitmaskKernel<kHasInMask, kMaskOutUnion, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(d_row_codes, d_dict_bytes, d_dict_off, d_dict_len,
+                                                 n, num_unique, d_ops, d_epred, d_in_mask,
+                                                 d_out_mask);
+    } else {
+        GlobalDictMaskPredBitmaskKernel<kHasInMask, kMaskOutOverwrite, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(d_row_codes, d_dict_bytes, d_dict_off, d_dict_len,
+                                                 n, num_unique, d_ops, d_epred, d_in_mask,
+                                                 d_out_mask);
+    }
+}
+
+template <bool kHasInMask, bool kDisjunctive>
+inline void LaunchFlatMaskBitmask(uint32_t grid, hipStream_t stream, int out_mode,
+                                  const uint8_t *chars, const uint32_t *offsets,
+                                  const uint32_t *lengths, const uint64_t *vbits,
+                                  uint64_t byte_count, uint64_t n, const MaskPredOpsDev *d_ops,
+                                  const uint64_t *d_in_mask, uint64_t *d_out_mask,
+                                  uint32_t *d_err) {
+    if (out_mode == kMaskOutIntersect) {
+        FlatMaskPredBitmaskKernel<kHasInMask, kMaskOutIntersect, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(chars, offsets, lengths, vbits, byte_count, n,
+                                                 d_ops, d_in_mask, d_out_mask, d_err);
+    } else if (out_mode == kMaskOutUnion) {
+        FlatMaskPredBitmaskKernel<kHasInMask, kMaskOutUnion, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(chars, offsets, lengths, vbits, byte_count, n,
+                                                 d_ops, d_in_mask, d_out_mask, d_err);
+    } else {
+        FlatMaskPredBitmaskKernel<kHasInMask, kMaskOutOverwrite, kDisjunctive>
+            <<<grid, kBlockThreads, 0, stream>>>(chars, offsets, lengths, vbits, byte_count, n,
+                                                 d_ops, d_in_mask, d_out_mask, d_err);
+    }
+}
+
+inline int32_t ZeroOutMaskUnconditional(uint64_t n, uint64_t *d_out_mask, hipStream_t stream) {
+    const uint64_t nw = (n + 63ULL) >> 6u;
+    if (nw > 0ULL &&
+        HipFail(hipMemsetAsync(d_out_mask, 0, static_cast<size_t>(nw) * sizeof(uint64_t),
+                               stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    return TENZZA_STRING_OK;
 }
 
 inline int32_t ClearOutMaskIfZeroActive(uint64_t n, const uint64_t *d_in_mask,
@@ -616,7 +758,7 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
                                          std::vector<HostPreparedPattern> &hps,
                                          const int32_t *op_kinds, uint32_t num_ops,
                                          const uint64_t *d_in_mask, uint64_t *d_out_mask,
-                                         bool intersect, int32_t device_id) {
+                                         int out_mode, bool disjunctive, int32_t device_id) {
     const uint64_t n = col.total_rows;
     if (n == 0ULL) return TENZZA_STRING_OK;
 
@@ -626,9 +768,9 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     const bool dict_fsst_lut_ok = elig.dict_fsst_lut_ok;
     const uint64_t total_ld_bytes = elig.plain_local_dict_bytes;
     const bool op0_is_swar =
-        (total_dict > 0u) && has_plain_ld && (hps[0].dev.has_wildcard == 0u) &&
-        (hps[0].dev.num_segments == 1u) && (hps[0].dev.seg_lengths[0] >= 1u) &&
-        (hps[0].dev.seg_lengths[0] <= kSwarMaxNeedle) &&
+        (!disjunctive || num_ops == 1u) && (total_dict > 0u) && has_plain_ld &&
+        (hps[0].dev.has_wildcard == 0u) && (hps[0].dev.num_segments == 1u) &&
+        (hps[0].dev.seg_lengths[0] >= 1u) && (hps[0].dev.seg_lengths[0] <= kSwarMaxNeedle) &&
         ((op_kinds[0] == TENZZA_STR_OP_CONTAINS) ||
          (op_kinds[0] == TENZZA_STR_OP_LIKE_MULTI_PERCENT && hps[0].dev.anchored_start == 0u &&
           hps[0].dev.anchored_end == 0u));
@@ -667,7 +809,9 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     }
 
     size_t need = kScratchAlign * 2u;
-    if (!AddAligned(need, 1u, sizeof(MaskPredOpsDev))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    if (!AddAligned(need, 1u, sizeof(uint32_t)) || !AddAligned(need, 1u, sizeof(MaskPredOpsDev))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
     for (uint32_t k = 0u; k < num_ops; ++k) {
         if (!AddPatternScratch(need, hps[k])) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
@@ -687,8 +831,9 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     auto *d_active_cnt = ba.Alloc<unsigned long long>(1u);
+    auto *d_any_match = ba.Alloc<uint32_t>(1u);
     auto *d_ops = ba.Alloc<MaskPredOpsDev>(1u);
-    if (!d_active_cnt || !d_ops) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    if (!d_active_cnt || !d_any_match || !d_ops) return TENZZA_STRING_ERR_DEVICE_ALLOC;
 
     guard.dirty = true;
     // Ultra-sparse input mask bypass for high-NDV LocalDict: avoid O(|dict|) full-dictionary
@@ -710,6 +855,10 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         if (*h_cnt == 0ULL) {
+            if (out_mode == kMaskOutUnion) {
+                guard.dirty = false;
+                return TENZZA_STRING_OK;
+            }
             const int32_t zrc = ClearOutMaskIfZeroActive(n, d_in_mask, d_out_mask, stream);
             guard.dirty = false;
             return zrc;
@@ -749,6 +898,12 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
             !up_tiles(dict_swar_t, d_dswar)) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
+        const bool track_any_match = elig.all_segs_dict && dict_fsst_lut_ok && (col.num_segs > 0u) &&
+                                     (!op0_is_swar || num_ops > 1u);
+        uint32_t *d_any_ptr = track_any_match ? d_any_match : nullptr;
+        if (track_any_match && HipFail(hipMemsetAsync(d_any_match, 0, sizeof(uint32_t), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
         if (op0_is_swar) {
             const int init_byte = (hps[0].dev.negated != 0u) ? 1 : 0;
             if (HipFail(hipMemsetAsync(d_epred, init_byte, total_dict, stream))) {
@@ -768,17 +923,31 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
                 }
             }
             if (num_ops > 1u && !dict_et.empty()) {
-                LocalDictEntryMultiPredKernel<true><<<TileGrid(dict_et.size()), kBlockThreads, 0,
-                                                      stream>>>(
-                    nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred);
+                LocalDictEntryMultiPredKernel<true, false>
+                    <<<TileGrid(dict_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred,
+                        d_any_ptr);
             }
         } else if (!dict_et.empty()) {
-            LocalDictEntryMultiPredKernel<false><<<TileGrid(dict_et.size()), kBlockThreads, 0,
-                                                   stream>>>(
-                nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred);
+            if (disjunctive) {
+                LocalDictEntryMultiPredKernel<false, true>
+                    <<<TileGrid(dict_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred,
+                        d_any_ptr);
+            } else {
+                LocalDictEntryMultiPredKernel<false, false>
+                    <<<TileGrid(dict_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred,
+                        d_any_ptr);
+            }
         }
         if (!dict_fsst_et.empty()) {
-            if (num_ops == 1u && hps[0].dev.has_wildcard == 0u) {
+            if (disjunctive) {
+                DictFsstEntryMultiPredKernel<true>
+                    <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_ops, d_epred,
+                        d_any_ptr);
+            } else if (!track_any_match && num_ops == 1u && hps[0].dev.has_wildcard == 0u) {
                 const SliceParamsDev empty_sp{};
                 DictFsstEntryKernel<kModePred, false>
                     <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
@@ -786,9 +955,28 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
                         hps[0].dev, empty_sp, d_epred, nullptr, nullptr, nullptr, nullptr,
                         nullptr);
             } else {
-                DictFsstEntryMultiPredKernel<<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0,
-                                               stream>>>(
-                    nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_ops, d_epred);
+                DictFsstEntryMultiPredKernel<false>
+                    <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_ops, d_epred,
+                        d_any_ptr);
+            }
+        }
+        if (track_any_match) {
+            auto *h_any = reinterpret_cast<uint32_t *>(sc.h_meta());
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_any, d_any_match, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                       stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            if (*h_any == 0u) {
+                if (out_mode != kMaskOutUnion) {
+                    const int32_t zrc = ZeroOutMaskUnconditional(n, d_out_mask, stream);
+                    guard.dirty = false;
+                    return zrc;
+                }
+                guard.dirty = false;
+                return TENZZA_STRING_OK;
             }
         }
     }
@@ -797,18 +985,18 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     const uint32_t grid = static_cast<uint32_t>(
         num_chunks == 0ULL ? 1ULL : (num_chunks > 4096ULL ? 4096ULL : num_chunks));
     const bool has_in = (d_in_mask != nullptr);
-    if (has_in && intersect) {
-        NativeCompMaskPredBitmaskKernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
-            nv, n, d_ops, d_epred, d_in_mask, d_out_mask);
+    if (has_in && disjunctive) {
+        LaunchNativeCompMaskBitmask<true, true>(grid, stream, out_mode, nv, n, d_ops, d_epred,
+                                                d_in_mask, d_out_mask);
     } else if (has_in) {
-        NativeCompMaskPredBitmaskKernel<true, false><<<grid, kBlockThreads, 0, stream>>>(
-            nv, n, d_ops, d_epred, d_in_mask, d_out_mask);
-    } else if (intersect) {
-        NativeCompMaskPredBitmaskKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
-            nv, n, d_ops, d_epred, nullptr, d_out_mask);
+        LaunchNativeCompMaskBitmask<true, false>(grid, stream, out_mode, nv, n, d_ops, d_epred,
+                                                 d_in_mask, d_out_mask);
+    } else if (disjunctive) {
+        LaunchNativeCompMaskBitmask<false, true>(grid, stream, out_mode, nv, n, d_ops, d_epred,
+                                                 nullptr, d_out_mask);
     } else {
-        NativeCompMaskPredBitmaskKernel<false, false><<<grid, kBlockThreads, 0, stream>>>(
-            nv, n, d_ops, d_epred, nullptr, d_out_mask);
+        LaunchNativeCompMaskBitmask<false, false>(grid, stream, out_mode, nv, n, d_ops, d_epred,
+                                                  nullptr, d_out_mask);
     }
 
     if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
@@ -822,14 +1010,15 @@ inline int32_t EvalPredBitmaskVarcharDict(const GpuVarcharDictCol &col,
                                           std::vector<HostPreparedPattern> &hps,
                                           const int32_t *op_kinds, uint32_t num_ops,
                                           const uint64_t *d_in_mask, uint64_t *d_out_mask,
-                                          bool intersect, int32_t device_id) {
+                                          int out_mode, bool disjunctive, int32_t device_id) {
     const uint64_t n = col.total_rows;
     if (n == 0ULL) return TENZZA_STRING_OK;
     if (!col.d_row_codes) return TENZZA_STRING_ERR_INVALID_ARG;
 
     const size_t dict_entries = static_cast<size_t>(col.num_unique) + 1u;
     size_t need = kScratchAlign * 2u;
-    if (!AddAligned(need, 1u, sizeof(MaskPredOpsDev)) || !AddAligned(need, dict_entries, 1u)) {
+    if (!AddAligned(need, 1u, sizeof(uint32_t)) || !AddAligned(need, 1u, sizeof(MaskPredOpsDev)) ||
+        !AddAligned(need, dict_entries, 1u)) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
     for (uint32_t k = 0u; k < num_ops; ++k) {
@@ -845,8 +1034,9 @@ inline int32_t EvalPredBitmaskVarcharDict(const GpuVarcharDictCol &col,
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     auto *d_active_cnt = ba.Alloc<unsigned long long>(1u);
+    auto *d_any_match = ba.Alloc<uint32_t>(1u);
     auto *d_ops = ba.Alloc<MaskPredOpsDev>(1u);
-    if (!d_active_cnt || !d_ops) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    if (!d_active_cnt || !d_any_match || !d_ops) return TENZZA_STRING_ERR_DEVICE_ALLOC;
 
     guard.dirty = true;
     bool use_dict_lut = true;
@@ -865,6 +1055,10 @@ inline int32_t EvalPredBitmaskVarcharDict(const GpuVarcharDictCol &col,
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         if (*h_cnt == 0ULL) {
+            if (out_mode == kMaskOutUnion) {
+                guard.dirty = false;
+                return TENZZA_STRING_OK;
+            }
             const int32_t zrc = ClearOutMaskIfZeroActive(n, d_in_mask, d_out_mask, stream);
             guard.dirty = false;
             return zrc;
@@ -891,28 +1085,60 @@ inline int32_t EvalPredBitmaskVarcharDict(const GpuVarcharDictCol &col,
     if (use_dict_lut) {
         d_epred = ba.Alloc<uint8_t>(dict_entries);
         if (!d_epred) return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        GlobalDictEntryMultiPredKernel<<<GridBlocksFor(dict_entries), kBlockThreads, 0, stream>>>(
-            col.d_dict_bytes, col.d_dict_off, col.d_dict_len, col.num_unique, d_ops, d_epred);
+        if (HipFail(hipMemsetAsync(d_any_match, 0, sizeof(uint32_t), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        if (disjunctive) {
+            GlobalDictEntryMultiPredKernel<true>
+                <<<GridBlocksFor(dict_entries), kBlockThreads, 0, stream>>>(
+                    col.d_dict_bytes, col.d_dict_off, col.d_dict_len, col.num_unique, d_ops,
+                    d_epred, d_any_match);
+        } else {
+            GlobalDictEntryMultiPredKernel<false>
+                <<<GridBlocksFor(dict_entries), kBlockThreads, 0, stream>>>(
+                    col.d_dict_bytes, col.d_dict_off, col.d_dict_len, col.num_unique, d_ops,
+                    d_epred, d_any_match);
+        }
+        auto *h_any = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_any, d_any_match, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        if (*h_any == 0u) {
+            if (out_mode != kMaskOutUnion) {
+                const int32_t zrc = ZeroOutMaskUnconditional(n, d_out_mask, stream);
+                guard.dirty = false;
+                return zrc;
+            }
+            guard.dirty = false;
+            return TENZZA_STRING_OK;
+        }
     }
 
     const uint32_t row_grid = GridBlocksFor(n);
     const bool has_in = (d_in_mask != nullptr);
-    if (has_in && intersect) {
-        GlobalDictMaskPredBitmaskKernel<true, true><<<row_grid, kBlockThreads, 0, stream>>>(
-            col.d_row_codes, col.d_dict_bytes, col.d_dict_off, col.d_dict_len, n, col.num_unique,
-            d_ops, d_epred, d_in_mask, d_out_mask);
+    if (has_in && disjunctive) {
+        LaunchGlobalDictMaskBitmask<true, true>(row_grid, stream, out_mode, col.d_row_codes,
+                                                col.d_dict_bytes, col.d_dict_off, col.d_dict_len, n,
+                                                col.num_unique, d_ops, d_epred, d_in_mask,
+                                                d_out_mask);
     } else if (has_in) {
-        GlobalDictMaskPredBitmaskKernel<true, false><<<row_grid, kBlockThreads, 0, stream>>>(
-            col.d_row_codes, col.d_dict_bytes, col.d_dict_off, col.d_dict_len, n, col.num_unique,
-            d_ops, d_epred, d_in_mask, d_out_mask);
-    } else if (intersect) {
-        GlobalDictMaskPredBitmaskKernel<false, true><<<row_grid, kBlockThreads, 0, stream>>>(
-            col.d_row_codes, col.d_dict_bytes, col.d_dict_off, col.d_dict_len, n, col.num_unique,
-            d_ops, d_epred, nullptr, d_out_mask);
+        LaunchGlobalDictMaskBitmask<true, false>(row_grid, stream, out_mode, col.d_row_codes,
+                                                 col.d_dict_bytes, col.d_dict_off, col.d_dict_len,
+                                                 n, col.num_unique, d_ops, d_epred, d_in_mask,
+                                                 d_out_mask);
+    } else if (disjunctive) {
+        LaunchGlobalDictMaskBitmask<false, true>(row_grid, stream, out_mode, col.d_row_codes,
+                                                 col.d_dict_bytes, col.d_dict_off, col.d_dict_len,
+                                                 n, col.num_unique, d_ops, d_epred, nullptr,
+                                                 d_out_mask);
     } else {
-        GlobalDictMaskPredBitmaskKernel<false, false><<<row_grid, kBlockThreads, 0, stream>>>(
-            col.d_row_codes, col.d_dict_bytes, col.d_dict_off, col.d_dict_len, n, col.num_unique,
-            d_ops, d_epred, nullptr, d_out_mask);
+        LaunchGlobalDictMaskBitmask<false, false>(row_grid, stream, out_mode, col.d_row_codes,
+                                                  col.d_dict_bytes, col.d_dict_off, col.d_dict_len,
+                                                  n, col.num_unique, d_ops, d_epred, nullptr,
+                                                  d_out_mask);
     }
 
     if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
@@ -925,7 +1151,8 @@ inline int32_t EvalPredBitmaskVarcharDict(const GpuVarcharDictCol &col,
 inline int32_t EvalPredBitmaskFlat(const TenzzaColumnView *str_col,
                                    std::vector<HostPreparedPattern> &hps, const int32_t *op_kinds,
                                    uint32_t num_ops, const uint64_t *d_in_mask,
-                                   uint64_t *d_out_mask, bool intersect, int32_t device_id) {
+                                   uint64_t *d_out_mask, int out_mode, bool disjunctive,
+                                   int32_t device_id) {
     const uint64_t n = str_col->row_count;
     if (n == 0ULL) return TENZZA_STRING_OK;
     if (!str_col->d_offs || (str_col->byte_count > 0u && !str_col->d_data)) {
@@ -971,22 +1198,22 @@ inline int32_t EvalPredBitmaskFlat(const TenzzaColumnView *str_col,
     const uint64_t *vbits = (str_col->has_nulls != 0u) ? str_col->d_valid_bits : nullptr;
     const uint32_t grid = GridBlocksFor(n);
     const bool has_in = (d_in_mask != nullptr);
-    if (has_in && intersect) {
-        FlatMaskPredBitmaskKernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
-            chars, str_col->d_offs, str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
-            d_in_mask, d_out_mask, d_err);
+    if (has_in && disjunctive) {
+        LaunchFlatMaskBitmask<true, true>(grid, stream, out_mode, chars, str_col->d_offs,
+                                          str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
+                                          d_in_mask, d_out_mask, d_err);
     } else if (has_in) {
-        FlatMaskPredBitmaskKernel<true, false><<<grid, kBlockThreads, 0, stream>>>(
-            chars, str_col->d_offs, str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
-            d_in_mask, d_out_mask, d_err);
-    } else if (intersect) {
-        FlatMaskPredBitmaskKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
-            chars, str_col->d_offs, str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
-            nullptr, d_out_mask, d_err);
+        LaunchFlatMaskBitmask<true, false>(grid, stream, out_mode, chars, str_col->d_offs,
+                                           str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
+                                           d_in_mask, d_out_mask, d_err);
+    } else if (disjunctive) {
+        LaunchFlatMaskBitmask<false, true>(grid, stream, out_mode, chars, str_col->d_offs,
+                                           str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
+                                           nullptr, d_out_mask, d_err);
     } else {
-        FlatMaskPredBitmaskKernel<false, false><<<grid, kBlockThreads, 0, stream>>>(
-            chars, str_col->d_offs, str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
-            nullptr, d_out_mask, d_err);
+        LaunchFlatMaskBitmask<false, false>(grid, stream, out_mode, chars, str_col->d_offs,
+                                            str_col->d_lens, vbits, str_col->byte_count, n, d_ops,
+                                            nullptr, d_out_mask, d_err);
     }
 
     auto *h_err = reinterpret_cast<uint32_t *>(sc.h_meta());
@@ -1008,6 +1235,12 @@ inline int32_t DispatchStringEvalPredBitmask(const TenzzaColumnView *str_col,
         return TENZZA_STRING_ERR_INVALID_ARG;
     }
     if (str_col->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;
+    if ((intersect & ~0x07u) != 0u) return TENZZA_STRING_ERR_INVALID_ARG;
+    const bool inter = (intersect & kMaskFlagIntersect) != 0u;
+    const bool disj = (intersect & kMaskFlagDisjunctive) != 0u;
+    const bool union_out = (intersect & kMaskFlagUnionOut) != 0u;
+    if (inter && union_out) return TENZZA_STRING_ERR_INVALID_ARG;
+    const int out_mode = union_out ? kMaskOutUnion : (inter ? kMaskOutIntersect : kMaskOutOverwrite);
 
     std::vector<HostPreparedPattern> hps(num_ops);
     int32_t op_kinds[TENZZA_STRING_MASK_PRED_MAX_OPS]{};
@@ -1028,20 +1261,21 @@ inline int32_t DispatchStringEvalPredBitmask(const TenzzaColumnView *str_col,
     if (str_col->row_count == 0ULL) return TENZZA_STRING_OK;
     if (!d_out_mask) return TENZZA_STRING_ERR_INVALID_ARG;
 
-    const bool inter = (intersect != 0u);
     if (str_col->storage_kind == TENZZA_STORAGE_FLAT) {
+        if (str_col->d_indexed_row_ids != nullptr) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         return EvalPredBitmaskFlat(str_col, hps, op_kinds, num_ops, d_in_mask_or_null, d_out_mask,
-                                   inter, device_id);
+                                   out_mode, disj, device_id);
     }
     if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
         ScopedMaterializedFlatS1 mat(device_id);
         const int32_t mrc = mat.Materialize(str_col);
         if (mrc != TENZZA_STRING_OK) return mrc;
         return EvalPredBitmaskFlat(&mat.view, hps, op_kinds, num_ops, d_in_mask_or_null,
-                                   d_out_mask, inter, device_id);
+                                   d_out_mask, out_mode, disj, device_id);
     }
     if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
         str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
+        if (str_col->d_indexed_row_ids != nullptr) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         TenzzaColKey key{str_col->store_table_hash,
                    (str_col->store_table_rows != 0u) ? str_col->store_table_rows : str_col->row_count,
                    str_col->store_col_idx, 0u};
@@ -1052,14 +1286,16 @@ inline int32_t DispatchStringEvalPredBitmask(const TenzzaColumnView *str_col,
                 return TENZZA_STRING_ERR_INVALID_ARG;
             }
             return EvalPredBitmaskNativeComp(*entry->vnative, hps, op_kinds, num_ops,
-                                             d_in_mask_or_null, d_out_mask, inter, device_id);
+                                             d_in_mask_or_null, d_out_mask, out_mode, disj,
+                                             device_id);
         }
         if (entry->layout == TENZZA_COL_VARCHAR_DICT && entry->vdict) {
             if (str_col->row_count != 0u && str_col->row_count != entry->vdict->total_rows) {
                 return TENZZA_STRING_ERR_INVALID_ARG;
             }
             return EvalPredBitmaskVarcharDict(*entry->vdict, hps, op_kinds, num_ops,
-                                              d_in_mask_or_null, d_out_mask, inter, device_id);
+                                              d_in_mask_or_null, d_out_mask, out_mode, disj,
+                                              device_id);
         }
         return TENZZA_STRING_ERR_INVALID_ARG;
     }

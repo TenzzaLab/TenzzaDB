@@ -46,11 +46,8 @@ DeviceTable MakeHostBackedTable(ExecRuntimeState &state,
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 
 // Cross-TU public operator helpers.
-bool ExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table);
 bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &node, const ColumnDataCollection &in_coll,
                                        const vector<ColumnBinding> &in_bindings, ColumnDataCollection &out_collection);
-bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &input,
-                                           ColumnDataCollection &out_collection);
 uint64_t EstimateGroupedAggNdv(ExecRuntimeState &state, const ExecNode &agg_node,
                                uint64_t input_row_count);
 
@@ -330,21 +327,6 @@ struct StoreColSpec {
     StoreColSpec() : cidx(0u), dtype(TENZZA_DTYPE_I64), is_varchar(false), is_row_id(false) {}
 };
 
-struct CondZeroLitVarcharCaseSpec {
-    bool active;
-    const Expression *when_expr;
-    size_t src_slot;
-    bool col_on_then;
-    bool lit_is_null;
-
-    CondZeroLitVarcharCaseSpec()
-        : active(false),
-          when_expr(nullptr),
-          src_slot(0u),
-          col_on_then(true),
-          lit_is_null(false) {}
-};
-
 struct SingleVarcharS1FilterInfo {
     bool has_col;
     StoreColSpec col_spec;
@@ -356,39 +338,6 @@ struct SingleVarcharS1FilterInfo {
 };
 
 #endif // TENZZA_PACKED_VARCHAR_130
-
-enum LocalDictAggKind {
-    LD_AGG_COUNT_STAR = 0,
-    LD_AGG_COUNT = 1,
-    LD_AGG_COUNT_DISTINCT = 2,
-    LD_AGG_SUM_I128 = 3,
-    LD_AGG_SUM_F64 = 4,
-    LD_AGG_AVG = 5,
-    LD_AGG_MIN = 6,
-    LD_AGG_MAX = 7,
-};
-
-struct LocalDictPreAggPlan {
-    const ExecNode *base_child;
-    const ExecNode *below_filter;              // Optional single-col FILTER below below_projs
-    std::vector<const ExecNode *> below_projs; // [0] = closest to AGGREGATE
-    std::vector<std::vector<size_t>> needed_proj_slots;
-    size_t target_base_col_idx;
-    bool synthetic_count;
-    bool has_computed_expr;
-    size_t total_rewritten_aggs;
-    std::vector<LocalDictAggKind> agg_kinds;
-    std::vector<LogicalType> agg_return_types;
-    std::vector<TenzzaDType> agg_minmax_dtypes;
-
-    LocalDictPreAggPlan()
-        : base_child(nullptr),
-          below_filter(nullptr),
-          target_base_col_idx(0u),
-          synthetic_count(false),
-          has_computed_expr(false),
-          total_rewritten_aggs(0u) {}
-};
 
 inline bool IsBareColumnOrBoundRef(const Expression &expr) {
     const ExpressionClass cls = expr.GetExpressionClass();
@@ -409,8 +358,6 @@ bool ExtractVarcharLenAggInput(const Expression &expr, const vector<ColumnBindin
                                const std::vector<LogicalType> &in_types, uint32_t &src_col_idx_out, uint8_t &val_transform_out);
 bool CountBoolTrueOnGpu(ExecRuntimeState &state, const DeviceColumn &bool_col, uint64_t &count_out);
 bool CountBitmaskSetBitsOnGpu(ExecRuntimeState &state, const DeviceBuffer &bitmask, uint64_t row_count, uint64_t &count_out);
-bool RunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggKeySpec> &ks, const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc, const std::vector<TenzzaBitmaskDistinctHint> &hints, const GroupedAggExecOptions &opts, DeviceBuffer &d_rep_out, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac, TenzzaAggResultDesc &fres);
-bool PackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &sc, const uint64_t *fb_opt, DeviceColumn &hi_out, DeviceColumn &lo_out);
 
 DeviceBuffer PackAndIntersectBoolWithBitmaskOnGpu(ExecRuntimeState &state,
                                                      const DeviceColumn &bool_col,
@@ -457,6 +404,7 @@ void PruneRedundantIsNotNullPreds(vector<unique_ptr<Expression>> &preds_io,
                                   const std::vector<uint64_t> &slot_to_key,
                                   const std::unordered_set<uint64_t> &all_valid_keys);
 
+bool PredMayThrowAtRuntime(const Expression &expr);
 bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr, DeviceBuffer &bitmask_out);
 bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates, DeviceBuffer &bitmask_out);
 CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates, ExprLoweringSite site, const std::vector<uint64_t> &col_est_bytes, const DeviceBuffer *d_init_ids_or_null, uint64_t init_ids_count, const DeviceBuffer *init_bitmask_or_null, bool has_init_bitmask_surv, uint64_t init_bitmask_surv, const DeviceBuffer *init_cached_ids_or_null, bool skip_final_popcnt);
@@ -499,17 +447,8 @@ void PruneTautologicalTzdbPreds(const TzdbTableHandle &tz,
                                 const vector<ColumnBinding> &col_bindings,
                                 vector<unique_ptr<Expression>> &preds_io);
 
-bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const ExecNode &scan_node,
-                                         const ExecNode *extra_filter_or_null,
-                                         const std::vector<StoreColSpec> &scan_out_specs,
-                                         std::vector<StoreColSpec> &filter_specs,
-                                         vector<ColumnBinding> &filter_bindings,
-                                         vector<unique_ptr<Expression>> &all_preds,
-                                         std::vector<uint8_t> &filter_slot_used);
-
 bool EvalStoreScanFiltersToSelection(ExecRuntimeState &state, const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, std::unordered_map<uint32_t, DeviceColumn> &resident_refs, bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null, bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask, DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt);
 bool ResolveScanOutputSpecs(const StoreScanSource &src, const ExecNode &scan_node, std::vector<StoreColSpec> &scan_out_specs);
-bool MaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScanSource &src, const std::vector<StoreColSpec> &final_specs, const vector<LogicalType> &out_types, const vector<ColumnBinding> &out_bindings, const void *d_row_ids_u32, uint64_t out_count, const char *d2h_label, DeviceTable &out_table);
 
 #endif // TENZZA_PACKED_VARCHAR_130
 
@@ -519,34 +458,13 @@ bool RewriteExprForHostBatchSchema(unique_ptr<Expression> &expr_ptr,
                                    std::unordered_map<idx_t, idx_t> &col_to_in_slot,
                                    std::vector<idx_t> &used_input_cols);
 
-#ifdef TENZZA_PACKED_VARCHAR_130
-void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state,
-                                           DeviceColumn &gathered_col,
-                                           const DeviceColumn &cond_col, bool col_on_then);
-
-bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table, const PhysicalNodePlan *plan_opt);
-#endif // TENZZA_PACKED_VARCHAR_130
-
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
-                             uint64_t input_row_count, uint64_t opt_card_hint);
-
-bool IsPureDeterministicLocalDictExpr(const Expression &expr);
-
-DeviceColumn BuildLocalDictWeightedProductI128OnGpu(ExecRuntimeState &state,
-                                                       const DeviceColumn &val_col,
-                                                       const DeviceColumn &weights_col);
-
-DeviceColumn BuildLocalDictWeightedProductF64OnGpu(ExecRuntimeState &state,
-                                                      const DeviceColumn &val_f64,
-                                                      const DeviceColumn &weights_col);
-
-DeviceColumn BuildLocalDictWeightedAvgDivF64OnGpu(ExecRuntimeState &state,
-                                                     const DeviceColumn &sum_col,
-                                                     const DeviceColumn &cnt_col);
-
-bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_node,
-                                LocalDictPreAggPlan &plan_out);
+                             uint64_t input_row_count, uint64_t opt_card_hint,
+                             uint64_t *exact_upper_bound_out = nullptr);
+uint64_t EstimateKeyExprsExactDomainUpperBound(ExecRuntimeState &state, const ExecNode *child_node,
+                                               const std::vector<const Expression *> &key_exprs,
+                                               uint64_t input_row_count);
 
 void RecordEmptyGroupedAggVariant(ExecRuntimeState &state, const GroupedAggExecOptions *override_opts);
 bool LiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, uint32_t max_card, DeviceColumn &td_out);
@@ -565,9 +483,6 @@ uint64_t ExtractHavingMinGroupCount(const ExecNode &agg_node,
                                     const vector<unique_ptr<Expression>> &filter_exprs);
 
 bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table);
-#ifdef TENZZA_PACKED_VARCHAR_130
-bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table, const PhysicalNodePlan *plan_opt);
-#endif // TENZZA_PACKED_VARCHAR_130
 
 DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &node,
                                         DeviceTable input);

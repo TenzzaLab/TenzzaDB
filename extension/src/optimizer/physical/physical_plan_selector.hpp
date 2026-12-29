@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Scalar dictionary route selection changes: MITNAR-1.0, TenzzaLab 2026.
 // Phase-2 Single-Pass O(N) Cost-Based PhysicalPlanSelector:
 //   1. Bottom-up statistics propagation (`PropagatePlanStats`)
 //   2. Rule-Based PhysicalPassManager (4 canonical physical rules)
@@ -356,17 +357,21 @@ namespace physical_selectors {
 void RunSelector1JoinOrderAndResidualGroup(ExecNode &root,
                                            const GpuHardwareCostProfile &hw,
                                            ExecutionTier tier,
-                                           PhysicalPlanSelectionReport &report);
+                                           PhysicalPlanSelectionReport &report,
+                                           ClientContext *client_ctx = nullptr);
 
 // Selector 2: Join strategy selection, SIP Bloom pushdown, & AQE join fallback policy (O(N)).
 void RunSelector2JoinStrategyAndSip(ExecNode &root,
                                     const GpuHardwareCostProfile &hw,
                                     ExecutionTier tier,
                                     const std::string &forced_variant,
-                                    PhysicalPlanSelectionReport &report);
+                                    PhysicalPlanSelectionReport &report,
+                                    ClientContext *client_ctx = nullptr);
 
 // Selector 3: Agg/Distinct strategy selection, Star ZeroMat hint, & AQE agg policy (O(N)).
-void RunSelector3AggStrategyAndAqe(ExecNode &root,
+void RunSelector3AggStrategyAndAqe(ClientContext *client_ctx,
+                                   int32_t device_id,
+                                   ExecNode &root,
                                    const GpuHardwareCostProfile &hw,
                                    ExecutionTier tier,
                                    const std::string &forced_variant,

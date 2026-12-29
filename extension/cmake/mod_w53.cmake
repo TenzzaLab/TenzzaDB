@@ -14,16 +14,10 @@ list(
   src/executor/ops_filter_preds.cpp
   src/storage/tzdb_gpu_rg_loader.cpp
   src/executor/ops_store_materialize.cpp
-  src/executor/ops_store_scan.cpp
   src/executor/ops_scan_filter_proj.cpp
   src/executor/ops_agg_fast_paths.cpp
-  src/executor/ops_agg_local_dict.cpp
-  src/executor/ops_agg_s1_slice.cpp
   src/executor/ops_agg_fused_e3.cpp
-  src/executor/ops_agg_special.cpp
-  src/executor/ops_agg_dispatch.cpp
   src/executor/ops_topn_agg.cpp
-  src/executor/ops_topn_store_scan.cpp
   src/executor/ops_join_exec.cpp
   src/executor/ops_join_delim_setop.cpp
   src/planner/logical_plan_lowerer.cpp

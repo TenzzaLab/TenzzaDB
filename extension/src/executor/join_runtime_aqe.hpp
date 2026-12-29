@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Hardware-parameterized Join Runtime Breaker AQE (side-swap, J1/J2/J3 variant selection,
-// runtime SIP Bloom gating, ZeroMat Star-Join gate, probe chunking) and Live SIP helpers.
+// runtime SIP Bloom gating, probe chunking) and Live SIP helpers.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b); ZERO SC-07 tokens.
 #pragma once
 
@@ -12,7 +12,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -24,13 +23,6 @@ class GpuProfileCollector;
 enum class RuntimeJoinSideForce : int8_t { AUTO = 0, FORCE_LHS_BUILD = 1, FORCE_RHS_BUILD = 2 };
 
 struct AqeJoinProbeChunkDecision { bool should_chunk = false; uint64_t chunk_rows = 0ULL; };
-
-// Strictly measured runtime signals for Star-Join ZeroMat gating (zero static estimates).
-struct AqeStarZeroMatObservation {
-    uint64_t probe_rows = 0ULL, total_build_rows = 0ULL, measured_group_bound = 0ULL, live_headroom_bytes = std::numeric_limits<uint64_t>::max();
-    uint32_t num_dimension_joins = 0u, num_group_keys = 0u, num_aggs = 1u, agg_slot_bytes = 32u;
-    bool has_varchar_group_key = false, all_keys_from_builds = false, domain_cap_known = false;
-};
 
 void EmitJoinAqeTrigger(GpuProfileCollector *profile_opt, uint32_t stage_id, const char *trigger_kind,
                         const char *from_strategy, const char *to_strategy, uint64_t actual_rows, const std::string &reason);
@@ -46,7 +38,6 @@ bool ExceedsHardwareL2JoinBuildThreshold(const GpuHardwareCostProfile &hw, uint6
 AqeJoinProbeChunkDecision SelectAqeJoinProbeChunkRows(uint64_t probe_rows, size_t base_probe_cols, size_t key_count, bool any_probe_varchar,
                                                       uint64_t live_headroom_bytes, uint32_t stage_id = 0u, GpuProfileCollector *profile_opt = nullptr);
 bool SelectAqeJoinPreProbeSip(const GpuHardwareCostProfile &hw, uint64_t measured_build_rows, uint64_t exact_probe_rows_or_zero, uint64_t live_headroom_bytes);
-bool SelectAqeStarZeroMatMode(const GpuHardwareCostProfile &hw, const AqeStarZeroMatObservation &obs, uint32_t stage_id = 0u, GpuProfileCollector *profile_opt = nullptr);
 bool IsScalarFixedSipKeyDType(TenzzaDType dt);
 bool TraceScalarProbeKeyToScanBinding(const ExecNode *probe_root, const Expression &probe_key_expr, ColumnBinding &scan_binding_out,
                                       bool allow_group_by_agg = false, const DagCteCache *dag_cache = nullptr);

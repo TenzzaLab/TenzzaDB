@@ -674,7 +674,19 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
                kDevCompBpBody;
     }
     if (cfg.num_dfor > 0u) src += kDevCompBpHelper;
+    const uint32_t rle_tile_cap =
+        (cfg.need_rle && cfg.smem_comp > 0u) ? ((cfg.num_dfor > 0u) ? 256u : 512u) : 0u;
+    const uint32_t rle_smem_slots =
+        (cfg.need_rle && cfg.smem_comp > 0u)
+            ? ((cfg.smem_comp < ((cfg.num_dfor >= 3u) ? 2u : 3u))
+                   ? cfg.smem_comp
+                   : ((cfg.num_dfor >= 3u) ? 2u : 3u))
+            : 0u;
     src += "constexpr uint32_t kNumComp = " + to_string(cfg.smem_comp) + "u;\n";
+    if (rle_smem_slots > 0u) {
+        src += "constexpr uint32_t kNumRleSmem = " + to_string(rle_smem_slots) + "u, kRleTileCap = " +
+               to_string(rle_tile_cap) + "u;\n";
+    }
     if (cfg.num_dfor > 0u) {
         src += "constexpr uint32_t kNumDfor = " + to_string(cfg.num_dfor) + "u, kDforMask = " +
                to_string(cfg.dfor_mask) + "u;\n";
@@ -682,8 +694,14 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
     src += "struct CompCache {\n"
            "    FixedCompSegDesc segs[kNumComp]; Byte uniform[kNumComp]; Word cached_start, cached_end;\n";
     if (cfg.need_rle) {
-        src += "    Word rle_single[kNumComp]; uint32_t rle_lo[kNumComp], rle_hi[kNumComp], rle_prev_end[kNumComp];\n"
-               "    Byte rle_mode[kNumComp]; Word rle_valid_end;\n";
+        if (rle_smem_slots > 0u) {
+            src += "    Word rle_val[kNumRleSmem][kRleTileCap]; Word rle_row0, rle_row1;\n";
+        }
+        src += "    Word rle_single[kNumComp]; uint32_t rle_lo[kNumComp], rle_hi[kNumComp], rle_prev_end[kNumComp];\n";
+        if (rle_smem_slots > 0u) {
+            src += "    uint16_t rle_pre[kNumRleSmem][kRleTileCap]; Byte rle_slot[kNumComp];\n";
+        }
+        src += "    Byte rle_mode[kNumComp]; Word rle_valid_end;\n";
     }
     if (cfg.num_dfor > 0u) {
         src += "    Word df_bp_carry[kNumComp], df_vals[kNumDfor][256], df_scan_tmp[256];\n"
@@ -693,12 +711,27 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
     src += "};\n__device__ __forceinline__ void initCompCache(CompCache& s) {\n"
            "    const uint32_t tid = threadIdx.x;\n"
            "    if (tid < kNumComp) { s.uniform[tid]=0u;\n";
-    if (cfg.need_rle) src += "        s.rle_mode[tid]=0u; s.rle_lo[tid]=0u; s.rle_hi[tid]=0u; s.rle_prev_end[tid]=0u; s.rle_single[tid]=0ULL;\n";
+    if (cfg.need_rle) {
+        src += "        s.rle_mode[tid]=0u; s.rle_lo[tid]=0u; s.rle_hi[tid]=0u; s.rle_prev_end[tid]=0u; s.rle_single[tid]=0ULL;\n";
+        if (rle_smem_slots > 0u) src += "        s.rle_slot[tid]=0xFFu;\n";
+    }
     if (cfg.num_dfor > 0u) src += "        s.df_slot[tid]=0xFFu; s.df_bp_group[tid]=0xFFFFFFFFu; s.df_bp_next_gi[tid]=0u; s.df_bp_carry[tid]=0ULL;\n";
     src += "    }\n    if (tid == 0u) { s.cached_start=1ULL; s.cached_end=0ULL;\n";
-    if (cfg.need_rle) src += "        s.rle_valid_end=0ULL;\n";
+    if (cfg.need_rle) {
+        src += "        s.rle_valid_end=0ULL;\n";
+        if (rle_smem_slots > 0u) src += "        s.rle_row0=1ULL; s.rle_row1=0ULL;\n";
+    }
     if (cfg.num_dfor > 0u) src += "        s.has_any_df_active=0u; s.bp_valid_end=0ULL; s.df_row0=0ULL;\n";
     src += "    }\n}\n";
+    if (rle_smem_slots > 0u) {
+        src += "__device__ __forceinline__ Word compLookupRleSmem(const CompCache& sc, uint32_t cidx, Byte slot, Word row) {\n"
+               "    const uint32_t d = uint32_t(row - sc.rle_row0);\n"
+               "    uint32_t l = 1u, r = sc.rle_hi[cidx] - sc.rle_lo[cidx] + 1u;\n"
+               "    #pragma unroll 1\n"
+               "    while (l < r) { const uint32_t m = l + ((r - l) >> 1u); if (uint32_t(sc.rle_pre[slot][m]) <= d) l = m + 1u; else r = m; }\n"
+               "    return sc.rle_val[slot][l - 1u];\n"
+               "}\n";
+    }
     if (cfg.num_dfor > 0u) {
         src += "__device__ __noinline__ void blockScanU64(Word* a, uint32_t tid) {\n"
                "    __syncthreads();\n#pragma unroll 1\n    for (uint32_t o=1u; o<256u; o<<=1u) { Word v=(tid>=o)?a[tid-o]:0ULL; __syncthreads(); a[tid]+=v; __syncthreads(); }\n}\n";
@@ -716,30 +749,46 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
            "                const auto* segs = reinterpret_cast<const FixedCompSegDesc*>(col.d_segs);\n"
            "                const FixedCompSegDesc seg = segs[compFindSeg(segs, col.num_segs, row0)];\n"
            "                if (row0 >= seg.row_start && row_last < seg.row_start + Word(seg.row_count)) {\n"
-           "                    s.segs[tid] = seg; s.uniform[tid] = 1u;\n";
-    if (cfg.need_rle) {
-        src += "                    if (seg.encoding == 2 && (!col.d_rle_prefix || seg.entry_count == 0u || Word(seg.row_count) < Word(seg.entry_count) * 16ULL))\n"
-               "                        s.rle_mode[tid] = 4u;\n";
-    }
-    src += "                } else { s.uniform[tid] = 0u; }\n"
+           "                    s.segs[tid] = seg; s.uniform[tid] = 1u;\n"
+           "                } else { s.uniform[tid] = 0u; }\n"
            "            } else { s.uniform[tid] = 0u; }\n"
            "        }\n";
     if (cfg.need_rle) {
         src += R"rtc(
         if (rle_need && s.uniform[tid] != 0u) {
             const FixedCompSegDesc& seg = s.segs[tid];
-            if (seg.encoding == 2 && s.rle_mode[tid] != 4u && col.d_rle_prefix && seg.entry_count > 0u && row0 >= seg.row_start) {
+            if (seg.encoding == 2 && col.d_rle_prefix && seg.entry_count > 0u && row0 >= seg.row_start) {
                 if (!(seg_hit && s.rle_mode[tid] == 1u && row_last < seg.row_start + Word(s.rle_prev_end[tid]))) {
                     const uint32_t nr = seg.entry_count, lr0 = uint32_t(row0 - seg.row_start), lr1 = uint32_t(row_last - seg.row_start);
                     const uint32_t* pre = col.d_rle_prefix + seg.rle_prefix_off;
-                    uint32_t lo = compFindRle(pre, nr, lr0);
+                    uint32_t lo = 0u;
+                    const uint32_t prev = seg_hit ? s.rle_hi[tid] : 0u;
+                    if (seg_hit && prev < nr && pre[prev] <= lr0) {
+                        if (prev + 1u >= nr || pre[prev + 1u] > lr0) lo = prev;
+                        else if (prev + 2u >= nr || pre[prev + 2u] > lr0) lo = prev + 1u;
+                        else {
+                            uint32_t b = prev + 1u, step = 1u;
+                            #pragma unroll 1
+                            while (step < nr - b && pre[b + step] <= lr0) { b += step; step <<= 1u; }
+                            uint32_t l = b + 1u, r = (step < nr - b) ? (b + step) : nr;
+                            #pragma unroll 1
+                            while (l < r) { uint32_t m = l + ((r - l) >> 1u); if (pre[m] <= lr0) l = m + 1u; else r = m; }
+                            lo = l - 1u;
+                        }
+                    } else {
+                        lo = compFindRle(pre, nr, lr0);
+                    }
                     if (lo + 1u >= nr || pre[lo + 1u] > lr1) {
                         const Byte* vals = col.d_payload + seg.payload_off + 8u;
                         s.rle_lo[tid] = lo; s.rle_hi[tid] = lo; s.rle_prev_end[tid] = (lo + 1u < nr) ? pre[lo + 1u] : seg.row_count;
                         s.rle_single[tid] = compExtend(compReadRaw(vals + Word(lo) * seg.src_width, seg.src_width), seg.src_width, seg.is_signed);
                         s.rle_mode[tid] = 1u;
                     } else {
-                        const uint32_t hi = compFindRle(pre, nr, lr1);
+                        const uint32_t span_max = lr1 - lr0 + 1u;
+                        uint32_t l = lo + 1u, r = (span_max < nr - lo) ? (lo + span_max) : nr;
+                        #pragma unroll 1
+                        while (l < r) { uint32_t m = l + ((r - l) >> 1u); if (pre[m] <= lr1) l = m + 1u; else r = m; }
+                        const uint32_t hi = l - 1u;
                         const uint32_t ls = pre[lo], he = (hi + 1u < nr) ? pre[hi + 1u] : seg.row_count;
                         s.rle_lo[tid] = lo; s.rle_hi[tid] = hi; s.rle_prev_end[tid] = ls;
                         s.rle_mode[tid] = ((he - ls) == (hi - lo + 1u)) ? 2u : 3u;
@@ -759,7 +808,7 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
            "        const Word rs = sg.row_start, re = rs + Word(sg.row_count);\n"
            "        if (rs > lo) lo = rs; if (re < hi) hi = re;\n";
     if (cfg.need_rle) {
-        src += "        if (sg.encoding == 2 && s.rle_mode[c] != 4u) {\n"
+        src += "        if (sg.encoding == 2) {\n"
                "            if (s.rle_mode[c] != 1u) rve = 0ULL;\n"
                "            else { Word er = rs + Word(s.rle_prev_end[c]); if (er < rve) rve = er; }\n"
                "        }\n";
@@ -774,6 +823,37 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
            "    const Word new_cstart = cvalid ? lo : 1ULL, new_cend = cvalid ? hi : 0ULL;\n"
            "    if (tid == 0u) { s.cached_start = new_cstart; s.cached_end = new_cend;" +
            string(cfg.need_rle ? " s.rle_valid_end = rve;" : "") + " }\n";
+    if (rle_smem_slots > 0u) {
+        src += R"rtc(
+    if (rle_need) {
+        if (tid < kNumComp) s.rle_slot[tid] = 0xFFu;
+        __syncthreads();
+        if (row_last >= row0 && (row_last - row0) < 65535ULL) {
+            uint32_t rle_used = 0u;
+            #pragma unroll 1
+            for (uint32_t c = 0u; c < kNumComp; ++c) {
+                if (s.uniform[c] == 0u || s.segs[c].encoding != 2 || s.rle_mode[c] != 3u) continue;
+                const uint32_t lo_r = s.rle_lo[c], nruns = s.rle_hi[c] - lo_r + 1u;
+                if (nruns > kRleTileCap || rle_used >= kNumRleSmem) continue;
+                const uint32_t slot = rle_used++;
+                const FixedCompSegDesc& seg = s.segs[c];
+                const uint32_t lr0 = uint32_t(row0 - seg.row_start);
+                const uint32_t* pre = cols[c].d_rle_prefix + seg.rle_prefix_off;
+                const Byte* vals = cols[c].d_payload + seg.payload_off + 8u;
+                const Byte w = seg.src_width, sgn = seg.is_signed;
+                #pragma unroll 1
+                for (uint32_t i = tid; i < nruns; i += 256u) {
+                    s.rle_pre[slot][i] = (i == 0u) ? uint16_t(0u) : uint16_t(pre[lo_r + i] - lr0);
+                    s.rle_val[slot][i] = compExtend(compReadRaw(vals + Word(lo_r + i) * w, w), w, sgn);
+                }
+                if (tid == 0u) s.rle_slot[c] = Byte(slot);
+            }
+        }
+        if (tid == 0u) { s.rle_row0 = row0; s.rle_row1 = row_last; }
+        __syncthreads();
+    }
+)rtc";
+    }
     if (cfg.num_dfor > 0u) {
         src += R"rtc(
     if (!seg_hit || s.has_any_df_active != 0u || row_last >= s.bp_valid_end) {
@@ -871,10 +951,14 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
         src += "    if (enc == 4) { raw = compReadRaw(col->d_payload + seg.payload_off + Word(lr) * w, w); got = true; }\n";
     }
     if (cfg.need_rle) {
+        src += "    if (enc == 2) {\n"
+               "        const Byte rm = unif ? sc->rle_mode[cidx] : 0u;\n"
+               "        if (rm == 1u) return {sc->rle_single[cidx], 1u, 0u};\n";
+        if (rle_smem_slots > 0u) {
+            src += "        if (unif && sc->rle_slot[cidx] < kNumRleSmem && row >= sc->rle_row0 && row <= sc->rle_row1)\n"
+                   "            return {compLookupRleSmem(*sc, cidx, sc->rle_slot[cidx], row), 1u, 0u};\n";
+        }
         src += R"rtc(
-    if (enc == 2) {
-        const Byte rm = unif ? sc->rle_mode[cidx] : 0u;
-        if (rm == 1u) return {sc->rle_single[cidx], 1u, 0u};
         const uint32_t* pre = col->d_rle_prefix + seg.rle_prefix_off; const Byte* vals = col->d_payload + seg.payload_off + 8u;
         uint32_t rk = 0u;
         if (rm == 2u) rk = sc->rle_lo[cidx] + (lr - sc->rle_prev_end[cidx]);
@@ -931,7 +1015,14 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
                "        if (seg.encoding == 1 || seg.valid_kind == 1u) return {0ULL, 0u, 0u};\n";
         if (cfg.need_null) src += "        if (!compSegValid(seg, col.d_valid, uint32_t(row - seg.row_start))) return {0ULL, 0u, 0u};\n";
         if (cfg.need_const) src += "        if (seg.encoding == 0) return {Word(seg.const_val), 1u, 0u};\n";
-        src += "        if (seg.encoding == 2 && sc.rle_mode[cidx] == 1u) return {sc.rle_single[cidx], 1u, 0u};\n"
+        src += "        if (seg.encoding == 2) {\n"
+               "            if (sc.rle_mode[cidx] == 1u) return {sc.rle_single[cidx], 1u, 0u};\n";
+        if (rle_smem_slots > 0u) {
+            src += "            const Byte rsl = sc.rle_slot[cidx];\n"
+                   "            if (rsl < kNumRleSmem && row >= sc.rle_row0 && row <= sc.rle_row1)\n"
+                   "                return {compLookupRleSmem(sc, cidx, rsl, row), 1u, 0u};\n";
+        }
+        src += "        }\n"
                "    }\n    return loadCompScalarSlow(&col, cidx, row, &sc);\n}\n";
     }
     src += "__device__ __forceinline__ CompLoadRes loadCompScalar(const CompColArg& col, uint32_t cidx, Word row, const CompCache& sc) {\n"
@@ -943,7 +1034,16 @@ void EmitCompCacheSupport(string &src, const CompEmitConfig &cfg) {
     if (cfg.need_null) src += "        if (!compSegValid(seg, col.d_valid, lr)) return {0ULL, 0u, 0u};\n";
     if (cfg.need_const) src += "        if (enc == 0) return {Word(seg.const_val), 1u, 0u};\n";
     if (cfg.need_uncomp) src += "        if (enc == 4) { const Byte w = seg.src_width; return {compExtend(compReadRaw(col.d_payload + seg.payload_off + Word(lr) * w, w), w, seg.is_signed), 1u, 0u}; }\n";
-    if (cfg.need_rle) src += "        if (enc == 2 && sc.rle_mode[cidx] == 1u) return {sc.rle_single[cidx], 1u, 0u};\n";
+    if (cfg.need_rle) {
+        src += "        if (enc == 2) {\n"
+               "            if (sc.rle_mode[cidx] == 1u) return {sc.rle_single[cidx], 1u, 0u};\n";
+        if (rle_smem_slots > 0u) {
+            src += "            const Byte rsl = sc.rle_slot[cidx];\n"
+                   "            if (rsl < kNumRleSmem && row >= sc.rle_row0 && row <= sc.rle_row1)\n"
+                   "                return {compLookupRleSmem(sc, cidx, rsl, row), 1u, 0u};\n";
+        }
+        src += "        }\n";
+    }
     if (cfg.num_dfor > 0u) {
         src += "        if (enc == 3 && sc.df_slot[cidx] < kNumDfor && row >= sc.df_row0 && (row - sc.df_row0) < 256ULL) return {sc.df_vals[sc.df_slot[cidx]][row - sc.df_row0], 1u, 0u};\n";
     }

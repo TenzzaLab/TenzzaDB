@@ -676,8 +676,15 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
             }
             return false;
         };
-        const bool inflates_vram = (promoted_vram > entry->vram_bytes);
-        if (store_over_half || (inflates_vram && (has_explicit_vram_budget() || limit <= (16ULL << 30)))) {
+        const size_t comp_vram = entry->vram_bytes;
+        const size_t comp_threshold =
+            (comp_vram <= std::numeric_limits<size_t>::max() - (comp_vram / 4u))
+                ? (comp_vram + (comp_vram / 4u))
+                : std::numeric_limits<size_t>::max();
+        const bool promote_inflates_significantly = (promoted_vram > comp_threshold);
+        const bool inflates_vram = (promoted_vram > comp_vram);
+        if (store_over_half || promote_inflates_significantly ||
+            (inflates_vram && (has_explicit_vram_budget() || limit <= (16ULL << 30)))) {
             allow_inplace_promote = false;
         }
         if (allow_inplace_promote) {
@@ -696,7 +703,13 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
                 allow_inplace_promote = false;
             }
         }
-        if (!allow_inplace_promote && !store_over_half) {
+        // Never duplicate meaningfully compressed (>1.25x) or nullable bitmask-packed
+        // COL_FIXED_COMP columns into GpuColumnStore soft lazy_flat caches: attaching flat_bytes
+        // on top of entry->vram_bytes erases compressed VRAM residency. Use the fast
+        // zero-hipMalloc ephemeral DevicePool path (use_ephemeral_pool) instead.
+        const bool soft_flat_inflates_compressed =
+            fc.has_null || (flat_bytes > comp_threshold);
+        if (!allow_inplace_promote && !store_over_half && !soft_flat_inflates_compressed) {
             const size_t soft_cap = Store().SoftCacheBudgetLocked();
             const size_t soft_used = Store().SoftCacheBytesLocked();
             const size_t store_base_used =

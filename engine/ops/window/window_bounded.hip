@@ -647,7 +647,7 @@ extern "C" int32_t tenzza_window_qualify_topk(
     WindowOrder order;
     // 4b. Single-pass hash ARG_MIN/ARG_MAX fast path for partitioned QUALIFY ROW_NUMBER() = 1.
     if (spec->num_partition_keys > 0u && fn == TENZZA_WIN_ROW_NUMBER && max_rank_incl == 1ULL) {
-        if (n >= 4096ULL) order.hash_fallback_budget = ComputeWinEffectiveFreeVram(device_id);
+        if (n >= 4096ULL) order.hash_fallback_budget = ComputeWinEffectiveFreeVram(device_id, n);
         bool used_hash_top1 = false;
         const int32_t hrc = TryQualifyPartitionedTop1Hash(
             spec, h_key_cols, n, max_rank_incl, d_out_row_ids, h_out_count,

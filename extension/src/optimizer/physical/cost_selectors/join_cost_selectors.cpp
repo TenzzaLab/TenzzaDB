@@ -41,7 +41,8 @@ static const int kMaxJoinWalkDepth = 128;
 static const uint64_t kDefaultL2Bytes = (4ULL << 20);
 static const uint64_t kDefaultSmemBytes = 49152ULL;
 
-std::shared_ptr<TzdbTableHandle> ResolveMultiRgTzdbForScan(const ExecNode *scan) {
+std::shared_ptr<TzdbTableHandle> ResolveMultiRgTzdbForScan(const ExecNode *scan,
+                                                           ClientContext *client_ctx = nullptr) {
     if (scan == nullptr || scan->kind != ExecNodeKind::SEQ_SCAN || !scan->bind_data) {
         return std::shared_ptr<TzdbTableHandle>();
     }
@@ -50,7 +51,8 @@ std::shared_ptr<TzdbTableHandle> ResolveMultiRgTzdbForScan(const ExecNode *scan)
         const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(scan->bind_data.get());
         if (ts != nullptr && ts->table.IsDuckTable()) {
             DuckTableEntry &dt = const_cast<TableCatalogEntry &>(ts->table).Cast<DuckTableEntry>();
-            tz = TzdbRegistry::Instance().FindForDuckTable(dt);
+            tz = client_ctx ? TzdbRegistry::Instance().FindForDuckTable(*client_ctx, dt)
+                            : TzdbRegistry::Instance().FindForDuckTable(dt);
         }
     }
     if (!tz || tz->rg_count() < 2u || tz->total_rows() == 0ULL) {
@@ -59,7 +61,7 @@ std::shared_ptr<TzdbTableHandle> ResolveMultiRgTzdbForScan(const ExecNode *scan)
     return tz;
 }
 
-uint64_t NodeEstRows(const ExecNode &node) {
+uint64_t NodeEstRows(const ExecNode &node, ClientContext *client_ctx = nullptr) {
     uint64_t est = 0ULL;
     bool have = false;
     if (node.est_stats.populated) {
@@ -71,11 +73,11 @@ uint64_t NodeEstRows(const ExecNode &node) {
     }
     if (have) {
         // Companion `.tzdb` over a 0-row DuckDB metadata stub reports 0 rows in DuckDB storage;
-        // consult the cached TZDB handle only when no pushed-down filters could explain est == 0.
+        // consult the cached TZDB handle when no non-optional filters explain est == 0.
         if (est == 0ULL && node.kind == ExecNodeKind::SEQ_SCAN && node.bind_data &&
             (!node.table_filters || node.table_filters->filters.empty()) &&
             node.expressions.empty()) {
-            const std::shared_ptr<TzdbTableHandle> tz = ResolveMultiRgTzdbForScan(&node);
+            const std::shared_ptr<TzdbTableHandle> tz = ResolveMultiRgTzdbForScan(&node, client_ctx);
             if (tz) return tz->total_rows();
         }
         return est;
@@ -345,7 +347,8 @@ double EstimateMultiRgTzdbZoneMapKeepRatio(const ExecNode &join_node,
                                            uint64_t build_rows,
                                            const ExecNode *build_child,
                                            const ExecNode *probe_root,
-                                           uint64_t &eff_probe_rows_io) {
+                                           uint64_t &eff_probe_rows_io,
+                                           ClientContext *client_ctx = nullptr) {
     if (probe_root == nullptr) return 1.0;
     std::vector<const ExecNode *> chain;
     const ExecNode *cur = probe_root;
@@ -359,7 +362,7 @@ double EstimateMultiRgTzdbZoneMapKeepRatio(const ExecNode &join_node,
         }
         return 1.0;
     }
-    const std::shared_ptr<TzdbTableHandle> tz = ResolveMultiRgTzdbForScan(cur);
+    const std::shared_ptr<TzdbTableHandle> tz = ResolveMultiRgTzdbForScan(cur, client_ctx);
     if (!tz) return 1.0;
     eff_probe_rows_io = std::max<uint64_t>(eff_probe_rows_io, tz->total_rows());
 
@@ -638,8 +641,6 @@ void StampJoinDispatchAndGate(ExecNode &node,
         node.phys_plan.join_dispatch = JoinDispatchKind::AsofJoin;
     } else if (node.kind == ExecNodeKind::DELIM_JOIN) {
         node.phys_plan.join_dispatch = JoinDispatchKind::DelimJoin;
-    } else if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
-        node.phys_plan.join_dispatch = JoinDispatchKind::ZeroMatStar;
     } else if (node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown ||
                node.phys_plan.use_sip_bloom) {
         node.phys_plan.join_dispatch = JoinDispatchKind::SipHash;
@@ -665,12 +666,13 @@ void RunSelector1Recursive(ExecNode &node,
                            ExecutionTier tier,
                            uint32_t &next_residual_group_id,
                            PhysicalPlanSelectionReport &report,
+                           ClientContext *client_ctx,
                            int depth) {
     if (depth > kMaxJoinWalkDepth) return;
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
             RunSelector1Recursive(*node.children[c], hw, tier, next_residual_group_id, report,
-                                  depth + 1);
+                                  client_ctx, depth + 1);
         }
     }
 
@@ -690,8 +692,8 @@ void RunSelector1Recursive(ExecNode &node,
 
     const ExecNode &lhs = *node.children[0];
     const ExecNode &rhs = *node.children[1];
-    const uint64_t left_rows = NodeEstRows(lhs);
-    const uint64_t right_rows = NodeEstRows(rhs);
+    const uint64_t left_rows = NodeEstRows(lhs, client_ctx);
+    const uint64_t right_rows = NodeEstRows(rhs, client_ctx);
     const uint32_t left_bpr = NodeEstRowBytes(lhs);
     const uint32_t right_bpr = NodeEstRowBytes(rhs);
     const uint32_t num_keys =
@@ -734,18 +736,20 @@ void RunSelector2Recursive(ExecNode &node,
                            ExecutionTier tier,
                            const std::string &forced_variant,
                            PhysicalPlanSelectionReport &report,
+                           ClientContext *client_ctx,
                            int depth) {
     if (depth > kMaxJoinWalkDepth) return;
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
-            RunSelector2Recursive(*node.children[c], hw, tier, forced_variant, report, depth + 1);
+            RunSelector2Recursive(*node.children[c], hw, tier, forced_variant, report, client_ctx,
+                                  depth + 1);
         }
     }
 
     node.phys_plan.use_sip_bloom = false;
     node.opt_prefer_sip_pushdown = false;
+    node.opt_prefer_zeromat_star = false;
     if (tier == ExecutionTier::Tier1Base) {
-        node.opt_prefer_zeromat_star = false;
         node.phys_plan.dict_meta.can_lift_join_on_codes = false;
     }
 
@@ -756,7 +760,10 @@ void RunSelector2Recursive(ExecNode &node,
     if (!is_join) return;
 
     node.phys_plan.execution_tier = tier;
-    if (tier == ExecutionTier::Tier1Base && IsTier2OnlyJoinForcedVariant(forced_variant)) {
+    if (forced_variant == "join.partitioned_zeromat") {
+        report.ok = false;
+        report.error = "INELIGIBLE_FORCED_VARIANT: 'join.partitioned_zeromat' has been retired";
+    } else if (tier == ExecutionTier::Tier1Base && IsTier2OnlyJoinForcedVariant(forced_variant)) {
         report.ok = false;
         report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant +
                        "' is a Tier-2 specialization and cannot run under Tier1Base";
@@ -875,8 +882,8 @@ void RunSelector2Recursive(ExecNode &node,
     uint32_t left_bpr = 16u;
     uint32_t right_bpr = 16u;
     if (node.children.size() >= 2u && node.children[0] && node.children[1]) {
-        left_rows = NodeEstRows(*node.children[0]);
-        right_rows = NodeEstRows(*node.children[1]);
+        left_rows = NodeEstRows(*node.children[0], client_ctx);
+        right_rows = NodeEstRows(*node.children[1], client_ctx);
         left_bpr = NodeEstRowBytes(*node.children[0]);
         right_bpr = NodeEstRowBytes(*node.children[1]);
     }
@@ -918,10 +925,9 @@ void RunSelector2Recursive(ExecNode &node,
         checked_build_rows > 0ULL && checked_build_rows <= 4096ULL &&
         checked_build_ht_bytes <= cost_detail::SaturatingMulU64(smem_cap, 4ULL);
 
-    const bool part_zeromat_ok =
-        ShouldUsePartitionedZeroMatJoin(hw, build_rows, build_bpr, probe_rows);
     const bool radix_j3_preferred =
-        part_zeromat_ok || (build_ht_bytes > (l2 / 2ULL) && probe_rows >= 65536ULL);
+        ShouldUsePartitionedZeroMatJoin(hw, build_rows, build_bpr, probe_rows) ||
+        (build_ht_bytes > (l2 / 2ULL) && probe_rows >= 65536ULL);
 
     const ExecNode *build_child_ptr =
         (node.children.size() >= 2u)
@@ -941,7 +947,7 @@ void RunSelector2Recursive(ExecNode &node,
         (unfiltered_l2_inner_build || checked_build_rows == 0ULL)) {
         zm_rg_keep_ratio = EstimateMultiRgTzdbZoneMapKeepRatio(
             node, build_is_left, checked_build_rows, build_child_ptr, probe_child_ptr,
-            eff_probe_rows);
+            eff_probe_rows, client_ctx);
     }
 
     // Unified latency-cost evaluation: compare SIP (ZoneMap RG Pruning + Bloom) + Probe vs
@@ -1014,17 +1020,9 @@ void RunSelector2Recursive(ExecNode &node,
         node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
         node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
     } else {
-        if (node.opt_prefer_zeromat_star && build_trusted && !has_residual &&
-            forced_variant.empty()) {
-            node.phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
-            node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG;
-            node.phys_plan.fusion_kind = FusionBoundaryPlanKind::JoinProbeExprAgg;
-            node.phys_plan.selected_variant =
-                part_zeromat_ok ? "join.partitioned_zeromat"
-                                : (smem_broadcast_ok ? "join.j1_broadcast" : "join.j2_chained");
-        } else if (smem_broadcast_ok && forced_variant != "join.j2_chained" &&
-                   forced_variant != "join.j2_chained_probe" &&
-                   forced_variant != "join.j3_radix_partitioned") {
+        if (smem_broadcast_ok && forced_variant != "join.j2_chained" &&
+            forced_variant != "join.j2_chained_probe" &&
+            forced_variant != "join.j3_radix_partitioned") {
             node.phys_plan.join_strategy = JoinStrategy::HashJoinMaterialized;
             node.phys_plan.selected_variant = "join.j1_broadcast";
         } else if (sip_beneficial && forced_variant.empty()) {
@@ -1065,20 +1063,11 @@ void RunSelector2Recursive(ExecNode &node,
                        forced_variant == "join.j7_range_sort_merge") {
                 node.phys_plan.join_strategy = JoinStrategy::NestedLoopOrRangeJoin;
                 node.phys_plan.selected_variant = "join.j7_sort_merge_range";
-            } else if (forced_variant == "join.partitioned_zeromat") {
-                node.phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
-                node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG;
-                node.phys_plan.fusion_kind = FusionBoundaryPlanKind::JoinProbeExprAgg;
-                node.opt_prefer_zeromat_star = true;
-                node.phys_plan.selected_variant = "join.partitioned_zeromat";
             }
         }
 
         // Stamp explicit two-layer taxonomy & unified SIP vs Direct Probe costs.
-        if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
-            node.phys_plan.shape_encoding_policy = "zeromat_shape";
-            node.phys_plan.distribution_policy = "zeromat_dim_bounded";
-        } else if (node.phys_plan.dict_meta.can_lift_join_on_codes) {
+        if (node.phys_plan.dict_meta.can_lift_join_on_codes) {
             node.phys_plan.shape_encoding_policy = "local_dict";
         } else if (HasNarrow32EquiKey(node)) {
             node.phys_plan.shape_encoding_policy = "packed_narrow_key32";
@@ -1086,22 +1075,20 @@ void RunSelector2Recursive(ExecNode &node,
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         }
 
-        if (node.phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar) {
-            if (sip_beneficial ||
-                node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown) {
-                node.phys_plan.distribution_policy = "sip_bloom_filtered";
-                node.phys_plan.unified_cost_selected_ms = sip_cost.sip_ms;
-                node.phys_plan.unified_cost_alt_ms = sip_cost.direct_ms;
-                node.phys_plan.unified_cost_alt_strategy = "direct_probe";
-            } else {
-                node.phys_plan.distribution_policy =
-                    suppress_unfiltered_l2_sip
-                        ? "sip_suppressed_unfiltered_l2"
-                        : (radix_j3_preferred ? "radix_partitioned_j3" : "tier1_general");
-                node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
-                node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
-                node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
-            }
+        if (sip_beneficial ||
+            node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown) {
+            node.phys_plan.distribution_policy = "sip_bloom_filtered";
+            node.phys_plan.unified_cost_selected_ms = sip_cost.sip_ms;
+            node.phys_plan.unified_cost_alt_ms = sip_cost.direct_ms;
+            node.phys_plan.unified_cost_alt_strategy = "direct_probe";
+        } else {
+            node.phys_plan.distribution_policy =
+                suppress_unfiltered_l2_sip
+                    ? "sip_suppressed_unfiltered_l2"
+                    : (radix_j3_preferred ? "radix_partitioned_j3" : "tier1_general");
+            node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
+            node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
+            node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
         }
     }
 
@@ -1124,10 +1111,6 @@ void RunSelector2Recursive(ExecNode &node,
             AppendUniqueJoinStrategy(aqe.allowed_join_strategies,
                                      JoinStrategy::HashJoinSipPushdown);
         }
-        if (!has_residual) {
-            AppendUniqueJoinStrategy(aqe.allowed_join_strategies,
-                                     JoinStrategy::HashJoinZeroMatStar);
-        }
     }
     StampJoinDispatchAndGate(node, build_trust);
     if (row_id_lookup) node.phys_plan.join_dispatch = JoinDispatchKind::RowIdPointLookup;
@@ -1138,17 +1121,19 @@ void RunSelector2Recursive(ExecNode &node,
 void RunSelector1JoinOrderAndResidualGroup(ExecNode &root,
                                            const GpuHardwareCostProfile &hw,
                                            ExecutionTier tier,
-                                           PhysicalPlanSelectionReport &report) {
+                                           PhysicalPlanSelectionReport &report,
+                                           ClientContext *client_ctx) {
     uint32_t next_residual_group_id = 0u;
-    RunSelector1Recursive(root, hw, tier, next_residual_group_id, report, 0);
+    RunSelector1Recursive(root, hw, tier, next_residual_group_id, report, client_ctx, 0);
 }
 
 void RunSelector2JoinStrategyAndSip(ExecNode &root,
                                     const GpuHardwareCostProfile &hw,
                                     ExecutionTier tier,
                                     const std::string &forced_variant,
-                                    PhysicalPlanSelectionReport &report) {
-    RunSelector2Recursive(root, hw, tier, forced_variant, report, 0);
+                                    PhysicalPlanSelectionReport &report,
+                                    ClientContext *client_ctx) {
+    RunSelector2Recursive(root, hw, tier, forced_variant, report, client_ctx, 0);
 }
 
 } // namespace physical_selectors

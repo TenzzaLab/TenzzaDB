@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Distinct slice sizing, scan AQE mode, precomputed window scratch-bound, cold-load budget/pin, and decline-auth tests are licensed under LicenseRef-MITNAR-1.0.
 // End-to-end strict -std=c++11 test suite for native GPU FragmentExecutor:
 //   - All 22 canonical TPC-H queries (Q01..Q22) on SF1 DuckDB with exact Oracle parity
 //   - Window functions (ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM/AVG/MIN/MAX/COUNT
@@ -15,13 +16,15 @@
 #include "executor/fragment_executor.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/aqe_runtime.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/exec_ir.hpp"
 #include "plan/expr_exec_plan.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "plan/plan_json_serializer.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
-#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_post_optimizer.hpp"
+#include "storage/tzdb_gpu_rg_loader.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -52,9 +55,19 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+// Scalar dictionary plan-once, contract, and live AQE tests are licensed under
+// LicenseRef-MITNAR-1.0, TenzzaLab 2026.
+#include "abi/column_bridge.hpp"
+#include "executor/operators/agg_sink.hpp"
+#include "planner/expr_ast_analysis.hpp"
+#include "storage/tzdb_store.hpp"
+#include "tenzza_extension.hpp"
 
 namespace {
 
@@ -1062,6 +1075,13 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
     CHECK_TRUE(std::string(ToString(OwnerComponent::AqeRuntime)) == "[OWNER:AQE_RUNTIME]", "ToString(OwnerComponent)");
 
     // 2. AqeRuntimeDriver fail-closed behavior at exhausted headroom (live_hr == 0ULL & 1ULL).
+    const auto small_distinct = AqeRuntimeDriver::SelectAqeDistinctPartitions(
+        16ULL << 20, 768ULL << 20, 96ULL << 20, true, false, false);
+    CHECK_TRUE(small_distinct.should_partition && small_distinct.num_partitions == 32u,
+               "Distinct partition size respects measured room below the nominal slice floor");
+    const auto unknown_distinct = AqeRuntimeDriver::SelectAqeDistinctPartitions(
+        16ULL << 20, 768ULL << 20, std::numeric_limits<uint64_t>::max(), false, false, false);
+    CHECK_TRUE(!unknown_distinct.should_partition, "Unknown headroom does not imply memory exhaustion");
     const uint64_t exhausted_hrs[2] = {0ULL, 1ULL};
     for (size_t i = 0u; i < 2u; ++i) {
         const uint64_t hr = exhausted_hrs[i];
@@ -1371,7 +1391,854 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
                        bad_err.find("[OWNER:PLANNER_LOWER]") == 0u,
                    "VerifyPhysicalExprPlanComplete fails closed with [OWNER:PLANNER_LOWER]");
     }
+
+    // 5. AqeRuntimeDriver::SelectAqeScanMode policy + live headroom/override/residency tests.
+    {
+        AqeScanModeInput base_in;
+        base_in.streaming_requested = true;
+        base_in.is_resident_store_source = true;
+        base_in.all_outputs_resident = true;
+        base_in.has_explicit_tight_budget = true;
+        base_in.observed_rows = 4000000ULL;
+        base_in.live_headroom_bytes = 256ULL << 20;
+        base_in.fallback_morsel_rows = kAqeRowGroupRows;
+        base_in.stage_id = 7u;
+        base_in.policy.allow_morsel_chunking = true;
+        base_in.policy.allow_whole_resident_passthrough = true;
+
+        // 5a. Authorized resident passthrough switches StreamingRowGroup -> WholeResident
+        //     with [OWNER:AQE_RUNTIME] trigger in both Tier2Spec and Tier1Base.
+        const ExecutionTier scan_tiers[2] = {ExecutionTier::Tier2Spec, ExecutionTier::Tier1Base};
+        for (size_t t = 0u; t < 2u; ++t) {
+            AqeRuntimeDriver scan_drv(nullptr, nullptr, scan_tiers[t]);
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(base_in, nullptr, &scan_drv);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::WholeResident &&
+                           dec.morsel_rows == base_in.observed_rows &&
+                           dec.aqe_switched_to_resident_passthrough &&
+                           dec.has_trigger &&
+                           dec.trigger.stage_id == 7u &&
+                           dec.trigger.trigger_kind == "LiveVramHeadroom" &&
+                           dec.trigger.from_strategy == "StreamingRowGroup" &&
+                           dec.trigger.to_strategy == "WholeResident" &&
+                           dec.trigger.reason.find("[OWNER:AQE_RUNTIME]") == 0u &&
+                           scan_drv.RecordedTriggers().size() == 1u,
+                       "SelectAqeScanMode authorizes resident passthrough with [OWNER:AQE_RUNTIME]");
+        }
+
+        // 5b. Disallowed policy (filtered / rowid scan) stays StreamingRowGroup with 0 triggers.
+        {
+            AqeScanModeInput dis_in = base_in;
+            dis_in.policy.allow_whole_resident_passthrough = false;
+            AqeRuntimeDriver drv_dis(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(dis_in, nullptr, &drv_dis);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                           dec.morsel_rows == kAqeRowGroupRows &&
+                           !dec.aqe_switched_to_resident_passthrough &&
+                           !dec.has_trigger && drv_dis.RecordedTriggers().empty(),
+                       "SelectAqeScanMode keeps StreamingRowGroup when passthrough policy is false");
+        }
+
+        // 5c. Explicit morsel override ALWAYS stays StreamingRowGroup with exact override size.
+        {
+            AqeScanModeInput ov_in = base_in;
+            ov_in.explicit_morsel_rows = 4096ULL;
+            AqeRuntimeDriver drv_ov(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(ov_in, nullptr, &drv_ov);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                           dec.morsel_rows == 4096ULL &&
+                           !dec.aqe_switched_to_resident_passthrough &&
+                           !dec.has_trigger && drv_ov.RecordedTriggers().empty(),
+                       "SelectAqeScanMode honors explicit morsel override over resident passthrough");
+        }
+
+        // 5d. Exhausted headroom (0 bytes): stays StreamingRowGroup capped at <= kAqeRowGroupRows
+        //     without self-transition when streaming_requested=true; emits WholeResident->StreamingRowGroup
+        //     when streaming_requested=false.
+        {
+            AqeScanModeInput exh_stream = base_in;
+            exh_stream.live_headroom_bytes = 0ULL;
+            exh_stream.native_morsel_rows = kAqeRowGroupRows * 4ULL;
+            AqeRuntimeDriver drv_es(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            const AqeScanModeDecision d_es =
+                AqeRuntimeDriver::SelectAqeScanMode(exh_stream, nullptr, &drv_es);
+            CHECK_TRUE(d_es.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                           d_es.morsel_rows == kAqeRowGroupRows &&
+                           !d_es.aqe_switched_to_resident_passthrough &&
+                           !d_es.has_trigger && drv_es.RecordedTriggers().empty(),
+                       "Exhausted headroom caps streaming morsel at kAqeRowGroupRows without self-transition");
+
+            AqeScanModeInput exh_whole = base_in;
+            exh_whole.streaming_requested = false;
+            exh_whole.live_headroom_bytes = 0ULL;
+            AqeRuntimeDriver drv_ew(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            const AqeScanModeDecision d_ew =
+                AqeRuntimeDriver::SelectAqeScanMode(exh_whole, nullptr, &drv_ew);
+            CHECK_TRUE(d_ew.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                           d_ew.morsel_rows == kAqeRowGroupRows &&
+                           !d_ew.aqe_switched_to_resident_passthrough &&
+                           d_ew.has_trigger &&
+                           d_ew.trigger.from_strategy == "WholeResident" &&
+                           d_ew.trigger.to_strategy == "StreamingRowGroup" &&
+                           d_ew.trigger.reason.find("[OWNER:AQE_RUNTIME]") == 0u &&
+                           drv_ew.RecordedTriggers().size() == 1u,
+                       "Exhausted headroom transitions WholeResident->StreamingRowGroup with [OWNER:AQE_RUNTIME]");
+        }
+
+        // 5e. Partial residency (cold column) stays StreamingRowGroup.
+        {
+            AqeScanModeInput cold_in = base_in;
+            cold_in.all_outputs_resident = false;
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(cold_in, nullptr, nullptr);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                           !dec.aqe_switched_to_resident_passthrough && !dec.has_trigger,
+                       "SelectAqeScanMode keeps StreamingRowGroup when outputs are not all resident");
+        }
+
+        // 5f. Zero-row .tzdb companion shell keeps WholeResident even with override and 0 headroom.
+        {
+            AqeScanModeInput tz_in = base_in;
+            tz_in.is_zero_row_tzdb_shell = true;
+            tz_in.explicit_morsel_rows = 4096ULL;
+            tz_in.live_headroom_bytes = 0ULL;
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(tz_in, nullptr, nullptr);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::WholeResident &&
+                           dec.morsel_rows == 0ULL &&
+                           !dec.aqe_switched_to_resident_passthrough && !dec.has_trigger,
+                       "Zero-row .tzdb companion shell preserves WholeResident");
+        }
+
+        // 5g. Negative matrix: denied policy with native resident suggestion (pl.morsel_rows=total_rows)
+        //     must NEVER bypass policy into WholeResident or collapse into a single giant chunk.
+        for (int tb = 0; tb < 2; ++tb) {
+            for (int fb = 0; fb < 2; ++fb) {
+                AqeScanModeInput neg_pol = base_in;
+                neg_pol.has_explicit_tight_budget = (tb != 0);
+                neg_pol.policy.allow_whole_resident_passthrough = false;
+                neg_pol.native_resident_fast_path = true;
+                neg_pol.native_morsel_rows = neg_pol.observed_rows;
+                neg_pol.native_num_streams = 1u;
+                neg_pol.fallback_morsel_rows = (fb != 0) ? kAqeRowGroupRows : 0ULL;
+                AqeRuntimeDriver drv_np(nullptr, nullptr, ExecutionTier::Tier2Spec);
+                const AqeScanModeDecision dec =
+                    AqeRuntimeDriver::SelectAqeScanMode(neg_pol, nullptr, &drv_np);
+                CHECK_TRUE(dec.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                               dec.morsel_rows == kAqeRowGroupRows &&
+                               dec.morsel_rows < neg_pol.observed_rows &&
+                               dec.num_streams >= 2u &&
+                               !dec.aqe_switched_to_resident_passthrough &&
+                               !dec.has_trigger && drv_np.RecordedTriggers().empty(),
+                           "Denied policy rejects native resident suggestion and uses safe chunking");
+            }
+        }
+
+        // 5h. Negative matrix: cold column (all_outputs_resident=false) with native resident suggestion
+        //     must NEVER treat native memory-threshold fit as proof of residency or emit a giant chunk.
+        for (int tb = 0; tb < 2; ++tb) {
+            for (int fb = 0; fb < 2; ++fb) {
+                AqeScanModeInput neg_cold = base_in;
+                neg_cold.has_explicit_tight_budget = (tb != 0);
+                neg_cold.policy.allow_whole_resident_passthrough = true;
+                neg_cold.all_outputs_resident = false;
+                neg_cold.native_resident_fast_path = true;
+                neg_cold.native_morsel_rows = neg_cold.observed_rows;
+                neg_cold.native_num_streams = 1u;
+                neg_cold.fallback_morsel_rows = (fb != 0) ? kAqeRowGroupRows : 0ULL;
+                AqeRuntimeDriver drv_nc(nullptr, nullptr, ExecutionTier::Tier2Spec);
+                const AqeScanModeDecision dec =
+                    AqeRuntimeDriver::SelectAqeScanMode(neg_cold, nullptr, &drv_nc);
+                CHECK_TRUE(dec.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                               dec.morsel_rows == kAqeRowGroupRows &&
+                               dec.morsel_rows < neg_cold.observed_rows &&
+                               dec.num_streams >= 2u &&
+                               !dec.aqe_switched_to_resident_passthrough &&
+                               !dec.has_trigger && drv_nc.RecordedTriggers().empty(),
+                           "Cold column rejects native resident suggestion and uses safe chunking");
+            }
+        }
+
+        // 5i. Negative matrix: zero headroom with explicitly forbidden morsel chunking and no override
+        //     must fail closed with owner-attributed [OWNER:AQE_RUNTIME] GpuVramBudgetExceeded
+        //     (while explicit override and zero-row .tzdb shell remain preserved).
+        {
+            AqeScanModeInput no_chunk_whole = base_in;
+            no_chunk_whole.streaming_requested = false;
+            no_chunk_whole.live_headroom_bytes = 0ULL;
+            no_chunk_whole.explicit_morsel_rows = 0ULL;
+            no_chunk_whole.policy.allow_morsel_chunking = false;
+            AqeRuntimeDriver drv_ncw(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            bool caught_whole = false;
+            std::string whole_msg;
+            try {
+                (void)AqeRuntimeDriver::SelectAqeScanMode(no_chunk_whole, nullptr, &drv_ncw);
+            } catch (const GpuVramBudgetExceeded &ex) {
+                caught_whole = true;
+                whole_msg = ex.what();
+            }
+            CHECK_TRUE(caught_whole &&
+                           whole_msg.find("[OWNER:AQE_RUNTIME]") != std::string::npos &&
+                           drv_ncw.RecordedTriggers().empty(),
+                       "Zero headroom + allow_morsel_chunking=false (whole) throws [OWNER:AQE_RUNTIME] VRAM failure");
+
+            AqeScanModeInput no_chunk_stream = base_in;
+            no_chunk_stream.streaming_requested = true;
+            no_chunk_stream.live_headroom_bytes = 0ULL;
+            no_chunk_stream.explicit_morsel_rows = 0ULL;
+            no_chunk_stream.native_resident_fast_path = true;
+            no_chunk_stream.native_morsel_rows = no_chunk_stream.observed_rows;
+            no_chunk_stream.policy.allow_morsel_chunking = false;
+            AqeRuntimeDriver drv_ncs(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            bool caught_stream = false;
+            std::string stream_msg;
+            try {
+                (void)AqeRuntimeDriver::SelectAqeScanMode(no_chunk_stream, nullptr, &drv_ncs);
+            } catch (const GpuVramBudgetExceeded &ex) {
+                caught_stream = true;
+                stream_msg = ex.what();
+            }
+            CHECK_TRUE(caught_stream &&
+                           stream_msg.find("[OWNER:AQE_RUNTIME]") != std::string::npos &&
+                           drv_ncs.RecordedTriggers().empty(),
+                       "Zero headroom + allow_morsel_chunking=false (streaming) throws [OWNER:AQE_RUNTIME] VRAM failure");
+
+            AqeScanModeInput no_chunk_denied_pt = base_in;
+            no_chunk_denied_pt.streaming_requested = true;
+            no_chunk_denied_pt.has_explicit_tight_budget = false;
+            no_chunk_denied_pt.policy.allow_whole_resident_passthrough = false;
+            no_chunk_denied_pt.policy.allow_morsel_chunking = false;
+            no_chunk_denied_pt.native_resident_fast_path = true;
+            no_chunk_denied_pt.native_morsel_rows = no_chunk_denied_pt.observed_rows;
+            AqeRuntimeDriver drv_ncd(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            bool caught_denied_pt = false;
+            std::string denied_pt_msg;
+            try {
+                (void)AqeRuntimeDriver::SelectAqeScanMode(no_chunk_denied_pt, nullptr, &drv_ncd);
+            } catch (const GpuVramBudgetExceeded &ex) {
+                caught_denied_pt = true;
+                denied_pt_msg = ex.what();
+            }
+            CHECK_TRUE(caught_denied_pt &&
+                           denied_pt_msg.find("[OWNER:AQE_RUNTIME]") != std::string::npos &&
+                           drv_ncd.RecordedTriggers().empty(),
+                       "Streaming scan with denied passthrough and allow_morsel_chunking=false throws [OWNER:AQE_RUNTIME]");
+
+            AqeScanModeInput ov_zero_hr = no_chunk_whole;
+            ov_zero_hr.explicit_morsel_rows = 4096ULL;
+            const AqeScanModeDecision dec_ov =
+                AqeRuntimeDriver::SelectAqeScanMode(ov_zero_hr, nullptr, nullptr);
+            CHECK_TRUE(dec_ov.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                           dec_ov.morsel_rows == 4096ULL && !dec_ov.has_trigger,
+                       "Explicit override still succeeds with zero headroom and allow_morsel_chunking=false");
+
+            AqeScanModeInput tz_zero_hr = no_chunk_whole;
+            tz_zero_hr.is_zero_row_tzdb_shell = true;
+            const AqeScanModeDecision dec_tz =
+                AqeRuntimeDriver::SelectAqeScanMode(tz_zero_hr, nullptr, nullptr);
+            CHECK_TRUE(dec_tz.mode == AqeScanMorselChoice::WholeResident &&
+                           dec_tz.morsel_rows == 0ULL && !dec_tz.has_trigger,
+                       "Zero-row .tzdb shell still succeeds with zero headroom and allow_morsel_chunking=false");
+        }
+
+        // 5j. Authorized resident passthrough without explicit tight budget still requires
+        //     policy + all_outputs_resident and records precisely one [OWNER:AQE_RUNTIME] trigger.
+        {
+            AqeScanModeInput norm_pt = base_in;
+            norm_pt.has_explicit_tight_budget = false;
+            AqeRuntimeDriver drv_npt(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(norm_pt, nullptr, &drv_npt);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::WholeResident &&
+                           dec.morsel_rows == norm_pt.observed_rows &&
+                           dec.aqe_switched_to_resident_passthrough &&
+                           !dec.aqe_switched_to_compressed_cold_load &&
+                           dec.has_trigger &&
+                           dec.trigger.from_strategy == "StreamingRowGroup" &&
+                           dec.trigger.to_strategy == "WholeResident" &&
+                           dec.trigger.reason.find("[OWNER:AQE_RUNTIME]") == 0u &&
+                           drv_npt.RecordedTriggers().size() == 1u,
+                       "Authorized non-tight-budget resident passthrough emits single [OWNER:AQE_RUNTIME] trigger");
+        }
+
+        // 5k. Plan-authorized whole compressed TZDB cold-load is distinct from warm passthrough,
+        //     honors both tiers without forcing native chunk size, and never claims warm residency.
+        AqeScanModeInput cold_ok = base_in;
+        cold_ok.has_explicit_tight_budget = false;
+        cold_ok.is_tzdb_store_source = true;
+        cold_ok.all_outputs_resident = false;
+        cold_ok.has_cold_tzdb_columns = true;
+        cold_ok.cold_upload_bytes_known = true;
+        cold_ok.cold_upload_bytes = 64ULL << 20;
+        cold_ok.cold_upload_fits_vram = true;
+        cold_ok.live_headroom_bytes = 512ULL << 20;
+        cold_ok.native_morsel_rows = kAqeRowGroupRows;
+        cold_ok.policy.allow_whole_resident_passthrough = false;
+        cold_ok.policy.allow_whole_compressed_store_cold_load = true;
+        for (size_t t = 0u; t < 2u; ++t) {
+            AqeRuntimeDriver drv_cl(nullptr, nullptr, scan_tiers[t]);
+            const AqeScanModeDecision dec =
+                AqeRuntimeDriver::SelectAqeScanMode(cold_ok, nullptr, &drv_cl);
+            CHECK_TRUE(dec.mode == AqeScanMorselChoice::WholeCompressedColdLoad &&
+                           dec.morsel_rows == cold_ok.observed_rows &&
+                           !dec.aqe_switched_to_resident_passthrough &&
+                           dec.aqe_switched_to_compressed_cold_load &&
+                           dec.has_trigger &&
+                           dec.trigger.from_strategy == "StreamingRowGroup" &&
+                           dec.trigger.to_strategy == "WholeCompressedColdLoad" &&
+                           dec.trigger.reason.find("[OWNER:AQE_RUNTIME]") == 0u &&
+                           dec.trigger.reason.find("compressed_store_cold_load") != std::string::npos &&
+                           drv_cl.RecordedTriggers().size() == 1u,
+                       "Authorized TZDB cold-load emits WholeCompressedColdLoad without claiming warm");
+        }
+
+        // 5l. Cold-load denial matrix: native suggestion alone never authorizes; tight budget,
+        //     policy denial, non-TZDB, unknown/overflow bytes, tight VRAM, insufficient/unknown/0
+        //     headroom, override, and warm-only independence all stay safely in StreamingRowGroup.
+        {
+            auto check_cold_denied = [&](const AqeScanModeInput &cand, uint64_t exp_rows, const char *lbl) {
+                AqeRuntimeDriver drv(nullptr, nullptr, ExecutionTier::Tier2Spec);
+                const AqeScanModeDecision dec = AqeRuntimeDriver::SelectAqeScanMode(cand, nullptr, &drv);
+                CHECK_TRUE(dec.mode == AqeScanMorselChoice::StreamingRowGroup &&
+                               dec.morsel_rows == exp_rows && dec.morsel_rows < cand.observed_rows &&
+                               dec.num_streams >= 2u && !dec.aqe_switched_to_resident_passthrough &&
+                               !dec.aqe_switched_to_compressed_cold_load && !dec.has_trigger &&
+                               drv.RecordedTriggers().empty(),
+                           lbl);
+            };
+            AqeScanModeInput neg = cold_ok;
+            neg.native_resident_fast_path = true;
+            neg.native_morsel_rows = neg.observed_rows;
+            neg.native_num_streams = 1u;
+            { AqeScanModeInput c = neg; c.policy.allow_whole_compressed_store_cold_load = false; check_cold_denied(c, kAqeRowGroupRows, "Cold-load policy denied stays StreamingRowGroup"); }
+            { AqeScanModeInput c = neg; c.has_explicit_tight_budget = true; check_cold_denied(c, kAqeRowGroupRows, "Tight explicit budget denies cold-load"); }
+            { AqeScanModeInput c = neg; c.is_tzdb_store_source = false; check_cold_denied(c, kAqeRowGroupRows, "Non-TZDB source denies cold-load"); }
+            { AqeScanModeInput c = neg; c.has_cold_tzdb_columns = false; check_cold_denied(c, kAqeRowGroupRows, "No cold TZDB cols denies cold-load"); }
+            { AqeScanModeInput c = neg; c.cold_upload_bytes_known = false; check_cold_denied(c, kAqeRowGroupRows, "Unknown cold bytes denies cold-load"); }
+            { AqeScanModeInput c = neg; c.cold_upload_bytes = 0ULL; check_cold_denied(c, kAqeRowGroupRows, "Zero cold bytes denies cold-load"); }
+            { AqeScanModeInput c = neg; c.cold_upload_bytes = std::numeric_limits<uint64_t>::max(); check_cold_denied(c, kAqeRowGroupRows, "Saturated cold bytes denies cold-load"); }
+            { AqeScanModeInput c = neg; c.cold_upload_fits_vram = false; check_cold_denied(c, kAqeRowGroupRows, "Tight cold VRAM fit denies cold-load"); }
+            { AqeScanModeInput c = neg; c.live_headroom_bytes = c.cold_upload_bytes; check_cold_denied(c, kAqeRowGroupRows, "Headroom == cold bytes denies cold-load"); }
+            { AqeScanModeInput c = neg; c.live_headroom_bytes = plan::MemoryBoundedPolicy::kHeadroomUnknown; check_cold_denied(c, kAqeRowGroupRows, "Unknown headroom denies cold-load"); }
+            { AqeScanModeInput c = neg; c.live_headroom_bytes = 0ULL; check_cold_denied(c, kAqeRowGroupRows, "Zero headroom denies cold-load"); }
+            { AqeScanModeInput c = neg; c.explicit_morsel_rows = 4096ULL; check_cold_denied(c, 4096ULL, "Explicit morsel override denies cold-load"); }
+            { AqeScanModeInput c = neg; c.all_outputs_resident = true; c.has_cold_tzdb_columns = false; check_cold_denied(c, kAqeRowGroupRows, "Cold-load policy alone never authorizes warm passthrough"); }
+        }
+
+        // 5m. Denied cold-load with allow_morsel_chunking=false fails closed with [OWNER:AQE_RUNTIME].
+        {
+            AqeScanModeInput nc = cold_ok;
+            nc.cold_upload_fits_vram = false;
+            nc.policy.allow_morsel_chunking = false;
+            AqeRuntimeDriver drv_nc(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            bool caught = false;
+            std::string msg;
+            try { (void)AqeRuntimeDriver::SelectAqeScanMode(nc, nullptr, &drv_nc); }
+            catch (const GpuVramBudgetExceeded &ex) { caught = true; msg = ex.what(); }
+            CHECK_TRUE(caught && msg.find("[OWNER:AQE_RUNTIME]") != std::string::npos &&
+                           drv_nc.RecordedTriggers().empty(),
+                       "Denied cold-load + allow_morsel_chunking=false throws [OWNER:AQE_RUNTIME]");
+        }
+    }
+
+    // 6. Precomputed ops_detail::ComputeWindowScratchBounds (zero executor AST traversal).
+    {
+        ExecNode wnode;
+        wnode.kind = ExecNodeKind::WINDOW;
+        // Intentionally store non-BoundWindowExpression placeholders to prove ComputeWindowScratchBounds
+        // consumes only precomputed WindowExprScratchFacts without touching expression ASTs.
+        wnode.expressions.push_back(
+            duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(0)));
+
+        // 6a. Missing precomputed facts must fail closed with [OWNER:PLANNER_LOWER].
+        bool caught_missing = false;
+        std::string missing_msg;
+        try {
+            (void)ops_detail::ComputeWindowScratchBounds(wnode, nullptr, nullptr, 1000000ULL, false, false);
+        } catch (const duckdb::InternalException &ex) {
+            caught_missing = true;
+            missing_msg = ex.what();
+        }
+        CHECK_TRUE(caught_missing && missing_msg.find("[OWNER:PLANNER_LOWER]") != std::string::npos,
+                   "ComputeWindowScratchBounds fails fast with [OWNER:PLANNER_LOWER] if facts missing");
+
+        // 6b. Unordered fast fixed window: single call yields both candidate_bytes and sort_bytes.
+        const uint64_t rows = 4000000ULL;
+        WindowExprScratchFacts f_unord;
+        f_unord.valid_window = true;
+        f_unord.is_unord_fast_agg_shape = true;
+        f_unord.is_fixed_width_output = true;
+        f_unord.fixed_output_elem_bytes = 8u;
+        f_unord.hash_part_key_role = WindowHashPartKeyRole::FIXED_FAST;
+        wnode.window_lowering.has_scratch_facts = true;
+        wnode.window_lowering.expr_scratch_facts.assign(1u, f_unord);
+
+        const ops_detail::WindowScratchBounds b_t2 =
+            ops_detail::ComputeWindowScratchBounds(wnode, nullptr, nullptr, rows, false, false);
+        const ops_detail::WindowScratchBounds b_t1 =
+            ops_detail::ComputeWindowScratchBounds(wnode, nullptr, nullptr, rows, false, true);
+        CHECK_TRUE(b_t2.candidate_bytes == rows * 16ULL && b_t2.sort_bytes == rows * 64ULL &&
+                       b_t1.candidate_bytes == rows * 64ULL && b_t1.sort_bytes == rows * 64ULL &&
+                       ops_detail::EstimateWindowScratchBytes(wnode, nullptr, nullptr, rows, false, false) ==
+                           b_t2.candidate_bytes,
+                   "ComputeWindowScratchBounds returns fast candidate and conservative sort bound in one pass");
+
+        // 6c. Ordered QUALIFY top-1 bound respects is_qualify_top1 and still preserves conservative sort_bytes.
+        WindowExprScratchFacts f_qual;
+        f_qual.valid_window = true;
+        f_qual.qualify_top1_shape_ok = true;
+        f_qual.is_fixed_width_output = true;
+        f_qual.fixed_output_elem_bytes = 8u;
+        f_qual.hash_part_key_role = WindowHashPartKeyRole::FIXED_FAST;
+        wnode.window_lowering.expr_scratch_facts.assign(1u, f_qual);
+        const ops_detail::WindowScratchBounds b_q1 =
+            ops_detail::ComputeWindowScratchBounds(wnode, nullptr, nullptr, rows, true, false);
+        const ops_detail::WindowScratchBounds b_q0 =
+            ops_detail::ComputeWindowScratchBounds(wnode, nullptr, nullptr, rows, false, false);
+        CHECK_TRUE(b_q1.candidate_bytes == rows * 16ULL && b_q1.sort_bytes == rows * 64ULL &&
+                       b_q0.candidate_bytes == rows * 64ULL && b_q0.sort_bytes == rows * 64ULL,
+                   "QUALIFY top-1 candidate vs conservative sort bound exact");
+
+        // 6d. Live storage-kind check for SINGLE_VARCHAR_COL_REF and SINGLE_VARCHAR_BOUND_REF.
+        DeviceTable meta_tbl;
+        meta_tbl.row_count = 1000000ULL;
+        meta_tbl.bindings.push_back(duckdb::ColumnBinding(3, 1));
+        DeviceColumn vcol;
+        vcol.logical_type = duckdb::LogicalType::VARCHAR;
+        vcol.dtype = TENZZA_DTYPE_VARCHAR;
+        vcol.row_count = 1000000ULL;
+        vcol.storage_kind = TENZZA_STORAGE_VARCHAR_NATIVE_REF;
+        meta_tbl.columns.push_back(std::move(vcol));
+
+        WindowExprScratchFacts f_vcol;
+        f_vcol.valid_window = true;
+        f_vcol.touches_varchar_key = true;
+        f_vcol.is_unord_fast_agg_shape = true;
+        f_vcol.is_fixed_width_output = true;
+        f_vcol.fixed_output_elem_bytes = 8u;
+        f_vcol.hash_part_key_role = WindowHashPartKeyRole::SINGLE_VARCHAR_COL_REF;
+        f_vcol.hash_part_varchar_binding = duckdb::ColumnBinding(3, 1);
+        wnode.window_lowering.expr_scratch_facts.assign(1u, f_vcol);
+
+        const ops_detail::WindowScratchBounds b_vref =
+            ops_detail::ComputeWindowScratchBounds(wnode, &meta_tbl, nullptr, 1000000ULL, false, false);
+        meta_tbl.columns[0].storage_kind = TENZZA_STORAGE_FLAT;
+        const ops_detail::WindowScratchBounds b_vflat =
+            ops_detail::ComputeWindowScratchBounds(wnode, &meta_tbl, nullptr, 1000000ULL, false, false);
+        CHECK_TRUE(b_vref.candidate_bytes == 1000000ULL * 16ULL &&
+                       b_vref.sort_bytes == 1000000ULL * 160ULL &&
+                       b_vflat.candidate_bytes == 1000000ULL * 160ULL &&
+                       b_vflat.sort_bytes == 1000000ULL * 160ULL,
+                   "SINGLE_VARCHAR_COL_REF switches live fast bound on storage_kind while preserving sort_bytes");
+
+        meta_tbl.columns[0].storage_kind = TENZZA_STORAGE_VARCHAR_DICT_REF;
+        WindowExprScratchFacts f_vbref;
+        f_vbref.valid_window = true;
+        f_vbref.touches_varchar_key = true;
+        f_vbref.qualify_top1_shape_ok = true;
+        f_vbref.hash_part_key_role = WindowHashPartKeyRole::SINGLE_VARCHAR_BOUND_REF;
+        f_vbref.hash_part_varchar_ref_idx = 0u;
+        wnode.window_lowering.expr_scratch_facts.assign(1u, f_vbref);
+        const ops_detail::WindowScratchBounds b_vbref =
+            ops_detail::ComputeWindowScratchBounds(wnode, &meta_tbl, nullptr, 1000000ULL, true, false);
+        CHECK_TRUE(b_vbref.candidate_bytes == 1000000ULL * 24ULL &&
+                       b_vbref.sort_bytes == 1000000ULL * 160ULL,
+                   "SINGLE_VARCHAR_BOUND_REF QUALIFY top-1 bound exact for live VARCHAR_DICT_REF");
+
+        // 6e. Multi-window win_needed mask isolates active window subset accurately.
+        wnode.expressions.push_back(
+            duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(1)));
+        WindowExprScratchFacts f_heavy;
+        f_heavy.valid_window = true;
+        f_heavy.return_is_i128 = true;
+        f_heavy.is_heavy_frame = true;
+        f_heavy.is_fixed_width_output = true;
+        f_heavy.fixed_output_elem_bytes = 16u;
+        wnode.window_lowering.expr_scratch_facts.clear();
+        wnode.window_lowering.expr_scratch_facts.push_back(f_unord);
+        wnode.window_lowering.expr_scratch_facts.push_back(f_heavy);
+        std::vector<uint8_t> only_first(2u, 0u);
+        only_first[0] = 1u;
+        const ops_detail::WindowScratchBounds b_sub =
+            ops_detail::ComputeWindowScratchBounds(wnode, nullptr, &only_first, 1000000ULL, false, false);
+        const ops_detail::WindowScratchBounds b_all =
+            ops_detail::ComputeWindowScratchBounds(wnode, nullptr, nullptr, 1000000ULL, false, false);
+        CHECK_TRUE(b_sub.candidate_bytes == 1000000ULL * 16ULL &&
+                       b_sub.sort_bytes == 1000000ULL * 96ULL &&
+                       b_all.candidate_bytes == 1000000ULL * 184ULL &&
+                       b_all.sort_bytes == 1000000ULL * 184ULL,
+                   "ComputeWindowScratchBounds handles multi-window win_needed subset accurately");
+    }
     std::cout << "[PASS] ZT-09 OwnerTag + AqeRuntimeDriver + PhysicalExprPlan unit tests" << std::endl;
+}
+
+struct MockColdStoreCol {
+    int32_t layout;
+    uint64_t bytes;
+    bool pinned;
+    MockColdStoreCol() : layout(0), bytes(0ULL), pinned(false) {}
+    MockColdStoreCol(int32_t l, uint64_t b, bool p) : layout(l), bytes(b), pinned(p) {}
+};
+
+struct MockColdStoreState {
+    uint64_t table_hash, total_rows;
+    std::unordered_map<uint32_t, MockColdStoreCol> cols;
+    int fail_pin_col, vanish_on_pin_col, evict_after_upload_trigger_col, evict_after_upload_victim_col;
+    uint32_t upload_calls;
+    bool observed_missing_pin_during_upload, require_prev_cold_pinned;
+    std::vector<uint32_t> required_pinned_during_upload;
+    MockColdStoreState()
+        : table_hash(0ULL), total_rows(0ULL), fail_pin_col(-1), vanish_on_pin_col(-1),
+          evict_after_upload_trigger_col(-1), evict_after_upload_victim_col(-1),
+          upload_calls(0u), observed_missing_pin_during_upload(false),
+          require_prev_cold_pinned(false) {}
+};
+
+MockColdStoreState *g_mock_cold_store = nullptr;
+
+int32_t MockColdStoreHasCol(TenzzaColKey key) {
+    if (!g_mock_cold_store || key.table_hash != g_mock_cold_store->table_hash ||
+        key.row_count != g_mock_cold_store->total_rows) return 0;
+    auto it = g_mock_cold_store->cols.find(key.col_idx);
+    return (it != g_mock_cold_store->cols.end()) ? it->second.layout : 0;
+}
+
+uint64_t MockColdStorePinnedBytes() {
+    if (!g_mock_cold_store) return 0ULL;
+    uint64_t sum = 0ULL;
+    for (auto it = g_mock_cold_store->cols.begin(); it != g_mock_cold_store->cols.end(); ++it) {
+        if (it->second.pinned) sum += it->second.bytes;
+    }
+    return sum;
+}
+
+int MockColdStoreSetTablePinned(uint64_t th, const uint32_t *col_ids, uint32_t num_cols,
+                                int32_t pinned, uint64_t *pinned_bytes_out) {
+    if (!g_mock_cold_store || th != g_mock_cold_store->table_hash) {
+        if (pinned_bytes_out) *pinned_bytes_out = MockColdStorePinnedBytes();
+        return 0;
+    }
+    for (uint32_t i = 0u; i < num_cols; ++i) {
+        const uint32_t cid = col_ids[i];
+        if (pinned != 0 && static_cast<int>(cid) == g_mock_cold_store->fail_pin_col) {
+            if (pinned_bytes_out) *pinned_bytes_out = MockColdStorePinnedBytes();
+            return -2;
+        }
+        if (pinned != 0 && static_cast<int>(cid) == g_mock_cold_store->vanish_on_pin_col) {
+            g_mock_cold_store->cols.erase(cid);
+            g_mock_cold_store->vanish_on_pin_col = -1;
+            continue;
+        }
+        auto it = g_mock_cold_store->cols.find(cid);
+        if (it != g_mock_cold_store->cols.end()) it->second.pinned = (pinned != 0);
+    }
+    if (pinned_bytes_out) *pinned_bytes_out = MockColdStorePinnedBytes();
+    return 0;
+}
+
+bool MockColdColUploader(void *raw_ctx, const duckdb::tenzza::TzdbGpuColSpec &spec) {
+    auto *st = static_cast<MockColdStoreState *>(raw_ctx);
+    ++st->upload_calls;
+    for (size_t i = 0u; i < st->required_pinned_during_upload.size(); ++i) {
+        auto it = st->cols.find(st->required_pinned_during_upload[i]);
+        if (it == st->cols.end() || !it->second.pinned) st->observed_missing_pin_during_upload = true;
+    }
+    st->cols[spec.cidx] = MockColdStoreCol(
+        spec.is_varchar ? TENZZA_COL_VARCHAR_NATIVE_COMP : TENZZA_COL_FIXED_COMP, 4096ULL, false);
+    if (st->require_prev_cold_pinned) st->required_pinned_during_upload.push_back(spec.cidx);
+    if (static_cast<int>(spec.cidx) == st->evict_after_upload_trigger_col &&
+        st->evict_after_upload_victim_col >= 0) {
+        st->cols.erase(static_cast<uint32_t>(st->evict_after_upload_victim_col));
+    }
+    return true;
+}
+
+void RunColdBudgetPinAndDeclineUnitTests() {
+    using namespace duckdb::tenzza;
+    const uint64_t MiB = 1ULL << 20, GiB = 1ULL << 30;
+
+    // 7a. ResolveColdStoreBudgetBounds & EvaluateColdColVramTight (75% API share, no 77% guess,
+    //     TENZZA_VRAM_BUDGET_MB base borrowing, TENZZA_GPU_STORE_BUDGET_BYTES, uncertain fail-closed).
+    {
+        ColdStoreBudgetInput api4g;
+        api4g.has_arb_stats = true; api4g.arb_total_vram_bytes = 24ULL * GiB;
+        api4g.arb_effective_budget_bytes = 4096ULL * MiB; api4g.arb_store_live_bytes = 3000ULL * MiB;
+        api4g.allow_env_base_borrowing = true;
+        const ColdStoreBudgetBounds b4 = ResolveColdStoreBudgetBounds(api4g);
+        CHECK_TRUE(b4.budget_known && !b4.borrowing_active &&
+                       b4.store_share_cap_bytes == 3072ULL * MiB &&
+                       b4.effective_admission_cap_bytes == 3072ULL * MiB,
+                   "4096 MiB API cap resolves exact 75% (3072 MiB) store cap");
+        CHECK_TRUE(EvaluateColdColVramTight(api4g, 3000ULL * MiB, 100ULL * MiB) &&
+                       EvaluateColdColVramTight(api4g, 2900ULL * MiB, 100ULL * MiB),
+                   "4096 MiB API cap rejects 3000+100 MiB (>3072 MiB) even if caller resident is stale");
+        api4g.arb_store_live_bytes = 2900ULL * MiB;
+        CHECK_TRUE(!EvaluateColdColVramTight(api4g, 2900ULL * MiB, 100ULL * MiB),
+                   "4096 MiB API cap allows 2900+100 MiB (<=3072 MiB and within headroom)");
+
+        ColdStoreBudgetInput api20g;
+        api20g.has_arb_stats = true; api20g.arb_total_vram_bytes = 24ULL * GiB;
+        api20g.arb_effective_budget_bytes = 20ULL * GiB; api20g.arb_store_live_bytes = 15ULL * GiB;
+        api20g.allow_env_base_borrowing = true;
+        const ColdStoreBudgetBounds b20 = ResolveColdStoreBudgetBounds(api20g);
+        CHECK_TRUE(b20.budget_known && !b20.borrowing_active && b20.store_share_cap_bytes == 15ULL * GiB &&
+                       EvaluateColdColVramTight(api20g, 15ULL * GiB, 128ULL * MiB),
+                   "API cap >77% of VRAM enforces exact 75% share with zero 77% guessing");
+
+        TenzzaMemoryArbitratorStats st_env; std::memset(&st_env, 0, sizeof(st_env));
+        st_env.total_vram_bytes = 24ULL * GiB; st_env.effective_budget_bytes = 20ULL * GiB;
+        st_env.store_live_bytes = 15ULL * GiB + 512ULL * MiB;
+        st_env._pad[0] = 0x01u | 0x04u | 0x08u; // known + env-only + affirmative borrow permitted
+        ColdStoreBudgetInput env20g;
+        env20g.env_vram_budget_bytes = 20ULL * GiB; env20g.allow_env_base_borrowing = true;
+        PopulateColdStoreBudgetFromArbStats(st_env, env20g);
+        const ColdStoreBudgetBounds benv = ResolveColdStoreBudgetBounds(env20g);
+        CHECK_TRUE(benv.budget_known && benv.borrowing_active && benv.store_share_cap_bytes == 15ULL * GiB &&
+                       benv.borrow_reserve_bytes == 2ULL * GiB && benv.effective_admission_cap_bytes == 18ULL * GiB &&
+                       !EvaluateColdColVramTight(env20g, env20g.arb_store_live_bytes, 512ULL * MiB),
+                   "TENZZA_VRAM_BUDGET_MB with affirmative env-only engine signal allows base admission borrowing");
+        env20g.arb_query_live_bytes = 2100ULL * MiB;
+        CHECK_TRUE(EvaluateColdColVramTight(env20g, env20g.arb_store_live_bytes, 512ULL * MiB),
+                   "Base admission borrowing enforces ColdUploadHeadroom reserve against live query bytes");
+
+        // Equal API + environment numeric budget (20 GiB env + 20 GiB tenzza_mem_set_budget):
+        // engine reports API override active -> must forbid borrowing and enforce exact 75% (15 GiB).
+        TenzzaMemoryArbitratorStats st_eq_api = st_env;
+        st_eq_api._pad[0] = 0x01u | 0x02u; // known + API explicit override
+        ColdStoreBudgetInput eq_api;
+        eq_api.env_vram_budget_bytes = 20ULL * GiB; eq_api.allow_env_base_borrowing = true;
+        PopulateColdStoreBudgetFromArbStats(st_eq_api, eq_api);
+        const ColdStoreBudgetBounds beq_api = ResolveColdStoreBudgetBounds(eq_api);
+        CHECK_TRUE(eq_api.arb_budget_source == ColdStoreArbBudgetSource::ApiExplicit &&
+                       !eq_api.arb_env_base_borrow_permitted && beq_api.budget_known &&
+                       !beq_api.borrowing_active && beq_api.store_share_cap_bytes == 15ULL * GiB &&
+                       beq_api.effective_admission_cap_bytes == 15ULL * GiB &&
+                       EvaluateColdColVramTight(eq_api, 15ULL * GiB, 128ULL * MiB),
+                   "Equal API and env numeric budget (20 GiB) forbids borrowing and enforces 75% API cap");
+
+        // Unknown budget source (0-initialized / legacy engine / Metal) with equal 20 GiB numeric cap:
+        // conservatively forbids borrowing and enforces exact 75% (15 GiB).
+        TenzzaMemoryArbitratorStats st_unk_src = st_env;
+        st_unk_src._pad[0] = 0u;
+        ColdStoreBudgetInput unk_src;
+        unk_src.env_vram_budget_bytes = 20ULL * GiB; unk_src.allow_env_base_borrowing = true;
+        PopulateColdStoreBudgetFromArbStats(st_unk_src, unk_src);
+        const ColdStoreBudgetBounds bunk_src = ResolveColdStoreBudgetBounds(unk_src);
+        CHECK_TRUE(unk_src.arb_budget_source == ColdStoreArbBudgetSource::Unknown &&
+                       !unk_src.arb_env_base_borrow_permitted && bunk_src.budget_known &&
+                       !bunk_src.borrowing_active && bunk_src.effective_admission_cap_bytes == 15ULL * GiB &&
+                       EvaluateColdColVramTight(unk_src, 15ULL * GiB, 128ULL * MiB),
+                   "Unknown budget source (0-init/old engine/Metal) conservatively forbids borrowing");
+
+        // Env-only without affirmative borrow bit or with env store budget var present forbids borrowing.
+        TenzzaMemoryArbitratorStats st_noborrow = st_env;
+        st_noborrow._pad[0] = 0x01u | 0x04u;
+        ColdStoreBudgetInput env_nb;
+        env_nb.env_vram_budget_bytes = 20ULL * GiB; env_nb.allow_env_base_borrowing = true;
+        PopulateColdStoreBudgetFromArbStats(st_noborrow, env_nb);
+        ColdStoreBudgetInput env_sp = env20g;
+        env_sp.arb_query_live_bytes = 0ULL; env_sp.env_store_budget_present = true;
+        CHECK_TRUE(!ResolveColdStoreBudgetBounds(env_nb).borrowing_active &&
+                       ResolveColdStoreBudgetBounds(env_nb).effective_admission_cap_bytes == 15ULL * GiB &&
+                       !ResolveColdStoreBudgetBounds(env_sp).borrowing_active &&
+                       ResolveColdStoreBudgetBounds(env_sp).effective_admission_cap_bytes == 15ULL * GiB,
+                   "Missing affirmative borrow permission or present store-budget env forbids borrowing");
+
+        TenzzaMemoryArbitratorStats st_ovr = st_eq_api;
+        st_ovr.effective_budget_bytes = 12ULL * GiB;
+        ColdStoreBudgetInput env_ovr;
+        env_ovr.env_vram_budget_bytes = 20ULL * GiB; env_ovr.allow_env_base_borrowing = true;
+        PopulateColdStoreBudgetFromArbStats(st_ovr, env_ovr);
+        const ColdStoreBudgetBounds bovr = ResolveColdStoreBudgetBounds(env_ovr);
+        CHECK_TRUE(bovr.budget_known && !bovr.borrowing_active && bovr.effective_admission_cap_bytes == 9ULL * GiB,
+                   "API override over TENZZA_VRAM_BUDGET_MB disables borrowing and enforces 75%");
+
+        ColdStoreBudgetInput env_store;
+        env_store.env_store_budget_bytes = 2ULL * GiB; env_store.has_arb_stats = true;
+        env_store.arb_total_vram_bytes = 24ULL * GiB; env_store.arb_effective_budget_bytes = 4ULL * GiB;
+        env_store.allow_env_base_borrowing = true;
+        const ColdStoreBudgetBounds bs1 = ResolveColdStoreBudgetBounds(env_store);
+        env_store.arb_effective_budget_bytes = 2ULL * GiB;
+        const ColdStoreBudgetBounds bs2 = ResolveColdStoreBudgetBounds(env_store);
+        CHECK_TRUE(bs1.effective_admission_cap_bytes == 2ULL * GiB && !bs1.borrowing_active &&
+                       bs2.effective_admission_cap_bytes == 1536ULL * MiB,
+                   "TENZZA_GPU_STORE_BUDGET_BYTES disables borrowing and caps with API 75% share");
+
+        ColdStoreBudgetInput unk;
+        CHECK_TRUE(!ResolveColdStoreBudgetBounds(unk).budget_known &&
+                       EvaluateColdColVramTight(unk, 0ULL, 1ULL * MiB),
+                   "Uncertain budget fails closed conservatively");
+        unk.fallback_total_vram_bytes = 24ULL * GiB; unk.fallback_free_vram_bytes = 0ULL;
+        CHECK_TRUE(EvaluateColdColVramTight(unk, 0ULL, 1ULL * MiB),
+                   "Uncertain live free VRAM fails closed conservatively");
+    }
+
+    // 7b. Saturating upper-bound GPU footprint estimators (fixed + varchar alignment & overheads).
+    {
+        TzdbFixedDecodeChunkDesc c_const; std::memset(&c_const, 0, sizeof(c_const));
+        c_const.row_count = 100000u; c_const.elem_bytes = 8u;
+        c_const.validity_mode = TZDB_VAL_ALL_VALID; c_const.inner_codec = TZDB_INNER_CONSTANT;
+        CHECK_TRUE(BoundTzdbFixedColGpuBytesUpper(&c_const, 1u, 8u, true, false, true) >= 512ULL,
+                   "Constant fixed RG upper bound covers >=256B payload + >=256B segs (not 64B)");
+
+        TzdbFixedDecodeChunkDesc c_null = c_const; c_null.validity_mode = TZDB_VAL_BITMASK;
+        CHECK_TRUE(BoundTzdbFixedColGpuBytesUpper(&c_null, 1u, 8u, true, false, true) >= 812500ULL,
+                   "Constant fixed RG with TZDB_VAL_BITMASK is not skipped and includes payload+bitmask");
+
+        TzdbFixedDecodeChunkDesc c_rle; std::memset(&c_rle, 0, sizeof(c_rle));
+        c_rle.row_count = 100000u; c_rle.elem_bytes = 8u; c_rle.validity_mode = TZDB_VAL_ALL_VALID;
+        c_rle.inner_codec = TZDB_INNER_RLE; c_rle.outer_codec = TENZZA_CODEC_ZSTD;
+        c_rle.uncompressed_bytes = 64u; c_rle.has_minmax = 1u; c_rle.min_val = 1; c_rle.max_val = 1000000000LL;
+        const uint64_t br_s = BoundTzdbFixedColGpuBytesUpper(&c_rle, 1u, 8u, true, false, true);
+        const uint64_t br_f = BoundTzdbFixedColGpuBytesUpper(&c_rle, 1u, 8u, true, false, false);
+        CHECK_TRUE(br_s >= 512ULL && br_s < 800000ULL && br_f >= 800256ULL,
+                   "RLE fixed RG preserves compressed bound on stream upload and bounds flat on non-stream");
+
+        TzdbVarcharDecodeChunkDesc v_null; std::memset(&v_null, 0, sizeof(v_null));
+        v_null.row_count = 10000u; v_null.validity_mode = TZDB_VAL_ALL_NULL;
+        CHECK_TRUE(BoundTzdbVarcharColGpuBytesUpper(&v_null, 1u, true) >= 1280ULL,
+                   "All-null VARCHAR RG upper bound covers 5 Align256 buffers (>=1280B)");
+
+        TzdbVarcharDecodeChunkDesc v_dict; std::memset(&v_dict, 0, sizeof(v_dict));
+        v_dict.row_count = 100000u; v_dict.validity_mode = TZDB_VAL_ALL_VALID;
+        v_dict.inner_codec = TZDB_INNER_VARCHAR_SORTED_FC_DICT;
+        v_dict.dict_entries = 100u; v_dict.total_dict_bytes = 4096u;
+        const uint64_t bv_s = BoundTzdbVarcharColGpuBytesUpper(&v_dict, 1u, true);
+        const uint64_t bv_n = BoundTzdbVarcharColGpuBytesUpper(&v_dict, 1u, false);
+        CHECK_TRUE(bv_s >= 92620ULL && bv_s < bv_n && bv_n >= 400000ULL,
+                   "Dict VARCHAR upper bound covers 5 Align256 buffers, bitpacking, and slack");
+
+        TzdbFixedDecodeChunkDesc f_ovf[2]; std::memset(f_ovf, 0, sizeof(f_ovf));
+        f_ovf[0].row_count = std::numeric_limits<uint32_t>::max(); f_ovf[0].elem_bytes = 8u;
+        f_ovf[0].inner_codec = TZDB_INNER_RAW_FIXED; f_ovf[0].validity_mode = TZDB_VAL_ALL_VALID;
+        f_ovf[1] = f_ovf[0];
+        CHECK_TRUE(BoundTzdbFixedColGpuBytesUpper(f_ovf, 2u, 8u, true, false, false) > (1ULL << 34),
+                   "Large multi-chunk fixed bound does not wrap on 32-bit math");
+    }
+
+    // 7c. EnsureStoreBaseColumnRefsWithUploader: hot/preexisting/intermediate pinning, user-pin
+    //     preservation, pin-failure fail-closed, silent-invalid-pin detection, post-load reverify.
+    {
+        TenzzaColumnStoreAPI api; std::memset(&api, 0, sizeof(api));
+        api.has_col = MockColdStoreHasCol;
+        api.set_table_pinned = MockColdStoreSetTablePinned;
+        api.pinned_bytes = MockColdStorePinnedBytes;
+        struct ScopedMock { explicit ScopedMock(MockColdStoreState *s) { g_mock_cold_store = s; } ~ScopedMock() { g_mock_cold_store = nullptr; } };
+
+        const uint64_t th = 0xCAFEBABE1234ULL, nrows = 50000ULL;
+        std::vector<TzdbGpuColSpec> specs;
+        specs.emplace_back(duckdb::StorageIndex(1), 1u, duckdb::LogicalType::BIGINT, TENZZA_DTYPE_I64, false);
+        specs.emplace_back(duckdb::StorageIndex(2), 2u, duckdb::LogicalType::BIGINT, TENZZA_DTYPE_I64, false);
+        specs.emplace_back(duckdb::StorageIndex(3), 3u, duckdb::LogicalType::BIGINT, TENZZA_DTYPE_I64, false);
+        specs.emplace_back(duckdb::StorageIndex(4), 4u, duckdb::LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR, true);
+        auto init_base = [&](MockColdStoreState &ms, std::unordered_map<uint32_t, DeviceColumn> &refs) {
+            ms.table_hash = th; ms.total_rows = nrows;
+            ms.cols[0u] = MockColdStoreCol(TENZZA_COL_FIXED_COMP, 4096ULL, false);
+            ms.cols[1u] = MockColdStoreCol(TENZZA_COL_FIXED_COMP, 4096ULL, true); // user-pinned
+            ms.cols[2u] = MockColdStoreCol(TENZZA_COL_FIXED_COMP, 4096ULL, false);
+            refs[0u] = MakeStoreRefColumn(duckdb::LogicalType::BIGINT, TENZZA_DTYPE_I64,
+                                          TENZZA_STORAGE_FIXED_COMP_REF, th, nrows, 0u, true, 0);
+        };
+
+        {
+            MockColdStoreState ms; std::unordered_map<uint32_t, DeviceColumn> refs;
+            init_base(ms, refs); ms.require_prev_cold_pinned = true;
+            ms.required_pinned_during_upload = {0u, 1u, 2u};
+            ScopedMock g(&ms);
+            const bool ok = EnsureStoreBaseColumnRefsWithUploader(0, &api, th, nrows, specs, MockColdColUploader, &ms, refs);
+            CHECK_TRUE(ok && ms.upload_calls == 2u && !ms.observed_missing_pin_during_upload &&
+                           refs.size() == 5u && !ms.cols[0u].pinned && ms.cols[1u].pinned &&
+                           !ms.cols[2u].pinned && !ms.cols[3u].pinned && !ms.cols[4u].pinned,
+                       "Cold uploads pin hot/preexisting/intermediate cols, unpin owned pins, preserve user pins");
+        }
+        {
+            MockColdStoreState ms; std::unordered_map<uint32_t, DeviceColumn> refs;
+            init_base(ms, refs); ms.fail_pin_col = 2;
+            ScopedMock g(&ms);
+            const bool ok = EnsureStoreBaseColumnRefsWithUploader(0, &api, th, nrows, specs, MockColdColUploader, &ms, refs);
+            CHECK_TRUE(!ok && ms.upload_calls == 0u && !ms.cols[0u].pinned && ms.cols[1u].pinned,
+                       "Pin failure (-2) fails closed with 0 cold uploads and preserves user pins");
+        }
+        {
+            MockColdStoreState ms; std::unordered_map<uint32_t, DeviceColumn> refs;
+            init_base(ms, refs); ms.vanish_on_pin_col = 0;
+            ScopedMock g(&ms);
+            const bool ok = EnsureStoreBaseColumnRefsWithUploader(0, &api, th, nrows, specs, MockColdColUploader, &ms, refs);
+            CHECK_TRUE(!ok && ms.upload_calls == 0u && refs.count(0u) == 0u && ms.cols[1u].pinned,
+                       "Silent invalid pin on vanished preexisting ref fails closed and purges stale ref");
+        }
+        {
+            MockColdStoreState ms; std::unordered_map<uint32_t, DeviceColumn> refs;
+            init_base(ms, refs); ms.evict_after_upload_trigger_col = 4; ms.evict_after_upload_victim_col = 0;
+            ScopedMock g(&ms);
+            const bool ok = EnsureStoreBaseColumnRefsWithUploader(0, &api, th, nrows, specs, MockColdColUploader, &ms, refs);
+            CHECK_TRUE(!ok && refs.count(0u) == 0u && refs.count(3u) == 0u && refs.count(4u) == 0u && ms.cols[1u].pinned,
+                       "Post-load reverification catches missing hot coverage and leaves no stale refs");
+        }
+    }
+
+    // 7d. AqeRuntimeDriver::AuthorizeScanSingleShotDecline & deferred RecordScanTrigger (Issue 2).
+    {
+        AqeScanModeInput cold_in;
+        cold_in.streaming_requested = true; cold_in.is_resident_store_source = true;
+        cold_in.is_tzdb_store_source = true; cold_in.has_cold_tzdb_columns = true;
+        cold_in.cold_upload_bytes_known = true; cold_in.cold_upload_bytes = 32ULL * MiB;
+        cold_in.cold_upload_fits_vram = true; cold_in.observed_rows = 4000000ULL;
+        cold_in.live_headroom_bytes = 512ULL * MiB;
+        cold_in.policy.allow_whole_compressed_store_cold_load = true;
+        cold_in.policy.allow_morsel_chunking = true;
+
+        AqeRuntimeDriver drv_dec(nullptr, nullptr, ExecutionTier::Tier2Spec);
+        const AqeScanModeDecision pre = AqeRuntimeDriver::SelectAqeScanMode(cold_in, nullptr, nullptr);
+        CHECK_TRUE(pre.mode == AqeScanMorselChoice::WholeCompressedColdLoad && pre.has_trigger &&
+                       drv_dec.RecordedTriggers().empty(),
+                   "Deferred SelectAqeScanMode produces pending trigger without emitting fake success");
+
+        AqeScanDeclineInput din;
+        din.attempted_mode = pre.mode; din.decline_reason = AqeScanDeclineReason::LiveStoreRejectedBeforeRows;
+        din.switched_from_streaming = true; din.observed_rows = cold_in.observed_rows;
+        din.live_headroom_bytes = 0ULL; din.fallback_morsel_rows = kAqeRowGroupRows * 4ULL;
+        din.policy.allow_morsel_chunking = true; din.detail = "ensure_base_col_refs_failed";
+        const AqeScanDeclineDecision ddec =
+            AqeRuntimeDriver::AuthorizeScanSingleShotDecline(din, nullptr, &drv_dec);
+        CHECK_TRUE(ddec.authorized_mode == AqeScanMorselChoice::StreamingRowGroup &&
+                       ddec.morsel_rows == kAqeRowGroupRows && ddec.has_trigger &&
+                       drv_dec.RecordedTriggers().size() == 1u &&
+                       drv_dec.RecordedTriggers()[0].trigger_kind == "LiveScanDecline" &&
+                       drv_dec.RecordedTriggers()[0].from_strategy == "WholeCompressedColdLoad" &&
+                       drv_dec.RecordedTriggers()[0].to_strategy == "StreamingRowGroup" &&
+                       drv_dec.RecordedTriggers()[0].reason.find("[OWNER:AQE_RUNTIME]") == 0u &&
+                       drv_dec.RecordedTriggers()[0].reason.find("ensure_base_col_refs_failed") != std::string::npos &&
+                       drv_dec.RecordedTriggers()[0].reason.find("new_mode=StreamingRowGroup") != std::string::npos,
+                   "Authorized live decline before rows emits single truthful trigger and caps 0-headroom morsel");
+
+        auto check_throws = [&](const AqeScanDeclineInput &bad, bool expect_vram,
+                                const char *owner_tag, const char *lbl) {
+            AqeRuntimeDriver drv_bad(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            bool caught = false; std::string msg;
+            try { (void)AqeRuntimeDriver::AuthorizeScanSingleShotDecline(bad, nullptr, &drv_bad); }
+            catch (const GpuVramBudgetExceeded &ex) { caught = expect_vram; msg = ex.what(); }
+            catch (const duckdb::InternalException &ex) { caught = !expect_vram; msg = ex.what(); }
+            CHECK_TRUE(caught && msg.find(owner_tag) != std::string::npos && drv_bad.RecordedTriggers().empty(), lbl);
+        };
+        { AqeScanDeclineInput b = din; b.decline_reason = AqeScanDeclineReason::StaticPlanViolation; check_throws(b, false, "[OWNER:PLANNER_LOWER]", "Static plan violation fails fast with [OWNER:PLANNER_LOWER] and 0 triggers"); }
+        { AqeScanDeclineInput b = din; b.scan_already_started = true; check_throws(b, false, "[OWNER:EXECUTOR_EXEC]", "Post-scan decline refuses second scan with [OWNER:EXECUTOR_EXEC]"); }
+        { AqeScanDeclineInput b = din; b.rows_already_emitted = true; check_throws(b, false, "[OWNER:EXECUTOR_EXEC]", "Post-row decline refuses second scan with [OWNER:EXECUTOR_EXEC]"); }
+        { AqeScanDeclineInput b = din; b.decline_reason = AqeScanDeclineReason::FailedAfterScanStarted; check_throws(b, false, "[OWNER:EXECUTOR_EXEC]", "FailedAfterScanStarted refuses second scan with [OWNER:EXECUTOR_EXEC]"); }
+        { AqeScanDeclineInput b = din; b.switched_from_streaming = false; check_throws(b, false, "[OWNER:AQE_RUNTIME]", "Unswitched single-shot decline fails fast with [OWNER:AQE_RUNTIME]"); }
+        { AqeScanDeclineInput b = din; b.policy.allow_morsel_chunking = false; check_throws(b, true, "[OWNER:AQE_RUNTIME]", "Live decline with allow_morsel_chunking=false throws GpuVramBudgetExceeded"); }
+
+        GpuProfileCollector prof(0);
+        AqeRuntimeDriver drv_ok(nullptr, &prof, ExecutionTier::Tier2Spec);
+        AqeRuntimeDriver::RecordScanTrigger(pre.trigger, &prof, &drv_ok);
+        const GpuProfileSnapshot snap = prof.Finalize();
+        CHECK_TRUE(drv_ok.RecordedTriggers().size() == 1u && snap.aqe_triggers.size() == 1u,
+                   "Deferred RecordScanTrigger commits single deduplicated trigger on success");
+    }
+
+    std::cout << "[PASS] Cold budget, upper-bound footprint, upload-pin & decline-auth unit tests" << std::endl;
 }
 
 void RunPrebuiltFdStripOverSubtreeTopNTest() {
@@ -1442,34 +2309,27 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
     };
 
     // 1. Safe ZoneMap 200K-row TOP_N -> AGGREGATE(GROUP BY k, k-1, k-2, k-3):
-    //    SubtreeMultiAggRecognize fires, yet PrebuiltFdStrippedAggPlan (unpruned + pruned) MUST
-    //    attach and promote agg_dispatch = FdStrippedAgg so single-key A7 Bloom Top-K runs.
+    //    Retired SubtreeMultiAgg and FdStrippedAgg must not attach or promote.
     {
         const std::string sql =
             "SELECT k, k - 1, k - 2, k - 3, COUNT(*) AS c FROM t_fd_topn "
             "GROUP BY k, k - 1, k - 2, k - 3 ORDER BY c DESC LIMIT 10";
         duckdb::shared_ptr<ExecNode> root;
-        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt safe 200K TopN FD-strip ok");
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt safe 200K TopN ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found AGGREGATE node");
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
-            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(agg->phys_plan.subtree_multi_agg_matched,
-                   "CL-X5b: SubtreeMultiAggRecognize fired on safe 200K TopN agg");
-        CHECK_TRUE(fd != nullptr, "CL-X5b: PrebuiltFdStrippedAggPlan attached on safe 200K TopN");
-        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr,
-                   "CL-X5b: unpruned FD-strip plan built on safe 200K TopN");
-        CHECK_TRUE(fd != nullptr && fd->pruned != nullptr,
-                   "CL-X5b: pruned FD-strip plan built on safe 200K TopN");
-        CHECK_TRUE(fd != nullptr && fd->pruned != nullptr &&
-                       fd->pruned->reduced_agg.groups.size() == 1u,
-                   "CL-X5b: pruned FD-strip reduced 4 keys to 1 base key");
-        CHECK_TRUE(agg->phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg,
-                   "CL-X5b: safe 200K TopN promotes agg_dispatch = FdStrippedAgg over SubtreeMultiAgg");
+        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
+                   "CL-X5b: retired SubtreeMultiAgg does not match on safe 200K TopN agg");
+        CHECK_TRUE(agg->phys_plan.prebuilt_fd_stripped_plan == nullptr &&
+                       agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg &&
+                       (agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg ||
+                        agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg),
+                   "CL-X5b: retired FdStrippedAgg does not attach; routes cleanly to FusedExprAgg/StandardAgg");
     }
 
     // 2. Overflow-capable INT32_MIN 200K-row TOP_N -> AGGREGATE(GROUP BY k, k - 1):
-    //    pruned FD-strip MUST be rejected (fd->pruned == nullptr) so INT32_MIN - 1 still throws.
+    //    must route cleanly without attaching retired FdStrippedAgg.
     {
         const std::string sql =
             "SELECT k, k - 1, COUNT(*) AS c FROM t_fd_ovf "
@@ -1478,36 +2338,35 @@ void RunPrebuiltFdStripOverSubtreeTopNTest() {
         CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt ovf 200K TopN ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found ovf AGGREGATE node");
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
-            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr && fd->pruned == nullptr &&
+        CHECK_TRUE(agg->phys_plan.prebuilt_fd_stripped_plan == nullptr &&
                        agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg,
-                   "CL-X5b: INT32_MIN under TopN keeps pruned=nullptr and refuses FdStrippedAgg");
+                   "CL-X5b: INT32_MIN under TopN refuses retired FdStrippedAgg");
     }
 
     // 3. Unpruned 200K-row AGGREGATE(GROUP BY k, k - 1):
-    //    unpruned FD-strip promotes FdStrippedAgg over SubtreeMultiAgg (post-agg reconstruction
-    //    still evaluates k - 1 on every group, preserving overflow exceptions).
+    //    routes cleanly without attaching retired SubtreeMultiAgg or FdStrippedAgg.
     {
         const std::string sql =
             "SELECT k, k - 1, COUNT(*) AS c FROM t_fd_topn GROUP BY k, k - 1";
         duckdb::shared_ptr<ExecNode> root;
-        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt unpruned 200K FD-strip ok");
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt unpruned 200K agg ok");
         const ExecNode *agg = find_agg(*root);
         CHECK_TRUE(agg != nullptr, "CL-X5b: found unpruned AGGREGATE node");
-        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
-            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
-        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr &&
-                       fd->unpruned->reduced_agg.groups.size() == 1u &&
-                       agg->phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg,
-                   "CL-X5b: unpruned 200K agg promotes FdStrippedAgg over SubtreeMultiAgg");
+        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.prebuilt_fd_stripped_plan == nullptr &&
+                       agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg &&
+                       (agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg ||
+                        agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg),
+                   "CL-X5b: unpruned 200K agg routes cleanly without retired FdStrippedAgg");
     }
 
-    std::cout << "[PASS] CL-X5b PrebuiltFdStrippedAgg over SubtreeMultiAgg & pruned overflow safety"
+    std::cout << "[PASS] CL-X5b Retired FdStrippedAgg & SubtreeMultiAgg clean routing"
               << std::endl;
 }
 
 } // namespace
+
+#include "scalar_dictionary_plan_test.hpp"
 
 int main() {
     if (!duckdb::tenzza::GetPrimitivesApi().HasCorePrimitives() ||
@@ -1551,7 +2410,9 @@ int main() {
     }
 
     RunZt09OwnerTagAqeAndExprPlanUnitTests();
+    RunColdBudgetPinAndDeclineUnitTests();
     RunPrebuiltFdStripOverSubtreeTopNTest();
+    RunScalarDictPlanOnceAndContractTests();
     RunWindowSetOpSingleAndForcedSuite();
     RunTpch22Suite();
     VerifyEngineProcessMaps();

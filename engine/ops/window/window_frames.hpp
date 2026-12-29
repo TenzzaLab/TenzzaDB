@@ -513,7 +513,7 @@ int32_t EvalFrames(const TenzzaTableDesc *input, const TenzzaWindowSpec *specs,
     // Size the fallback even if the batch is too wide or a value type
     // cannot use the partition hash kernel.
     if (specs[0].num_partition_keys && !specs[0].num_order_keys && input->row_count >= 4096ULL)
-        order.hash_fallback_budget = ComputeWinEffectiveFreeVram(device_id);
+        order.hash_fallback_budget = ComputeWinEffectiveFreeVram(device_id, input->row_count);
     if (specs[0].num_order_keys == 0u && count <= kWinHashMaxBatch) {
         WinDeviceCol val_cols[kWinHashMaxBatch]{};
         for (uint32_t i = 0u; i < count; ++i) val_cols[i] = plans[i].val_col;

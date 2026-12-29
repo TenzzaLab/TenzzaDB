@@ -1260,7 +1260,9 @@ bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba) {
     if (!ba.IsDistinct() || IsHllExtAggregate(ba)) return false;
     if (OrderedFloatOp(ba)) return true;
     const std::string l = CanonicalFuncName(ba);
-    if (l == "count" && ba.children.size() >= 2u) return true;
+    if (l == "count" && (ba.children.size() >= 2u ||
+                         (ba.children.size() == 1u && ba.children[0] &&
+                          ba.children[0]->return_type.IsNested()))) return true;
     if ((l == "min" || l == "max") && ba.children.size() == 2u && ba.return_type.id() == LogicalTypeId::LIST) return true;
     if (l == "avg" && (ba.return_type.id() == LogicalTypeId::INTERVAL || ba.return_type.id() == LogicalTypeId::TIME_TZ)) return true;
     return l == "var_samp" || l == "variance" || l == "var_pop" || l == "stddev_samp" || l == "stddev" ||
@@ -1345,7 +1347,9 @@ ExecNode RewriteNormalizedDistinctAggNode(const ExecNode &node) {
 void ClassifyCustomDistinctAggLayout(const BoundAggregateExpression &ba, bool &is_multi_cnt_out,
                                      bool &allow_null0_out, size_t &nval_out, bool &has_ord_out) {
     const std::string l = CanonicalFuncName(ba);
-    is_multi_cnt_out = (l == "count" && ba.children.size() >= 2u);
+    is_multi_cnt_out = (l == "count" && (ba.children.size() >= 2u ||
+                                         (ba.children.size() == 1u && ba.children[0] &&
+                                          ba.children[0]->return_type.IsNested())));
     const bool is_two_arg = (l == "corr" || l == "covar_pop" || l == "covar_samp" || IsArgMinMaxAggName(l) || IsRegrAggName(l));
     allow_null0_out = (l == "arg_min_null" || l == "arg_max_null");
     nval_out = is_multi_cnt_out ? ba.children.size() : (is_two_arg ? 2u : 1u);

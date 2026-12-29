@@ -6,6 +6,7 @@
 #include "ops/window/window_bounded_common.hpp"
 #include "common/semantics/exact_avg.hpp"
 #include "runtime/memory_arbitrator.hpp"
+#include "runtime/primitives_internal.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "tenzza_expr_api.h"
 
@@ -61,7 +62,28 @@ inline bool HipFail(hipError_t err) {
     return true;
 }
 
-inline uint64_t ComputeWinEffectiveFreeVram(int32_t device_id) {
+inline uint64_t ComputeWinEffectiveFreeVram(
+    int32_t device_id, uint64_t row_count = std::numeric_limits<uint64_t>::max()) {
+    if (row_count <= 65536ULL) {
+        TenzzaMemoryArbitratorStats mst{};
+        if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK &&
+            mst.effective_budget_bytes > 0ULL) {
+            uint64_t used_b = mst.store_live_bytes;
+            used_b = (mst.query_live_bytes > std::numeric_limits<uint64_t>::max() - used_b)
+                         ? std::numeric_limits<uint64_t>::max()
+                         : (used_b + mst.query_live_bytes);
+            used_b = (mst.scratch_live_bytes > std::numeric_limits<uint64_t>::max() - used_b)
+                         ? std::numeric_limits<uint64_t>::max()
+                         : (used_b + mst.scratch_live_bytes);
+            const uint64_t arb_rem =
+                (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+            const uint64_t reserve =
+                tenzza::runtime::hw::GetGpuDeviceProfile(device_id).ScratchReserveBytes();
+            if (arb_rem >= reserve + (64ULL << 20)) {
+                return arb_rem;
+            }
+        }
+    }
     return tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
 }
 
@@ -80,10 +102,9 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need) {
 }
 
 inline int32_t ValidateDevice(int32_t device_id) {
-    int count = 0;
-    if (HipFail(hipGetDeviceCount(&count)) || count <= 0) return TENZZA_WIN_ERR_INVALID_ARG;
-    if (device_id < 0 || device_id >= count) return TENZZA_WIN_ERR_INVALID_ARG;
-    return HipFail(hipSetDevice(device_id)) ? TENZZA_WIN_ERR_INVALID_ARG : TENZZA_WIN_OK;
+    return (tenzza::runtime::prim_core::ValidateDeviceFast(device_id, true) == TENZZA_PRIM_OK)
+               ? TENZZA_WIN_OK
+               : TENZZA_WIN_ERR_INVALID_ARG;
 }
 
 using tenzza::runtime::DefaultStreamFence;

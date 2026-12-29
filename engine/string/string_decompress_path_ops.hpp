@@ -426,6 +426,7 @@ __global__ void DictStripAccentsWriteKernel(DictPushdownDev dp,
 // ---------------------------------------------------------------------------
 
 namespace time_parse = tenzza::common::text::temporal;
+constexpr uint32_t kStrpFlagConvErr = 32u; // Maps to dst_out->has_nulls = 7u (ConversionException)
 
 struct StrptimeDictOp {
     time_parse::StrpProg prog;
@@ -446,7 +447,7 @@ struct StrptimeDictOp {
                 }
                 if (!got || !((b >= '0' && b <= '9') || b == '-' || b == 'i' || b == 'I' ||
                               b == 'e' || b == 'E')) {
-                    if (prog.try_mode == 0u) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
+                    if (prog.try_mode == 0u && prog.multi_mode == 0u) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
                     return false;
                 }
             }
@@ -458,8 +459,10 @@ struct StrptimeDictOp {
             err_m |= kDictEntryStateOvf;
             return false;
         }
-        if (time_parse::ParseStrptimeRow(prog, ptr, slen, out_v)) return true;
-        if (prog.try_mode == 0u) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
+        const auto act = time_parse::EvalStrptimeRowAction(prog, ptr, slen, out_v);
+        if (act == time_parse::kStrpActionValid) return true;
+        if (act == time_parse::kStrpActionConvError) err_m |= static_cast<uint8_t>(kStrpFlagConvErr);
+        else if (act == time_parse::kStrpActionInvalidInput) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
         return false;
     }
 };
@@ -495,13 +498,15 @@ __global__ void StrptimeKernel(ExtStrInputDev src, time_parse::StrpProg prog,
                                              SrcFsst ? kDynFsstStackBuf : 0u, ptr, slen)) {
                     l_err |= kExtFlagUnsup;
                     l_null = 1u;
-                } else if (time_parse::ParseStrptimeRow(prog, ptr, slen, ts_v)) {
-                    vf = 1u;
-                } else if (prog.try_mode != 0u) {
-                    l_null = 1u;
                 } else {
-                    l_err |= kDynFlagRangeErr;
-                    l_null = 1u;
+                    const auto act = time_parse::EvalStrptimeRowAction(prog, ptr, slen, ts_v);
+                    if (act == time_parse::kStrpActionValid) {
+                        vf = 1u;
+                    } else {
+                        l_null = 1u;
+                        if (act == time_parse::kStrpActionConvError) l_err |= kStrpFlagConvErr;
+                        else if (act == time_parse::kStrpActionInvalidInput) l_err |= kDynFlagRangeErr;
+                    }
                 }
             }
             dst_i64[row] = ts_v;
@@ -630,6 +635,10 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
             src, vnative, vdict, d_fb, nrows, StrptimeDictOp{prog}, dict_err, dst_out, device_id);
         if (drc_dict != kDictPushdownFallback) {
             if (drc_dict != TENZZA_STRING_OK) return drc_dict;
+            if ((dict_err & kStrpFlagConvErr) != 0u) {
+                dst_out->has_nulls = 7u;
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
             if ((dict_err & kDynFlagRangeErr) != 0u) {
                 dst_out->has_nulls = 3u;
                 return TENZZA_STRING_ERR_INVALID_ARG;
@@ -673,6 +682,10 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         guard.dirty = false;
+        if ((hm->flags[1] & kStrpFlagConvErr) != 0u) {
+            dst_out->has_nulls = 7u;
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         if ((hm->flags[1] & kDynFlagRangeErr) != 0u) {
             dst_out->has_nulls = 3u;
             return TENZZA_STRING_ERR_INVALID_ARG;

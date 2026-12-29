@@ -1337,7 +1337,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT k_recur, s_recur, COUNT(*) FROM synth_unord GROUP BY k_recur, s_recur LIMIT 10",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_agg_unordered_limit",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_ks) == 10
@@ -1354,7 +1354,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT k_recur, COUNT(*) FROM synth_unord GROUP BY k_recur LIMIT 20",
                 ordered=False,
                 expect_tier="fused",
-                expect_family=("grouped_agg_unordered_limit", "grouped_aggregate_scan"),
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             null_k_map = {r[0]: r[1] for r in rows_null_k}
@@ -1369,7 +1369,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT k_recur, s_recur, COUNT(*) FROM synth_unord GROUP BY k_recur, s_recur LIMIT 10 OFFSET 3",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_agg_unordered_limit",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_off) == 10
@@ -1384,7 +1384,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT s_recur, COUNT(*) FROM synth_unord GROUP BY s_recur LIMIT 10",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_agg_unordered_limit",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_str) == 10
@@ -1400,7 +1400,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "GROUP BY k_sparse_recur, s_recur LIMIT 8",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_agg_unordered_limit",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_sp) == 8

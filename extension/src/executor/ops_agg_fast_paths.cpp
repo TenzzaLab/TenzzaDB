@@ -9,7 +9,6 @@
 #include "abi/string_expr_loader.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "storage/duckdb_storage_stats.hpp"
-#include "executor/expr_eval_ext.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "storage/row_group_pruner.hpp"
 #include "storage/tzdb_store.hpp"
@@ -266,8 +265,7 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
             ResolveStoreColSpec(src, scan_node->column_ids[tf_kv.first], col_spec) &&
             !col_spec.is_row_id && col_spec.dtype == TENZZA_DTYPE_VARCHAR) {
             const ExpressionFilter &ef = tf_kv.second->Cast<ExpressionFilter>();
-            if (ef.expr && !IsZeroIntermediateFusedVarcharExpr(*ef.expr) &&
-                ExprHasComputedVarcharTransform(*ef.expr, false)) {
+            if (ef.expr && ExprHasComputedVarcharTransform(*ef.expr, false)) {
                 std::unordered_map<uint32_t, DeviceColumn> d_refs;
                 std::vector<StoreColSpec> one_spec(1u, col_spec);
                 if (EnsureStoreBaseColumnRefs(state, src, one_spec, d_refs)) {
@@ -301,9 +299,18 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
 
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
-                             uint64_t input_row_count, uint64_t opt_card_hint) {
+                             uint64_t input_row_count, uint64_t opt_card_hint,
+                             uint64_t *exact_upper_bound_out) {
     return ast_analysis::EstimateKeyExprsNdvAst(state.exec_ctx.client, child_node, key_exprs,
-                                                input_row_count, opt_card_hint);
+                                                input_row_count, opt_card_hint,
+                                                exact_upper_bound_out);
+}
+
+uint64_t EstimateKeyExprsExactDomainUpperBound(ExecRuntimeState &state, const ExecNode *child_node,
+                                               const std::vector<const Expression *> &key_exprs,
+                                               uint64_t input_row_count) {
+    return ast_analysis::EstimateKeyExprsExactDomainUpperBoundAst(
+        state.exec_ctx.client, child_node, key_exprs, input_row_count);
 }
 
 } // namespace ops_detail

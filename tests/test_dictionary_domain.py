@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: LicenseRef-MITNAR-1.0
 """Scalar aggregates over repeated strings retain row multiplicities and SQL masks."""
 import os
+from pathlib import Path
+import re
 
 import duckdb
 import pytest
 import tenzza
 from tenzza._probe import detect_gpu_device
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _queries():
@@ -81,11 +85,213 @@ def test_scalar_dictionary_weights(tmp_path, monkeypatch, disabled):
             assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
             if status["physical_variant"] == "agg.a3_compressed_preagg":
                 hits.add(sql)
-        if disabled:
-            assert not hits
-        else:
-            assert queries[0] in hits and queries[-1] in hits
-            assert queries[-2] not in hits
+        assert not hits
         assert int(tenzza.storage_stats(gpu).get("eviction_count", 0)) == before
         with pytest.raises(duckdb.ConversionException):
             gpu.execute(bad).fetchall()
+
+
+def _materialize_tzdb_table(tmp_path, device, name, select_sql):
+    src = str(tmp_path / f"{name}_src.db")
+    shell = tmp_path / f"{name}.db"
+    with duckdb.connect(src, config={"threads": 1}) as cpu:
+        cpu.execute(f"CREATE TABLE {name} AS {select_sql}")
+        cpu.execute("CHECKPOINT")
+    with duckdb.connect(str(shell), config={"threads": 1}) as db:
+        db.execute(f"CREATE TABLE {name}(v VARCHAR)")
+        db.execute("CHECKPOINT")
+    with tenzza.connect(src, mode="auto", device=device, cpu_threads=1) as writer:
+        writer.execute(f"COPY {name} TO '{shell.with_suffix('.tzdb')}' (FORMAT tenzza, RG_SIZE 16384)")
+    return src, shell
+
+
+def test_scalar_dictionary_unfit_capabilities_and_edge_semantics(tmp_path, monkeypatch):
+    device = os.getenv("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("GPU required")
+
+    # 1. Below 100k row floor (50k rows, dict-encoded) -> ordinary plan from the start.
+    small_src, small_shell = _materialize_tzdb_table(
+        tmp_path,
+        device,
+        "small_labels",
+        "SELECT CASE WHEN i%13=0 THEN NULL ELSE 's_' || CAST(i%29 AS VARCHAR) END AS v "
+        "FROM range(50000) t(i)",
+    )
+    # 2. Mixed dict + raw row groups (>=100k rows: RGs 0..3 dict, RGs 4..6 raw >85% unique).
+    mixed_src, mixed_shell = _materialize_tzdb_table(
+        tmp_path,
+        device,
+        "mixed_labels",
+        "SELECT CASE WHEN i < 65536 THEN 'd_' || CAST(i%19 AS VARCHAR) "
+        "ELSE 'uniq_' || CAST(i AS VARCHAR) END AS v "
+        "FROM range(114688) t(i)",
+    )
+    # 3. All-dict table at exact rows/4 + NULL slot boundary (131072 rows => rows/4 = 32768;
+    #    8 RGs * 4096 non-null entries + 1 NULL slot = 32769 > 32768).
+    cap_src, cap_shell = _materialize_tzdb_table(
+        tmp_path,
+        device,
+        "cap_labels",
+        "SELECT CASE WHEN (i % 16384) = 0 THEN NULL "
+        "ELSE 'b_' || CAST(i % 4096 AS VARCHAR) END AS v "
+        "FROM range(131072) t(i)",
+    )
+    # 4. Eligible >=100k dict table for scan-filter, forced-variant, empty-filter, and large-expr checks.
+    elig_src, elig_shell = _materialize_tzdb_table(
+        tmp_path,
+        device,
+        "elig_labels",
+        "SELECT CASE WHEN i%17=0 THEN NULL WHEN i%11=0 THEN '' "
+        "WHEN i%3=0 THEN 'AX.' || CAST(i%41 AS VARCHAR) "
+        "ELSE 'ax.' || CAST(i%41 AS VARCHAR) END AS v "
+        "FROM range(131072) t(i)",
+    )
+
+    probe_sql = (
+        "SELECT count(DISTINCT lower(v)), sum(length(trim(v))), "
+        "count(*) FILTER (WHERE contains(lower(v), '1')) FROM {tbl}"
+    )
+
+    for tbl, src, shell in (
+        ("small_labels", small_src, small_shell),
+        ("mixed_labels", mixed_src, mixed_shell),
+        ("cap_labels", cap_src, cap_shell),
+    ):
+        sql = probe_sql.format(tbl=tbl)
+        with duckdb.connect(src, config={"threads": 1}) as cpu:
+            expected = cpu.execute(sql).fetchall()
+        with tenzza.connect(
+            str(shell), device=device, mode="gpu", require_native=True, read_only=True, cpu_threads=2
+        ) as gpu:
+            gpu.execute("SET tenzza_disable_specializations=0")
+            before = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+            assert gpu.execute(sql).fetchall() == expected, tbl
+            status = tenzza.status(gpu)
+            assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
+            assert status["physical_variant"] != "agg.a3_compressed_preagg", (tbl, status)
+            assert int(tenzza.storage_stats(gpu).get("eviction_count", 0)) == before
+
+    # Plain non-TZDB DuckDB table (no companion .tzdb) -> ordinary plan, exact parity.
+    plain_sql = probe_sql.format(tbl="elig_labels")
+    with duckdb.connect(elig_src, config={"threads": 1}) as cpu:
+        plain_expected = cpu.execute(plain_sql).fetchall()
+    with tenzza.connect(
+        elig_src, device=device, mode="gpu", require_native=True, read_only=True, cpu_threads=2
+    ) as gpu:
+        gpu.execute("SET tenzza_disable_specializations=0")
+        assert gpu.execute(plain_sql).fetchall() == plain_expected
+        status = tenzza.status(gpu)
+        assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
+        assert status["physical_variant"] != "agg.a3_compressed_preagg"
+
+    # Scan-level filter, empty result, forced variant, and large expression over eligible TZDB.
+    filtered_sql = "SELECT count(DISTINCT lower(v)), sum(length(v)) FROM elig_labels WHERE v IS NOT NULL"
+    empty_sql = (
+        "SELECT count(*), count(v), sum(length(v)), min(v), max(v) "
+        "FROM elig_labels WHERE length(v) < 0"
+    )
+    large_expr_sql = (
+        "SELECT count(DISTINCT lower(replace(trim(v), '.', '_'))), "
+        "sum(length(reverse(upper(split_part(v, '.', 1)))) + length(substr(v, 1, 3))), "
+        "count(*) FILTER (WHERE regexp_matches(v, '[0-9]+') AND NOT starts_with(v, 'absent')), "
+        "count(lower(v)) FILTER (WHERE starts_with(v, 'absent')), "
+        "min(coalesce(lower(v), 'zzz')), max(upper(v)) "
+        "FROM elig_labels"
+    )
+    eligible_large_expr_sql = (
+        "SELECT count(DISTINCT lower(replace(trim(v), '.', '_'))), "
+        "sum(length(reverse(upper(split_part(v, '.', 1))))), "
+        "sum(length(substr(v, 1, 3))), "
+        "count(*) FILTER (WHERE regexp_matches(v, '[0-9]+')), "
+        "count(*) FILTER (WHERE NOT starts_with(v, 'absent')), "
+        "count(lower(v)) FILTER (WHERE starts_with(v, 'absent')), "
+        "min(coalesce(lower(v), 'zzz')), max(upper(v)) "
+        "FROM elig_labels"
+    )
+    with duckdb.connect(elig_src, config={"threads": 1}) as cpu:
+        exp_filtered = cpu.execute(filtered_sql).fetchall()
+        exp_empty = cpu.execute(empty_sql).fetchall()
+        exp_large = cpu.execute(large_expr_sql).fetchall()
+        exp_eligible_large = cpu.execute(eligible_large_expr_sql).fetchall()
+        assert exp_empty == [(0, 0, None, None, None)]
+
+    with tenzza.connect(
+        str(elig_shell), device=device, mode="gpu", require_native=True, read_only=True, cpu_threads=2
+    ) as gpu:
+        gpu.execute("SET tenzza_disable_specializations=0")
+        before = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+
+        # Filtered scan and empty result take ordinary plans.
+        assert gpu.execute(filtered_sql).fetchall() == exp_filtered
+        st = tenzza.status(gpu)
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert st["physical_variant"] != "agg.a3_compressed_preagg"
+
+        assert gpu.execute(empty_sql).fetchall() == exp_empty
+        st = tenzza.status(gpu)
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert st["physical_variant"] != "agg.a3_compressed_preagg"
+
+        # Strict integer addition and compound AND(regex CanThrow) conservatively take ordinary route.
+        assert gpu.execute(large_expr_sql).fetchall() == exp_large
+        st = tenzza.status(gpu)
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert st["physical_variant"] != "agg.a3_compressed_preagg"
+
+        # Equally substantial scalar expression executes natively without retired A3.
+        assert gpu.execute(eligible_large_expr_sql).fetchall() == exp_eligible_large
+        st = tenzza.status(gpu)
+        assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+        assert st["physical_variant"] != "agg.a3_compressed_preagg"
+
+        # Valid forced non-A3 variant overrides stamped A3 cleanly via TENZZA_FORCE_VARIANT.
+        try:
+            monkeypatch.setenv("TENZZA_FORCE_VARIANT", "str.unicode_case_2pass")
+            assert gpu.execute(eligible_large_expr_sql).fetchall() == exp_eligible_large
+            st = tenzza.status(gpu)
+            assert st["selected_engine"] == "tenzza" and not st["cpu_fallback_executions"]
+            assert st["physical_variant"] == "str.unicode_case_2pass"
+
+            # Pure scalar forcing of grouped-only a3 or unregistered u4 fails closed before planner.
+            for inelig_var in ("agg.u4_ungrouped", "agg.a3_compressed_preagg"):
+                monkeypatch.setenv("TENZZA_FORCE_VARIANT", inelig_var)
+                with pytest.raises(duckdb.NotImplementedException, match="INELIGIBLE_FORCED_VARIANT"):
+                    gpu.execute(eligible_large_expr_sql).fetchall()
+        finally:
+            monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+
+        assert int(tenzza.storage_stats(gpu).get("eviction_count", 0)) == before
+
+
+def test_scalar_dictionary_no_retry_or_reprobe_invariant():
+    """Pure-CPU proof that retired LocalDictPreAgg executor hooks are removed and fail closed."""
+    assert not (REPO_ROOT / "extension" / "src" / "executor" / "ops_agg_local_dict.cpp").exists()
+    agg_sink = (REPO_ROOT / "extension" / "src" / "executor" / "operators" / "agg_sink.cpp").read_text(
+        encoding="utf-8"
+    )
+    selectors = (
+        REPO_ROOT
+        / "extension"
+        / "src"
+        / "optimizer"
+        / "physical"
+        / "cost_selectors"
+        / "agg_and_fusion_selectors.cpp"
+    ).read_text(encoding="utf-8")
+
+    for retired in (
+        "kTriedScalarDict",
+        "ExecuteStampedScalarDictDirect",
+        "ExecuteLocalDictOrFallback",
+        "AnalyzeLocalDictPreAggPlan",
+    ):
+        assert retired not in agg_sink
+
+    resolve_match = re.search(
+        r"AggDispatchKind ResolveAggDispatch\([^)]*\)\s*\{.*?\n\}", agg_sink, re.DOTALL
+    )
+    assert resolve_match is not None
+    assert "LocalDictPreAgg" not in resolve_match.group(0)
+    assert "INELIGIBLE_FORCED_VARIANT" in agg_sink
+    assert "IsRetiredAggOrShortKeyForcedVariant" in selectors

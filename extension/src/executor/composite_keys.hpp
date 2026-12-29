@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Overflow-safe two-field composite key packing changes: MITNAR-1.0, TenzzaLab 2026.
 // Exact, order-preserving tuple codes for operators wider than one native
 // key descriptor. No relation between codes from *different* calls is implied.
 #pragma once
@@ -41,6 +42,10 @@ inline DeviceColumn MakeTemporalComparisonKey(ExecRuntimeState &state, const Dev
     const bool interval = (kind == LogicalTypeId::INTERVAL);
     const LogicalType out_type = interval ? LogicalType::INTERVAL : LogicalType::UBIGINT;
     const uint8_t dtype = interval ? static_cast<uint8_t>(TENZZA_DTYPE_I128) : static_cast<uint8_t>(TENZZA_DTYPE_U64);
+    if (col.row_count == 0ULL) {
+        return AllocateDeviceColumn(out_type, static_cast<TenzzaDType>(dtype), 0ULL, 0ULL,
+                                    col.has_nulls, state.device_id);
+    }
     uint64_t key = 0ULL;
     if (!PlanTemporalKey(interval ? "normalized_interval" : "timetz_byte_comparable", kind, out_type.id(), key))
         throw NotImplementedException("Missing temporal comparison key conversion");
@@ -125,51 +130,110 @@ inline void CompactWideSortKeys(ExecRuntimeState &state, DeviceTable &keys, std:
     keys.columns = std::move(projected); specs = std::move(reduced);
 }
 
+inline uint8_t GetTwoFieldPackBitsForColumn(const DeviceColumn &col) {
+    switch (col.logical_type.id()) {
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::USMALLINT:
+        return (col.dtype == TENZZA_DTYPE_BOOL || col.dtype == TENZZA_DTYPE_I8 ||
+                col.dtype == TENZZA_DTYPE_U8 || col.dtype == TENZZA_DTYPE_I16 ||
+                col.dtype == TENZZA_DTYPE_U16) ? 16u : 0u;
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::DATE:
+        return (col.dtype == TENZZA_DTYPE_I32 || col.dtype == TENZZA_DTYPE_U32) ? 32u : 0u;
+    default:
+        return 0u;
+    }
+}
+
+// Deterministic, overflow-safe, null-bit-preserving 2-field composite key encoder.
+// Precondition (verified statically by planner): bits0, bits1 in {16, 32} and
+// (bits0 + 1) + (bits1 + 1) <= 64, i.e. (16, 16), (32, 16), or (16, 32).
+// Masks in I64 before casting to U64 so negative I8/I16/I32/DATE values never overflow.
+inline DeviceColumn PackTwoFieldCompositeKeyToU64OnGpu(ExecRuntimeState &state,
+                                                       const DeviceColumn &c0,
+                                                       const DeviceColumn &c1,
+                                                       uint8_t bits0, uint8_t bits1) {
+    if (c0.row_count != c1.row_count) {
+        throw InternalException("[OWNER:PLANNER_LOWER] PackedTwoFieldSinglePass field row count mismatch");
+    }
+    if ((bits0 != 16u && bits0 != 32u) || (bits1 != 16u && bits1 != 32u) ||
+        static_cast<uint32_t>(bits0) + 1u + static_cast<uint32_t>(bits1) + 1u > 64u) {
+        throw InternalException("[OWNER:PLANNER_LOWER] PackedTwoFieldSinglePass invalid bit layout (%u, %u)",
+                                static_cast<unsigned>(bits0), static_cast<unsigned>(bits1));
+    }
+    const uint8_t actual0 = GetTwoFieldPackBitsForColumn(c0);
+    const uint8_t actual1 = GetTwoFieldPackBitsForColumn(c1);
+    if (actual0 == 0u || actual1 == 0u || actual0 > bits0 || actual1 > bits1) {
+        throw InternalException("[OWNER:PLANNER_LOWER] PackedTwoFieldSinglePass field type mismatch");
+    }
+    if (c0.row_count == 0ULL) {
+        return AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, 0ULL, 0ULL, false, state.device_id);
+    }
+    gpu_micro::GpuProg p;
+    const uint8_t r0 = p.In(c0);
+    const uint8_t r1 = p.In(c1);
+    const uint8_t zero = p.U64(0ULL);
+    const uint8_t sh = p.U64(static_cast<uint64_t>(bits1) + 1ULL);
+    const uint8_t m_i64 = p.I64((bits0 == 16u) ? 0xFFFFLL : 0xFFFFFFFFLL);
+    const uint8_t vb_u64 = p.U64((bits0 == 16u) ? 0x10000ULL : 0x100000000ULL);
+    const uint8_t tmp_i64 = p.Cast(r0, TENZZA_DTYPE_I64);
+    p.Bin(TENZZA_EOP_BIT_AND, tmp_i64, m_i64, TENZZA_DTYPE_I64, 0u, 0u, tmp_i64);
+    const uint8_t e0 = p.Cast(tmp_i64, TENZZA_DTYPE_U64);
+    p.Bin(TENZZA_EOP_BIT_OR, e0, vb_u64, TENZZA_DTYPE_U64, 0u, 0u, e0);
+    const uint8_t nn = p.Un(TENZZA_EOP_IS_NOT_NULL, r0, TENZZA_DTYPE_BOOL);
+    p.Sel(nn, e0, zero, TENZZA_DTYPE_U64, e0);
+    p.Bin(TENZZA_EOP_BIT_SHL, e0, sh, TENZZA_DTYPE_U64, 0u, 0u, e0);
+    if (bits1 != bits0) {
+        p.I64((bits1 == 16u) ? 0xFFFFLL : 0xFFFFFFFFLL, m_i64);
+        p.U64((bits1 == 16u) ? 0x10000ULL : 0x100000000ULL, vb_u64);
+    }
+    p.Cast(r1, TENZZA_DTYPE_I64, 0u, 0ULL, tmp_i64);
+    p.Bin(TENZZA_EOP_BIT_AND, tmp_i64, m_i64, TENZZA_DTYPE_I64, 0u, 0u, tmp_i64);
+    const uint8_t e1 = p.Cast(tmp_i64, TENZZA_DTYPE_U64);
+    p.Bin(TENZZA_EOP_BIT_OR, e1, vb_u64, TENZZA_DTYPE_U64, 0u, 0u, e1);
+    p.Un(TENZZA_EOP_IS_NOT_NULL, r1, TENZZA_DTYPE_BOOL, 0LL, 0u, nn);
+    p.Sel(nn, e1, zero, TENZZA_DTYPE_U64, e1);
+    p.Bin(TENZZA_EOP_BIT_OR, e0, e1, TENZZA_DTYPE_U64, 0u, 0u, e0);
+    DeviceColumn packed = p.Run(state, e0, TENZZA_DTYPE_U64, LogicalType::UBIGINT, true);
+    packed.has_nulls = false;
+    packed.valid_bits.Reset();
+    return packed;
+}
+
 inline bool PackTwoFieldStructToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &c0,
                                          const DeviceColumn &c1, DeviceColumn &packed_out) {
-    auto is_pack_u32 = [](const DeviceColumn &col, bool &le16) -> bool {
-        le16 = false;
-        const LogicalTypeId lid = col.logical_type.id();
-        if (lid == LogicalTypeId::DECIMAL || lid == LogicalTypeId::FLOAT || lid == LogicalTypeId::DOUBLE ||
-            lid == LogicalTypeId::VARCHAR || lid == LogicalTypeId::INTERVAL || lid == LogicalTypeId::TIME_TZ) return false;
-        switch (col.dtype) {
-        case TENZZA_DTYPE_BOOL: case TENZZA_DTYPE_I8: case TENZZA_DTYPE_U8:
-        case TENZZA_DTYPE_I16: case TENZZA_DTYPE_U16: le16 = true; return true;
-        case TENZZA_DTYPE_I32: case TENZZA_DTYPE_U32: return true;
-        default: return false;
-        }
-    };
-    bool le16_0 = false, le16_1 = false;
-    if (!is_pack_u32(c0, le16_0) || !is_pack_u32(c1, le16_1) || c0.row_count != c1.row_count) return false;
-    const bool both_nn = !c0.has_nulls && !c1.has_nulls;
-    if (!both_nn && !(le16_0 && le16_1)) return false;
+    const uint8_t bits0 = GetTwoFieldPackBitsForColumn(c0);
+    const uint8_t bits1 = GetTwoFieldPackBitsForColumn(c1);
+    if (bits0 == 0u || bits1 == 0u || c0.row_count != c1.row_count) return false;
+    if (static_cast<uint32_t>(bits0) + 1u + static_cast<uint32_t>(bits1) + 1u <= 64u) {
+        packed_out = PackTwoFieldCompositeKeyToU64OnGpu(state, c0, c1, bits0, bits1);
+        return true;
+    }
+    if (c0.has_nulls || c1.has_nulls) return false;
     if (c0.row_count == 0ULL) {
         packed_out = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, 0ULL, 0ULL, false, state.device_id);
         return true;
     }
     gpu_micro::GpuProg p;
-    const uint8_t r0 = p.In(c0), r1 = p.In(c1), u0 = p.Cast(r0, TENZZA_DTYPE_U64), u1 = p.Cast(r1, TENZZA_DTYPE_U64);
+    const uint8_t r0 = p.In(c0);
+    const uint8_t r1 = p.In(c1);
+    const uint8_t m32 = p.I64(0xFFFFFFFFLL);
     const uint8_t sh = p.U64(32ULL);
-    uint8_t out_r = 0u;
-    if (both_nn) {
-        const uint8_t m32 = p.U64(0xFFFFFFFFULL);
-        p.Bin(TENZZA_EOP_BIT_AND, u0, m32, TENZZA_DTYPE_U64, 0u, 0u, u0);
-        p.Bin(TENZZA_EOP_BIT_AND, u1, m32, TENZZA_DTYPE_U64, 0u, 0u, u1);
-        p.Bin(TENZZA_EOP_BIT_SHL, u0, sh, TENZZA_DTYPE_U64, 0u, 0u, u0);
-        out_r = p.Bin(TENZZA_EOP_BIT_OR, u0, u1, TENZZA_DTYPE_U64);
-    } else {
-        const uint8_t m16 = p.U64(0xFFFFULL), vbit = p.U64(0x10000ULL), zero = p.U64(0ULL);
-        auto enc = [&](uint8_t raw, uint8_t u) -> uint8_t {
-            const uint8_t nn = p.Un(TENZZA_EOP_IS_NOT_NULL, raw, TENZZA_DTYPE_BOOL);
-            p.Bin(TENZZA_EOP_BIT_AND, u, m16, TENZZA_DTYPE_U64, 0u, 0u, u);
-            p.Bin(TENZZA_EOP_BIT_OR, u, vbit, TENZZA_DTYPE_U64, 0u, 0u, u);
-            return p.Sel(nn, u, zero, TENZZA_DTYPE_U64);
-        };
-        const uint8_t e0 = enc(r0, u0), e1 = enc(r1, u1);
-        p.Bin(TENZZA_EOP_BIT_SHL, e0, sh, TENZZA_DTYPE_U64, 0u, 0u, e0);
-        out_r = p.Bin(TENZZA_EOP_BIT_OR, e0, e1, TENZZA_DTYPE_U64);
-    }
-    packed_out = p.Run(state, out_r, TENZZA_DTYPE_U64, LogicalType::UBIGINT, true);
+    const uint8_t t0 = p.Cast(r0, TENZZA_DTYPE_I64);
+    p.Bin(TENZZA_EOP_BIT_AND, t0, m32, TENZZA_DTYPE_I64, 0u, 0u, t0);
+    const uint8_t u0 = p.Cast(t0, TENZZA_DTYPE_U64);
+    p.Bin(TENZZA_EOP_BIT_SHL, u0, sh, TENZZA_DTYPE_U64, 0u, 0u, u0);
+    p.Cast(r1, TENZZA_DTYPE_I64, 0u, 0ULL, t0);
+    p.Bin(TENZZA_EOP_BIT_AND, t0, m32, TENZZA_DTYPE_I64, 0u, 0u, t0);
+    const uint8_t u1 = p.Cast(t0, TENZZA_DTYPE_U64);
+    p.Bin(TENZZA_EOP_BIT_OR, u0, u1, TENZZA_DTYPE_U64, 0u, 0u, u0);
+    packed_out = p.Run(state, u0, TENZZA_DTYPE_U64, LogicalType::UBIGINT, true);
+    packed_out.has_nulls = false;
+    packed_out.valid_bits.Reset();
     return true;
 }
 
@@ -196,7 +260,10 @@ inline bool HashJoinScatterGroupIds(ExecRuntimeState &st, const std::vector<Devi
         jk[k] = TenzzaJoinKeySpec{}; jk[k].build_col_idx = jk[k].probe_col_idx = static_cast<uint32_t>(k);
         jk[k].is_not_distinct_from = 1u; jk[k].cmp_op = TENZZA_JOIN_CMP_EQ;
     }
-    TenzzaJoinPlanDesc jp{}; jp.join_kind = TENZZA_JOIN_INNER; jp.variant_hint = TENZZA_JOIN_VARIANT_AUTO;
+    TenzzaJoinPlanDesc jp{}; jp.join_kind = TENZZA_JOIN_INNER;
+    jp.variant_hint = (st.EffectiveExecutionTier() == ExecutionTier::Tier1Base)
+                          ? TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE
+                          : TENZZA_JOIN_VARIANT_AUTO;
     jp.num_keys = static_cast<uint32_t>(K);
     jp.is_not_distinct_from_mask = (K < 32u) ? ((1u << K) - 1u) : 0xFFFFFFFFu;
     jp.max_output_pairs = rows; jp.keys = jk.data();
@@ -240,7 +307,11 @@ inline bool AssignChunkGroupIdsHash(ExecRuntimeState &state, const std::vector<D
     std::vector<TenzzaAggKeySpec> key_specs(K);
     for (size_t k = 0u; k < K; ++k) { key_specs[k] = TenzzaAggKeySpec{}; key_specs[k].col_idx = static_cast<uint32_t>(k); }
     TenzzaAggSpec agg_spec{}; agg_spec.agg_op = TENZZA_AGG_OP_COUNT_STAR;
-    TenzzaAggPlanDesc plan{}; plan.variant_hint = TENZZA_AGG_VARIANT_AUTO; plan.num_keys = static_cast<uint32_t>(K);
+    TenzzaAggPlanDesc plan{};
+    plan.variant_hint = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base)
+                            ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH
+                            : TENZZA_AGG_VARIANT_AUTO;
+    plan.num_keys = static_cast<uint32_t>(K);
     plan.num_aggs = 1u; plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max(); plan.keys = key_specs.data(); plan.aggs = &agg_spec;
 
     uint64_t cap = std::max<uint64_t>(std::min<uint64_t>(rows, 64ULL), std::min<uint64_t>(rows, 262144ULL));
@@ -293,14 +364,116 @@ inline DeviceColumn AssignCompositeGroupIdsHash(ExecRuntimeState &state, const s
     return std::move(cur[0]);
 }
 
+inline bool TypeHasTemporalKeyLeaf(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::INTERVAL:
+    case LogicalTypeId::TIME_TZ:
+        return true;
+    case LogicalTypeId::LIST:
+    case LogicalTypeId::MAP:
+        return TypeHasTemporalKeyLeaf(ListType::GetChildType(t));
+    case LogicalTypeId::ARRAY:
+        return TypeHasTemporalKeyLeaf(ArrayType::GetChildType(t));
+    case LogicalTypeId::STRUCT: {
+        const auto &fields = StructType::GetChildTypes(t);
+        for (size_t i = 0u; i < fields.size(); ++i) {
+            if (TypeHasTemporalKeyLeaf(fields[i].second)) return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+inline bool CanGpuNormalizeTemporalType(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::INTERVAL:
+    case LogicalTypeId::TIME_TZ:
+        return true;
+    case LogicalTypeId::LIST:
+    case LogicalTypeId::MAP:
+        return !TypeHasTemporalKeyLeaf(ListType::GetChildType(t));
+    case LogicalTypeId::ARRAY:
+        return !TypeHasTemporalKeyLeaf(ArrayType::GetChildType(t));
+    case LogicalTypeId::STRUCT: {
+        const auto &fields = StructType::GetChildTypes(t);
+        for (size_t i = 0u; i < fields.size(); ++i) {
+            if (!CanGpuNormalizeTemporalType(fields[i].second)) return false;
+        }
+        return true;
+    }
+    default:
+        return true;
+    }
+}
+
+inline DeviceColumn NormalizeCompositeDistinctFieldOnGpu(ExecRuntimeState &state,
+                                                         const DeviceColumn &col);
+
+inline DeviceColumn EncodeNormalizedStructDistinctKeyOnGpu(ExecRuntimeState &state,
+                                                           const DeviceColumn &col) {
+    if (col.logical_type.id() == LogicalTypeId::SQLNULL) {
+        return MakeAllNullColumnOnGpu(LogicalType::BIGINT, col.row_count, state.device_id);
+    }
+    if (!col.IsNativeNested() || col.logical_type.id() != LogicalTypeId::STRUCT) {
+        throw InternalException(
+            "[OWNER:PLANNER_LOWER] Expected native nested STRUCT for normalized composite distinct key");
+    }
+    if (col.row_count == 0ULL) {
+        return AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL, 0ULL,
+                                    col.has_nulls, state.device_id);
+    }
+    std::vector<DeviceColumn> norm_children;
+    norm_children.reserve(col.nested_children.size());
+    for (size_t i = 0u; i < col.nested_children.size(); ++i) {
+        norm_children.push_back(NormalizeCompositeDistinctFieldOnGpu(state, col.nested_children[i]));
+    }
+    DeviceColumn gid = norm_children.empty()
+                           ? MakeConstantColumnOnGpu(Value::BIGINT(0LL), LogicalType::BIGINT,
+                                                     col.row_count, state.device_id)
+                           : RankCompositeKeys(state, norm_children, {});
+    if (col.has_nulls && col.ValidBitsPtr() != nullptr) {
+        gid.has_nulls = true;
+        if (!col.valid_bits.Empty()) {
+            gid.valid_bits = col.valid_bits.Share();
+        } else {
+            gid.borrowed_valid_bits = col.borrowed_valid_bits;
+        }
+    }
+    return gid;
+}
+
+inline DeviceColumn NormalizeCompositeDistinctFieldOnGpu(ExecRuntimeState &state,
+                                                         const DeviceColumn &col) {
+    const LogicalTypeId id = col.logical_type.id();
+    if (id == LogicalTypeId::INTERVAL || id == LogicalTypeId::TIME_TZ) {
+        return MakeTemporalComparisonKey(state, col);
+    }
+    if (col.IsNativeNested() && id == LogicalTypeId::STRUCT &&
+        TypeHasTemporalKeyLeaf(col.logical_type)) {
+        return EncodeNormalizedStructDistinctKeyOnGpu(state, col);
+    }
+    return ShareColumn(col);
+}
+
 inline bool EvalCompositeDistinctArgOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                           const Expression &val_expr, DeviceColumn &encoded_out) {
     std::vector<const Expression *> fields;
-    if (!MatchRowStructPackExpr(val_expr, fields)) return false;
+    if (!MatchRowStructPackExpr(val_expr, fields)) {
+        if (val_expr.return_type.id() == LogicalTypeId::STRUCT &&
+            TypeHasTemporalKeyLeaf(val_expr.return_type) &&
+            CanGpuNormalizeTemporalType(val_expr.return_type)) {
+            DeviceColumn scol = EvaluateExprOnGpu(state, input, val_expr, ExprLoweringSite::AGG_INPUT);
+            encoded_out = EncodeNormalizedStructDistinctKeyOnGpu(state, scol);
+            return true;
+        }
+        return false;
+    }
     std::vector<DeviceColumn> fcols; fcols.reserve(fields.size());
     for (size_t i = 0u; i < fields.size(); ++i) {
         DeviceColumn fc = EvaluateExprOnGpu(state, input, *fields[i], ExprLoweringSite::AGG_INPUT);
-        fcols.push_back(MakeTemporalComparisonKey(state, fc));
+        fcols.push_back(NormalizeCompositeDistinctFieldOnGpu(state, fc));
     }
     if (fcols.size() == 2u && PackTwoFieldStructToU64OnGpu(state, fcols[0], fcols[1], encoded_out)) return true;
     encoded_out = AssignCompositeGroupIdsHash(state, fcols);

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Byte regex planning and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
@@ -7,11 +10,14 @@
 // Strict -std=c++11; ZERO includes of executor/ or optimizer/; ZERO regex compilation;
 // ZERO SC-07 policy-flag references; SC-08 CanonicalFuncName throughout.
 
+#include "../../../../engine/common/try_evaluation.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/expr_compiler/condition_policy.hpp"
 #include "planner/expr_compiler/nullable_operands.hpp"
+#include "planner/expr_program_lowerer.hpp"
 
 #include "plan/dynamic_scalar_specs.hpp"
+#include "plan/expr_cast_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
 
@@ -20,12 +26,15 @@
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
@@ -45,6 +54,29 @@ namespace {
 
 static const int kMaxExprCompileDepth = 256;
 static const int kMaxTreeWalkDepth = 128;
+static const int kMaxTryAlternateDepth = 16;
+static const size_t kMaxTryAlternateNodes = 2048u;
+
+struct SqlTryCompileBudget {
+    int alt_depth;
+    size_t alt_nodes_left;
+    idx_t next_synth_table_offset;
+
+    SqlTryCompileBudget()
+        : alt_depth(0), alt_nodes_left(kMaxTryAlternateNodes), next_synth_table_offset(0) {}
+};
+
+struct ScopedTryAltDepth {
+    int &depth_ref;
+    bool active;
+
+    ScopedTryAltDepth(int &d, bool bump) : depth_ref(d), active(bump) {
+        if (active) ++depth_ref;
+    }
+    ~ScopedTryAltDepth() {
+        if (active) --depth_ref;
+    }
+};
 
 inline bool IsInt128OrWideDecimalType(const LogicalType &t) {
     if (t.id() == LogicalTypeId::HUGEINT) {
@@ -203,6 +235,10 @@ bool IsM6LongtailFuncName(const std::string &canon_name) {
 bool IsNestedListStructMapFunc(const BoundFunctionExpression &fn, const std::string &canon_name,
                                bool &is_fusion_out) {
     is_fusion_out = false;
+    if (canon_name == "strptime" || canon_name == "try_strptime" ||
+        canon_name == "__tenzza_try_op_strptime") {
+        return false;
+    }
     if (MatchesListVarcharFusionShapeFast(fn, canon_name)) {
         is_fusion_out = true;
         return true;
@@ -309,6 +345,11 @@ const dyn_dispatch::DynScalarOpSpec *LookupDynSpecForBoundFn(
     bool &is_post_out) {
     spec_id_out = 0u;
     is_post_out = false;
+    if ((plan::detail::IsDatePartFuncName(cname) ||
+         plan::detail::IsDateDiffOrSubFuncName(cname)) &&
+        !plan::detail::IsDynamicDateUnitNativeGpu(fn, cname)) {
+        return nullptr;
+    }
     const size_t arity = fn.children.size();
     if (arity > 3u) {
         return nullptr;
@@ -341,7 +382,8 @@ bool IsDirectDynamicStringFuncName(const BoundFunctionExpression &fn,
         canon_name == "ilike_escape" || canon_name == "not_ilike_escape" ||
         canon_name == "length" || canon_name == "strlen" || canon_name == "octet_length" ||
         canon_name == "bit_length" || canon_name == "encode" || canon_name == "strptime" ||
-        canon_name == "try_strptime" || canon_name == "strftime" ||
+        canon_name == "try_strptime" || canon_name == "__tenzza_try_op_strptime" ||
+        canon_name == "strftime" ||
         canon_name == "string_split" || canon_name == "str_split" || canon_name == "split" ||
         canon_name == "string_to_array") {
         return true;
@@ -410,6 +452,834 @@ void StampPredicateOrder(CompiledExprNode &node) {
 std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
                                                        bool inside_sql_try,
                                                        int depth,
+                                                       SqlTryCompileBudget &budget,
+                                                       std::string *error_out);
+
+bool CompiledExprTreeHasAllowedMaskedHost(const CompiledExprNode &node) {
+    if (node.kind == ExprOpDispatchKind::AllowedMaskedHost) {
+        return true;
+    }
+    if (node.kind == ExprOpDispatchKind::SqlTryOperator && node.sql_try_plan &&
+        node.sql_try_plan->allow_masked_host) {
+        return true;
+    }
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i] && CompiledExprTreeHasAllowedMaskedHost(*node.children[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifndef __APPLE__
+bool NameInStaticList(const std::string &name, const char *const *list, size_t count) {
+    for (size_t i = 0u; i < count; ++i) {
+        if (name == list[i]) return true;
+    }
+    return false;
+}
+
+bool IsUnconditionallyRecursiveForTryVm(const std::string &lname) {
+    static const char *const kNames[] = {
+        "substring", "left", "right", "lower", "upper", "trim", "ltrim", "rtrim", "strpos",
+        "reverse", "repeat", "strftime", "concat", "||", "concat_ws", "replace", "split_part",
+        "regexp_matches", "regexp_full_match", "regexp_extract", "regexp_replace",
+        "__internal_compress_string_utinyint", "__internal_compress_string_usmallint",
+        "__internal_compress_string_uinteger", "__internal_compress_string_ubigint",
+        "__internal_compress_string_hugeint", "__internal_decompress_string",
+        "length_grapheme", "left_grapheme", "right_grapheme", "substring_grapheme",
+        "substr_grapheme", "hash", "md5", "md5_number", "md5_number_lower", "md5_number_upper",
+        "sha256", "hex", "to_hex", "from_hex", "base64", "from_base64", "bin", "url_encode",
+        "url_decode", "encode", "decode", "bit_length", "glob", "~~~", "!~~~", "similar_to",
+        "not_similar_to", "printf", "format", "dayname", "monthname", "parse_dirname",
+        "parse_dirpath", "parse_filename", "strip_accents", "strptime", "try_strptime",
+        "__tenzza_try_op_strptime", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cot",
+        "even", "factorial", "gamma", "lgamma", "gcd", "lcm", "nextafter", "signbit", "fdiv",
+        "list_extract", "array_extract", "array_length", "list_count", "list_contains",
+        "array_contains", "list_has"};
+    return NameInStaticList(lname, kNames, sizeof(kNames) / sizeof(kNames[0]));
+}
+
+bool IsTzDependentExtractPartForTryVm(const std::string &lname) {
+    static const char *const kParts[] = {
+        "year", "quarter", "month", "day", "dayofmonth", "hour", "minute", "second", "millisecond",
+        "milliseconds", "microsecond", "microseconds", "dow", "dayofweek", "weekday", "isodow",
+        "doy", "dayofyear", "week", "weekofyear", "isoyear", "yearweek", "decade", "century",
+        "millennium", "julian", "era"};
+    return NameInStaticList(lname, kParts, sizeof(kParts) / sizeof(kParts[0]));
+}
+
+bool TypesMatchNonVarcharTryVmDType(const LogicalType &a, const LogicalType &b) {
+    TenzzaDType adt = TENZZA_DTYPE_I64;
+    TenzzaDType bdt = TENZZA_DTYPE_I64;
+    uint8_t aw = 0u, as = 0u, bw = 0u, bs = 0u;
+    if (a.id() == LogicalTypeId::VARCHAR || b.id() == LogicalTypeId::VARCHAR ||
+        !ExprProgramLowerer::TryMapLogicalTypeToDType(a, adt, aw, as) ||
+        !ExprProgramLowerer::TryMapLogicalTypeToDType(b, bdt, bw, bs) || adt != bdt) {
+        return false;
+    }
+    return a.id() != LogicalTypeId::DECIMAL || (b.id() == LogicalTypeId::DECIMAL && as == bs);
+}
+
+// Planner-side mirror of non-VARCHAR VM lowering preconditions for SQL TRY
+// `VmNullOnError` pre-lowering (strictly excludes string_ops and VARCHAR outputs).
+bool CanLowerSqlTryVmNullOnError(const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::SQLNULL || expr.return_type.IsNested()) {
+        return false;
+    }
+    auto all_children_ok = [](const Expression &e) {
+        bool ok = true;
+        ExpressionIterator::EnumerateChildren(e, [&](const Expression &ch) {
+            if (ok && !CanLowerSqlTryVmNullOnError(ch)) ok = false;
+        });
+        return ok;
+    };
+    switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_CAST: {
+        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
+        if (!ce.child) return false;
+        if (ce.child->return_type.id() == LogicalTypeId::SQLNULL &&
+            ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+            ResolveColumnType(ce.return_type).Supported()) {
+            return true;
+        }
+        uint64_t meta = 0u;
+        return PlanGpuCast(ce.child->return_type, ce.return_type, meta) &&
+               CanLowerSqlTryVmNullOnError(*ce.child);
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = CanonicalFuncName(fn);
+        if (IsUnconditionallyRecursiveForTryVm(lname)) return false;
+        if ((lname == "greatest" || lname == "least") &&
+            (fn.return_type.id() == LogicalTypeId::VARCHAR ||
+             fn.return_type.id() == LogicalTypeId::HUGEINT ||
+             (fn.return_type.id() == LogicalTypeId::DECIMAL &&
+              DecimalType::GetWidth(fn.return_type) > 18u))) {
+            return false;
+        }
+        if (lname == "length" && !fn.children.empty() && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::LIST) {
+            return false;
+        }
+        if ((lname == "floor" || lname == "ceil" || lname == "trunc" || lname == "round" ||
+             lname == "sign") &&
+            !fn.children.empty() && fn.children[0] &&
+            (fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL ||
+             fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT ||
+             fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT ||
+             fn.children[0]->return_type.IsIntegral() ||
+             (lname == "round" && fn.children.size() == 2u && fn.children[1] &&
+              fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT))) {
+            return false;
+        }
+        if (((lname == "+" || lname == "-") && fn.children.size() == 2u && fn.children[0] &&
+             fn.children[1] &&
+             (fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL ||
+              fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL)) ||
+            (!fn.children.empty() && fn.children.back() &&
+             fn.children.back()->return_type.id() == LogicalTypeId::INTERVAL)) {
+            return false;
+        }
+        if ((lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*" ||
+             lname == "like_escape" || lname == "not_like_escape" || lname == "ilike_escape" ||
+             lname == "not_ilike_escape" || lname == "prefix" || lname == "suffix" ||
+             lname == "contains" || lname == "strlen" || lname == "octet_length" ||
+             lname == "length") &&
+            !fn.children.empty() && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+            return false;
+        }
+        if (fn.return_type.id() == LogicalTypeId::HUGEINT &&
+            lname != "__internal_decompress_integral_hugeint") {
+            const bool u_ok = fn.children.size() == 1u && fn.children[0] &&
+                              fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT &&
+                              (lname == "-" || lname == "abs");
+            const bool b_ok = fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+                              fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT &&
+                              fn.children[1]->return_type.id() == LogicalTypeId::HUGEINT &&
+                              (lname == "+" || lname == "-" || lname == "*");
+            if (!u_ok && !b_ok) return false;
+        }
+        if (plan::detail::IsDynamicDateUnitNativeGpu(fn, lname)) {
+            return false;
+        }
+        if ((lname == "date_trunc" || lname == "datetrunc" || lname == "date_part" ||
+             lname == "datepart" || lname == "extract") &&
+            fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+            fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+            std::string us;
+            if (!IsNonNullConstVarcharExpr(*fn.children[0], &us)) return false;
+            const std::string nu = expr_lower_detail::NormalizeDatePartUnit(us);
+            if (!((lname == "date_trunc" || lname == "datetrunc")
+                      ? (nu == "millisecond" || nu == "microsecond")
+                      : (nu == "epoch"))) {
+                return false;
+            }
+        }
+        if (fn.children.size() == 1u && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
+            IsTzDependentExtractPartForTryVm(lname)) {
+            return false;
+        }
+        return all_children_ok(expr);
+    }
+    case ExpressionClass::BOUND_COMPARISON: {
+        const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+        if ((cmp.GetExpressionType() == ExpressionType::COMPARE_DISTINCT_FROM ||
+             cmp.GetExpressionType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM) &&
+            (!cmp.left || !cmp.right || cmp.left->return_type.id() == LogicalTypeId::SQLNULL ||
+             cmp.right->return_type.id() == LogicalTypeId::SQLNULL ||
+             !TypesMatchNonVarcharTryVmDType(cmp.left->return_type, cmp.right->return_type))) {
+            return false;
+        }
+        return all_children_ok(expr);
+    }
+    case ExpressionClass::BOUND_OPERATOR: {
+        const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+        if (op.GetExpressionType() == ExpressionType::OPERATOR_TRY) return false;
+        if (op.GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+            plan::IsSplitPartCoalesceMacro(op)) {
+            return false;
+        }
+        if (op.GetExpressionType() == ExpressionType::COMPARE_IN ||
+            op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+            bool fuse = op.children.size() >= 2u && op.children.size() <= 9u && op.children[0] &&
+                        op.children[0]->return_type.id() != LogicalTypeId::SQLNULL &&
+                        TypesMatchNonVarcharTryVmDType(op.children[0]->return_type,
+                                                       op.children[0]->return_type);
+            for (size_t i = 1u; fuse && i < op.children.size(); ++i) {
+                if (!op.children[i] ||
+                    (op.children[i]->return_type.id() != LogicalTypeId::SQLNULL &&
+                     !TypesMatchNonVarcharTryVmDType(op.children[0]->return_type,
+                                                     op.children[i]->return_type))) {
+                    fuse = false;
+                }
+            }
+            if (!fuse) return false;
+        }
+        return all_children_ok(expr);
+    }
+    case ExpressionClass::BOUND_CASE: {
+        if (expr.return_type.id() == LogicalTypeId::VARCHAR) return false;
+        return all_children_ok(expr);
+    }
+    case ExpressionClass::BOUND_CONJUNCTION:
+    case ExpressionClass::BOUND_BETWEEN:
+        return all_children_ok(expr);
+    default:
+        return true;
+    }
+}
+
+std::shared_ptr<const LoweredExprProgram> LowerSqlTryVmNullOnErrorProgram(
+    const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::VARCHAR || !CanLowerSqlTryVmNullOnError(expr)) {
+        return nullptr;
+    }
+    ExprLoweringOptions opts;
+    opts.site = ExprLoweringSite::PROJECTION;
+    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(expr, opts);
+    if (!lowered.ok || lowered.produces_varchar || lowered.inputs.empty() ||
+        !lowered.string_ops.empty()) {
+        return nullptr;
+    }
+    lowered.program.flags |= ::tenzza::try_evaluation::kExprNullOnError;
+    return std::make_shared<LoweredExprProgram>(std::move(lowered));
+}
+
+// Pre-lowers an eligible fallible CheckedText branch guard into a single E4
+// kExprNullOnError boolean predicate (IS_NULL / IS_TRUE / IS_NOT_TRUE).
+// Non-error rows always yield valid TRUE/FALSE; row overflow/error propagates
+// through the final unary test to SQL NULL so executor separates errors from
+// genuine NULLs without throwing or splitting rows.
+std::shared_ptr<const LoweredExprProgram> LowerCheckedTextGuardVmProgram(
+    const CheckedTextGuardTerm &term) {
+    if (!term.expr || !term.needs_active_rows ||
+        term.expr->return_type.id() == LogicalTypeId::VARCHAR ||
+        term.expr->return_type.id() == LogicalTypeId::SQLNULL) {
+        return nullptr;
+    }
+    if (term.kind != CheckedTextGuardKind::IsNull &&
+        term.expr->return_type.id() != LogicalTypeId::BOOLEAN) {
+        return nullptr;
+    }
+    if (!CanLowerSqlTryVmNullOnError(*term.expr)) {
+        return nullptr;
+    }
+    ExprLoweringOptions opts;
+    opts.site = (term.kind == CheckedTextGuardKind::IsNull) ? ExprLoweringSite::PROJECTION
+                                                            : ExprLoweringSite::WHERE_FILTER;
+    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(*term.expr, opts);
+    if (!lowered.ok || lowered.produces_varchar || lowered.inputs.empty() ||
+        !lowered.string_ops.empty() || lowered.program.num_instructions == 0u ||
+        lowered.program.num_instructions >= TENZZA_EXPR_MAX_INSTRUCTIONS) {
+        return nullptr;
+    }
+    if (term.kind != CheckedTextGuardKind::IsNull &&
+        lowered.program.output_dtype != static_cast<uint8_t>(TENZZA_DTYPE_BOOL)) {
+        return nullptr;
+    }
+    TenzzaExprInstr &ins = lowered.program.instructions[lowered.program.num_instructions];
+    std::memset(&ins, 0, sizeof(ins));
+    ins.opcode = static_cast<uint8_t>(
+        term.kind == CheckedTextGuardKind::IsNull
+            ? TENZZA_EOP_IS_NULL
+            : (term.kind == CheckedTextGuardKind::IsTrue ? TENZZA_EOP_IS_TRUE
+                                                         : TENZZA_EOP_IS_NOT_TRUE));
+    ins.dst_reg = lowered.program.output_reg;
+    ins.src0_reg = lowered.program.output_reg;
+    ins.result_type = static_cast<uint8_t>(TENZZA_DTYPE_BOOL);
+    lowered.program.num_instructions =
+        static_cast<uint16_t>(lowered.program.num_instructions + 1u);
+    lowered.program.output_dtype = static_cast<uint8_t>(TENZZA_DTYPE_BOOL);
+    lowered.program.flags |= ::tenzza::try_evaluation::kExprNullOnError;
+    lowered.recommended_expr_variant = TENZZA_EXPR_VARIANT_E4_MICROTILE;
+    return std::make_shared<LoweredExprProgram>(std::move(lowered));
+}
+#endif
+
+// Statically binds the unique deterministic nullable-temporal handler
+// (`DynScalarSpec` vs `TemporalExt`) for `EvalNullableTemporalOnGpu`
+// (zero runtime probing in executor/).
+SqlTryTemporalHandler ResolveTemporalNullOnErrorHandler(const Expression &expr,
+                                                        const CompiledExprNode &node) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        return SqlTryTemporalHandler::None;
+    }
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    if (node.spec_id != 0u && (node.flags & expr_plan_flags::kDynSpecPostKey) == 0u) {
+        bool is_post = false;
+        const dyn_dispatch::DynScalarOpSpec *sp =
+            dyn_dispatch::GetDynamicScalarSpecById(node.spec_id, &is_post);
+        if (sp != nullptr && !is_post &&
+            sp->mode == static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT)) {
+            return SqlTryTemporalHandler::DynScalarSpec;
+        }
+    }
+    const std::string &cname = node.canonical_name;
+    if (cname == "age" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL &&
+        fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP &&
+        fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP) {
+        return SqlTryTemporalHandler::TemporalExt;
+    }
+    if (cname == "make_timestamptz" && fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
+        fn.children.size() == 7u && fn.children[6]) {
+        bool all_args = true;
+        for (size_t i = 0u; i < 6u; ++i) {
+            if (!fn.children[i]) {
+                all_args = false;
+                break;
+            }
+            const LogicalType &at = fn.children[i]->return_type;
+            const LogicalTypeId aid = at.id();
+            if (aid != LogicalTypeId::SQLNULL && !at.IsIntegral() &&
+                aid != LogicalTypeId::FLOAT && aid != LogicalTypeId::DOUBLE) {
+                all_args = false;
+                break;
+            }
+        }
+        if (all_args) {
+            if (fn.children[6]->return_type.id() == LogicalTypeId::SQLNULL) {
+                return SqlTryTemporalHandler::TemporalExt;
+            }
+            if (fn.children[6]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const Value &v = fn.children[6]->Cast<BoundConstantExpression>().value;
+                if (v.IsNull()) {
+                    return SqlTryTemporalHandler::TemporalExt;
+                }
+                if (v.type().id() == LogicalTypeId::VARCHAR) {
+                    int32_t off_min = 0;
+                    uint8_t tz_id = 0u;
+                    if (TryResolveFixedTzName(StringValue::Get(v), off_min, tz_id)) {
+                        return SqlTryTemporalHandler::TemporalExt;
+                    }
+                }
+            }
+        }
+    }
+    if (fn.children.size() == 1u && fn.children[0] &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL &&
+        plan::detail::IntervalConstructorUnit(cname) != 0u) {
+        const LogicalType &at = fn.children[0]->return_type;
+        const LogicalTypeId aid = at.id();
+        if (aid == LogicalTypeId::SQLNULL ||
+            (at.IsIntegral() && aid != LogicalTypeId::HUGEINT && aid != LogicalTypeId::UHUGEINT) ||
+            aid == LogicalTypeId::FLOAT || aid == LogicalTypeId::DOUBLE) {
+            return SqlTryTemporalHandler::TemporalExt;
+        }
+    }
+    if ((cname == "+" || cname == "-") && fn.children.size() == 2u && fn.children[0] &&
+        fn.children[1] &&
+        (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+         fn.return_type.id() == LogicalTypeId::DATE)) {
+        const LogicalTypeId lid = fn.children[0]->return_type.id();
+        const LogicalTypeId rid = fn.children[1]->return_type.id();
+        const bool l_dt = (lid == LogicalTypeId::DATE || lid == LogicalTypeId::TIMESTAMP);
+        const bool r_dt = (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP);
+        if ((l_dt && rid == LogicalTypeId::INTERVAL) ||
+            (cname == "+" && lid == LogicalTypeId::INTERVAL && r_dt)) {
+            return SqlTryTemporalHandler::TemporalExt;
+        }
+    }
+    return SqlTryTemporalHandler::None;
+}
+
+bool CollectSqlTryInputBindings(const Expression &expr,
+                                std::vector<SqlTryInputBinding> &inputs,
+                                std::string *error_out) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            if (error_out != nullptr && error_out->empty()) {
+                *error_out = "[OWNER:PLANNER_LOWER] Correlated column reference in OPERATOR_TRY";
+            }
+            return false;
+        }
+        for (size_t i = 0u; i < inputs.size(); ++i) {
+            if (!inputs[i].is_bound_ref && inputs[i].binding == cr.binding) {
+                return true;
+            }
+        }
+        SqlTryInputBinding b;
+        b.binding = cr.binding;
+        b.is_bound_ref = false;
+        b.logical_type = cr.return_type;
+        inputs.push_back(std::move(b));
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const BoundReferenceExpression &br = expr.Cast<BoundReferenceExpression>();
+        for (size_t i = 0u; i < inputs.size(); ++i) {
+            if (inputs[i].is_bound_ref && inputs[i].ref_index == br.index) {
+                return true;
+            }
+        }
+        SqlTryInputBinding b;
+        b.ref_index = br.index;
+        b.is_bound_ref = true;
+        b.logical_type = br.return_type;
+        inputs.push_back(std::move(b));
+        return true;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok && !CollectSqlTryInputBindings(child, inputs, error_out)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+bool RebindExprRefsToPositional(unique_ptr<Expression> &expr_ptr,
+                                const std::vector<SqlTryInputBinding> &inputs,
+                                std::string *error_out) {
+    if (!expr_ptr) return true;
+    const ExpressionClass cls = expr_ptr->GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        for (size_t i = 0u; i < inputs.size(); ++i) {
+            if (!inputs[i].is_bound_ref && inputs[i].binding == cr.binding) {
+                expr_ptr = make_uniq<BoundReferenceExpression>(cr.return_type, static_cast<idx_t>(i));
+                return true;
+            }
+        }
+        if (error_out != nullptr && error_out->empty()) {
+            *error_out = "[OWNER:PLANNER_LOWER] Unbound column reference while lowering OPERATOR_TRY host expression";
+        }
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const BoundReferenceExpression &br = expr_ptr->Cast<BoundReferenceExpression>();
+        for (size_t i = 0u; i < inputs.size(); ++i) {
+            if (inputs[i].is_bound_ref && inputs[i].ref_index == br.index) {
+                expr_ptr = make_uniq<BoundReferenceExpression>(br.return_type, static_cast<idx_t>(i));
+                return true;
+            }
+        }
+        if (error_out != nullptr && error_out->empty()) {
+            *error_out = "[OWNER:PLANNER_LOWER] Unbound positional reference while lowering OPERATOR_TRY host expression";
+        }
+        return false;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !RebindExprRefsToPositional(child, inputs, error_out)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+std::shared_ptr<const Expression> BuildPositionalHostTryExpr(
+    const BoundOperatorExpression &op, const Expression &primary_ref,
+    const std::vector<SqlTryInputBinding> &inputs, std::string *error_out) {
+    unique_ptr<Expression> host_op =
+        make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, op.return_type);
+    host_op->Cast<BoundOperatorExpression>().children.push_back(primary_ref.Copy());
+    if (!RebindExprRefsToPositional(host_op, inputs, error_out)) {
+        return nullptr;
+    }
+    return std::shared_ptr<const Expression>(host_op.release());
+}
+
+void CompileSqlTryBodyPlan(const Expression &child_expr,
+                           const LogicalType &return_type,
+                           bool is_volatile,
+                           plan::ExprGpuCapability child_cap,
+                           bool child_masked_host,
+                           const std::shared_ptr<CompiledSqlTryPlan> &plan,
+                           std::shared_ptr<CompiledExprNode> &compiled_primary_out,
+                           int depth,
+                           SqlTryCompileBudget &budget,
+                           std::string *error_out) {
+    plan->is_volatile = is_volatile;
+
+    // 1. Direct single-pass VM NULL-on-error program when semantics permit
+    // (preserves genuine NULL vs error and lazy CASE/COALESCE in E4 microtile).
+    std::shared_ptr<const LoweredExprProgram> vm_prog;
+#ifndef __APPLE__
+    const bool skip_direct_vm_cast =
+        child_expr.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+        child_expr.Cast<BoundCastExpression>().child &&
+        !condition_policy::NeedsActiveRows(*child_expr.Cast<BoundCastExpression>().child);
+    const bool direct_vm_first =
+        child_cap == plan::ExprGpuCapability::NATIVE_GPU && !skip_direct_vm_cast &&
+        !(child_expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+          CanonicalFuncName(child_expr.Cast<BoundFunctionExpression>()) == "strptime");
+    if (direct_vm_first && child_expr.return_type == return_type) {
+        vm_prog = LowerSqlTryVmNullOnErrorProgram(child_expr);
+    }
+#endif
+    if (vm_prog) {
+        plan->exec_mode = SqlTryExecMode::VmNullOnError;
+        plan->error_isolation_mode = SqlTryErrorIsolationMode::None;
+        plan->allow_masked_host = false;
+        plan->bound_primary_expr = &child_expr;
+        plan->vm_null_on_error_prog = std::move(vm_prog);
+        if (!CollectSqlTryInputBindings(child_expr, plan->inputs, error_out)) {
+            plan->exec_mode = SqlTryExecMode::Unset;
+            return;
+        }
+        compiled_primary_out =
+            CompileExprRecursive(child_expr, true, depth + 1, budget, error_out);
+        return;
+    }
+
+    // 2. Single-plan bounded lowering (monotonic budget charged BEFORE recursion,
+    // zero duplicate alternate AST, direct TemporalNullOnError or Evaluate).
+    unique_ptr<Expression> candidate_rewrite;
+    const bool allow_rewrite =
+        (child_cap == plan::ExprGpuCapability::NATIVE_GPU) ||
+        (child_masked_host && nullable_operands::HasStrictIntervalTextCast(child_expr));
+    if (allow_rewrite && budget.alt_depth < kMaxTryAlternateDepth && budget.alt_nodes_left > 0u) {
+        candidate_rewrite = nullable_operands::PlanAlternate(child_expr, budget.alt_nodes_left);
+    }
+
+    bool use_rewrite_as_primary = false;
+    if (candidate_rewrite && candidate_rewrite->return_type == return_type) {
+        if (child_cap == plan::ExprGpuCapability::NATIVE_GPU) {
+            use_rewrite_as_primary = true;
+        } else if (nullable_operands::UseNullableInput(child_expr, *candidate_rewrite)) {
+            use_rewrite_as_primary = true;
+        }
+    }
+    if (use_rewrite_as_primary) {
+        plan->primary_expr.reset(candidate_rewrite.release());
+    }
+    const Expression &primary_ref = plan->primary_expr ? *plan->primary_expr : child_expr;
+    plan->bound_primary_expr = &primary_ref;
+    plan->allow_masked_host = use_rewrite_as_primary ? false : child_masked_host;
+
+    {
+        ScopedTryAltDepth depth_guard(budget.alt_depth, use_rewrite_as_primary);
+        compiled_primary_out =
+            CompileExprRecursive(primary_ref, true, depth + 1, budget, error_out);
+    }
+
+    if (!CollectSqlTryInputBindings(primary_ref, plan->inputs, error_out)) {
+        plan->exec_mode = SqlTryExecMode::Unset;
+        return;
+    }
+
+#ifndef __APPLE__
+    if (!plan->allow_masked_host && child_cap == plan::ExprGpuCapability::NATIVE_GPU &&
+        use_rewrite_as_primary && primary_ref.return_type == return_type &&
+        primary_ref.GetExpressionClass() != ExpressionClass::BOUND_CAST) {
+        vm_prog = LowerSqlTryVmNullOnErrorProgram(primary_ref);
+    }
+#endif
+    if (vm_prog) {
+        plan->exec_mode = SqlTryExecMode::VmNullOnError;
+        plan->error_isolation_mode = SqlTryErrorIsolationMode::None;
+        plan->vm_null_on_error_prog = std::move(vm_prog);
+        return;
+    }
+
+    const SqlTryTemporalHandler th =
+        (!plan->allow_masked_host && compiled_primary_out != nullptr &&
+         primary_ref.return_type == return_type)
+            ? ResolveTemporalNullOnErrorHandler(primary_ref, *compiled_primary_out)
+            : SqlTryTemporalHandler::None;
+    if (th != SqlTryTemporalHandler::None) {
+        plan->exec_mode = SqlTryExecMode::TemporalNullOnError;
+        plan->temporal_handler = th;
+        plan->error_isolation_mode = (plan->inputs.empty() && !plan->is_volatile)
+                                         ? SqlTryErrorIsolationMode::ConstantNullOnError
+                                         : SqlTryErrorIsolationMode::BinarySplit;
+        return;
+    }
+
+    plan->exec_mode = SqlTryExecMode::Evaluate;
+    plan->error_isolation_mode = (plan->inputs.empty() && !plan->is_volatile)
+                                     ? SqlTryErrorIsolationMode::ConstantNullOnError
+                                     : SqlTryErrorIsolationMode::BinarySplit;
+#ifndef __APPLE__
+    if (!plan->allow_masked_host && child_cap == plan::ExprGpuCapability::NATIVE_GPU &&
+        primary_ref.return_type == return_type &&
+        primary_ref.return_type.id() != LogicalTypeId::VARCHAR &&
+        budget.alt_depth < kMaxTryAlternateDepth && budget.alt_nodes_left > 0u) {
+        const idx_t synth_tbl =
+            nullable_operands::CheckedTextSynthTableBase() + budget.next_synth_table_offset;
+        size_t work_budget = budget.alt_nodes_left;
+        std::vector<CheckedTextCastSlot> try_slots;
+        unique_ptr<Expression> vm_body = nullable_operands::PlanUnconditionalTryTextExtraction(
+            primary_ref, synth_tbl, work_budget, try_slots);
+        if (vm_body && !try_slots.empty() && vm_body->return_type == return_type) {
+            std::shared_ptr<const LoweredExprProgram> prebound_vm =
+                LowerSqlTryVmNullOnErrorProgram(*vm_body);
+            if (prebound_vm) {
+                SqlTryCompileBudget slot_budget = budget;
+                slot_budget.alt_nodes_left = work_budget;
+                ++slot_budget.next_synth_table_offset;
+                std::string slot_err;
+                bool slots_ok = true;
+                {
+                    ScopedTryAltDepth slot_depth_guard(slot_budget.alt_depth, true);
+                    for (size_t i = 0u; i < try_slots.size(); ++i) {
+                        try_slots[i].compiled_source = CompileExprRecursive(
+                            *try_slots[i].source_expr, false, depth + 1, slot_budget, &slot_err);
+                        if (!try_slots[i].compiled_source ||
+                            CompiledExprTreeHasUnset(*try_slots[i].compiled_source) ||
+                            CompiledExprTreeHasAllowedMaskedHost(*try_slots[i].compiled_source)) {
+                            slots_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (slots_ok) {
+                    budget.alt_nodes_left = slot_budget.alt_nodes_left;
+                    budget.next_synth_table_offset = slot_budget.next_synth_table_offset;
+                    plan->checked_text_casts = std::move(try_slots);
+                    plan->vm_null_on_error_prog = std::move(prebound_vm);
+                }
+            }
+        }
+    }
+#endif
+}
+
+void CompileSqlTryOperator(const BoundOperatorExpression &op,
+                           const std::shared_ptr<CompiledExprNode> &node,
+                           int depth,
+                           SqlTryCompileBudget &budget,
+                           std::string *error_out) {
+    if (op.children.size() != 1u || !op.children[0]) {
+        if (error_out != nullptr && error_out->empty()) {
+            *error_out = "[OWNER:PLANNER_LOWER] OPERATOR_TRY requires exactly 1 child expression";
+        }
+        return;
+    }
+    node->kind = ExprOpDispatchKind::SqlTryOperator;
+    auto plan = std::make_shared<CompiledSqlTryPlan>();
+    plan->is_volatile = op.IsVolatile();
+
+    // Unwrap redundant nested OPERATOR_TRY wrappers of identical return type.
+    const Expression *unwrapped = op.children[0].get();
+    while (unwrapped->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+           unwrapped->GetExpressionType() == ExpressionType::OPERATOR_TRY) {
+        const auto &inner_op = unwrapped->Cast<BoundOperatorExpression>();
+        if (inner_op.children.size() != 1u || !inner_op.children[0] ||
+            inner_op.return_type != op.return_type) {
+            break;
+        }
+        unwrapped = inner_op.children[0].get();
+    }
+    const Expression &orig_child = *unwrapped;
+
+    plan::ExprCapabilityOptions cap_opts;
+    cap_opts.reject_volatile = false;
+    const plan::ExprGpuCapability op_cap = plan::ClassifyExprGpuCapability(op, nullptr, cap_opts);
+
+    // 1. Native VARCHAR -> INTERVAL parse (value or three-valued IS [NOT] NULL).
+    IntervalParseOp ip_op = IntervalParseOp::None;
+    unique_ptr<Expression> text_src = nullable_operands::PlanIntervalParse(orig_child, ip_op);
+    if (text_src) {
+        plan->exec_mode = SqlTryExecMode::IntervalParse;
+        plan->error_isolation_mode = SqlTryErrorIsolationMode::None;
+        plan->interval_parse = ip_op;
+        const bool added_try = text_src->GetExpressionType() == ExpressionType::OPERATOR_TRY;
+        plan->primary_expr.reset(text_src.release());
+        plan->bound_primary_expr = plan->primary_expr.get();
+        if (added_try && budget.alt_nodes_left > 0u) {
+            const size_t cost = nullable_operands::CountExprNodesBounded(
+                *plan->primary_expr, budget.alt_nodes_left);
+            (void)nullable_operands::ConsumeBudget(budget.alt_nodes_left, cost);
+        }
+        const plan::ExprGpuCapability src_cap =
+            plan::ClassifyExprGpuCapability(*plan->primary_expr, nullptr, cap_opts);
+        plan->allow_masked_host = (src_cap == plan::ExprGpuCapability::UNSUPPORTED &&
+                                   op_cap == plan::ExprGpuCapability::ALLOWED_MASKED_HOST);
+        if (!CollectSqlTryInputBindings(*plan->primary_expr, plan->inputs, error_out)) {
+            node->kind = ExprOpDispatchKind::Unset;
+            return;
+        }
+        ScopedTryAltDepth depth_guard(budget.alt_depth, added_try);
+        node->children.push_back(
+            CompileExprRecursive(*plan->primary_expr, true, depth + 1, budget, error_out));
+        node->sql_try_plan = std::move(plan);
+        return;
+    }
+
+    // 2. Checked timestamp cast that may throw even under TRY_CAST.
+    uint64_t checked_cast_spec = 0u;
+    unique_ptr<Expression> cast_src =
+        nullable_operands::PlanCheckedTimestampCast(orig_child, checked_cast_spec);
+    if (cast_src && checked_cast_spec != 0u) {
+        plan->exec_mode = SqlTryExecMode::CheckedCast;
+        plan->error_isolation_mode = SqlTryErrorIsolationMode::None;
+        plan->checked_cast_spec = checked_cast_spec;
+        const bool added_try = cast_src->GetExpressionType() == ExpressionType::OPERATOR_TRY;
+        plan->primary_expr.reset(cast_src.release());
+        plan->bound_primary_expr = plan->primary_expr.get();
+        if (added_try && budget.alt_nodes_left > 0u) {
+            const size_t cost = nullable_operands::CountExprNodesBounded(
+                *plan->primary_expr, budget.alt_nodes_left);
+            (void)nullable_operands::ConsumeBudget(budget.alt_nodes_left, cost);
+        }
+        const plan::ExprGpuCapability src_cap =
+            plan::ClassifyExprGpuCapability(*plan->primary_expr, nullptr, cap_opts);
+        plan->allow_masked_host = (src_cap == plan::ExprGpuCapability::UNSUPPORTED &&
+                                   op_cap == plan::ExprGpuCapability::ALLOWED_MASKED_HOST);
+        if (!CollectSqlTryInputBindings(*plan->primary_expr, plan->inputs, error_out)) {
+            node->kind = ExprOpDispatchKind::Unset;
+            return;
+        }
+        ScopedTryAltDepth depth_guard(budget.alt_depth, added_try);
+        node->children.push_back(
+            CompileExprRecursive(*plan->primary_expr, true, depth + 1, budget, error_out));
+        node->sql_try_plan = std::move(plan);
+        return;
+    }
+
+    // 3. Authorized masked-host slab selected ONLY in planner when the outer leaf
+    // itself is unsupported on GPU and admitted as ALLOWED_MASKED_HOST.
+    const plan::ExprGpuCapability orig_child_cap =
+        plan::ClassifyExprGpuCapability(orig_child, nullptr, cap_opts);
+    const bool orig_masked_host = (orig_child_cap == plan::ExprGpuCapability::UNSUPPORTED &&
+                                   op_cap == plan::ExprGpuCapability::ALLOWED_MASKED_HOST);
+    if (orig_masked_host &&
+        plan::ClassifyExprLeafCapability(orig_child, nullptr, cap_opts) ==
+            plan::ExprGpuCapability::UNSUPPORTED) {
+        plan->exec_mode = SqlTryExecMode::MaskedHostSlab;
+        plan->error_isolation_mode = SqlTryErrorIsolationMode::None;
+        plan->allow_masked_host = true;
+        plan->bound_primary_expr = &orig_child;
+        if (!CollectSqlTryInputBindings(orig_child, plan->inputs, error_out)) {
+            node->kind = ExprOpDispatchKind::Unset;
+            return;
+        }
+        plan->host_op_expr = BuildPositionalHostTryExpr(op, orig_child, plan->inputs, error_out);
+        if (!plan->host_op_expr) {
+            node->kind = ExprOpDispatchKind::Unset;
+            return;
+        }
+        node->children.push_back(
+            CompileExprRecursive(orig_child, true, depth + 1, budget, error_out));
+        node->sql_try_plan = std::move(plan);
+        return;
+    }
+
+    // 4. General planner-bound extraction of strict/throwing VARCHAR casts
+    // (preserves genuine NULL vs conversion error across NULL-consuming parents
+    // and lazy SQL branches via single-pass GPU parsing and error masking).
+    if (budget.alt_depth < kMaxTryAlternateDepth && budget.alt_nodes_left > 0u) {
+        const idx_t synth_tbl =
+            nullable_operands::CheckedTextSynthTableBase() + budget.next_synth_table_offset;
+        std::vector<CheckedTextCastSlot> text_slots;
+        unique_ptr<Expression> body_expr = nullable_operands::PlanCheckedTextExtraction(
+            orig_child, synth_tbl, budget.alt_nodes_left, text_slots);
+        if (body_expr && !text_slots.empty() && body_expr->return_type == op.return_type) {
+            ++budget.next_synth_table_offset;
+            plan->exec_mode = SqlTryExecMode::CheckedText;
+            plan->primary_expr.reset(body_expr.release());
+            plan->bound_primary_expr = plan->primary_expr.get();
+            if (!CollectSqlTryInputBindings(orig_child, plan->inputs, error_out)) {
+                node->kind = ExprOpDispatchKind::Unset;
+                return;
+            }
+            plan->error_isolation_mode = (plan->inputs.empty() && !plan->is_volatile)
+                                             ? SqlTryErrorIsolationMode::ConstantNullOnError
+                                             : SqlTryErrorIsolationMode::BinarySplit;
+            {
+                ScopedTryAltDepth depth_guard(budget.alt_depth, true);
+                for (size_t i = 0u; i < text_slots.size(); ++i) {
+                    CheckedTextCastSlot &slot = text_slots[i];
+                    for (size_t g = 0u; g < slot.guards.size(); ++g) {
+                        slot.guards[g].compiled_expr = CompileExprRecursive(
+                            *slot.guards[g].expr, false, depth + 1, budget, error_out);
+#ifndef __APPLE__
+                        slot.guards[g].vm_null_on_error_prog =
+                            LowerCheckedTextGuardVmProgram(slot.guards[g]);
+#endif
+                    }
+                    slot.compiled_source = CompileExprRecursive(
+                        *slot.source_expr, false, depth + 1, budget, error_out);
+                }
+                const plan::ExprGpuCapability body_cap =
+                    plan::ClassifyExprGpuCapability(*plan->primary_expr, nullptr, cap_opts);
+                const bool body_masked_host =
+                    (body_cap == plan::ExprGpuCapability::UNSUPPORTED &&
+                     op_cap == plan::ExprGpuCapability::ALLOWED_MASKED_HOST);
+                auto body_plan = std::make_shared<CompiledSqlTryPlan>();
+                std::shared_ptr<CompiledExprNode> body_node;
+                CompileSqlTryBodyPlan(*plan->primary_expr, op.return_type, plan->is_volatile,
+                                      body_cap, body_masked_host, body_plan, body_node,
+                                      depth + 1, budget, error_out);
+                if (body_plan->exec_mode == SqlTryExecMode::Unset || !body_node) {
+                    node->kind = ExprOpDispatchKind::Unset;
+                    return;
+                }
+                plan->allow_masked_host = body_plan->allow_masked_host;
+                plan->body_try_plan = std::move(body_plan);
+                node->children.reserve(1u);
+                node->children.push_back(std::move(body_node));
+            }
+            plan->checked_text_casts = std::move(text_slots);
+            node->sql_try_plan = std::move(plan);
+            return;
+        }
+    }
+
+    // 5. Direct body compilation (VmNullOnError, PlanAlternate, TemporalNullOnError, Evaluate).
+    std::shared_ptr<CompiledExprNode> primary_node;
+    CompileSqlTryBodyPlan(orig_child, op.return_type, plan->is_volatile, orig_child_cap,
+                          orig_masked_host, plan, primary_node, depth, budget, error_out);
+    if (plan->exec_mode == SqlTryExecMode::Unset || !primary_node) {
+        node->kind = ExprOpDispatchKind::Unset;
+        return;
+    }
+    node->children.reserve(1u);
+    node->children.push_back(std::move(primary_node));
+    node->sql_try_plan = std::move(plan);
+}
+
+std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
+                                                       bool inside_sql_try,
+                                                       int depth,
+                                                       SqlTryCompileBudget &budget,
                                                        std::string *error_out) {
     auto node = std::make_shared<CompiledExprNode>();
     node->source_expr = &expr;
@@ -421,6 +1291,10 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         }
         return node;
     }
+
+    auto compile_child = [&](const Expression &child_expr) {
+        return CompileExprRecursive(child_expr, inside_sql_try, depth + 1, budget, error_out);
+    };
 
     const ExpressionClass cls = expr.GetExpressionClass();
     switch (cls) {
@@ -452,8 +1326,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             }
             node->flags |= expr_plan_flags::kMd5HalfBitMacro;
             node->children.reserve(1u);
-            node->children.push_back(
-                CompileExprRecursive(*md5_arg, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*md5_arg));
             return node;
         }
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
@@ -461,8 +1334,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->flags = ComputeCastFlags(ce);
         if (ce.child) {
             node->children.reserve(1u);
-            node->children.push_back(
-                CompileExprRecursive(*ce.child, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*ce.child));
         }
         return node;
     }
@@ -477,8 +1349,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->children.reserve(conj.children.size());
         for (size_t i = 0u; i < conj.children.size(); ++i) {
             if (conj.children[i]) {
-                node->children.push_back(
-                    CompileExprRecursive(*conj.children[i], inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*conj.children[i]));
                 if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND)
                     StampPredicateOrder(*node->children.back());
             }
@@ -497,8 +1368,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             if (cmp.left->return_type.id() == LogicalTypeId::UHUGEINT) {
                 node->flags |= expr_plan_flags::kVmUsesUHugeInt;
             }
-            node->children.push_back(
-                CompileExprRecursive(*cmp.left, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*cmp.left));
         }
         if (cmp.right) {
             if (IsInt128OrWideDecimalType(cmp.right->return_type)) {
@@ -507,8 +1377,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             if (cmp.right->return_type.id() == LogicalTypeId::UHUGEINT) {
                 node->flags |= expr_plan_flags::kVmUsesUHugeInt;
             }
-            node->children.push_back(
-                CompileExprRecursive(*cmp.right, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*cmp.right));
         }
         return node;
     }
@@ -518,16 +1387,13 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->kind = ExprOpDispatchKind::Between;
         node->children.reserve(3u);
         if (bw.input) {
-            node->children.push_back(
-                CompileExprRecursive(*bw.input, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*bw.input));
         }
         if (bw.lower) {
-            node->children.push_back(
-                CompileExprRecursive(*bw.lower, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*bw.lower));
         }
         if (bw.upper) {
-            node->children.push_back(
-                CompileExprRecursive(*bw.upper, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*bw.upper));
         }
         return node;
     }
@@ -541,17 +1407,13 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->children.reserve(ce.case_checks.size() * 2u + (ce.else_expr ? 1u : 0u));
         for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
             if (ce.case_checks[i].when_expr) {
-                node->children.push_back(CompileExprRecursive(*ce.case_checks[i].when_expr,
-                                                              inside_sql_try, depth + 1,
-                                                              error_out));
+                node->children.push_back(compile_child(*ce.case_checks[i].when_expr));
             }
             if (ce.case_checks[i].then_expr) {
                 if (all_lit_varchar && !IsConstVarcharOrNullArm(*ce.case_checks[i].then_expr)) {
                     all_lit_varchar = false;
                 }
-                node->children.push_back(CompileExprRecursive(*ce.case_checks[i].then_expr,
-                                                              inside_sql_try, depth + 1,
-                                                              error_out));
+                node->children.push_back(compile_child(*ce.case_checks[i].then_expr));
             } else {
                 all_lit_varchar = false;
             }
@@ -560,8 +1422,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             if (all_lit_varchar && !IsConstVarcharOrNullArm(*ce.else_expr)) {
                 all_lit_varchar = false;
             }
-            node->children.push_back(
-                CompileExprRecursive(*ce.else_expr, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*ce.else_expr));
         }
         if (all_lit_varchar) {
             node->flags |= expr_plan_flags::kCaseLiteralStringEnum;
@@ -573,18 +1434,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
         const ExpressionType et = op.GetExpressionType();
         if (et == ExpressionType::OPERATOR_TRY) {
-            node->kind = ExprOpDispatchKind::SqlTryOperator;
-            if (op.children.size() == 1u && op.children[0]) {
-                auto retry = nullable_operands::PlanRetry(*op.children[0], node->nullable_first, node->nullable_cast_spec);
-                if (retry) node->nullable_retry.reset(retry.release());
-            }
-            node->children.reserve(op.children.size());
-            for (size_t i = 0u; i < op.children.size(); ++i) {
-                if (op.children[i]) {
-                    node->children.push_back(
-                        CompileExprRecursive(*op.children[i], true, depth + 1, error_out));
-                }
-            }
+            CompileSqlTryOperator(op, node, depth, budget, error_out);
             return node;
         }
         if (et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) {
@@ -603,12 +1453,9 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
                 node->flags |= (expr_plan_flags::kSplitPartCoalesceMacro |
                                 expr_plan_flags::kDynSpecDirectString);
                 node->children.reserve(3u);
-                node->children.push_back(
-                    CompileExprRecursive(*sp_src, inside_sql_try, depth + 1, error_out));
-                node->children.push_back(
-                    CompileExprRecursive(*sp_delim, inside_sql_try, depth + 1, error_out));
-                node->children.push_back(
-                    CompileExprRecursive(*sp_idx, inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*sp_src));
+                node->children.push_back(compile_child(*sp_delim));
+                node->children.push_back(compile_child(*sp_idx));
                 return node;
             }
             node->kind = ExprOpDispatchKind::Coalesce;
@@ -635,8 +1482,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->children.reserve(op.children.size());
         for (size_t i = 0u; i < op.children.size(); ++i) {
             if (op.children[i]) {
-                node->children.push_back(
-                    CompileExprRecursive(*op.children[i], inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*op.children[i]));
             }
         }
         return node;
@@ -651,20 +1497,16 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->children.reserve(agg.children.size() + (agg.filter ? 1u : 0u) + n_ord);
         for (size_t i = 0u; i < agg.children.size(); ++i) {
             if (agg.children[i]) {
-                node->children.push_back(
-                    CompileExprRecursive(*agg.children[i], inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*agg.children[i]));
             }
         }
         if (agg.filter) {
-            node->children.push_back(
-                CompileExprRecursive(*agg.filter, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*agg.filter));
         }
         if (agg.order_bys) {
             for (size_t i = 0u; i < agg.order_bys->orders.size(); ++i) {
                 if (agg.order_bys->orders[i].expression) {
-                    node->children.push_back(CompileExprRecursive(
-                        *agg.order_bys->orders[i].expression, inside_sql_try, depth + 1,
-                        error_out));
+                    node->children.push_back(compile_child(*agg.order_bys->orders[i].expression));
                 }
             }
         }
@@ -683,49 +1525,38 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         node->children.reserve(est_children);
         for (size_t i = 0u; i < win.partitions.size(); ++i) {
             if (win.partitions[i]) {
-                node->children.push_back(
-                    CompileExprRecursive(*win.partitions[i], inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*win.partitions[i]));
             }
         }
         for (size_t i = 0u; i < win.orders.size(); ++i) {
             if (win.orders[i].expression) {
-                node->children.push_back(CompileExprRecursive(*win.orders[i].expression,
-                                                              inside_sql_try, depth + 1,
-                                                              error_out));
+                node->children.push_back(compile_child(*win.orders[i].expression));
             }
         }
         for (size_t i = 0u; i < win.children.size(); ++i) {
             if (win.children[i]) {
-                node->children.push_back(
-                    CompileExprRecursive(*win.children[i], inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*win.children[i]));
             }
         }
         for (size_t i = 0u; i < win.arg_orders.size(); ++i) {
             if (win.arg_orders[i].expression) {
-                node->children.push_back(CompileExprRecursive(*win.arg_orders[i].expression,
-                                                              inside_sql_try, depth + 1,
-                                                              error_out));
+                node->children.push_back(compile_child(*win.arg_orders[i].expression));
             }
         }
         if (win.start_expr) {
-            node->children.push_back(
-                CompileExprRecursive(*win.start_expr, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*win.start_expr));
         }
         if (win.end_expr) {
-            node->children.push_back(
-                CompileExprRecursive(*win.end_expr, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*win.end_expr));
         }
         if (win.offset_expr) {
-            node->children.push_back(
-                CompileExprRecursive(*win.offset_expr, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*win.offset_expr));
         }
         if (win.default_expr) {
-            node->children.push_back(
-                CompileExprRecursive(*win.default_expr, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*win.default_expr));
         }
         if (win.filter_expr) {
-            node->children.push_back(
-                CompileExprRecursive(*win.filter_expr, inside_sql_try, depth + 1, error_out));
+            node->children.push_back(compile_child(*win.filter_expr));
         }
         return node;
     }
@@ -747,8 +1578,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
                 if (fn.children[i]->return_type.id() == LogicalTypeId::UHUGEINT) {
                     any_u128 = true;
                 }
-                node->children.push_back(
-                    CompileExprRecursive(*fn.children[i], inside_sql_try, depth + 1, error_out));
+                node->children.push_back(compile_child(*fn.children[i]));
             }
         }
 
@@ -1038,6 +1868,26 @@ const CompiledExprNode *FindInSubtree(const CompiledExprNode &node, const Expres
     if (node.source_expr == expr) {
         return &node;
     }
+    if (node.sql_try_plan) {
+        const auto &slots = node.sql_try_plan->checked_text_casts;
+        for (size_t i = 0u; i < slots.size(); ++i) {
+            if (slots[i].compiled_source) {
+                const CompiledExprNode *hit = FindInSubtree(*slots[i].compiled_source, expr);
+                if (hit != nullptr) {
+                    return hit;
+                }
+            }
+            for (size_t g = 0u; g < slots[i].guards.size(); ++g) {
+                if (slots[i].guards[g].compiled_expr) {
+                    const CompiledExprNode *hit =
+                        FindInSubtree(*slots[i].guards[g].compiled_expr, expr);
+                    if (hit != nullptr) {
+                        return hit;
+                    }
+                }
+            }
+        }
+    }
     for (size_t i = 0u; i < node.children.size(); ++i) {
         if (node.children[i]) {
             const CompiledExprNode *hit = FindInSubtree(*node.children[i], expr);
@@ -1171,14 +2021,91 @@ bool VerifyTreeRecursive(const ExecNode &node, int depth, std::string *error_out
 
 std::shared_ptr<CompiledExprNode> CompilePhysicalExprNode(const Expression &expr,
                                                           std::string *error_out) {
-    auto node = CompileExprRecursive(expr, false, 0, error_out);
+    SqlTryCompileBudget budget;
+    auto node = CompileExprRecursive(expr, false, 0, budget, error_out);
     StampPredicateOrder(*node);
     return node;
+}
+
+static bool SqlTryPlanHasUnset(const CompiledSqlTryPlan &tp) {
+    if (tp.exec_mode == SqlTryExecMode::Unset) {
+        return true;
+    }
+    if (tp.exec_mode == SqlTryExecMode::VmNullOnError && !tp.vm_null_on_error_prog) {
+        return true;
+    }
+    if (tp.exec_mode == SqlTryExecMode::TemporalNullOnError &&
+        tp.temporal_handler == SqlTryTemporalHandler::None) {
+        return true;
+    }
+    if (tp.exec_mode == SqlTryExecMode::MaskedHostSlab &&
+        (!tp.allow_masked_host || !tp.host_op_expr)) {
+        return true;
+    }
+    if (tp.exec_mode == SqlTryExecMode::Evaluate &&
+        (tp.vm_null_on_error_prog || !tp.checked_text_casts.empty())) {
+        if (tp.allow_masked_host || !tp.vm_null_on_error_prog || !tp.vm_null_on_error_prog->ok ||
+            (tp.vm_null_on_error_prog->program.flags &
+             ::tenzza::try_evaluation::kExprNullOnError) == 0u ||
+            tp.checked_text_casts.empty() ||
+            tp.checked_text_casts.size() > nullable_operands::kMaxCheckedTextSlots) {
+            return true;
+        }
+        for (size_t i = 0u; i < tp.checked_text_casts.size(); ++i) {
+            const CheckedTextCastSlot &slot = tp.checked_text_casts[i];
+            const bool is_try_varchar =
+                slot.cast_kind == CheckedTextCastKind::TryVarcharTryCast ||
+                slot.cast_kind == CheckedTextCastKind::TryVarcharExtCast;
+            if (!is_try_varchar || !slot.guards.empty() || !slot.source_expr ||
+                !slot.compiled_source || CompiledExprTreeHasUnset(*slot.compiled_source) ||
+                CompiledExprTreeHasAllowedMaskedHost(*slot.compiled_source)) {
+                return true;
+            }
+        }
+    }
+    if (tp.exec_mode == SqlTryExecMode::CheckedText) {
+        if (tp.checked_text_casts.empty() ||
+            tp.checked_text_casts.size() > nullable_operands::kMaxCheckedTextSlots ||
+            !tp.body_try_plan || tp.body_try_plan->exec_mode == SqlTryExecMode::CheckedText ||
+            SqlTryPlanHasUnset(*tp.body_try_plan)) {
+            return true;
+        }
+        for (size_t i = 0u; i < tp.checked_text_casts.size(); ++i) {
+            const CheckedTextCastSlot &slot = tp.checked_text_casts[i];
+            if (slot.cast_kind == CheckedTextCastKind::None || !slot.source_expr ||
+                !slot.compiled_source || CompiledExprTreeHasUnset(*slot.compiled_source) ||
+                CompiledExprTreeHasAllowedMaskedHost(*slot.compiled_source) ||
+                slot.guards.size() > nullable_operands::kMaxCheckedTextGuardsPerSlot) {
+                return true;
+            }
+            for (size_t g = 0u; g < slot.guards.size(); ++g) {
+                if (!slot.guards[g].expr || !slot.guards[g].compiled_expr ||
+                    CompiledExprTreeHasUnset(*slot.guards[g].compiled_expr) ||
+                    CompiledExprTreeHasAllowedMaskedHost(*slot.guards[g].compiled_expr)) {
+                    return true;
+                }
+                if (slot.guards[g].vm_null_on_error_prog &&
+                    (!slot.guards[g].vm_null_on_error_prog->ok ||
+                     (slot.guards[g].vm_null_on_error_prog->program.flags &
+                      ::tenzza::try_evaluation::kExprNullOnError) == 0u ||
+                     slot.guards[g].vm_null_on_error_prog->program.output_dtype !=
+                         static_cast<uint8_t>(TENZZA_DTYPE_BOOL))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 bool CompiledExprTreeHasUnset(const CompiledExprNode &node) {
     if (node.kind == ExprOpDispatchKind::Unset) {
         return true;
+    }
+    if (node.kind == ExprOpDispatchKind::SqlTryOperator) {
+        if (!node.sql_try_plan || SqlTryPlanHasUnset(*node.sql_try_plan)) {
+            return true;
+        }
     }
     for (size_t i = 0u; i < node.children.size(); ++i) {
         if (node.children[i] && CompiledExprTreeHasUnset(*node.children[i])) {

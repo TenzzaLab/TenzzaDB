@@ -283,6 +283,12 @@ bool EvalDateTruncConstUnitColOnGpu(ExecRuntimeState &state, const BoundFunction
     return RunSynthTemporalFnOnGpu(state, orig_fn, out_type, std::move(ch), {&src_in}, site, out_col);
 }
 
+DeviceColumn BuildActiveValMaskOnGpu(ExecRuntimeState &state, const DeviceTable &input, const DeviceColumn &col) {
+    DeviceColumn nn = expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_IS_NOT_NULL, col, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+    if (!input.has_filter_bitmask || input.filter_bitmask.Empty()) return nn;
+    nn.valid_bits = input.filter_bitmask.Share(); nn.has_nulls = true; return expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_IS_TRUE, nn, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+}
+
 bool EvalDateTruncOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                         ExprLoweringSite site, DeviceColumn &out_col) {
     bool u_null = false; std::string u_str;
@@ -303,7 +309,7 @@ bool EvalDateTruncOnGpu(ExecRuntimeState &state, const DeviceTable &input, const
     DeviceColumn unit_col = EvaluateExprOnGpu(state, input, *fn.children[0], site);
     DeviceColumn val_col = EvaluateExprOnGpu(state, input, *fn.children[1], site);
     if (unit_col.logical_type.id() != LogicalTypeId::VARCHAR) return false;
-    DeviceColumn val_nn = expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_IS_NOT_NULL, val_col, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+    DeviceColumn val_nn = BuildActiveValMaskOnGpu(state, input, val_col);
     DeviceColumn active_unit = expr_eval_detail::EvalCaseWhenVmOp(state, val_nn, unit_col, MakeAllNullColumnOnGpu(LogicalType::VARCHAR, n, state.device_id), LogicalType::VARCHAR);
     std::vector<DeviceColumn> key_cols; key_cols.push_back(ShareColumn(active_unit));
     DeviceColumn dense_gid; std::vector<DeviceColumn> uniq_keys; uint64_t num_units = 0ULL;
@@ -373,7 +379,7 @@ bool EvalTimeBucketOnGpu(ExecRuntimeState &state, const DeviceTable &input, cons
     if (iv_const && (!arg2_iv || off_const) && (!arg2_tz || tz_const))
         return EvalConstTimeBucketColsOnGpu(state, fn, const_iv, src_col, orig_ptr, arg2_iv ? &const_off : nullptr, arg2_tz ? &const_tz : nullptr, site, out_col);
 
-    DeviceColumn src_nn = expr_eval_detail::EvalUnaryVmOp(state, TENZZA_EOP_IS_NOT_NULL, src_col, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+    DeviceColumn src_nn = BuildActiveValMaskOnGpu(state, input, src_col);
     std::vector<DeviceColumn> dyn_keys;
     auto push_dyn_key = [&](const Expression &e, const LogicalType &lt) -> int {
         DeviceColumn col = EvaluateExprOnGpu(state, input, e, site);

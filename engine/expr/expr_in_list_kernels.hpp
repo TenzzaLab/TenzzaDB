@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Decimal exponent and compressed date parsing changes are licensed under MITNAR-1.0.
+// Interval cast diagnostics are licensed under LicenseRef-MITNAR-1.0.
 // GPU device helpers and kernels for extended expression operators:
 //   - Large-list `col [NOT] IN (list_col)` (fixed-width, INT128, FLAT/compressed VARCHAR)
 //   - `TRY_CAST(VARCHAR AS target)` (FLAT, VARCHAR_NATIVE_REF, VARCHAR_DICT_REF)
@@ -727,12 +729,9 @@ __device__ inline bool ParseDecimal128DuckDB(const uint8_t *s, uint32_t len, uin
             for (int32_t i = 0; i < -e; ++i) { const __int128 m = res % 10; rup = neg ? (m <= -5) : (m >= 5); res /= 10; if (res == 0) break; }
             if (rup) res += neg ? -1 : 1;
         } else {
-            for (int32_t i = 0; i < e && res != 0; ++i) {
-                if (dig_cnt == static_cast<uint8_t>(width - scale) ||
-                    (neg ? (res <= (-limit) / 10) : (res >= limit / 10))) return false;
-                ++dig_cnt;
-                res *= 10;
-            }
+            constexpr __int128 minimum = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127u);
+            return tenzza::common::text::printf_cast::AppendDecimalExponent(
+                res, e, width - scale - dig_cnt, minimum, ~minimum);
         }
         return true;
     };
@@ -952,58 +951,314 @@ __device__ inline bool ParseTimeTzDuckDB(const uint8_t *text, uint32_t len, int3
     return true;
 }
 
-// Streaming FSST decode into a bounded 256-byte stack buffer (trimming leading spaces unless
-// `preserve_ws` is set for BOOL). Sets `may_be_valid_ovf = true` iff non-whitespace payload
-// exceeds `cap` AND its first byte could begin a valid >256-byte numeric/NaN(...) literal.
+constexpr uint32_t kTryCastFsstStackCap = 256u;
+
+__device__ __forceinline__ bool IsHexDigitByte(uint8_t c) {
+    const uint8_t lc = AsciiLower(c);
+    return IsAsciiDigit(c) || (lc >= static_cast<uint8_t>('a') && lc <= static_cast<uint8_t>('f'));
+}
+
+__device__ __forceinline__ bool IsDecNumCharOrSpace(uint8_t c) {
+    return IsAsciiDigit(c) || c == static_cast<uint8_t>('.') || c == static_cast<uint8_t>('_') ||
+           c == static_cast<uint8_t>('+') || c == static_cast<uint8_t>('-') ||
+           c == static_cast<uint8_t>('e') || c == static_cast<uint8_t>('E') || IsAsciiSpace(c);
+}
+
+// Necessary first-byte filter after leading whitespace skip (or raw byte 0 when preserve_ws).
+// Returns false ONLY when no string starting with `b` can succeed (or raise an interval error)
+// in the exact flat parser for `target_kind`.
+__device__ __forceinline__ bool CanFirstPayloadByteBeValid(uint8_t b, int32_t target_kind) {
+    const uint8_t lb = AsciiLower(b);
+    switch (target_kind) {
+    case TENZZA_TRYCAST_BOOL:
+        return lb == static_cast<uint8_t>('t') || lb == static_cast<uint8_t>('f') ||
+               lb == static_cast<uint8_t>('y') || lb == static_cast<uint8_t>('n') ||
+               b == static_cast<uint8_t>('0') || b == static_cast<uint8_t>('1');
+    case TENZZA_TRYCAST_I8:
+    case TENZZA_TRYCAST_I16:
+    case TENZZA_TRYCAST_I32:
+    case TENZZA_TRYCAST_I64:
+    case TENZZA_TRYCAST_U8:
+    case TENZZA_TRYCAST_U16:
+    case TENZZA_TRYCAST_U32:
+    case TENZZA_TRYCAST_U64:
+    case TENZZA_TRYCAST_DECIMAL64:
+    case 14: // HUGEINT / DECIMAL128
+        return IsAsciiDigit(b) || b == static_cast<uint8_t>('+') ||
+               b == static_cast<uint8_t>('-') || b == static_cast<uint8_t>('.');
+    case TENZZA_TRYCAST_F32:
+    case TENZZA_TRYCAST_F64:
+        return IsAsciiDigit(b) || b == static_cast<uint8_t>('+') ||
+               b == static_cast<uint8_t>('-') || b == static_cast<uint8_t>('.') ||
+               lb == static_cast<uint8_t>('n') || lb == static_cast<uint8_t>('i');
+    case TENZZA_TRYCAST_DATE:
+    case TENZZA_TRYCAST_TIMESTAMP:
+        return IsAsciiDigit(b) || b == static_cast<uint8_t>('-') ||
+               lb == static_cast<uint8_t>('i') || lb == static_cast<uint8_t>('e');
+    case 15: // TIME_TZ
+        return IsAsciiDigit(b) || b == static_cast<uint8_t>('-') ||
+               lb == static_cast<uint8_t>('e');
+    case kIntervalCastKind:
+        return IsAsciiDigit(b) || b == static_cast<uint8_t>('-') ||
+               b == static_cast<uint8_t>('@') || b == static_cast<uint8_t>(' ') ||
+               b == static_cast<uint8_t>('\t') || b == static_cast<uint8_t>('\n');
+    default:
+        return true;
+    }
+}
+
+__device__ inline bool CanOverflowTimestampPrefixBeValid(const uint8_t *buf, uint32_t len,
+                                                         uint8_t next_b, bool allow_infinity) {
+    auto byte_at = [&](uint32_t idx) -> uint8_t { return (idx < len) ? buf[idx] : next_b; };
+    const uint32_t q = (buf[0] == static_cast<uint8_t>('-')) ? 1u : 0u;
+    if (allow_infinity && MatchCiLiteral(buf, len, q, "infinity", 8u)) {
+        for (uint32_t i = q + 8u; i <= len; ++i) {
+            if (!IsAsciiSpace(byte_at(i))) return false;
+        }
+        return true;
+    }
+    if (MatchCiLiteral(buf, len, q, "epoch", 5u)) {
+        for (uint32_t i = q + 5u; i <= len; ++i) {
+            if (!IsAsciiSpace(byte_at(i))) return false;
+        }
+        return true;
+    }
+    if (q >= len || !IsAsciiDigit(buf[q])) return false;
+    uint32_t nz = q;
+    while (nz < len && buf[nz] == static_cast<uint8_t>('0')) ++nz;
+    // ParseDatePrefixDuckDB consumes at most 21 bytes after leading year zeros.
+    if (nz + 22u > len) return true;
+    uint32_t pos = 0u;
+    int32_t days = 0;
+    int special = 0;
+    if (!ParseDatePrefixDuckDB(buf, len, pos, days, special)) return false;
+    if (pos < len &&
+        (buf[pos] == static_cast<uint8_t>(' ') || buf[pos] == static_cast<uint8_t>('T'))) {
+        ++pos;
+    }
+    while (pos < len && IsAsciiSpace(buf[pos])) ++pos;
+    if (pos < len) {
+        if (!IsAsciiDigit(buf[pos])) return false;
+        if (pos + 10u <= len) {
+            const uint32_t h0 = pos;
+            while (pos < len && IsAsciiDigit(buf[pos]) && (pos - h0) <= 9u) ++pos;
+            if ((pos - h0) > 9u || pos >= len || buf[pos] != static_cast<uint8_t>(':')) {
+                return false;
+            }
+        }
+    } else if (!IsAsciiSpace(next_b) && !IsAsciiDigit(next_b)) {
+        return false;
+    }
+    return true;
+}
+
+// Sound prefix rejection when decoded FSST payload exceeds `len` bytes (`next_b` is byte `len`).
+// Returns false ONLY when no continuation can make the exact flat parser succeed (or raise
+// an interval error / unsupported named timezone signal).
+__device__ inline bool CanOverflowPrefixBeValid(const uint8_t *buf, uint32_t len, uint8_t next_b,
+                                                int32_t target_kind, uint8_t out_dtype) {
+    if (len < 2u) return true;
+    auto byte_at = [&](uint32_t idx) -> uint8_t { return (idx < len) ? buf[idx] : next_b; };
+    switch (target_kind) {
+    case TENZZA_TRYCAST_BOOL:
+        return false;
+    case TENZZA_TRYCAST_I8:
+    case TENZZA_TRYCAST_I16:
+    case TENZZA_TRYCAST_I32:
+    case TENZZA_TRYCAST_I64:
+    case TENZZA_TRYCAST_U8:
+    case TENZZA_TRYCAST_U16:
+    case TENZZA_TRYCAST_U32:
+    case TENZZA_TRYCAST_U64: {
+        const bool is_signed = tenzza::common::text::printf_cast::IsSignedIntCastDType(out_dtype);
+        if (buf[0] == static_cast<uint8_t>('-') && !is_signed) {
+            for (uint32_t i = 1u; i <= len; ++i) {
+                if (byte_at(i) != static_cast<uint8_t>('0')) return false;
+            }
+            return true;
+        }
+        if (buf[0] == static_cast<uint8_t>('0') &&
+            (AsciiLower(buf[1]) == static_cast<uint8_t>('x') ||
+             AsciiLower(buf[1]) == static_cast<uint8_t>('b'))) {
+            const bool is_hex = (AsciiLower(buf[1]) == static_cast<uint8_t>('x'));
+            auto is_base_dig = [&](uint8_t ch) -> bool {
+                return is_hex ? IsHexDigitByte(ch)
+                              : (ch == static_cast<uint8_t>('0') ||
+                                 ch == static_cast<uint8_t>('1'));
+            };
+            if (!is_base_dig(byte_at(2u))) return false;
+            bool prev_us = false;
+            for (uint32_t i = 3u; i <= len; ++i) {
+                const uint8_t ch = byte_at(i);
+                if (ch == static_cast<uint8_t>('_')) {
+                    if (prev_us) return false;
+                    prev_us = true;
+                } else if (is_base_dig(ch)) {
+                    prev_us = false;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (uint32_t i = 0u; i <= len; ++i) {
+            if (!IsDecNumCharOrSpace(byte_at(i))) return false;
+        }
+        return true;
+    }
+    case TENZZA_TRYCAST_DECIMAL64:
+    case 14: { // HUGEINT / DECIMAL128
+        if (buf[0] == static_cast<uint8_t>('0') &&
+            (AsciiLower(buf[1]) == static_cast<uint8_t>('x') ||
+             AsciiLower(buf[1]) == static_cast<uint8_t>('b'))) {
+            return false;
+        }
+        for (uint32_t i = 0u; i <= len; ++i) {
+            if (!IsDecNumCharOrSpace(byte_at(i))) return false;
+        }
+        return true;
+    }
+    case TENZZA_TRYCAST_F32:
+    case TENZZA_TRYCAST_F64: {
+        uint32_t q = 0u;
+        if (q < len && buf[q] == static_cast<uint8_t>('+')) ++q;
+        if (q < len && buf[q] == static_cast<uint8_t>('-')) ++q;
+        if (q < len && (IsAsciiDigit(buf[q]) || buf[q] == static_cast<uint8_t>('.'))) {
+            for (uint32_t i = q; i <= len; ++i) {
+                if (!IsDecNumCharOrSpace(byte_at(i))) return false;
+            }
+            return true;
+        }
+        if (MatchCiLiteral(buf, len, q, "nan", 3u)) {
+            uint32_t k = q + 3u;
+            if (k < len && buf[k] == static_cast<uint8_t>('(')) {
+                ++k;
+                while (k <= len && byte_at(k) != static_cast<uint8_t>(')')) {
+                    const uint8_t c = byte_at(k);
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          IsAsciiDigit(c) || c == static_cast<uint8_t>('_'))) {
+                        return false;
+                    }
+                    ++k;
+                }
+                if (k <= len) {
+                    ++k;
+                    while (k <= len) {
+                        if (!IsAsciiSpace(byte_at(k))) return false;
+                        ++k;
+                    }
+                }
+                return true;
+            }
+            while (k <= len) {
+                if (!IsAsciiSpace(byte_at(k))) return false;
+                ++k;
+            }
+            return true;
+        }
+        if (MatchCiLiteral(buf, len, q, "inf", 3u)) {
+            uint32_t k = q + (MatchCiLiteral(buf, len, q + 3u, "inity", 5u) ? 8u : 3u);
+            while (k <= len) {
+                if (!IsAsciiSpace(byte_at(k))) return false;
+                ++k;
+            }
+            return true;
+        }
+        return false;
+    }
+    case TENZZA_TRYCAST_DATE: {
+        const uint32_t q = (buf[0] == static_cast<uint8_t>('-')) ? 1u : 0u;
+        if (MatchCiLiteral(buf, len, q, "infinity", 8u)) {
+            for (uint32_t i = q + 8u; i <= len; ++i) {
+                if (!IsAsciiSpace(byte_at(i))) return false;
+            }
+            return true;
+        }
+        if (MatchCiLiteral(buf, len, q, "epoch", 5u)) {
+            for (uint32_t i = q + 5u; i <= len; ++i) {
+                if (!IsAsciiSpace(byte_at(i))) return false;
+            }
+            return true;
+        }
+        return q < len && IsAsciiDigit(buf[q]);
+    }
+    case TENZZA_TRYCAST_TIMESTAMP:
+        return CanOverflowTimestampPrefixBeValid(buf, len, next_b, true);
+    case 15: { // TIME_TZ: clock OR non-infinity timestamp
+        if (IsAsciiDigit(buf[0])) {
+            uint32_t pos = 0u;
+            while (pos < len && IsAsciiDigit(buf[pos]) && pos <= 9u) ++pos;
+            if (pos >= 1u && pos <= 9u && pos < len && buf[pos] == static_cast<uint8_t>(':')) {
+                return true;
+            }
+        }
+        return CanOverflowTimestampPrefixBeValid(buf, len, next_b, false);
+    }
+    case kIntervalCastKind: {
+        uint32_t pos = (buf[0] == static_cast<uint8_t>('@')) ? 1u : 0u;
+        while (pos <= len && (byte_at(pos) == static_cast<uint8_t>(' ') ||
+                              byte_at(pos) == static_cast<uint8_t>('\t') ||
+                              byte_at(pos) == static_cast<uint8_t>('\n'))) {
+            ++pos;
+        }
+        if (pos > len) return true;
+        if (byte_at(pos) == static_cast<uint8_t>('-')) {
+            ++pos;
+            if (pos > len) return true;
+        }
+        return IsAsciiDigit(byte_at(pos));
+    }
+    default:
+        return true;
+    }
+}
+
+// Streaming FSST decode into a bounded stack buffer without lossy truncation.
+// Numeric DATE collapses redundant leading year zeros and reads only its prefix.
+// Sets `may_be_valid_ovf = true` iff payload exceeds `cap` AND cannot be proven invalid
+// from the prefix (so the caller routes the full decoded row to the exact flat parser).
 __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen,
                                             const uint64_t *sym, const uint8_t *slen,
-                                            bool preserve_ws, uint8_t *buf, uint32_t cap,
-                                            uint32_t &out_len, bool &may_be_valid_ovf) {
+                                            int32_t target_kind, uint8_t out_dtype, uint8_t *buf,
+                                            uint32_t cap, uint32_t &out_len,
+                                            bool &may_be_valid_ovf) {
     out_len = 0u;
     may_be_valid_ovf = false;
+    const bool preserve_ws = target_kind == TENZZA_TRYCAST_BOOL || target_kind == kIntervalCastKind;
+    bool date_complete = false;
     bool skipping_lead = !preserve_ws;
-    bool hit_cap = false;
-    const uint32_t payload_cap = (!preserve_ws && cap > 1u) ? (cap - 1u) : cap;
 
     auto emit_byte = [&](uint8_t b) -> bool {
         if (skipping_lead) {
             if (IsAsciiSpace(b)) return true;
             skipping_lead = false;
         }
-        if (!hit_cap) {
-            if (out_len < payload_cap) {
-                buf[out_len++] = b;
+        if (out_len == 0u && !CanFirstPayloadByteBeValid(b, target_kind)) {
+            return false;
+        }
+        if (target_kind == TENZZA_TRYCAST_BOOL && out_len >= 5u) {
+            return false;
+        }
+        if (target_kind == TENZZA_TRYCAST_DATE) {
+            // Collapse redundant leading year zeros. The longest numeric
+            // prefix is sign + 9 year digits + two separators + MM + DD
+            // + optional " (BC)" + one byte to reject a trailing digit.
+            constexpr uint32_t date_bytes = 1u + 9u + 2u + 2u + 2u + 5u + 1u;
+            const uint32_t year = (out_len && buf[0] == '-') ? 1u : 0u;
+            if (out_len == year + 1u && buf[year] == '0' && IsAsciiDigit(b)) {
+                buf[year] = b;
                 return true;
             }
-            hit_cap = true;
-        }
-        if (!preserve_ws && IsAsciiSpace(b)) {
-            if (out_len == payload_cap && out_len < cap) {
-                buf[out_len++] = static_cast<uint8_t>(' ');
+            if (out_len == date_bytes && IsAsciiDigit(buf[year])) {
+                date_complete = true;
+                return false;
             }
+        }
+        if (out_len < cap) {
+            buf[out_len++] = b;
             return true;
         }
-        if (!preserve_ws && out_len > 0u) {
-            const uint32_t q = (buf[0] == '+' || buf[0] == '-') ? 1u : 0u;
-            if (q + 4u <= out_len && AsciiLower(buf[q]) == 'n' && AsciiLower(buf[q + 1u]) == 'a' &&
-                AsciiLower(buf[q + 2u]) == 'n' && buf[q + 3u] == '(') {
-                may_be_valid_ovf = true;
-            } else if (q < out_len && (IsAsciiDigit(buf[q]) || buf[q] == '.')) {
-                bool ok_n = true;
-                for (uint32_t k = q; k < out_len; ++k) {
-                    const uint8_t ch = buf[k];
-                    if (!(IsAsciiDigit(ch) || ch == '.' || ch == '_' || ch == '+' || ch == '-' ||
-                          ch == 'e' || ch == 'E')) { ok_n = false; break; }
-                }
-                if (!ok_n && q + 200u <= out_len) {
-                    ok_n = true;
-                    for (uint32_t k = q; k < q + 200u; ++k) {
-                        if (buf[k] != '0') { ok_n = false; break; }
-                    }
-                }
-                may_be_valid_ovf = ok_n;
-            }
-        }
+        may_be_valid_ovf = CanOverflowPrefixBeValid(buf, out_len, b, target_kind, out_dtype);
         return false;
     };
 
@@ -1011,20 +1266,64 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
         const uint8_t c = cbytes[i];
         if (c == 255u) {
             if (i + 1u < clen) {
-                if (!emit_byte(cbytes[i + 1u])) return false;
+                if (!emit_byte(cbytes[i + 1u])) return date_complete;
             }
             i += 2u;
         } else {
             uint64_t w = sym[c];
             const uint32_t L = static_cast<uint32_t>(slen[c]);
             for (uint32_t k = 0u; k < L; ++k) {
-                if (!emit_byte(static_cast<uint8_t>(w & 0xFFu))) return false;
+                if (!emit_byte(static_cast<uint8_t>(w & 0xFFu))) return date_complete;
                 w >>= 8u;
             }
             i += 1u;
         }
     }
     return true;
+}
+
+__device__ __forceinline__ uint64_t FsstMeasureLen64Dev(const uint8_t *cptr, uint32_t clen,
+                                                         const uint8_t *slen) {
+    uint64_t out = 0ULL;
+    for (uint32_t i = 0u; i < clen;) {
+        const uint8_t c = cptr[i];
+        if (c == 255u) {
+            if (i + 1u < clen) ++out;
+            i += 2u;
+        } else {
+            out += static_cast<uint64_t>(slen[c]);
+            ++i;
+        }
+    }
+    return out;
+}
+
+__device__ __forceinline__ VarcharNativeRowSpan ReadVNativeDictEntryDev(
+    const VarcharSrcDev &src, const uint32_t *d_seg_base, uint32_t eid, const uint64_t *&sym,
+    const uint8_t *&slen) {
+    sym = nullptr;
+    slen = nullptr;
+    VarcharNativeRowSpan sp{};
+    uint32_t lo = 0u, hi = src.flex.vn.num_segs;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (d_seg_base[mid] <= eid) lo = mid;
+        else hi = mid;
+    }
+    const uint32_t code = eid - d_seg_base[lo];
+    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+        src.flex.vn.d_segs[lo], nullptr, src.flex.vn.d_idx, src.flex.vn.d_bytes, nullptr, nullptr,
+        src.flex.vn.d_fsst_syms, src.flex.vn.d_fsst_slens);
+    if (sv.IsNullCode(code)) {
+        sp.is_null = 1u;
+        return sp;
+    }
+    sp = sv.ReadEntryRaw(code);
+    if (sp.is_fsst != 0u) {
+        sym = sv.FsstSyms();
+        slen = sv.FsstSlens();
+    }
+    return sp;
 }
 
 __device__ inline bool EvalTryCastOneStr(const uint8_t *ptr, uint32_t len, int32_t target_kind,
@@ -1059,32 +1358,28 @@ __device__ inline bool EvalTryCastOneStr(const uint8_t *ptr, uint32_t len, int32
     }
 }
 
-__device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
-                                             const uint64_t *sym, const uint8_t *slen,
-                                             int32_t target_kind, int32_t dec_width,
-                                             int32_t dec_scale, uint8_t out_dtype,
-                                             uint8_t is_tstz, int32_t default_tz_off_sec,
-                                             TenzzaI128 &out128, uint64_t &out64,
-                                             bool &row_unsup, bool &row_fsst_ovf) {
+__device__ inline bool EvalTryCastFlatBytesDev(const uint8_t *p, uint32_t plen, bool dec_ok,
+                                               int32_t target_kind, int32_t dec_width,
+                                               int32_t dec_scale, uint8_t out_dtype,
+                                               uint8_t is_tstz, int32_t default_tz_off_sec,
+                                               TenzzaI128 &out128, uint64_t &out64,
+                                               bool &row_unsup, uint8_t &numeric_error) {
     out128 = TenzzaI128{0ULL, 0LL};
     out64 = 0ULL;
     row_unsup = false;
-    row_fsst_ovf = false;
-    uint8_t dec_buf[256];
-    const uint8_t *p = sp.ptr;
-    uint32_t plen = sp.len;
-    bool dec_ok = (plen > 0u);
-    if (dec_ok && sp.is_fsst != 0u) {
-        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen,
-                                      target_kind == TENZZA_TRYCAST_BOOL || target_kind == kIntervalCastKind,
-                                      dec_buf, sizeof(dec_buf),
-                                      plen, row_fsst_ovf);
-        if (!dec_ok && target_kind == kIntervalCastKind) row_fsst_ovf = true;
-        p = dec_buf;
+    numeric_error = 0u;
+    if (target_kind == kIntervalCastKind) {
+        const bool valid = dec_ok && ParseIntervalDuckDB(p, plen, out128, numeric_error);
+        if (out_dtype == TENZZA_DTYPE_BOOL) {
+            // TRY(TRY_CAST(...) IS NULL) reports syntax failure as true
+            // and a raised numeric error as a NULL boolean.
+            out64 = valid ? 0ULL : 1ULL;
+            return numeric_error == 0u;
+        }
+        return valid;
     }
-    if (!dec_ok) return false;
+    if (!dec_ok || plen == 0u || p == nullptr) return false;
     if (out_dtype == TENZZA_DTYPE_I128) {
-        if (target_kind == kIntervalCastKind) return ParseIntervalDuckDB(p, plen, out128);
         if (dec_width > 0) {
             return ParseDecimal128DuckDB(p, plen, static_cast<uint8_t>(dec_width),
                                          static_cast<uint8_t>(dec_scale), out128);
@@ -1096,6 +1391,43 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
         return ParseTimestampDuckDB(p, plen, out64, default_tz_off_sec, &row_unsup);
     }
     return EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale, out_dtype, out64);
+}
+
+__device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
+                                             const uint64_t *sym, const uint8_t *slen,
+                                             int32_t target_kind, int32_t dec_width,
+                                             int32_t dec_scale, uint8_t out_dtype,
+                                             uint8_t is_tstz, int32_t default_tz_off_sec,
+                                             TenzzaI128 &out128, uint64_t &out64,
+                                             bool &row_unsup, bool &row_fsst_ovf,
+                                             uint8_t &numeric_error) {
+    out128 = TenzzaI128{0ULL, 0LL};
+    out64 = 0ULL;
+    row_unsup = false;
+    row_fsst_ovf = false;
+    numeric_error = 0u;
+    uint8_t dec_buf[kTryCastFsstStackCap];
+    const uint8_t *p = sp.ptr;
+    uint32_t plen = sp.len;
+    bool dec_ok = (plen > 0u);
+    if (dec_ok && sp.is_fsst != 0u) {
+        if (sym == nullptr || slen == nullptr) return false;
+        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, target_kind, out_dtype, dec_buf,
+                                      kTryCastFsstStackCap, plen, row_fsst_ovf);
+        if (row_fsst_ovf) return false;
+        p = dec_buf;
+    }
+    return EvalTryCastFlatBytesDev(p, plen, dec_ok, target_kind, dec_width, dec_scale, out_dtype,
+                                   is_tstz, default_tz_off_sec, out128, out64, row_unsup,
+                                   numeric_error);
+}
+
+// The first active failing row determines the exception. Dictionary
+// entries are evaluated out of row order, so reduce after the lookup.
+__device__ inline void RecordIntervalError(uint32_t *flags, uint64_t rows, uint64_t row, uint8_t code) {
+    if (!code) return;
+    const unsigned long long key = ((rows - 1ULL - row) << 2u) | code;
+    atomicMax(reinterpret_cast<unsigned long long *>(flags + 4u), key);
 }
 
 __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
@@ -1110,6 +1442,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     uint32_t local_parse_err = 0u;
     uint32_t local_unsup = 0u;
     uint32_t local_fsst_ovf = 0u;
+    uint64_t local_ovf_cnt = 0ULL;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
@@ -1129,7 +1462,10 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                 const uint64_t *sym = nullptr;
                 const uint8_t *slen = nullptr;
                 const VarcharNativeRowSpan sp = ReadVarcharSrcRowDev(src, row, sym, slen);
-                if (sp.is_null != 0u) {
+                if (sp.is_null && target_kind == kIntervalCastKind && out_dtype == TENZZA_DTYPE_BOOL) {
+                    tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 1ULL);
+                    vf = 1u;
+                } else if (sp.is_null != 0u) {
                     if (out_dtype == TENZZA_DTYPE_I128) {
                         static_cast<TenzzaI128 *>(dst_data)[row] = TenzzaI128{0ULL, 0LL};
                     } else {
@@ -1141,9 +1477,11 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                     uint64_t out64 = 0ULL;
                     bool row_unsup = false;
                     bool row_fsst_ovf = false;
+                    uint8_t numeric_error = 0u;
                     const bool ok = EvalTryCastRowSpanDev(
                         sp, sym, slen, target_kind, dec_width, dec_scale, out_dtype, is_tstz,
-                        default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf);
+                        default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf, numeric_error);
+                    RecordIntervalError(d_flags, row_count, row, numeric_error);
                     if (out_dtype == TENZZA_DTYPE_I128) {
                         static_cast<TenzzaI128 *>(dst_data)[row] =
                             ok ? out128 : TenzzaI128{0ULL, 0LL};
@@ -1152,11 +1490,13 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                     }
                     if (ok) {
                         vf = 1u;
+                    } else if (row_fsst_ovf) {
+                        local_fsst_ovf = 1u;
+                        ++local_ovf_cnt;
                     } else {
                         local_null = 1u;
-                        if (row_fsst_ovf) local_fsst_ovf = 1u;
                         if (row_unsup) local_unsup = 1u;
-                        if (strict_mode != 0u && !row_fsst_ovf) local_parse_err = 1u;
+                        if (strict_mode != 0u) local_parse_err = 1u;
                     }
                 }
             }
@@ -1167,6 +1507,197 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     const uint32_t err_mask = (local_parse_err != 0u ? 1u : 0u) | (local_unsup != 0u ? 2u : 0u) |
                               (local_fsst_ovf != 0u ? 4u : 0u);
     if (err_mask != 0u) atomicOr(&d_flags[1], err_mask);
+    if (local_ovf_cnt != 0ULL) {
+        atomicAdd(reinterpret_cast<unsigned long long *>(d_flags + 6u),
+                  static_cast<unsigned long long>(local_ovf_cnt));
+    }
+}
+
+__global__ __launch_bounds__(kBlockThreads) void CollectTryCastFsstOverflowKernel(
+    VarcharSrcDev src, uint64_t tile_start, uint64_t tile_end, int32_t target_kind,
+    uint8_t out_dtype, const uint64_t *__restrict__ d_filter_bits,
+    const uint64_t *__restrict__ dst_valid, uint32_t ovf_cap, uint64_t *__restrict__ d_ovf_rows,
+    uint32_t *__restrict__ d_ovf_lens, uint32_t *__restrict__ d_flags) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint64_t local_bytes = 0ULL;
+    uint32_t local_len_ovf = 0u;
+    for (uint64_t row = tile_start + static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         row < tile_end; row += stride) {
+        if (d_filter_bits != nullptr && !tenzza::expr::BitmaskValid(d_filter_bits, row)) continue;
+        if (dst_valid != nullptr && tenzza::expr::BitmaskValid(dst_valid, row)) continue;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const VarcharNativeRowSpan sp = ReadVarcharSrcRowDev(src, row, sym, slen);
+        if (sp.is_null != 0u || sp.is_fsst == 0u || sp.len <= (kTryCastFsstStackCap / 8u) ||
+            sym == nullptr || slen == nullptr) {
+            continue;
+        }
+        uint8_t dec_buf[kTryCastFsstStackCap];
+        uint32_t plen = 0u;
+        bool row_fsst_ovf = false;
+        (void)DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, target_kind, out_dtype, dec_buf,
+                                   kTryCastFsstStackCap, plen, row_fsst_ovf);
+        if (!row_fsst_ovf) continue;
+        const uint64_t dlen = FsstMeasureLen64Dev(sp.ptr, sp.len, slen);
+        if (dlen > kMaxU32) {
+            local_len_ovf = 1u;
+            continue;
+        }
+        const uint32_t pos = atomicAdd(&d_flags[8], 1u);
+        if (pos < ovf_cap) {
+            d_ovf_rows[pos] = row;
+            d_ovf_lens[pos] = static_cast<uint32_t>(dlen);
+            local_bytes += dlen;
+        }
+    }
+    if (local_bytes != 0ULL) {
+        atomicAdd(reinterpret_cast<unsigned long long *>(d_flags + 10u),
+                  static_cast<unsigned long long>(local_bytes));
+    }
+    if (local_len_ovf != 0u) atomicOr(&d_flags[1], 8u);
+}
+
+__global__ __launch_bounds__(kBlockThreads) void DecompressAndParseTryCastOverflowKernel(
+    VarcharSrcDev src, uint64_t total_rows, const uint64_t *__restrict__ d_ovf_rows,
+    const uint32_t *__restrict__ d_ovf_offs, const uint32_t *__restrict__ d_ovf_lens,
+    uint32_t batch_count, uint8_t *__restrict__ d_dec_buf, int32_t target_kind, int32_t dec_width,
+    int32_t dec_scale, uint8_t out_dtype, uint8_t strict_mode, uint8_t is_tstz,
+    int32_t default_tz_off_sec, void *__restrict__ dst_data, uint64_t *__restrict__ dst_valid,
+    uint32_t *__restrict__ d_flags) {
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    uint32_t local_null = 0u;
+    uint32_t local_parse_err = 0u;
+    uint32_t local_unsup = 0u;
+    for (uint32_t i = blockIdx.x * kBlockThreads + threadIdx.x; i < batch_count; i += stride) {
+        const uint64_t row = d_ovf_rows[i];
+        const uint32_t off = (d_ovf_offs != nullptr) ? d_ovf_offs[i] : 0u;
+        const uint32_t expected_len = d_ovf_lens[i];
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const VarcharNativeRowSpan sp = ReadVarcharSrcRowDev(src, row, sym, slen);
+        uint8_t *my_buf = d_dec_buf + off;
+        const uint32_t actual_len =
+            (sp.is_null == 0u && sp.is_fsst != 0u && sp.len > 0u && expected_len > 0u &&
+             sym != nullptr && slen != nullptr)
+                ? tenzza::common::storage_views::FsstDecompressTo(sp.ptr, sp.len, sym, slen, my_buf)
+                : 0u;
+        TenzzaI128 out128{0ULL, 0LL};
+        uint64_t out64 = 0ULL;
+        bool row_unsup = false;
+        uint8_t numeric_error = 0u;
+        const bool ok = EvalTryCastFlatBytesDev(
+            my_buf, actual_len, actual_len > 0u, target_kind, dec_width, dec_scale, out_dtype,
+            is_tstz, default_tz_off_sec, out128, out64, row_unsup, numeric_error);
+        RecordIntervalError(d_flags, total_rows, row, numeric_error);
+        if (ok) {
+            if (out_dtype == TENZZA_DTYPE_I128) {
+                static_cast<TenzzaI128 *>(dst_data)[row] = out128;
+            } else {
+                tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, out64);
+            }
+            if (dst_valid != nullptr) {
+                atomicOr(reinterpret_cast<unsigned long long *>(&dst_valid[row >> 6u]),
+                         1ULL << (row & 63u));
+            }
+        } else {
+            if (out_dtype == TENZZA_DTYPE_I128) {
+                static_cast<TenzzaI128 *>(dst_data)[row] = TenzzaI128{0ULL, 0LL};
+            } else {
+                tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
+            }
+            local_null = 1u;
+            if (row_unsup) local_unsup = 1u;
+            if (strict_mode != 0u) local_parse_err = 1u;
+        }
+    }
+    if (local_null != 0u) atomicOr(&d_flags[0], 1u);
+    const uint32_t err_mask = (local_parse_err != 0u ? 1u : 0u) | (local_unsup != 0u ? 2u : 0u);
+    if (err_mask != 0u) atomicOr(&d_flags[1], err_mask);
+}
+
+__global__ __launch_bounds__(kBlockThreads) void CollectDictFsstOverflowKernel(
+    VarcharSrcDev src, const uint32_t *__restrict__ d_seg_base, uint32_t tile_start,
+    uint32_t tile_end, uint8_t out_dtype, const void *__restrict__ d_entry_vals,
+    const uint8_t *__restrict__ d_entry_state, uint32_t ovf_cap,
+    uint64_t *__restrict__ d_ovf_eids, uint32_t *__restrict__ d_ovf_lens,
+    uint32_t *__restrict__ d_flags) {
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    uint64_t local_bytes = 0ULL;
+    uint32_t local_len_ovf = 0u;
+    for (uint32_t eid = tile_start + blockIdx.x * kBlockThreads + threadIdx.x; eid < tile_end;
+         eid += stride) {
+        if ((d_entry_state[eid] & 4u) == 0u) continue;
+        const uint64_t active_mark =
+            (out_dtype == TENZZA_DTYPE_I128)
+                ? static_cast<const TenzzaI128 *>(d_entry_vals)[eid].lo
+                : static_cast<const uint64_t *>(d_entry_vals)[eid];
+        if (active_mark == 0ULL) continue;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const VarcharNativeRowSpan sp = ReadVNativeDictEntryDev(src, d_seg_base, eid, sym, slen);
+        if (sp.is_null != 0u || sp.is_fsst == 0u || sp.len == 0u || slen == nullptr) continue;
+        const uint64_t dlen = FsstMeasureLen64Dev(sp.ptr, sp.len, slen);
+        if (dlen > kMaxU32) {
+            local_len_ovf = 1u;
+            continue;
+        }
+        const uint32_t pos = atomicAdd(&d_flags[8], 1u);
+        if (pos < ovf_cap) {
+            d_ovf_eids[pos] = static_cast<uint64_t>(eid);
+            d_ovf_lens[pos] = static_cast<uint32_t>(dlen);
+            local_bytes += dlen;
+        }
+    }
+    if (local_bytes != 0ULL) {
+        atomicAdd(reinterpret_cast<unsigned long long *>(d_flags + 10u),
+                  static_cast<unsigned long long>(local_bytes));
+    }
+    if (local_len_ovf != 0u) atomicOr(&d_flags[1], 8u);
+}
+
+__global__ __launch_bounds__(kBlockThreads) void DecompressAndParseDictFsstOverflowKernel(
+    VarcharSrcDev src, const uint32_t *__restrict__ d_seg_base,
+    const uint64_t *__restrict__ d_ovf_eids, const uint32_t *__restrict__ d_ovf_offs,
+    const uint32_t *__restrict__ d_ovf_lens, uint32_t batch_count,
+    uint8_t *__restrict__ d_dec_buf, int32_t target_kind, int32_t dec_width, int32_t dec_scale,
+    uint8_t out_dtype, uint8_t strict_mode, uint8_t is_tstz, int32_t default_tz_off_sec,
+    void *__restrict__ d_entry_vals, uint8_t *__restrict__ d_entry_state) {
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    for (uint32_t i = blockIdx.x * kBlockThreads + threadIdx.x; i < batch_count; i += stride) {
+        const uint32_t eid = static_cast<uint32_t>(d_ovf_eids[i]);
+        const uint32_t off = (d_ovf_offs != nullptr) ? d_ovf_offs[i] : 0u;
+        const uint32_t expected_len = d_ovf_lens[i];
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const VarcharNativeRowSpan sp = ReadVNativeDictEntryDev(src, d_seg_base, eid, sym, slen);
+        uint8_t *my_buf = d_dec_buf + off;
+        const uint32_t actual_len =
+            (sp.is_null == 0u && sp.is_fsst != 0u && sp.len > 0u && expected_len > 0u &&
+             sym != nullptr && slen != nullptr)
+                ? tenzza::common::storage_views::FsstDecompressTo(sp.ptr, sp.len, sym, slen, my_buf)
+                : 0u;
+        TenzzaI128 out128{0ULL, 0LL};
+        uint64_t out64 = 0ULL;
+        bool row_unsup = false;
+        uint8_t numeric_error = 0u;
+        const bool ok = EvalTryCastFlatBytesDev(
+            my_buf, actual_len, actual_len > 0u, target_kind, dec_width, dec_scale, out_dtype,
+            is_tstz, default_tz_off_sec, out128, out64, row_unsup, numeric_error);
+        uint8_t state = 0u;
+        if (ok) {
+            state = 0x80u;
+        } else {
+            state |= static_cast<uint8_t>(numeric_error << 3u);
+            if (row_unsup) state |= 2u;
+            if (strict_mode != 0u) state |= 1u;
+        }
+        if (out_dtype == TENZZA_DTYPE_I128) {
+            static_cast<TenzzaI128 *>(d_entry_vals)[eid] = ok ? out128 : TenzzaI128{0ULL, 0LL};
+        } else {
+            static_cast<uint64_t *>(d_entry_vals)[eid] = ok ? out64 : 0ULL;
+        }
+        d_entry_state[eid] = state;
+    }
 }
 
 __global__ __launch_bounds__(kBlockThreads) void TryCastPopcntMaskKernel(
@@ -1269,40 +1800,25 @@ __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesTryCastKernel(
                 }
             }
         } else {
-            uint32_t lo = 0u, hi = nsegs;
-            while (lo + 1u < hi) {
-                const uint32_t mid = lo + ((hi - lo) >> 1u);
-                if (d_seg_base[mid] <= eid) lo = mid;
-                else hi = mid;
-            }
-            const uint32_t code = eid - d_seg_base[lo];
-            const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
-                src.flex.vn.d_segs[lo], nullptr, src.flex.vn.d_idx, src.flex.vn.d_bytes, nullptr,
-                nullptr, src.flex.vn.d_fsst_syms, src.flex.vn.d_fsst_slens);
-            if (sv.IsNullCode(code)) {
-                sp.is_null = 1u;
-            } else {
-                sp = sv.ReadEntryRaw(code);
-                if (sp.is_fsst != 0u) {
-                    sym = sv.FsstSyms();
-                    slen = sv.FsstSlens();
-                }
-            }
+            sp = ReadVNativeDictEntryDev(src, d_seg_base, eid, sym, slen);
         }
         uint8_t state = 0u;
         TenzzaI128 out128{0ULL, 0LL};
         uint64_t out64 = 0ULL;
         if (sp.is_null == 0u) {
             bool row_unsup = false, row_fsst_ovf = false;
+            uint8_t numeric_error = 0u;
             const bool ok = EvalTryCastRowSpanDev(
                 sp, sym, slen, target_kind, dec_width, dec_scale, out_dtype, is_tstz,
-                default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf);
+                default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf, numeric_error);
             if (ok) {
                 state = 0x80u;
+            } else if (row_fsst_ovf) {
+                state = 4u;
             } else {
-                if (row_fsst_ovf) state |= 4u;
+                state |= static_cast<uint8_t>(numeric_error << 3u);
                 if (row_unsup) state |= 2u;
-                if (strict_mode != 0u && !row_fsst_ovf) state |= 1u;
+                if (strict_mode != 0u) state |= 1u;
             }
         }
         if (out_dtype == TENZZA_DTYPE_I128) {
@@ -1327,6 +1843,82 @@ __device__ __forceinline__ uint32_t FindTryCastVnSegDev(
         else return mid;
     }
     return 0xFFFFFFFFu;
+}
+
+// Marks only overflowing VarcharNative dictionary entries actually referenced by at least one
+// active row (respecting `d_filter_bits`) using zero extra VRAM: reuses the zero-initialized,
+// unread `d_entry_vals[eid]` slot for entries with `d_entry_state[eid] & 4u`, and counts the
+// exact number of distinct active overflowing entries into `*d_active_ovf_count`.
+__global__ __launch_bounds__(kBlockThreads) void MarkActiveDictFsstOverflowKernel(
+    VarcharSrcDev src, const uint32_t *__restrict__ d_seg_base, uint32_t total_entries,
+    const uint8_t *__restrict__ d_entry_state, uint64_t row_count, uint8_t out_dtype,
+    const uint64_t *__restrict__ d_filter_bits, void *__restrict__ d_entry_vals,
+    unsigned long long *__restrict__ d_active_ovf_count) {
+    __shared__ tenzza::storage::internal::VarcharNativeSegDesc s_seg;
+    __shared__ uint32_t s_seg_idx, s_seg_unif;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint64_t local_active_ovf_cnt = 0ULL;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        __syncthreads();
+        if (tid == 0u) {
+            const uint64_t bend =
+                (br + kBlockThreads < row_count) ? (br + kBlockThreads) : row_count;
+            const uint32_t si = FindTryCastVnSegDev(src.flex.vn.d_segs, src.flex.vn.num_segs, br);
+            if (si != 0xFFFFFFFFu &&
+                bend - 1ULL < src.flex.vn.d_segs[si].row_start +
+                                  static_cast<uint64_t>(src.flex.vn.d_segs[si].row_count)) {
+                s_seg = src.flex.vn.d_segs[si];
+                s_seg_idx = si;
+                s_seg_unif = 1u;
+            } else {
+                s_seg_unif = 0u;
+            }
+        }
+        __syncthreads();
+        const uint64_t row = br + tid;
+        if (row < row_count) {
+            const bool active =
+                (d_filter_bits == nullptr) || tenzza::expr::BitmaskValid(d_filter_bits, row);
+            if (active) {
+                const uint32_t si = (s_seg_unif != 0u)
+                                        ? s_seg_idx
+                                        : FindTryCastVnSegDev(src.flex.vn.d_segs,
+                                                              src.flex.vn.num_segs, row);
+                if (si != 0xFFFFFFFFu) {
+                    const auto seg = (s_seg_unif != 0u) ? s_seg : src.flex.vn.d_segs[si];
+                    const uint32_t lr = static_cast<uint32_t>(row - seg.row_start);
+                    const uint64_t *vw =
+                        (seg.valid_kind == TENZZA_VALID_BITMASK && src.flex.vn.d_valid_bits)
+                            ? (src.flex.vn.d_valid_bits + (seg.valid_off >> 3u))
+                            : nullptr;
+                    if (tenzza::tl::ValidityBitIsValid(seg.valid_kind, vw, lr)) {
+                        const uint8_t *pk =
+                            src.flex.vn.d_packed ? (src.flex.vn.d_packed + seg.packed_off) : nullptr;
+                        const uint32_t c = tenzza::tl::UnpackBitpackedU32(pk, lr, seg.bit_width);
+                        if (c != 0u && c < seg.num_entries) {
+                            const uint32_t eid = d_seg_base[si] + c;
+                            if (eid < total_entries && (d_entry_state[eid] & 4u) != 0u) {
+                                unsigned long long *mark_slot =
+                                    (out_dtype == TENZZA_DTYPE_I128)
+                                        ? reinterpret_cast<unsigned long long *>(
+                                              &static_cast<TenzzaI128 *>(d_entry_vals)[eid].lo)
+                                        : reinterpret_cast<unsigned long long *>(
+                                              &static_cast<uint64_t *>(d_entry_vals)[eid]);
+                                if (atomicExch(mark_slot, 1ULL) == 0ULL) {
+                                    ++local_active_ovf_cnt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (local_active_ovf_cnt != 0ULL && d_active_ovf_count != nullptr) {
+        atomicAdd(d_active_ovf_count, static_cast<unsigned long long>(local_active_ovf_cnt));
+    }
 }
 
 __global__ __launch_bounds__(kBlockThreads) void BroadcastDictTryCastKernel(
@@ -1396,7 +1988,8 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictTryCastKernel(
                 }
             }
             const uint8_t st = has_eid ? d_entry_state[eid] : 0u;
-            if (has_eid) local_err |= static_cast<uint32_t>(st & 0x7Fu);
+            local_err |= static_cast<uint32_t>(st & 7u);
+            RecordIntervalError(d_flags, row_count, row, static_cast<uint8_t>((st >> 3u) & 3u));
             const bool ok = has_eid && ((st & 0x80u) != 0u);
             if (out_dtype == TENZZA_DTYPE_I128) {
                 static_cast<TenzzaI128 *>(dst_data)[row] =

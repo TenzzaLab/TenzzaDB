@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Post-GPU Rule-Based Physical Optimizer PassManager, 4 canonical physical rules,
+// Post-GPU Rule-Based Physical Optimizer PassManager, 3 canonical physical rules,
 // and Release-active VerifyPhysicalPlanInvariants().
 // Strict -std=c++11; ZERO executor/ includes.
 #pragma once
@@ -57,12 +57,11 @@ public:
 
     void AddRule(unique_ptr<IPhysicalRule> rule);
 
-    // Registers the 4 canonical Post-GPU physical rules in execution order
+    // Registers the 3 canonical Post-GPU physical rules in execution order
     // (names match `common/config_flags.hpp` verbatim):
     //   1. DagCteAndRollupShare
     //   2. FunctionalDependencyStrip
     //   3. DictPropagation
-    //   4. SubtreeMultiAggRecognize
     static PhysicalPassManager CreateDefault();
 
     // Runs all registered physical rules on `root`.
@@ -87,11 +86,10 @@ private:
 // on any violation (active in both Debug and Release builds).
 void VerifyPhysicalPlanInvariants(const ExecNode &root, const char *rule_name);
 
-// Factories for the 4 canonical Post-GPU physical rules.
+// Factories for the 3 canonical Post-GPU physical rules.
 unique_ptr<IPhysicalRule> MakeDagCteAndRollupShareRule();
 unique_ptr<IPhysicalRule> MakeFunctionalDependencyStripRule();
 unique_ptr<IPhysicalRule> MakeDictPropagationRule();
-unique_ptr<IPhysicalRule> MakeSubtreeMultiAggRecognizeRule();
 
 } // namespace tenzza
 } // namespace duckdb

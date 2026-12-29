@@ -10,6 +10,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/expression.hpp"
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -20,6 +21,7 @@ namespace tenzza {
 
 struct ExecNode;
 struct FragmentPlan;
+class TzdbTableHandle;
 
 struct TenzzaHookSnapshot {
     idx_t captured_plans = 0;
@@ -64,6 +66,8 @@ struct TenzzaSemanticFilterCapture {
     vector<unique_ptr<Expression>> passthrough_expressions;
     bool has_unresolved_ambiguity = false;
     bool incomplete_allows_exact_survival = true;
+    bool pre_opt_all_tzdb_scans = false;
+    std::shared_ptr<TzdbTableHandle> pre_opt_tzdb_handle;
 };
 
 struct TenzzaOptimizerEpoch {

@@ -1073,9 +1073,11 @@ static size_t EstimateTzdbFixedUploadBytes(const ::TzdbFixedDecodeChunkDesc *chu
     if (!chunks || num_chunks == 0u) return 0u;
     const bool is_floating = (col_type == TZDB_TYPE_FLOAT || col_type == TZDB_TYPE_DOUBLE);
     const bool is_u64 = (col_type == TZDB_TYPE_UINT64);
+    const bool is_unsigned = (col_type == TZDB_TYPE_BOOL || col_type == TZDB_TYPE_UINT8 ||
+                              col_type == TZDB_TYPE_UINT16 || col_type == TZDB_TYPE_UINT32 ||
+                              is_u64);
     const bool int_i64_safe = (!is_floating && !is_u64);
 
-    bool any_bitmask = false;
     bool all_pre_minmax = int_i64_safe;
     int64_t pre_min = std::numeric_limits<int64_t>::max();
     int64_t pre_max = std::numeric_limits<int64_t>::min();
@@ -1084,7 +1086,6 @@ static size_t EstimateTzdbFixedUploadBytes(const ::TzdbFixedDecodeChunkDesc *chu
         const auto &c = chunks[i];
         if (c.row_count == 0u) continue;
         if (src_w == 0ULL && c.elem_bytes > 0u) src_w = static_cast<uint64_t>(c.elem_bytes);
-        if (c.validity_mode == TZDB_VAL_BITMASK) any_bitmask = true;
         if (c.validity_mode != TZDB_VAL_ALL_NULL) {
             if (int_i64_safe && c.has_minmax != 0u && c.min_val <= c.max_val) {
                 if (c.min_val < pre_min) pre_min = c.min_val;
@@ -1097,7 +1098,8 @@ static size_t EstimateTzdbFixedUploadBytes(const ::TzdbFixedDecodeChunkDesc *chu
     if (src_w == 0ULL) src_w = 8ULL;
 
     uint64_t eff_w = src_w;
-    if (int_i64_safe && !any_bitmask && all_pre_minmax && pre_min <= pre_max) {
+    if (int_i64_safe && all_pre_minmax && pre_min <= pre_max &&
+        (!is_unsigned || pre_min >= 0LL)) {
         if (pre_min >= -128LL && pre_max <= 127LL) eff_w = std::min<uint64_t>(src_w, 1ULL);
         else if (pre_min >= -32768LL && pre_max <= 32767LL) eff_w = std::min<uint64_t>(src_w, 2ULL);
         else if (pre_min >= INT32_MIN && pre_max <= INT32_MAX) eff_w = std::min<uint64_t>(src_w, 4ULL);
@@ -1106,33 +1108,45 @@ static size_t EstimateTzdbFixedUploadBytes(const ::TzdbFixedDecodeChunkDesc *chu
     uint64_t total =
         static_cast<uint64_t>(num_chunks) * sizeof(tenzza::storage::internal::FixedCompSegDesc);
     uint64_t dec_wide_bytes = 0ULL;
+    bool any_bp = false;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
         if (c.row_count == 0u || c.validity_mode == TZDB_VAL_ALL_NULL) continue;
+        const bool has_bm = (c.validity_mode == TZDB_VAL_BITMASK);
+        const uint64_t vbytes =
+            has_bm ? (((static_cast<uint64_t>(c.row_count) + 63ULL) >> 6u) * 8ULL) : 0ULL;
         const bool seg_mm_ok = (int_i64_safe && c.has_minmax != 0u && c.min_val <= c.max_val);
-        if (c.validity_mode == TZDB_VAL_ALL_VALID &&
+        if (!has_bm &&
             (c.inner_codec == TZDB_INNER_CONSTANT || (seg_mm_ok && c.min_val == c.max_val))) {
+            continue;
+        }
+        if (has_bm && seg_mm_ok && c.min_val == c.max_val) {
+            total += vbytes;
             continue;
         }
         const uint64_t flat_b = static_cast<uint64_t>(c.row_count) * eff_w;
         uint64_t best_b = flat_b;
         bool kept_rle = false;
-        if (c.inner_codec == TZDB_INNER_RLE && c.validity_mode == TZDB_VAL_ALL_VALID && seg_mm_ok &&
-            c.uncompressed_bytes >= sizeof(TzdbInnerRleHeader)) {
-            const uint64_t body_b =
-                static_cast<uint64_t>(c.uncompressed_bytes) - sizeof(TzdbInnerRleHeader);
+        bool picked_bp = false;
+        const uint64_t rle_avail =
+            (static_cast<uint64_t>(c.uncompressed_bytes) > vbytes)
+                ? (static_cast<uint64_t>(c.uncompressed_bytes) - vbytes)
+                : 0ULL;
+        if (c.inner_codec == TZDB_INNER_RLE && !is_floating && seg_mm_ok &&
+            rle_avail >= sizeof(TzdbInnerRleHeader)) {
+            const uint64_t body_b = rle_avail - sizeof(TzdbInnerRleHeader);
             const uint64_t max_runs =
                 (body_b / (src_w + 4ULL)) + (static_cast<uint64_t>(c.row_count) / 65535ULL) + 4ULL;
             const uint64_t rle_b =
                 tzdb_align_up_u64(8ULL + max_runs * (eff_w + 2ULL) + 4ULL, 256u) +
                 (max_runs + 1ULL) * 4ULL;
-            if (rle_b * 100ULL < flat_b * 70ULL) {
+            const uint64_t rle_max_pct = (eff_w == 8ULL) ? 70ULL : 65ULL;
+            if (rle_b * 100ULL < flat_b * rle_max_pct) {
                 best_b = rle_b;
                 kept_rle = true;
             }
         }
-        if (!any_bitmask && c.validity_mode == TZDB_VAL_ALL_VALID && seg_mm_ok &&
-            c.min_val < c.max_val) {
+        if (seg_mm_ok && c.min_val < c.max_val) {
             const uint64_t span =
                 static_cast<uint64_t>(c.max_val) - static_cast<uint64_t>(c.min_val);
             uint32_t bw = 0u;
@@ -1144,22 +1158,25 @@ static size_t EstimateTzdbFixedUploadBytes(const ::TzdbFixedDecodeChunkDesc *chu
                     tzdb_align_up_u64((static_cast<uint64_t>(c.row_count) * bw + 7ULL) / 8ULL +
                                           ng * (2ULL * eff_w + 8ULL) + 64ULL,
                                       256u);
-                if (bp_b * 100ULL < flat_b * 75ULL && bp_b < best_b) {
+                const uint64_t bp_max_pct = (eff_w == 8ULL) ? 72ULL : 65ULL;
+                if (bp_b * 100ULL < flat_b * bp_max_pct && bp_b < best_b) {
                     best_b = bp_b;
                     kept_rle = false;
+                    picked_bp = true;
                 }
             }
         }
+        if (picked_bp) any_bp = true;
         total += best_b;
         if (!kept_rle) {
             dec_wide_bytes += static_cast<uint64_t>(c.row_count) * src_w;
         }
-        if (c.validity_mode == TZDB_VAL_BITMASK) {
-            total += ((static_cast<uint64_t>(c.row_count) + 63ULL) >> 6u) * 8ULL;
+        if (has_bm) {
+            total += vbytes;
         }
     }
     // Account for bounded temporary wave wide-decode staging buffer (<= 48 MiB).
-    if (dec_wide_bytes > 0ULL && eff_w < src_w) {
+    if (dec_wide_bytes > 0ULL && (eff_w < src_w || any_bp)) {
         total += std::min<uint64_t>(dec_wide_bytes, 48ULL << 20);
     }
     return static_cast<size_t>(

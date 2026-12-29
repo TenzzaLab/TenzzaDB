@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
@@ -15,6 +16,9 @@
 //  10. DATE_DIFF / DATE_SUB on TIMESTAMP_S / TIMESTAMP_MS / TIMESTAMP_NS / TIMESTAMPTZ
 //  11. BIGINT * INTERVAL, INTERVAL * DOUBLE -> INTERVAL
 //  12. DATE/TIMESTAMP +/- packed INTERVAL or unit constructor -> TIMESTAMP
+//  13. Dynamic-unit DATE_PART(unit_col, DATE|TIMESTAMP) -> BIGINT
+//  14. Dynamic-unit DATE_DIFF(unit_col, DATE|TIMESTAMP, DATE|TIMESTAMP) -> BIGINT
+//  15. Dynamic-unit DATE_SUB(unit_col, DATE|TIMESTAMP, DATE|TIMESTAMP) -> BIGINT
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
@@ -311,24 +315,7 @@ __device__ __forceinline__ int64_t EvalDateDiffTsUsDev(int64_t ts1_us, int64_t t
 
 __device__ __forceinline__ bool AddMonthsToTsR8Dev(int64_t ts_us, int64_t add_months,
                                                    int64_t &out_us) {
-    if (!TsUsFiniteDev(ts_us)) { out_us = ts_us; return true; }
-    int64_t days = ts_us / 86400000000LL;
-    int64_t rem = ts_us % 86400000000LL;
-    if (rem < 0LL) { --days; rem += 86400000000LL; }
-    int32_t y = 0, m = 0, d = 0;
-    DaysToCivilR8Dev(days, y, m, d);
-    const int64_t total_m = static_cast<int64_t>(m - 1) + add_months;
-    int64_t dy = total_m / 12LL;
-    int64_t nm = total_m % 12LL;
-    if (nm < 0LL) { nm += 12LL; --dy; }
-    const int32_t ny = static_cast<int32_t>(static_cast<int64_t>(y) + dy);
-    const int32_t nmo = static_cast<int32_t>(nm + 1LL);
-    const int32_t max_d = DaysInMonthR8Dev(ny, nmo);
-    if (d > max_d) d = max_d;
-    const int64_t ndays = CivilToDaysR8Dev(ny, nmo, d);
-    if (ndays > INT64_MAX / 86400000000LL || ndays < -INT64_MAX / 86400000000LL) return false;
-    out_us = ndays * 86400000000LL + rem;
-    return true;
+    return calendar::AddMonthsClampTimestamp(ts_us, add_months, out_us);
 }
 
 // Unified multi-op GPU kernel for Mode 78
@@ -651,6 +638,113 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
     if (first_error) atomicMax(&meta->first_error, first_error);
 }
 
+// Per-row dynamic VARCHAR unit kernel for DATE_PART / DATE_DIFF / DATE_SUB
+// on DATE (I32) and TIMESTAMP (I64) inputs. Supports FLAT, GlobalDict,
+// VNative (incl. inline FSST), and TransientDict VARCHAR inputs directly.
+__global__ void TemporalExtDynUnitKernel(uint32_t subop, uint8_t try_rows,
+                                         ExtStrInputDev unit_in,
+                                         const void *__restrict__ d1,
+                                         const uint64_t *__restrict__ v1, uint64_t r1, uint8_t dt1,
+                                         const void *__restrict__ d2,
+                                         const uint64_t *__restrict__ v2, uint64_t r2,
+                                         const uint64_t *__restrict__ d_fb, uint64_t row_count,
+                                         int64_t *__restrict__ dst,
+                                         uint64_t *__restrict__ dst_valid,
+                                         TemporalExtMeta *__restrict__ meta) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ BlockVNativeSegCache s_unit_cache;
+    const uint32_t tid = threadIdx.x;
+    uint32_t l_null = 0u;
+    unsigned long long first_error = 0ULL;
+    const bool is_binary = (subop != calendar::kTempOpDynDatePart);
+    const bool is_date = (dt1 == TENZZA_DTYPE_I32);
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        LoadBlockVNativeSegCache(unit_in, br, row_count, s_unit_cache);
+        const uint64_t row = br + tid;
+        uint8_t vf = 0u;
+        if (row < row_count) {
+            int64_t res = 0LL;
+            const bool active =
+                (d_fb == nullptr) || tenzza::runtime::prim::BitmaskRowValid(d_fb, row);
+            if (!active) {
+                l_null = 1u;
+            } else {
+                const uint64_t s1 = (r1 == 1ULL) ? 0ULL : row;
+                const uint64_t s2 = (r2 == 1ULL) ? 0ULL : row;
+                const bool ok1 =
+                    (d1 != nullptr) && tenzza::runtime::prim::BitmaskRowValid(v1, s1);
+                const bool ok2 = !is_binary ||
+                                 ((d2 != nullptr) && tenzza::runtime::prim::BitmaskRowValid(v2, s2));
+                ExtStrRowRawOrFsst sp{};
+                const uint64_t u_row = (unit_in.row_count == 1ULL) ? 0ULL : row;
+                const BlockVNativeSegCache *u_cache =
+                    (unit_in.row_count == 1ULL) ? nullptr : &s_unit_cache;
+                const bool ok0 = ReadExtStrRowSpanCachedDev(unit_in, u_row, u_cache, sp);
+                if (!ok0 || !ok1 || !ok2) {
+                    l_null = 1u;
+                } else {
+                    const int64_t val1 = is_date
+                        ? static_cast<int64_t>(static_cast<const int32_t *>(d1)[s1])
+                        : static_cast<const int64_t *>(d1)[s1];
+                    const int64_t val2 = is_binary
+                        ? (is_date ? static_cast<int64_t>(static_cast<const int32_t *>(d2)[s2])
+                                   : static_cast<const int64_t *>(d2)[s2])
+                        : 0LL;
+                    const bool fin1 = is_date ? calendar::IsDateFinite(static_cast<int32_t>(val1))
+                                              : calendar::IsTimestampFinite(val1);
+                    const bool fin2 = !is_binary ||
+                                      (is_date ? calendar::IsDateFinite(static_cast<int32_t>(val2))
+                                               : calendar::IsTimestampFinite(val2));
+                    if (!fin1 || !fin2) {
+                        l_null = 1u;
+                    } else {
+                        calendar::DatePartUnit unit = calendar::DatePartUnit::Invalid;
+                        if (sp.is_fsst != 0u) {
+                            const uint64_t dlen =
+                                ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
+                            if (dlen > 0ULL && dlen <= 15ULL) {
+                                uint8_t dec_buf[24];
+                                const uint32_t dec_len = tenzza::tl::FsstDecompressTo(
+                                    sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec_buf, 0u);
+                                unit = calendar::ParseDatePartUnit(dec_buf, dec_len);
+                            }
+                        } else {
+                            unit = calendar::ParseDatePartUnit(sp.ptr, sp.len);
+                        }
+                        calendar::TemporalStatus status = calendar::TemporalStatus::Ok;
+                        if (subop == calendar::kTempOpDynDatePart) {
+                            status = calendar::EvalDynDatePart(unit, val1, is_date, res);
+                        } else if (subop == calendar::kTempOpDynDateDiff) {
+                            status = calendar::EvalDynDateDiff(unit, val1, val2, is_date, res);
+                        } else {
+                            status = calendar::EvalDynDateSub(unit, val1, val2, is_date, res);
+                        }
+                        if (status == calendar::TemporalStatus::Ok) {
+                            vf = 1u;
+                        } else {
+                            l_null = 1u;
+                            const bool catchable =
+                                (try_rows != 0u) &&
+                                (status != calendar::TemporalStatus::NotImplemented);
+                            if (!catchable && first_error == 0ULL) {
+                                first_error = ((row_count - 1ULL - row) << 3u) |
+                                              static_cast<uint8_t>(status);
+                            }
+                            res = 0LL;
+                        }
+                    }
+                }
+            }
+            dst[row] = res;
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    if (l_null) atomicOr(&meta->any_null, 1u);
+    if (first_error) atomicMax(&meta->first_error, first_error);
+}
+
 inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t num_inputs,
                                       const char *h_params, uint32_t subop, uint8_t sep_is_null,
                                       TenzzaColumnView *dst_out, int32_t device_id) {
@@ -663,6 +757,96 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
     const uint64_t fr = has_fv ? inputs[num_inputs - 1u].row_count : 0ULL;
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_STRING_OK) return drc;
+
+    if (subop >= calendar::kTempOpDynDatePart && subop <= calendar::kTempOpDynDateSub) {
+        const int32_t dt1 = (op_in > 1u) ? inputs[1].dtype : 0;
+        const int32_t dt2 = (op_in > 2u) ? inputs[2].dtype : 0;
+        if (!calendar::IsDynDateUnitSignature(subop, op_in, inputs[0].dtype, dt1, dt2)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        ResetOutView(dst_out, TENZZA_DTYPE_I64);
+        ExtStrInputDev unit_in{};
+        std::vector<std::shared_ptr<GpuColEntry>> pinned;
+        const int32_t u_rc = ResolveStringInput(inputs[0], unit_in, pinned);
+        if (u_rc != TENZZA_STRING_OK) return u_rc;
+        for (uint32_t i = 1u; i < op_in; ++i) {
+            if (inputs[i].storage_kind != TENZZA_STORAGE_FLAT) return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        uint64_t nrows = unit_in.row_count;
+        if (nrows == 0ULL) return TENZZA_STRING_OK;
+        for (uint32_t i = 1u; i < op_in; ++i) {
+            if (inputs[i].row_count == 0ULL) return TENZZA_STRING_OK;
+            if (inputs[i].row_count > nrows) nrows = inputs[i].row_count;
+        }
+        if (has_fv && fr > nrows) nrows = fr;
+        if (nrows == 0ULL) return TENZZA_STRING_OK;
+        if (has_fv && fr != nrows) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (unit_in.row_count != 1ULL && unit_in.row_count != nrows) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        for (uint32_t i = 1u; i < op_in; ++i) {
+            if (inputs[i].row_count != 1ULL && inputs[i].row_count != nrows) {
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
+        }
+        constexpr uint64_t kMaxDynRows =
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(int64_t));
+        size_t data_bytes = 0u;
+        size_t valid_bytes = 0u;
+        if (nrows > kMaxDynRows ||
+            MulOverflow(static_cast<size_t>(nrows), sizeof(int64_t), &data_bytes) ||
+            MulOverflow(static_cast<size_t>(NumBitmaskWords(nrows)), sizeof(uint64_t),
+                        &valid_bytes)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        ScopedDeviceBuf b_data(device_id), b_valid(device_id);
+        if (!b_data.Alloc(data_bytes) || !b_valid.Alloc(valid_bytes)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+        if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        auto *d_meta = ba.Alloc<TemporalExtMeta>(1u);
+        if (!d_meta) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        guard.dirty = true;
+        if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        const void *d2 = (op_in > 2u) ? inputs[2].d_data : nullptr;
+        const uint64_t *v2 = (op_in > 2u) ? inputs[2].d_valid_bits : nullptr;
+        const uint64_t r2 = (op_in > 2u) ? inputs[2].row_count : 0ULL;
+        const uint32_t grid = GridBlocksFor(nrows);
+        TemporalExtDynUnitKernel<<<grid, kBlockThreads, 0, stream>>>(
+            subop, static_cast<uint8_t>(try_rows ? 1u : 0u), unit_in,
+            inputs[1].d_data, inputs[1].d_valid_bits, inputs[1].row_count,
+            static_cast<uint8_t>(inputs[1].dtype), d2, v2, r2, d_fb, nrows,
+            b_data.As<int64_t>(), b_valid.As<uint64_t>(), d_meta);
+        auto *hm = reinterpret_cast<TemporalExtMeta *>(sc.h_meta());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(hm, d_meta, sizeof(*hm), hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+        if (hm->first_error != 0ULL) {
+            dst_out->has_nulls = static_cast<uint8_t>(hm->first_error & 7ULL);
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        dst_out->d_data = b_data.Release();
+        if (hm->any_null) {
+            dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
+            dst_out->has_nulls = 1u;
+        }
+        dst_out->row_count = nrows;
+        return TENZZA_STRING_OK;
+    }
 
     int32_t p0 = 0, p1 = 0, p2 = 0;
     if (h_params != nullptr) {

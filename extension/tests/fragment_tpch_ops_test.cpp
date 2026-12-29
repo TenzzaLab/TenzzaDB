@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// Scan and window lowering scratch-fact tests are licensed under LicenseRef-MITNAR-1.0.
 // Standalone strict -std=c++11 unit tests for extended analytical operator lowering
 // (DELIM_JOIN/DELIM_GET/DUMMY_SCAN, CTE/CTE_REF, NESTED_LOOP_JOIN/HASH_JOIN,
 // COLUMN_DATA_SCAN, WINDOW frames + fail-closed clauses, SET_OP), KernelRegistry
 // variant registration & cost-model selection, and exact DuckDB exception status mapping.
 
+#include "optimizer/physical/physical_plan_selector.hpp"
+#include "plan/exec_ir.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -1103,7 +1106,329 @@ void TestStatusExceptionMappingAndBridgePolicy() {
     std::cout << "[PASS] Status-to-DuckDB exception mapping & lazy bridge policy" << std::endl;
 }
 
+// ============================================================================
+// Test 9: Precomputed ScanLoweringDesc Policy & WindowExprScratchFacts
+// ============================================================================
+
+const duckdb::tenzza::ExecNode *FindFirstExecNode(const duckdb::tenzza::ExecNode *node,
+                                                  duckdb::tenzza::ExecNodeKind target) {
+    if (!node) {
+        return nullptr;
+    }
+    if (node->kind == target) {
+        return node;
+    }
+    for (size_t i = 0u; i < node->children.size(); ++i) {
+        const duckdb::tenzza::ExecNode *found =
+            FindFirstExecNode(node->children[i].get(), target);
+        if (found) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+duckdb::tenzza::ExecNode *FindFirstExecNodeMut(duckdb::tenzza::ExecNode *node,
+                                               duckdb::tenzza::ExecNodeKind target) {
+    return const_cast<duckdb::tenzza::ExecNode *>(FindFirstExecNode(node, target));
+}
+
+void TestScanAndWindowLoweringScratchFacts() {
+    using namespace duckdb;
+    using namespace duckdb::tenzza;
+
+    DuckDB db(nullptr);
+    Connection con(db);
+    CHECK_TRUE(!con.Query("CREATE TABLE t_sw (id BIGINT, grp INTEGER, grp2 INTEGER, "
+                          "tag VARCHAR, bigval HUGEINT, v DOUBLE)")
+                    ->HasError(),
+               "create t_sw ok");
+    CHECK_TRUE(!con.Query("INSERT INTO t_sw VALUES "
+                          "(1, 10, 20, 'a', 100, 1.5), (2, 10, 20, 'b', 200, 2.5)")
+                    ->HasError(),
+               "insert t_sw ok");
+
+    auto lower_and_select = [&](const std::string &sql,
+                                ExecutionTier tier,
+                                shared_ptr<ExecNode> &root_out,
+                                PhysicalPlanSelectionReport &rep_out) -> bool {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> lp = PlanSql(con, sql, true);
+        if (!lp) {
+            con.Rollback();
+            return false;
+        }
+        std::string fail_reason;
+        root_out = LowerLogicalPlanToExecTree(*con.context, *lp, fail_reason);
+        if (!root_out) {
+            con.Rollback();
+            return false;
+        }
+        PhysicalSelectorInput sel_in;
+        sel_in.client_ctx = con.context.get();
+        sel_in.execution_tier = tier;
+        sel_in.verify_plan_invariants = true;
+        rep_out = PhysicalPlanSelectionReport();
+        const bool ok = PhysicalPlanSelector::Select(*root_out, sel_in, rep_out);
+        con.Rollback();
+        return ok && rep_out.ok;
+    };
+
+    // 9a. Unfiltered scan authorizes resident passthrough in both Tier2Spec and Tier1Base.
+    const ExecutionTier tiers[2] = {ExecutionTier::Tier2Spec, ExecutionTier::Tier1Base};
+    for (size_t t = 0u; t < 2u; ++t) {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select("SELECT id, grp, v FROM t_sw", tiers[t], root, rep),
+                   "lower+select unfiltered scan ok");
+        const ExecNode *scan = FindFirstExecNode(root.get(), ExecNodeKind::SEQ_SCAN);
+        CHECK_TRUE(scan != nullptr && scan->scan_lowering.populated &&
+                       !scan->scan_lowering.has_scan_filters &&
+                       !scan->scan_lowering.has_virtual_or_rowid_output &&
+                       scan->scan_lowering.has_outputs &&
+                       scan->scan_lowering.est_output_row_bytes >= 20u &&
+                       scan->scan_lowering.CanPassThroughResidentRefs() &&
+                       scan->scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       scan->phys_plan.aqe_fallback.allow_whole_resident_passthrough &&
+                       scan->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load,
+                   "unfiltered SEQ_SCAN authorizes resident passthrough and compressed cold-load in both tiers");
+    }
+
+    // 9b. Pushed table filter disqualifies resident passthrough.
+    {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select("SELECT id, v FROM t_sw WHERE id > 1",
+                                    ExecutionTier::Tier2Spec, root, rep),
+                   "lower+select filtered scan ok");
+        const ExecNode *scan = FindFirstExecNode(root.get(), ExecNodeKind::SEQ_SCAN);
+        CHECK_TRUE(scan != nullptr && scan->scan_lowering.populated &&
+                       scan->scan_lowering.has_scan_filters &&
+                       !scan->scan_lowering.CanPassThroughResidentRefs() &&
+                       !scan->scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       !scan->phys_plan.aqe_fallback.allow_whole_resident_passthrough &&
+                       !scan->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load,
+                   "filtered SEQ_SCAN sets has_scan_filters and disables resident passthrough and cold-load");
+    }
+
+    // 9c. rowid virtual column disqualifies resident passthrough.
+    {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select("SELECT rowid, id FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root, rep),
+                   "lower+select rowid scan ok");
+        const ExecNode *scan = FindFirstExecNode(root.get(), ExecNodeKind::SEQ_SCAN);
+        CHECK_TRUE(scan != nullptr && scan->scan_lowering.populated &&
+                       scan->scan_lowering.has_virtual_or_rowid_output &&
+                       !scan->scan_lowering.CanPassThroughResidentRefs() &&
+                       !scan->scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       !scan->phys_plan.aqe_fallback.allow_whole_resident_passthrough &&
+                       !scan->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load,
+                   "rowid SEQ_SCAN sets has_virtual_or_rowid_output and disables passthrough and cold-load");
+    }
+
+    // 9d. COUNT(*) virtual/empty output scan disqualifies resident passthrough.
+    {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select("SELECT COUNT(*) FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root, rep),
+                   "lower+select count(*) scan ok");
+        const ExecNode *scan = FindFirstExecNode(root.get(), ExecNodeKind::SEQ_SCAN);
+        CHECK_TRUE(scan != nullptr && scan->scan_lowering.populated &&
+                       !scan->scan_lowering.CanPassThroughResidentRefs() &&
+                       !scan->scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       !scan->phys_plan.aqe_fallback.allow_whole_resident_passthrough &&
+                       !scan->phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load,
+                   "COUNT(*) SEQ_SCAN disables resident passthrough and cold-load");
+    }
+
+    // 9e. Synthetic scan with scan expression or missing column_ids, and DIRECT_STORAGE_SCAN fail closed.
+    {
+        AqeFallbackPolicy def_pol;
+        CHECK_TRUE(!def_pol.allow_whole_resident_passthrough &&
+                       !def_pol.allow_whole_compressed_store_cold_load,
+                   "default AqeFallbackPolicy disables both resident passthrough and cold-load");
+
+        ExecNode syn_expr;
+        syn_expr.kind = ExecNodeKind::SEQ_SCAN;
+        syn_expr.output_bindings.push_back(ColumnBinding(0, 0));
+        syn_expr.output_types.push_back(LogicalType::BIGINT);
+        syn_expr.column_ids.push_back(ColumnIndex(0));
+        syn_expr.expressions.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+        PopulateScanLoweringDesc(syn_expr);
+        CHECK_TRUE(syn_expr.scan_lowering.populated && syn_expr.scan_lowering.has_scan_filters &&
+                       !syn_expr.scan_lowering.CanPassThroughResidentRefs() &&
+                       !syn_expr.scan_lowering.CanWholeCompressedStoreColdLoad(),
+                   "synthetic SEQ_SCAN with residual expression disables resident passthrough and cold-load");
+
+        ExecNode syn_missing_cols;
+        syn_missing_cols.kind = ExecNodeKind::SEQ_SCAN;
+        syn_missing_cols.output_bindings.push_back(ColumnBinding(0, 0));
+        syn_missing_cols.output_types.push_back(LogicalType::BIGINT);
+        PopulateScanLoweringDesc(syn_missing_cols);
+        CHECK_TRUE(syn_missing_cols.scan_lowering.populated &&
+                       syn_missing_cols.scan_lowering.has_virtual_or_rowid_output &&
+                       !syn_missing_cols.scan_lowering.CanPassThroughResidentRefs() &&
+                       !syn_missing_cols.scan_lowering.CanWholeCompressedStoreColdLoad(),
+                   "synthetic SEQ_SCAN without column_ids fails closed on resident passthrough and cold-load");
+
+        ExecNode direct_scan;
+        direct_scan.kind = ExecNodeKind::DIRECT_STORAGE_SCAN;
+        direct_scan.output_bindings.push_back(ColumnBinding(0, 0));
+        direct_scan.output_types.push_back(LogicalType::BIGINT);
+        PhysicalSelectorInput d_in;
+        d_in.execution_tier = ExecutionTier::Tier2Spec;
+        PhysicalPlanSelectionReport d_rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(direct_scan, d_in, d_rep) &&
+                       !direct_scan.scan_lowering.CanPassThroughResidentRefs() &&
+                       !direct_scan.scan_lowering.CanWholeCompressedStoreColdLoad() &&
+                       !direct_scan.phys_plan.aqe_fallback.allow_whole_resident_passthrough &&
+                       !direct_scan.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load,
+                   "DIRECT_STORAGE_SCAN disables allow_whole_resident_passthrough and cold-load");
+    }
+
+    // 9f. Window scratch facts: unordered fast fixed agg.
+    {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select("SELECT MAX(id) OVER (PARTITION BY id) FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root, rep),
+                   "lower+select unordered fast window ok");
+        const ExecNode *win = FindFirstExecNode(root.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(win != nullptr && win->window_lowering.has_scratch_facts &&
+                       win->window_lowering.expr_scratch_facts.size() == 1u,
+                   "unordered fast window populated single WindowExprScratchFacts");
+        if (win && win->window_lowering.expr_scratch_facts.size() == 1u) {
+            const WindowExprScratchFacts &f = win->window_lowering.expr_scratch_facts[0];
+            CHECK_TRUE(f.valid_window && !f.return_is_i128 && !f.touches_varchar_key &&
+                           !f.touches_varchar_val && !f.is_heavy_frame &&
+                           f.is_unord_fast_agg_shape && !f.qualify_top1_shape_ok &&
+                           f.is_fixed_width_output && f.fixed_output_elem_bytes == 8u &&
+                           f.hash_part_key_role == WindowHashPartKeyRole::FIXED_FAST,
+                       "unordered fast MAX(BIGINT) window facts exact");
+        }
+    }
+
+    // 9g. Window scratch facts: ordered QUALIFY ROW_NUMBER() = 1.
+    {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select(
+                       "SELECT id FROM t_sw QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC) = 1",
+                       ExecutionTier::Tier2Spec, root, rep),
+                   "lower+select QUALIFY window ok");
+        const ExecNode *win = FindFirstExecNode(root.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(win != nullptr && win->window_lowering.has_scratch_facts &&
+                       win->window_lowering.expr_scratch_facts.size() == 1u,
+                   "QUALIFY window populated scratch facts");
+        if (win && win->window_lowering.expr_scratch_facts.size() == 1u) {
+            const WindowExprScratchFacts &f = win->window_lowering.expr_scratch_facts[0];
+            CHECK_TRUE(f.valid_window && !f.is_unord_fast_agg_shape &&
+                           f.qualify_top1_shape_ok && f.is_fixed_width_output &&
+                           f.fixed_output_elem_bytes == 8u &&
+                           f.hash_part_key_role == WindowHashPartKeyRole::FIXED_FAST,
+                       "QUALIFY ROW_NUMBER() window facts exact");
+        }
+    }
+
+    // 9h. Window partition key roles: 2x4B FIXED_FAST vs 2x8B NONE vs VARCHAR col-ref vs VARCHAR expr.
+    {
+        shared_ptr<ExecNode> root_2x4, root_2x8, root_vcol, root_vexpr;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select("SELECT SUM(v) OVER (PARTITION BY grp, grp2) FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root_2x4, rep),
+                   "lower+select 2x4B partition window ok");
+        const ExecNode *w2x4 = FindFirstExecNode(root_2x4.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(w2x4 != nullptr && w2x4->window_lowering.has_scratch_facts &&
+                       w2x4->window_lowering.expr_scratch_facts.size() == 1u &&
+                       w2x4->window_lowering.expr_scratch_facts[0].hash_part_key_role ==
+                           WindowHashPartKeyRole::FIXED_FAST &&
+                       w2x4->window_lowering.expr_scratch_facts[0].is_unord_fast_agg_shape,
+                   "2x4B partition keys classify as FIXED_FAST");
+
+        CHECK_TRUE(lower_and_select("SELECT SUM(v) OVER (PARTITION BY id, v) FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root_2x8, rep),
+                   "lower+select 2x8B partition window ok");
+        const ExecNode *w2x8 = FindFirstExecNode(root_2x8.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(w2x8 != nullptr && w2x8->window_lowering.has_scratch_facts &&
+                       w2x8->window_lowering.expr_scratch_facts.size() == 1u &&
+                       w2x8->window_lowering.expr_scratch_facts[0].hash_part_key_role ==
+                           WindowHashPartKeyRole::NONE &&
+                       !w2x8->window_lowering.expr_scratch_facts[0].touches_varchar_key,
+                   "2x8B partition keys classify as NONE (exceeds 2x4B fast-key width)");
+
+        CHECK_TRUE(lower_and_select("SELECT MAX(id) OVER (PARTITION BY tag) FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root_vcol, rep),
+                   "lower+select VARCHAR col-ref partition window ok");
+        const ExecNode *wvcol = FindFirstExecNode(root_vcol.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(wvcol != nullptr && wvcol->window_lowering.has_scratch_facts &&
+                       wvcol->window_lowering.expr_scratch_facts.size() == 1u &&
+                       wvcol->window_lowering.expr_scratch_facts[0].touches_varchar_key &&
+                       !wvcol->window_lowering.expr_scratch_facts[0].touches_varchar_val &&
+                       wvcol->window_lowering.expr_scratch_facts[0].is_unord_fast_agg_shape &&
+                       wvcol->window_lowering.expr_scratch_facts[0].hash_part_key_role ==
+                           WindowHashPartKeyRole::SINGLE_VARCHAR_COL_REF,
+                   "single VARCHAR column-ref partition classifies as SINGLE_VARCHAR_COL_REF");
+
+        CHECK_TRUE(lower_and_select("SELECT MAX(id) OVER (PARTITION BY lower(tag)) FROM t_sw",
+                                    ExecutionTier::Tier2Spec, root_vexpr, rep),
+                   "lower+select VARCHAR expr partition window ok");
+        const ExecNode *wvexpr = FindFirstExecNode(root_vexpr.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(wvexpr != nullptr && wvexpr->window_lowering.has_scratch_facts &&
+                       wvexpr->window_lowering.expr_scratch_facts.size() == 1u &&
+                       wvexpr->window_lowering.expr_scratch_facts[0].touches_varchar_key &&
+                       wvexpr->window_lowering.expr_scratch_facts[0].hash_part_key_role ==
+                           WindowHashPartKeyRole::NONE,
+                   "VARCHAR expression partition classifies as NONE");
+    }
+
+    // 9i. Heavy frame + i128 return + VARCHAR value output + selector repopulation under Tier1Base.
+    {
+        shared_ptr<ExecNode> root;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(lower_and_select(
+                       "SELECT SUM(bigval) FILTER (WHERE grp > 0) OVER (PARTITION BY id), "
+                       "MAX(tag) OVER (PARTITION BY id) FROM t_sw",
+                       ExecutionTier::Tier2Spec, root, rep),
+                   "lower+select multi-window heavy/i128/varchar ok");
+        ExecNode *win = FindFirstExecNodeMut(root.get(), ExecNodeKind::WINDOW);
+        CHECK_TRUE(win != nullptr && win->window_lowering.has_scratch_facts &&
+                       win->window_lowering.expr_scratch_facts.size() == 2u,
+                   "multi-window populated 2 scratch-fact entries");
+        if (win && win->window_lowering.expr_scratch_facts.size() == 2u) {
+            const WindowExprScratchFacts &f0 = win->window_lowering.expr_scratch_facts[0];
+            const WindowExprScratchFacts &f1 = win->window_lowering.expr_scratch_facts[1];
+            CHECK_TRUE(f0.valid_window && f0.return_is_i128 && f0.is_heavy_frame &&
+                           !f0.is_unord_fast_agg_shape && f0.is_fixed_width_output &&
+                           f0.fixed_output_elem_bytes == 16u,
+                       "FILTER + HUGEINT window records return_is_i128, is_heavy_frame, 16B fixed");
+            CHECK_TRUE(f1.valid_window && !f1.return_is_i128 && f1.touches_varchar_val &&
+                           !f1.is_unord_fast_agg_shape && !f1.is_fixed_width_output &&
+                           f1.fixed_output_elem_bytes == 0u,
+                       "MAX(VARCHAR) window records touches_varchar_val and non-fixed output");
+
+            // Clearing scratch facts and re-running selector under Tier1Base must repopulate them.
+            win->window_lowering.has_scratch_facts = false;
+            win->window_lowering.expr_scratch_facts.clear();
+            PhysicalSelectorInput t1_in;
+            t1_in.execution_tier = ExecutionTier::Tier1Base;
+            PhysicalPlanSelectionReport t1_rep;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*root, t1_in, t1_rep) && t1_rep.ok &&
+                           win->window_lowering.has_scratch_facts &&
+                           win->window_lowering.expr_scratch_facts.size() == 2u,
+                       "PhysicalPlanSelector repopulates missing WindowExprScratchFacts in Tier1Base");
+        }
+    }
+
+    std::cout << "[PASS] ScanLoweringDesc policy & WindowExprScratchFacts lowering tests"
+              << std::endl;
+}
+
 } // namespace
+
+#include "filtered_compressed_scan_aqe_test.hpp"
 
 int main() {
     TestDelimJoinAndHelpersLowering();
@@ -1114,6 +1439,9 @@ int main() {
     TestSetOpLoweringAndCollation();
     TestKernelVariantsAndCostModel();
     TestStatusExceptionMappingAndBridgePolicy();
+    TestScanAndWindowLoweringScratchFacts();
+    TestFilteredScanStaticPlanEligibility();
+    TestFilteredScanAqeModeAndDeclinePolicy();
 
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s) failed." << std::endl;

@@ -785,9 +785,10 @@ print("RESULT_JSON:" + json.dumps(payload))
 
 
 def test_prepared_statement_rebind_under_caller_tls_suppression(tmp_path: Path) -> None:
-    """PREPARE a resident multi-agg query with suppression OFF, then set caller TLS=1 and
-    EXECUTE it: GuardPreparedPolicy must rebind away from cached Tier-2 subtree_multi_agg_spec,
-    and whole-query prepared E5 plans must execute with 0 JIT activity and exact parity.
+    """PREPARE native GPU multi-agg queries with suppression OFF, then set caller TLS=1 and
+    EXECUTE them: GuardPreparedPolicy must rebind from Tier2Spec (FusedExprAgg) to Tier1Base
+    (StandardAgg) with native GPU execution, 0 JIT activity under TLS=1, exact DuckDB parity,
+    and zero routing through retired SubtreeMultiAgg.
     """
     device = _GPU_DEVICE
     assert device is not None
@@ -800,7 +801,11 @@ def test_prepared_statement_rebind_under_caller_tls_suppression(tmp_path: Path) 
     jit_cache_dir.mkdir(parents=True, exist_ok=True)
     _build_policy_db(db_path, table_name="prep_t", n_rows=8192)
 
-    mixed_subtree_sql = (
+    native_agg_sql = (
+        "SELECT g1, COUNT(*) AS c, SUM(val) AS sv "
+        "FROM prep_t GROUP BY g1 ORDER BY g1"
+    )
+    mixed_window_sql = (
         "SELECT g1, c, "
         "SUM(sv) OVER (ORDER BY g1 ASC ROWS BETWEEN g1 PRECEDING AND CURRENT ROW) AS rolling_s "
         "FROM ("
@@ -822,7 +827,8 @@ def test_prepared_statement_rebind_under_caller_tls_suppression(tmp_path: Path) 
 
     oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
     try:
-        exp_mixed = oracle.execute(mixed_subtree_sql).fetchall()
+        exp_native = oracle.execute(native_agg_sql).fetchall()
+        exp_mixed = oracle.execute(mixed_window_sql).fetchall()
         exp_gpu_agg = oracle.execute(gpu_e5_agg_sql).fetchall()
     finally:
         oracle.close()
@@ -834,41 +840,19 @@ db_path = {str(db_path)!r}
 so_path = {str(so_path)!r}
 device = {device!r}
 jit_cache_dir = Path({str(jit_cache_dir)!r})
-mixed_subtree_sql = {mixed_subtree_sql!r}
+native_agg_sql = {native_agg_sql!r}
+mixed_window_sql = {mixed_window_sql!r}
 gpu_e5_agg_sql = {gpu_e5_agg_sql!r}
 
 lib = _load_engine_lib(so_path)
 payload = {{}}
 
-# Part 1: Resident Tier-2 subtree_multi_agg_spec prepared plan rebinds under TLS=1.
-con_auto = tenzza.connect(db_path, mode="auto", device=device, read_only=True)
-try:
-    con_auto.execute("SET threads = 4")
-    con_auto.execute("PREPARE p_mixed AS " + mixed_subtree_sql)
-    r_mixed_off = con_auto.execute("EXECUTE p_mixed").fetchall()
-    st_off = tenzza.status(con_auto)
-
-    lib.tenzza_runtime_set_disable_specializations_thread(1)
-    assert lib.tenzza_runtime_get_disable_specializations_thread() == 1
-
-    r_mixed_on = con_auto.execute("EXECUTE p_mixed").fetchall()
-    st_on = tenzza.status(con_auto)
-    payload["mixed"] = {{
-        "rows_off": _enc_rows(r_mixed_off),
-        "rows_on": _enc_rows(r_mixed_on),
-        "family_off": st_off["operator_family"],
-        "family_on": st_on["operator_family"],
-        "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
-        "stats": _read_stats(lib),
-    }}
-finally:
-    lib.tenzza_runtime_set_disable_specializations_thread(0)
-    con_auto.close()
-
-# Part 2: Whole-query E5-eligible multi-agg prepared with suppression OFF, executed with TLS=1.
+# Part 1: Whole-query E5-eligible multi-agg prepared with suppression OFF, executed with TLS=1.
+# Runs first so JIT counters & disk cache start strictly at 0.
 con_gpu = tenzza.connect(db_path, mode="gpu", device=device, read_only=True)
 try:
     con_gpu.execute("SET threads = 4")
+    con_gpu.execute("SET tenzza_profile = true")
     con_gpu.execute("SET tenzza_disable_specializations = false")
     con_gpu.execute("PREPARE p_gpu_agg AS " + gpu_e5_agg_sql)
 
@@ -877,9 +861,17 @@ try:
 
     r_gpu_1 = con_gpu.execute("EXECUTE p_gpu_agg").fetchall()
     r_gpu_2 = con_gpu.execute("EXECUTE p_gpu_agg").fetchall()
+    st_gpu = tenzza.status(con_gpu)
+    prof_gpu = json.loads(str(con_gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
     payload["gpu_agg"] = {{
         "rows_1": _enc_rows(r_gpu_1),
         "rows_2": _enc_rows(r_gpu_2),
+        "engine": st_gpu["selected_engine"],
+        "cpu_fallback": int(st_gpu["cpu_fallback_executions"]),
+        "native_execs": int(st_gpu["native_query_executions"]),
+        "family": st_gpu["operator_family"],
+        "dispatch": prof_gpu.get("dispatch"),
+        "aot_gate": prof_gpu.get("aot_gate_class"),
         "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
         "stats": _read_stats(lib),
         "bin_count": len(list(jit_cache_dir.rglob("*.bin"))),
@@ -888,6 +880,66 @@ finally:
     lib.tenzza_runtime_set_disable_specializations_thread(0)
     con_gpu.close()
 
+# Part 2: Prepared native multi-agg in mode="auto" runs Tier2Spec (TLS=0), then rebinds to
+# Tier1Base (TLS=1) cleanly; unsupported dynamic-frame window falls back cleanly without
+# retired SubtreeMultiAgg.
+con_auto = tenzza.connect(db_path, mode="auto", device=device, read_only=True)
+try:
+    con_auto.execute("SET threads = 4")
+    con_auto.execute("SET tenzza_profile = true")
+    con_auto.execute("PREPARE p_native AS " + native_agg_sql)
+    con_auto.execute("PREPARE p_mixed AS " + mixed_window_sql)
+
+    r_nat_off = con_auto.execute("EXECUTE p_native").fetchall()
+    st_nat_off = tenzza.status(con_auto)
+    prof_nat_off = json.loads(str(con_auto.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+
+    r_mix_off = con_auto.execute("EXECUTE p_mixed").fetchall()
+    st_mix_off = tenzza.status(con_auto)
+
+    st_nat_pre_on = tenzza.status(con_auto)
+    stats_before_tls = _read_stats(lib)
+    lib.tenzza_runtime_set_disable_specializations_thread(1)
+    assert lib.tenzza_runtime_get_disable_specializations_thread() == 1
+
+    r_nat_on = con_auto.execute("EXECUTE p_native").fetchall()
+    st_nat_on = tenzza.status(con_auto)
+    prof_nat_on = json.loads(str(con_auto.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+    stats_after_tls = _read_stats(lib)
+
+    r_mix_on = con_auto.execute("EXECUTE p_mixed").fetchall()
+    st_mix_on = tenzza.status(con_auto)
+
+    payload["native"] = {{
+        "rows_off": _enc_rows(r_nat_off),
+        "rows_on": _enc_rows(r_nat_on),
+        "engine_off": st_nat_off["selected_engine"],
+        "engine_on": st_nat_on["selected_engine"],
+        "cpu_fb_off": int(st_nat_off["cpu_fallback_executions"]),
+        "cpu_fb_on": int(st_nat_on["cpu_fallback_executions"]),
+        "native_off": int(st_nat_off["native_query_executions"]),
+        "native_pre_on": int(st_nat_pre_on["native_query_executions"]),
+        "native_on": int(st_nat_on["native_query_executions"]),
+        "family_off": st_nat_off["operator_family"],
+        "family_on": st_nat_on["operator_family"],
+        "dispatch_off": prof_nat_off.get("dispatch"),
+        "dispatch_on": prof_nat_on.get("dispatch"),
+        "aot_gate_off": prof_nat_off.get("aot_gate_class"),
+        "aot_gate_on": prof_nat_on.get("aot_gate_class"),
+        "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
+        "stats_before_tls": stats_before_tls,
+        "stats_after_tls": stats_after_tls,
+    }}
+    payload["mixed"] = {{
+        "rows_off": _enc_rows(r_mix_off),
+        "rows_on": _enc_rows(r_mix_on),
+        "family_off": st_mix_off["operator_family"],
+        "family_on": st_mix_on["operator_family"],
+    }}
+finally:
+    lib.tenzza_runtime_set_disable_specializations_thread(0)
+    con_auto.close()
+
 print("RESULT_JSON:" + json.dumps(payload))
 """
     )
@@ -895,29 +947,17 @@ print("RESULT_JSON:" + json.dumps(payload))
     out = _run_isolated_python(
         script,
         env_overrides={
-            "TENZZA_GPU_SUBTREE_MIN_ROWS": "1000",
             "TENZZA_E5_FUSED_AGG_MIN_ROWS": "1000",
             "TENZZA_JIT_DISK_CACHE_DIR": str(jit_cache_dir),
         },
     )
 
-    mx = out["mixed"]
-    _assert_rows_equal(_norm_rows(mx["rows_off"]), exp_mixed, "prepared_mixed_suppression_off")
-    _assert_rows_equal(_norm_rows(mx["rows_on"]), exp_mixed, "prepared_mixed_suppression_on")
-    assert mx["family_off"] == "subtree_grouped_fixed_multi_agg", (
-        f"Expected cached Tier-2 subtree multi-agg before TLS=1, got {mx['family_off']!r}"
-    )
-    assert mx["family_on"] != "subtree_grouped_fixed_multi_agg", (
-        f"Cached Tier-2 subtree multi-agg bypassed TLS=1 rebind guard: {mx}"
-    )
-    assert mx["tls_after"] == 1
-    mx_st = mx["stats"]
-    assert mx_st["cache_hits"] == 0 and mx_st["cache_misses"] == 0
-    assert mx_st["compile_succeeded"] == 0 and mx_st["resident_modules"] == 0
-
     ga = out["gpu_agg"]
     _assert_rows_equal(_norm_rows(ga["rows_1"]), exp_gpu_agg, "prepared_gpu_agg_tls_r1")
     _assert_rows_equal(_norm_rows(ga["rows_2"]), exp_gpu_agg, "prepared_gpu_agg_tls_r2")
+    assert ga["engine"] == "tenzza" and ga["cpu_fallback"] == 0 and ga["native_execs"] >= 2, ga
+    assert not str(ga["family"]).startswith("subtree_"), ga
+    assert ga["dispatch"] == "StandardAgg" and ga["aot_gate"] == "None", ga
     assert ga["tls_after"] == 1
     ga_st = ga["stats"]
     assert ga_st["cache_hits"] == 0, f"Unexpected JIT cache_hits on prepared GPU agg: {ga_st}"
@@ -926,6 +966,32 @@ print("RESULT_JSON:" + json.dumps(payload))
     assert ga_st["compile_succeeded"] == 0, f"Unexpected JIT compile_succeeded on prepared GPU agg: {ga_st}"
     assert ga_st["resident_modules"] == 0, f"Unexpected JIT resident_modules on prepared GPU agg: {ga_st}"
     assert ga["bin_count"] == 0
+
+    nat = out["native"]
+    _assert_rows_equal(_norm_rows(nat["rows_off"]), exp_native, "prepared_native_suppression_off")
+    _assert_rows_equal(_norm_rows(nat["rows_on"]), exp_native, "prepared_native_suppression_on")
+    assert nat["engine_off"] == "tenzza" and nat["engine_on"] == "tenzza", nat
+    assert nat["cpu_fb_off"] == 0 and nat["cpu_fb_on"] == 0, nat
+    assert nat["native_off"] >= 1 and nat["native_on"] == nat["native_pre_on"] + 1, nat
+    assert not str(nat["family_off"]).startswith("subtree_"), nat
+    assert not str(nat["family_on"]).startswith("subtree_"), nat
+    assert nat["dispatch_off"] == "FusedExprAgg" and nat["aot_gate_off"] != "None", nat
+    assert nat["dispatch_on"] == "StandardAgg" and nat["aot_gate_on"] == "None", nat
+    assert nat["tls_after"] == 1
+    for metric in ("cache_hits", "cache_misses", "async_enqueued"):
+        assert nat["stats_after_tls"][metric] == nat["stats_before_tls"][metric], (
+            f"Unexpected JIT activity on {metric} after TLS=1 rebind: {nat}"
+        )
+    if nat["stats_before_tls"]["async_enqueued"] == 0:
+        assert nat["stats_after_tls"]["compile_succeeded"] == nat["stats_before_tls"]["compile_succeeded"], (
+            f"Unexpected JIT compile_succeeded after TLS=1 rebind: {nat}"
+        )
+
+    mx = out["mixed"]
+    _assert_rows_equal(_norm_rows(mx["rows_off"]), exp_mixed, "prepared_mixed_suppression_off")
+    _assert_rows_equal(_norm_rows(mx["rows_on"]), exp_mixed, "prepared_mixed_suppression_on")
+    assert not str(mx["family_off"]).startswith("subtree_"), mx
+    assert not str(mx["family_on"]).startswith("subtree_"), mx
 
 
 def _build_empty_string_db(db_path: Path, rg_size: int = 1024, num_rgs: int = 4) -> None:

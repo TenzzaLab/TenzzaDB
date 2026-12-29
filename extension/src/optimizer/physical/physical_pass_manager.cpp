@@ -364,7 +364,6 @@ PhysicalPassManager PhysicalPassManager::CreateDefault() {
     pm.AddRule(MakeDagCteAndRollupShareRule());
     pm.AddRule(MakeFunctionalDependencyStripRule());
     pm.AddRule(MakeDictPropagationRule());
-    pm.AddRule(MakeSubtreeMultiAggRecognizeRule());
     return pm;
 }
 

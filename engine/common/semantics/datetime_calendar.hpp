@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure backend-agnostic DuckDB 1.3.0 Gregorian calendar, DATE/TIME/TIMESTAMP/INTERVAL
 // arithmetic, DATE_TRUNC, EXTRACT, AGE, MAKE_DATE, MAKE_TIME, and DATE_DIFF helpers.
@@ -66,6 +67,14 @@ TENZZA_HD TENZZA_FORCEINLINE bool CheckedAddI64Cal(int64_t a, int64_t b, int64_t
         return false;
     }
     out = static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
+    return true;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool CheckedSubI64Cal(int64_t a, int64_t b, int64_t &out) {
+    if ((b > 0 && a < (INT64_MIN + b)) || (b < 0 && a > (INT64_MAX + b))) {
+        return false;
+    }
+    out = static_cast<int64_t>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b));
     return true;
 }
 
@@ -186,7 +195,7 @@ TENZZA_HD TENZZA_FORCEINLINE int64_t DaysFromCivil(int64_t y, int32_t m, int32_t
 
 TENZZA_HD TENZZA_FORCEINLINE TimestampComponents TimestampToComponents(int64_t ts_us) {
     const int64_t days = FloorDivI64(ts_us, kMicrosPerDay);
-    int64_t rem = ts_us - days * kMicrosPerDay;
+    int64_t rem = FloorModI64(ts_us, kMicrosPerDay);
     const CivilDateYMD c = CivilFromDays(days);
     const int32_t h = static_cast<int32_t>(rem / kMicrosPerHour);
     rem %= kMicrosPerHour;
@@ -313,10 +322,14 @@ TENZZA_HD TENZZA_FORCEINLINE int64_t ExtractLocalTimestampPart(int64_t local_us,
 // ---------------------------------------------------------------------------
 
 TENZZA_HD TENZZA_FORCEINLINE int64_t DateTruncStepMicros(int64_t micros, int64_t step) {
-    if (micros == kTsPosInf || micros <= kTsNegInf) {
+    if (micros == kTsPosInf || micros <= kTsNegInf || step <= 1LL) {
         return micros;
     }
-    return FloorDivI64(micros, step) * step;
+    int64_t out = 0LL;
+    if (!detail::CheckedSubI64Cal(micros, FloorModI64(micros, step), out)) {
+        return kTsNegInf;
+    }
+    return out;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE int64_t DateTruncSecondMicros(int64_t micros) {
@@ -366,16 +379,25 @@ TENZZA_HD TENZZA_FORCEINLINE int64_t TruncateLocalTimestampPart(int64_t local_us
         const int64_t unit =
             kMicrosPerSec *
             (part == TENZZA_TZ_PART_SECOND ? 1LL : (part == TENZZA_TZ_PART_MINUTE ? 60LL : 3600LL));
-        return local_us - FloorModI64(local_us, unit);
+        int64_t out = 0LL;
+        return detail::CheckedSubI64Cal(local_us, FloorModI64(local_us, unit), out) ? out
+                                                                                    : kTsNegInf;
     }
     const int64_t days = FloorDivI64(local_us, kMicrosPerDay);
-    if (part == TENZZA_TZ_PART_DAY) return days * kMicrosPerDay;
-    if (part == TENZZA_TZ_PART_WEEK) return MondayOfWeekDays(days) * kMicrosPerDay;
-    const CivilDateYMD date = CivilFromDays(days);
-    const int32_t month = (part == TENZZA_TZ_PART_MONTH)
-                              ? date.month
-                              : ((part == TENZZA_TZ_PART_QUARTER) ? ((date.month - 1) / 3 * 3 + 1) : 1);
-    return DaysFromCivil(date.year, month, 1) * kMicrosPerDay;
+    int64_t trunc_days = days;
+    if (part == TENZZA_TZ_PART_WEEK) {
+        trunc_days = MondayOfWeekDays(days);
+    } else if (part != TENZZA_TZ_PART_DAY) {
+        const CivilDateYMD date = CivilFromDays(days);
+        const int32_t month = (part == TENZZA_TZ_PART_MONTH)
+                                  ? date.month
+                                  : ((part == TENZZA_TZ_PART_QUARTER)
+                                         ? ((date.month - 1) / 3 * 3 + 1)
+                                         : 1);
+        trunc_days = DaysFromCivil(date.year, month, 1);
+    }
+    int64_t out = 0LL;
+    return detail::CheckedMulI64Cal(trunc_days, kMicrosPerDay, out) ? out : kTsNegInf;
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +442,13 @@ TENZZA_HD TENZZA_FORCEINLINE bool EpochMsChecked(int64_t ms, int64_t &micros_out
 
 // Values correspond to the temporal error categories consumed by the scalar
 // bridge. Keep the exception category even when a caller only needs validity.
-enum class TemporalStatus : uint8_t { Ok = 0, Range = 2, InvalidInput = 3, Conversion = 7 };
+enum class TemporalStatus : uint8_t {
+    Ok = 0,
+    NotImplemented = 1,
+    Range = 2,
+    InvalidInput = 3,
+    Conversion = 7
+};
 
 namespace detail {
 TENZZA_HD TENZZA_FORCEINLINE bool FitsInt32(int64_t v) {
@@ -545,8 +573,13 @@ TENZZA_HD TENZZA_FORCEINLINE bool AddMonthsClampTimestamp(int64_t ts_micros, int
         out_micros = ts_micros;
         return true;
     }
+    constexpr int64_t kMinFullDay = INT64_MIN / kMicrosPerDay;
     const int64_t days = FloorDivI64(ts_micros, kMicrosPerDay);
-    const int64_t tod = ts_micros - days * kMicrosPerDay;
+    if (days < kMinFullDay) {
+        out_micros = 0LL;
+        return false;
+    }
+    const int64_t tod = FloorModI64(ts_micros, kMicrosPerDay);
     int32_t new_days = 0;
     if (!AddMonthsClampDate(static_cast<int32_t>(days), months, new_days)) {
         out_micros = 0LL;
@@ -687,6 +720,498 @@ TENZZA_HD TENZZA_FORCEINLINE bool ComputeAgeInterval(int64_t ts1_us, int64_t ts2
                  static_cast<int64_t>(mid) * kMicrosPerMin +
                  static_cast<int64_t>(sd) * kMicrosPerSec + static_cast<int64_t>(ud);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic-Unit DATE_PART / DATE_DIFF / DATE_SUB (DuckDB 1.3.0 Parity)
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kTempOpDynDatePart = 13u;
+inline constexpr uint32_t kTempOpDynDateDiff = 14u;
+inline constexpr uint32_t kTempOpDynDateSub = 15u;
+
+enum class DatePartUnit : uint8_t {
+    Invalid = 0,
+    Year,
+    Month,
+    Day,
+    Decade,
+    Century,
+    Millennium,
+    Quarter,
+    Week,
+    Dow,
+    IsoDow,
+    Doy,
+    IsoYear,
+    YearWeek,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+    Epoch,
+    Julian,
+    Era,
+    Timezone,
+    TimezoneHour,
+    TimezoneMinute
+};
+
+namespace detail {
+
+TENZZA_HD TENZZA_FORCEINLINE bool AsciiLowerEq(const char *buf, uint32_t len, const char *lit) {
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (buf[i] != lit[i]) return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Parses DuckDB 1.3.0 temporal unit specifiers (pure ASCII case-insensitive,
+// exact 77 canonical names and aliases, max length 15 bytes, no whitespace).
+TENZZA_HD TENZZA_FORCEINLINE DatePartUnit ParseDatePartUnit(const uint8_t *ptr, uint32_t len) {
+    if (ptr == nullptr || len == 0u || len > 15u) return DatePartUnit::Invalid;
+    char buf[16];
+    for (uint32_t i = 0u; i < len; ++i) {
+        const uint8_t c = ptr[i];
+        buf[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+    }
+    using detail::AsciiLowerEq;
+    switch (len) {
+    case 1u:
+        switch (buf[0]) {
+        case 'y': return DatePartUnit::Year;
+        case 'd': return DatePartUnit::Day;
+        case 'c': return DatePartUnit::Century;
+        case 'w': return DatePartUnit::Week;
+        case 'h': return DatePartUnit::Hour;
+        case 'm': return DatePartUnit::Minute;
+        case 's': return DatePartUnit::Second;
+        default: return DatePartUnit::Invalid;
+        }
+    case 2u:
+        if (AsciiLowerEq(buf, 2u, "yr")) return DatePartUnit::Year;
+        if (AsciiLowerEq(buf, 2u, "hr")) return DatePartUnit::Hour;
+        if (AsciiLowerEq(buf, 2u, "ms")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 2u, "us")) return DatePartUnit::Microsecond;
+        if (AsciiLowerEq(buf, 2u, "jd")) return DatePartUnit::Julian;
+        return DatePartUnit::Invalid;
+    case 3u:
+        if (AsciiLowerEq(buf, 3u, "yrs")) return DatePartUnit::Year;
+        if (AsciiLowerEq(buf, 3u, "mon")) return DatePartUnit::Month;
+        if (AsciiLowerEq(buf, 3u, "day")) return DatePartUnit::Day;
+        if (AsciiLowerEq(buf, 3u, "dec")) return DatePartUnit::Decade;
+        if (AsciiLowerEq(buf, 3u, "mil")) return DatePartUnit::Millennium;
+        if (AsciiLowerEq(buf, 3u, "dow")) return DatePartUnit::Dow;
+        if (AsciiLowerEq(buf, 3u, "doy")) return DatePartUnit::Doy;
+        if (AsciiLowerEq(buf, 3u, "hrs")) return DatePartUnit::Hour;
+        if (AsciiLowerEq(buf, 3u, "min")) return DatePartUnit::Minute;
+        if (AsciiLowerEq(buf, 3u, "sec")) return DatePartUnit::Second;
+        if (AsciiLowerEq(buf, 3u, "era")) return DatePartUnit::Era;
+        return DatePartUnit::Invalid;
+    case 4u:
+        if (AsciiLowerEq(buf, 4u, "year")) return DatePartUnit::Year;
+        if (AsciiLowerEq(buf, 4u, "mons")) return DatePartUnit::Month;
+        if (AsciiLowerEq(buf, 4u, "days")) return DatePartUnit::Day;
+        if (AsciiLowerEq(buf, 4u, "decs")) return DatePartUnit::Decade;
+        if (AsciiLowerEq(buf, 4u, "cent")) return DatePartUnit::Century;
+        if (AsciiLowerEq(buf, 4u, "mils")) return DatePartUnit::Millennium;
+        if (AsciiLowerEq(buf, 4u, "week")) return DatePartUnit::Week;
+        if (AsciiLowerEq(buf, 4u, "hour")) return DatePartUnit::Hour;
+        if (AsciiLowerEq(buf, 4u, "mins")) return DatePartUnit::Minute;
+        if (AsciiLowerEq(buf, 4u, "secs")) return DatePartUnit::Second;
+        if (AsciiLowerEq(buf, 4u, "msec")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 4u, "usec")) return DatePartUnit::Microsecond;
+        return DatePartUnit::Invalid;
+    case 5u:
+        if (AsciiLowerEq(buf, 5u, "years")) return DatePartUnit::Year;
+        if (AsciiLowerEq(buf, 5u, "month")) return DatePartUnit::Month;
+        if (AsciiLowerEq(buf, 5u, "weeks")) return DatePartUnit::Week;
+        if (AsciiLowerEq(buf, 5u, "hours")) return DatePartUnit::Hour;
+        if (AsciiLowerEq(buf, 5u, "msecs")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 5u, "usecs")) return DatePartUnit::Microsecond;
+        if (AsciiLowerEq(buf, 5u, "epoch")) return DatePartUnit::Epoch;
+        return DatePartUnit::Invalid;
+    case 6u:
+        if (AsciiLowerEq(buf, 6u, "months")) return DatePartUnit::Month;
+        if (AsciiLowerEq(buf, 6u, "decade")) return DatePartUnit::Decade;
+        if (AsciiLowerEq(buf, 6u, "isodow")) return DatePartUnit::IsoDow;
+        if (AsciiLowerEq(buf, 6u, "minute")) return DatePartUnit::Minute;
+        if (AsciiLowerEq(buf, 6u, "second")) return DatePartUnit::Second;
+        if (AsciiLowerEq(buf, 6u, "julian")) return DatePartUnit::Julian;
+        return DatePartUnit::Invalid;
+    case 7u:
+        if (AsciiLowerEq(buf, 7u, "decades")) return DatePartUnit::Decade;
+        if (AsciiLowerEq(buf, 7u, "century")) return DatePartUnit::Century;
+        if (AsciiLowerEq(buf, 7u, "quarter")) return DatePartUnit::Quarter;
+        if (AsciiLowerEq(buf, 7u, "weekday")) return DatePartUnit::Dow;
+        if (AsciiLowerEq(buf, 7u, "isoyear")) return DatePartUnit::IsoYear;
+        if (AsciiLowerEq(buf, 7u, "minutes")) return DatePartUnit::Minute;
+        if (AsciiLowerEq(buf, 7u, "seconds")) return DatePartUnit::Second;
+        if (AsciiLowerEq(buf, 7u, "msecond")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 7u, "usecond")) return DatePartUnit::Microsecond;
+        return DatePartUnit::Invalid;
+    case 8u:
+        if (AsciiLowerEq(buf, 8u, "quarters")) return DatePartUnit::Quarter;
+        if (AsciiLowerEq(buf, 8u, "yearweek")) return DatePartUnit::YearWeek;
+        if (AsciiLowerEq(buf, 8u, "mseconds")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 8u, "useconds")) return DatePartUnit::Microsecond;
+        if (AsciiLowerEq(buf, 8u, "timezone")) return DatePartUnit::Timezone;
+        return DatePartUnit::Invalid;
+    case 9u:
+        if (AsciiLowerEq(buf, 9u, "centuries")) return DatePartUnit::Century;
+        if (AsciiLowerEq(buf, 9u, "millennia")) return DatePartUnit::Millennium;
+        if (AsciiLowerEq(buf, 9u, "millenium")) return DatePartUnit::Millennium;
+        if (AsciiLowerEq(buf, 9u, "dayofweek")) return DatePartUnit::Dow;
+        if (AsciiLowerEq(buf, 9u, "dayofyear")) return DatePartUnit::Doy;
+        return DatePartUnit::Invalid;
+    case 10u:
+        if (AsciiLowerEq(buf, 10u, "dayofmonth")) return DatePartUnit::Day;
+        if (AsciiLowerEq(buf, 10u, "millennium")) return DatePartUnit::Millennium;
+        if (AsciiLowerEq(buf, 10u, "weekofyear")) return DatePartUnit::Week;
+        return DatePartUnit::Invalid;
+    case 11u:
+        if (AsciiLowerEq(buf, 11u, "millenniums")) return DatePartUnit::Millennium;
+        if (AsciiLowerEq(buf, 11u, "millisecond")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 11u, "microsecond")) return DatePartUnit::Microsecond;
+        return DatePartUnit::Invalid;
+    case 12u:
+        if (AsciiLowerEq(buf, 12u, "milliseconds")) return DatePartUnit::Millisecond;
+        if (AsciiLowerEq(buf, 12u, "microseconds")) return DatePartUnit::Microsecond;
+        return DatePartUnit::Invalid;
+    case 13u:
+        return AsciiLowerEq(buf, 13u, "timezone_hour") ? DatePartUnit::TimezoneHour
+                                                       : DatePartUnit::Invalid;
+    case 15u:
+        return AsciiLowerEq(buf, 15u, "timezone_minute") ? DatePartUnit::TimezoneMinute
+                                                         : DatePartUnit::Invalid;
+    default:
+        return DatePartUnit::Invalid;
+    }
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool DateToEpochMicrosChecked(int32_t days, int64_t &out_us) {
+    if (!IsDateFinite(days)) return false;
+    int64_t us = 0LL;
+    if (!detail::CheckedMulI64Cal(static_cast<int64_t>(days), kMicrosPerDay, us) ||
+        !IsTimestampFinite(us)) {
+        return false;
+    }
+    out_us = us;
+    return true;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool IsoWeekAndYearChecked(int64_t days, int64_t &iso_year_out,
+                                                        int64_t &iso_week_out) {
+    const int64_t thursday = MondayOfWeekDays(days) + 3LL;
+    const int64_t iso_year = CivilFromDays(thursday).year;
+    const int64_t jan1_iso = DaysFromCivil(iso_year, 1, 1);
+    if (jan1_iso < static_cast<int64_t>(kDateMinDays) ||
+        jan1_iso > static_cast<int64_t>(kDateMaxDays)) {
+        return false;
+    }
+    iso_year_out = iso_year;
+    iso_week_out = (thursday - jan1_iso) / 7LL + 1LL;
+    return true;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE int64_t DateSubMonths(int64_t ts1_us, int64_t ts2_us) {
+    const bool swapped = (ts1_us > ts2_us);
+    const int64_t lo = swapped ? ts2_us : ts1_us;
+    const int64_t hi = swapped ? ts1_us : ts2_us;
+    const int64_t lo_days = FloorDivI64(lo, kMicrosPerDay);
+    const int64_t hi_days = FloorDivI64(hi, kMicrosPerDay);
+    const int64_t lo_tod = FloorModI64(lo, kMicrosPerDay);
+    const int64_t hi_tod = FloorModI64(hi, kMicrosPerDay);
+    const CivilDateYMD c1 = CivilFromDays(lo_days);
+    const CivilDateYMD c2 = CivilFromDays(hi_days);
+    const int32_t hi_last = DaysInMonthGregorian(c2.year, c2.month);
+    const bool d_borrow = (c2.day != hi_last) && (c2.day < c1.day);
+    const bool t_borrow = (c1.day >= c2.day) && (hi_tod < lo_tod);
+    const int64_t months = (c2.year - c1.year) * 12LL +
+                           static_cast<int64_t>(c2.month - c1.month) -
+                           ((d_borrow || t_borrow) ? 1LL : 0LL);
+    return swapped ? -months : months;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE TemporalStatus EvalDynDatePart(DatePartUnit unit, int64_t val,
+                                                            bool is_date, int64_t &out) {
+    if (unit == DatePartUnit::Invalid) return TemporalStatus::Conversion;
+    if (unit == DatePartUnit::Epoch || unit == DatePartUnit::Julian) {
+        return TemporalStatus::NotImplemented;
+    }
+    if (unit == DatePartUnit::Timezone || unit == DatePartUnit::TimezoneHour ||
+        unit == DatePartUnit::TimezoneMinute) {
+        if (is_date) return TemporalStatus::NotImplemented;
+        out = 0LL;
+        return TemporalStatus::Ok;
+    }
+    const int64_t days = is_date ? val : FloorDivI64(val, kMicrosPerDay);
+    const int64_t tod_us = is_date ? 0LL : FloorModI64(val, kMicrosPerDay);
+    switch (unit) {
+    case DatePartUnit::Year:
+        out = CivilFromDays(days).year;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Month:
+        out = static_cast<int64_t>(CivilFromDays(days).month);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Day:
+        out = static_cast<int64_t>(CivilFromDays(days).day);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Decade:
+        out = DecadeOfYear(CivilFromDays(days).year);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Century:
+        out = CenturyOfYear(CivilFromDays(days).year);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Millennium:
+        out = MillenniumOfYear(CivilFromDays(days).year);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Quarter:
+        out = static_cast<int64_t>(QuarterOfMonth(CivilFromDays(days).month));
+        return TemporalStatus::Ok;
+    case DatePartUnit::Week: {
+        int64_t iy = 0LL, iw = 0LL;
+        if (!IsoWeekAndYearChecked(days, iy, iw)) return TemporalStatus::Conversion;
+        out = iw;
+        return TemporalStatus::Ok;
+    }
+    case DatePartUnit::IsoYear: {
+        int64_t iy = 0LL, iw = 0LL;
+        if (!IsoWeekAndYearChecked(days, iy, iw)) return TemporalStatus::Conversion;
+        out = iy;
+        return TemporalStatus::Ok;
+    }
+    case DatePartUnit::YearWeek: {
+        int64_t iy = 0LL, iw = 0LL;
+        if (!IsoWeekAndYearChecked(days, iy, iw)) return TemporalStatus::Conversion;
+        out = (iy > 0LL) ? (iy * 100LL + iw) : (iy * 100LL - iw);
+        return TemporalStatus::Ok;
+    }
+    case DatePartUnit::Dow:
+        out = DayOfWeekSun0(days);
+        return TemporalStatus::Ok;
+    case DatePartUnit::IsoDow:
+        out = IsoDayOfWeekMon1(days);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Doy:
+        out = DayOfYear(days);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Era:
+        out = (CivilFromDays(days).year > 0LL) ? 1LL : 0LL;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Hour:
+        out = is_date ? 0LL : (tod_us / kMicrosPerHour);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Minute:
+        out = is_date ? 0LL : ((tod_us % kMicrosPerHour) / kMicrosPerMin);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Second:
+        out = is_date ? 0LL : ((tod_us % kMicrosPerMin) / kMicrosPerSec);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Millisecond:
+        out = is_date ? 0LL : ((tod_us % kMicrosPerMin) / kMicrosPerMilli);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Microsecond:
+        out = is_date ? 0LL : (tod_us % kMicrosPerMin);
+        return TemporalStatus::Ok;
+    default:
+        return TemporalStatus::NotImplemented;
+    }
+}
+
+TENZZA_HD TENZZA_FORCEINLINE TemporalStatus EvalDynDateDiff(DatePartUnit unit, int64_t v1,
+                                                            int64_t v2, bool is_date,
+                                                            int64_t &out) {
+    if (unit == DatePartUnit::Invalid) return TemporalStatus::Conversion;
+    if (unit == DatePartUnit::Era || unit == DatePartUnit::Timezone ||
+        unit == DatePartUnit::TimezoneHour || unit == DatePartUnit::TimezoneMinute) {
+        return TemporalStatus::NotImplemented;
+    }
+    const int64_t d1 = is_date ? v1 : FloorDivI64(v1, kMicrosPerDay);
+    const int64_t d2 = is_date ? v2 : FloorDivI64(v2, kMicrosPerDay);
+    switch (unit) {
+    case DatePartUnit::Year:
+        out = CivilFromDays(d2).year - CivilFromDays(d1).year;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Decade:
+        out = (CivilFromDays(d2).year / 10LL) - (CivilFromDays(d1).year / 10LL);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Century:
+        out = (CivilFromDays(d2).year / 100LL) - (CivilFromDays(d1).year / 100LL);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Millennium:
+        out = (CivilFromDays(d2).year / 1000LL) - (CivilFromDays(d1).year / 1000LL);
+        return TemporalStatus::Ok;
+    case DatePartUnit::Month: {
+        const CivilDateYMD c1 = CivilFromDays(d1);
+        const CivilDateYMD c2 = CivilFromDays(d2);
+        out = (c2.year * 12LL + static_cast<int64_t>(c2.month - 1)) -
+              (c1.year * 12LL + static_cast<int64_t>(c1.month - 1));
+        return TemporalStatus::Ok;
+    }
+    case DatePartUnit::Quarter: {
+        const CivilDateYMD c1 = CivilFromDays(d1);
+        const CivilDateYMD c2 = CivilFromDays(d2);
+        out = ((c2.year * 12LL + static_cast<int64_t>(c2.month - 1)) / 3LL) -
+              ((c1.year * 12LL + static_cast<int64_t>(c1.month - 1)) / 3LL);
+        return TemporalStatus::Ok;
+    }
+    case DatePartUnit::IsoYear: {
+        int64_t iy1 = 0LL, iw1 = 0LL, iy2 = 0LL, iw2 = 0LL;
+        if (!IsoWeekAndYearChecked(d1, iy1, iw1) || !IsoWeekAndYearChecked(d2, iy2, iw2)) {
+            return TemporalStatus::Conversion;
+        }
+        out = iy2 - iy1;
+        return TemporalStatus::Ok;
+    }
+    case DatePartUnit::Day:
+    case DatePartUnit::Dow:
+    case DatePartUnit::IsoDow:
+    case DatePartUnit::Doy:
+    case DatePartUnit::Julian:
+        out = d2 - d1;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Week:
+    case DatePartUnit::YearWeek:
+        if (is_date) {
+            const uint32_t u1 = static_cast<uint32_t>(static_cast<int32_t>(d1));
+            const uint32_t u2 = static_cast<uint32_t>(static_cast<int32_t>(d2));
+            out = static_cast<int64_t>(static_cast<int32_t>(u2 - u1) / 7);
+        } else {
+            out = (d2 - d1) / 7LL;
+        }
+        return TemporalStatus::Ok;
+    case DatePartUnit::Hour:
+        out = is_date ? ((d2 - d1) * 24LL)
+                      : (FloorDivI64(v2, kMicrosPerHour) - FloorDivI64(v1, kMicrosPerHour));
+        return TemporalStatus::Ok;
+    case DatePartUnit::Minute:
+        out = is_date ? ((d2 - d1) * 1440LL)
+                      : (FloorDivI64(v2, kMicrosPerMin) - FloorDivI64(v1, kMicrosPerMin));
+        return TemporalStatus::Ok;
+    case DatePartUnit::Second:
+    case DatePartUnit::Epoch:
+        out = is_date ? ((d2 - d1) * 86400LL)
+                      : (FloorDivI64(v2, kMicrosPerSec) - FloorDivI64(v1, kMicrosPerSec));
+        return TemporalStatus::Ok;
+    case DatePartUnit::Millisecond:
+        if (is_date) {
+            int64_t ts1 = 0LL, ts2 = 0LL;
+            if (!DateToEpochMicrosChecked(static_cast<int32_t>(d1), ts1) ||
+                !DateToEpochMicrosChecked(static_cast<int32_t>(d2), ts2)) {
+                return TemporalStatus::Conversion;
+            }
+            out = (ts2 / kMicrosPerMilli) - (ts1 / kMicrosPerMilli);
+        } else {
+            out = FloorDivI64(v2, kMicrosPerMilli) - FloorDivI64(v1, kMicrosPerMilli);
+        }
+        return TemporalStatus::Ok;
+    case DatePartUnit::Microsecond:
+        if (is_date) {
+            int64_t ts1 = 0LL, ts2 = 0LL;
+            if (!DateToEpochMicrosChecked(static_cast<int32_t>(d1), ts1) ||
+                !DateToEpochMicrosChecked(static_cast<int32_t>(d2), ts2)) {
+                return TemporalStatus::Conversion;
+            }
+            out = static_cast<int64_t>(static_cast<uint64_t>(ts2) - static_cast<uint64_t>(ts1));
+            return TemporalStatus::Ok;
+        }
+        return detail::CheckedSubI64Cal(v2, v1, out) ? TemporalStatus::Ok : TemporalStatus::Range;
+    default:
+        return TemporalStatus::NotImplemented;
+    }
+}
+
+TENZZA_HD TENZZA_FORCEINLINE TemporalStatus EvalDynDateSub(DatePartUnit unit, int64_t v1,
+                                                           int64_t v2, bool is_date,
+                                                           int64_t &out) {
+    if (unit == DatePartUnit::Invalid) return TemporalStatus::Conversion;
+    if (unit == DatePartUnit::Era || unit == DatePartUnit::Timezone ||
+        unit == DatePartUnit::TimezoneHour || unit == DatePartUnit::TimezoneMinute) {
+        return TemporalStatus::NotImplemented;
+    }
+    int64_t ts1 = v1;
+    int64_t ts2 = v2;
+    if (is_date) {
+        if (!DateToEpochMicrosChecked(static_cast<int32_t>(v1), ts1) ||
+            !DateToEpochMicrosChecked(static_cast<int32_t>(v2), ts2)) {
+            return TemporalStatus::Conversion;
+        }
+    }
+    constexpr int64_t kMinFullDayTsUs = (INT64_MIN / kMicrosPerDay) * kMicrosPerDay;
+    switch (unit) {
+    case DatePartUnit::Month:
+    case DatePartUnit::Quarter:
+    case DatePartUnit::Year:
+    case DatePartUnit::IsoYear:
+    case DatePartUnit::Decade:
+    case DatePartUnit::Century:
+    case DatePartUnit::Millennium: {
+        // DuckDB's DateSub::MonthOperator invokes Interval::GetAge, which
+        // rejects timestamps on the first partial finite day whose floor-date
+        // cannot be represented as a midnight timestamp (< -9223372022400000000).
+        if (ts1 < kMinFullDayTsUs || ts2 < kMinFullDayTsUs) {
+            return TemporalStatus::Conversion;
+        }
+        const int64_t months = DateSubMonths(ts1, ts2);
+        if (unit == DatePartUnit::Month) out = months;
+        else if (unit == DatePartUnit::Quarter) out = months / 3LL;
+        else if (unit == DatePartUnit::Year || unit == DatePartUnit::IsoYear) out = months / 12LL;
+        else if (unit == DatePartUnit::Decade) out = months / 120LL;
+        else if (unit == DatePartUnit::Century) out = months / 1200LL;
+        else out = months / 12000LL;
+        return TemporalStatus::Ok;
+    }
+    default:
+        break;
+    }
+    int64_t diff = 0LL;
+    if (!detail::CheckedSubI64Cal(ts2, ts1, diff)) return TemporalStatus::Range;
+    switch (unit) {
+    case DatePartUnit::Microsecond:
+        out = diff;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Millisecond:
+        out = diff / kMicrosPerMilli;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Second:
+    case DatePartUnit::Epoch:
+        out = diff / kMicrosPerSec;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Minute:
+        out = diff / kMicrosPerMin;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Hour:
+        out = diff / kMicrosPerHour;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Day:
+    case DatePartUnit::Dow:
+    case DatePartUnit::IsoDow:
+    case DatePartUnit::Doy:
+    case DatePartUnit::Julian:
+        out = diff / kMicrosPerDay;
+        return TemporalStatus::Ok;
+    case DatePartUnit::Week:
+    case DatePartUnit::YearWeek:
+        out = diff / (7LL * kMicrosPerDay);
+        return TemporalStatus::Ok;
+    default:
+        return TemporalStatus::NotImplemented;
+    }
+}
+
+inline bool IsDynDateUnitSignature(uint32_t subop, uint32_t op_in, int32_t dt0, int32_t dt1,
+                                   int32_t dt2) {
+    if (dt0 != TENZZA_DTYPE_VARCHAR) return false;
+    if (dt1 != TENZZA_DTYPE_I32 && dt1 != TENZZA_DTYPE_I64) return false;
+    if (subop == kTempOpDynDatePart) return op_in == 2u;
+    if (subop == kTempOpDynDateDiff || subop == kTempOpDynDateSub) {
+        return op_in == 3u && dt2 == dt1;
+    }
+    return false;
 }
 
 } // namespace tenzza::common::calendar

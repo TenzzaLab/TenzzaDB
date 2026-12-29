@@ -147,59 +147,6 @@ size_t Utf8SeqLenFromLeadByte(unsigned char lead) {
     if ((lead & 0xF8u) == 0xF0u) return 4u;
     return 1u;
 }
-bool BuildFusedLowerLikeDescArg(const LoweredStringOp &cs_op, std::string &arg_out, uint8_t &slice_mode_out) {
-    arg_out.clear();
-    slice_mode_out = 0xFFu;
-    if (!cs_op.has_like_desc || cs_op.like_desc.collation_is_non_binary != 0u) return false;
-    const uint32_t num_segs = cs_op.like_desc.num_segments;
-    if (num_segs > static_cast<uint32_t>(TENZZA_STRING_LIKE_MAX_SEGMENTS)) return false;
-    const bool has_wc = cs_op.has_wildcard || !cs_op.wildcard_storage.empty();
-    if (!has_wc && num_segs == 1u &&
-        (cs_op.op_kind == TENZZA_STR_OP_CONTAINS || cs_op.op_kind == TENZZA_STR_OP_PREFIX ||
-         cs_op.op_kind == TENZZA_STR_OP_SUFFIX)) {
-        const uint32_t off = cs_op.like_desc.seg_offsets[0];
-        const uint32_t len = cs_op.like_desc.seg_lengths[0];
-        if (static_cast<size_t>(off) + static_cast<size_t>(len) > cs_op.pattern_storage.size()) return false;
-        arg_out.assign(reinterpret_cast<const char *>(cs_op.pattern_storage.data() + off), static_cast<size_t>(len));
-        slice_mode_out = (cs_op.op_kind == TENZZA_STR_OP_CONTAINS)
-                             ? 1u
-                             : ((cs_op.op_kind == TENZZA_STR_OP_PREFIX) ? 2u : 3u);
-        return true;
-    }
-    if (cs_op.op_kind != TENZZA_STR_OP_EQ && cs_op.op_kind != TENZZA_STR_OP_NEQ &&
-        cs_op.op_kind != TENZZA_STR_OP_CONTAINS && cs_op.op_kind != TENZZA_STR_OP_PREFIX &&
-        cs_op.op_kind != TENZZA_STR_OP_SUFFIX && cs_op.op_kind != TENZZA_STR_OP_LIKE_MULTI_PERCENT) {
-        return false;
-    }
-    if (has_wc && cs_op.wildcard_storage.size() != cs_op.pattern_storage.size()) return false;
-    if (num_segs == 0u) {
-        arg_out = (cs_op.like_desc.anchored_start != 0u && cs_op.like_desc.anchored_end != 0u) ? "" : "%";
-        slice_mode_out = 0u;
-        return true;
-    }
-    if (cs_op.like_desc.anchored_start == 0u) arg_out.push_back('%');
-    for (uint32_t s = 0u; s < num_segs; ++s) {
-        if (s > 0u) arg_out.push_back('%');
-        const uint32_t off = cs_op.like_desc.seg_offsets[s];
-        const uint32_t len = cs_op.like_desc.seg_lengths[s];
-        if (static_cast<size_t>(off) + static_cast<size_t>(len) > cs_op.pattern_storage.size()) return false;
-        for (uint32_t i = 0u; i < len; ++i) {
-            const size_t idx = static_cast<size_t>(off) + static_cast<size_t>(i);
-            const bool is_wc = has_wc && (cs_op.wildcard_storage[idx] != 0u);
-            if (is_wc) {
-                arg_out.push_back('_');
-            } else {
-                const uint8_t b = cs_op.pattern_storage[idx];
-                if (b == static_cast<uint8_t>('%') || b == static_cast<uint8_t>('_')) return false;
-                arg_out.push_back(static_cast<char>(b));
-            }
-        }
-    }
-    if (cs_op.like_desc.anchored_end == 0u) arg_out.push_back('%');
-    slice_mode_out = 0u;
-    return true;
-}
-
 bool EvalLoweredNonAsciiLikeHelper(ExecRuntimeState &state, const DeviceColumn &hay, const LoweredStringOp &cs_op, DeviceColumn &out_col) {
     if (hay.row_count == 0ULL) {
         out_col = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, 0ULL, 0ULL, true, state.device_id);
@@ -212,24 +159,6 @@ bool EvalLoweredNonAsciiLikeHelper(ExecRuntimeState &state, const DeviceColumn &
         DeviceColumn lut = expr_eval_detail::EvaluateStringOpOnGpu(state, cs_op, lowered_dict);
         out_col = GatherLutByTransientDictCodesOnGpu(state, lut, hay);
         return true;
-    }
-    if (state.EffectiveExecutionTier() != ExecutionTier::Tier1Base && state.forced_variant.empty() &&
-        (hay.IsStoreRef() || hay.IsFlat())) {
-        std::string fused_arg;
-        uint8_t slice_mode = 0xFFu;
-        if (BuildFusedLowerLikeDescArg(cs_op, fused_arg, slice_mode)) {
-            TenzzaFusedStringChainDesc desc;
-            std::memset(&desc, 0, sizeof(desc));
-            desc.chain_kind = TENZZA_STR_CHAIN_LOWER_LIKE;
-            desc.arg0_bytes = fused_arg.empty() ? nullptr : reinterpret_cast<const uint8_t *>(fused_arg.data());
-            desc.arg0_len = static_cast<uint32_t>(fused_arg.size());
-            desc.slice_mode = slice_mode;
-            desc.negated = (cs_op.op_kind == TENZZA_STR_OP_NEQ || cs_op.like_desc.negated != 0u) ? 1u : 0u;
-            if (RunFusedChainDescOnGpu(state, hay, desc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
-                                          "str.fused_lower_like", out_col)) {
-                return true;
-            }
-        }
     }
     DeviceColumn lowered_hay;
     if (!EvaluateUnicodeLowerOnGpu(state, hay, lowered_hay)) return false;

@@ -925,10 +925,17 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
             f"{spec.col_dt} ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_cnt "
             f"FROM {t} GROUP BY {spec.col_dt} ORDER BY {spec.col_dt} ASC LIMIT 10",
         ),
+        FuzzQuery(
+            "regexp_non_binary_collation",
+            f"SELECT {spec.col_id}, "
+            f"REGEXP_REPLACE({spec.col_url} COLLATE NOCASE, '^https://([^/]+)/.*$', '\\1') AS host "
+            f"FROM {t} ORDER BY {spec.col_id} ASC, host ASC LIMIT 20",
+        ),
     ]
 
+    is_gpu = _is_gpu_device(device)
     ref_results = _run_reference_oracle(db_path, unsupported_queries)
-    cand_results: list[tuple[list[tuple[Any, ...]], dict[str, Any]]] = []
+    cand_results: list[tuple[list[tuple[Any, ...]], dict[str, Any], int, int]] = []
     with tenzza.connect(
         db_path,
         mode="auto",
@@ -937,13 +944,17 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
         require_native=False,
     ) as conn:
         for q in unsupported_queries:
+            st_before = tenzza.status(conn)
+            fb_before = int(st_before["cpu_fallback_executions"])
+            native_before = int(st_before["native_query_executions"])
             rows = conn.execute(q.sql).fetchall()
             status = tenzza.status(conn)
-            cand_results.append((rows, status))
+            cand_results.append((rows, status, fb_before, native_before))
 
     assert len(unsupported_queries) >= 2
-    must_fallback_tags = {"recursive_cte", "window_bounded_frame"}
-    for query, ref_rows, (cand_rows, status) in zip(
+    must_fallback_tags = {"recursive_cte", "regexp_non_binary_collation"}
+    covered_fallback_tags: set[str] = set()
+    for query, ref_rows, (cand_rows, status, fb_before, native_before) in zip(
         unsupported_queries, ref_results, cand_results
     ):
         ok, reason = compare_query_results(
@@ -960,9 +971,46 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
             assert status["operator_family"] == "duckdb", (
                 f"Expected operator_family='duckdb' on [{query.family_tag}], got {status}"
             )
+            covered_fallback_tags.add(query.family_tag)
+        elif query.family_tag == "window_bounded_frame":
+            if is_gpu:
+                assert status["selected_engine"] == "tenzza", (
+                    f"Expected native GPU routing on [{query.family_tag}], got {status}"
+                )
+                assert status["kernel_tier"] == "fused", (
+                    f"Expected kernel_tier='fused' on [{query.family_tag}], got {status}"
+                )
+                assert status["operator_family"] == "window_native_gpu", (
+                    f"Expected operator_family='window_native_gpu' on [{query.family_tag}], got {status}"
+                )
+                assert status["physical_variant"] == "window.native_gpu", (
+                    f"Expected physical_variant='window.native_gpu' on [{query.family_tag}], got {status}"
+                )
+                assert int(status["cpu_fallback_executions"]) == fb_before, (
+                    f"Unexpected CPU fallback on [{query.family_tag}]: "
+                    f"before={fb_before} after={status['cpu_fallback_executions']} status={status}"
+                )
+                assert int(status["native_query_executions"]) > native_before, (
+                    f"Expected native_query_executions increment on [{query.family_tag}]: "
+                    f"before={native_before} after={status['native_query_executions']} status={status}"
+                )
+                assert int(status["native_physical_children"]) == 0, (
+                    f"Expected native_physical_children=0 on [{query.family_tag}], got {status}"
+                )
+            else:
+                assert status["selected_engine"] == "duckdb", (
+                    f"Expected duckdb fallback on [{query.family_tag}], got {status}"
+                )
+                assert status["kernel_tier"] == "duckdb_fallback", (
+                    f"Expected kernel_tier='duckdb_fallback' on [{query.family_tag}], got {status}"
+                )
+                assert status["operator_family"] == "duckdb", (
+                    f"Expected operator_family='duckdb' on [{query.family_tag}], got {status}"
+                )
         else:
             # Native GPU GpuWindow accelerates ROW_NUMBER/running SUM on GPU while CPU falls back cleanly.
             assert status["selected_engine"] in {"tenzza", "duckdb"}, status
+    assert covered_fallback_tags == must_fallback_tags and len(covered_fallback_tags) >= 2
 
 
 def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
@@ -1099,6 +1147,7 @@ def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
         "grouped_fixed_count_topn",
         "grouped_agg_smem_spill",
         "grouped_agg_compressed_preagg",
+        "grouped_agg_l2_radix_bitmask",
         "grouped_pair_heavy_agg",
         "grouped_aggregate_scan",
         "ungrouped_fixed_aggregate",
@@ -1112,6 +1161,10 @@ def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
         assert status["operator_family"] in unified_complex_families, (
             f"[{query.family_tag}] {status}"
         )
+        if status["operator_family"] == "grouped_agg_l2_radix_bitmask":
+            assert status["physical_variant"] == "agg.l2_radix_bitmask_distinct", (
+                f"[{query.family_tag}] {status}"
+            )
         assert status["cpu_fallback_executions"] == 0, f"[{query.family_tag}] {status}"
 
 

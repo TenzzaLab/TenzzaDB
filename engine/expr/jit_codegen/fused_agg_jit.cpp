@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whole-stage E5 JIT IR lowering, Mode A0/B1-B3/F0 kernel assembly, and permanent
-// synchronous module cache backed by persistent on-disk cubin/ptx/hsaco caching.
+// non-blocking async module cache backed by persistent on-disk cubin/ptx/hsaco caching.
 
 #include "fused_agg_jit.hpp"
 #include "fused_agg_nkey.hpp"
@@ -16,6 +16,8 @@
 #include "runtime/runtime_policy.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +26,12 @@
 #include <vector>
 
 namespace tenzza::jit {
+namespace detail {
+bool EmitLazyAndFilter(const FusedAggStructuralIR &ir, const std::string &prefix,
+                       const std::string &indent, ExprEmitFlags &flags,
+                       std::vector<bool> &col_loaded, std::string &body,
+                       bool set_pred_on_pass);
+} // namespace detail
 namespace {
 
 using std::string;
@@ -34,6 +42,7 @@ using detail::EmitCompCacheSupport;
 using detail::EmitExprCode;
 using detail::EmitFusedNKeyPack;
 using detail::EmitGlobalHtProbeHelpers;
+using detail::EmitLazyAndFilter;
 using detail::EmitSipBloomCheck;
 using detail::EmitSmemHtHelpers;
 using detail::ExprEmitFlags;
@@ -431,19 +440,21 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
         col_loaded[sc] = true;
         EmitSipBloomCheck(ir, "            ", "break;", body);
     }
-    for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-        if (ir.cols[c].is_filter_col != 0u && !col_loaded[c]) {
-            EmitColumnLoad(ir.cols[c], c, "            ", body);
-            if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
-                body += "            if (local_aborted) break;\n";
-            }
-            col_loaded[c] = true;
-        }
-    }
     if (ir.has_filter_prog != 0u) {
-        string fres; if (!EmitExprCode(ir.filter_expr, "f", "            ", flags, body, fres)) return false;
-        body += "            if (" + fres + ".failed) { local_ovf = true; local_aborted = true; break; }\n"
-                "            if (!" + fres + ".valid || !" + fres + ".value) break;\n";
+        if (!EmitLazyAndFilter(ir, "f", "            ", flags, col_loaded, body,
+                               /*set_pred_on_pass=*/false)) {
+            return false;
+        }
+    } else {
+        for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+            if (ir.cols[c].is_filter_col != 0u && !col_loaded[c]) {
+                EmitColumnLoad(ir.cols[c], c, "            ", body);
+                if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
+                    body += "            if (local_aborted) break;\n";
+                }
+                col_loaded[c] = true;
+            }
+        }
     }
     if (use_refill) {
         body += "            passed = true;\n        } while (false);\n";
@@ -960,10 +971,10 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
         body += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
     }
 
-    auto emit_grouped_consumer = [&](const string &ind_b, bool reload_filter_payload,
+    auto emit_grouped_consumer = [&](const string &ind_b, const std::vector<bool> &already_loaded,
                                      const string &abort_stmt, string &dst) -> bool {
         for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-            if (ir.cols[c].is_payload_col != 0u && (reload_filter_payload || ir.cols[c].is_filter_col == 0u)) {
+            if (ir.cols[c].is_payload_col != 0u && (c >= already_loaded.size() || !already_loaded[c])) {
                 EmitColumnLoad(ir.cols[c], c, ind_b, dst);
                 if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
                     dst += ind_b + "if (local_aborted) " + abort_stmt + "\n";
@@ -1185,7 +1196,8 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
 
     if (use_refill) {
         body += "    auto consume_row = [&](Word r) {\n";
-        if (!emit_grouped_consumer("        ", /*reload_filter_payload=*/true, "return;", body)) return false;
+        std::vector<bool> none_loaded(ir.num_cols, false);
+        if (!emit_grouped_consumer("        ", none_loaded, "return;", body)) return false;
         body += "    };\n"
                 "    auto flush_refill = [&]() {\n"
                 "        const uint32_t cnt = s_refill.count; if (cnt == 0u) return;\n"
@@ -1228,6 +1240,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
     if (use_refill) body += "        bool passed = false;\n";
     body += "        do {\n            if (r >= row_end || local_aborted) break;\n";
     if (ir.has_global_filter_bits != 0u) body += "            if (!bitValid(d_global_filter, r)) break;\n";
+    std::vector<bool> col_loaded(ir.num_cols, false);
     const uint32_t sip_c =
         (ir.has_sip_bloom != 0u && ir.sip_unified_col_idx < ir.num_cols &&
          IsSipBloomColEligible(ir.cols[ir.sip_unified_col_idx]))
@@ -1238,20 +1251,24 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
         if (ir.cols[sip_c].storage_kind == FusedColStorageKind::CompressedFixed) {
             body += "            if (local_aborted) break;\n";
         }
+        col_loaded[sip_c] = true;
         EmitSipBloomCheck(ir, "            ", "break;", body);
     }
-    for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-        if (ir.cols[c].is_filter_col != 0u && c != sip_c) {
-            EmitColumnLoad(ir.cols[c], c, "            ", body);
-            if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
-                body += "            if (local_aborted) break;\n";
+    if (ir.has_filter_prog != 0u) {
+        if (!EmitLazyAndFilter(ir, "f", "            ", flags, col_loaded, body,
+                               /*set_pred_on_pass=*/false)) {
+            return false;
+        }
+    } else {
+        for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+            if (ir.cols[c].is_filter_col != 0u && !col_loaded[c]) {
+                EmitColumnLoad(ir.cols[c], c, "            ", body);
+                if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
+                    body += "            if (local_aborted) break;\n";
+                }
+                col_loaded[c] = true;
             }
         }
-    }
-    if (ir.has_filter_prog != 0u) {
-        string fres; if (!EmitExprCode(ir.filter_expr, "f", "            ", flags, body, fres)) return false;
-        body += "            if (" + fres + ".failed) { local_ovf = true; local_aborted = true; break; }\n"
-                "            if (!" + fres + ".valid || !" + fres + ".value) break;\n";
     }
     if (use_refill) {
         body += "            passed = true;\n        } while (false);\n";
@@ -1259,7 +1276,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
         body += use_1024 ? "        }\n    }\n" : "    }\n";
         body += "    if (s_stop == 0u) flush_refill();\n";
     } else {
-        if (!emit_grouped_consumer("            ", /*reload_filter_payload=*/false, "break;", body)) return false;
+        if (!emit_grouped_consumer("            ", col_loaded, "break;", body)) return false;
         body += use_1024 ? "        } while (false);\n        }\n    }\n" : "        } while (false);\n    }\n";
     }
 
@@ -1328,71 +1345,116 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
 }
 
 // ---------------------------------------------------------------------------
-// Permanent Process-Lifetime Immortal Synchronous Module Cache + Persistent Disk Cache
+// Permanent Process-Lifetime Immortal Async Module Cache + Persistent Disk Cache
 // ---------------------------------------------------------------------------
 
 using CacheKey = tenzza::common::runtime_utils::JitCacheKey;
-struct CachedEntry { bool ready = false, ok = false; std::shared_ptr<CompiledJitModule> module; };
+
+string LowerTrimEnv(const char *raw) {
+    if (!raw || !*raw) return {};
+    string out;
+    for (const char *p = raw; *p && out.size() < 64u; ++p) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (!std::isspace(ch)) out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+bool IsTruthyEnv(const char *name) {
+    const string low = LowerTrimEnv(std::getenv(name));
+    return low == "1" || low == "true" || low == "yes" || low == "on";
+}
+
+std::shared_ptr<CompiledJitModule> TryLoadFusedAggFromDisk(const CacheKey &key,
+                                                           const FusedAggStructuralIR &ir,
+                                                           const std::atomic<bool> &stopping) {
+    if (stopping.load(std::memory_order_acquire) || !IsJitDiskCacheEnabled()) return {};
+    const string arch_tag = RtcTargetArchTag(key.device, key.arch);
+    if (arch_tag.empty()) return {};
+    const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(key.hi, key.lo);
+    const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
+    const string expected_entry = string(is_f0 ? "tenzza_e5_filt_" : "tenzza_e5_agg_") + sfx;
+    const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
+    std::vector<uint8_t> binary;
+    if (!LoadJitBinaryFromDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, expected_entry, binary)) {
+        return {};
+    }
+    if (stopping.load(std::memory_order_acquire)) return {};
+    return LoadFromBinaryBytes(binary, expected_entry, key.device);
+}
+
+std::shared_ptr<CompiledJitModule> CompileFusedAggModule(const CacheKey &key,
+                                                         const FusedAggStructuralIR &ir,
+                                                         const std::atomic<bool> &stopping) {
+    if (stopping.load(std::memory_order_acquire)) return {};
+    if (auto disk_hit = TryLoadFusedAggFromDisk(key, ir, stopping)) return disk_hit;
+    if (stopping.load(std::memory_order_acquire)) return {};
+
+    const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(key.hi, key.lo);
+    const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
+    const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
+    const string arch_tag = RtcTargetArchTag(key.device, key.arch);
+
+    string source, func_name, err;
+    if (!EmitFusedAggKernelSource(ir, source, func_name, err)) return {};
+    if (stopping.load(std::memory_order_acquire)) return {};
+
+    std::vector<uint8_t> binary;
+    if (!CompileToBinaryBytes(key.device, key.arch, source, binary)) return {};
+    if (stopping.load(std::memory_order_acquire)) return {};
+
+    auto compiled = LoadFromBinaryBytes(binary, func_name, key.device);
+    if (!compiled) return {};
+    if (!arch_tag.empty() && !stopping.load(std::memory_order_acquire)) {
+        (void)StoreJitBinaryToDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, func_name, binary);
+    }
+    return compiled;
+}
 
 class FusedAggModuleCache {
 public:
     static constexpr size_t kCapacity = 128u;
-    std::shared_ptr<CompiledJitModule> AcquireSync(const FusedAggStructuralIR &ir, int device, const string &arch) {
-        CacheKey key{ir.sig_lo, ir.sig_hi, device, arch};
-        std::shared_ptr<CachedEntry> entry; bool compile_here = false;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            if (auto hit = lru_.Get(key)) {
-                if (hit->ready) return hit->ok ? hit->module : nullptr;
-                entry = std::move(hit);
-            } else {
-                for (const auto &it : inflight_) if (it.first == key) { entry = it.second; break; }
-                if (!entry) { entry = std::make_shared<CachedEntry>(); inflight_.emplace_back(key, entry); compile_here = true; }
-            }
-            if (!compile_here) { cv_.wait(lk, [&] { return entry->ready; }); return entry->ok ? entry->module : nullptr; }
-        }
-        std::shared_ptr<CompiledJitModule> compiled;
-        try {
-            const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(ir.sig_hi, ir.sig_lo);
-            const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
-            const string expected_entry = string(is_f0 ? "tenzza_e5_filt_" : "tenzza_e5_agg_") + sfx;
-            const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
-            const string arch_tag = RtcTargetArchTag(device, arch);
+    static constexpr size_t kMaxPending = 8u;
 
-            std::vector<uint8_t> binary;
-            if (!arch_tag.empty() &&
-                LoadJitBinaryFromDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, expected_entry, binary)) {
-                compiled = LoadFromBinaryBytes(binary, expected_entry, device);
-            }
-            if (!compiled) {
-                string source, func_name, err;
-                if (EmitFusedAggKernelSource(ir, source, func_name, err) &&
-                    CompileToBinaryBytes(device, arch, source, binary)) {
-                    compiled = LoadFromBinaryBytes(binary, func_name, device);
-                    if (compiled && !arch_tag.empty()) {
-                        (void)StoreJitBinaryToDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, func_name, binary);
-                    }
-                }
-            }
-        } catch (...) { compiled.reset(); }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            entry->module = compiled; entry->ok = (compiled != nullptr); entry->ready = true;
-            for (auto it = inflight_.begin(); it != inflight_.end(); ++it)
-                if (it->second == entry) { inflight_.erase(it); break; }
-            (void)lru_.Put(key, entry);
-        }
-        cv_.notify_all();
-        return compiled;
+    FusedAggModuleCache()
+        : cache_(kCapacity, kMaxPending, &TryLoadFusedAggFromDisk, &CompileFusedAggModule) {}
+
+    std::shared_ptr<CompiledJitModule> Acquire(const FusedAggStructuralIR &ir, int device,
+                                               const string &arch, bool block) {
+        CacheKey key{ir.sig_lo, ir.sig_hi, device, arch};
+        return cache_.Acquire(key, ir, block);
     }
-    void Clear() { LruCache<CacheKey, CachedEntry> ret(kCapacity); std::lock_guard<std::mutex> lk(mu_); lru_.Swap(ret); }
+
+    void Clear() { cache_.Clear(); }
+    void StopWorkerForExit(bool bounded_for_process_exit = false) {
+        cache_.StopWorkerForExit(bounded_for_process_exit);
+    }
+
 private:
-    std::mutex mu_; std::condition_variable cv_; LruCache<CacheKey, CachedEntry> lru_{kCapacity};
-    std::vector<std::pair<CacheKey, std::shared_ptr<CachedEntry>>> inflight_;
+    detail::AsyncFusedModuleCache<CacheKey, FusedAggStructuralIR, CompiledJitModule> cache_;
 };
 
+std::atomic<bool> g_fused_cache_started{false};
+std::atomic<FusedAggModuleCache *> g_fused_cache_ptr{nullptr};
+
+void StopFusedAggCacheWorkerAtExit() {
+    if (auto *inst = g_fused_cache_ptr.load(std::memory_order_acquire)) {
+        inst->StopWorkerForExit(/*bounded_for_process_exit=*/true);
+    }
+}
+
 FusedAggModuleCache &GlobalFusedAggCache() {
-    static FusedAggModuleCache *const inst = new FusedAggModuleCache();
+    // Immortal process-lifetime singleton: registers a LIFO `std::atexit` handler
+    // strictly after `RtcAvailable()` has `dlopen`ed `libnvrtc.so`/`libhiprtc.so`
+    // so the background worker is joined cleanly BEFORE `_dl_fini()` tears down
+    // LLVM/NVVM static globals, while skipping `cuModuleUnload` during `__cxa_finalize`.
+    static FusedAggModuleCache *const inst = [] {
+        auto *cache = new FusedAggModuleCache();
+        g_fused_cache_ptr.store(cache, std::memory_order_release);
+        g_fused_cache_started.store(true, std::memory_order_release);
+        (void)std::atexit(&StopFusedAggCacheWorkerAtExit);
+        return cache;
+    }();
     return *inst;
 }
 
@@ -1408,6 +1470,15 @@ uint64_t FusedAggMinRowsThreshold() {
     char *end = nullptr;
     const unsigned long long parsed = std::strtoull(v, &end, 10);
     return (end == v || *end != '\0') ? 500000ULL : uint64_t(parsed);
+}
+
+bool ShouldBlockFusedAggCompile() {
+    if (IsTruthyEnv("TENZZA_JIT_SYNC_COMPILE") || IsTruthyEnv("TENZZA_E5_SYNC_COMPILE") ||
+        IsTruthyEnv("TENZZA_JIT_SYNC")) {
+        return true;
+    }
+    const string forced = LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT"));
+    return forced == "expr.e5_jit" || forced == "agg.e5_jit" || forced == "e5_jit";
 }
 
 bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_cols,
@@ -1836,10 +1907,20 @@ bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
     const uint32_t hw_smem = std::min<uint32_t>(49152u, (max_smem_per_block > 0u) ? max_smem_per_block : 49152u);
     const uint32_t safe_hw_cap = (hw_smem > 1024u) ? (hw_smem - 1024u) : hw_smem;
     const uint32_t smem_comp = std::min<uint32_t>(ir.num_comp_cols, kFusedSmemCompCap);
-    const uint32_t comp_b = (smem_comp == 0u) ? 0u : (smem_comp * 160u + (ir.num_dfor_slots ? (uint32_t(ir.num_dfor_slots) + 1u) * 2048u : 0u) + 256u);
+    bool has_rle_comp = false;
+    for (const auto &c : ir.cols) {
+        if (c.storage_kind == FusedColStorageKind::CompressedFixed) {
+            const uint8_t em = (c.comp_enc_mask == 0u) ? kFusedCompEncAll : c.comp_enc_mask;
+            if ((em & kFusedCompEncRle) != 0u) { has_rle_comp = true; break; }
+        }
+    }
+    const uint32_t rle_tile_cap = (has_rle_comp && smem_comp > 0u) ? ((ir.num_dfor_slots > 0u) ? 256u : 512u) : 0u;
+    const uint32_t rle_smem_slots = (has_rle_comp && smem_comp > 0u) ? std::min<uint32_t>(smem_comp, (ir.num_dfor_slots >= 3u) ? 2u : 3u) : 0u;
+    const uint32_t rle_smem_b = rle_smem_slots * rle_tile_cap * 10u + (rle_smem_slots > 0u ? 64u : 0u);
+    const uint32_t comp_b = (smem_comp == 0u) ? 0u : (smem_comp * 160u + rle_smem_b + (ir.num_dfor_slots ? (uint32_t(ir.num_dfor_slots) + 1u) * 2048u : 0u) + 256u);
     const uint32_t refill_b = (ir.use_lane_refill != 0u) ? 2112u : 0u;
     const uint32_t base_limit =
-        (ir.num_dfor_slots > 0u || (est_ndv > 0ULL && est_ndv <= 16ULL)) ? 40960u : 32768u;
+        (ir.num_dfor_slots > 0u || has_rle_comp || (est_ndv > 0ULL && est_ndv <= 16ULL)) ? 40960u : 32768u;
     const uint32_t limit = std::min<uint32_t>(safe_hw_cap, base_limit);
     const uint32_t fixed_b = comp_b + refill_b;
     const uint32_t avail = (fixed_b < limit) ? (limit - fixed_b) : 0u;
@@ -1894,6 +1975,7 @@ bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
 
 void FinalizeFusedAggIRSignature(FusedAggStructuralIR &ir) {
     Fnv128 h;
+    h.Byte(2u); // Codegen revision salt (cooperative SMEM RLE + lazy AND short-circuit).
     auto hexpr = [&](const FusedExprIR &e) {
         h.Byte(e.active ? 1u : 0u);
         if (!e.active) return;
@@ -2087,10 +2169,28 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
     return true;
 }
 
-std::shared_ptr<CompiledJitModule> AcquireFusedAggModuleSync(const FusedAggStructuralIR &ir, int device, const string &arch) {
-    return RtcAvailable() ? GlobalFusedAggCache().AcquireSync(ir, device, arch) : nullptr;
+std::shared_ptr<CompiledJitModule> AcquireFusedAggModule(const FusedAggStructuralIR &ir,
+                                                         int device, const string &arch,
+                                                         bool block) {
+    try {
+        return RtcAvailable() ? GlobalFusedAggCache().Acquire(ir, device, arch, block) : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
-void ClearFusedAggJitCache() { GlobalFusedAggCache().Clear(); }
+std::shared_ptr<CompiledJitModule> AcquireFusedAggModuleSync(const FusedAggStructuralIR &ir, int device, const string &arch) {
+    return AcquireFusedAggModule(ir, device, arch, true);
+}
+
+void ClearFusedAggJitCache() {
+    try {
+        if (g_fused_cache_started.load(std::memory_order_acquire) && RtcAvailable()) {
+            GlobalFusedAggCache().Clear();
+        }
+    } catch (...) {
+        return;
+    }
+}
 
 } // namespace tenzza::jit

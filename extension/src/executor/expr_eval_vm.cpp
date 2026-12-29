@@ -455,12 +455,6 @@ bool EvalExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code, const D
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
     DeviceColumn flat_h; bool is_comp = false;
     const DeviceColumn *eff = PrepareStringOpSource(state, sp, src_col, flat_h, is_comp);
-    if (is_comp && sp.allow_compressed_slice_chain && out_dtype == TENZZA_DTYPE_VARCHAR &&
-        (op_code == kStrOpTrimWs || op_code == kStrOpLtrimWs || op_code == kStrOpRtrimWs)) {
-        TenzzaFusedStringChainDesc d; std::memset(&d, 0, sizeof(d));
-        d.chain_kind = TENZZA_STR_CHAIN_SLICE_TRIM_WS; d.trim_side_flags = op_code == kStrOpLtrimWs ? 1u : (op_code == kStrOpRtrimWs ? 2u : 3u);
-        if (RunFusedChainDescOnGpu(state, *eff, d, out_ltype, TENZZA_DTYPE_VARCHAR, "str.s1_compressed", out_col)) return true;
-    }
     return fused_stage_op::RunStringOpWithResizeLoop(
                state, *eff, is_comp, out_ltype, out_dtype, ComputeInitialStringOutCap(*eff, is_comp, out_dtype, 16ULL),
                "EvalExtendedStringOpOnGpu", [&](const TenzzaColumnView &sv, TenzzaColumnView &dv) -> int32_t {

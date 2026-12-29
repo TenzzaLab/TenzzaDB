@@ -1302,7 +1302,7 @@ inline bool ResolveViewForTiny(const TenzzaColumnView &v, uint64_t rows, int32_t
                         }
                         all_supported = false;
                     }
-                    if (all_supported && rle_runs > 0ULL && rle_runs * 8ULL > rle_rows) {
+                    if (all_supported && rle_runs > 0ULL && rle_runs * 2ULL > rle_rows) {
                         all_supported = false;
                     }
                     if (all_supported) {

@@ -17,6 +17,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_join_sip.hpp"
+#include "storage/direct_storage_scan.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/parquet_direct_adapter.hpp"
 #include "storage/parquet_gpu_page_decoder.hpp"
@@ -63,14 +64,6 @@ void MergeBatchDecodeStats(const ParquetGpuBatchDecodeStats &batch,
 }
 
 } // namespace
-
-bool EvalDirectParquetBloomOnTableFilter(const OpenedDirectStorageSource &opened, uint32_t blk,
-                                         uint32_t phys_col, const TableFilter &tf,
-                                         const LogicalType &col_type) {
-    return EvalParquetBloomOnTableFilter(
-        ParquetGpuSourceRef(opened.parquet_single.get(), opened.parquet_multi.get()), blk, phys_col,
-        tf, col_type);
-}
 
 bool ScanDirectExternalStorageToDeviceTable(ExecRuntimeState &state, const ExecNode &scan_node,
                                             DeviceTable &out_table,

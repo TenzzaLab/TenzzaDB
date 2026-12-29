@@ -610,8 +610,8 @@ def test_dict_fsst_s1_host_extract_newline_after_slash_parity(
                 if int(st1["native_query_executions"]) > int(st0["native_query_executions"]):
                     gpu_runs += 1
                 if disable_spec == "0":
-                    assert st1.get("physical_variant") == "agg.a3_compressed_preagg", (
-                        f"{name}: expected S1 agg.a3_compressed_preagg, got {st1}"
+                    assert st1.get("physical_variant") != "agg.a3_compressed_preagg", (
+                        f"{name}: retired agg.a3_compressed_preagg must not run, got {st1}"
                     )
                 _assert_rows_equal(got, expected[name], f"[ds={disable_spec}] {name}")
             assert gpu_runs == len(queries), (
@@ -698,8 +698,8 @@ def test_dict_fsst_s1_empty_slice_filter_neq_empty_parity(
                 if int(st1["native_query_executions"]) > int(st0["native_query_executions"]):
                     gpu_runs += 1
                 if disable_spec == "0" and expect_s1:
-                    assert st1.get("physical_variant") == "agg.a3_compressed_preagg", (
-                        f"{name}: expected S1 agg.a3_compressed_preagg, got {st1}"
+                    assert st1.get("physical_variant") != "agg.a3_compressed_preagg", (
+                        f"{name}: retired agg.a3_compressed_preagg must not run, got {st1}"
                     )
                 _assert_rows_equal(got, expected[name], f"[ds={disable_spec}] {name}")
             assert gpu_runs == len(queries), (

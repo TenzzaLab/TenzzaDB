@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Partition mask changes are licensed under LicenseRef-MITNAR-1.0.
 // Floating quantile list changes are licensed under LicenseRef-MITNAR-1.0.
 // M4 Tier-1 General Aggregate GPU Executor (strict -std=c++11).
 // Implements STRING_AGG / LIST_AGG / ARRAY_AGG (ORDER BY / DISTINCT) and
@@ -150,17 +151,18 @@ bool ExecutePartitionedM4GeneralAggregate(ExecRuntimeState &state, const ExecNod
     ops_detail::ScopedStoreRefPinGuard pin_g(input, used); ops_detail::ScopedSuppressDagCseGuard no_cse(state);
     DeviceColumn part_u8;
     if (!ops_detail::ComputeChunkedPartitionIdsU8OnGpu(state, input, kexprs, num_parts, part_u8)) return false;
-    DeviceBuffer d_rids(input.row_count * sizeof(uint32_t), state.device_id);
+    DeviceBuffer d_rids;
     std::vector<DeviceTable> parts; parts.reserve(num_parts);
     for (uint32_t p = 0u; p < num_parts; ++p) {
         CheckQueryCancelled(state.exec_ctx.client);
         const uint64_t pn = ops_detail::SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, input.row_count, d_rids, "PartitionedM4Agg:part_select");
         if (!pn) continue;
         DeviceTable sl = ops_detail::GatherPartitionSliceTableOnGpu(input, used, d_rids.As<int32_t>(), pn, state.device_id);
+        d_rids.Reset();
         DeviceTable pout = ExecuteM4GeneralAggregateOnInputAtDepth(state, node, sl, 1); sl = DeviceTable();
-        if (pout.row_count > 0ULL) parts.push_back(std::move(pout));
+        if (pout.row_count > 0ULL) ops_detail::RetainPartitionResult(state, parts, std::move(pout));
     }
-    part_u8 = DeviceColumn(); d_rids.Reset();
+    part_u8 = DeviceColumn();
     out_table = ConcatDeviceTablesOnGpu(state, parts, node.output_types, node.output_bindings); return true;
 }
 

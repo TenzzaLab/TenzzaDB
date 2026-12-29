@@ -253,14 +253,15 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
     const ::TenzzaJoinBloomFilterHandle *active_sip = e5_opts.sip_bloom_or_null;
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL, kInitVarcharCap = 256ULL << 20; uint64_t varchar_out_boost = 1ULL;
     bool saw_any_out_varchar = false;
+    std::vector<uint64_t> min_key_vcaps, min_agg_vcaps;
     TenzzaAggFusedExprInput empty_fused{};
     const TenzzaAggFusedExprInput *eff_fused_ptr = (fused_expr_or_null != nullptr) ? fused_expr_or_null
             : (e5_opts.prefer_e5_fused_api ? &empty_fused : nullptr);
     for (int attempt = 0; attempt < 24; ++attempt) {
         plan.ndv_hint = (attempt > 0) ? cap_groups : ((opts.estimated_ndv > 0ULL)
                                    ? std::min<uint64_t>(max_possible_groups, opts.estimated_ndv) : 0ULL);
-        auto compute_vcap = [&](const DeviceColumn *src_col, uint64_t explicit_cap) -> uint64_t {
-            const bool has_exact = (src_col != nullptr && !src_col->IsStoreRef() && src_col->byte_count > 0ULL);
+        auto compute_vcap = [&](const DeviceColumn *src_col, uint64_t explicit_cap, uint64_t min_hint) -> uint64_t {
+            const bool has_exact = (src_col != nullptr && !src_col->IsStoreRef() && !src_col->IsTransientDict() && src_col->byte_count > 0ULL);
             uint64_t est = (cap_groups <= kMaxFlatVarcharCap / 128ULL) ? std::max<uint64_t>(1048576ULL, cap_groups * 128ULL) : kMaxFlatVarcharCap;
             const uint64_t boost_cap = (varchar_out_boost <= kMaxFlatVarcharCap / kInitVarcharCap)
                                            ? (kInitVarcharCap * varchar_out_boost) : kMaxFlatVarcharCap;
@@ -270,14 +271,17 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 const uint64_t scaled = (est <= kMaxFlatVarcharCap / varchar_out_boost) ? (est * varchar_out_boost) : kMaxFlatVarcharCap;
                 est = std::min<uint64_t>(scaled, boost_cap);
             }
+            uint64_t out_c = std::max<uint64_t>(16ULL, std::min<uint64_t>(kMaxFlatVarcharCap, est));
             if (has_exact) {
                 const uint64_t ex = std::max<uint64_t>(16ULL, (explicit_cap > 0ULL) ? explicit_cap : src_col->byte_count);
                 if (varchar_out_boost >= 64ULL || (!limit_bounds_output && ex <= kInitVarcharCap)) {
-                    return std::min<uint64_t>(kMaxFlatVarcharCap, ex);
+                    out_c = std::min<uint64_t>(kMaxFlatVarcharCap, ex);
+                } else {
+                    out_c = std::max<uint64_t>(16ULL, std::min<uint64_t>(ex, est));
                 }
-                return std::max<uint64_t>(16ULL, std::min<uint64_t>(ex, est));
             }
-            return std::max<uint64_t>(16ULL, std::min<uint64_t>(kMaxFlatVarcharCap, est));
+            if (min_hint > out_c) out_c = std::min<uint64_t>(kMaxFlatVarcharCap, min_hint);
+            return out_c;
         };
         bool any_out_varchar = false; uint64_t max_vcap = 0ULL; out_key_cols.clear(); std::vector<TenzzaColumnView> out_key_views;
         out_key_cols.reserve(plan.num_keys); out_key_views.reserve(plan.num_keys);
@@ -293,7 +297,8 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             } else {
                 const DeviceColumn &sk = *eff_cols[key_specs[k].col_idx]; uint64_t vc = 0ULL;
                 if (sk.dtype == TENZZA_DTYPE_VARCHAR) {
-                    any_out_varchar = true; vc = compute_vcap(&sk, 0ULL); max_vcap = std::max<uint64_t>(max_vcap, vc);
+                    const uint64_t mh = (k < min_key_vcaps.size()) ? min_key_vcaps[k] : 0ULL;
+                    any_out_varchar = true; vc = compute_vcap(&sk, 0ULL, mh); max_vcap = std::max<uint64_t>(max_vcap, vc);
                 }
                 out_key_cols.push_back(AllocateDeviceColumn(sk.logical_type, sk.dtype, cap_groups, vc, true, state.device_id));
             }
@@ -309,11 +314,15 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                      fused_expr_or_null->agg_progs_or_null[a] != nullptr);
                 const DeviceColumn *sa = (!has_inline_a && agg_specs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
                      agg_specs[a].value_col_idx < eff_cols.size()) ? eff_cols[agg_specs[a].value_col_idx] : nullptr;
-                avc = compute_vcap(sa, out_agg_varchar_caps[a]); max_vcap = std::max<uint64_t>(max_vcap, avc);
+                const uint64_t mh = (a < min_agg_vcaps.size()) ? min_agg_vcaps[a] : 0ULL;
+                avc = compute_vcap(sa, out_agg_varchar_caps[a], mh); max_vcap = std::max<uint64_t>(max_vcap, avc);
             }
             out_agg_cols.push_back(AllocateDeviceColumn(out_agg_types[a], out_agg_dtypes[a], cap_groups, avc, true, state.device_id));
             out_agg_views.push_back(out_agg_cols.back().MakeMutableView());
         }
+        std::vector<uint64_t> alloc_kvc(out_key_views.size(), 0ULL), alloc_avc(out_agg_views.size(), 0ULL);
+        for (size_t k = 0u; k < out_key_views.size(); ++k) alloc_kvc[k] = out_key_views[k].byte_count;
+        for (size_t a = 0u; a < out_agg_views.size(); ++a) alloc_avc[a] = out_agg_views[a].byte_count;
         std::memset(&final_res, 0, sizeof(final_res));
         final_res.capacity_groups = cap_groups; final_res.out_key_cols = out_key_views.empty() ? nullptr : &out_key_views[0];
         final_res.out_agg_cols = out_agg_views.empty() ? nullptr : &out_agg_views[0]; const bool using_sip = (active_sip != nullptr);
@@ -323,14 +332,47 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                        : api.agg_eval(&work_desc, &plan, &final_res, state.device_id));
         if (any_out_varchar) saw_any_out_varchar = true;
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
+            bool any_hint_grown = false;
+            auto apply_hints = [&](const std::vector<TenzzaColumnView> &views, const std::vector<uint64_t> &alloc_caps,
+                                   std::vector<uint64_t> &min_caps) -> bool {
+                if (min_caps.size() < views.size()) min_caps.resize(views.size(), 0ULL);
+                for (size_t i = 0u; i < views.size() && i < alloc_caps.size(); ++i) {
+                    if (views[i].dtype != TENZZA_DTYPE_VARCHAR) continue;
+                    const uint64_t rep_c = views[i].byte_count;
+                    if (rep_c > alloc_caps[i]) {
+                        if (rep_c > kMaxFlatVarcharCap) return false;
+                        const uint64_t headroom = rep_c / 8ULL;
+                        const uint64_t target = (rep_c <= kMaxFlatVarcharCap - headroom) ? (rep_c + headroom) : kMaxFlatVarcharCap;
+                        const uint64_t clamped = std::min<uint64_t>(kMaxFlatVarcharCap, std::max<uint64_t>(4096ULL, target));
+                        if (clamped > min_caps[i]) { min_caps[i] = clamped; any_hint_grown = true; }
+                    }
+                }
+                return true;
+            };
+            if (!apply_hints(out_key_views, alloc_kvc, min_key_vcaps) ||
+                !apply_hints(out_agg_views, alloc_avc, min_agg_vcaps)) {
+                throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit capacity");
+            }
+            if (any_hint_grown) {
+                out_key_cols.clear(); out_agg_cols.clear();
+                if (final_res.out_num_groups > cap_groups) {
+                    uint64_t nc = std::max<uint64_t>(agg_sink_detail::SaturatingMulU64(cap_groups, 2ULL), final_res.out_num_groups);
+                    if (nc > max_possible_groups) nc = max_possible_groups;
+                    if (nc > cap_groups) cap_groups = nc;
+                }
+                continue;
+            }
             if (any_out_varchar && ((final_res.out_num_groups > 0ULL && final_res.out_num_groups <= cap_groups) || limit_bounds_output)) {
-                if (max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) { varchar_out_boost *= 2ULL; continue; }
+                if (max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) { out_key_cols.clear(); out_agg_cols.clear(); varchar_out_boost *= 2ULL; continue; }
                 throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit capacity");
             }
             uint64_t next_cap = std::max<uint64_t>(agg_sink_detail::SaturatingMulU64(cap_groups, 2ULL), final_res.out_num_groups);
             if (next_cap <= cap_groups) next_cap = cap_groups + 1024ULL;
-            if (next_cap > max_possible_groups && max_possible_groups > cap_groups) next_cap = max_possible_groups;
+            if (next_cap > max_possible_groups) next_cap = max_possible_groups;
             if (next_cap <= cap_groups) {
+                if (any_out_varchar && max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) {
+                    out_key_cols.clear(); out_agg_cols.clear(); varchar_out_boost *= 2ULL; continue;
+                }
                 if (any_out_varchar) {
                     throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output buffer too small");
                 }

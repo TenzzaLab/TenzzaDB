@@ -316,7 +316,7 @@ struct ResolvedColBuilder {
                             return false;
                         }
                     }
-                    if (rle_runs > 0ULL && rle_runs * 8ULL > rle_rows) return false;
+                    if (rle_runs > 0ULL && rle_runs * 2ULL > rle_rows) return false;
                     cd.storage_kind = FusedColStorageKind::CompressedFixed;
                     cd.has_nulls = (fc.has_null || any_seg_null) ? 1u : 0u;
                     cd.has_delta_for = fc.has_delta_for ? 1u : 0u;
@@ -1146,7 +1146,7 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
     arch = prop.gcnArchName;
 #endif
 
-    auto module = AcquireFusedAggModuleSync(ir, device_id, arch);
+    auto module = AcquireFusedAggModule(ir, device_id, arch, ShouldBlockFusedAggCompile());
     if (!module) return TENZZA_AGG_OK;
 
     const uint32_t *d_abort_flag =
@@ -1921,7 +1921,7 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     arch = prop.gcnArchName;
 #endif
 
-    auto module = AcquireFusedAggModuleSync(ir, device_id, arch);
+    auto module = AcquireFusedAggModule(ir, device_id, arch, ShouldBlockFusedAggCompile());
     if (!module) return TENZZA_EXPR_OK;
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);

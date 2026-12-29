@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Scalar dictionary and composite distinct route execution changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet Push-Based GPU Aggregate Sink (`GpuAggSink` / `GpuAggSinkOperator`) with Single
 // `switch (agg_dispatch)`, `IAqeAdaptable`, zero `Try*`, and zero static estimates (ZT-05).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO mutable statics;
@@ -55,14 +56,9 @@ bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool ExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *mid_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, const StoreColSpec *required_col_or_null, bool allow_order_ops, SingleVarcharS1FilterInfo &out);
 bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
-bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
-bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out, std::vector<DeviceColumn> &pre_eval_keys_out, std::vector<uint8_t> &has_pre_eval_key_out, bool &empty_result_out);
 #endif
-bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &agg_node, const LocalDictPreAggPlan &plan, const DeviceTable &base_input, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
 bool CountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out);
-bool ExecuteAggregateWithStrippedGroupKeys(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
-bool ExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node, const DeviceTable *precomputed_input_or_null, const GroupedAggExecOptions *override_opts, DeviceTable &out_table);
 } // namespace ops_detail
 
 namespace agg_sink_detail {
@@ -252,10 +248,18 @@ void AllocateAggOutputCols(int32_t device_id, uint64_t cap_groups, uint64_t varc
                            const std::vector<LogicalType> *fused_ktypes, const std::vector<TenzzaDType> *fused_kdtypes,
                            std::vector<DeviceColumn> &out_key_cols, std::vector<TenzzaColumnView> &out_key_views,
                            std::vector<DeviceColumn> &out_agg_cols, std::vector<TenzzaColumnView> &out_agg_views,
-                           bool &any_out_varchar_out, uint64_t &max_vcap_out);
+                           bool &any_out_varchar_out, uint64_t &max_vcap_out,
+                           const std::vector<uint64_t> *min_key_vcaps_or_null = nullptr,
+                           const std::vector<uint64_t> *min_agg_vcaps_or_null = nullptr);
 bool HandleAggBufferTooSmall(uint64_t out_num_groups, uint64_t max_possible_groups, bool any_out_varchar,
                              uint64_t max_vcap_alloc, bool throw_on_overflow, uint64_t &cap_groups,
-                             uint64_t &varchar_out_boost, bool limit_bounds_output = false);
+                             uint64_t &varchar_out_boost, bool limit_bounds_output = false,
+                             const std::vector<TenzzaColumnView> *out_key_views_or_null = nullptr,
+                             const std::vector<TenzzaColumnView> *out_agg_views_or_null = nullptr,
+                             const std::vector<uint64_t> *alloc_key_vcaps_or_null = nullptr,
+                             const std::vector<uint64_t> *alloc_agg_vcaps_or_null = nullptr,
+                             std::vector<uint64_t> *min_key_vcaps_io = nullptr,
+                             std::vector<uint64_t> *min_agg_vcaps_io = nullptr);
 void FinalizeOutColsBasic(std::vector<DeviceColumn> &cols, const std::vector<TenzzaColumnView> &views,
                           uint64_t out_n, int32_t device_id);
 
@@ -290,22 +294,19 @@ void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_tabl
                            const std::vector<uint64_t> &out_agg_vcaps,
                            int32_t variant_hint, const ops_detail::GroupedAggExecOptions &eff_opts,
                            bool *vt_ptr, std::vector<DeviceColumn> &out_key_cols,
-                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc);
+                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc,
+                           DeviceBuffer *d_rep_out = nullptr);
 uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl);
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var, ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr, bool typed_avg = false);
-struct SmallDomainExtractSpec {
-    bool active, is_strftime; TenzzaExprOp extract_op; const Expression *arg_expr;
-    LogicalType narrow_type; TenzzaDType narrow_dtype; std::string strftime_fmt; uint64_t domain_bound;
-    SmallDomainExtractSpec() : active(false), is_strftime(false), extract_op(TENZZA_EOP_EXTRACT_MINUTE), arg_expr(nullptr), narrow_type(LogicalType::UTINYINT), narrow_dtype(TENZZA_DTYPE_U8), domain_bound(0ULL) {}
-};
-bool MatchSmallDomainExtractExprForExec(const Expression &expr, SmallDomainExtractSpec &spec_out);
-bool EvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &tbl, const SmallDomainExtractSpec &spec, ExprLoweringSite site, DeviceColumn &out_col);
-DeviceColumn RestoreStrftimeKeyColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &narrow_col, const std::string &fmt, const LogicalType &out_type);
-bool PrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out, std::vector<int32_t> &narrowed_slot_for_key, std::vector<std::string> &narrowed_strftime_fmt_for_key, bool &empty_result_out);
 DeviceTable ExecuteAggregateViaGpuAggSink(ExecRuntimeState &state, const ExecNode &node, const ops_detail::GroupedAggExecOptions *override_opts, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null, int partition_depth = 0);
 DeviceTable ExecuteAggregateNodeOnTableAtDepth(ExecRuntimeState &state, const ExecNode &node, DeviceTable input, int partition_depth);
 bool ExecuteStreamingMorselAggDirect(ExecRuntimeState &state, const ExecNode &agg_node, AqeRuntimeDriver *aqe_driver_opt, const ops_detail::GroupedAggExecOptions *override_opts, DeviceTable &out_table);
 bool ExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out, const ops_detail::GroupedAggExecOptions *override_opts = nullptr, bool require_streaming = false);
+struct DeferredHavingPlan {
+    vector<unique_ptr<Expression>> composed_preds; const PhysicalNodePlan *filter_plan; uint64_t pre_having_groups; bool applied;
+    DeferredHavingPlan() : filter_plan(nullptr), pre_having_groups(0ULL), applied(false) {}
+};
+bool ExecuteHavingDeferredKeyMatFilter(ExecRuntimeState &state, const ExecNode &filter_node, DeviceTable &out_table);
 bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out);
 
 } // namespace agg_sink_detail
@@ -317,7 +318,7 @@ public:
                TenzzaStream stream = nullptr,
                const ops_detail::GroupedAggExecOptions *override_opts = nullptr,
                AqeRuntimeDriver *aqe_driver_opt = nullptr,
-               int partition_depth = 0);
+               int partition_depth = 0, agg_sink_detail::DeferredHavingPlan *deferred_having_opt = nullptr);
     ~GpuAggSink() override;
     GpuAggSink(const GpuAggSink &) = delete;
     GpuAggSink &operator=(const GpuAggSink &) = delete;
@@ -375,7 +376,6 @@ private:
     DeviceTable ExecuteSingleShotCore(DeviceTable &&input, ops_detail::CapturedAggWorkTable *captured_work_out);
     DeviceTable ExecuteDirectByDispatch(uint32_t tried_mask, const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
     DeviceTable ExecuteStandardAggDirect(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null);
-    DeviceTable ExecuteLocalDictOrFallback(const ops_detail::GroupedAggExecOptions *eff_override, ops_detail::CapturedAggWorkTable *captured_work_out);
 
     ExecRuntimeState &state_;
     const ExecNode &agg_node_;
@@ -384,6 +384,7 @@ private:
     TenzzaStream stream_;
     const ops_detail::GroupedAggExecOptions *override_opts_;
     AqeRuntimeDriver *aqe_driver_opt_;
+    agg_sink_detail::DeferredHavingPlan *deferred_having_opt_;
     int partition_depth_;
     uint64_t total_rows_seen_;
     uint32_t morsels_consumed_, last_stream_slot_, publish_buffer_id_, publish_ref_count_;

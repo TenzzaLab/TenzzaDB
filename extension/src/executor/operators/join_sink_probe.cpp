@@ -18,11 +18,14 @@
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_relational_ext.hpp"
 #include "executor/ops_window_partitioned.hpp"
+#include "plan/column_type.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
@@ -104,6 +107,49 @@ bool LowerWideJoinComparison(const Expression &predicate, const DeviceTable &bui
     }
     return true;
 }
+bool FoldScalarNonEquiToResidual(const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                 const DeviceTable &build_src, const DeviceTable &probe_src,
+                                 const Expression *existing_inline_pred, DeviceTable &pred_build_out,
+                                 DeviceTable &pred_probe_out, TenzzaExprProgramDesc &prog_out) {
+    std::unordered_set<uint64_t> lhs_set, rhs_set, used;
+    for (const auto &b : lhs.bindings) lhs_set.insert(PackBindingKey(b));
+    for (const auto &b : rhs.bindings) rhs_set.insert(PackBindingKey(b));
+    uint32_t equi_cnt = 0u; vector<unique_ptr<Expression>> terms;
+    for (const auto &cond : node.join_conditions) {
+        TenzzaJoinRangeOp rop = TENZZA_JOIN_CMP_EQ; bool is_ndf = false;
+        if (!cond.left || !cond.right || !TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, rop, is_ndf)) return false;
+        if (rop == TENZZA_JOIN_CMP_EQ) { ++equi_cnt; continue; }
+        const LogicalType &lt = cond.left->return_type, &rt = cond.right->return_type;
+        if (cond.left->IsVolatile() || cond.right->IsVolatile() || cond.left->HasSubquery() || cond.right->HasSubquery() ||
+            !ResolveColumnType(lt).InlineFixed64() || !ResolveColumnType(rt).InlineFixed64() || lt.id() != rt.id() ||
+            (lt.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(lt) != DecimalType::GetScale(rt))) return false;
+        std::unordered_set<uint64_t> lb, rb;
+        if (!CollectJoinColRefBindings(*cond.left, lb) || !CollectJoinColRefBindings(*cond.right, rb) || (lb.empty() && rb.empty())) return false;
+        for (uint64_t k : lb) { if (!lhs_set.count(k) || rhs_set.count(k)) return false; used.insert(k); }
+        for (uint64_t k : rb) { if (!rhs_set.count(k) || lhs_set.count(k)) return false; used.insert(k); }
+        terms.push_back(make_uniq<BoundComparisonExpression>(cond.comparison, cond.left->Copy(), cond.right->Copy()));
+    }
+    if (equi_cnt == 0u || terms.empty()) return false;
+    if (existing_inline_pred != nullptr) {
+        if (!CollectJoinColRefBindings(*existing_inline_pred, used)) return false;
+        for (uint64_t k : used) if (lhs_set.count(k) && rhs_set.count(k)) return false;
+        terms.push_back(existing_inline_pred->Copy());
+    }
+    unique_ptr<Expression> combined = (terms.size() == 1u) ? std::move(terms[0]) : unique_ptr<Expression>();
+    if (!combined) { auto c = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND); c->children = std::move(terms); combined = std::move(c); }
+    DeviceTable cand_build, cand_probe; TenzzaExprProgramDesc cand_prog{};
+    if (!ProjectJoinInputs(build_src, used, cand_build) || !ProjectJoinInputs(probe_src, used, cand_probe) ||
+        uint64_t(cand_build.columns.size()) + cand_probe.columns.size() + 2ULL * equi_cnt > UINT8_MAX ||
+        !LowerJoinResidualProgram(*combined, cand_build, cand_probe, cand_prog)) return false;
+    for (uint16_t pc = 0u; pc < cand_prog.num_instructions; ++pc) {
+        const uint8_t op = cand_prog.instructions[pc].opcode;
+        if (cand_prog.instructions[pc].result_type == TENZZA_DTYPE_I128 || op == TENZZA_EOP_DECIMAL_DIV ||
+            op == TENZZA_EOP_DECIMAL128_ADD || op == TENZZA_EOP_DECIMAL128_SUB ||
+            op == TENZZA_EOP_DECIMAL128_MUL || op == TENZZA_EOP_DECIMAL128_DIV) return false;
+    }
+    pred_build_out = std::move(cand_build); pred_probe_out = std::move(cand_probe); prog_out = cand_prog;
+    return true;
+}
 bool ApplyJoinAqeReplanToDecision(const PhysicalNodePlan &phys_plan, const AqeReplanOutcome &outcome, JoinAqeBreakerDecision &decision) {
     if (outcome.authorization_rejected || !outcome.decision.replan_required) return false;
     const AqeFallbackPolicy &policy = phys_plan.aqe_fallback;
@@ -162,6 +208,7 @@ bool BuildEquiSipBloomOnTable(ExecRuntimeState &state, const ExecNode &node, con
             } else { return false; }
         }
         DeviceColumn bk = EvaluateExprOnGpu(state, build_table, *bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+        if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
         if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
         TenzzaJoinKeySpec ks{};
         ks.build_col_idx = static_cast<uint32_t>(bviews.size()); ks.probe_col_idx = ks.build_col_idx;
@@ -182,21 +229,16 @@ bool IsJoinRootNodeKind(ExecNodeKind k) {
     return k == ExecNodeKind::COMPARISON_JOIN || k == ExecNodeKind::ANY_JOIN ||
            k == ExecNodeKind::CROSS_PRODUCT || k == ExecNodeKind::DELIM_JOIN || k == ExecNodeKind::ASOF_JOIN;
 }
-bool UnwindOuterProjsToJoinOrZeroMatAgg(const ExecNode &root, std::vector<const ExecNode *> &outer_projs_out,
-                                        const ExecNode *&target_out, bool &is_zeromat_agg_out) {
-    outer_projs_out.clear(); target_out = nullptr; is_zeromat_agg_out = false; const ExecNode *cur = &root;
+bool UnwindOuterProjsToJoin(const ExecNode &root, std::vector<const ExecNode *> &outer_projs_out,
+                            const ExecNode *&target_out) {
+    outer_projs_out.clear(); target_out = nullptr; const ExecNode *cur = &root;
     while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
            cur->children.size() == 1u && cur->children[0] && outer_projs_out.size() < 8u) {
         outer_projs_out.push_back(cur); cur = cur->children[0].get();
     }
-    if (cur == nullptr) return false;
-    if (IsJoinRootNodeKind(cur->kind)) { target_out = cur; return true; }
-    if (cur->kind == ExecNodeKind::AGGREGATE && (cur->phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg ||
-         cur->opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG || cur->opt_prefer_zeromat_star)) {
-        target_out = cur; is_zeromat_agg_out = true;
-        return true;
-    }
-    return false;
+    if (cur == nullptr || !IsJoinRootNodeKind(cur->kind)) return false;
+    target_out = cur;
+    return true;
 }
 JoinStrategy VariantHintToJoinStrategy(int32_t vh, JoinStrategy fallback) {
     switch (vh) {
@@ -424,11 +466,6 @@ JoinAqeBreakerDecision JoinSinkProbeOperator::SelectNextMode(const DeviceTable &
         decision_.use_sip_bloom = true;
         if (!phys_plan_.use_sip_bloom) decision_.aqe_sip_activated = true;
     }
-    if (!is_tier1 && (!phys_plan_.cost_selected || IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinZeroMatStar)) &&
-        ShouldUsePartitionedZeroMatJoin(hw, actual_rows, build_bpr, measured_probe_rows)) {
-        decision_.use_partitioned_zeromat = true;
-        decision_.zeromat_partition_bits = static_cast<uint8_t>(SelectAdaptiveL2RadixPartBits(hw, std::max<uint64_t>(1ULL, actual_rows), build_bpr, 4u, 8u));
-    }
     if (!is_tier1 && state_.forced_variant.empty()) { decision_.allow_residual_extremal_rewrite = true; decision_.allow_semi_anti_dedup = (actual_rows > 0ULL); }
     return decision_;
 }
@@ -441,7 +478,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     if (!TryMapDuckDbJoinType(node_.join_type, join_kind, flipped_sides)) throw NotImplementedException("Unsupported SQL JoinType in GPU executor");
     const bool is_tier1 = IsJoinTier1Base(state_, &phys_plan_); int32_t forced_join_hint = TENZZA_JOIN_VARIANT_AUTO;
     const bool has_forced_join = TryParseForcedJoinVariant(state_.forced_variant, forced_join_hint);
-    if (is_tier1 && IsTier2OnlyJoinForcedVariantId(state_.forced_variant)) {
+    if (state_.forced_variant == "join.partitioned_zeromat" ||
+        (is_tier1 && IsTier2OnlyJoinForcedVariantId(state_.forced_variant))) {
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
     }
     if (!has_forced_join && opts.rewrite_depth == 0) {
@@ -496,17 +534,26 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         }
         if (!has_inline_residual) post_filter_residual = true;
     }
+    bool has_non_equi_cond = false;
+    for (size_t k = 0u; !has_non_equi_cond && k < key_count; ++k) {
+        const ExpressionType cmp = node_.join_conditions[k].comparison;
+        if (cmp != ExpressionType::COMPARE_EQUAL && cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) has_non_equi_cond = true;
+    }
+    bool folded_non_equi = false;
+    if (has_non_equi_cond && !wide_keys && join_kind != TENZZA_JOIN_MARK && !needs_wide_registers &&
+        (!has_forced_join || IsCoreJoinVariant(forced_join_hint))) {
+        folded_non_equi = FoldScalarNonEquiToResidual(
+            node_, lhs_table, rhs_table, build_src, probe_src,
+            (node_.join_predicate && has_inline_residual) ? node_.join_predicate.get() : nullptr,
+            pred_build, pred_probe, residual_prog);
+        if (folded_non_equi) has_inline_residual = true;
+    }
     const bool post_filter_non_inner = post_filter_residual && (join_kind != TENZZA_JOIN_INNER);
     const TenzzaJoinKind exec_join_kind = post_filter_non_inner ? TENZZA_JOIN_INNER : join_kind;
     const size_t base_build_cols = has_inline_residual ? pred_build.columns.size() : 0u;
     const size_t base_probe_cols = has_inline_residual ? pred_probe.columns.size() : 0u;
     ScopedStoreRefPinGuard join_pin_l(lhs_table, nullptr), join_pin_r(rhs_table, nullptr);
     const bool ind_probe = (join_kind == TENZZA_JOIN_INNER) || (!flipped_sides && (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI));
-    bool has_non_equi_cond = false;
-    for (size_t k = 0u; !has_non_equi_cond && k < key_count; ++k) {
-        const ExpressionType cmp = node_.join_conditions[k].comparison;
-        if (cmp != ExpressionType::COMPARE_EQUAL && cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) has_non_equi_cond = true;
-    }
     if ((has_inline_residual || post_filter_residual || has_non_equi_cond) && ind_probe && !opts.late_override && !opts.late_mat_opt &&
         !probe_src.has_filter_bitmask && probe_src.row_count > 16777216ULL && !wide_keys) {
         bool any_pv = false;
@@ -527,15 +574,6 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
             return ConcatDeviceTablesOnGpu(state_, parts, node_.output_types, node_.output_bindings);
         }
     }
-    if (has_inline_residual) {
-        const uint64_t count = uint64_t(base_build_cols) + base_probe_cols + 2ULL * key_count;
-        if (count > UINT8_MAX) throw NotImplementedException("Join predicate exceeds expression addressing range");
-        for (uint16_t pc = 0u; pc < residual_prog.num_instructions; ++pc) {
-            TenzzaExprInstr &ins = residual_prog.instructions[pc];
-            if (ins.opcode == TENZZA_EOP_COLUMN && ins.src0_reg >= base_build_cols) ins.src0_reg = static_cast<uint8_t>(ins.src0_reg + key_count);
-        }
-        residual_prog.num_inputs = static_cast<uint8_t>(count);
-    }
     std::vector<DeviceColumn> extra_probe_keys, extra_build_keys; std::vector<TenzzaColumnView> probe_views, build_views;
     probe_views.reserve(base_probe_cols + key_count); build_views.reserve(base_build_cols + key_count);
     for (size_t c = 0u; c < base_probe_cols; ++c) {
@@ -555,9 +593,15 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         if (!TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, range_op, is_ndf)) {
             throw NotImplementedException("Unsupported join comparison operator");
         }
+        if (folded_non_equi && range_op != TENZZA_JOIN_CMP_EQ) continue;
         DeviceColumn l_key = EvaluateExprOnGpu(state_, lhs_table, *cond.left, ExprLoweringSite::JOIN_RESIDUAL);
         DeviceColumn r_key = EvaluateExprOnGpu(state_, rhs_table, *cond.right, ExprLoweringSite::JOIN_RESIDUAL);
         if (l_key.dtype != r_key.dtype) r_key = CastColumnOnGpu(state_, r_key, l_key.logical_type);
+        const bool is_range = (range_op != TENZZA_JOIN_CMP_EQ && range_op != TENZZA_JOIN_CMP_NEQ);
+        if (l_key.logical_type.id() == LogicalTypeId::INTERVAL || (is_range && l_key.logical_type.id() == LogicalTypeId::TIME_TZ))
+            l_key = MakeTemporalComparisonKey(state_, l_key);
+        if (r_key.logical_type.id() == LogicalTypeId::INTERVAL || (is_range && r_key.logical_type.id() == LogicalTypeId::TIME_TZ))
+            r_key = MakeTemporalComparisonKey(state_, r_key);
         uint8_t cmp_u8 = static_cast<uint8_t>(range_op);
         if (swapped) {
             cmp_u8 = FlipRangeOp(cmp_u8); extra_build_keys.push_back(std::move(l_key)); extra_probe_keys.push_back(std::move(r_key));
@@ -568,10 +612,20 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         TenzzaJoinKeySpec ks{};
         ks.build_col_idx = b_idx; ks.probe_col_idx = p_idx; ks.is_not_distinct_from = is_ndf ? 1u : 0u; ks.cmp_op = cmp_u8; key_specs.push_back(ks);
         if (cmp_u8 == TENZZA_JOIN_CMP_EQ) ++num_equi; else ++num_non_equi;
-        if (is_ndf) ndf_mask |= JoinNullSafeBit(k);
+        if (is_ndf) ndf_mask |= JoinNullSafeBit(key_specs.size() - 1u);
         ordinary_equality &= (cmp_u8 == TENZZA_JOIN_CMP_EQ && !is_ndf);
     }
-    if (!SupportsJoinKeyLayout(exec_join_kind, key_count, num_equi != 0u, has_inline_residual, ordinary_equality)) {
+    const size_t active_key_count = key_specs.size();
+    if (has_inline_residual) {
+        const uint64_t count = uint64_t(base_build_cols) + base_probe_cols + 2ULL * active_key_count;
+        if (count > UINT8_MAX) throw NotImplementedException("Join predicate exceeds expression addressing range");
+        for (uint16_t pc = 0u; pc < residual_prog.num_instructions; ++pc) {
+            TenzzaExprInstr &ins = residual_prog.instructions[pc];
+            if (ins.opcode == TENZZA_EOP_COLUMN && ins.src0_reg >= base_build_cols) ins.src0_reg = static_cast<uint8_t>(ins.src0_reg + active_key_count);
+        }
+        residual_prog.num_inputs = static_cast<uint8_t>(count);
+    }
+    if (!SupportsJoinKeyLayout(exec_join_kind, active_key_count, num_equi != 0u, has_inline_residual, ordinary_equality)) {
         throw NotImplementedException("Unsupported comparison join predicate or key descriptor count");
     }
     const uint64_t obs_build_rows = EffectiveObservedRows(build_src), obs_probe_rows = EffectiveObservedRows(probe_src);
@@ -581,7 +635,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     bool use_spec = false; int32_t variant_hint = TENZZA_JOIN_VARIANT_AUTO;
     if (has_forced_join) {
         if ((is_tier1 && IsTier2OnlyJoinVariant(forced_join_hint)) ||
-            !JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, key_count)) {
+            !JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, active_key_count)) {
             throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
         }
         variant_hint = forced_join_hint; use_spec = !IsCoreJoinVariant(variant_hint);
@@ -711,6 +765,10 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         const bool is_outer = (exec_join_kind == TENZZA_JOIN_LEFT || exec_join_kind == TENZZA_JOIN_RIGHT || exec_join_kind == TENZZA_JOIN_FULL);
         const uint64_t headroom = (base_rows >= 33554432ULL) ? (is_outer ? (base_rows >> 3u) : (base_rows >> 4u)) : 16777216ULL;
         cap_pairs = std::max<uint64_t>(64ULL, std::min<uint64_t>(2ULL * base_rows, base_rows + headroom));
+        if (base_rows > 0ULL && base_rows <= 65536ULL && QueryLiveArbitratorHeadroomBytes(state_.device_id) >= (64ULL << 20)) {
+            const uint64_t small_cap = std::min<uint64_t>(262144ULL, eff_probe_rows * build_rows + eff_probe_rows + build_rows);
+            cap_pairs = std::max<uint64_t>(cap_pairs, small_cap);
+        }
     }
     DeviceBuffer d_probe_ids, d_build_ids, d_mark_vals, d_mark_valid, d_semi_bitmask;
     if (use_bitmask_out && probe_rows > 0ULL) {
@@ -782,6 +840,22 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         break;
     }
     RecordExecutedJoinVariant(state_, res.executed_variant); state_.RecordKernelLaunch(1ULL); const uint64_t out_n = res.out_match_count;
+    // Preserve the executed `join.*` variant on the active join profiler node so post-filter
+    // residual evaluation, presence-flag construction, or row-id remapping never clobbers it.
+    const char *const executed_join_variant_id =
+        JoinVariantToRegistryId(static_cast<TenzzaJoinVariant>(res.executed_variant));
+    struct ScopedKeepJoinProfileVariant {
+        GpuProfileCollector *profiler;
+        const char *variant_id;
+        ~ScopedKeepJoinProfileVariant() noexcept {
+            if (profiler != nullptr && variant_id != nullptr && variant_id[0] != '\0') {
+                try {
+                    profiler->RecordVariantOnActiveNode(variant_id);
+                } catch (...) {
+                }
+            }
+        }
+    } keep_join_variant{state_.profiler, executed_join_variant_id};
     if (post_filter_non_inner) {
         return FinishPostFilterNonInnerJoinOnGpu(state_, node_, join_kind, flipped_sides, lhs_table, rhs_table, extra_probe_keys,
             extra_build_keys, key_specs, opts.late_override, opts.late_mat_opt, d_probe_ids, d_build_ids, out_n);
@@ -882,9 +956,15 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
         if (ExecuteSipHashJoinWithOpts(state_, node_, &base_opts, sip_out)) return sip_out;
     }
     DeviceTable lhs, rhs;
+    std::unique_ptr<ScopedStoreRefPinGuard> lhs_pin, rhs_pin;
     if (!ExecuteIdenticalScanFilterPair(state_, *node_.children[0], *node_.children[1], lhs, rhs)) {
-        lhs = ExecuteJoinChildNode(state_, *node_.children[0]); rhs = ExecuteJoinChildNode(state_, *node_.children[1]);
-        EnsureHostTableUploadedToGpu(state_, lhs); EnsureHostTableUploadedToGpu(state_, rhs);
+        lhs = ExecuteJoinChildNode(state_, *node_.children[0]); EnsureHostTableUploadedToGpu(state_, lhs);
+        lhs_pin.reset(new ScopedStoreRefPinGuard(lhs, nullptr));
+        rhs = ExecuteJoinChildNode(state_, *node_.children[1]); EnsureHostTableUploadedToGpu(state_, rhs);
+        rhs_pin.reset(new ScopedStoreRefPinGuard(rhs, nullptr));
+    } else {
+        lhs_pin.reset(new ScopedStoreRefPinGuard(lhs, nullptr));
+        rhs_pin.reset(new ScopedStoreRefPinGuard(rhs, nullptr));
     }
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state_.device_id);
     const bool allow_swap = (node_.join_type == JoinType::INNER) && (!phys_plan_.cost_selected || phys_plan_.aqe_fallback.allow_side_swap);
@@ -930,6 +1010,9 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
 // Single exhaustive switch over plan::JoinDispatchKind (ZERO Try* waterfalls).
 DeviceTable JoinSinkProbeOperator::Execute(const JoinExecOptions *opts_opt) {
     ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
+    if (state_.forced_variant == "join.partitioned_zeromat") {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
+    }
     const JoinExecOptions base_opts = (opts_opt != nullptr) ? *opts_opt : JoinExecOptions();
     DeviceTable sq_out;
     switch (phys_plan_.join_dispatch) {
@@ -974,6 +1057,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
     }
     const size_t producer_idx = node_.delim_flipped ? 1u : 0u, consumer_idx = node_.delim_flipped ? 0u : 1u;
     DeviceTable producer_table = ExecuteJoinChildNode(state_, *node_.children[producer_idx]); EnsureHostTableUploadedToGpu(state_, producer_table);
+    ScopedStoreRefPinGuard producer_pin(producer_table, nullptr);
     bool delim_exprs_direct = true;
     for (size_t i = 0u; i < node_.duplicate_eliminated_columns.size(); ++i) {
         if (!node_.duplicate_eliminated_columns[i]) { delim_exprs_direct = false; break; }
@@ -1019,7 +1103,9 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
         ScopedDelimStackEntryGuard stack_guard(state_.delim_stack, &entry->table);
         consumer_table = ExecuteJoinChildNode(state_, *node_.children[consumer_idx]);
     }
-    EnsureHostTableUploadedToGpu(state_, consumer_table); EnsureCompactedOnGpu(consumer_table, state_.device_id);
+    EnsureHostTableUploadedToGpu(state_, consumer_table);
+    ScopedStoreRefPinGuard consumer_pin(consumer_table, nullptr);
+    EnsureCompactedOnGpu(consumer_table, state_.device_id);
     if (consumer_table.row_count == 0ULL && state_.forced_variant.empty()) {
         const bool empty_out = (node_.join_type == JoinType::INNER) || (node_.join_type == JoinType::SEMI && !node_.delim_flipped) ||
             (node_.join_type == JoinType::RIGHT_SEMI && node_.delim_flipped);
@@ -1120,18 +1206,15 @@ bool LateCompactMaskedJoinSide(ExecRuntimeState &state, const ExecNode &node, si
 }
 bool ExecuteJoinStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
                                 AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_build_rows_out, uint64_t &observed_out_rows_out) {
-    observed_build_rows_out = 0ULL; observed_out_rows_out = 0ULL; std::vector<const ExecNode *> outer_projs; const ExecNode *target = nullptr; bool is_zeromat_agg = false;
-    if (!UnwindOuterProjsToJoinOrZeroMatAgg(root_node, outer_projs, target, is_zeromat_agg) || target == nullptr) return false;
+    observed_build_rows_out = 0ULL; observed_out_rows_out = 0ULL; std::vector<const ExecNode *> outer_projs; const ExecNode *target = nullptr;
+    if (!UnwindOuterProjsToJoin(root_node, outer_projs, target) || target == nullptr) return false;
     // Declare GPU stage_out strictly BEFORE sync_guard so StreamRing sync runs before GPU frees.
     DeviceTable stage_out; pipeline_detail::ScopedStreamSyncFirstGuard sync_guard(stream_ctx);
     {
         ScopedActivePlanGuard plan_guard(state, &target->phys_plan);
-        if (is_zeromat_agg) { if (IsJoinTier1Base(state, &target->phys_plan) || !ExecuteStarJoinAggFusion(state, *target, stage_out)) return false; }
-        else {
-            JoinExecOptions opts; opts.aqe_driver_opt = aqe_driver_opt; opts.stream_ctx_opt = &stream_ctx; opts.registry_opt = &registry;
-            opts.stream_slot = 0u; opts.observed_build_rows_out = &observed_build_rows_out;
-            stage_out = GpuJoinProbeOp::ExecuteJoinNode(state, *target, &opts);
-        }
+        JoinExecOptions opts; opts.aqe_driver_opt = aqe_driver_opt; opts.stream_ctx_opt = &stream_ctx; opts.registry_opt = &registry;
+        opts.stream_slot = 0u; opts.observed_build_rows_out = &observed_build_rows_out;
+        stage_out = GpuJoinProbeOp::ExecuteJoinNode(state, *target, &opts);
     }
     for (size_t p = outer_projs.size(); p > 0u; --p) {
         ScopedActivePlanGuard proj_guard(state, &outer_projs[p - 1u]->phys_plan);

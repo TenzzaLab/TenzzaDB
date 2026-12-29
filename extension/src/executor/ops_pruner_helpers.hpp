@@ -3,7 +3,7 @@
 //   1. Direct multi-predicate masked string bitmask extraction & dispatch (F3).
 //   2. Sibling cheap fixed predicate fusion & direct-to-bitmask E3/TinyAlu/E5 dispatch (F1).
 //   3. Recursive span-native .tzdb RowGroup ZoneMap pruning (AND/OR/BETWEEN/IN) + span bitmask.
-//   4. F9 RG ZoneMap Top-K pruning helpers & non-throwing payload expression guard.
+//   4. Non-throwing payload expression guard.
 // ZERO optimizer/ includes; ZERO SC-07 tier-flag tokens; ZERO SC-08 violations;
 // ZERO static estimates (SC-19b); ZERO Try* defs/decls (SC-19a).
 #pragma once
@@ -15,6 +15,7 @@
 #include "executor/dict_propagation.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/ops_internal.hpp"
+#include "planner/bitmask_filter_tree.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "storage/row_group_pruner.hpp"
@@ -37,72 +38,33 @@ namespace duckdb {
 namespace tenzza {
 namespace pruner_helpers {
 
-inline uint64_t PackBindingKeyLocal(const ColumnBinding &b) {
-    return (static_cast<uint64_t>(b.table_index) << 32) ^ static_cast<uint64_t>(b.column_index);
-}
 inline ExpressionType FlipComparisonTypeLocal(ExpressionType et) { return ast_analysis::FlipComparisonType(et); }
 inline bool IsPrunerTier1Base(const ExecRuntimeState &state) {
     return (state.active_node_plan != nullptr && state.active_node_plan->execution_tier == ExecutionTier::Tier1Base) ||
            (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base);
 }
-inline bool InvertStringPredOpKind(LoweredStringOp &op) {
-    switch (op.op_kind) {
-    case TENZZA_STR_OP_EQ: op.op_kind = TENZZA_STR_OP_NEQ; op.like_desc.negated = 1u; return true;
-    case TENZZA_STR_OP_NEQ: op.op_kind = TENZZA_STR_OP_EQ; op.like_desc.negated = 0u; return true;
-    case TENZZA_STR_OP_LT: op.op_kind = TENZZA_STR_OP_GE; return true;
-    case TENZZA_STR_OP_LE: op.op_kind = TENZZA_STR_OP_GT; return true;
-    case TENZZA_STR_OP_GT: op.op_kind = TENZZA_STR_OP_LE; return true;
-    case TENZZA_STR_OP_GE: op.op_kind = TENZZA_STR_OP_LT; return true;
-    case TENZZA_STR_OP_CONTAINS: case TENZZA_STR_OP_PREFIX: case TENZZA_STR_OP_SUFFIX: case TENZZA_STR_OP_LIKE_MULTI_PERCENT:
-        op.like_desc.negated = (op.like_desc.negated != 0u) ? 0u : 1u; return true;
-    default: return false;
+inline bool InvertStringPredOpKind(LoweredStringOp &op) { return bitmask_filter::InvertStringPredOpKindAst(op); }
+inline void CollectTableBitmaskColMeta(const DeviceTable &in, std::vector<LogicalType> &ts, std::vector<uint8_t> &el) {
+    ts.reserve(in.columns.size()); el.reserve(in.columns.size());
+    for (size_t c = 0u; c < in.columns.size(); ++c) {
+        ts.push_back(in.columns[c].logical_type);
+        el.push_back((!in.columns[c].host_source && !in.columns[c].IsIndexedStoreRef() && (in.columns[c].logical_type.id() != LogicalTypeId::VARCHAR || in.columns[c].dtype == TENZZA_DTYPE_VARCHAR)) ? 1u : 0u);
     }
 }
-
-// 1. Direct String Predicate Extraction & Fused Masked Bitmask Dispatch (F3)
-inline bool ExtractDirectStringPredOp(const Expression &expr, const DeviceTable &input,
-                                      const std::unordered_map<uint64_t, size_t> &bind_to_slot,
-                                      size_t &slot_out, LoweredStringOp &op_out) {
-    if (expr.return_type.id() != LogicalTypeId::BOOLEAN) return false;
-    CheckNonBinaryCollationOrThrow(expr);
-    ExprLoweringOptions opts; opts.site = ExprLoweringSite::WHERE_FILTER;
-    opts.external_input_types.reserve(input.columns.size());
-    for (size_t c = 0u; c < input.columns.size(); ++c) opts.external_input_types.push_back(input.columns[c].logical_type);
-    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(expr, opts);
-    if (!lowered.ok) {
-        if (lowered.fail_code == TENZZA_EXPR_ERR_NON_BINARY_COLLATION) throw NotImplementedException("NON_BINARY_COLLATION: " + lowered.error);
-        return false;
-    }
-    if (lowered.inputs.size() != 1u || lowered.string_ops.size() != 1u || lowered.program.output_dtype != TENZZA_DTYPE_BOOL) return false;
-    bool negated_wrap = false;
-    const TenzzaExprInstr &i0 = lowered.program.instructions[0];
-    if (lowered.program.num_instructions == 1u) {
-        if (i0.opcode != TENZZA_EOP_STRING_PRED_REF || i0.src0_reg != 0u || i0.dst_reg != lowered.program.output_reg) return false;
-    } else if (lowered.program.num_instructions == 2u) {
-        const TenzzaExprInstr &i1 = lowered.program.instructions[1];
-        if (i0.opcode != TENZZA_EOP_STRING_PRED_REF || i0.src0_reg != 0u || i1.opcode != TENZZA_EOP_NOT ||
-            i1.src0_reg != i0.dst_reg || i1.dst_reg != lowered.program.output_reg) return false;
-        negated_wrap = true;
-    } else return false;
-    LoweredStringOp op = std::move(lowered.string_ops[0]);
-    if (!op.has_like_desc || op.op_kind < TENZZA_STR_OP_EQ || op.op_kind > TENZZA_STR_OP_LIKE_MULTI_PERCENT) return false;
-    if (op.like_desc.case_insensitive != 0u && PatternHasNonAsciiBytes(op.pattern_storage)) return false;
-    if (negated_wrap && !InvertStringPredOpKind(op)) return false;
-    const ExprInputColumn &ic = lowered.inputs[0];
-    size_t slot = input.columns.size();
-    if (ic.is_bound_ref) slot = static_cast<size_t>(ic.ref_index);
-    else { auto it = bind_to_slot.find(PackBindingKeyLocal(ic.binding)); if (it != bind_to_slot.end()) slot = it->second; }
-    if (slot >= input.columns.size() || input.columns[slot].dtype != TENZZA_DTYPE_VARCHAR || input.columns[slot].host_source) return false;
-    CheckNonBinaryCollationInTypeOrThrow(input.columns[slot].logical_type);
-    op.like_desc.collation_is_non_binary = 0u; op.SyncPointers();
-    slot_out = slot; op_out = std::move(op); return true;
+inline bool ExtractDirectStringPredOp(const Expression &e, const DeviceTable &in, const std::unordered_map<uint64_t, size_t> &b2s, size_t &slot, LoweredStringOp &op) {
+    std::vector<LogicalType> ts; std::vector<uint8_t> el; CollectTableBitmaskColMeta(in, ts, el);
+    return bitmask_filter::ExtractDirectStringPredOpAst(e, ts, b2s, el, slot, op);
 }
-
 inline bool EvalMaskedStringPredsOnGpu(ExecRuntimeState &state, const DeviceColumn &str_col,
                                        const std::vector<LoweredStringOp> &ops,
                                        const DeviceBuffer *in_mask_or_null,
-                                       DeviceBuffer &out_mask_io, bool intersect) {
-    if (ops.empty() || ops.size() > TENZZA_STRING_MASK_PRED_MAX_OPS || str_col.dtype != TENZZA_DTYPE_VARCHAR || str_col.host_source) return false;
+                                       DeviceBuffer &out_mask_io, uint8_t mode_flags) {
+    if (ops.empty() || ops.size() > TENZZA_STRING_MASK_PRED_MAX_OPS || str_col.dtype != TENZZA_DTYPE_VARCHAR || str_col.host_source || str_col.IsIndexedStoreRef()) return false;
+#ifdef __APPLE__
+    if ((mode_flags & 0x06u) != 0u) return false;
+#endif
+    const bool inter = (mode_flags & 0x01u) != 0u, union_out = (mode_flags & 0x04u) != 0u;
+    if (inter && union_out) return false;
     for (size_t k = 0u; k < ops.size(); ++k)
         if (ops[k].has_like_desc && ops[k].like_desc.case_insensitive != 0u && PatternHasNonAsciiBytes(ops[k].pattern_storage)) return false;
     TenzzaStringEvalPredBitmaskFn fn = GetStringEvalPredBitmaskFn();
@@ -112,21 +74,23 @@ inline bool EvalMaskedStringPredsOnGpu(ExecRuntimeState &state, const DeviceColu
     if (n == 0ULL) { out_mask_io.Reset(); return true; }
     const uint64_t *in_ptr = (in_mask_or_null && !in_mask_or_null->Empty()) ? in_mask_or_null->As<uint64_t>() : nullptr;
     DeviceBuffer fresh_out; uint64_t *out_ptr = nullptr; bool wrote_fresh = false;
-    if (intersect && !out_mask_io.Empty() && out_mask_io.IsUnique() && out_mask_io.SizeBytes() >= words * sizeof(uint64_t)) {
+    if (!out_mask_io.Empty() && out_mask_io.IsUnique() && out_mask_io.SizeBytes() >= words * sizeof(uint64_t) &&
+        (in_ptr != out_mask_io.As<uint64_t>() || inter || union_out)) {
         out_ptr = out_mask_io.As<uint64_t>();
     } else {
+        if (union_out || (inter && in_ptr != nullptr && !out_mask_io.Empty() && in_ptr != out_mask_io.As<uint64_t>())) return false;
         fresh_out.Allocate(words * sizeof(uint64_t), state.device_id); out_ptr = fresh_out.As<uint64_t>(); wrote_fresh = true;
-        if (intersect && in_ptr == nullptr && !out_mask_io.Empty()) in_ptr = out_mask_io.As<uint64_t>();
+        if (inter && in_ptr == nullptr && !out_mask_io.Empty()) in_ptr = out_mask_io.As<uint64_t>();
     }
-    TenzzaLikePatternDesc pats[TENZZA_STRING_MASK_PRED_MAX_OPS];
-    TenzzaStringOpDesc op_descs[TENZZA_STRING_MASK_PRED_MAX_OPS];
+    TenzzaLikePatternDesc pats[TENZZA_STRING_MASK_PRED_MAX_OPS]; TenzzaStringOpDesc op_descs[TENZZA_STRING_MASK_PRED_MAX_OPS];
     const uint32_t num_ops = static_cast<uint32_t>(ops.size());
     for (uint32_t k = 0u; k < num_ops; ++k) {
         pats[k] = ops[k].BuildLikeDesc(); pats[k].collation_is_non_binary = 0u;
         op_descs[k].op_kind = static_cast<int32_t>(ops[k].op_kind); op_descs[k]._pad = 0u; op_descs[k].pattern = &pats[k];
     }
     const TenzzaColumnView str_view = str_col.MakeView();
-    const int32_t rc = fn(&str_view, op_descs, num_ops, in_ptr, out_ptr, (!wrote_fresh && intersect) ? 1u : 0u, state.device_id);
+    const uint8_t eff_flags = static_cast<uint8_t>((mode_flags & 0x02u) | (wrote_fresh ? 0u : (mode_flags & 0x05u)));
+    const int32_t rc = fn(&str_view, op_descs, num_ops, in_ptr, out_ptr, eff_flags, state.device_id);
     if (rc == TENZZA_STRING_ERR_NON_BINARY_COLLATION) throw NotImplementedException("NON_BINARY_COLLATION: string_eval_pred_bitmask_v1");
     if (rc != TENZZA_STRING_OK) return false;
     if (wrote_fresh) out_mask_io = std::move(fresh_out);
@@ -179,7 +143,7 @@ inline bool EvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const De
         else if (!input.FindColumnByBinding(ic.binding, col_idx)) return false;
         if (col_idx >= input.columns.size()) return false;
         const DeviceColumn &col = input.columns[col_idx];
-        if (col.host_source || col.dtype == TENZZA_DTYPE_VARCHAR || col.dtype == TENZZA_DTYPE_I128) return false;
+        if (col.host_source || col.IsIndexedStoreRef() || col.dtype == TENZZA_DTYPE_VARCHAR || col.dtype == TENZZA_DTYPE_I128) return false;
         in_views.push_back(col.MakeView());
     }
     TenzzaExprProgramDesc eff_prog = lowered.program;
@@ -223,6 +187,81 @@ inline bool EvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const De
     finish_pop(false, 0ULL); return true;
 }
 
+// 2b. Bitmask-Space Compound AND/OR + VARCHAR [NOT] IN Tree Evaluator (<= 45 LOC, 0 flat BOOL allocs)
+inline bool BuildBitmaskFilterTreeForTable(const Expression &e, const DeviceTable &in, const std::unordered_map<uint64_t, size_t> &b2s, ExprLoweringSite site, bitmask_filter::BitmaskFilterNode &out) {
+    std::vector<LogicalType> ts; std::vector<uint8_t> el; CollectTableBitmaskColMeta(in, ts, el);
+    return bitmask_filter::BuildBitmaskFilterTree(e, ts, b2s, el, site, out);
+}
+inline bool EvalBitmaskFilterNodeRec(ExecRuntimeState &st, const DeviceTable &in, const bitmask_filter::BitmaskFilterNode &nd,
+                                     ExprLoweringSite site, const DeviceBuffer *in_b, DeviceBuffer &out_b, uint64_t &surv, bool &hsurv) {
+    using K = bitmask_filter::BitmaskFilterNodeKind;
+    const uint64_t n = in.row_count, wb = BitmaskWordCount(n) * sizeof(uint64_t); hsurv = false; surv = 0ULL;
+    auto is_str = [](K k) { return k == K::STRING_OPS_CONJ || k == K::STRING_OPS_DISJ; };
+    auto smf = [](const bitmask_filter::BitmaskFilterNode &sn, uint8_t b) { return static_cast<uint8_t>(b | ((sn.kind == K::STRING_OPS_DISJ && sn.str_ops.size() > 1u) ? 2u : 0u)); };
+    if (nd.kind == K::CONST_FALSE) { if (out_b.Empty() || !out_b.IsUnique() || out_b.SizeBytes() < wb) out_b.Allocate(wb, st.device_id); out_b.Memset(0, wb); hsurv = true; return true; }
+    if (is_str(nd.kind)) return EvalMaskedStringPredsOnGpu(st, in.columns[nd.str_slot], nd.str_ops, in_b, out_b, smf(nd, 0u));
+    if (nd.kind == K::FIXED_EXPR) {
+        std::vector<const Expression *> fp(1u, nd.fixed_expr); DeviceBuffer fb;
+        if (!EvalFixedPredsDirectToBitmaskOnGpu(st, in, fp, site, fb, in_b, &surv, &hsurv)) return false;
+        out_b = std::move(fb); return true;
+    }
+    if (nd.kind == K::GENERAL_BOOL_EXPR) {
+        if (nd.fixed_expr == nullptr) return false;
+        DeviceTable mi = ShareTable(in);
+        const bool has_in_mask = (in_b != nullptr && !in_b->Empty());
+        if (has_in_mask) {
+            mi.has_filter_bitmask = true;
+            mi.filter_bitmask = in_b->Share();
+            mi.has_filter_surviving_count = false;
+            mi.filter_surviving_row_ids.Reset();
+        }
+        DeviceColumn bcol = EvaluateExprOnGpu(st, mi, *nd.fixed_expr, site);
+        if (bcol.IsStoreRef()) EnsureFlatOnGpu(bcol, st.device_id);
+        if (bcol.dtype != TENZZA_DTYPE_BOOL) bcol = CastColumnOnGpu(st, bcol, LogicalType::BOOLEAN);
+        if (has_in_mask) {
+            out_b = ops_detail::PackAndIntersectBoolWithBitmaskOnGpu(st, bcol, *in_b);
+        } else {
+            out_b = PackBoolColumnToBitmaskOnGpu(bcol, st.device_id);
+            st.RecordKernelLaunch(1ULL);
+        }
+        return true;
+    }
+    if (nd.children.empty() || !EvalBitmaskFilterNodeRec(st, in, nd.children[0], site, in_b, out_b, surv, hsurv)) return false;
+    if (nd.kind == K::AND_NODE) {
+        for (size_t i = 1u; i < nd.children.size(); ++i) {
+            if (!hsurv && ops_detail::CountBitmaskSetBitsOnGpu(st, out_b, n, surv)) hsurv = true;
+            if (hsurv && surv == 0ULL) return true;
+            const bitmask_filter::BitmaskFilterNode &ch = nd.children[i];
+            if (is_str(ch.kind)) { if (!EvalMaskedStringPredsOnGpu(st, in.columns[ch.str_slot], ch.str_ops, &out_b, out_b, smf(ch, 1u))) return false; hsurv = false; }
+            else { DeviceBuffer nb; if (!EvalBitmaskFilterNodeRec(st, in, ch, site, &out_b, nb, surv, hsurv)) return false; out_b = std::move(nb); }
+        }
+        return true;
+    }
+    if (nd.kind != K::OR_NODE) return false;
+    DeviceBuffer br_b;
+    for (size_t i = 1u; i < nd.children.size(); ++i) {
+        const bitmask_filter::BitmaskFilterNode &ch = nd.children[i];
+#ifndef __APPLE__
+        if (is_str(ch.kind)) { if (!EvalMaskedStringPredsOnGpu(st, in.columns[ch.str_slot], ch.str_ops, in_b, out_b, smf(ch, 4u))) return false; hsurv = false; continue; }
+#endif
+        uint64_t bs = 0ULL; bool hbs = false;
+        if (!EvalBitmaskFilterNodeRec(st, in, ch, site, in_b, br_b, bs, hbs)) return false;
+        if (hbs && bs == 0ULL) continue;
+        TenzzaColumnView va; std::memset(&va, 0, sizeof(va)); va.d_valid_bits = out_b.As<uint64_t>(); va.row_count = n; va.dtype = TENZZA_DTYPE_U8; va.storage_kind = TENZZA_STORAGE_FLAT; va.has_nulls = 1u;
+        TenzzaColumnView vb = va, vo = va; vb.d_valid_bits = br_b.As<uint64_t>();
+        CheckPrimStatus(GetPrimitivesApi().elementwise_where(TENZZA_EW_VALIDITY_OR, nullptr, &va, &vb, 0LL, 0LL, &vo, st.device_id), "BitmaskFilterTree:VALIDITY_OR");
+        st.RecordKernelLaunch(1ULL); hsurv = false;
+    }
+    return true;
+}
+inline bool EvalBitmaskFilterTreeOnGpu(ExecRuntimeState &st, const DeviceTable &in, const bitmask_filter::BitmaskFilterNode &root,
+                                       ExprLoweringSite site, const DeviceBuffer *in_b, DeviceBuffer &out_b, uint64_t *pop = nullptr, bool *hpop = nullptr) {
+    if (hpop) *hpop = false;
+    DeviceBuffer ob; uint64_t s = 0ULL; bool hs = false;
+    if (in.row_count == 0ULL || !EvalBitmaskFilterNodeRec(st, in, root, site, in_b, ob, s, hs)) return false;
+    out_b = std::move(ob); if (pop && hs) { *pop = s; if (hpop) *hpop = true; } return true;
+}
+
 // 3. Recursive .tzdb Row-Group ZoneMap Pruning (AND/OR/BETWEEN/IN) + Spans
 using ast_analysis::TzdbPruneColMeta;
 inline bool PruneTzdbRowGroupsRecursive(const TzdbTableHandle &tz, const std::vector<TzdbPruneColMeta> &cols,
@@ -259,46 +298,9 @@ inline DeviceBuffer BuildCompactSpanBitmaskOnGpu(const std::vector<std::pair<uin
     return bits;
 }
 
-// 4. F9 RG Zone-Map Top-K Pruning & Non-Throwing Payload Expression Guards
+// 4. Non-Throwing Payload Expression Guard
 inline bool IsNonThrowingPayloadExpr(const Expression &expr) {
     return ast_analysis::IsNonThrowingExpr(expr, ast_analysis::NonThrowingProofMode::PAYLOAD_PRUNER);
-}
-inline size_t PruneUnfilteredTopKRowGroupsByZoneMap(const TzdbTableHandle *tz_or_null, uint32_t ord0_cidx,
-                                                    uint64_t target_window, bool descending, bool nulls_first,
-                                                    std::vector<RowGroupInfo> &rgs_inout) {
-    return ast_analysis::PruneUnfilteredTopKRowGroupsByZoneMap(tz_or_null, ord0_cidx, target_window, descending, nulls_first, rgs_inout);
-}
-inline bool ExtractTopKKeyInt64(const Value &val, const LogicalType &col_type, bool &is_null_out, int64_t &val_out) {
-    return ast_analysis::ExtractTopKKeyInt64(val, col_type, is_null_out, val_out);
-}
-inline bool BuildRowIdsFromRowGroupsOnGpu(ExecRuntimeState &state, const std::vector<RowGroupInfo> &rgs,
-                                          DeviceBuffer &d_ids_out, uint64_t &total_rows_out) {
-    d_ids_out.Reset(); total_rows_out = 0ULL;
-    std::vector<std::pair<uint64_t, uint64_t>> spans, merged; spans.reserve(rgs.size());
-    for (size_t i = 0u; i < rgs.size(); ++i) if (rgs[i].row_count > 0u) spans.push_back(std::make_pair(rgs[i].row_start, static_cast<uint64_t>(rgs[i].row_count)));
-    if (spans.empty()) return true;
-    std::sort(spans.begin(), spans.end(), [](const std::pair<uint64_t, uint64_t> &a, const std::pair<uint64_t, uint64_t> &b) { return a.first < b.first; });
-    uint64_t total = 0ULL;
-    for (size_t i = 0u; i < spans.size(); ++i) {
-        if (!merged.empty() && merged.back().first + merged.back().second == spans[i].first) merged.back().second += spans[i].second;
-        else merged.push_back(spans[i]);
-        total += spans[i].second;
-    }
-    if (total == 0ULL || total > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
-    if (merged.size() == 1u) { d_ids_out = MakeArangeI32OnGpu(static_cast<int64_t>(merged[0].first), merged[0].second, state.device_id); state.RecordKernelLaunch(1ULL); total_rows_out = merged[0].second; return true; }
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (papi.fill_spans_u32 != nullptr && merged.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
-        std::vector<uint32_t> h_st(merged.size()), h_off(merged.size()), h_ln(merged.size()); uint64_t run = 0ULL;
-        for (size_t s = 0u; s < merged.size(); ++s) { h_st[s] = static_cast<uint32_t>(merged[s].first); h_off[s] = static_cast<uint32_t>(run); h_ln[s] = static_cast<uint32_t>(merged[s].second); run += merged[s].second; }
-        d_ids_out.Allocate(run * sizeof(uint32_t), state.device_id);
-        CheckPrimStatus(papi.fill_spans_u32(&h_st[0], &h_off[0], &h_ln[0], static_cast<uint32_t>(merged.size()), run, d_ids_out.As<uint32_t>(), state.device_id), "BuildRowIdsFromRowGroupsOnGpu:fill_spans_u32");
-        state.RecordKernelLaunch(1ULL); total_rows_out = run; return true;
-    }
-    std::vector<uint32_t> h_ids; h_ids.reserve(static_cast<size_t>(total));
-    for (size_t s = 0u; s < merged.size(); ++s) for (uint32_t k = 0u; k < static_cast<uint32_t>(merged[s].second); ++k) h_ids.push_back(static_cast<uint32_t>(merged[s].first) + k);
-    d_ids_out.Allocate(static_cast<uint64_t>(h_ids.size()) * sizeof(uint32_t), state.device_id);
-    d_ids_out.CopyFromHost(&h_ids[0], static_cast<uint64_t>(h_ids.size()) * sizeof(uint32_t));
-    total_rows_out = static_cast<uint64_t>(h_ids.size()); return true;
 }
 
 } // namespace pruner_helpers

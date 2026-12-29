@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Window DISTINCT changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for general DISTINCT aggregates (STDDEV/VAR/MEDIAN/QUANTILE/
 // MODE/BIT_XOR/FSUM/FAVG, multi-argument COUNT(DISTINCT a, b, ...)), idempotent DISTINCT
 // normalization, and order-insensitive ORDER BY normalization inside aggregates.
@@ -47,12 +48,18 @@ DeviceColumn AlignColumnByDenseGroupIdOnGpu(ExecRuntimeState &state,
                                             const LogicalType &target_type,
                                             bool fill_zero_if_missing);
 
+enum class DistinctAggSemantics : uint8_t {
+    Normal = 0, // Grouped/scalar DISTINCT: order expressions participate in the DISTINCT tuple.
+    Window = 1  // Window DISTINCT: sort after FILTER, then deduplicate aggregate arguments only.
+};
+
 // Executes AGGREGATE ExecNodes requiring custom DISTINCT deduplication, idempotent
 // DISTINCT stripping, or order-insensitive ORDER BY stripping.
 bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state,
                                         const ExecNode &node,
                                         DeviceTable &out_table,
-                                        DeviceTable *precomputed_input_or_null = nullptr);
+                                        DeviceTable *precomputed_input_or_null = nullptr,
+                                        DistinctAggSemantics distinct_semantics = DistinctAggSemantics::Normal);
 
 } // namespace tenzza
 } // namespace duckdb

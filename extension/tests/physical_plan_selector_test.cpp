@@ -4,7 +4,7 @@
 //   1. ColumnStatsProvider (live DuckDB BaseStatistics O(1) + fallback defaults + gpu_cost_profile)
 //   2. O(N) bottom-up PropagatePlanStats across all relational operators
 //   3. RuntimeStatsCache bounded LRU, epoch invalidation, IRuntimeStatsSink, & AQE override
-//   4. PhysicalPassManager (4 rules, fired/skipped telemetry, tenzza_disable_rule, Tier1Base gate)
+//   4. PhysicalPassManager (3 rules, fired/skipped telemetry, tenzza_disable_rule, Tier1Base gate)
 //   5. Release-active VerifyPhysicalPlanInvariants catching all 4 broken ExecNode invariants
 // Strict -std=c++11.
 
@@ -787,10 +787,10 @@ void TestRuntimeStatsCacheAndAqeOverride() {
 }
 
 // ============================================================================
-// Test 4: PhysicalPassManager (4 Rules, Disable List, Tier1Base Gate, Telemetry)
+// Test 4: PhysicalPassManager (3 Rules, Disable List, Tier1Base Gate, Telemetry)
 // ============================================================================
 
-void TestPhysicalPassManagerAndFourRules() {
+void TestPhysicalPassManagerAndThreeRules() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
@@ -801,7 +801,7 @@ void TestPhysicalPassManagerAndFourRules() {
     hw.est_hbm_bw_gbps = 900.0;
 
     const PhysicalPassManager pm = PhysicalPassManager::CreateDefault();
-    CHECK_TRUE(pm.RuleCount() == 4u, "default PhysicalPassManager registers 4 rules");
+    CHECK_TRUE(pm.RuleCount() == 3u, "default PhysicalPassManager registers 3 rules");
 
     // 4a. DagCteAndRollupShare on lowered self-join of identical grouped aggregates
     CHECK_TRUE(!con.Query("CREATE TABLE dag_t(k INT, v BIGINT)")->HasError(), "create dag_t");
@@ -1053,16 +1053,16 @@ void TestPhysicalPassManagerAndFourRules() {
                    "reset tenzza_disable_rule");
     }
 
-    // 4d. SubtreeMultiAggRecognize + Tier1Base suppression
+    // 4d. Retired SubtreeMultiAgg rule never fires; general HashGroupedGlobal / FusedExprAgg selected
     {
-        vector<LogicalType> mtypes;
-        mtypes.push_back(LogicalType::INTEGER);
-        mtypes.push_back(LogicalType::BIGINT);
+        vector<LogicalType> mtypes = {LogicalType::INTEGER, LogicalType::BIGINT};
         shared_ptr<ExecNode> scan = MakeSyntheticScan(80, 250000ULL, mtypes);
 
         shared_ptr<ExecNode> agg = make_shared_ptr<ExecNode>();
         agg->kind = ExecNodeKind::AGGREGATE;
         agg->original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+        agg->group_index = 81;
+        agg->aggregate_index = 82;
         agg->children.push_back(scan);
         agg->output_bindings.push_back(ColumnBinding(81, 0));
         agg->output_bindings.push_back(ColumnBinding(82, 0));
@@ -1084,39 +1084,42 @@ void TestPhysicalPassManagerAndFourRules() {
         ctx_t2.execution_tier = ExecutionTier::Tier2Spec;
         ctx_t2.verify_plan_invariants = true;
         pm.Run(*agg, ctx_t2);
-        CHECK_TRUE(ContainsRule(ctx_t2.fired_rules, "SubtreeMultiAggRecognize"),
-                   "SubtreeMultiAggRecognize fires under Tier2Spec");
-        CHECK_TRUE(agg->phys_plan.subtree_multi_agg_matched &&
-                       agg->phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg,
-                   "subtree_multi_agg_matched & SubtreeMultiAgg stamped");
+        CHECK_TRUE(ctx_t2.fired_rules.empty() && !agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
+                   "Retired SubtreeMultiAgg never fires under Tier2Spec");
 
         PhysicalOptContext ctx_t1(hw);
         ctx_t1.execution_tier = ExecutionTier::Tier1Base;
         ctx_t1.verify_plan_invariants = true;
         pm.Run(*agg, ctx_t1);
-        CHECK_TRUE(!ContainsRule(ctx_t1.fired_rules, "SubtreeMultiAggRecognize"),
-                   "SubtreeMultiAggRecognize suppressed under Tier1Base");
-        CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
+        CHECK_TRUE(ctx_t1.fired_rules.empty() && !agg->phys_plan.subtree_multi_agg_matched &&
                        agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
-                   "Tier1Base clears subtree_multi_agg_matched and SubtreeMultiAgg strategy");
+                   "Retired SubtreeMultiAgg never fires under Tier1Base");
 
-        // P2-5: Stale match resets cleanly when scan drops below threshold on re-run under Tier2Spec
-        {
-            PhysicalOptContext ctx_re1(hw);
-            ctx_re1.execution_tier = ExecutionTier::Tier2Spec;
-            pm.Run(*agg, ctx_re1);
-            CHECK_TRUE(agg->phys_plan.subtree_multi_agg_matched, "matched before drop");
-            scan->estimated_cardinality = 10ULL;
-            PhysicalOptContext ctx_re2(hw);
-            ctx_re2.execution_tier = ExecutionTier::Tier2Spec;
-            pm.Run(*agg, ctx_re2);
-            CHECK_TRUE(!agg->phys_plan.subtree_multi_agg_matched &&
-                           agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg,
-                       "P2-5: stale SubtreeMultiAgg resets cleanly when no longer eligible");
-            scan->estimated_cardinality = 250000ULL;
-        }
+        PhysicalSelectorInput sel_in;
+        sel_in.hw = hw;
+        sel_in.hw_explicit = true;
+        sel_in.execution_tier = ExecutionTier::Tier2Spec;
+        PhysicalPlanSelectionReport sel_rep_t2;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg, sel_in, sel_rep_t2) && sel_rep_t2.ok &&
+                       !agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy == AggStrategy::HashGroupedGlobal &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                       agg->phys_plan.agg_dispatch == AggDispatchKind::FusedExprAgg &&
+                       agg->phys_plan.selected_variant == "agg.a4_global_hash",
+                   "Tier2Spec selects general HashGroupedGlobal / FusedExprAgg plan");
 
-        // P1-6: ALLOWED_MASKED_HOST expression (OPERATOR_TRY over non-native scalar fn) MUST NOT match!
+        sel_in.execution_tier = ExecutionTier::Tier1Base;
+        PhysicalPlanSelectionReport sel_rep_t1;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg, sel_in, sel_rep_t1) && sel_rep_t1.ok &&
+                       !agg->phys_plan.subtree_multi_agg_matched &&
+                       agg->phys_plan.agg_strategy == AggStrategy::HashGroupedGlobal &&
+                       agg->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                       agg->phys_plan.agg_dispatch == AggDispatchKind::StandardAgg &&
+                       agg->phys_plan.selected_variant == "agg.a4_global_hash",
+                   "Tier1Base selects general HashGroupedGlobal / StandardAgg plan");
+
+        // P1-6: ALLOWED_MASKED_HOST expression (OPERATOR_TRY over non-native scalar fn) never matches.
         {
             shared_ptr<ExecNode> agg_masked = make_shared_ptr<ExecNode>();
             agg_masked->kind = ExecNodeKind::AGGREGATE;
@@ -1142,8 +1145,9 @@ void TestPhysicalPassManagerAndFourRules() {
             ctx_m.verify_plan_invariants = true;
             pm.Run(*agg_masked, ctx_m);
             CHECK_TRUE(!agg_masked->phys_plan.subtree_multi_agg_matched &&
-                           !ContainsRule(ctx_m.fired_rules, "SubtreeMultiAggRecognize"),
-                       "P1-6: ALLOWED_MASKED_HOST (OPERATOR_TRY) rejected by SubtreeMultiAggRecognize");
+                           agg_masked->phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                           ctx_m.fired_rules.empty(),
+                       "P1-6: ALLOWED_MASKED_HOST (OPERATOR_TRY) does not set SubtreeMultiAgg");
         }
     }
 }
@@ -2144,37 +2148,33 @@ void TestReviewRegressionsP1AndP2() {
                    "aqe_fb run2 escalates A5 with unified cost & distribution_policy");
         RuntimeStatsCache::Instance().Clear();
     }
-    // S-4F1b-2 + Wave 2: Shape-first StarJoinAgg unified latency-cost gate & two-layer taxonomy
+    // S-4F1b-2 + Wave 2: Retired StarJoinAgg/ZeroMatStar always stays materialized with valid unified cost & taxonomy
     {
         vector<LogicalType> f_types(2u, LogicalType::BIGINT), d_str_types;
         d_str_types.push_back(LogicalType::BIGINT); d_str_types.push_back(LogicalType::VARCHAR);
-        auto check_star = [&](const vector<LogicalType> &d_types, size_t grp_idx, bool exact_dim_rows, bool expect_zm, const char *lbl) {
+        auto check_star = [&](const vector<LogicalType> &d_types, size_t grp_idx, bool exact_dim_rows, const char *lbl) {
             shared_ptr<ExecNode> fact = MakeSyntheticScan(640, 2000000ULL, f_types), dim = MakeSyntheticScan(641, 365ULL, d_types);
             if (exact_dim_rows) { dim->est_stats.populated = true; dim->est_stats.row_count_trust = DataFeatureTrust::StorageMetadataExact; dim->est_stats.exact_row_upper_bound = 365ULL; }
             shared_ptr<ExecNode> j = MakeSyntheticEquiJoin(JoinType::INNER, fact, dim);
             shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(642, 643, j, grp_idx, 1u, 100ULL);
             PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; PhysicalPlanSelectionReport rep;
             CHECK_TRUE(PhysicalPlanSelector::Select(*agg, in, rep) && rep.ok, std::string(lbl) + " ok");
-            CHECK_TRUE(agg->opt_prefer_zeromat_star == expect_zm &&
-                           (j->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) == expect_zm &&
-                           (agg->phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg) == expect_zm, lbl);
-            if (expect_zm) {
-                CHECK_TRUE(agg->phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg &&
-                               agg->phys_plan.aot_gate_class == AotGateClass::DataFeatureDependent &&
-                               j->phys_plan.join_dispatch == JoinDispatchKind::ZeroMatStar &&
-                               j->phys_plan.aot_gate_class == AotGateClass::DataFeatureDependent,
-                           std::string(lbl) + " P1-1 StarJoinAgg/ZeroMatStar DataFeatureDependent");
-            }
+            CHECK_TRUE(!agg->opt_prefer_zeromat_star &&
+                           j->phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar &&
+                           j->phys_plan.join_dispatch != JoinDispatchKind::ZeroMatStar &&
+                           agg->phys_plan.agg_dispatch != AggDispatchKind::StarJoinAgg &&
+                           agg->phys_plan.fusion_kind != FusionBoundaryPlanKind::JoinProbeExprAgg,
+                       std::string(lbl) + " retired ZeroMat/StarJoinAgg never selected");
             CHECK_TRUE(agg->phys_plan.unified_cost_selected_ms > 0.0 &&
                            agg->phys_plan.unified_cost_selected_ms < agg->phys_plan.unified_cost_alt_ms &&
                            !agg->phys_plan.shape_encoding_policy.empty() &&
-                           agg->phys_plan.distribution_policy == (expect_zm ? "zeromat_dim_bounded" : "zeromat_rejected_high_ndv"),
+                           !agg->phys_plan.distribution_policy.empty(),
                        std::string(lbl) + " Wave2 unified cost & taxonomy");
         };
-        check_star(f_types, 1u, true, false, "S-4F1b: fact-table GROUP BY fails closed");
-        check_star(f_types, 3u, false, false, "ZT-01: unverified dim-key GROUP BY refuses ZeroMat");
-        check_star(f_types, 3u, true, true, "S-4F1b: StorageMetadataExact bounded fixed dim-key allows ZeroMat");
-        check_star(d_str_types, 3u, true, false, "S-4F1b: VARCHAR dim-key GROUP BY fails closed");
+        check_star(f_types, 1u, true, "S-4F1b: fact-table GROUP BY stays materialized");
+        check_star(f_types, 3u, false, "ZT-01: unverified dim-key GROUP BY stays materialized");
+        check_star(f_types, 3u, true, "S-4F1b: bounded fixed dim-key stays materialized (ZeroMat retired)");
+        check_star(d_str_types, 3u, true, "S-4F1b: VARCHAR dim-key GROUP BY stays materialized");
     }
     // S-4F1b-3 + Wave 2: DIRECT_STORAGE_SCAN SIP unified latency-cost comparison & conservative gating
     {
@@ -2212,7 +2212,6 @@ void TestReviewRegressionsP1AndP2() {
 void TestZt01ConservativeAotGateAndAttribution() {
     const GpuHardwareCostProfile hw8 = MakeTestDiscreteGpuHw(8ULL);
     PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; in.execution_tier = ExecutionTier::Tier2Spec;
-    in.disabled_rules.push_back("SubtreeMultiAggRecognize");
     auto mk_flt = [](const shared_ptr<ExecNode> &ch, size_t ci, ExpressionType cmp, int64_t v) {
         auto f = make_shared_ptr<ExecNode>(); f->kind = ExecNodeKind::FILTER; f->children.push_back(ch);
         f->output_bindings = ch->output_bindings; f->output_types = ch->output_types;
@@ -2390,7 +2389,7 @@ void TestZt01ConservativeAotGateAndAttribution() {
                        !pj_tc->est_stats.col_stats[0].is_dict_encoded_hint && pj_tc->est_stats.col_stats[0].can_have_null &&
                        pj_tc->est_stats.col_stats[0].exact_ndv_upper_bound == 17ULL,
                    "ZT-01 P1-4: ORDER_BY & PROJECTION try_cast clear RLE/dict & +1 NDV bound");
-        // P1-5: Plain DuckDB SEQ_SCAN COUNT(*) != TzdbMetadataCountStar; peeled-filter StarJoin stamps dispatch.
+        // P1-5: Plain DuckDB SEQ_SCAN COUNT(*) != TzdbMetadataCountStar; peeled-filter StarJoin stays materialized (ZeroMat retired).
         auto s_cnt = MakeSyntheticScan(754, 100000ULL, b2), a_cnt = make_shared_ptr<ExecNode>();
         a_cnt->kind = ExecNodeKind::AGGREGATE; a_cnt->children.push_back(s_cnt); a_cnt->aggregate_index = 755;
         a_cnt->output_bindings.push_back(ColumnBinding(755, 0)); a_cnt->output_types.push_back(LogicalType::BIGINT);
@@ -2405,12 +2404,15 @@ void TestZt01ConservativeAotGateAndAttribution() {
         auto jp = MakeSyntheticEquiJoin(JoinType::INNER, fp, dp), fltp = mk_flt(jp, 1u, ExpressionType::COMPARE_GREATERTHAN, 0);
         auto ap = MakeSyntheticGroupedAgg(758, 759, fltp, 3u, 1u, 100ULL);
         PhysicalPlanSelectionReport rp;
-        CHECK_TRUE(PhysicalPlanSelector::Select(*ap, in, rp) && rp.ok && ap->opt_prefer_zeromat_star &&
-                       ap->phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg &&
-                       ap->phys_plan.aot_gate_class == AotGateClass::DataFeatureDependent &&
-                       jp->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar &&
-                       jp->phys_plan.join_dispatch == JoinDispatchKind::ZeroMatStar,
-                   "ZT-01 P1-5: peeled-filter StarJoin stamps StarJoinAgg & ZeroMatStar");
+        CHECK_TRUE(PhysicalPlanSelector::Select(*ap, in, rp) && rp.ok && !ap->opt_prefer_zeromat_star &&
+                       ap->phys_plan.agg_dispatch != AggDispatchKind::StarJoinAgg &&
+                       ap->phys_plan.fusion_kind != FusionBoundaryPlanKind::JoinProbeExprAgg &&
+                       jp->phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar &&
+                       jp->phys_plan.join_dispatch != JoinDispatchKind::ZeroMatStar &&
+                       !ap->phys_plan.shape_encoding_policy.empty() &&
+                       !ap->phys_plan.distribution_policy.empty() &&
+                       ap->phys_plan.unified_cost_selected_ms > 0.0,
+                   "ZT-01 P1-5: peeled-filter StarJoin stays materialized (ZeroMat retired)");
         // P2-2: JoinType::SINGLE sets can_have_null & +1 exact_ndv_upper_bound on RHS.
         auto sl = MakeSyntheticScan(760, 1000ULL, b2), sr = MakeSyntheticScan(761, 1000ULL, vv, &cs_iso);
         auto js = MakeSyntheticEquiJoin(JoinType::SINGLE, sl, sr);
@@ -2476,7 +2478,7 @@ void TestZt09DispatchEnumsAndConservativeGateInvariants() {
 
 int main() {
     TestColumnStatsProviderAndCostHelpers(); TestPropagatePlanStatsAllOperators();
-    TestRuntimeStatsCacheAndAqeOverride(); TestPhysicalPassManagerAndFourRules();
+    TestRuntimeStatsCacheAndAqeOverride(); TestPhysicalPassManagerAndThreeRules();
     TestVerifyPhysicalPlanInvariants(); TestTier1BaseVsTier2SpecSeparation();
     TestPlannerSelectedAotAndFailClosedForcedVariant(); TestPlanningLatencyAndVramPrecheckAndMorselSizing();
     TestAqePolicyOptimizerPipelineAndWhiteBoxJson(); TestReviewRegressionsP1AndP2();

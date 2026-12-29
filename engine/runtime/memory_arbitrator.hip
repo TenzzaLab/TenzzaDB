@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Budget-source metadata reporting in GetStats is licensed under LicenseRef-MITNAR-1.0.
 // Per-device unified MemoryArbitrator implementation & C ABI exports (7 symbols).
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "runtime/memory_arbitrator.hpp"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +28,13 @@ constexpr uint64_t kPoolArenaAlignBytes = workspace::alignment;
 constexpr uint64_t kPoolMinBlockBytes = 4096ULL;
 constexpr uint64_t kPoolHeadroomCheckMinBytes = 32ULL << 20;
 constexpr uint64_t kLargeIdleSlabCheckBytes = 64ULL << 20;
+
+// Internal non-ABI budget-source metadata carried in TenzzaMemoryArbitratorStats::_pad[0].
+// Zero means legacy engine / Metal / unknown source -> caller conservatively forbids borrowing.
+constexpr uint8_t kArbBudgetMetaKnownFlag = 0x01u;
+constexpr uint8_t kArbBudgetMetaApiOverrideFlag = 0x02u;
+constexpr uint8_t kArbBudgetMetaEnvVramOnlyFlag = 0x04u;
+constexpr uint8_t kArbBudgetMetaEnvBaseBorrowPermittedFlag = 0x08u;
 
 uint64_t ParseEnvU64OrZero(const char *name) {
     const char *raw = std::getenv(name);
@@ -156,15 +165,24 @@ MemoryArbitrator::MemoryArbitrator(int32_t device_id,
     : device_id_(device_id), profile_(profile), spill_manager_(spill_manager) {
     deferred_frees_.reserve(kMaxDeferredFrees);
     deferred_event_pool_.reserve(kMaxDeferredFrees);
-    size_t free_b = 0u, total_b = 0u;
-    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= free_b) {
-        const uint64_t used_now = static_cast<uint64_t>(total_b - free_b);
-        const uint64_t store_now = QueryStoreLiveBytesForDevice(device_id_);
-        const uint64_t scratch_now = QueryScratchLiveBytesForDevice(device_id_);
-        const uint64_t own_now = store_now + scratch_now;
-        baseline_external_vram_bytes_ = (used_now > own_now) ? (used_now - own_now) : 0ULL;
-    } else {
-        (void)hipGetLastError();
+    {
+        ScopedDeviceGuard dev_guard(device_id_);
+        size_t free_b = 0u, total_b = 0u;
+        if (dev_guard.ok && hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= free_b) {
+            const uint64_t used_now = static_cast<uint64_t>(total_b - free_b);
+            const uint64_t store_now = QueryStoreLiveBytesForDevice(device_id_);
+            const uint64_t scratch_now = QueryScratchLiveBytesForDevice(device_id_);
+            const uint64_t own_now = store_now + scratch_now;
+            baseline_external_vram_bytes_ = (used_now > own_now) ? (used_now - own_now) : 0ULL;
+            cached_external_vram_bytes_.store(baseline_external_vram_bytes_,
+                                              std::memory_order_relaxed);
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+            cached_external_vram_ms_.store(now_ms ? now_ms : 1LL, std::memory_order_release);
+        } else {
+            (void)hipGetLastError();
+        }
     }
 }
 
@@ -197,14 +215,62 @@ uint64_t MemoryArbitrator::EffectiveBudgetBytes() const noexcept {
     return (total / 100ULL) * 78ULL + ((total % 100ULL) * 78ULL) / 100ULL;
 }
 
+uint64_t MemoryArbitrator::SampleExternalVramOutsideLock(uint64_t store_live,
+                                                         uint64_t scratch_live) const {
+    constexpr int64_t kExternalSampleTtlMs = 500LL;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    const int64_t last_ms = cached_external_vram_ms_.load(std::memory_order_acquire);
+    if (last_ms != 0LL && now_ms >= last_ms && (now_ms - last_ms) < kExternalSampleTtlMs) {
+        return cached_external_vram_bytes_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t arb_tracked = 0ULL;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        arb_tracked =
+            (total_slab_bytes_ <= std::numeric_limits<uint64_t>::max() - standalone_live_bytes_)
+                ? (total_slab_bytes_ + standalone_live_bytes_)
+                : std::numeric_limits<uint64_t>::max();
+    }
+    auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (a <= std::numeric_limits<uint64_t>::max() - b)
+                   ? (a + b)
+                   : std::numeric_limits<uint64_t>::max();
+    };
+    const uint64_t tracked = sat_add(sat_add(store_live, scratch_live), arb_tracked);
+
+    // Strictly outside mu_ and Store().mu (lock-order safe).
+    uint64_t sampled = cached_external_vram_bytes_.load(std::memory_order_relaxed);
+    ScopedDeviceGuard dev_guard(device_id_);
+    if (dev_guard.ok) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= free_b) {
+            const uint64_t used_b = static_cast<uint64_t>(total_b - free_b);
+            sampled = (used_b > tracked) ? (used_b - tracked) : 0ULL;
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    cached_external_vram_bytes_.store(sampled, std::memory_order_relaxed);
+    cached_external_vram_ms_.store(now_ms ? now_ms : 1LL, std::memory_order_release);
+    return sampled;
+}
+
 workspace::DynamicPoolLimits MemoryArbitrator::ComputeLimitsOutsideLock(
     const RuntimeEnvConfig &env) const {
     const uint64_t store_live = QueryStoreLiveBytesForDevice(device_id_);
     const uint64_t scratch_live = QueryScratchLiveBytesForDevice(device_id_);
     const uint64_t explicit_b = ExplicitBudgetBytes();
+    uint64_t external_vram = 0ULL;
+    if (env.pool_max_override_bytes == 0ULL && explicit_b == 0ULL &&
+        env.vram_limit_bytes == 0ULL && profile_.total_vram_bytes > 0ULL) {
+        external_vram = SampleExternalVramOutsideLock(store_live, scratch_live);
+    }
     return workspace::ComputeDynamicPoolLimits(
         profile_.total_vram_bytes, explicit_b, store_live, scratch_live,
-        env.pool_max_override_bytes, env.vram_limit_bytes);
+        env.pool_max_override_bytes, env.vram_limit_bytes, external_vram);
 }
 
 uint64_t MemoryArbitrator::ColdUploadHeadroomBytes() const noexcept {
@@ -872,10 +938,15 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
 
         const uint64_t raw_phys_used =
             (mem_ok && total_b >= free_b) ? static_cast<uint64_t>(total_b - free_b) : 0ULL;
+        const bool dynamic_ext_active =
+            (env.pool_max_override_bytes == 0ULL && explicit_b == 0ULL &&
+             env.vram_limit_bytes == 0ULL && profile_.total_vram_bytes > 0ULL);
+        const uint64_t ext_vram_for_phys =
+            dynamic_ext_active
+                ? cached_external_vram_bytes_.load(std::memory_order_relaxed)
+                : baseline_external_vram_bytes_;
         const uint64_t phys_used =
-            (raw_phys_used > baseline_external_vram_bytes_)
-                ? (raw_phys_used - baseline_external_vram_bytes_)
-                : 0ULL;
+            (raw_phys_used > ext_vram_for_phys) ? (raw_phys_used - ext_vram_for_phys) : 0ULL;
         const bool over_soft_ceiling =
             (projected_tracked > lim.soft_vram_ceiling) ||
             (mem_ok && phys_used + alloc_bytes > lim.phys_vram_ceiling) ||
@@ -900,9 +971,12 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
 
             uint64_t tier1_freed = TrimIdleByBytes(excess);
             if (device_id_ == 0) {
+                const uint64_t eff_budget = EffectiveBudgetBytes();
+                const bool aggressive_scratch =
+                    (scratch_live > eff_budget / 4ULL) || (projected_tracked > eff_budget);
+                tier1_freed += tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(
+                    device_id_, aggressive_scratch);
                 tenzza::storage::internal::DrainIdleScratchPools();
-                tier1_freed +=
-                    tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/false);
             }
             if (tier1_freed > 0ULL) {
                 reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -994,8 +1068,9 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
         // OOM Recovery Tier 1: drain all idle slabs, scratch slots, fast_pool, codec workspaces.
         uint64_t t1 = TrimIdleByBytes(std::numeric_limits<uint64_t>::max());
         if (device_id_ == 0) {
+            t1 += tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(
+                device_id_, /*aggressive=*/true);
             tenzza::storage::internal::DrainIdleScratchPools();
-            t1 += tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/true);
             if (use_pool) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (void *reclaimed = ArenaAllocLocked(query_id, pool_class, bytes, need_bytes)) {
@@ -1264,7 +1339,8 @@ int32_t MemoryArbitrator::Reclaim(uint64_t target_free_bytes, uint64_t *freed_by
 
         tenzza::storage::internal::DrainIdleScratchPools();
         const uint64_t scratch_freed =
-            tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/true);
+            tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(
+                device_id_, /*aggressive=*/true);
 
         uint64_t extra_freed = scratch_freed;
         if (had_before) {
@@ -1336,8 +1412,32 @@ void MemoryArbitrator::GetStats(TenzzaMemoryArbitratorStats *out) const {
         store_arb = store_arb_live_bytes_;
     }
 
+    const uint64_t api_budget = explicit_budget_bytes_.load(std::memory_order_acquire);
+    const uint64_t env_vram_budget = MiBToBytesClamped(ParseEnvU64OrZero("TENZZA_VRAM_BUDGET_MB"));
+    const bool env_store_budget_present = (std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES") != nullptr);
+    uint64_t eff_explicit = (api_budget > 0ULL) ? api_budget : env_vram_budget;
+    if (eff_explicit > 0ULL && profile_.total_vram_bytes > 0ULL) {
+        eff_explicit = std::min<uint64_t>(eff_explicit, profile_.total_vram_bytes);
+    }
+    uint64_t eff_budget = eff_explicit;
+    if (eff_budget == 0ULL) {
+        const uint64_t total = profile_.total_vram_bytes;
+        eff_budget = (total == 0ULL)
+                         ? (8192ULL << 20)
+                         : ((total / 100ULL) * 78ULL + ((total % 100ULL) * 78ULL) / 100ULL);
+    }
+    uint8_t budget_meta = kArbBudgetMetaKnownFlag;
+    if (api_budget > 0ULL) {
+        budget_meta |= kArbBudgetMetaApiOverrideFlag;
+    } else if (env_vram_budget > 0ULL) {
+        budget_meta |= kArbBudgetMetaEnvVramOnlyFlag;
+        if (device_id_ == 0 && !env_store_budget_present) {
+            budget_meta |= kArbBudgetMetaEnvBaseBorrowPermittedFlag;
+        }
+    }
+
     out->total_vram_bytes = profile_.total_vram_bytes;
-    out->effective_budget_bytes = EffectiveBudgetBytes();
+    out->effective_budget_bytes = eff_budget;
     out->store_live_bytes = store_live_base + store_arb;
     out->store_pinned_bytes = store_pinned;
     out->query_live_bytes = q_live;
@@ -1354,6 +1454,7 @@ void MemoryArbitrator::GetStats(TenzzaMemoryArbitratorStats *out) const {
     out->reclaim_tier2_count = reclaim_tier2_count_.load(std::memory_order_relaxed);
     out->reclaim_tier3_spill_count = reclaim_tier3_spill_count_.load(std::memory_order_relaxed);
     out->unified_memory = profile_.unified_memory;
+    out->_pad[0] = budget_meta;
 }
 
 void GetGlobalDeviceVramStats(uint64_t *live_bytes_out, uint64_t *peak_bytes_out) {

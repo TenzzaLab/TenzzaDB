@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fused bounded Top-N over Aggregate with singleton tie-break plateau resolution and
+// Fused bounded Top-N over Aggregate (`agg.a7_bloom_topk`) and
 // HAVING residual lazy-bitmask SortV2 Top-N late-materialization.
 // Strict -std=c++11; ZERO SC-07 tier-flag tokens; ZERO SC-08 raw function.name lowering.
 
 #include "executor/ops_internal.hpp"
 #include "executor/dag_cte_cache.hpp"
-#include "executor/ops_pruner_helpers.hpp"
 #include "executor/operators/agg_sink.hpp"
-#include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -17,12 +16,8 @@
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
-#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
-#include "duckdb/common/types/column/column_data_collection.hpp"
-#include "duckdb/common/types/data_chunk.hpp"
-#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 
@@ -70,208 +65,27 @@ inline DeviceColumn EvalFilterPredBoolOnGpu(ExecRuntimeState &state, const Devic
     return pred;
 }
 
-struct GroupKeyTupleHash {
-    size_t operator()(const std::vector<Value> &tuple) const {
-        uint64_t h = 0x517CC1B727220A95ULL;
-        for (size_t i = 0u; i < tuple.size(); ++i) h ^= ast_analysis::HashGroupKeyValue(tuple[i]) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        return static_cast<size_t>(h);
-    }
-};
-struct GroupKeyTupleEqual {
-    bool operator()(const std::vector<Value> &a, const std::vector<Value> &b) const {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0u; i < a.size(); ++i) if (!ast_analysis::ValuesOrderEqual(a[i], b[i])) return false;
-        return true;
-    }
-};
-
-bool BindSingletonSecSortColumn(const DeviceTable &work_table, const std::vector<PreparedAggItem> &items,
-                                   const ast_analysis::SingletonSecOrderTarget &tgt, DeviceColumn &col_out, bool &needs_f64_cast_out) {
-    needs_f64_cast_out = false;
-    if (tgt.is_group_key) { if (tgt.index >= work_table.columns.size()) return false; col_out = ShareColumn(work_table.columns[tgt.index]); return true; }
-    if (tgt.index >= items.size()) return false;
-    const PreparedAggItem &it = items[tgt.index];
-    if (!it.has_value_col || it.value_col_idx >= work_table.columns.size()) return false;
-    const DeviceColumn &vcol = work_table.columns[it.value_col_idx];
-    if (it.agg_op == TENZZA_AGG_OP_MIN || it.agg_op == TENZZA_AGG_OP_MAX) { if (vcol.logical_type != it.return_type) return false; }
-    else if (it.agg_op == TENZZA_AGG_OP_SUM_I128) {
-        const LogicalType &vt = vcol.logical_type, &rt = it.return_type;
-        if (!(vt.IsIntegral() && rt.IsIntegral()) && !(vt.id() == LogicalTypeId::DECIMAL && rt.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(vt) == DecimalType::GetScale(rt))) return false;
-    } else if (it.agg_op == TENZZA_AGG_OP_SUM_F64) { if (vcol.dtype != TENZZA_DTYPE_F64 && !(vcol.dtype == TENZZA_DTYPE_F32 && it.return_type.id() == LogicalTypeId::DOUBLE)) return false; }
-    else if (it.agg_op == TENZZA_AGG_OP_AVG) {
-        if (it.return_type.id() != LogicalTypeId::DOUBLE) return false;
-        const LogicalTypeId vid = vcol.logical_type.id();
-        needs_f64_cast_out = !(vid == LogicalTypeId::TINYINT || vid == LogicalTypeId::SMALLINT || vid == LogicalTypeId::INTEGER ||
-                               vid == LogicalTypeId::UTINYINT || vid == LogicalTypeId::USMALLINT || vid == LogicalTypeId::UINTEGER ||
-                               vid == LogicalTypeId::FLOAT || vid == LogicalTypeId::DOUBLE);
-    } else return false;
-    col_out = ShareColumn(vcol); return true;
-}
-
-Value EvalSingleRowAggValue(const PreparedAggItem &item, const Value &input_val, const LogicalType &target_type) {
-    if (item.agg_op == TENZZA_AGG_OP_COUNT_STAR) { Value one = Value::BIGINT(1LL); return (target_type == LogicalType::BIGINT) ? one : one.DefaultCastAs(target_type); }
-    if (item.agg_op == TENZZA_AGG_OP_COUNT || item.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) { Value cnt = Value::BIGINT(input_val.IsNull() ? 0LL : 1LL); return (target_type == LogicalType::BIGINT) ? cnt : cnt.DefaultCastAs(target_type); }
-    if (input_val.IsNull()) return Value(target_type);
-    return (input_val.type() == target_type) ? input_val : input_val.DefaultCastAs(target_type);
-}
-
-bool ResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn_node, const std::vector<const ExecNode *> &proj_chain,
-                                   const ExecNode &agg_node, uint32_t order_agg_idx, uint64_t need_top,
-                                   const std::vector<ast_analysis::SingletonSecOrderTarget> &sec_targets,
-                                   const DeviceTable &agg_out, CapturedAggWorkTable &captured_work, DeviceTable &out_table) {
-    const uint64_t kMaxSingletonTopM = 4096ULL;
-    const size_t num_keys = agg_node.groups.size(), num_aggs = agg_node.expressions.size();
-    if (!captured_work.valid || need_top == 0ULL || need_top > kMaxSingletonTopM || agg_out.row_count == 0ULL ||
-        agg_out.columns.size() != num_keys + num_aggs || captured_work.items.size() != num_aggs ||
-        captured_work.work_table.columns.size() < num_keys || captured_work.work_table.row_count == 0ULL) return false;
-    const DeviceTable &work_table = captured_work.work_table;
-    for (size_t k = 0u; k < num_keys; ++k)
-        if (work_table.columns[k].logical_type != agg_out.columns[k].logical_type || work_table.columns[k].IsIndexedStoreRef() ||
-            work_table.columns[k].IsNativeNested() || work_table.columns[k].IsTransientDict()) return false;
-
-    const DeviceColumn &pri_col = agg_out.columns[num_keys + order_agg_idx];
-    const uint64_t batch_cap = static_cast<uint64_t>(STANDARD_VECTOR_SIZE);
-    uint64_t ge2 = 0ULL, sum_ge2_rows = 0ULL; int64_t prev_cnt = std::numeric_limits<int64_t>::max();
-    Vector cnt_vec(pri_col.logical_type);
-    for (uint64_t off = 0ULL; off < agg_out.row_count; off += batch_cap) {
-        const uint64_t batch = std::min<uint64_t>(batch_cap, agg_out.row_count - off);
-        DownloadColumnToVector(pri_col, off, batch, state.device_id, cnt_vec);
-        for (uint64_t i = 0ULL; i < batch; ++i) {
-            const Value v = cnt_vec.GetValue(static_cast<idx_t>(i)); if (v.IsNull()) return false;
-            const int64_t c = v.GetValue<int64_t>(); if (c < 1LL || c > prev_cnt) return false;
-            prev_cnt = c;
-            if (c >= 2LL) {
-                ++ge2; const uint64_t cu = static_cast<uint64_t>(c);
-                if (cu > kMaxSingletonTopM || sum_ge2_rows > kMaxSingletonTopM - cu) return false;
-                sum_ge2_rows += cu;
-            }
-        }
-    }
-    if (ge2 >= need_top) return false;
-    const uint64_t need_singletons = need_top - ge2;
-    if (need_singletons > kMaxSingletonTopM || sum_ge2_rows > kMaxSingletonTopM - need_singletons) return false;
-    const uint64_t top_m = need_singletons + sum_ge2_rows;
-
-    std::vector<DeviceColumn> raw_sec_cols; std::vector<uint8_t> sec_needs_f64; std::vector<uint32_t> sec_order_flags;
-    for (size_t i = 0u; i < sec_targets.size(); ++i) {
-        if (sec_targets[i].is_constant_one) continue;
-        DeviceColumn scol; bool need_f64 = false;
-        if (!BindSingletonSecSortColumn(work_table, captured_work.items, sec_targets[i], scol, need_f64)) return false;
-        ExecOrderSpec dummy_ord; dummy_ord.type = sec_targets[i].order_type; dummy_ord.null_order = sec_targets[i].null_order;
-        raw_sec_cols.push_back(std::move(scol)); sec_needs_f64.push_back(need_f64 ? 1u : 0u); sec_order_flags.push_back(BuildSortOrderFlags(dummy_ord));
-    }
-
-    vector<LogicalType> agg_out_types; agg_out_types.reserve(agg_out.columns.size());
-    for (size_t c = 0u; c < agg_out.columns.size(); ++c) agg_out_types.push_back(agg_out.columns[c].logical_type);
-    ColumnDataCollection combined_coll(state.exec_ctx.client, agg_out_types); ColumnDataAppendState combined_append; combined_coll.InitializeAppend(combined_append);
-    auto read_key_tuple = [&](const DataChunk &ch, idx_t r) {
-        std::vector<Value> gk; gk.reserve(num_keys); for (size_t k = 0u; k < num_keys; ++k) gk.push_back(ch.GetValue(static_cast<idx_t>(k), r)); return gk;
-    };
-
-    std::unordered_set<std::vector<Value>, GroupKeyTupleHash, GroupKeyTupleEqual> ge2_keys;
-    if (ge2 > 0ULL) {
-        ge2_keys.reserve(static_cast<size_t>(ge2) * 2u + 8u); DataChunk ge2_chunk; ge2_chunk.Initialize(Allocator::Get(state.exec_ctx.client), agg_out_types);
-        for (uint64_t off = 0ULL; off < ge2; off += batch_cap) {
-            const uint64_t batch = std::min<uint64_t>(batch_cap, ge2 - off); ge2_chunk.Reset();
-            for (size_t c = 0u; c < agg_out.columns.size(); ++c) DownloadColumnToVector(agg_out.columns[c], off, batch, state.device_id, ge2_chunk.data[c]);
-            ge2_chunk.SetCardinality(static_cast<idx_t>(batch));
-            for (idx_t r = 0; r < static_cast<idx_t>(batch); ++r) ge2_keys.insert(read_key_tuple(ge2_chunk, r));
-            combined_coll.Append(combined_append, ge2_chunk);
-        }
-        if (ge2_keys.size() != static_cast<size_t>(ge2)) return false;
-    }
-
-    DeviceBuffer d_win_base_rids, d_surv_ids; uint64_t win_count = 0ULL, total_surviving = work_table.row_count; bool filtered_subset = false;
-    if (work_table.has_filter_bitmask) {
-        d_surv_ids.Allocate(work_table.row_count * sizeof(uint32_t), state.device_id);
-        CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, work_table.filter_bitmask.As<uint64_t>(), work_table.row_count, d_surv_ids.As<uint32_t>(), &total_surviving, state.device_id),
-                        "ResolveSingletonTiePlateau:select_nonzero");
-        state.RecordKernelLaunch(1ULL); if (total_surviving == 0ULL) return false;
-        filtered_subset = (total_surviving < work_table.row_count);
-    }
-
-    if (raw_sec_cols.empty()) {
-        win_count = std::min<uint64_t>(top_m, total_surviving);
-        d_win_base_rids = filtered_subset ? std::move(d_surv_ids) : MakeArangeI32OnGpu(0LL, win_count, state.device_id);
-    } else {
-        bool any_sec_vref = false;
-        for (size_t i = 0u; i < raw_sec_cols.size(); ++i) if (raw_sec_cols[i].dtype == TENZZA_DTYPE_VARCHAR && raw_sec_cols[i].IsStoreRef()) { any_sec_vref = true; break; }
-        const bool use_masked_sort = filtered_subset && any_sec_vref && total_surviving > 10000000ULL && raw_sec_cols.size() < TENZZA_SORT_MAX_KEYS;
-
-        DeviceTable key_table; key_table.device_id = state.device_id;
-        key_table.row_count = (filtered_subset && !use_masked_sort) ? total_surviving : work_table.row_count;
-        std::vector<TenzzaSortKeySpec> key_specs;
-        if (use_masked_sort) {
-            DeviceColumn mh = AllocateDeviceColumn(LogicalType::UTINYINT, TENZZA_DTYPE_U8, work_table.row_count, 0ULL, false, state.device_id);
-            mh.valid_bits = work_table.filter_bitmask.Share(); mh.has_nulls = true;
-            fused_stage_op::ExprProgBuilder fb(1u, TENZZA_DTYPE_U8);
-            fb.Col(0u, 0u, TENZZA_DTYPE_U8); fb.Emit(TENZZA_EOP_IS_NOT_NULL, 1u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
-            fb.ConstI64(2u, TENZZA_DTYPE_U8, 1LL); fb.ConstI64(3u, TENZZA_DTYPE_U8, 0LL); fb.Emit(TENZZA_EOP_CASE_WHEN, 4u, 1u, 2u, 3u, TENZZA_DTYPE_U8);
-            std::vector<const DeviceColumn *> fin(1u, &mh); key_table.columns.push_back(RunCompiledProgramOnGpu(state, fb.prog, fin, LogicalType::UTINYINT));
-            TenzzaSortKeySpec ks0{}; ks0.order_flags = TENZZA_ORDER_DESC | TENZZA_ORDER_NULLS_LAST; key_specs.push_back(ks0);
-        }
-        for (size_t i = 0u; i < raw_sec_cols.size(); ++i) {
-            DeviceColumn kcol = (filtered_subset && !use_masked_sort) ? GatherColumn(raw_sec_cols[i], d_surv_ids.As<int32_t>(), total_surviving, false, state.device_id) : std::move(raw_sec_cols[i]);
-            if (sec_needs_f64[i] != 0u) kcol = CastColumnOnGpu(state, kcol, LogicalType::DOUBLE);
-            TenzzaSortKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(key_table.columns.size()); ks.order_flags = sec_order_flags[i];
-            key_table.columns.push_back(std::move(kcol)); key_specs.push_back(ks);
-        }
-
-        const uint64_t sort_limit = std::min<uint64_t>(top_m, total_surviving);
-        std::vector<TenzzaColumnView> key_views; const TenzzaTableDesc key_desc = BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
-        const TenzzaSortPlanDesc plan = BuildTopNSortPlanDesc(key_specs, sort_limit);
-        DeviceBuffer d_topn_pos(sort_limit * sizeof(uint32_t), state.device_id);
-        DispatchSortMultiKey(key_desc, plan, d_topn_pos.As<uint32_t>(), &win_count, state.device_id);
-        state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn"); state.RecordKernelLaunch(1ULL);
-        if (win_count == 0ULL) return false;
-        if (filtered_subset && !use_masked_sort) {
-            d_win_base_rids.Allocate(win_count * sizeof(uint32_t), state.device_id);
-            TenzzaColumnView sv{}, mv{}; sv.d_data = d_surv_ids.Data(); sv.row_count = total_surviving; sv.dtype = TENZZA_DTYPE_U32;
-            mv.d_data = d_win_base_rids.Data(); mv.row_count = win_count; mv.dtype = TENZZA_DTYPE_U32;
-            CheckPrimStatus(GetPrimitivesApi().gather(&sv, d_topn_pos.As<int32_t>(), win_count, 0u, &mv, state.device_id), "ResolveSingletonTiePlateau:map_rids");
-            state.RecordKernelLaunch(1ULL);
-        } else d_win_base_rids = std::move(d_topn_pos);
-    }
-    if (win_count == 0ULL) return false;
-
-    DeviceTable win_tbl; win_tbl.row_count = win_count; win_tbl.device_id = state.device_id; vector<LogicalType> work_types;
-    for (size_t c = 0u; c < work_table.columns.size(); ++c) {
-        win_tbl.columns.push_back(GatherColumn(work_table.columns[c], d_win_base_rids.As<int32_t>(), win_count, false, state.device_id));
-        work_types.push_back(work_table.columns[c].logical_type);
-    }
-    ColumnDataCollection win_coll(state.exec_ctx.client, work_types); DownloadTableToCollection(state.exec_ctx.client, win_tbl, state.device_id, win_coll);
-
-    std::unordered_set<std::vector<Value>, GroupKeyTupleHash, GroupKeyTupleEqual> seen_singletons;
-    seen_singletons.reserve(static_cast<size_t>(need_singletons) * 2u + 8u);
-    DataChunk out_chunk, scan_chunk; out_chunk.Initialize(Allocator::Get(state.exec_ctx.client), agg_out_types);
-    ColumnDataScanState scan_state; win_coll.InitializeScan(scan_state); win_coll.InitializeScanChunk(scan_chunk);
-    idx_t out_row = 0; uint64_t picked = 0ULL;
-    while (picked < need_singletons && win_coll.Scan(scan_state, scan_chunk)) {
-        for (idx_t r = 0; r < scan_chunk.size() && picked < need_singletons; ++r) {
-            std::vector<Value> row_key = read_key_tuple(scan_chunk, r);
-            if (!ge2_keys.empty() && ge2_keys.count(row_key)) continue;
-            if (seen_singletons.count(row_key)) return false;
-            for (size_t k = 0u; k < num_keys; ++k) out_chunk.SetValue(static_cast<idx_t>(k), out_row, row_key[k]);
-            seen_singletons.insert(std::move(row_key));
-            for (size_t a = 0u; a < num_aggs; ++a) {
-                const PreparedAggItem &it = captured_work.items[a];
-                Value raw_in = it.has_value_col ? scan_chunk.GetValue(static_cast<idx_t>(it.value_col_idx), r) : Value();
-                out_chunk.SetValue(static_cast<idx_t>(num_keys + a), out_row, EvalSingleRowAggValue(it, raw_in, agg_out_types[num_keys + a]));
-            }
-            if (++out_row == STANDARD_VECTOR_SIZE) { out_chunk.SetCardinality(out_row); combined_coll.Append(combined_append, out_chunk); out_chunk.Reset(); out_row = 0; }
-            ++picked;
-        }
-    }
-    if (out_row > 0) { out_chunk.SetCardinality(out_row); combined_coll.Append(combined_append, out_chunk); }
-    if ((win_count == top_m && picked < need_singletons) || combined_coll.Count() == 0) return false;
-
-    const vector<ColumnBinding> agg_bindings = agg_out.bindings; captured_work = CapturedAggWorkTable();
-    DeviceTable stage = ApplyProjChain(state, proj_chain, UploadCollectionToTable(combined_coll, agg_bindings, state.device_id));
-    out_table = ExecuteSortOrTopNOnTable(state, topn_node, std::move(stage)); return true;
-}
-
 inline bool IsNodeCteCachedTopNAgg(const ExecRuntimeState &state, const ExecNode &node) {
     return state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(node) != nullptr;
+}
+
+bool IsNonScanPipelineBreakerChild(const ExecNode *node) {
+    const ExecNode *cur = node;
+    for (size_t d = 0u; cur && d < 16u; ++d) {
+        if (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER) {
+            if (cur->children.size() != 1u || !cur->children[0]) return false;
+            cur = cur->children[0].get();
+            continue;
+        }
+        return cur->kind != ExecNodeKind::SEQ_SCAN &&
+               cur->kind != ExecNodeKind::DIRECT_STORAGE_SCAN &&
+               cur->kind != ExecNodeKind::CHUNK_GET &&
+               cur->kind != ExecNodeKind::DUMMY_SCAN &&
+               cur->kind != ExecNodeKind::EMPTY_RESULT &&
+               cur->kind != ExecNodeKind::EXPRESSION_GET &&
+               cur->kind != ExecNodeKind::DELIM_GET;
+    }
+    return false;
 }
 
 uint64_t ExtractHavingMinCountMultiProj(const ExecNode &agg_node, const std::vector<const ExecNode *> &lower_projs,
@@ -347,7 +161,9 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
     for (size_t c = 0u; c < post_having.columns.size(); ++c) ph_types.push_back(post_having.columns[c].logical_type);
     vector<unique_ptr<Expression>> inlined_orders; bool any_expr_ord = false;
     for (size_t k = 0u; k < topn_node.orders.size(); ++k) {
-        if (!topn_node.orders[k].expression || ExprContainsErrorFunction(*topn_node.orders[k].expression)) return fallback_compacted_topn();
+        if (!topn_node.orders[k].expression || ExprContainsErrorFunction(*topn_node.orders[k].expression) ||
+            topn_node.orders[k].expression->return_type.id() == LogicalTypeId::INTERVAL ||
+            topn_node.orders[k].expression->return_type.id() == LogicalTypeId::TIME_TZ) return fallback_compacted_topn();
         unique_ptr<Expression> cp = topn_node.orders[k].expression->Copy(); size_t budget = kMaxHavingTopNInlinedNodes;
         for (size_t p = 0u; p < upper_projs.size(); ++p)
             if (!ast_analysis::InlineSingleProjLayer(cp, *upper_projs[p], nullptr, nullptr, nullptr, &budget, false)) return fallback_compacted_topn();
@@ -592,12 +408,36 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
     const std::vector<std::string> prev_variants = state.stats.executed_variants;
     const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
 
-    std::vector<ast_analysis::SingletonSecOrderTarget> singleton_sec_targets;
-    const bool singleton_eligible = !having_filter && !use_direct_a7_limit && multi_key && a7_opts.order_desc && need_top > 0ULL && need_top <= 4096ULL &&
-                                    ast_analysis::TryPrepareSingletonTieBreakPlan(topn_node, upper_projs, *agg_node, order_agg_idx, singleton_sec_targets);
-    CapturedAggWorkTable captured_work;
-    DeviceTable agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, singleton_eligible ? &captured_work : nullptr);
-    if (agg_out.row_count == 0ULL) return return_empty();
+    const bool reuse_breaker_child =
+        !use_direct_a7_limit && agg_node->children.size() == 1u && agg_node->children[0] &&
+        IsNonScanPipelineBreakerChild(agg_node->children[0].get());
+
+    DeviceTable pre_in;
+    std::unique_ptr<ScopedStoreRefPinGuard> pre_pin;
+    DeviceTable agg_out;
+    bool a7_overflow_fallback = false;
+    if (reuse_breaker_child) {
+        try {
+            pre_in = ExecuteExecNode(state, *agg_node->children[0]);
+            EnsureHostTableUploadedToGpu(state, pre_in);
+        } catch (const FlatVarcharOverflowException &) {
+            return false;
+        }
+        if (pre_in.row_count == 0ULL) {
+            RecordEmptyGroupedAggVariant(state, &a7_opts);
+            return return_empty();
+        }
+        pre_pin.reset(new ScopedStoreRefPinGuard(pre_in, nullptr));
+        DeviceTable pre_copy = ShareTable(pre_in);
+        try {
+            agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, nullptr, &pre_copy);
+        } catch (const FlatVarcharOverflowException &) {
+            a7_overflow_fallback = true;
+        }
+    } else {
+        agg_out = ExecuteAggregateNodeImpl(state, *agg_node, &a7_opts, nullptr);
+    }
+    if (!a7_overflow_fallback && agg_out.row_count == 0ULL) return return_empty();
 
     auto apply_post_agg_chain = [&](DeviceTable stage) {
         stage = ApplyProjChain(state, lower_projs, std::move(stage));
@@ -609,7 +449,8 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
         out_table = ApplyProjectionMapOrRebind(std::move(stage), topn_node.projection_map, topn_node.output_bindings, state.device_id); return true;
     }
 
-    if (agg_out.row_count >= cand_k && need_top > 0ULL && need_top < agg_out.row_count) {
+    bool need_exact_fallback = a7_overflow_fallback;
+    if (!need_exact_fallback && agg_out.row_count >= cand_k && need_top > 0ULL && need_top < agg_out.row_count) {
         const DeviceColumn &pri_col = agg_out.columns[num_keys + order_agg_idx];
         Vector v_cut(pri_col.logical_type), v_last(pri_col.logical_type);
         DownloadColumnToVector(pri_col, need_top - 1ULL, 1ULL, state.device_id, v_cut);
@@ -617,14 +458,20 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
         const Value cut_val = v_cut.GetValue(0);
         const bool plateau_excluded = (having_filter && having_min_cnt > 1ULL && !cut_val.IsNull() && cut_val.GetValue<int64_t>() < static_cast<int64_t>(having_min_cnt));
         if (!plateau_excluded && ast_analysis::ValuesOrderEqual(cut_val, v_last.GetValue(0))) {
-            if (singleton_eligible && captured_work.valid && !cut_val.IsNull() && cut_val.GetValue<int64_t>() == 1LL &&
-                ResolveSingletonTiePlateau(state, topn_node, upper_projs, *agg_node, order_agg_idx, need_top, singleton_sec_targets, agg_out, captured_work, out_table)) return true;
-            captured_work = CapturedAggWorkTable();
-            state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family;
-            return false;
+            need_exact_fallback = true;
         }
     }
-    captured_work = CapturedAggWorkTable();
+    if (need_exact_fallback) {
+        state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family;
+        if (!reuse_breaker_child) return false;
+        agg_out = ExecuteAggregateNodeImpl(state, *agg_node, nullptr, nullptr, &pre_in);
+        pre_pin.reset();
+        pre_in = DeviceTable();
+        if (agg_out.row_count == 0ULL) return return_empty();
+    } else if (reuse_breaker_child) {
+        pre_pin.reset();
+        pre_in = DeviceTable();
+    }
     DeviceTable stage = apply_post_agg_chain(std::move(agg_out));
     if (stage.row_count == 0ULL) return return_empty();
     out_table = ExecuteSortOrTopNOnTable(state, topn_node, std::move(stage)); return true;

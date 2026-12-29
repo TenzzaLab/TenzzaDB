@@ -46,6 +46,20 @@ inline ulong prim_order(ulong value, uint type, uint width) {
     return (value & sign) ? sign - 1 - magnitude : sign | magnitude;
 }
 
+kernel void prim_pack_equal_u8(device const uchar *keys [[buffer(0)]], device const ulong *valid [[buffer(1)]],
+                               device atomic_uint *total [[buffer(2)]], device ulong *bits [[buffer(3)]],
+                               constant PrimArgs &arg [[buffer(4)]], uint word [[thread_position_in_grid]]) {
+    const uint begin = word * 64u;
+    if (begin >= arg.count) return;
+    const uint size = min(64u, arg.count - begin);
+    ulong matches = 0ul;
+    for (uint b = 0u; b < size; ++b)
+        matches |= ulong(keys[begin + b] == uchar(arg.first)) << b;
+    if (valid) matches &= valid[word];
+    bits[word] = matches;
+    if (matches) atomic_fetch_add_explicit(total, uint(popcount(matches)), memory_order_relaxed);
+}
+
 kernel void prim_pack(device const uchar *flags [[buffer(0)]], device const ulong *valid [[buffer(1)]],
                       device const ulong *mask [[buffer(2)]], device ulong *output [[buffer(3)]],
                       device atomic_uint *anyNull [[buffer(4)]], constant PrimArgs &arg [[buffer(5)]],

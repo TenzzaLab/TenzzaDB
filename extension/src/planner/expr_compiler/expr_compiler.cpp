@@ -43,29 +43,12 @@ bool IsTinyAluFamilyTemplate(AotTemplateId id) {
            id == AotTemplateId::AggTinyAlu;
 }
 
-AotTemplateId ResolveEffectiveAotTemplate(const PhysicalNodePlan &phys_plan,
-                                          const LoweredExprProgram &lowered) {
-    if (phys_plan.aot_template != AotTemplateId::None) {
+AotTemplateId ResolveEffectiveAotTemplate(const PhysicalNodePlan &phys_plan) {
+    if (IsTinyAluFamilyTemplate(phys_plan.aot_template)) {
         return phys_plan.aot_template;
     }
-    if (lowered.matches_aot_template && lowered.aot_template_id >= 0) {
-        switch (lowered.aot_template_id) {
-        case TENZZA_AOT_CONDITIONAL_AFFINE_SUM:
-            return AotTemplateId::CondAffineSum;
-        case TENZZA_AOT_TEMPORAL_EXTRACT_YEAR:
-            return AotTemplateId::ExtractYear;
-        case TENZZA_AOT_TEMPORAL_DATE_TRUNC_MIN:
-            return AotTemplateId::DateTruncMin;
-        case TENZZA_AOT_DECIMAL_DISCOUNT_REVENUE:
-            return AotTemplateId::DecimalDiscountRevenue;
-        default:
-            break;
-        }
-    }
-    if (lowered.is_pure_affine) {
-        return AotTemplateId::LinearSumLift;
-    }
-    return AotTemplateId::TinyAlu;
+    return (phys_plan.aot_template == AotTemplateId::None) ? AotTemplateId::TinyAlu
+                                                           : AotTemplateId::None;
 }
 
 void ApplyTierExprFlag(TenzzaExprProgramDesc &program, bool disable_spec_flag) {
@@ -78,7 +61,9 @@ void ApplyTierExprFlag(TenzzaExprProgramDesc &program, bool disable_spec_flag) {
 
 TenzzaExprVariantHint ClampRecommendedVariant(const LoweredExprProgram &lowered,
                                               bool disable_spec_flag) {
-    if (disable_spec_flag) {
+    if (disable_spec_flag ||
+        lowered.recommended_expr_variant == TENZZA_EXPR_VARIANT_E1_LIFT ||
+        lowered.recommended_expr_variant == TENZZA_EXPR_VARIANT_E2_TILELANG_AOT) {
         return (lowered.program.max_live_regs > TENZZA_EXPR_MAX_REGISTERS || lowered.uses_int128 ||
                 lowered.produces_varchar)
                    ? TENZZA_EXPR_VARIANT_E4_MICROTILE
@@ -87,29 +72,15 @@ TenzzaExprVariantHint ClampRecommendedVariant(const LoweredExprProgram &lowered,
     return lowered.recommended_expr_variant;
 }
 
-void PopulateAotPlan(const PhysicalNodePlan &phys_plan,
+void PopulateAotPlan(AotTemplateId tpl_id,
                      const LoweredExprProgram &lowered,
                      AotExprPlan &aot_out) {
     aot_out = AotExprPlan();
     aot_out.active = true;
-    aot_out.template_id = ResolveEffectiveAotTemplate(phys_plan, lowered);
-    aot_out.uses_tiny_alu_c_abi = IsTinyAluFamilyTemplate(aot_out.template_id);
+    aot_out.template_id = tpl_id;
+    aot_out.uses_tiny_alu_c_abi = IsTinyAluFamilyTemplate(tpl_id);
     aot_out.primary_program = lowered.program;
     aot_out.fallback_program = lowered;
-
-    TenzzaExprAotTemplate e2_tpl = TENZZA_AOT_CONDITIONAL_AFFINE_SUM;
-    if (ExprCompiler::MapAotTemplateToE2CAbi(aot_out.template_id, e2_tpl)) {
-        aot_out.has_e2_c_abi_template = true;
-        aot_out.e2_c_abi_template = e2_tpl;
-    }
-
-    TenzzaExprLiftKind e1_lift = TENZZA_LIFT_LINEAR_SUM;
-    if (ExprCompiler::MapAotTemplateToE1Lift(aot_out.template_id, e1_lift)) {
-        aot_out.has_e1_lift_spec = true;
-        std::memset(&aot_out.e1_lift_spec, 0, sizeof(aot_out.e1_lift_spec));
-        aot_out.e1_lift_spec.lift_kind = static_cast<int32_t>(e1_lift);
-        aot_out.e1_lift_spec.coeff_a = 1.0;
-    }
 }
 
 void FinalizeCompiledPlan(LoweredExprProgram &&lowered,
@@ -143,8 +114,13 @@ void FinalizeCompiledPlan(LoweredExprProgram &&lowered,
     }
 
     if (phys_plan.expr_tier == ExprExecTier::AotCompiled) {
-        out.active_tier = ExprExecTier::AotCompiled;
-        PopulateAotPlan(phys_plan, lowered, out.aot_plan);
+        const AotTemplateId tpl_id = ResolveEffectiveAotTemplate(phys_plan);
+        if (tpl_id != AotTemplateId::None) {
+            out.active_tier = ExprExecTier::AotCompiled;
+            PopulateAotPlan(tpl_id, lowered, out.aot_plan);
+        } else {
+            out.active_tier = ExprExecTier::E3BytecodeVM;
+        }
         out.ok = true;
         out.fail_code = static_cast<int32_t>(TENZZA_EXPR_OK);
         return;
@@ -174,41 +150,9 @@ void FinalizeCompiledPlan(LoweredExprProgram &&lowered,
 
 } // namespace
 
-bool ExprCompiler::MapAotTemplateToE2CAbi(AotTemplateId id, TenzzaExprAotTemplate &out_c_abi) {
-    switch (id) {
-    case AotTemplateId::CondAffineSum:
-        out_c_abi = TENZZA_AOT_CONDITIONAL_AFFINE_SUM;
-        return true;
-    case AotTemplateId::ExtractYear:
-        out_c_abi = TENZZA_AOT_TEMPORAL_EXTRACT_YEAR;
-        return true;
-    case AotTemplateId::DateTruncMin:
-        out_c_abi = TENZZA_AOT_TEMPORAL_DATE_TRUNC_MIN;
-        return true;
-    case AotTemplateId::DecimalDiscountRevenue:
-        out_c_abi = TENZZA_AOT_DECIMAL_DISCOUNT_REVENUE;
-        return true;
-    default:
-        return false;
-    }
-}
+bool ExprCompiler::MapAotTemplateToE2CAbi(AotTemplateId, TenzzaExprAotTemplate &) { return false; }
 
-bool ExprCompiler::MapAotTemplateToE1Lift(AotTemplateId id, TenzzaExprLiftKind &out_lift) {
-    switch (id) {
-    case AotTemplateId::LinearSumLift:
-        out_lift = TENZZA_LIFT_LINEAR_SUM;
-        return true;
-    case AotTemplateId::RleEvalLift:
-        out_lift = TENZZA_LIFT_RLE_EVAL;
-        return true;
-    case AotTemplateId::DictDomainLift:
-    case AotTemplateId::StringDictLift:
-        out_lift = TENZZA_LIFT_DICT_DOMAIN;
-        return true;
-    default:
-        return false;
-    }
-}
+bool ExprCompiler::MapAotTemplateToE1Lift(AotTemplateId, TenzzaExprLiftKind &) { return false; }
 
 CompiledExprPlan ExprCompiler::CompileExpression(const Expression &expr,
                                                  const PhysicalNodePlan &phys_plan,
@@ -391,8 +335,13 @@ CompiledExprPlan ExprCompiler::CompileNodeExpressions(const ExecNode &node,
             out.e5_jit_spec.sip_bloom_eligible = pp.use_sip_bloom;
             out.e5_jit_spec.ir_fingerprint = fp;
         } else if (pp.expr_tier == ExprExecTier::AotCompiled) {
-            out.active_tier = ExprExecTier::AotCompiled;
-            PopulateAotPlan(pp, primary_prog, out.aot_plan);
+            const AotTemplateId tpl_id = ResolveEffectiveAotTemplate(pp);
+            if (tpl_id != AotTemplateId::None) {
+                out.active_tier = ExprExecTier::AotCompiled;
+                PopulateAotPlan(tpl_id, primary_prog, out.aot_plan);
+            } else {
+                out.active_tier = ExprExecTier::E3BytecodeVM;
+            }
             out.e5_jit_spec.active = false;
             out.e5_jit_spec.key_programs.clear();
             out.e5_jit_spec.agg_input_programs.clear();

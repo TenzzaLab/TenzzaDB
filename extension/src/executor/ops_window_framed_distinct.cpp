@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Window quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// Window quantile and DISTINCT changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for framed / cumulative / sliding window DISTINCT & extended
 // window aggregates (O(N log N) zero-expansion cumulative DISTINCT, O(N) 3-limb I128
 // calendar RANGE prefix sum, and general GPU frame-expansion grouped execution).
@@ -632,7 +632,7 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
                 BuildWindowGroupedAggExecNode(std::move(expr), wexpr.return_type, stbl, b_rows, false,
                                               "Unsupported framed window aggregate: ", agg_node, &wexpr);
                 DeviceTable agg_out;
-                if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &expanded)) {
+                if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &expanded, DistinctAggSemantics::Window)) {
                     if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &expanded);
                     else if (!ExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &expanded))
                         throw NotImplementedException("GPU framed window grouped execution failed");

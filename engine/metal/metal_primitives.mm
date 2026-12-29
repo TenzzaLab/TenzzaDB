@@ -1,4 +1,5 @@
 #include "metal_context.hpp"
+#include "common/semantics/partition_mask.hpp"
 #include "metal_varchar_store.hpp"
 #include "tenzza_primitives_api.h"
 #include <algorithm>
@@ -224,6 +225,21 @@ extern "C" uint32_t tenzza_prim_abi_version() { return TENZZA_PRIMITIVES_ABI_VER
 
 extern "C" int32_t tenzza_prim_elementwise_where(int32_t op, const uint8_t *cond, const Column *lhs,
         const Column *rhs, int64_t first, int64_t step, Column *dst, int32_t device) {
+    if (op == tenzza::common::partition_mask::kPackEqualU8) {
+        if (device || cond || rhs || step || !tenzza::common::partition_mask::Valid(lhs, first, dst))
+            return invalid;
+        if (!m8::flushIfAnyPending({dst->d_data})) return launch;
+        auto *words = static_cast<U64 *>(dst->d_data);
+        words[0] = 0u;
+        dst->has_nulls = 0u;
+        if (!lhs->row_count) return 0;
+        Args args{U32(lhs->row_count)};
+        args.first = U64(first);
+        if (!args.runRW("prim_pack_equal_u8", dst->row_count - 1u,
+                        {lhs->d_data, lhs->d_valid_bits, words, words + 1u}, (1u << 2u) | (1u << 3u)))
+            return launch;
+        return m8::hasPendingWork() && !m8::flush() ? launch : 0;
+    }
     if (device || !flat(dst) || op < 0 || op > TENZZA_EW_VALIDITY_NOT) return invalid;
     const bool validity = op >= TENZZA_EW_VALIDITY_AND;
     const bool copy = op == TENZZA_EW_WHERE || op == TENZZA_EW_CAT;

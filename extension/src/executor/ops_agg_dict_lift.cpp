@@ -10,6 +10,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/composite_keys.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -266,6 +267,23 @@ bool LiftDictGroupKeyFastOnGpu(ExecRuntimeState &state, const ExecNode &agg_node
     return LiftCanonicalTransientDictToU32Key(state, std::move(td), key_col_out, dict_values_out, dict_card_out, has_restore_out);
 }
 
+bool AreAllVarcharGroupKeysDictLiftable(ExecRuntimeState &state, const ExecNode &agg_node, const DeviceTable &input,
+                                        const std::vector<uint8_t> *has_pre, const std::vector<DeviceColumn> *pre, const std::vector<int32_t> *lifted) {
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        if (has_pre && k < has_pre->size() && (*has_pre)[k] && pre && k < pre->size()) {
+            if ((*pre)[k].dtype == TENZZA_DTYPE_VARCHAR && !(*pre)[k].IsTransientDict()) return false;
+            continue;
+        }
+        if ((lifted && k < lifted->size() && (*lifted)[k] >= 0) || !agg_node.groups[k] || agg_node.groups[k]->return_type.id() != LogicalTypeId::VARCHAR) continue;
+        const Expression &ke = *agg_node.groups[k]; size_t cs = 0u;
+        if (ke.IsVolatile() || ke.HasSubquery() || ExprContainsErrorFunction(ke) || !ast_analysis::HasBinaryVarcharCollation(ke.return_type) ||
+            !ast_analysis::ResolveSingleReferencedSlot(input.bindings, input.columns.size(), ke, cs)) return false;
+        const DeviceColumn &sc = input.columns[cs];
+        if (sc.dtype != TENZZA_DTYPE_VARCHAR || sc.row_count != input.row_count || !VerifySourceDictStorageEligible(state, agg_node, sc, IsBareColumnOrBoundRef(ke) && ke.return_type == sc.logical_type)) return false;
+    }
+    return true;
+}
+
 bool PrepareDictLiftedAggInputOnBase(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts,
                                         const std::vector<const ExecNode *> &peeled_projs, DeviceTable &base_table, DeviceTable &input_out,
                                         PreparedDictLiftedAgg &out) {
@@ -293,10 +311,15 @@ bool PrepareDictLiftedAggInputOnBase(ExecRuntimeState &state, const ExecNode &ag
         for (size_t s = 0u; s < tns && !need_c; ++s) need_c = (pa.est_skip[s] == 0u && pa.top_comp[s] && ExprContainsErrorFunction(*pa.top_comp[s]));
         if (need_c) { EnsureCompactedOnGpu(base_table, state.device_id); if (base_table.row_count == 0ULL) { out.prepared = true; out.empty_result = true; return true; } if (base_table.row_count < kMinDictLiftRows) return false; }
     }
+    bool all_v_liftable = true;
+    for (size_t k = 0u; all_v_liftable && k < nk; ++k)
+        if (agg_node.groups[k] && agg_node.groups[k]->return_type.id() == LogicalTypeId::VARCHAR && pa.has_comp_key[k] == 0u) all_v_liftable = false;
     std::vector<DeviceColumn> lcols(nk); std::vector<LiftedDictKeyRestore> lrest(nk);
     std::vector<uint8_t> lok(nk, 0u); std::unordered_map<size_t, size_t> slot_own; bool any_lifted = false;
     for (size_t k = 0u; k < nk; ++k) {
         if (pa.has_comp_key[k] == 0u || !pa.comp_keys[k]) continue;
+        if (!all_v_liftable && !(k < 64u && (agg_node.opt_dict_output_mask & (1ULL << k))) &&
+            IsBareColumnOrBoundRef(*pa.comp_keys[k]) && pa.comp_keys[k]->return_type == base_table.columns[pa.key_base_slot[k]].logical_type) continue;
         if (has_projs && pa.ktop[k] >= 0) {
             auto oit = slot_own.find(static_cast<size_t>(pa.ktop[k]));
             if (oit != slot_own.end()) { lcols[k] = ShareColumn(lcols[oit->second]); lrest[k] = ShareLiftedRestore(lrest[oit->second]); lok[k] = 1u; any_lifted = true; continue; }
@@ -375,9 +398,13 @@ DeviceTable ApplyDeferredDictTopKOnGpu(ExecRuntimeState &state, DeviceTable out_
     if (oo.limit_k == 0ULL || oo.offset_m >= out_tbl.row_count) return MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id);
     if (oo.order_by_agg_idx < num_aggs) {
         const bool sec = ((oo.sec_tiebreak_flags & 0x01u) != 0u) && (static_cast<size_t>(oo.sec_tiebreak_key_idx) < num_keys);
+        auto norm_sk = [&](const DeviceColumn &c) -> DeviceColumn {
+            const LogicalTypeId id = c.logical_type.id();
+            return (id == LogicalTypeId::INTERVAL || id == LogicalTypeId::TIME_TZ) ? MakeTemporalComparisonKey(state, c) : ShareColumn(c);
+        };
         DeviceTable skt; skt.row_count = out_tbl.row_count; skt.device_id = state.device_id;
-        skt.columns.push_back(ShareColumn(out_tbl.columns[num_keys + oo.order_by_agg_idx]));
-        if (sec) skt.columns.push_back(ShareColumn(out_tbl.columns[oo.sec_tiebreak_key_idx]));
+        skt.columns.push_back(norm_sk(out_tbl.columns[num_keys + oo.order_by_agg_idx]));
+        if (sec) skt.columns.push_back(norm_sk(out_tbl.columns[oo.sec_tiebreak_key_idx]));
         std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, kv);
         TenzzaSortKeySpec ks[2]; std::memset(ks, 0, sizeof(ks));
         ks[0].col_idx = 0u; ks[0].order_flags = (oo.order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) | TENZZA_ORDER_NULLS_LAST;

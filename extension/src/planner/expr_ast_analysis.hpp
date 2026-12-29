@@ -147,14 +147,6 @@ struct PeeledProjFilterAst {
     vector<unique_ptr<Expression>> inlined_keys, inlined_aggs, peeled_preds; bool has_proj_below_filter;
     PeeledProjFilterAst() : base_node(nullptr), has_proj_below_filter(false) {}
 };
-struct LocalDictPreAggPlanAst {
-    const ExecNode *base_child, *below_filter;
-    std::vector<const ExecNode *> below_projs; std::vector<std::vector<size_t>> needed_proj_slots;
-    size_t target_base_col_idx, total_rewritten_aggs; bool synthetic_count, has_computed_expr;
-    std::vector<int> agg_kinds; std::vector<LogicalType> agg_return_types; std::vector<TenzzaDType> agg_minmax_dtypes;
-    LocalDictPreAggPlanAst() : base_child(nullptr), below_filter(nullptr), target_base_col_idx(0u),
-                               total_rewritten_aggs(0u), synthetic_count(false), has_computed_expr(false) {}
-};
 struct DictLiftProjAnalysisAst {
     std::vector<unique_ptr<Expression>> comp_keys, top_comp;
     std::vector<size_t> key_base_slot; std::vector<uint8_t> has_comp_key, blocked, est_skip;
@@ -177,11 +169,6 @@ bool TryDeferBijectiveCompressIntKey(const TzdbTableHandle *tz_or_null, const Ex
                                      const std::vector<LogicalType> &base_types, const std::vector<uint32_t> &slot_cidx_or_max,
                                      idx_t &plain_slot_out, InlineE3SlotProgram &def_prog_out,
                                      bool &all_f2_fixed64_io, uint32_t &total_f2_bits_io);
-bool IsDirectCompressedStringFilterExpr(const Expression &expr, int depth = 0);
-bool AllFilterExprsDirectCompressed(const vector<unique_ptr<Expression>> &exprs);
-bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, LocalDictPreAggPlanAst &plan_out);
-void CheckLocalDictPlanCollationOrThrow(const ExecNode &agg_node, const std::vector<const ExecNode *> &below_projs,
-                                        const std::vector<std::vector<size_t>> &needed_proj_slots, const ExecNode *below_filter);
 bool TryMatchNativeTransientDictChain(const Expression &ke, std::vector<TenzzaTransientDictOpDesc> &ops_out);
 bool IsTzdbVarcharColLowCardLocalDict(const TzdbTableHandle &tz, uint32_t cidx, bool is_bare);
 bool IsKeyAllowedForDictLift(const ExecNode &agg_node, bool has_sec_tb, uint8_t sec_tb_key_idx, size_t k);
@@ -195,7 +182,11 @@ bool AnalyzeDictLiftProjPlanAst(const ExecNode &agg_node, bool has_sec_tb, uint8
 bool IsAllCountStarAggNode(const ExecNode &node, bool require_single_expr);
 uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_node,
                                 const std::vector<const Expression *> &key_exprs,
-                                uint64_t input_row_count, uint64_t opt_card_hint);
+                                uint64_t input_row_count, uint64_t opt_card_hint,
+                                uint64_t *exact_upper_bound_out = nullptr);
+uint64_t EstimateKeyExprsExactDomainUpperBoundAst(ClientContext &client, const ExecNode *child_node,
+                                                  const std::vector<const Expression *> &key_exprs,
+                                                  uint64_t input_row_count);
 
 // --- 4. TopN-Agg, Star-Join/Agg Shape & DAG Superset Synthesis ---
 struct SingletonSecOrderTarget {

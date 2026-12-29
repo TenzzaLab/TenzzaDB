@@ -397,14 +397,21 @@ unique_ptr<NodeStatistics> TzdbShellScanCardinality(ClientContext &context,
     return make_uniq<NodeStatistics>();
 }
 
-void SanitizeTzdbShellScanStatistics(ClientContext &ctx, LogicalOperator &op) {
+void SanitizeTzdbShellScanStatistics(ClientContext &ctx, LogicalOperator &op,
+                                     bool &saw_tzdb_scan, bool &saw_non_tzdb_scan,
+                                     std::shared_ptr<TzdbTableHandle> &first_tzdb) {
     if (op.type == LogicalOperatorType::LOGICAL_GET) {
         auto &get = op.Cast<LogicalGet>();
-        if (get.function.name == "seq_scan" && get.bind_data) {
+        if (std::shared_ptr<TzdbTableHandle> bound_tz = GetTzdbHandleFromBindData(get.bind_data.get())) {
+            saw_tzdb_scan = true;
+            if (!first_tzdb) first_tzdb = std::move(bound_tz);
+        } else if (get.function.name == "seq_scan" && get.bind_data) {
             auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
             if (tbl.IsDuckTable()) {
                 auto &dt = tbl.Cast<DuckTableEntry>();
                 if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                    saw_tzdb_scan = true;
+                    if (!first_tzdb) first_tzdb = tz;
                     get.function.statistics =
                         [](ClientContext &context, const FunctionData *bind_data_p,
                            column_t column_index) -> unique_ptr<BaseStatistics> {
@@ -427,13 +434,51 @@ void SanitizeTzdbShellScanStatistics(ClientContext &ctx, LogicalOperator &op) {
                     get.function.cardinality = TzdbShellScanCardinality;
                     get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
                     get.has_estimated_cardinality = true;
+                } else {
+                    saw_non_tzdb_scan = true;
                 }
+            } else {
+                saw_non_tzdb_scan = true;
             }
+        } else {
+            saw_non_tzdb_scan = true;
         }
     }
     for (size_t i = 0; i < op.children.size(); ++i) {
         if (op.children[i]) {
-            SanitizeTzdbShellScanStatistics(ctx, *op.children[i]);
+            SanitizeTzdbShellScanStatistics(ctx, *op.children[i], saw_tzdb_scan, saw_non_tzdb_scan,
+                                            first_tzdb);
+        }
+    }
+}
+
+void StampFoldedEmptyResultTzdbHandle(ExecNode &root, const std::shared_ptr<TzdbTableHandle> &tz) {
+    if (!tz) return;
+    std::vector<ExecNode *> empty_nodes;
+    bool saw_scan = false;
+    std::vector<ExecNode *> stack;
+    stack.push_back(&root);
+    while (!stack.empty()) {
+        ExecNode *cur = stack.back();
+        stack.pop_back();
+        if (!cur) continue;
+        if (cur->kind == ExecNodeKind::EMPTY_RESULT) {
+            empty_nodes.push_back(cur);
+        } else if (cur->kind == ExecNodeKind::SEQ_SCAN ||
+                   cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN ||
+                   cur->kind == ExecNodeKind::CHUNK_GET ||
+                   cur->kind == ExecNodeKind::EXPRESSION_GET) {
+            saw_scan = true;
+            break;
+        }
+        for (size_t i = 0u; i < cur->children.size(); ++i) {
+            if (cur->children[i]) stack.push_back(cur->children[i].get());
+        }
+    }
+    if (saw_scan || empty_nodes.empty()) return;
+    for (size_t i = 0u; i < empty_nodes.size(); ++i) {
+        if (!empty_nodes[i]->bind_data) {
+            empty_nodes[i]->bind_data = MakeTzdbScanBindData(tz);
         }
     }
 }
@@ -448,9 +493,13 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
          plan->children.size() == 1 && plan->children[0])
             ? *plan->children[0]
             : *plan;
+    bool saw_tzdb_scan = false;
+    bool saw_non_tzdb_scan = false;
+    std::shared_ptr<TzdbTableHandle> first_tzdb;
     if (target.type != LogicalOperatorType::LOGICAL_DELETE &&
         target.type != LogicalOperatorType::LOGICAL_UPDATE) {
-        SanitizeTzdbShellScanStatistics(input.context, target);
+        SanitizeTzdbShellScanStatistics(input.context, target, saw_tzdb_scan, saw_non_tzdb_scan,
+                                        first_tzdb);
     }
     if (!TenzzaHookEnabledForConnection(input.context)) {
         return;
@@ -468,8 +517,12 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
         state->AbandonOptimizerPlanning(epoch);
         return;
     }
-    if (!state->CaptureSemanticFilters(
-            epoch, CaptureSemanticFilters(input.context, target))) {
+    TenzzaSemanticFilterCapture captured = CaptureSemanticFilters(input.context, target);
+    captured.pre_opt_all_tzdb_scans = (saw_tzdb_scan && !saw_non_tzdb_scan);
+    if (captured.pre_opt_all_tzdb_scans) {
+        captured.pre_opt_tzdb_handle = std::move(first_tzdb);
+    }
+    if (!state->CaptureSemanticFilters(epoch, std::move(captured))) {
         state->AbandonOptimizerPlanning(epoch);
     }
 }
@@ -720,7 +773,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                             cpu_plan->constant_values = std::move(meta_values);
                                             claim_cpu_plan = true;
                                         }
-                                    } else {
+                                    } else if (!(cpu_plan->kind == TzdbCpuPlanKind::EMPTY_RESULT &&
+                                                 semantic_filters.pre_opt_all_tzdb_scans &&
+                                                 semantic_filters.pre_opt_tzdb_handle &&
+                                                 get_fast_gpu_ready())) {
                                         claim_cpu_plan = true;
                                     }
                                 } else if (forced_known) {
@@ -839,6 +895,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     if (frag_res.pushed_down && frag_target) {
         if (frag_res.plan && frag_res.plan->exec_root) {
+            if (semantic_filters.pre_opt_all_tzdb_scans && semantic_filters.pre_opt_tzdb_handle) {
+                StampFoldedEmptyResultTzdbHandle(*frag_res.plan->exec_root,
+                                                 semantic_filters.pre_opt_tzdb_handle);
+            }
             try {
                 std::string phys_err;
                 (void)RunExecTreePostOptimizerWithTelemetry(

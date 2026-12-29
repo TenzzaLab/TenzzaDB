@@ -3,12 +3,22 @@
 // Pure host-safe C++20 header (zero vendor GPU runtime headers).
 #pragma once
 
+#include "common/runtime_utils/jit_cache_key.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_expr_api.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace tenzza::jit {
@@ -322,8 +332,479 @@ struct FusedColBounds {
     uint32_t dict_max_code = 0u;
 };
 
+// Diagnostics counters for the E5 fused-agg/filter async module cache.
+struct FusedAggCacheStats {
+    uint64_t cache_hits = 0ULL;
+    uint64_t disk_hits = 0ULL;
+    uint64_t cache_misses = 0ULL;
+    uint64_t async_enqueued = 0ULL;
+    uint64_t async_deduped = 0ULL;
+    uint64_t async_dropped_full = 0ULL;
+    uint64_t sync_compiles = 0ULL;
+    uint64_t compile_succeeded = 0ULL;
+    uint64_t compile_failed = 0ULL;
+    uint32_t resident_modules = 0u;
+    uint32_t pending_jobs = 0u;
+    uint32_t sync_waiters = 0u;
+};
+
+namespace detail {
+
+// Backend-agnostic bounded async module cache with synchronous warm disk-cache
+// lookup, in-flight key deduplication, sync job-stealing/inline compile bypass,
+// generation-safe Clear(), and clean worker join on StopWorkerForExit() / dtor.
+template <class Key, class Payload, class Module>
+class AsyncFusedModuleCache {
+public:
+    using ModulePtr = std::shared_ptr<Module>;
+    using DiskLoadFn =
+        std::function<ModulePtr(const Key &, const Payload &, const std::atomic<bool> &)>;
+    using CompileFn =
+        std::function<ModulePtr(const Key &, const Payload &, const std::atomic<bool> &)>;
+
+    AsyncFusedModuleCache(std::size_t capacity, std::size_t max_pending, DiskLoadFn try_load_disk,
+                          CompileFn compile)
+        : capacity_hint_(capacity),
+          max_pending_(max_pending),
+          try_load_disk_(std::move(try_load_disk)),
+          compile_(std::move(compile)),
+          completed_(capacity) {}
+
+    AsyncFusedModuleCache(const AsyncFusedModuleCache &) = delete;
+    AsyncFusedModuleCache &operator=(const AsyncFusedModuleCache &) = delete;
+
+    ~AsyncFusedModuleCache() {
+        StopWorkerForExit(/*bounded_for_process_exit=*/false);
+        completed_.Clear();
+    }
+
+    // Idempotently stops and joins the background worker before process-exit
+    // `_dl_fini()` tears down RTC compiler libraries. Intentionally skips
+    // `completed_.Clear()` so driver module unload never races `__cxa_finalize`.
+    // When `bounded_for_process_exit` is true (process-exit atexit handler on an
+    // immortal singleton), waits up to `exit_timeout` (default 1500 ms) for the
+    // worker to exit cleanly and detaches if the worker is trapped inside external
+    // RTC/driver teardown, avoiding LIFO atexit deadlocks while keeping destructor
+    // joins deterministic.
+    void StopWorkerForExit(
+        bool bounded_for_process_exit = false,
+        std::chrono::milliseconds exit_timeout = std::chrono::milliseconds(1500)) {
+        stopping_.store(true, std::memory_order_release);
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            for (const auto &job : pending_) {
+                if (job->entry->state == EntryState::Pending) {
+                    job->entry->state = EntryState::Aborted;
+                }
+            }
+            pending_.clear();
+            for (const auto &it : inflight_) {
+                if (it.second->state == EntryState::Pending) {
+                    it.second->state = EntryState::Aborted;
+                }
+            }
+            inflight_.clear();
+            if (worker_.joinable()) {
+                to_join = std::move(worker_);
+            }
+        }
+        work_cv_.notify_all();
+        done_cv_.notify_all();
+        if (!to_join.joinable()) {
+            if (!bounded_for_process_exit) {
+                std::unique_lock<std::mutex> lk(mu_);
+                done_cv_.wait(lk, [&] { return !worker_started_ || worker_exited_; });
+            }
+            return;
+        }
+        if (bounded_for_process_exit) {
+            std::unique_lock<std::mutex> lk(mu_);
+            const bool exited =
+                done_cv_.wait_for(lk, exit_timeout, [&] { return worker_exited_; });
+            lk.unlock();
+            if (!exited) {
+                to_join.detach();
+                return;
+            }
+        }
+        to_join.join();
+    }
+
+    ModulePtr Acquire(const Key &key, const Payload &payload, bool block) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::shared_ptr<Entry> entry;
+            std::shared_ptr<Job> stolen_job;
+            uint64_t gen = 0ULL;
+            bool run_disk_then_compile = false;
+
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (stop_) return {};
+                if (auto hit = completed_.Get(key)) {
+                    ++stats_.cache_hits;
+                    return (hit->state == EntryState::Ready) ? hit->module : ModulePtr{};
+                }
+
+                std::shared_ptr<Entry> existing;
+                for (const auto &it : inflight_) {
+                    if (it.first == key) {
+                        existing = it.second;
+                        break;
+                    }
+                }
+                if (existing) {
+                    if (!block) {
+                        ++stats_.async_deduped;
+                        return {};
+                    }
+                    // Steal unstarted queued job so sync callers never stall behind queue.
+                    for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
+                        if ((*pit)->entry == existing) {
+                            stolen_job = std::move(*pit);
+                            pending_.erase(pit);
+                            ++stats_.sync_compiles;
+                            break;
+                        }
+                    }
+                    if (!stolen_job) {
+                        ++existing->sync_waiters;
+                        ++stats_.sync_waiters;
+                        done_cv_.wait(lk, [&] {
+                            return existing->state != EntryState::Pending;
+                        });
+                        --existing->sync_waiters;
+                        --stats_.sync_waiters;
+                        if (existing->state == EntryState::Ready) return existing->module;
+                        if (existing->state == EntryState::Failed) return {};
+                        if (stop_) return {};
+                        continue;
+                    }
+                } else {
+                    ++stats_.cache_misses;
+                    entry = std::make_shared<Entry>();
+                    gen = generation_;
+                    inflight_.emplace_back(key, entry);
+                    run_disk_then_compile = true;
+                }
+            }
+
+            if (stolen_job) {
+                ModulePtr compiled = InvokeCompile(stolen_job->key, stolen_job->payload);
+                return PublishCompiled(stolen_job->key, stolen_job->entry, stolen_job->generation,
+                                       std::move(compiled));
+            }
+
+            if (!run_disk_then_compile) return {};
+
+            // Synchronous fast persistent disk-cache check before scheduling async compile.
+            ModulePtr disk_mod;
+            if (try_load_disk_ && !stopping_.load(std::memory_order_acquire)) {
+                try {
+                    disk_mod = try_load_disk_(key, payload, stopping_);
+                } catch (...) {
+                    disk_mod.reset();
+                }
+            }
+
+            if (disk_mod) {
+                std::shared_ptr<Entry> retired;
+                ModulePtr discard_mod;
+                bool retry_after_clear = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (stop_ || gen != generation_) {
+                        RemoveInflightLocked(entry);
+                        if (entry->state == EntryState::Pending) {
+                            entry->state = EntryState::Aborted;
+                        }
+                        discard_mod = std::move(disk_mod);
+                        retry_after_clear = (block && !stop_);
+                    } else {
+                        RemoveInflightLocked(entry);
+                        entry->module = disk_mod;
+                        entry->state = EntryState::Ready;
+                        ++stats_.disk_hits;
+                        try {
+                            retired = completed_.Put(key, entry);
+                            if (retired && retired->module) --stats_.resident_modules;
+                            ++stats_.resident_modules;
+                        } catch (...) {
+                            // OOM on LRU insert: still return loaded module cleanly.
+                        }
+                    }
+                }
+                done_cv_.notify_all();
+                if (retry_after_clear) continue;
+                return disk_mod;
+            }
+
+            // Cold disk miss: either enqueue bounded async compile or compile inline when forced.
+            bool compile_inline = false;
+            bool retry_after_clear = false;
+            bool notify_done = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stop_) {
+                    RemoveInflightLocked(entry);
+                    if (entry->state == EntryState::Pending) {
+                        entry->state = EntryState::Aborted;
+                    }
+                    notify_done = true;
+                } else if (gen != generation_) {
+                    retry_after_clear = block;
+                } else if (!block) {
+                    const std::size_t active_q = pending_.size() + (worker_active_ ? 1u : 0u);
+                    if (max_pending_ == 0u || active_q >= max_pending_) {
+                        RemoveInflightLocked(entry);
+                        entry->state = EntryState::Aborted;
+                        ++stats_.async_dropped_full;
+                        notify_done = true;
+                    } else {
+                        try {
+                            auto job = std::make_shared<Job>(Job{key, payload, entry, gen});
+                            EnsureWorkerStartedLocked();
+                            if (entry->sync_waiters > 0u) {
+                                pending_.push_front(std::move(job));
+                            } else {
+                                pending_.push_back(std::move(job));
+                            }
+                            ++stats_.async_enqueued;
+                        } catch (...) {
+                            RemoveInflightLocked(entry);
+                            entry->state = EntryState::Aborted;
+                            notify_done = true;
+                        }
+                    }
+                } else {
+                    ++stats_.sync_compiles;
+                    compile_inline = true;
+                }
+            }
+
+            if (notify_done) {
+                done_cv_.notify_all();
+                return {};
+            }
+            if (retry_after_clear) continue;
+            if (!compile_inline) {
+                work_cv_.notify_one();
+                return {};
+            }
+
+            ModulePtr compiled = InvokeCompile(key, payload);
+            return PublishCompiled(key, entry, gen, std::move(compiled));
+        }
+        return {};
+    }
+
+    void Clear() {
+        tenzza::common::runtime_utils::LruCache<Key, Entry> retired(capacity_hint_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++generation_;
+            for (const auto &job : pending_) {
+                if (job->entry->state == EntryState::Pending) {
+                    job->entry->state = EntryState::Aborted;
+                }
+            }
+            pending_.clear();
+            for (const auto &it : inflight_) {
+                if (it.second->state == EntryState::Pending) {
+                    it.second->state = EntryState::Aborted;
+                }
+            }
+            inflight_.clear();
+            completed_.Swap(retired);
+            stats_.resident_modules = 0u;
+        }
+        done_cv_.notify_all();
+    }
+
+    FusedAggCacheStats Stats() {
+        std::lock_guard<std::mutex> lk(mu_);
+        FusedAggCacheStats out = stats_;
+        out.pending_jobs = static_cast<uint32_t>(pending_.size() + (worker_active_ ? 1u : 0u));
+        return out;
+    }
+
+private:
+    enum class EntryState : uint8_t {
+        Pending = 0u,
+        Ready = 1u,
+        Failed = 2u,
+        Aborted = 3u
+    };
+
+    struct Entry {
+        EntryState state = EntryState::Pending;
+        uint32_t sync_waiters = 0u;
+        ModulePtr module;
+    };
+
+    struct Job {
+        Key key;
+        Payload payload;
+        std::shared_ptr<Entry> entry;
+        uint64_t generation = 0ULL;
+    };
+
+    void EnsureWorkerStartedLocked() {
+        if (!worker_started_ && !stop_) {
+            std::thread t(&AsyncFusedModuleCache::WorkerLoop, this);
+            worker_ = std::move(t);
+            worker_started_ = true;
+        }
+    }
+
+    void RemoveInflightLocked(const std::shared_ptr<Entry> &target) {
+        for (auto it = inflight_.begin(); it != inflight_.end(); ++it) {
+            if (it->second == target) {
+                inflight_.erase(it);
+                return;
+            }
+        }
+    }
+
+    ModulePtr InvokeCompile(const Key &key, const Payload &payload) noexcept {
+        if (!compile_ || stopping_.load(std::memory_order_acquire)) return {};
+        try {
+            return compile_(key, payload, stopping_);
+        } catch (...) {
+            return {};
+        }
+    }
+
+    ModulePtr PublishCompiled(const Key &key, const std::shared_ptr<Entry> &entry, uint64_t gen,
+                              ModulePtr compiled) {
+        std::shared_ptr<Entry> retired;
+        ModulePtr discard_mod;
+        ModulePtr result;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ || gen != generation_) {
+                RemoveInflightLocked(entry);
+                if (entry->state == EntryState::Pending) {
+                    entry->state = EntryState::Aborted;
+                }
+                discard_mod = std::move(compiled);
+            } else {
+                RemoveInflightLocked(entry);
+                if (compiled) {
+                    entry->module = compiled;
+                    entry->state = EntryState::Ready;
+                    ++stats_.compile_succeeded;
+                    result = std::move(compiled);
+                } else {
+                    entry->state = EntryState::Failed;
+                    ++stats_.compile_failed;
+                }
+                try {
+                    retired = completed_.Put(key, entry);
+                    if (retired && retired->module) --stats_.resident_modules;
+                    if (entry->module) ++stats_.resident_modules;
+                } catch (...) {
+                    // OOM on LRU insert: entry still carries result for waiters.
+                }
+            }
+        }
+        done_cv_.notify_all();
+        return result;
+    }
+
+    void WorkerLoop() {
+        try {
+            WorkerLoopBody();
+        } catch (...) {
+            // Preserve noexcept-safe thread exit on unexpected host exceptions.
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        worker_active_ = false;
+        worker_exited_ = true;
+        done_cv_.notify_all();
+    }
+
+    void WorkerLoopBody() {
+        for (;;) {
+            std::shared_ptr<Job> job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                work_cv_.wait(lk, [&] { return stop_ || !pending_.empty(); });
+                if (stop_) return;
+                job = std::move(pending_.front());
+                pending_.pop_front();
+                worker_active_ = true;
+            }
+
+            ModulePtr compiled = InvokeCompile(job->key, job->payload);
+
+            std::shared_ptr<Entry> retired;
+            ModulePtr discard_mod;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stop_) {
+                    if (job->entry->state == EntryState::Pending) {
+                        job->entry->state = EntryState::Aborted;
+                    }
+                    discard_mod = std::move(compiled);
+                    done_cv_.notify_all();
+                    return;
+                }
+                worker_active_ = false;
+                if (job->generation != generation_) {
+                    if (job->entry->state == EntryState::Pending) {
+                        job->entry->state = EntryState::Aborted;
+                    }
+                    discard_mod = std::move(compiled);
+                } else {
+                    RemoveInflightLocked(job->entry);
+                    if (compiled) {
+                        job->entry->module = std::move(compiled);
+                        job->entry->state = EntryState::Ready;
+                        ++stats_.compile_succeeded;
+                    } else {
+                        job->entry->state = EntryState::Failed;
+                        ++stats_.compile_failed;
+                    }
+                    try {
+                        retired = completed_.Put(job->key, job->entry);
+                        if (retired && retired->module) --stats_.resident_modules;
+                        if (job->entry->module) ++stats_.resident_modules;
+                    } catch (...) {
+                        // OOM on LRU insert: entry still carries result for waiters.
+                    }
+                }
+            }
+            done_cv_.notify_all();
+        }
+    }
+
+    std::size_t capacity_hint_ = 128u;
+    std::size_t max_pending_ = 8u;
+    DiskLoadFn try_load_disk_;
+    CompileFn compile_;
+    std::mutex mu_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+    tenzza::common::runtime_utils::LruCache<Key, Entry> completed_;
+    std::list<std::shared_ptr<Job>> pending_;
+    std::vector<std::pair<Key, std::shared_ptr<Entry>>> inflight_;
+    FusedAggCacheStats stats_{};
+    uint64_t generation_ = 0ULL;
+    std::atomic<bool> stopping_{false};
+    bool stop_ = false;
+    bool worker_started_ = false;
+    bool worker_active_ = false;
+    bool worker_exited_ = false;
+    std::thread worker_;
+};
+
+} // namespace detail
+
 // Host codegen / cache helpers implemented in fused_agg_jit.cpp.
 uint64_t FusedAggMinRowsThreshold();
+bool ShouldBlockFusedAggCompile();
 
 using FusedColResolveFn = bool (*)(void *ctx, uint32_t orig_col_idx, uint8_t want_dtype,
                                    uint16_t &unified_col_out);
@@ -339,6 +820,11 @@ void FinalizeFusedAggIRSignature(FusedAggStructuralIR &ir);
 
 bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, std::string &source_out,
                               std::string &entry_out, std::string &error_out);
+
+std::shared_ptr<CompiledJitModule> AcquireFusedAggModule(const FusedAggStructuralIR &ir,
+                                                         int device,
+                                                         const std::string &arch,
+                                                         bool block);
 
 std::shared_ptr<CompiledJitModule> AcquireFusedAggModuleSync(const FusedAggStructuralIR &ir,
                                                              int device,

@@ -13,7 +13,6 @@
 #include "common/error_and_cancel.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
-#include "executor/fragment_subtree_multi_agg.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/table_cache_invalidation.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -790,19 +789,6 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     runtime_telemetry.storage_backend = StorageBackendKindToName(exec_stats.storage_backend);
                     runtime_telemetry.peak_scratch_bytes = exec_stats.peak_scratch_bytes; runtime_telemetry.spill_bytes = exec_stats.spill_bytes; runtime_telemetry.profile_compact_tree = ctree;
                     if (stats_state) { runtime_telemetry.rg_pruned = stats_state->rg_pruned.load(std::memory_order_relaxed); runtime_telemetry.rg_loaded = stats_state->rg_loaded.load(std::memory_order_relaxed); }
-                } else if (fragment_plan && fragment_plan->subtree_multi_agg_spec) {
-                    bool fb = false; ExecuteFragmentSubtreeMultiAgg(context, *fragment_plan->subtree_multi_agg_spec, gstate.output, fb, hook_state.get());
-                    gstate.used_cpu_fallback = fb; gstate.output.InitializeScan(gstate.scan_state);
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    std::lock_guard<std::mutex> tlk(telemetry_mu);
-                    runtime_telemetry.executed = true; runtime_telemetry.used_cpu_fallback = fb; runtime_telemetry.gpu_kernels = fb ? 0ULL : 1ULL; runtime_telemetry.gpu_time_ms = ms;
-                    runtime_telemetry.executed_family = fb ? string("subtree_cpu_fallback") : fragment_plan->operator_family;
-                    runtime_telemetry.executed_variant = fb ? string("cpu_fallback") : fragment_plan->selected_variant; runtime_telemetry.storage_backend = "duckdb";
-                    if (ShouldProfileQueryExecution(context.client)) {
-                        auto sn = BuildSingleNodeProfileSnapshot("SUBTREE_MULTI_AGG", fb ? "cpu_fallback" : fragment_plan->selected_variant.c_str(), fb ? "subtree_cpu_fallback" : nullptr, ms, 0ULL, static_cast<uint64_t>(gstate.output.Count()), stats_state);
-                        if (hook_state) { hook_state->SetLastProfile(sn.json, sn.text); } runtime_telemetry.profile_compact_tree = sn.compact_tree;
-                    }
-                    if (stats_state) { runtime_telemetry.rg_pruned = stats_state->rg_pruned.load(std::memory_order_relaxed); runtime_telemetry.rg_loaded = stats_state->rg_loaded.load(std::memory_order_relaxed); }
                 } else if (leaf_spec) {
                     const bool fcpu = IsFragmentForceCpuFallbackEnabled(); gstate.used_cpu_fallback = fcpu;
                     ColumnDataCollection scanned(context.client, leaf_spec->scan_types); ScanLeafSourceIntoCollection(context, *leaf_spec, scanned);
@@ -1006,7 +992,7 @@ public:
     bool PlanContainsGpuFragmentSource(const PhysicalOperator &op) const override { bool f = false; auto v = [&](const PhysicalOperator &c) { if (!f && dynamic_cast<const PhysicalGpuFragmentSource *>(&c)) f = true; }; WalkPhysicalTree(op, v); return f; }
     bool PlanContainsGpuFragmentOperator(const PhysicalOperator &op) const override { bool f = false; auto v = [&](const PhysicalOperator &c) { if (!f && dynamic_cast<const PhysicalGpuFragmentOperator *>(&c)) f = true; }; WalkPhysicalTree(op, v); return f; }
     idx_t CountPhysicalChildren(const PhysicalOperator &op) const override { idx_t t = 0; auto v = [&](const PhysicalOperator &c) { if (const auto *f = dynamic_cast<const PhysicalGpuFragmentOperator *>(&c)) t += f->NativePhysicalChildren(); }; WalkPhysicalTree(op, v); return t; }
-    bool PlanContainsSubtreeMultiAgg(const PhysicalOperator &op) const override { bool f = false; auto v = [&](const PhysicalOperator &c) { if (!f) if (const auto *s = dynamic_cast<const PhysicalGpuFragmentSource *>(&c)) if (s->GetFragmentPlan() && s->GetFragmentPlan()->subtree_multi_agg_spec) f = true; }; WalkPhysicalTree(op, v); return f; }
+    bool PlanContainsSubtreeMultiAgg(const PhysicalOperator &) const override { return false; }
     shared_ptr<FragmentPlan> GetSourceFragmentPlan(const PhysicalOperator &op) const override { return GetSourceFragmentPlanImpl(op); }
     bool PlanMatchesCompiledPolicy(const PhysicalOperator &op, ExecutionTier ct, const std::string &cdr) const override {
         bool ok = true; auto v = [&](const PhysicalOperator &c) {
@@ -1024,7 +1010,7 @@ bool PhysicalPlanContainsGpuFragment(const PhysicalOperator &op) { const auto *f
 bool PhysicalPlanContainsGpuFragmentSource(const PhysicalOperator &op) { const auto *f = GetPhysicalFragmentFactory(); return f ? f->PlanContainsGpuFragmentSource(op) : false; }
 bool PhysicalPlanContainsGpuFragmentOperator(const PhysicalOperator &op) { const auto *f = GetPhysicalFragmentFactory(); return f ? f->PlanContainsGpuFragmentOperator(op) : false; }
 idx_t CountGpuFragmentPhysicalChildren(const PhysicalOperator &op) { const auto *f = GetPhysicalFragmentFactory(); return f ? f->CountPhysicalChildren(op) : 0; }
-bool PhysicalPlanContainsGpuSubtreeMultiAgg(const PhysicalOperator &op) { const auto *f = GetPhysicalFragmentFactory(); return f ? f->PlanContainsSubtreeMultiAgg(op) : false; }
+bool PhysicalPlanContainsGpuSubtreeMultiAgg(const PhysicalOperator &) { return false; }
 shared_ptr<FragmentPlan> GetGpuFragmentPlanIfSource(const PhysicalOperator &op) { const auto *f = GetPhysicalFragmentFactory(); return f ? f->GetSourceFragmentPlan(op) : shared_ptr<FragmentPlan>(); }
 bool PhysicalPlanMatchesFragmentPolicy(const PhysicalOperator &op, ExecutionTier ct, const std::string &cdr) { const auto *f = GetPhysicalFragmentFactory(); return f ? f->PlanMatchesCompiledPolicy(op, ct, cdr) : true; }
 

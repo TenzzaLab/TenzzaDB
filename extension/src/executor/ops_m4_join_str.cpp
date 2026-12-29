@@ -18,6 +18,7 @@
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_relational_ext.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/fd_strip_and_rewriters.hpp"
@@ -184,8 +185,10 @@ DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasJoinAsof()) throw NotImplementedException("tenzza_join_asof_eval unavailable in libtenzza_engine");
 
-    DeviceTable lhs = ExecuteExecNode(state, *node.children[0]), rhs = ExecuteExecNode(state, *node.children[1]);
-    EnsureHostTableUploadedToGpu(state, lhs); EnsureHostTableUploadedToGpu(state, rhs);
+    DeviceTable lhs = ExecuteExecNode(state, *node.children[0]); EnsureHostTableUploadedToGpu(state, lhs);
+    ops_detail::ScopedStoreRefPinGuard lhs_pin(lhs, nullptr);
+    DeviceTable rhs = ExecuteExecNode(state, *node.children[1]); EnsureHostTableUploadedToGpu(state, rhs);
+    ops_detail::ScopedStoreRefPinGuard rhs_pin(rhs, nullptr);
     EnsureCompactedOnGpu(lhs, state.device_id); EnsureCompactedOnGpu(rhs, state.device_id);
 
     TenzzaJoinKind jk = TENZZA_JOIN_INNER; bool flipped = false;

@@ -40,9 +40,12 @@ inline DynamicPoolLimits ComputeDynamicPoolLimits(uint64_t total_vram,
                                                   uint64_t store_live_bytes,
                                                   uint64_t scratch_live_bytes,
                                                   uint64_t cache_override,
-                                                  uint64_t vram_limit_bytes) {
+                                                  uint64_t vram_limit_bytes,
+                                                  uint64_t external_vram_bytes = 0ULL) {
     DynamicPoolLimits lim{};
     const uint64_t phys = total_vram;
+    const uint64_t eff_avail =
+        (phys > external_vram_bytes) ? (phys - external_vram_bytes) : 0ULL;
 
     const uint64_t auto_soft_ceiling =
         phys ? ((phys / 100ULL) * 77ULL + ((phys % 100ULL) * 77ULL) / 100ULL) : (8192ULL * MiB);
@@ -51,6 +54,14 @@ inline DynamicPoolLimits ComputeDynamicPoolLimits(uint64_t total_vram,
 
     uint64_t soft_ceiling = auto_soft_ceiling;
     uint64_t phys_ceiling = auto_phys_ceiling;
+    if (phys > 0ULL && external_vram_bytes > 0ULL) {
+        const uint64_t avail_soft =
+            (eff_avail / 100ULL) * 72ULL + ((eff_avail % 100ULL) * 72ULL) / 100ULL;
+        const uint64_t avail_phys =
+            (eff_avail / 100ULL) * 76ULL + ((eff_avail % 100ULL) * 76ULL) / 100ULL;
+        soft_ceiling = std::min<uint64_t>(soft_ceiling, avail_soft);
+        phys_ceiling = std::min<uint64_t>(phys_ceiling, avail_phys);
+    }
     if (explicit_budget > 0ULL) {
         soft_ceiling = std::min<uint64_t>(soft_ceiling, explicit_budget);
         phys_ceiling = std::min<uint64_t>(phys_ceiling, explicit_budget);
@@ -74,6 +85,9 @@ inline DynamicPoolLimits ComputeDynamicPoolLimits(uint64_t total_vram,
 
     uint64_t warm_floor =
         phys ? std::clamp<uint64_t>(phys / 32ULL, 128ULL * MiB, 768ULL * MiB) : (256ULL * MiB);
+    if (phys > 0ULL && external_vram_bytes > 0ULL) {
+        warm_floor = std::min<uint64_t>(warm_floor, eff_avail / 8ULL);
+    }
     if (explicit_budget > 0ULL) {
         warm_floor = std::min<uint64_t>(warm_floor, explicit_budget / 4ULL);
     }
@@ -82,13 +96,22 @@ inline DynamicPoolLimits ComputeDynamicPoolLimits(uint64_t total_vram,
     }
     lim.warm_floor_bytes = warm_floor;
 
-    // Smoothly grant active queries available headroom up to phys/4 (zero hipMalloc on hot
-    // multi-GiB 100M queries when resident store is moderate), tapering cleanly as store grows
-    // toward soft_ceiling so process peak VRAM stays comfortably bounded.
-    const uint64_t max_auto_cache =
-        phys ? std::clamp<uint64_t>(phys / 4ULL, std::min<uint64_t>(512ULL * MiB, phys / 2ULL),
-                                    16384ULL * MiB)
-             : (2048ULL * MiB);
+    // Bound idle query slab caching by BOTH physical VRAM and actual available VRAM
+    // (total_vram - external_vram_bytes) so shared-desktop/WDDM hosts never hoard idle
+    // query slabs into PCIe paging while keeping multi-GiB working sets zero-hipMalloc hot.
+    uint64_t max_auto_cache = 2048ULL * MiB;
+    if (phys > 0ULL) {
+        const uint64_t avail_share =
+            (eff_avail / 16ULL) * 3ULL + ((eff_avail % 16ULL) * 3ULL) / 16ULL;
+        const uint64_t target_cache = std::min<uint64_t>(phys / 6ULL, avail_share);
+        const uint64_t cache_lo =
+            std::min<uint64_t>(512ULL * MiB, std::max<uint64_t>(warm_floor, eff_avail / 4ULL));
+        const uint64_t cache_hi = std::max<uint64_t>(cache_lo, 4096ULL * MiB);
+        max_auto_cache = std::clamp<uint64_t>(target_cache, cache_lo, cache_hi);
+        if (max_auto_cache < warm_floor) {
+            max_auto_cache = warm_floor;
+        }
+    }
 
     uint64_t cache = cache_override ? cache_override : max_auto_cache;
     if (!cache_override) {

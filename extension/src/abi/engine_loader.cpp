@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Local-dict weights API probe changes: MITNAR-1.0, TenzzaLab 2026.
 // Slim single-instance dlsym bridge for libtenzza_engine.{so,dylib} (strict -std=c++11).
 // Preserves strict lazy GPU initialization on cold startup and supports Apple Silicon (.dylib).
 #include "abi/engine_loader.hpp"
@@ -70,6 +71,8 @@ struct EngineSingletonState {
     TenzzaTzdbCodecAPI tzdb_api;
     std::atomic<const TenzzaTzdbCodecAPI *> cached_tzdb_api;
     std::atomic<bool> tzdb_api_resolved;
+    std::atomic<bool> local_dict_api_resolved;
+    std::atomic<bool> local_dict_api_available;
 
     EngineSingletonState()
         : handle(nullptr),
@@ -90,7 +93,9 @@ struct EngineSingletonState {
           store_api_resolved(false),
           tzdb_fallback_handle(nullptr),
           cached_tzdb_api(nullptr),
-          tzdb_api_resolved(false) {}
+          tzdb_api_resolved(false),
+          local_dict_api_resolved(false),
+          local_dict_api_available(false) {}
 
     ~EngineSingletonState() {
         std::shared_future<bool> fut;
@@ -594,6 +599,34 @@ const TenzzaTzdbCodecAPI *NativeEngineBackend::TzdbCodecAPI() {
     return ws.cached_tzdb_api.load(std::memory_order_relaxed);
 #else
     return nullptr;
+#endif
+}
+
+bool NativeEngineBackend::HasLocalDictWeightsApi() {
+#if defined(__linux__) || defined(__APPLE__)
+    auto &ws = GetEngineSingleton();
+    if (ws.local_dict_api_resolved.load(std::memory_order_acquire)) {
+        return ws.local_dict_api_available.load(std::memory_order_relaxed);
+    }
+    if (!FastGpuColumnStoreAPI()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(ws.lock);
+    if (ws.local_dict_api_resolved.load(std::memory_order_relaxed)) {
+        return ws.local_dict_api_available.load(std::memory_order_relaxed);
+    }
+    if (!ws.handle) {
+        return false;
+    }
+    const bool avail =
+        dlsym(ws.handle, "tenzza_storage_local_dict_weights_prepare") != nullptr &&
+        dlsym(ws.handle, "tenzza_storage_local_dict_weights_materialize") != nullptr &&
+        dlsym(ws.handle, "tenzza_storage_local_dict_weights_destroy") != nullptr;
+    ws.local_dict_api_available.store(avail, std::memory_order_relaxed);
+    ws.local_dict_api_resolved.store(true, std::memory_order_release);
+    return avail;
+#else
+    return false;
 #endif
 }
 

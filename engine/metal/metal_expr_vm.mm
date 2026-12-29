@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Nullable interval parsing changes are licensed under LicenseRef-MITNAR-1.0.
 // Expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
 #include "metal_context.hpp"
 #include "../common/try_evaluation.hpp"
+#include "../common/semantics/interval_parse.hpp"
 #include "metal_jit_compiler.hpp"
 #include "tenzza_join_api.h"
 #include "metal_memory.hpp"
@@ -16,6 +18,10 @@
 #include <algorithm>
 #include <cstring>
 
+namespace tenzza::m8 {
+int32_t evalIntervalTryCast(const TenzzaColumnView &, TenzzaColumnView &);
+int32_t evalScalarTextTryCast(const TenzzaColumnView &, int32_t, TenzzaColumnView &);
+}
 namespace m8 {
 int tryUmaSmallExpr(const TenzzaExprProgramDesc *, const TenzzaColumnView *, uint32_t, const uint64_t *, TenzzaColumnView *);
 int tryUmaSmallBitmask(const TenzzaExprProgramDesc *, const TenzzaColumnView *, uint32_t, uint64_t, const uint64_t *, const TenzzaJoinBloomFilterHandle *, uint32_t, uint64_t *, uint64_t *);
@@ -605,11 +611,54 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *col
     int32_t width, int32_t scale, TenzzaColumnView *out, int32_t device) {
     if (device || !col || !out || col->dtype != TENZZA_DTYPE_VARCHAR || col->row_count > UINT32_MAX)
         return TENZZA_EXPR_ERR_INVALID_ARG;
+    const bool isInterval = target == tenzza::common::semantics::kIntervalCastKind;
+    const bool isCommonScalar = target == TENZZA_TRYCAST_F32 || target == TENZZA_TRYCAST_F64 ||
+                                target == TENZZA_TRYCAST_BOOL || target == TENZZA_TRYCAST_TIMESTAMP;
+    if (isInterval || isCommonScalar) {
+        const auto rows = col->row_count;
+        const bool badType = isInterval
+            ? (width || scale || (out->dtype != TENZZA_DTYPE_I128 && out->dtype != TENZZA_DTYPE_BOOL))
+            : (out->dtype != (target == TENZZA_TRYCAST_TIMESTAMP
+                                  ? static_cast<int32_t>(TENZZA_DTYPE_I64)
+                                  : target));
+        if (badType || out->storage_kind != TENZZA_STORAGE_FLAT ||
+            (out->row_count && out->row_count != rows)) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (!rows) {
+            out->row_count = out->byte_count = out->_reserved_m2 = 0;
+            out->has_nulls = 0u;
+            return TENZZA_EXPR_OK;
+        }
+        const size_t maskBytes = ((rows + 63u) / 64u) * sizeof(uint64_t);
+        const auto *filter = reinterpret_cast<const uint64_t *>(col->_reserved_m2);
+        if (!spans(out->d_data, rows * widths[out->dtype]) ||
+            (isInterval ? !spans(out->d_valid_bits, maskBytes)
+                        : (out->d_valid_bits && !spans(out->d_valid_bits, maskBytes))) ||
+            (filter && !spans(filter, maskBytes)))
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        // Apply the same column contract as the other fixed-width VM
+        // results, keeping any resolved dictionary pinned until completion.
+        TenzzaColumnView source = *col;
+        std::vector<std::shared_ptr<const void>> pins;
+        if (source.d_indexed_row_ids) return TENZZA_EXPR_ERR_UNSUPPORTED;
+        if (source.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
+            source.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+            auto pin = m8::pinVarchar(source);
+            if (!pin) return TENZZA_EXPR_ERR_INVALID_ARG;
+            m8::fillVarcharView(*pin, source);
+            pins.push_back(std::move(pin));
+        }
+        VmColumn descriptor{};
+        if (source.row_count != rows || !buildDirectColumn(source, descriptor, pins))
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        source._reserved_m2 = col->_reserved_m2;
+        return isInterval ? tenzza::m8::evalIntervalTryCast(source, *out)
+                          : tenzza::m8::evalScalarTextTryCast(source, target, *out);
+    }
     if (target < 0 || target > 13) return TENZZA_EXPR_ERR_UNSUPPORTED;
     if (target == 13) {
         if (width < 1 || width > 18 || scale < 0 || scale > width || out->dtype < 1 || out->dtype > 3 ||
             width > (out->dtype == 1 ? 4 : out->dtype == 2 ? 9 : 18)) return TENZZA_EXPR_ERR_INVALID_ARG;
-    } else if (out->dtype != (target == 11 ? 2 : target == 12 ? 3 : target)) return TENZZA_EXPR_ERR_INVALID_ARG;
+    } else if (out->dtype != (target == 11 ? 2 : target)) return TENZZA_EXPR_ERR_INVALID_ARG;
     const bool needed[] = {true};
     VmParams args{};
     args.mode = 2;

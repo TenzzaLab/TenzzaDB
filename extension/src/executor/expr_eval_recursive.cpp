@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Dynamic temporal unit changes are licensed under LicenseRef-MITNAR-1.0.
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Byte regex dispatch and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
@@ -252,17 +253,55 @@ bool EvalExtractOrTruncFallbackOnGpu(ExecRuntimeState &state, const DeviceTable 
     if (fn.children.size() == 1u && ResolveExtractOp(lname, false, eop)) { earg = fn.children[0].get(); }
     else if ((lname == "date_part" || lname == "extract" || lname == "datepart") && fn.children.size() == 2u) {
         bool un = false; std::string u;
-        if (ExtractConstVarcharValue(*fn.children[0], un, u) && !un && ResolveExtractOp(StringUtil::Lower(u), true, eop)) {
+        if (ExtractConstVarcharValue(*fn.children[0], un, u, &state.exec_ctx.client) && !un &&
+            ResolveExtractOp(StringUtil::Lower(u), true, eop)) {
             earg = fn.children[1].get(); earg_idx = 1u;
         }
     }
     if (earg) {
         const LogicalTypeId cid = earg->return_type.id(), rid = fn.return_type.id();
         const bool src_ok = cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP ||
-                            (cid == LogicalTypeId::TIMESTAMP_TZ && eop == TENZZA_EOP_EXTRACT_EPOCH);
+                            cid == LogicalTypeId::TIMESTAMP_TZ;
         const bool dst_ok = (eop == TENZZA_EOP_EXTRACT_EPOCH) ? (rid == LogicalTypeId::DOUBLE || rid == LogicalTypeId::FLOAT)
                                                               : (rid == LogicalTypeId::BIGINT || rid == LogicalTypeId::INTEGER);
         if (src_ok && dst_ok) {
+            if (cid == LogicalTypeId::TIMESTAMP_TZ && eop != TENZZA_EOP_EXTRACT_EPOCH) {
+                Value cal_val;
+                if (state.exec_ctx.client.TryGetCurrentSetting("Calendar", cal_val) && !cal_val.IsNull()) {
+                    const std::string cal = StringUtil::Lower(cal_val.ToString());
+                    if (!cal.empty() && cal != "gregorian") return false;
+                }
+                std::string zone = "UTC";
+                Value tz_val;
+                if (state.exec_ctx.client.TryGetCurrentSetting("TimeZone", tz_val) && !tz_val.IsNull()) {
+                    const std::string raw = tz_val.ToString();
+                    if (!raw.empty()) zone = raw;
+                }
+                if (zone.find('\0') != std::string::npos) return false;
+                DeviceColumn ch = EvaluateExprOnGpu(state, input, *earg, site, GetChildCompiled(node, earg_idx, *earg));
+                TenzzaDType odt = TENZZA_DTYPE_I64; TryMapLogicalTypeToBridgeDType(fn.return_type, odt);
+                DeviceColumn local_ts;
+                if (dyn_dispatch::RunTzdbZoneEvalOnGpu(state, ch, TENZZA_TZ_TO_LOCAL_TS, zone, LogicalType::TIMESTAMP, local_ts, 0, false)) {
+                    state.RecordKernelLaunch(1ULL);
+                    out_col = EvalUnaryVmOp(state, eop, local_ts, fn.return_type, odt, 0u, static_cast<uint8_t>(local_ts.dtype));
+                    return true;
+                }
+                if (ch.row_count == input.row_count && input.has_filter_bitmask && !input.filter_bitmask.Empty()) {
+                    DeviceBuffer surv_ids; const uint32_t *surv_ptr = nullptr; uint64_t surv = input.row_count;
+                    if (ResolveFilterSurvivingRowsOnGpu(state, input, surv_ids, surv_ptr, surv) && surv < input.row_count) {
+                        if (surv == 0ULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
+                        DeviceColumn cch = GatherColumn(ch, reinterpret_cast<const int32_t *>(surv_ptr), surv, false, state.device_id);
+                        surv_ids.Reset();
+                        if (dyn_dispatch::RunTzdbZoneEvalOnGpu(state, cch, TENZZA_TZ_TO_LOCAL_TS, zone, LogicalType::TIMESTAMP, local_ts, 0, false)) {
+                            state.RecordKernelLaunch(1ULL);
+                            DeviceColumn cres = EvalUnaryVmOp(state, eop, local_ts, fn.return_type, odt, 0u, static_cast<uint8_t>(local_ts.dtype));
+                            out_col = ScatterCompactedColumnToMaskOnGpu(state, cres, input.filter_bitmask, input.row_count);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
             DeviceColumn ch = EvaluateExprOnGpu(state, input, *earg, site, GetChildCompiled(node, earg_idx, *earg));
             TenzzaDType odt = TENZZA_DTYPE_I64; TryMapLogicalTypeToBridgeDType(fn.return_type, odt);
             out_col = EvalUnaryVmOp(state, eop, ch, fn.return_type, odt, 0u, static_cast<uint8_t>(ch.dtype));
@@ -617,7 +656,7 @@ DeviceColumn EvalComparisonOp(ExecRuntimeState &state, const DeviceTable &input,
     const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
     const ExpressionType et = cmp.GetExpressionType();
     DeviceColumn fast_c;
-    if (EvalTsDiffIntervalCmpOnGpu(state, input, cmp, csite, fast_c) || EvalFusedStringComparisonOnGpu(state, input, cmp, csite, fast_c)) return fast_c;
+    if (EvalTsDiffIntervalCmpOnGpu(state, input, cmp, csite, fast_c)) return fast_c;
     const fused_stage_op::FusedStageExecContext sc(state); TenzzaExprOp sop = TENZZA_EOP_EQUAL;
     if (fused_stage_op::ResolveStringExecPolicy(sc).allow_transient_dict && cmp.left && cmp.right &&
         cmp.left->return_type.id() == LogicalTypeId::VARCHAR && cmp.right->return_type.id() == LogicalTypeId::VARCHAR && MapStandardCompareOp(et, sop)) {
@@ -904,8 +943,7 @@ DeviceColumn EvalDynamicStringOp(ExecRuntimeState &state, const DeviceTable &inp
     DeviceColumn r;
     if (dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node)) return r;
     if (NeedsKeyEncodedHostFallback(fn, lname)) return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
-    if ((sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) ||
-        (sp.allow_fused_string_chain && EvalFusedStringChainOnGpu(state, input, fn, csite, r))) return r;
+    if (sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) return r;
 
     if ((lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*" || lname == "prefix" || lname == "suffix" || lname == "contains") &&
         (fn.children.size() == 2u || (lname == "contains" && fn.children.size() == 3u && fn.children[2] && fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR)) &&
@@ -1076,8 +1114,7 @@ DeviceColumn EvalUnicodeCaseOp(ExecRuntimeState &state, const DeviceTable &input
     const fused_stage_op::FusedStageExecContext sc(state);
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
     DeviceColumn r;
-    if ((sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) ||
-        (sp.allow_fused_string_chain && EvalFusedStringChainOnGpu(state, input, fn, csite, r))) return r;
+    if (sp.allow_transient_dict && EvalTransientDictStringChainOnGpu(state, input, fn, csite, r)) return r;
     if ((lname == "lower" || lname == "upper") && fn.children.size() == 1u && fn.children[0] &&
         fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR && fn.return_type.id() == LogicalTypeId::VARCHAR) {
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type); CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
@@ -1188,6 +1225,8 @@ DeviceColumn EvalTemporalExtOp(ExecRuntimeState &state, const DeviceTable &input
                              fn.return_type.id() == LogicalTypeId::INTERVAL ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_U64, expr_cast::kLogicalCast, 0u, key);
     }
     DeviceColumn r;
+    if (node.spec_id != 0u && (node.flags & expr_plan_flags::kDynSpecPostKey) == 0u &&
+        dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node)) return r;
     if (EvalTsDiffExtractOnGpu(state, input, fn, lname, csite, r) ||
         dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node) ||
         EvalKeyEncodedTemporalExtOnGpu(state, input, fn, lname, csite, r, node)) return r;
@@ -1407,7 +1446,9 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
     if (EvalChunkedFixedExprOnGpu(state, input, expr, site, cr)) return cr;
     try {
         DeviceColumn fr;
-        if (CanLowerRootViaVmProgram(cn->kind) && EvalViaExprProgramLowerer(state, input, expr, site, fr)) return fr;
+        const bool prebound_dyn_temporal = (cn->kind == ExprOpDispatchKind::TemporalExt && cn->spec_id != 0u &&
+                                            (cn->flags & expr_plan_flags::kDynSpecPostKey) == 0u);
+        if (CanLowerRootViaVmProgram(cn->kind) && !prebound_dyn_temporal && EvalViaExprProgramLowerer(state, input, expr, site, fr)) return fr;
         return kExprOpTable[kidx](state, input, expr, *cn, site);
     } catch (const FlatVarcharOverflowException &) {
         if (EvalChunkedFixedExprOnGpuFallback(state, input, expr, site, cr)) return cr;

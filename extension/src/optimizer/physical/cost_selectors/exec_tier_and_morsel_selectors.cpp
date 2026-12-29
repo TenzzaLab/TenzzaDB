@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Scan/filter/window lowering metadata and resident-passthrough AQE policy changes are licensed under LicenseRef-MITNAR-1.0.
 // Phase-2 Cost-Based Selectors 4 & 6 (strict -std=c++11; ZERO executor/ includes):
 //   - SINGLE centralized `ExecutionTier` (`Tier1Base` / `Tier2Spec`) planning gate
 //     with fail-closed `forced_variant` validation against `KernelRegistry`
@@ -62,6 +63,7 @@ static const uint64_t kE4MicrotileMinRows = 65536ULL;
 static const uint64_t kRowGroupRows = 122880ULL;
 static const uint64_t kMinAlignedMorselRows = 18ULL * kRowGroupRows; // 2,211,840 (>= 2,097,152)
 static const uint64_t kMaxAlignedMorselRows = 68ULL * kRowGroupRows; // 8,355,840 (<= 8,388,608)
+static const uint64_t kRowIdPointLookupMaxBuildRows = 65536ULL;
 
 void EnsureAllKernelVariantsRegisteredOnce() {
     static std::once_flag once_flag;
@@ -915,6 +917,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
         case ExecNodeKind::FILTER:
         case ExecNodeKind::PROJECTION:
         case ExecNodeKind::EXPRESSION_GET:
+            if (node.kind == ExecNodeKind::FILTER) {
+                PopulateFilterLoweringDesc(node);
+            }
             node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant =
                 (forced_variant == "expr.e4_microtile") ? "expr.e4_microtile"
@@ -922,6 +927,10 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::WINDOW: {
+            if (!node.window_lowering.has_scratch_facts ||
+                node.window_lowering.expr_scratch_facts.size() != node.expressions.size()) {
+                PopulateWindowScratchFacts(node);
+            }
             const uint64_t vram_budget =
                 EffectiveQueryVramBudgetBytes(hw, effective_vram_budget);
             const uint64_t est_scratch = EstimateBreakerVramBytes(node, node.est_stats);
@@ -940,6 +949,13 @@ void RunSelector4NodeRecursive(ExecNode &node,
             break;
         }
         case ExecNodeKind::SEQ_SCAN:
+            PopulateScanLoweringDesc(node);
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough =
+                node.scan_lowering.CanPassThroughResidentRefs();
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
+                node.scan_lowering.CanWholeCompressedStoreColdLoad();
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan =
+                node.scan_lowering.CanWholeFilteredCompressedScan();
             node.phys_plan.scan_strategy =
                 (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr)
                     ? ScanStrategy::TzdbNativeCpuOrGpu
@@ -956,6 +972,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::DIRECT_STORAGE_SCAN:
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough = false;
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load = false;
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan = false;
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageCpuDecode;
             node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant = "scan.filtered";
@@ -1002,6 +1021,19 @@ void RunSelector4NodeRecursive(ExecNode &node,
     node.phys_plan.set_disable_spec_expr_flag = false;
 
     if (node.kind == ExecNodeKind::SEQ_SCAN || node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+        if (node.kind == ExecNodeKind::SEQ_SCAN) {
+            PopulateScanLoweringDesc(node);
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough =
+                node.scan_lowering.CanPassThroughResidentRefs();
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load =
+                node.scan_lowering.CanWholeCompressedStoreColdLoad();
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan =
+                node.scan_lowering.CanWholeFilteredCompressedScan();
+        } else {
+            node.phys_plan.aqe_fallback.allow_whole_resident_passthrough = false;
+            node.phys_plan.aqe_fallback.allow_whole_compressed_store_cold_load = false;
+            node.phys_plan.aqe_fallback.allow_whole_filtered_compressed_scan = false;
+        }
         if (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageGpuResident;
         } else if (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr) {
@@ -1183,6 +1215,10 @@ void RunSelector4NodeRecursive(ExecNode &node,
     }
 
     if (node.kind == ExecNodeKind::WINDOW) {
+        if (!node.window_lowering.has_scratch_facts ||
+            node.window_lowering.expr_scratch_facts.size() != node.expressions.size()) {
+            PopulateWindowScratchFacts(node);
+        }
         const uint64_t vram_budget =
             EffectiveQueryVramBudgetBytes(hw, effective_vram_budget);
         const uint64_t est_scratch = EstimateBreakerVramBytes(node, node.est_stats);
@@ -1315,6 +1351,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
 
     if (node.kind == ExecNodeKind::FILTER || node.kind == ExecNodeKind::PROJECTION ||
         node.kind == ExecNodeKind::EXPRESSION_GET) {
+        if (node.kind == ExecNodeKind::FILTER) {
+            PopulateFilterLoweringDesc(node);
+        }
         ExprCostShape shape;
         for (size_t i = 0u; i < node.expressions.size(); ++i) {
             if (node.expressions[i]) {
@@ -1630,15 +1669,37 @@ bool IsJoinNodeKind(ExecNodeKind k) {
            k == ExecNodeKind::ASOF_JOIN;
 }
 
+bool IsRowIdPointLookupJoin(const ExecNode &node) {
+    return node.kind == ExecNodeKind::COMPARISON_JOIN &&
+           node.phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+           node.children.size() == 2u && node.children[0] && node.children[1] &&
+           node.phys_plan.row_id_lookup.probe_side <= 1u;
+}
+
+bool IsRowIdPointFetchActive(const ExecNode &node) {
+    if (!IsRowIdPointLookupJoin(node)) {
+        return false;
+    }
+    const size_t build_idx = 1u - static_cast<size_t>(node.phys_plan.row_id_lookup.probe_side);
+    return NodeEstRows(*node.children[build_idx]) <= kRowIdPointLookupMaxBuildRows;
+}
+
+uint64_t SaturatingAddU64(uint64_t a, uint64_t b) {
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    return (a > max_u64 - b) ? max_u64 : (a + b);
+}
+
 uint64_t EstimateEffectiveJoinBreakerVramBytes(const ExecNode &node) {
     if (node.children.size() < 2u || !node.children[0] || !node.children[1]) {
         return EstimateBreakerVramBytes(node, node.est_stats);
     }
     const bool build_is_left =
-        node.phys_plan.swap_join_sides ||
-        node.join_type == JoinType::RIGHT ||
-        node.join_type == JoinType::RIGHT_SEMI ||
-        node.join_type == JoinType::RIGHT_ANTI;
+        IsRowIdPointFetchActive(node)
+            ? (node.phys_plan.row_id_lookup.probe_side == 1u)
+            : (node.phys_plan.swap_join_sides ||
+               node.join_type == JoinType::RIGHT ||
+               node.join_type == JoinType::RIGHT_SEMI ||
+               node.join_type == JoinType::RIGHT_ANTI);
     const size_t build_idx = build_is_left ? 0u : 1u;
     const ExecNode &build_child = *node.children[build_idx];
     const uint64_t build_rows = NodeEstRows(build_child);
@@ -1734,16 +1795,51 @@ void InspectVramAndBreakersRecursive(ExecNode &node,
     if (depth > kMaxTreeDepth) {
         return;
     }
-    for (size_t c = 0u; c < node.children.size(); ++c) {
-        if (node.children[c]) {
-            InspectVramAndBreakersRecursive(*node.children[c], vram_budget, acc, depth + 1);
+    const bool is_rowid_lookup = IsRowIdPointLookupJoin(node);
+    bool rowid_point_fetch_only = false;
+    uint64_t point_fetch_vram = 0ULL;
+    if (is_rowid_lookup) {
+        const size_t probe_idx = static_cast<size_t>(node.phys_plan.row_id_lookup.probe_side);
+        const size_t build_idx = 1u - probe_idx;
+        InspectVramAndBreakersRecursive(*node.children[build_idx], vram_budget, acc, depth + 1);
+        const uint64_t build_rows = NodeEstRows(*node.children[build_idx]);
+        if (build_rows <= kRowIdPointLookupMaxBuildRows) {
+            rowid_point_fetch_only = true;
+            ExecNode &probe_child = *node.children[probe_idx];
+            uint32_t probe_row_bytes = NodeEstRowBytes(probe_child);
+            if (node.phys_plan.row_id_lookup.projected && !probe_child.children.empty() &&
+                probe_child.children[0]) {
+                probe_row_bytes =
+                    std::max(probe_row_bytes, NodeEstRowBytes(*probe_child.children[0]));
+            }
+            point_fetch_vram = cost_detail::SaturatingMulU64(
+                build_rows, static_cast<uint64_t>(probe_row_bytes));
+            probe_child.phys_plan.estimated_vram_bytes = point_fetch_vram;
+            probe_child.opt_estimated_vram_bytes = point_fetch_vram;
+            probe_child.phys_plan.skip_gpu_over_vram = false;
+            if (node.phys_plan.row_id_lookup.projected && !probe_child.children.empty() &&
+                probe_child.children[0]) {
+                probe_child.children[0]->phys_plan.estimated_vram_bytes = point_fetch_vram;
+                probe_child.children[0]->opt_estimated_vram_bytes = point_fetch_vram;
+                probe_child.children[0]->phys_plan.skip_gpu_over_vram = false;
+            }
+        } else {
+            InspectVramAndBreakersRecursive(*node.children[probe_idx], vram_budget, acc, depth + 1);
+        }
+    } else {
+        for (size_t c = 0u; c < node.children.size(); ++c) {
+            if (node.children[c]) {
+                InspectVramAndBreakersRecursive(*node.children[c], vram_budget, acc, depth + 1);
+            }
         }
     }
 
     const uint64_t est_rows = NodeEstRows(node);
     const uint32_t row_bytes = NodeEstRowBytes(node);
     acc.max_est_rows = std::max(acc.max_est_rows, est_rows);
-    acc.max_row_bytes = std::max(acc.max_row_bytes, row_bytes);
+    if (!rowid_point_fetch_only) {
+        acc.max_row_bytes = std::max(acc.max_row_bytes, row_bytes);
+    }
 
     if (node.kind == ExecNodeKind::AGGREGATE && node.has_grouping_sets) {
         acc.has_grouping_sets = true;
@@ -1757,8 +1853,9 @@ void InspectVramAndBreakersRecursive(ExecNode &node,
 
     uint64_t node_vram = 0ULL;
     if (IsJoinNodeKind(node.kind)) {
-        // Use post-Selector-1 build-side VRAM (accounting for swap_join_sides and
-        // RIGHT / RIGHT_SEMI / RIGHT_ANTI build-on-left) rather than stale pre-swap est_vram_bytes.
+        // Use post-Selector-1/2 build-side VRAM (accounting for RowIdPointLookup,
+        // swap_join_sides, and RIGHT / RIGHT_SEMI / RIGHT_ANTI build-on-left) rather than
+        // stale pre-swap est_vram_bytes.
         node_vram = EstimateEffectiveJoinBreakerVramBytes(node);
     } else {
         EstimatedNodeStats eff_vram_stats = node.est_stats;
@@ -1776,12 +1873,9 @@ void InspectVramAndBreakersRecursive(ExecNode &node,
     node.phys_plan.skip_gpu_over_vram = false;
 
     if (IsExecNodePipelineBreaker(node.kind)) {
-        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
-        if (acc.total_working_set_bytes > max_u64 - node_vram) {
-            acc.total_working_set_bytes = max_u64;
-        } else {
-            acc.total_working_set_bytes += node_vram;
-        }
+        const uint64_t added_vram =
+            rowid_point_fetch_only ? SaturatingAddU64(node_vram, point_fetch_vram) : node_vram;
+        acc.total_working_set_bytes = SaturatingAddU64(acc.total_working_set_bytes, added_vram);
 
         if (node_vram > vram_budget && !CanBreakerPartitionStream(node, vram_budget)) {
             node.phys_plan.skip_gpu_over_vram = true;
