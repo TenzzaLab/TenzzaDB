@@ -1,18 +1,231 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unified thread-safe async + sync StageIR compiled-module cache implementation.
+// Hardened with configurable compile-timeout + consecutive slow-compile circuit breaker,
+// atomic current-generation telemetry snapshots, and deadlock-free process-exit teardown.
 
 #include "stage_cache.hpp"
 #include "jit_disk_cache.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace tenzza::jit {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
 
+constexpr uint64_t kDefaultCompileTimeoutMs = 5000ULL;
+constexpr uint64_t kMaxCompileTimeoutMs = 3600000ULL;
+constexpr uint32_t kDefaultCircuitBreakerThreshold = 3u;
+constexpr uint32_t kMaxCircuitBreakerThreshold = 100u;
+constexpr uint64_t kDefaultCircuitBreakerCooldownMs = 30000ULL;
+constexpr uint64_t kMaxCircuitBreakerCooldownMs = 3600000ULL;
+
+bool ParseEnvUint64(const char *name, uint64_t &out) noexcept {
+    const char *raw = std::getenv(name);
+    if (!raw || !*raw) return false;
+    while (*raw && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    if (!*raw || *raw == '-' || *raw == '+') return false;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (end == raw) return false;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return false;
+    out = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+uint64_t EffectiveCompileTimeoutUs() noexcept {
+    uint64_t ms = kDefaultCompileTimeoutMs;
+    if (!ParseEnvUint64("TENZZA_JIT_COMPILE_TIMEOUT_MS", ms)) {
+        return kDefaultCompileTimeoutMs * 1000ULL;
+    }
+    if (ms == 0ULL) return 0ULL;
+    if (ms > kMaxCompileTimeoutMs) ms = kMaxCompileTimeoutMs;
+    return ms * 1000ULL;
+}
+
+uint32_t EffectiveCircuitBreakerThreshold() noexcept {
+    uint64_t val = kDefaultCircuitBreakerThreshold;
+    if (!ParseEnvUint64("TENZZA_JIT_CIRCUIT_BREAKER_THRESHOLD", val)) {
+        return kDefaultCircuitBreakerThreshold;
+    }
+    if (val == 0ULL) return 0u;
+    if (val > kMaxCircuitBreakerThreshold) val = kMaxCircuitBreakerThreshold;
+    return static_cast<uint32_t>(val);
+}
+
+uint64_t EffectiveCircuitBreakerCooldownMs() noexcept {
+    uint64_t ms = kDefaultCircuitBreakerCooldownMs;
+    if (!ParseEnvUint64("TENZZA_JIT_CIRCUIT_BREAKER_COOLDOWN_MS", ms)) {
+        return kDefaultCircuitBreakerCooldownMs;
+    }
+    if (ms == 0ULL) return 1ULL;
+    if (ms > kMaxCircuitBreakerCooldownMs) ms = kMaxCircuitBreakerCooldownMs;
+    return ms;
+}
+
+uint64_t ElapsedUs(SteadyClock::time_point t0) noexcept {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        SteadyClock::now() - t0)
+                        .count();
+    return (us > 0) ? static_cast<uint64_t>(us) : 0ULL;
+}
+
+// Per-StageModuleCache internal state stored outside stage_cache.hpp to keep the header
+// unchanged. All mutable fields except `snap_mu` / `snap_*` are owned by StageModuleCache::mu_.
+// Lock ordering DAG: disk_io_mu_ -> mu_ -> snap_mu (and registry_mu is a pure leaf lock).
+struct StageCacheAux {
+    uint64_t worker_active_gen = 0ULL;
+    std::vector<std::pair<const void *, uint64_t>> sync_in_flight;
+
+    // Consecutive slow-compile / timeout circuit breaker state (owned by StageModuleCache::mu_).
+    uint32_t consecutive_slow_compiles = 0u;
+    bool circuit_open = false;
+    bool half_open_probe_active = false;
+    SteadyClock::time_point circuit_open_until{};
+    std::vector<const void *> probe_entries;
+
+    // Set only if StopWorkerForExit(bounded_for_process_exit=true) actually timed out and
+    // detached the background thread during atexit; avoids invoking driver module unload after
+    // external _dl_fini() teardown.
+    std::atomic<bool> detached_for_exit{false};
+    std::vector<StageModuleHandle> leaked_on_detached_exit;
+
+    // Atomic telemetry snapshot for lock-free/leaf-lock reads from stage_runtime.cpp.
+    mutable std::mutex snap_mu;
+    StageCacheStats snap_stats{};
+    uint32_t snap_current_gen_pending = 0u;
+};
+
+struct StageCacheAuxRegistry {
+    std::mutex mu;
+    std::unordered_map<const StageModuleCache *, std::shared_ptr<StageCacheAux>> by_cache;
+};
+
+// Process-immortal registry so detached threads or immortal StageModuleCache singletons never
+// touch a destroyed static map during _dl_fini(). Non-immortal instances erase themselves in
+// ~StageModuleCache().
+StageCacheAuxRegistry &AuxRegistry() {
+    static StageCacheAuxRegistry *const reg = new StageCacheAuxRegistry();
+    return *reg;
+}
+
+std::shared_ptr<StageCacheAux> GetOrCreateAux(const StageModuleCache *cache) {
+    auto &reg = AuxRegistry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.by_cache.find(cache);
+    if (it != reg.by_cache.end()) return it->second;
+    auto aux = std::make_shared<StageCacheAux>();
+    reg.by_cache.emplace(cache, aux);
+    return aux;
+}
+
+std::shared_ptr<StageCacheAux> FindAux(const StageModuleCache *cache) noexcept {
+    try {
+        auto &reg = AuxRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_cache.find(cache);
+        return (it != reg.by_cache.end()) ? it->second : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void EraseAux(const StageModuleCache *cache) noexcept {
+    try {
+        auto &reg = AuxRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.by_cache.erase(cache);
+    } catch (...) {
+        return;
+    }
+}
+
+bool ErasePointer(std::vector<const void *> &vec, const void *ptr) noexcept {
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (*it == ptr) {
+            vec.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void EraseSyncInFlight(std::vector<std::pair<const void *, uint64_t>> &vec,
+                       const void *ptr) noexcept {
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (it->first == ptr) {
+            vec.erase(it);
+            return;
+        }
+    }
+}
+
+void UpdateAuxSnapshotLocked(StageCacheAux &aux,
+                             const StageCacheStats &stats,
+                             std::size_t pending_size,
+                             bool worker_active,
+                             uint64_t generation,
+                             bool stop) noexcept {
+    uint32_t current_gen_sync = 0u;
+    for (const auto &sp : aux.sync_in_flight) {
+        if (sp.second == generation) ++current_gen_sync;
+    }
+    const uint32_t pending_u32 = static_cast<uint32_t>(pending_size);
+    const uint32_t total_sync = static_cast<uint32_t>(aux.sync_in_flight.size());
+    const uint32_t total_pending = pending_u32 + (worker_active ? 1u : 0u) + total_sync;
+    const uint32_t cur_gen_worker =
+        (worker_active && aux.worker_active_gen == generation) ? 1u : 0u;
+    const uint32_t cur_gen_pending =
+        stop ? 0u : (pending_u32 + cur_gen_worker + current_gen_sync);
+
+    std::lock_guard<std::mutex> slk(aux.snap_mu);
+    aux.snap_stats = stats;
+    aux.snap_stats.pending_jobs = total_pending;
+    aux.snap_current_gen_pending = cur_gen_pending;
+}
+
+void ResetCircuitBreakerLocked(StageCacheAux &aux) noexcept {
+    aux.consecutive_slow_compiles = 0u;
+    aux.circuit_open = false;
+    aux.half_open_probe_active = false;
+    aux.circuit_open_until = SteadyClock::time_point{};
+    aux.probe_entries.clear();
+}
+
 } // namespace
+
+// Internal cross-TU telemetry reader used by stage_runtime.cpp::GetStageJitStats() to obtain
+// an atomic snapshot of StageCacheStats + current-generation active/pending jobs.
+void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache,
+                                     StageCacheStats &stats_out,
+                                     uint32_t &current_gen_pending_out) noexcept {
+    stats_out = {};
+    current_gen_pending_out = 0u;
+    if (auto aux = FindAux(&cache)) {
+        std::lock_guard<std::mutex> slk(aux->snap_mu);
+        stats_out = aux->snap_stats;
+        current_gen_pending_out = aux->snap_current_gen_pending;
+        return;
+    }
+    try {
+        stats_out = cache.Stats();
+        current_gen_pending_out = stats_out.pending_jobs;
+    } catch (...) {
+        stats_out = {};
+        current_gen_pending_out = 0u;
+    }
+}
 
 void PopulateDefaultDiskCallbacks(StageCompileCallbacks &callbacks) {
     callbacks.load_disk_or_seed = [](const StageCacheKey &key,
@@ -41,11 +254,15 @@ StageModuleCache::StageModuleCache(std::size_t capacity,
     : capacity_(capacity),
       max_pending_(max_pending),
       callbacks_(std::move(callbacks)),
-      completed_(capacity) {}
+      completed_(capacity) {
+    auto aux = GetOrCreateAux(this);
+    UpdateAuxSnapshotLocked(*aux, stats_, 0u, false, generation_, stop_);
+}
 
 StageModuleCache::~StageModuleCache() {
     StopWorkerForExit(/*bounded_for_process_exit=*/false);
     completed_.Clear();
+    EraseAux(this);
 }
 
 void StageModuleCache::EnsureWorkerStartedLocked() {
@@ -68,6 +285,7 @@ void StageModuleCache::RemoveInflightLocked(const std::shared_ptr<Entry> &target
 void StageModuleCache::StopWorkerForExit(bool bounded_for_process_exit,
                                          std::chrono::milliseconds exit_timeout) {
     stopping_.store(true, std::memory_order_release);
+    auto aux = FindAux(this);
     std::thread to_join;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -86,6 +304,11 @@ void StageModuleCache::StopWorkerForExit(bool bounded_for_process_exit,
             }
         }
         inflight_.clear();
+        if (aux) {
+            ResetCircuitBreakerLocked(*aux);
+            UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,
+                                    stop_);
+        }
         if (worker_.joinable()) {
             to_join = std::move(worker_);
         }
@@ -103,6 +326,9 @@ void StageModuleCache::StopWorkerForExit(bool bounded_for_process_exit,
     if (bounded_for_process_exit) {
         std::unique_lock<std::mutex> lk(mu_);
         const bool exited = done_cv_.wait_for(lk, exit_timeout, [&] { return worker_exited_; });
+        if (!exited && aux) {
+            aux->detached_for_exit.store(true, std::memory_order_release);
+        }
         lk.unlock();
         if (!exited) {
             to_join.detach();
@@ -113,13 +339,18 @@ void StageModuleCache::StopWorkerForExit(bool bounded_for_process_exit,
 }
 
 void StageModuleCache::Clear(bool clear_disk) {
+    if (stopping_.load(std::memory_order_acquire)) {
+        return;
+    }
     // Set bypass-seed state unconditionally so Clear() honors B5 contract: subsequent
     // async lookups after Clear() observe MISS_ENQUEUED rather than read-only seed hits.
     seed_bypassed_.store(true, std::memory_order_release);
 
+    auto aux = GetOrCreateAux(this);
     CompletedLru retired(capacity_);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return;
         ++generation_;
         for (const auto &job : pending_) {
             if (job->entry->state == EntryState::Pending) {
@@ -137,12 +368,14 @@ void StageModuleCache::Clear(bool clear_disk) {
         inflight_.clear();
         completed_.Swap(retired);
         stats_.resident_modules = 0u;
+        ResetCircuitBreakerLocked(*aux);
+        UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_, stop_);
     }
     done_cv_.notify_all();
     // `retired` modules are released here outside mu_.
     retired.Clear();
 
-    if (clear_disk && callbacks_.clear_disk) {
+    if (clear_disk && callbacks_.clear_disk && !stopping_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> disk_lk(disk_io_mu_);
         try {
             callbacks_.clear_disk();
@@ -161,9 +394,12 @@ bool StageModuleCache::IsSeedBypassed() const noexcept {
 }
 
 StageCacheStats StageModuleCache::Stats() const {
+    auto aux = FindAux(this);
     std::lock_guard<std::mutex> lk(mu_);
     StageCacheStats out = stats_;
-    out.pending_jobs = static_cast<uint32_t>(pending_.size() + (worker_active_ ? 1u : 0u));
+    const uint32_t sync_n = aux ? static_cast<uint32_t>(aux->sync_in_flight.size()) : 0u;
+    out.pending_jobs =
+        static_cast<uint32_t>(pending_.size()) + (worker_active_ ? 1u : 0u) + sync_n;
     return out;
 }
 
@@ -188,33 +424,32 @@ StageModuleHandle StageModuleCache::CompileAndLoad(const StageCompileRequest &re
         stopping_.load(std::memory_order_acquire)) {
         return {};
     }
+    const uint64_t timeout_us = EffectiveCompileTimeoutUs();
     const auto t0 = SteadyClock::now();
     try {
         if (!callbacks_.compile_to_binary(req, binary_out, stopping_) || binary_out.empty()) {
             binary_out.clear();
-            compile_us_out = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0)
-                    .count());
+            compile_us_out = ElapsedUs(t0);
             return {};
         }
-        if (stopping_.load(std::memory_order_acquire)) {
+        const uint64_t compile_only_us = ElapsedUs(t0);
+        if (stopping_.load(std::memory_order_acquire) ||
+            (timeout_us > 0ULL && compile_only_us > timeout_us)) {
             binary_out.clear();
+            compile_us_out = compile_only_us;
             return {};
         }
         StageModuleHandle mod = callbacks_.load_binary(req.key, binary_out, stopping_);
-        compile_us_out = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0)
-                .count());
-        if (!mod) {
+        compile_us_out = ElapsedUs(t0);
+        if (!mod || stopping_.load(std::memory_order_acquire) ||
+            (timeout_us > 0ULL && compile_us_out > timeout_us)) {
             binary_out.clear();
             return {};
         }
         return mod;
     } catch (...) {
         binary_out.clear();
-        compile_us_out = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0)
-                .count());
+        compile_us_out = ElapsedUs(t0);
         return {};
     }
 }
@@ -248,14 +483,21 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
                                                    bool clear_worker_active,
                                                    StageModuleHandle &module_out) {
     module_out.reset();
+    auto aux = GetOrCreateAux(this);
     std::shared_ptr<Entry> retired;
     StageModuleHandle discard_mod;
     StageCacheStatus status = StageCacheStatus::COMPILE_FAILED;
+    bool keep_discard_alive_for_detached_exit = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (clear_worker_active) {
             worker_active_ = false;
         }
+        if (from_sync) {
+            EraseSyncInFlight(aux->sync_in_flight, entry.get());
+        }
+        const bool was_probe = ErasePointer(aux->probe_entries, entry.get());
+
         if (stop_ || gen != generation_) {
             RemoveInflightLocked(entry);
             if (entry->state == EntryState::Pending) {
@@ -263,12 +505,22 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
                 entry->resolved_status =
                     stop_ ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
             }
+            if (was_probe) {
+                aux->half_open_probe_active = false;
+            }
             discard_mod = std::move(mod);
+            if (stop_ && aux->detached_for_exit.load(std::memory_order_acquire) && discard_mod) {
+                aux->leaked_on_detached_exit.push_back(std::move(discard_mod));
+                keep_discard_alive_for_detached_exit = true;
+            }
             status = stop_ ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
         } else {
             RemoveInflightLocked(entry);
             stats_.total_compile_us += compile_us;
             if (mod) {
+                aux->consecutive_slow_compiles = 0u;
+                aux->circuit_open = false;
+                aux->half_open_probe_active = false;
                 entry->module = mod;
                 entry->state = EntryState::Ready;
                 entry->resolved_status =
@@ -291,6 +543,22 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
                 module_out = std::move(mod);
                 status = entry->resolved_status;
             } else {
+                const uint64_t timeout_us = EffectiveCompileTimeoutUs();
+                const bool timed_out = (timeout_us > 0ULL && compile_us > timeout_us);
+                if (timed_out) {
+                    ++aux->consecutive_slow_compiles;
+                    const uint32_t threshold = EffectiveCircuitBreakerThreshold();
+                    if ((threshold > 0u && aux->consecutive_slow_compiles >= threshold) ||
+                        was_probe) {
+                        aux->circuit_open = true;
+                        aux->circuit_open_until =
+                            SteadyClock::now() +
+                            std::chrono::milliseconds(EffectiveCircuitBreakerCooldownMs());
+                    }
+                }
+                if (was_probe) {
+                    aux->half_open_probe_active = false;
+                }
                 entry->state = EntryState::Failed;
                 entry->resolved_status = StageCacheStatus::COMPILE_FAILED;
                 ++stats_.compile_errors;
@@ -310,11 +578,14 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
                 status = StageCacheStatus::COMPILE_FAILED;
             }
         }
+        UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_, stop_);
     }
     done_cv_.notify_all();
     // Release any evicted or discarded handle outside mu_.
     retired.reset();
-    discard_mod.reset();
+    if (!keep_discard_alive_for_detached_exit) {
+        discard_mod.reset();
+    }
     return status;
 }
 
@@ -323,7 +594,10 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                                               bool block,
                                               bool allow_seed) {
     module_out.reset();
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    auto aux = GetOrCreateAux(this);
+    bool saw_clear_retry = false;
+
+    for (int attempt = 0; attempt < 16; ++attempt) {
         std::shared_ptr<Entry> entry;
         std::shared_ptr<Job> stolen_job;
         uint64_t gen = 0ULL;
@@ -337,6 +611,8 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
             if (auto cached = completed_.Get(req.key)) {
                 if (cached->state == EntryState::Ready && cached->module) {
                     ++stats_.hits;
+                    UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_,
+                                            generation_, stop_);
                     module_out = cached->module;
                     return StageCacheStatus::HIT_MEM;
                 }
@@ -356,6 +632,8 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
             if (existing) {
                 if (!block) {
                     ++stats_.async_deduped;
+                    UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_,
+                                            generation_, stop_);
                     return StageCacheStatus::MISS_ENQUEUED;
                 }
                 // Steal unstarted queued job so sync callers never stall behind slow queue entries.
@@ -363,6 +641,10 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                     if ((*pit)->entry == existing) {
                         stolen_job = std::move(*pit);
                         pending_.erase(pit);
+                        aux->sync_in_flight.emplace_back(stolen_job->entry.get(),
+                                                         stolen_job->generation);
+                        UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_,
+                                                generation_, stop_);
                         break;
                     }
                 }
@@ -378,6 +660,7 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                         return StageCacheStatus::COMPILE_FAILED;
                     }
                     if (stop_) return StageCacheStatus::STOPPED;
+                    saw_clear_retry = true;
                     continue;
                 }
             } else {
@@ -387,6 +670,8 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                 effective_allow_seed =
                     allow_seed && !seed_bypassed_.load(std::memory_order_acquire);
                 inflight_.emplace_back(req.key, entry);
+                UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,
+                                        stop_);
                 run_disk_then_compile = true;
             }
         }
@@ -401,6 +686,7 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                 compile_us, /*from_sync=*/true, /*clear_worker_active=*/false, module_out);
             if (st == StageCacheStatus::MISS_ENQUEUED &&
                 !stopping_.load(std::memory_order_acquire)) {
+                saw_clear_retry = true;
                 continue;
             }
             return st;
@@ -469,15 +755,21 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                     }
                     module_out = std::move(disk_mod);
                 }
+                UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,
+                                        stop_);
             }
             done_cv_.notify_all();
             retired.reset();
             discard_mod.reset();
-            if (retry_after_clear) continue;
+            if (retry_after_clear) {
+                saw_clear_retry = true;
+                continue;
+            }
             return hit_status;
         }
 
-        // Disk & seed miss: enqueue bounded async compile or compile inline when sync.
+        // Disk & seed miss: apply slow-compile circuit breaker, then enqueue bounded async
+        // compile or compile inline when sync.
         bool compile_inline = false;
         bool retry_after_clear = false;
         bool notify_done = false;
@@ -496,43 +788,87 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                 retry_after_clear = block;
                 early_status = StageCacheStatus::MISS_ENQUEUED;
                 if (!block) notify_done = true;
-            } else if (!block) {
-                const std::size_t active_q = pending_.size() + (worker_active_ ? 1u : 0u);
-                if (max_pending_ == 0u || active_q >= max_pending_) {
-                    RemoveInflightLocked(entry);
-                    entry->state = EntryState::Aborted;
-                    entry->resolved_status = StageCacheStatus::MISS_QUEUE_FULL;
-                    early_status = StageCacheStatus::MISS_QUEUE_FULL;
-                    notify_done = true;
-                } else {
-                    try {
-                        auto job = std::make_shared<Job>(Job{req, entry, gen});
-                        EnsureWorkerStartedLocked();
-                        if (entry->sync_waiters > 0u) {
-                            pending_.push_front(std::move(job));
-                        } else {
-                            pending_.push_back(std::move(job));
-                        }
-                        ++stats_.async_enqueued;
-                        early_status = StageCacheStatus::MISS_ENQUEUED;
-                    } catch (...) {
-                        RemoveInflightLocked(entry);
-                        entry->state = EntryState::Aborted;
-                        entry->resolved_status = StageCacheStatus::COMPILE_FAILED;
-                        early_status = StageCacheStatus::COMPILE_FAILED;
-                        notify_done = true;
+            } else {
+                bool allow_compile = true;
+                bool register_probe = false;
+                if (aux->circuit_open) {
+                    if (EffectiveCircuitBreakerThreshold() == 0u) {
+                        aux->circuit_open = false;
+                        aux->half_open_probe_active = false;
+                    } else if (!aux->half_open_probe_active &&
+                               SteadyClock::now() >= aux->circuit_open_until) {
+                        aux->half_open_probe_active = true;
+                        register_probe = true;
+                    } else {
+                        allow_compile = false;
                     }
                 }
-            } else {
-                compile_inline = true;
+
+                if (!allow_compile) {
+                    RemoveInflightLocked(entry);
+                    entry->state = EntryState::Aborted;
+                    entry->resolved_status =
+                        block ? StageCacheStatus::COMPILE_FAILED
+                              : StageCacheStatus::MISS_QUEUE_FULL;
+                    early_status = entry->resolved_status;
+                    notify_done = true;
+                } else if (!block) {
+                    const std::size_t active_q = pending_.size() + (worker_active_ ? 1u : 0u);
+                    if (max_pending_ == 0u || active_q >= max_pending_) {
+                        if (register_probe) {
+                            aux->half_open_probe_active = false;
+                        }
+                        RemoveInflightLocked(entry);
+                        entry->state = EntryState::Aborted;
+                        entry->resolved_status = StageCacheStatus::MISS_QUEUE_FULL;
+                        early_status = StageCacheStatus::MISS_QUEUE_FULL;
+                        notify_done = true;
+                    } else {
+                        try {
+                            auto job = std::make_shared<Job>(Job{req, entry, gen});
+                            EnsureWorkerStartedLocked();
+                            if (register_probe) {
+                                aux->probe_entries.push_back(entry.get());
+                            }
+                            if (entry->sync_waiters > 0u) {
+                                pending_.push_front(std::move(job));
+                            } else {
+                                pending_.push_back(std::move(job));
+                            }
+                            ++stats_.async_enqueued;
+                            early_status = StageCacheStatus::MISS_ENQUEUED;
+                        } catch (...) {
+                            if (register_probe) {
+                                ErasePointer(aux->probe_entries, entry.get());
+                                aux->half_open_probe_active = false;
+                            }
+                            RemoveInflightLocked(entry);
+                            entry->state = EntryState::Aborted;
+                            entry->resolved_status = StageCacheStatus::COMPILE_FAILED;
+                            early_status = StageCacheStatus::COMPILE_FAILED;
+                            notify_done = true;
+                        }
+                    }
+                } else {
+                    if (register_probe) {
+                        aux->probe_entries.push_back(entry.get());
+                    }
+                    aux->sync_in_flight.emplace_back(entry.get(), gen);
+                    compile_inline = true;
+                }
             }
+            UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,
+                                    stop_);
         }
 
         if (notify_done) {
             done_cv_.notify_all();
             return early_status;
         }
-        if (retry_after_clear) continue;
+        if (retry_after_clear) {
+            saw_clear_retry = true;
+            continue;
+        }
         if (!compile_inline) {
             work_cv_.notify_one();
             return early_status;
@@ -547,15 +883,17 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
             /*from_sync=*/true, /*clear_worker_active=*/false, module_out);
         if (st == StageCacheStatus::MISS_ENQUEUED &&
             !stopping_.load(std::memory_order_acquire)) {
+            saw_clear_retry = true;
             continue;
         }
         return st;
     }
-    return stopping_.load(std::memory_order_acquire) ? StageCacheStatus::STOPPED
-                                                     : StageCacheStatus::COMPILE_FAILED;
+    if (stopping_.load(std::memory_order_acquire)) return StageCacheStatus::STOPPED;
+    return saw_clear_retry ? StageCacheStatus::MISS_QUEUE_FULL : StageCacheStatus::COMPILE_FAILED;
 }
 
 void StageModuleCache::WorkerLoop() {
+    auto aux = FindAux(this);
     try {
         WorkerLoopBody();
     } catch (...) {
@@ -565,6 +903,10 @@ void StageModuleCache::WorkerLoop() {
         std::lock_guard<std::mutex> lk(mu_);
         worker_active_ = false;
         worker_exited_ = true;
+        if (aux) {
+            UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,
+                                    stop_);
+        }
         // Notify while holding mu_ so a detached worker exiting during bounded teardown
         // never touches done_cv_ after a waiter observes worker_exited_ and destroys *this.
         done_cv_.notify_all();
@@ -572,6 +914,7 @@ void StageModuleCache::WorkerLoop() {
 }
 
 void StageModuleCache::WorkerLoopBody() {
+    auto aux = GetOrCreateAux(this);
     for (;;) {
         std::shared_ptr<Job> job;
         {
@@ -581,6 +924,9 @@ void StageModuleCache::WorkerLoopBody() {
             job = std::move(pending_.front());
             pending_.pop_front();
             worker_active_ = true;
+            aux->worker_active_gen = job->generation;
+            UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,
+                                    stop_);
         }
 
         std::vector<uint8_t> binary;

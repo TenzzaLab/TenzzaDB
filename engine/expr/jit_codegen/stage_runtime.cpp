@@ -62,6 +62,58 @@ bool IsTruthyEnv(const char *name) {
     return low == "1" || low == "true" || low == "yes" || low == "on";
 }
 
+uint32_t ParseBoundedComplexityEnv(const char *name,
+                                   uint32_t default_val,
+                                   uint32_t hard_cap) noexcept {
+    const char *raw = std::getenv(name);
+    if (!raw || !*raw) return default_val;
+    while (*raw && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    if (!*raw || *raw == '-' || *raw == '+') return default_val;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (end == raw) return default_val;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return default_val;
+    return (parsed > static_cast<unsigned long long>(hard_cap))
+               ? hard_cap
+               : static_cast<uint32_t>(parsed);
+}
+
+uint32_t EffectiveStageMaxActiveCols() noexcept {
+    return ParseBoundedComplexityEnv("TENZZA_JIT_MAX_ACTIVE_COLS", kStageMaxActiveCols,
+                                     kStageMaxActiveCols);
+}
+
+uint32_t EffectiveStageMaxInstrs() noexcept {
+    return ParseBoundedComplexityEnv("TENZZA_JIT_MAX_INSTRS", kStageMaxInstrs, kStageMaxInstrs);
+}
+
+std::size_t ActiveStageColumnCount(const StageIR &ir) noexcept {
+    return !ir.col_loads.entries.empty() ? ir.col_loads.entries.size() : ir.columns.size();
+}
+
+bool ExceedsStageComplexityCaps(const StageIR &ir, string *reason_out = nullptr) {
+    const uint32_t max_cols = EffectiveStageMaxActiveCols();
+    const uint32_t max_instrs = EffectiveStageMaxInstrs();
+    if (ActiveStageColumnCount(ir) > static_cast<std::size_t>(max_cols)) {
+        if (reason_out) *reason_out = "StageIR active column circuit breaker exceeded (cap <= 24)";
+        return true;
+    }
+    if (ir.instrs.size() > static_cast<std::size_t>(max_instrs)) {
+        if (reason_out) *reason_out = "StageIR instruction circuit breaker exceeded (cap <= 128)";
+        return true;
+    }
+    if (ir.filters.size() > kStageMaxFilters) {
+        if (reason_out) *reason_out = "StageIR filter clause budget exceeded";
+        return true;
+    }
+    if (ir.probes.size() > kStageMaxProbes) {
+        if (reason_out) *reason_out = "StageIR probe budget exceeded";
+        return true;
+    }
+    return false;
+}
+
 struct StageCompilePayload {
     StageIR canonical_ir;
     StageSignature signature;
@@ -71,17 +123,25 @@ struct StageCompilePayload {
 // so post-Clear() async lookups honor B5 cold-miss semantics (MISS_ENQUEUED) deterministically.
 std::atomic<bool> g_clear_bypass_disk{false};
 std::atomic<bool> g_stage_runtime_started{false};
+std::atomic<bool> g_stage_runtime_exiting{false};
 std::atomic<StageModuleCache *> g_stage_cache_ptr{nullptr};
 
 void StopStageCacheWorkerAtExit() {
+    g_stage_runtime_exiting.store(true, std::memory_order_release);
     if (auto *inst = g_stage_cache_ptr.load(std::memory_order_acquire)) {
         inst->StopWorkerForExit(/*bounded_for_process_exit=*/true,
-                                std::chrono::milliseconds(30000));
+                                std::chrono::milliseconds(2500));
     }
 }
 
-StageModuleCache &GlobalStageCache() {
-    static StageModuleCache *const inst = [] {
+StageModuleCache &GlobalStageCache(int init_device_id = 0) {
+    static StageModuleCache *const inst = [init_device_id] {
+        // Initialize GPU runtime primary context and dlopen libnvrtc/libcuda strictly BEFORE
+        // registering our LIFO std::atexit handler so StopStageCacheWorkerAtExit() always runs
+        // before libcudart/libcuda/libnvrtc teardown.
+        if (init_device_id >= 0) {
+            (void)BindDevice(init_device_id);
+        }
         (void)RtcAvailable();
         StageCompileCallbacks cbs{};
         PopulateDefaultDiskCallbacks(cbs);
@@ -94,6 +154,9 @@ StageModuleCache &GlobalStageCache() {
                                     std::vector<uint8_t> &bytes_out,
                                     bool &from_seed_out) -> bool {
             from_seed_out = false;
+            if (g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+                return false;
+            }
             if (g_clear_bypass_disk.load(std::memory_order_acquire)) {
                 return false;
             }
@@ -107,7 +170,10 @@ StageModuleCache &GlobalStageCache() {
                                    std::vector<uint8_t> &bytes_out,
                                    const std::atomic<bool> &stopping) -> bool {
             bytes_out.clear();
-            if (stopping.load(std::memory_order_acquire)) return false;
+            if (stopping.load(std::memory_order_acquire) ||
+                g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+                return false;
+            }
             string source = req.source_code;
             if (source.empty()) {
                 const auto *payload =
@@ -122,24 +188,33 @@ StageModuleCache &GlobalStageCache() {
                 }
                 source = emitted.source;
             }
-            if (stopping.load(std::memory_order_acquire)) return false;
+            if (stopping.load(std::memory_order_acquire) ||
+                g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+                return false;
+            }
             return CompileToBinaryBytes(req.key.device_id, req.key.gpu_arch, source, bytes_out);
         };
 
         cbs.load_binary = [](const StageCacheKey &key,
                              const std::vector<uint8_t> &bytes,
                              const std::atomic<bool> &stopping) -> StageModuleHandle {
-            if (stopping.load(std::memory_order_acquire) || bytes.empty()) return {};
+            if (stopping.load(std::memory_order_acquire) ||
+                g_stage_runtime_exiting.load(std::memory_order_acquire) || bytes.empty()) {
+                return {};
+            }
             auto mod = LoadFromBinaryBytes(bytes, key.kernel_name, key.device_id);
             return std::static_pointer_cast<void>(std::move(mod));
         };
 
         auto *cache = new StageModuleCache(/*capacity=*/128u, /*max_pending=*/32u, std::move(cbs));
-        if (g_clear_bypass_disk.load(std::memory_order_acquire)) {
+        if (g_clear_bypass_disk.load(std::memory_order_seq_cst)) {
             cache->Clear(/*clear_disk=*/false);
         }
-        g_stage_cache_ptr.store(cache, std::memory_order_release);
-        g_stage_runtime_started.store(true, std::memory_order_release);
+        g_stage_cache_ptr.store(cache, std::memory_order_seq_cst);
+        g_stage_runtime_started.store(true, std::memory_order_seq_cst);
+        if (g_clear_bypass_disk.load(std::memory_order_seq_cst) && !cache->IsSeedBypassed()) {
+            cache->Clear(/*clear_disk=*/false);
+        }
         (void)std::atexit(&StopStageCacheWorkerAtExit);
         return cache;
     }();
@@ -608,6 +683,9 @@ void PruneDeadStageInstrs(StageIR &raw_ir) {
 
 bool FinalizeBuiltPlan(StageIR &raw_ir, StageBuiltPlan &plan_out, string &error_out) {
     PruneDeadStageInstrs(raw_ir);
+    if (raw_ir.instrs.size() > static_cast<std::size_t>(EffectiveStageMaxInstrs())) {
+        return FailBuild(error_out, "StageIR instruction circuit breaker exceeded (cap <= 128)");
+    }
     if (!CanonicalizeStageIR(raw_ir, plan_out.canonical_ir, plan_out.bindings, plan_out.signature,
                              error_out)) {
         return false;
@@ -667,6 +745,7 @@ bool IsStageTopNForced() noexcept {
 bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
     error_out.clear();
     if (!ValidateStageIR(canonical_ir, error_out)) return false;
+    if (ExceedsStageComplexityCaps(canonical_ir, &error_out)) return false;
 
     std::array<int32_t, kStageMaxRegs> reg_dt{};
     reg_dt.fill(-1);
@@ -912,6 +991,11 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
     return true;
 }
 
+// Defined in stage_cache.cpp to read an atomic telemetry snapshot without altering stage_cache.hpp.
+void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache,
+                                     StageCacheStats &stats_out,
+                                     uint32_t &current_gen_pending_out) noexcept;
+
 StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                     const StageSignature &sig,
                                     int device_id,
@@ -920,7 +1004,12 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                     std::shared_ptr<CompiledJitModule> &module_out,
                                     bool allow_seed) {
     module_out.reset();
-    if (!RtcAvailable()) return StageCacheStatus::STOPPED;
+    if (g_stage_runtime_exiting.load(std::memory_order_acquire) || !RtcAvailable()) {
+        return StageCacheStatus::STOPPED;
+    }
+    if (ExceedsStageComplexityCaps(canonical_ir)) {
+        return StageCacheStatus::STOPPED;
+    }
 
     const string hex = sig.FormatHex();
     const string arch_tag = RtcTargetArchTag(device_id, arch_hint);
@@ -934,7 +1023,7 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
     req.payload = std::make_shared<StageCompilePayload>(StageCompilePayload{canonical_ir, sig});
 
     StageModuleHandle raw_handle;
-    auto &cache = GlobalStageCache();
+    auto &cache = GlobalStageCache(device_id);
     const StageCacheStatus st =
         block ? cache.LookupOrCompileSync(req, raw_handle, allow_seed)
               : cache.LookupOrEnqueueAsync(req, raw_handle, allow_seed);
@@ -949,13 +1038,17 @@ void GetStageJitStats(TenzzaExprJitStats &stats_out) noexcept {
     try {
         if (!RtcAvailable()) return;
         if (g_stage_runtime_started.load(std::memory_order_acquire)) {
-            const StageCacheStats st = GlobalStageCache().Stats();
+            StageCacheStats st{};
+            uint32_t current_gen_pending = 0u;
+            ReadStageCacheTelemetrySnapshot(GlobalStageCache(), st, current_gen_pending);
             stats_out.cache_hits = st.hits + st.disk_hits + st.seed_hits;
             stats_out.cache_misses = st.misses;
             // Preserve frozen TenzzaExprJitStats contract: async_enqueued tracks all
-            // completed + in-flight compiles so callers waiting for zero in-flight jobs
-            // via (compile_succeeded + compile_failed) >= async_enqueued observe exact quiescence.
-            stats_out.async_enqueued = st.compile_ok + st.compile_errors + st.pending_jobs;
+            // completed + current-generation in-flight compiles so callers waiting for
+            // quiescence via (compile_succeeded + compile_failed) >= async_enqueued observe
+            // exact quiescence without transient dips on sync-steal or stale pre-Clear jobs.
+            stats_out.async_enqueued = st.compile_ok + st.compile_errors +
+                                       static_cast<uint64_t>(current_gen_pending);
             stats_out.compile_succeeded = st.compile_ok;
             stats_out.compile_failed = st.compile_errors;
             stats_out.evictions = st.evictions;
@@ -970,9 +1063,10 @@ void GetStageJitStats(TenzzaExprJitStats &stats_out) noexcept {
 
 void ClearStageRuntimeCache(bool clear_disk) noexcept {
     try {
-        g_clear_bypass_disk.store(true, std::memory_order_release);
-        if (g_stage_runtime_started.load(std::memory_order_acquire)) {
-            GlobalStageCache().Clear(clear_disk);
+        if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
+        g_clear_bypass_disk.store(true, std::memory_order_seq_cst);
+        if (auto *cache = g_stage_cache_ptr.load(std::memory_order_seq_cst)) {
+            cache->Clear(clear_disk);
         } else if (clear_disk) {
             ClearDiskCache();
         }

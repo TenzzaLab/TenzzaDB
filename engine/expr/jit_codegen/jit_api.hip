@@ -122,8 +122,9 @@ int32_t TryRunStageExprProject(const TenzzaExprProgramDesc *program,
 #endif
 
     std::shared_ptr<CompiledJitModule> module;
+    const bool effective_block = block_for_compile || ShouldBlockStageCompile();
     const StageCacheStatus cst = AcquireStageModule(
-        built.canonical_ir, built.signature, device_id, arch, block_for_compile, module);
+        built.canonical_ir, built.signature, device_id, arch, effective_block, module);
     if (cst == StageCacheStatus::MISS_ENQUEUED) return TENZZA_EXPR_JIT_MISS_ENQUEUED;
     if (cst == StageCacheStatus::COMPILE_FAILED) return TENZZA_EXPR_JIT_COMPILE_FAILED;
     if (!StageCacheStatusHasModule(cst) || !module) return TENZZA_EXPR_JIT_UNAVAILABLE;
@@ -253,10 +254,13 @@ extern "C" int32_t tenzza_expr_jit_compute_signature(const TenzzaExprProgramDesc
         referenced[ins.src0_reg] = 1u;
     }
     std::vector<tenzza::jit::StageResolvedInput> resolved;
-    resolved.reserve(count);
+    resolved.reserve(std::min<uint32_t>(count, tenzza::jit::kStageMaxActiveCols));
     std::vector<uint32_t> col_map(count, UINT32_MAX);
     for (uint32_t i = 0u; i < count; ++i) {
         if (referenced[i] == 0u) continue;
+        if (resolved.size() >= tenzza::jit::kStageMaxActiveCols) {
+            return TENZZA_EXPR_JIT_UNAVAILABLE;
+        }
         const auto &v = inputs[i];
         if (!tenzza::jit::IsScalarExprDType(v.dtype) || v.d_indexed_row_ids != nullptr) {
             return TENZZA_EXPR_JIT_UNAVAILABLE;
