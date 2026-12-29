@@ -39,7 +39,7 @@ constexpr uint32_t kMinRadixPartitions = 4u;
 constexpr uint32_t kMaxRadixPartitions = 256u;
 constexpr uint32_t kDefaultRadixPartitions = 32u;
 constexpr uint64_t kMinSpillSlabBytes = 8192ULL;
-constexpr uint64_t kMaxSpillSlabBytes = 131072ULL;
+constexpr uint64_t kMaxSpillSlabBytes = 524288ULL;
 constexpr uint32_t kSpillSlabHeaderBytes = 16u;
 constexpr uint32_t kSpillAggFlagInputU64 = 1u << 0u;
 constexpr uint32_t kSpillAggFlagInputSigned = 1u << 1u;
@@ -273,11 +273,21 @@ __device__ __forceinline__ void DrainSpillCqesDevice(SpillAggKernelState *st, Ma
     }
 }
 
+__device__ __forceinline__ void SpillWavePollBackoff(uint32_t ns_hint) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    __nanosleep(ns_hint);
+#else
+    const uint64_t t_end = clock64() + static_cast<uint64_t>(ns_hint);
+    while (clock64() < t_end) {
+    }
+#endif
+}
+
 __device__ __forceinline__ void PrefetchNextRgsDevice(SpillAggKernelState *st, MappedRingHeader *hdr,
                                                       GpuIoSqEntry *sq, const volatile uint32_t *d_cancel_flag) {
     if (st->is_resident != 0u) return;
     const uint32_t C = st->num_input_cols;
-    for (int k = 0; k < 4 && !SpillAbortTripped(hdr, d_cancel_flag, st); ++k) {
+    for (int k = 0; k < 8 && !SpillAbortTripped(hdr, d_cancel_flag, st); ++k) {
         if (st->next_rg_to_issue >= st->num_rgs || st->sq_inflight_rg + C > st->max_inflight_rg) break;
         if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
             C + 16u >= hdr->ring_capacity) break;
@@ -320,13 +330,14 @@ __global__ void SpillAcquireRgKernel(SpillAggKernelState *st, MappedRingHeader *
             if (st->group_overflow == 0u) st->device_abort_seen = 1u;
             break;
         }
-        DrainSpillCqesDevice(st, hdr, cq, d_cancel_flag, 32);
+        DrainSpillCqesDevice(st, hdr, cq, d_cancel_flag, 64);
         PrefetchNextRgsDevice(st, hdr, sq, d_cancel_flag);
         uint32_t rg = 0u;
         if (SpillQueueTryPop(&st->ready_rg_q, rg, hdr, d_cancel_flag, st)) {
             st->cur_rg_id = rg; st->cur_rg_slot = st->rg_slots[rg].filter_slot; break;
         }
         if ((clock64() - t0) >= wave_max_cycles) break;
+        SpillWavePollBackoff(1000u);
     }
     CopyPollStatus(st, poll_out);
 }
@@ -364,7 +375,7 @@ __global__ void SpillFlushSlabsKernel(SpillAggKernelState *st, MappedRingHeader 
             if (st->group_overflow == 0u) st->device_abort_seen = 1u;
             st->flush_pending = 1u; break;
         }
-        DrainSpillCqesDevice(st, hdr, cq, d_cancel_flag, 32);
+        DrainSpillCqesDevice(st, hdr, cq, d_cancel_flag, 64);
         if (flush_all_final == 0u) PrefetchNextRgsDevice(st, hdr, sq, d_cancel_flag);
         bool any_rem = false;
         for (uint32_t p = 0u; p < st->num_partitions; ++p) {
@@ -387,6 +398,7 @@ __global__ void SpillFlushSlabsKernel(SpillAggKernelState *st, MappedRingHeader 
         const bool done = (flush_all_final != 0u) ? (!any_rem && st->sq_inflight_spill == 0u && st->sq_inflight_rg == 0u) : !any_rem;
         st->flush_pending = done ? 0u : 1u;
         if (done || (clock64() - t0) >= wave_max_cycles) break;
+        SpillWavePollBackoff(1000u);
     }
     CopyPollStatus(st, poll_out);
 }
@@ -517,7 +529,7 @@ __global__ void SpillUnspillPumpKernel(SpillAggKernelState *st, MappedRingHeader
             if (st->group_overflow == 0u) st->device_abort_seen = 1u;
             break;
         }
-        DrainSpillCqesDevice(st, hdr, cq, d_cancel_flag, 32);
+        DrainSpillCqesDevice(st, hdr, cq, d_cancel_flag, 64);
         while (st->active_part_next_seq < st->active_part_total_slabs) {
             if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
                 8u >= hdr->ring_capacity) break;
@@ -533,6 +545,7 @@ __global__ void SpillUnspillPumpKernel(SpillAggKernelState *st, MappedRingHeader
         uint32_t ready_slot = 0u;
         if (SpillQueueTryPop(&st->ready_unspill_q, ready_slot, hdr, d_cancel_flag, st)) { st->cur_unspill_slot = ready_slot; break; }
         if ((clock64() - t0) >= wave_max_cycles) break;
+        SpillWavePollBackoff(1000u);
     }
     CopyPollStatus(st, poll_out);
 }
@@ -826,7 +839,7 @@ int32_t RunSpillAggWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         const uint32_t max_rg_by_ring = std::max<uint32_t>(1u, (ring_cap / 4u) / C);
         const uint64_t rg_budget = std::max<uint64_t>(min_rg_bytes, (workspace_budget - min_slab_pool_bytes) / 3ULL);
         num_rg_slots = static_cast<uint32_t>(std::min<uint64_t>(
-            std::min<uint64_t>(num_rgs, std::min<uint32_t>(4u, max_rg_by_ring)),
+            std::min<uint64_t>(num_rgs, std::min<uint32_t>(8u, max_rg_by_ring)),
             std::max<uint64_t>(1ULL, rg_slot_stride > 0ULL ? rg_budget / rg_slot_stride : 1ULL)));
     }
     const uint64_t rg_pool_bytes = is_resident ? 0ULL : AlignUpBytes(static_cast<uint64_t>(num_rg_slots) * rg_slot_stride, 256ULL);

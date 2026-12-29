@@ -496,6 +496,16 @@ __device__ __forceinline__ void ProbeHtAndEmitRow(SipProbeKernelState *st, uint3
     }
 }
 
+__device__ __forceinline__ void SipWavePollBackoff(uint32_t ns_hint) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    __nanosleep(ns_hint);
+#else
+    const uint64_t t_end = clock64() + static_cast<uint64_t>(ns_hint);
+    while (clock64() < t_end) {
+    }
+#endif
+}
+
 __device__ __forceinline__ bool IssueSipPayloadSqes(SipProbeKernelState *st, MappedRingHeader *hdr,
                                                     GpuIoSqEntry *sq, uint32_t sp_id, uint32_t pslot,
                                                     const volatile uint32_t *d_cancel_flag) {
@@ -522,6 +532,9 @@ __device__ __forceinline__ bool IssueSipPayloadSqes(SipProbeKernelState *st, Map
             foff = m.file_offset + m.sp_offsets[sp_local];
             flen = static_cast<uint64_t>(m.sp_offsets[sp_local + 1u] - m.sp_offsets[sp_local]);
             flags |= kSqFlagCoalescable | kSqFlagCoalesceOuterBlock;
+        } else if (m.layout_kind == TZDB_SP_LAYOUT_PLANAR_INNER ||
+                   m.layout_kind == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) {
+            flags |= kSqFlagCoalescable;
         }
         if (!SipEmitSqEntry(st, hdr, sq, OP_READ_SUBPAGE, sp_id, pslot, m.fd, pc, foff, flen,
                             slot_base + m.slot_byte_off, flags, d_cancel_flag)) return false;
@@ -564,7 +577,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 }
             } else {
                 // Step A: Drain completed CQEs from Host Proxy.
-                for (int d = 0; d < 16 && !SipAbortTripped(hdr, d_cancel_flag, st); ++d) {
+                for (int d = 0; d < 64 && !SipAbortTripped(hdr, d_cancel_flag, st); ++d) {
                     const uint32_t cqh = tenzza_dev_atomic_load_u32(&st->cq_head);
                     if (cqh == tenzza_sys_atomic_load_u32(&hdr->cq_tail)) break;
                     if (atomicCAS(&st->cq_head, cqh, cqh + 1u) == cqh) {
@@ -594,7 +607,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 }
                 // Step B: Promote deferred payload sub-pages.
                 if (!SipAbortTripped(hdr, d_cancel_flag, st) && st->num_payload_cols > 0u) {
-                    for (int p = 0; p < 8; ++p) {
+                    for (int p = 0; p < 32; ++p) {
                         if (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols > st->max_inflight_payload) break;
                         if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
                             st->num_payload_cols + 16u >= hdr->ring_capacity) break;
@@ -611,7 +624,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 // Step C: Prefetch Probe key/filter RGs.
                 if (!SipAbortTripped(hdr, d_cancel_flag, st)) {
                     const uint32_t K = st->num_key_cols;
-                    for (int r = 0; r < 4; ++r) {
+                    for (int r = 0; r < 16; ++r) {
                         if (tenzza_dev_atomic_load_u32(&st->sq_inflight_key) + K > st->max_inflight_key) break;
                         if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
                             K + 16u >= hdr->ring_capacity) break;
@@ -643,19 +656,42 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                         if (!ok_emit) break;
                     }
                 }
-                // Step D: Pick next ready compute task within wave budget.
+                // Step D: Pick next ready compute task or continue polling within wave budget.
                 if ((clock64() - wave_t0) < wave_max_cycles && !SipAbortTripped(hdr, d_cancel_flag, st)) {
                     uint32_t item = 0u;
-                    if (SipQueueTryPop(&st->ready_payload_q, item, hdr, d_cancel_flag, st)) { s_task_kind = 1u; s_item_id = item; }
-                    else if (SipQueueTryPop(&st->ready_key_q, item, hdr, d_cancel_flag, st)) { s_task_kind = 2u; s_item_id = item; }
+                    if (SipQueueTryPop(&st->ready_payload_q, item, hdr, d_cancel_flag, st)) {
+                        (void)tenzza_sys_atomic_load_u32(&hdr->cq_tail);
+                        s_task_kind = 1u; s_item_id = item;
+                    } else if (SipQueueTryPop(&st->ready_key_q, item, hdr, d_cancel_flag, st)) {
+                        (void)tenzza_sys_atomic_load_u32(&hdr->cq_tail);
+                        s_task_kind = 2u; s_item_id = item;
+                    } else {
+                        const bool work_remaining =
+                            (tenzza_dev_atomic_load_u32(&st->rgs_finished) < st->num_rgs) ||
+                            (tenzza_dev_atomic_load_u32(&st->sps_finished) <
+                             tenzza_dev_atomic_load_u32(&st->sps_scheduled)) ||
+                            (tenzza_dev_atomic_load_u32(&st->sq_inflight_key) > 0u) ||
+                            (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) > 0u) ||
+                            (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) < st->num_rgs) ||
+                            (tenzza_dev_atomic_load_u32(&st->deferred_sp_q.head) !=
+                             tenzza_dev_atomic_load_u32(&st->deferred_sp_q.tail));
+                        if (work_remaining) {
+                            s_task_kind = 3u;
+                            SipWavePollBackoff((blockIdx.x == 0u) ? 1000u : 4000u);
+                        }
+                    }
                 }
             }
         }
         __syncthreads();
-        if (s_task_kind == 0u) break;
+        const uint32_t task_kind = s_task_kind;
+        const uint32_t item_id = s_item_id;
+        __syncthreads();
+        if (task_kind == 0u) break;
+        if (task_kind == 3u) continue;
 
-        if (s_task_kind == 1u) {
-            const uint32_t sp_id = s_item_id;
+        if (task_kind == 1u) {
+            const uint32_t sp_id = item_id;
             const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
             const uint32_t rg = sp_info.rg_idx, pslot = sp_info.payload_slot, kslot = st->rg_slots[rg].filter_slot;
             const uint8_t *kbase = st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride;
@@ -677,8 +713,8 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 }
             }
             __syncthreads();
-        } else if (s_task_kind == 2u) {
-            const uint32_t rg = s_item_id;
+        } else if (task_kind == 2u) {
+            const uint32_t rg = item_id;
             const DeviceRgSlot rg_info = st->rg_slots[rg];
             const uint32_t kslot = rg_info.filter_slot;
             const uint8_t *kbase = st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride;
@@ -739,6 +775,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 if (bloom_hits > 0u) atomicAdd(&s_sp_bloom_cnt[sp_local], bloom_hits);
                 if (mask_word != 0ULL) atomicAdd(&s_sp_surv_cnt[sp_local], static_cast<uint32_t>(__popcll(mask_word)));
             }
+            __threadfence();
             __syncthreads();
 
             if (st->num_payload_cols == 0u) {
@@ -1116,8 +1153,13 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     if (max_single_io_bytes > (60ULL << 20) || fixed_meta_bytes + min_slots_bytes > pool_budget) return fail(TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS);
 
     const uint64_t slab_budget = pool_budget - fixed_meta_bytes;
-    const uint32_t ring_cap = proxy.RingCapacity(), max_k_by_ring = std::max<uint32_t>(1u, (ring_cap / 4u) / K);
-    const uint32_t max_p_by_ring = (P > 0u) ? std::max<uint32_t>(1u, (ring_cap / 2u) / P) : 0u;
+    const uint32_t ring_cap = proxy.RingCapacity();
+    const uint32_t safe_ring = (ring_cap > 32u) ? (ring_cap - 32u) : ring_cap;
+    const uint32_t key_ring_cap = std::min<uint32_t>(ring_cap / 4u, std::max<uint32_t>(K, 32u * K));
+    const uint32_t payload_ring_cap =
+        (P > 0u && safe_ring > key_ring_cap) ? (safe_ring - key_ring_cap) : 0u;
+    const uint32_t max_k_by_ring = std::max<uint32_t>(1u, key_ring_cap / K);
+    const uint32_t max_p_by_ring = (P > 0u) ? std::max<uint32_t>(1u, payload_ring_cap / P) : 0u;
     uint32_t num_key_slots = 1u, num_payload_slots = 0u;
     if (P > 0u) {
         const uint64_t k_extra = (slab_budget - min_slots_bytes) / 3ULL;
@@ -1164,8 +1206,9 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     h_state.num_aggs = desc->num_aggs; h_state.max_groups = desc->max_groups; h_state.ht_cap = ht_cap;
     h_state.ht_mask = ht_cap - 1u; h_state.words_per_sp = words_per_sp; h_state.num_e3_progs = static_cast<uint32_t>(h_e3_progs.size());
     h_state.pair_mode = pair_mode ? 1u : 0u; h_state.key_slot_stride = key_slot_stride; h_state.payload_slot_stride = payload_slot_stride;
-    h_state.max_inflight_key = std::min<uint32_t>(ring_cap / 4u, std::max<uint32_t>(1u, num_key_slots * K));
-    h_state.max_inflight_payload = std::min<uint32_t>(ring_cap / 2u, std::max<uint32_t>(1u, num_payload_slots * std::max<uint32_t>(1u, P)));
+    h_state.max_inflight_key = std::min<uint32_t>(key_ring_cap, std::max<uint32_t>(K, num_key_slots * K));
+    h_state.max_inflight_payload =
+        (P > 0u) ? std::min<uint32_t>(payload_ring_cap, std::max<uint32_t>(P, num_payload_slots * P)) : 0u;
     for (uint32_t k = 0u; k < desc->num_group_keys; ++k) h_state.group_key_payload_slots[k] = desc->group_key_payload_slots[k];
 
     h_state.rg_slots = bump.Alloc<DeviceRgSlot>(num_rgs);
@@ -1304,7 +1347,10 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
             snap.ready_key_q.head == snap.ready_key_q.tail &&
             snap.ready_payload_q.head == snap.ready_payload_q.tail) break;
 
-        if (snap.sq_inflight_key > 0u || snap.sq_inflight_payload > 0u) {
+        const bool has_ready_work =
+            (snap.ready_key_q.head != snap.ready_key_q.tail) ||
+            (snap.ready_payload_q.head != snap.ready_payload_q.tail);
+        if (!has_ready_work && (snap.sq_inflight_key > 0u || snap.sq_inflight_payload > 0u)) {
             const auto wt0 = std::chrono::steady_clock::now();
             while (__atomic_load_n(&proxy.HostHeader()->cq_tail, __ATOMIC_ACQUIRE) == snap.cq_head &&
                    __atomic_load_n(&proxy.HostHeader()->host_abort_flag, __ATOMIC_ACQUIRE) == 0u) {

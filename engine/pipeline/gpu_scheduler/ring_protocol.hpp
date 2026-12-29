@@ -10,11 +10,11 @@
 
 namespace tenzza::pipeline::gpu_sched {
 
-// Default mapped ring capacities (1024 entries => ~96 KiB pinned host RAM, < 256 KiB cap).
+// Default mapped ring capacities (2048 entries => ~192 KiB pinned host RAM, < 256 KiB cap).
 constexpr uint32_t kMinSqRingCapacity = 128u;
-constexpr uint32_t kDefaultSqRingCapacity = 1024u;
+constexpr uint32_t kDefaultSqRingCapacity = 2048u;
 constexpr uint32_t kMaxSqRingCapacity = 2048u;
-constexpr uint32_t kDefaultMaxInFlightIos = 64u;
+constexpr uint32_t kDefaultMaxInFlightIos = 256u;
 constexpr uint32_t kDefaultWaveBudgetMs = 3u;
 constexpr uint32_t kMinWaveBudgetMs = 1u;
 constexpr uint32_t kMaxWaveBudgetMs = 10u;
@@ -25,7 +25,7 @@ constexpr uint32_t kMaxPreds = 32u;
 constexpr uint32_t kMaxGroupKeys = 4u;
 constexpr uint32_t kMaxAggs = 16u;
 constexpr uint64_t kCoalesceMaxGapBytes = 4096ULL;
-constexpr uint64_t kCoalesceMaxSpanBytes = 2ULL << 20;
+constexpr uint64_t kCoalesceMaxSpanBytes = 4ULL << 20;
 
 enum GpuIoOpcode : uint32_t {
     OP_NONE = 0u,
