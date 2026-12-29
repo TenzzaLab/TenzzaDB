@@ -1,0 +1,1459 @@
+// SPDX-License-Identifier: Apache-2.0
+// StageIR validation, ColLoadTable deduplication, literal extraction,
+// canonicalization, and 128-bit FNV-1a structural hashing.
+
+#include "stage_ir.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <utility>
+
+namespace tenzza::jit {
+namespace {
+
+class Fnv128Hasher {
+    using Word = unsigned __int128;
+    Word state_ = (Word{0x6c62272e07bb0142ULL} << 64) | Word{0x62b821756295c58dULL};
+
+public:
+    void U8(uint8_t value) noexcept {
+        state_ = (state_ ^ static_cast<Word>(value)) * ((Word{1} << 88) | Word{0x13bu});
+    }
+
+    void U16(uint16_t value) noexcept {
+        U8(static_cast<uint8_t>(value & 0xFFu));
+        U8(static_cast<uint8_t>((value >> 8u) & 0xFFu));
+    }
+
+    void U32(uint32_t value) noexcept {
+        for (unsigned shift = 0u; shift < 32u; shift += 8u) {
+            U8(static_cast<uint8_t>((value >> shift) & 0xFFu));
+        }
+    }
+
+    void I32(int32_t value) noexcept { U32(static_cast<uint32_t>(value)); }
+
+    void U64(uint64_t value) noexcept {
+        for (unsigned shift = 0u; shift < 64u; shift += 8u) {
+            U8(static_cast<uint8_t>((value >> shift) & 0xFFu));
+        }
+    }
+
+    void I64(int64_t value) noexcept { U64(static_cast<uint64_t>(value)); }
+
+    StageSignature Finish() const noexcept {
+        return {static_cast<uint64_t>(state_), static_cast<uint64_t>(state_ >> 64)};
+    }
+};
+
+constexpr bool IsValidStageKind(StageKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageKind::RADIX_SCATTER);
+}
+
+constexpr bool IsValidSourceKind(StageSourceKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageSourceKind::INDEXED_GATHER);
+}
+
+constexpr bool IsValidProbeKind(StageProbeKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageProbeKind::UNIQUE_LEFT);
+}
+
+constexpr bool IsValidAggMode(StageAggMode mode) noexcept {
+    return static_cast<uint8_t>(mode) <= static_cast<uint8_t>(StageAggMode::DIRECT_ARRAY);
+}
+
+constexpr bool IsScalarDType(int32_t dtype) noexcept {
+    return (dtype >= TENZZA_DTYPE_I8 && dtype <= TENZZA_DTYPE_BOOL) ||
+           dtype == TENZZA_DTYPE_I128;
+}
+
+constexpr bool IsSignedIntDType(int32_t dtype) noexcept {
+    return dtype >= TENZZA_DTYPE_I8 && dtype <= TENZZA_DTYPE_I64;
+}
+
+constexpr bool IsUnsignedIntDType(int32_t dtype) noexcept {
+    return dtype >= TENZZA_DTYPE_U8 && dtype <= TENZZA_DTYPE_U64;
+}
+
+constexpr bool IsInt64OrNarrowerDType(int32_t dtype) noexcept {
+    return IsSignedIntDType(dtype) || IsUnsignedIntDType(dtype);
+}
+
+constexpr bool IsFloatDType(int32_t dtype) noexcept {
+    return dtype == TENZZA_DTYPE_F32 || dtype == TENZZA_DTYPE_F64;
+}
+
+constexpr bool IsColumnDTypeAllowed(int32_t dtype, StageSourceKind source_kind) noexcept {
+    if (source_kind == StageSourceKind::VARCHAR_DICT_REF ||
+        source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) {
+        return dtype == TENZZA_DTYPE_VARCHAR || dtype == TENZZA_DTYPE_U32;
+    }
+    if (source_kind == StageSourceKind::ROW_ID_ARANGE) {
+        return dtype == TENZZA_DTYPE_I32 || dtype == TENZZA_DTYPE_U32 ||
+               dtype == TENZZA_DTYPE_I64 || dtype == TENZZA_DTYPE_U64;
+    }
+    if (source_kind == StageSourceKind::FIXED_COMP_REF) {
+        return dtype >= TENZZA_DTYPE_I8 && dtype <= TENZZA_DTYPE_BOOL;
+    }
+    return IsScalarDType(dtype);
+}
+
+constexpr uint8_t ExactBitWidth(uint8_t dtype) noexcept {
+    switch (dtype) {
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_U8:
+    case TENZZA_DTYPE_BOOL:
+        return 8u;
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_U16:
+        return 16u;
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_F32:
+        return 32u;
+    case TENZZA_DTYPE_I64:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_F64:
+        return 64u;
+    case TENZZA_DTYPE_I128:
+        return 128u;
+    default:
+        return 0u;
+    }
+}
+
+uint8_t ComputeNormComputeWidth(const StageExprInstr &ins) noexcept {
+    const bool exact_width_required =
+        ins.opcode == TENZZA_EOP_CAST || ins.opcode == TENZZA_EOP_TRY_CAST ||
+        ins.opcode == TENZZA_EOP_BIT_SHL || ins.opcode == TENZZA_EOP_BIT_SHR ||
+        (ins.flags & kStageInstrFlagChecked) != 0u;
+    if (exact_width_required) {
+        return ExactBitWidth(ins.result_dtype);
+    }
+    switch (ins.result_dtype) {
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_U8:
+    case TENZZA_DTYPE_U16:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_F32:
+        return 32u;
+    case TENZZA_DTYPE_I64:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_F64:
+        return 64u;
+    case TENZZA_DTYPE_I128:
+        return 128u;
+    case TENZZA_DTYPE_BOOL:
+        return 8u;
+    default:
+        return 0u;
+    }
+}
+
+bool HasSingleImmediateConst(const StageExprInstr &ins) noexcept {
+    return (ins.opcode == TENZZA_EOP_ROUND || ins.opcode == TENZZA_EOP_ADD_MONTHS_INTERVAL ||
+            ins.opcode == TENZZA_EOP_DECIMAL_ROUND || ins.opcode == TENZZA_EOP_DECIMAL_TRUNC) &&
+           ins.src1_reg == kStageNoReg;
+}
+
+bool PreservesImmU64Metadata(uint8_t opcode) noexcept {
+    return opcode == TENZZA_EOP_CAST || opcode == TENZZA_EOP_TRY_CAST ||
+           opcode == TENZZA_EOP_DECIMAL_ROUND || opcode == TENZZA_EOP_DECIMAL_TRUNC ||
+           opcode == TENZZA_EOP_DECIMAL128_DIV;
+}
+
+bool PreservesImmI64Metadata(uint8_t opcode) noexcept {
+    return opcode == TENZZA_EOP_DECIMAL_ADD || opcode == TENZZA_EOP_DECIMAL_SUBTRACT ||
+           opcode == TENZZA_EOP_DECIMAL_MULTIPLY || opcode == TENZZA_EOP_DECIMAL_DIV ||
+           opcode == TENZZA_EOP_DECIMAL128_ADD || opcode == TENZZA_EOP_DECIMAL128_SUB ||
+           opcode == TENZZA_EOP_DECIMAL128_MUL || opcode == TENZZA_EOP_DECIMAL128_DIV;
+}
+
+StageColumnInput ColumnViewToStageInput(const StageColLoadEntry &e) noexcept {
+    StageColumnInput c{};
+    c.dtype = e.dtype;
+    c.source_kind = e.source_kind;
+    c.has_nulls = e.has_nulls;
+    c.source_table_id = e.source_table_id;
+    c.orig_col_idx = e.orig_col_idx;
+    c.canonical_slot = e.load_id;
+    c.index_reg = e.index_reg;
+    return c;
+}
+
+std::size_t ActiveColTableSize(const StageIR &ir) noexcept {
+    return !ir.col_loads.entries.empty() ? ir.col_loads.entries.size() : ir.columns.size();
+}
+
+StageColumnInput GetActiveColInput(const StageIR &ir, uint16_t idx) noexcept {
+    if (!ir.col_loads.entries.empty()) {
+        return ColumnViewToStageInput(ir.col_loads.entries[idx]);
+    }
+    return ir.columns[idx];
+}
+
+int64_t SignExtendSignedValue(int32_t dtype, uint64_t raw) noexcept {
+    switch (dtype) {
+    case TENZZA_DTYPE_I8:
+        return static_cast<int64_t>(static_cast<int8_t>(raw & 0xFFULL));
+    case TENZZA_DTYPE_I16:
+        return static_cast<int64_t>(static_cast<int16_t>(raw & 0xFFFFULL));
+    case TENZZA_DTYPE_I32:
+        return static_cast<int64_t>(static_cast<int32_t>(raw & 0xFFFFFFFFULL));
+    default:
+        return static_cast<int64_t>(raw);
+    }
+}
+
+uint64_t MaskUnsignedValue(int32_t dtype, uint64_t raw) noexcept {
+    switch (dtype) {
+    case TENZZA_DTYPE_U8:
+        return raw & 0xFFULL;
+    case TENZZA_DTYPE_U16:
+        return raw & 0xFFFFULL;
+    case TENZZA_DTYPE_U32:
+        return raw & 0xFFFFFFFFULL;
+    default:
+        return raw;
+    }
+}
+
+uint8_t FilterPriority(uint8_t kind) noexcept {
+    switch (static_cast<StageFilterKind>(kind)) {
+    case StageFilterKind::SIP_BLOOM:
+        return 0u;
+    case StageFilterKind::IN_LIST:
+        return 1u;
+    case StageFilterKind::EXPR_PRED:
+    default:
+        return 2u;
+    }
+}
+
+bool Fail(std::string &error_out, const char *msg) {
+    error_out = msg;
+    return false;
+}
+
+bool ValidateColumnDescriptor(const StageColumnInput &col, std::string &error_out) {
+    if (!IsValidSourceKind(col.source_kind)) {
+        return Fail(error_out, "invalid StageSourceKind");
+    }
+    if (!IsColumnDTypeAllowed(col.dtype, col.source_kind)) {
+        return Fail(error_out, "unsupported column dtype for StageSourceKind");
+    }
+    if (col.source_table_id > kStageMaxProbes) {
+        return Fail(error_out, "column source_table_id exceeds kStageMaxProbes");
+    }
+    if (col.source_kind == StageSourceKind::INDEXED_GATHER) {
+        if (col.index_reg >= kStageMaxRegs) {
+            return Fail(error_out, "INDEXED_GATHER column missing valid index_reg");
+        }
+    } else if (col.index_reg != kStageNoReg) {
+        return Fail(error_out, "non-INDEXED_GATHER column must have index_reg == kStageNoReg");
+    }
+    return true;
+}
+
+bool SegmentDependsOnExprPredReg(const StageIR &ir,
+                                 std::size_t seg_begin,
+                                 std::size_t seg_end) noexcept {
+    std::array<bool, kStageMaxRegs> pred_defined{};
+    for (std::size_t i = seg_begin; i < seg_end; ++i) {
+        const auto &f = ir.filters[i];
+        if (f.kind != static_cast<uint8_t>(StageFilterKind::EXPR_PRED)) continue;
+        for (uint16_t pc = f.instr_begin; pc < f.instr_end; ++pc) {
+            const uint8_t dst = ir.instrs[pc].dst_reg;
+            if (dst < kStageMaxRegs) pred_defined[dst] = true;
+        }
+    }
+    auto load_uses_pred_reg = [&](uint16_t load_id) -> bool {
+        if (load_id >= ir.col_loads.Size()) return false;
+        const auto &entry = ir.col_loads.entries[load_id];
+        return entry.source_kind == StageSourceKind::INDEXED_GATHER &&
+               entry.index_reg < kStageMaxRegs && pred_defined[entry.index_reg];
+    };
+    for (std::size_t i = seg_begin; i < seg_end; ++i) {
+        const auto &f = ir.filters[i];
+        if (f.kind == static_cast<uint8_t>(StageFilterKind::IN_LIST)) {
+            if (f.in_list_idx < ir.in_lists.size() &&
+                load_uses_pred_reg(ir.in_lists[f.in_list_idx].load_id)) {
+                return true;
+            }
+        } else if (f.kind == static_cast<uint8_t>(StageFilterKind::SIP_BLOOM)) {
+            if (ir.sip_bloom.enabled != 0u && load_uses_pred_reg(ir.sip_bloom.key_load_id)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
+    Fnv128Hasher h;
+    // Domain tag ("TZSTG1").
+    h.U8('T');
+    h.U8('Z');
+    h.U8('S');
+    h.U8('T');
+    h.U8('G');
+    h.U8('1');
+
+    h.U8(static_cast<uint8_t>(ir.kind));
+    h.U32(ir.target_cap_flags);
+    h.U8(ir.has_input_filter_bitmask != 0u ? 1u : 0u);
+    h.U8(ir.num_string_preds);
+
+    // Canonical deduplicated column loads (orig_col_idx intentionally excluded so
+    // structurally identical queries over different column positions share kernels).
+    h.U32(static_cast<uint32_t>(ir.col_loads.entries.size()));
+    for (const auto &e : ir.col_loads.entries) {
+        h.U16(e.load_id);
+        h.I32(e.dtype);
+        h.U8(static_cast<uint8_t>(e.source_kind));
+        h.U8(e.has_nulls != 0u ? 1u : 0u);
+        h.U8(e.source_table_id);
+        h.U8(e.index_reg);
+    }
+
+    // SIP Bloom spec.
+    h.U8(ir.sip_bloom.enabled != 0u ? 1u : 0u);
+    h.U8(ir.sip_bloom.has_zonemap != 0u ? 1u : 0u);
+    h.U16(ir.sip_bloom.enabled != 0u ? ir.sip_bloom.key_load_id : kStageInvalidLoadId);
+
+    // IN-list structural descriptors (values already stripped into StageLiteralBindings).
+    h.U32(static_cast<uint32_t>(ir.in_lists.size()));
+    for (const auto &in_list : ir.in_lists) {
+        h.U16(in_list.load_id);
+        h.I32(in_list.dtype);
+        h.U8(in_list.negated != 0u ? 1u : 0u);
+        h.U8(in_list.has_null_entry != 0u ? 1u : 0u);
+        h.U8(in_list.use_bitset != 0u ? 1u : 0u);
+        h.U16(in_list.const_base_slot);
+        h.U16(in_list.num_values);
+    }
+
+    // Ordered filter clauses (preserving may_throw barrier positions).
+    h.U32(static_cast<uint32_t>(ir.filters.size()));
+    for (const auto &f : ir.filters) {
+        h.U8(f.kind);
+        h.U8(f.may_throw != 0u ? 1u : 0u);
+        h.U16(f.pred_reg);
+        h.U16(f.in_list_idx);
+        h.U16(f.instr_begin);
+        h.U16(f.instr_end);
+    }
+
+    // Probe steps.
+    h.U32(static_cast<uint32_t>(ir.probes.size()));
+    for (const auto &p : ir.probes) {
+        h.U8(static_cast<uint8_t>(p.kind));
+        h.U8(p.build_table_id);
+        h.U8(p.num_keys);
+        h.U8(p.null_eq_mask);
+        h.U8(p.out_build_rid_reg);
+        for (uint8_t k = 0u; k < p.num_keys; ++k) {
+            h.U8(p.key_regs[k]);
+            h.I32(p.key_dtypes[k]);
+        }
+    }
+
+    // SSA instructions (scalar literal immediates already zeroed in canonical IR).
+    h.U32(static_cast<uint32_t>(ir.instrs.size()));
+    for (const auto &ins : ir.instrs) {
+        h.U8(ins.opcode);
+        h.U8(ins.dst_reg);
+        h.U8(ins.src0_reg);
+        h.U8(ins.src1_reg);
+        h.U8(ins.src2_reg);
+        h.U8(ins.result_dtype);
+        h.U8(ins.flags);
+        h.U8(ins.aux_u8);
+        h.U16(ins.load_id);
+        h.U16(ins.const_slot_idx);
+        h.I64(ins.imm_i64);
+        h.U64(ins.imm_u64);
+        h.U8(ins.norm_compute_width);
+    }
+
+    // Sink specification.
+    const auto &s = ir.sink;
+    h.U8(static_cast<uint8_t>(s.kind));
+    switch (s.kind) {
+    case StageKind::EXPR_PROJECT:
+        h.U8(s.num_project_cols);
+        h.U8(s.dual_scalar_sum != 0u ? 1u : 0u);
+        for (uint8_t i = 0u; i < s.num_project_cols; ++i) {
+            h.U8(s.project_regs[i]);
+            h.I32(s.project_dtypes[i]);
+        }
+        break;
+    case StageKind::FILTER_BITMASK:
+        break;
+    case StageKind::AGG_UNGROUPED:
+    case StageKind::AGG_GROUPED:
+        h.U8(s.num_keys);
+        h.U8(s.num_aggs);
+        h.U8(static_cast<uint8_t>(s.agg_mode));
+        h.U8(s.has_global_filter_bitmask != 0u ? 1u : 0u);
+        h.U8(s.track_overflow_flag != 0u ? 1u : 0u);
+        for (uint8_t k = 0u; k < s.num_keys; ++k) {
+            h.U8(s.key_regs[k]);
+            h.I32(s.key_dtypes[k]);
+            h.U8(s.key_is_dict_u32[k] != 0u ? 1u : 0u);
+        }
+        for (uint8_t a = 0u; a < s.num_aggs; ++a) {
+            const auto &item = s.aggs[a];
+            h.I32(item.agg_op);
+            h.I32(item.val_dtype);
+            h.I32(item.out_dtype);
+            h.U8(item.val_reg);
+            h.U8(item.has_val != 0u ? 1u : 0u);
+            h.U8(item.has_filter_mask != 0u ? 1u : 0u);
+            h.U8(item.filter_mask_idx);
+            h.U8(item.checked_i128 != 0u ? 1u : 0u);
+            h.U8(item.val_transform);
+        }
+        break;
+    case StageKind::TOPN_BLOCK:
+        h.U32(s.limit_k);
+        h.U32(s.offset_m);
+        h.U8(s.num_order_keys);
+        h.U8(s.stable_tiebreak != 0u ? 1u : 0u);
+        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
+            h.U8(s.order_keys[k].key_reg);
+            h.I32(s.order_keys[k].dtype);
+            h.U8(s.order_keys[k].desc != 0u ? 1u : 0u);
+            h.U8(s.order_keys[k].nulls_first != 0u ? 1u : 0u);
+        }
+        break;
+    case StageKind::RADIX_SCATTER:
+        h.U8(s.num_hash_keys);
+        h.U8(s.num_radix_bits);
+        for (uint8_t k = 0u; k < s.num_hash_keys; ++k) {
+            h.U8(s.hash_key_regs[k]);
+        }
+        break;
+    }
+
+    return h.Finish();
+}
+
+} // namespace
+
+const char *StageCachePrefix(StageKind kind) noexcept {
+    switch (kind) {
+    case StageKind::EXPR_PROJECT:
+        return "e5expr_";
+    case StageKind::FILTER_BITMASK:
+        return "e5filt_";
+    case StageKind::AGG_UNGROUPED:
+    case StageKind::AGG_GROUPED:
+        return "e5agg_";
+    case StageKind::TOPN_BLOCK:
+        return "e5topn_";
+    case StageKind::RADIX_SCATTER:
+        return "e5scat_";
+    }
+    return "e5stage_";
+}
+
+int32_t StageColLoadTable::Find(uint8_t source_table_id,
+                                uint16_t orig_col_idx,
+                                StageSourceKind source_kind,
+                                uint8_t index_reg) const noexcept {
+    for (std::size_t i = 0u; i < entries.size(); ++i) {
+        const auto &e = entries[i];
+        if (e.source_table_id == source_table_id && e.orig_col_idx == orig_col_idx &&
+            e.source_kind == source_kind && e.index_reg == index_reg) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
+uint16_t StageColLoadTable::Intern(const StageColumnInput &col, bool *conflict_out) {
+    if (conflict_out) *conflict_out = false;
+    const int32_t existing = Find(col.source_table_id, col.orig_col_idx, col.source_kind, col.index_reg);
+    if (existing >= 0) {
+        auto &e = entries[static_cast<std::size_t>(existing)];
+        if (e.dtype != col.dtype) {
+            if (conflict_out) *conflict_out = true;
+            return kStageInvalidLoadId;
+        }
+        if (col.has_nulls != 0u) e.has_nulls = 1u;
+        return e.load_id;
+    }
+    if (entries.size() >= kStageMaxActiveCols) {
+        return kStageInvalidLoadId;
+    }
+    const uint16_t id = static_cast<uint16_t>(entries.size());
+    StageColLoadEntry entry{};
+    entry.load_id = id;
+    entry.orig_col_idx = col.orig_col_idx;
+    entry.dtype = col.dtype;
+    entry.source_kind = col.source_kind;
+    entry.has_nulls = (col.has_nulls != 0u) ? 1u : 0u;
+    entry.source_table_id = col.source_table_id;
+    entry.index_reg = col.index_reg;
+    entries.push_back(entry);
+    return id;
+}
+
+uint8_t StageInstrRegOperandMask(uint8_t opcode, uint8_t src1_reg, uint8_t aux_u8) noexcept {
+    switch (opcode) {
+    case TENZZA_EOP_COLUMN:
+    case TENZZA_EOP_CONSTANT:
+    case TENZZA_EOP_STRING_PRED_REF:
+    case TENZZA_EOP_STRING_SLICE_LIT:
+        return 0u;
+    case TENZZA_EOP_ROUND:
+    case TENZZA_EOP_ADD_MONTHS_INTERVAL:
+    case TENZZA_EOP_DECIMAL_ROUND:
+    case TENZZA_EOP_DECIMAL_TRUNC:
+        return (src1_reg == kStageNoReg) ? 1u : 3u;
+    case TENZZA_EOP_CASE_WHEN:
+    case TENZZA_EOP_MAKE_DATE:
+        return 7u;
+    case TENZZA_EOP_STRING_SUBSTR:
+        return static_cast<uint8_t>(1u | ((aux_u8 & 0x01u) ? 2u : 0u) |
+                                    ((aux_u8 & 0x02u) ? 4u : 0u));
+    case TENZZA_EOP_REFERENCE: case TENZZA_EOP_NEG: case TENZZA_EOP_ABS:
+    case TENZZA_EOP_NOT: case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL:
+    case TENZZA_EOP_CAST: case TENZZA_EOP_TRY_CAST:
+    case TENZZA_EOP_IS_TRUE: case TENZZA_EOP_IS_FALSE:
+    case TENZZA_EOP_IS_NOT_TRUE: case TENZZA_EOP_IS_NOT_FALSE:
+    case TENZZA_EOP_EPOCH_MS: case TENZZA_EOP_FLOOR: case TENZZA_EOP_CEIL:
+    case TENZZA_EOP_TRUNC: case TENZZA_EOP_SIGN: case TENZZA_EOP_SQRT:
+    case TENZZA_EOP_LN: case TENZZA_EOP_LOG10: case TENZZA_EOP_EXP:
+    case TENZZA_EOP_BIT_NOT:
+        return 1u;
+    default:
+        if ((opcode >= TENZZA_EOP_EXTRACT_YEAR && opcode <= TENZZA_EOP_EXTRACT_MINUTE) ||
+            (opcode >= TENZZA_EOP_DATE_TRUNC_SECOND && opcode <= TENZZA_EOP_TIMESTAMP_TO_DATE)) {
+            return 1u;
+        }
+        return 3u;
+    }
+}
+
+bool StageInstrMayThrow(const StageExprInstr &ins) noexcept {
+    if ((ins.flags & kStageInstrFlagChecked) != 0u) return true;
+    switch (ins.opcode) {
+    case TENZZA_EOP_CAST:
+    case TENZZA_EOP_INT_DIV:
+    case TENZZA_EOP_DECIMAL_ADD:
+    case TENZZA_EOP_DECIMAL_SUBTRACT:
+    case TENZZA_EOP_DECIMAL_MULTIPLY:
+    case TENZZA_EOP_DECIMAL_DIV:
+    case TENZZA_EOP_DECIMAL128_ADD:
+    case TENZZA_EOP_DECIMAL128_SUB:
+    case TENZZA_EOP_DECIMAL128_MUL:
+    case TENZZA_EOP_DECIMAL128_DIV:
+    case TENZZA_EOP_DECIMAL_ROUND:
+    case TENZZA_EOP_DECIMAL_TRUNC:
+    case TENZZA_EOP_MAKE_DATE:
+    case TENZZA_EOP_EPOCH_MS:
+        return true;
+    case TENZZA_EOP_ADD:
+    case TENZZA_EOP_SUBTRACT:
+    case TENZZA_EOP_MULTIPLY:
+    case TENZZA_EOP_DIVIDE:
+    case TENZZA_EOP_NEG:
+    case TENZZA_EOP_ABS:
+        return !IsFloatDType(ins.result_dtype);
+    default:
+        return false;
+    }
+}
+
+bool CanUseInListBitset(int32_t dtype, const std::vector<uint64_t> &values) noexcept {
+    if (values.empty() || values.size() > kStageMaxInListValues || !IsInt64OrNarrowerDType(dtype)) {
+        return false;
+    }
+    if (IsSignedIntDType(dtype)) {
+        int64_t lo = SignExtendSignedValue(dtype, values[0]);
+        int64_t hi = lo;
+        for (std::size_t i = 1u; i < values.size(); ++i) {
+            const int64_t v = SignExtendSignedValue(dtype, values[i]);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        const uint64_t span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+        return span < 64ULL;
+    }
+    uint64_t lo = MaskUnsignedValue(dtype, values[0]);
+    uint64_t hi = lo;
+    for (std::size_t i = 1u; i < values.size(); ++i) {
+        const uint64_t v = MaskUnsignedValue(dtype, values[i]);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    return (hi - lo) < 64ULL;
+}
+
+bool ExprPredMayThrow(const std::vector<StageExprInstr> &instrs,
+                      uint16_t pred_reg,
+                      uint16_t instr_begin,
+                      uint16_t instr_end) noexcept {
+    if (instr_begin < instr_end) {
+        for (uint16_t pc = instr_begin; pc < instr_end; ++pc) {
+            if (StageInstrMayThrow(instrs[pc])) return true;
+        }
+        return false;
+    }
+    // Backward SSA def-use walk when explicit instruction span is omitted.
+    std::array<bool, kStageMaxRegs> live{};
+    if (pred_reg < kStageMaxRegs) live[pred_reg] = true;
+    for (std::size_t idx = instrs.size(); idx > 0u; --idx) {
+        const auto &ins = instrs[idx - 1u];
+        if (ins.dst_reg >= kStageMaxRegs || !live[ins.dst_reg]) continue;
+        if (StageInstrMayThrow(ins)) return true;
+        const uint8_t mask = StageInstrRegOperandMask(ins.opcode, ins.src1_reg, ins.aux_u8);
+        if ((mask & 1u) != 0u && ins.src0_reg < kStageMaxRegs) live[ins.src0_reg] = true;
+        if ((mask & 2u) != 0u && ins.src1_reg < kStageMaxRegs) live[ins.src1_reg] = true;
+        if ((mask & 4u) != 0u && ins.src2_reg < kStageMaxRegs) live[ins.src2_reg] = true;
+    }
+    return false;
+}
+
+bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
+    error_out.clear();
+    if (!IsValidStageKind(ir.kind)) return Fail(error_out, "invalid StageKind");
+    if (ir.sink.kind != ir.kind) return Fail(error_out, "StageIR.kind does not match StageSinkSpec.kind");
+    if (ir.instrs.size() > kStageMaxInstrs) return Fail(error_out, "instruction count exceeds kStageMaxInstrs");
+    if (ir.filters.size() > kStageMaxFilters) return Fail(error_out, "filter clause count exceeds kStageMaxFilters");
+    if (ir.in_lists.size() > kStageMaxFilters) return Fail(error_out, "in_list count exceeds kStageMaxFilters");
+    if (ir.probes.size() > kStageMaxProbes) return Fail(error_out, "probe count exceeds kStageMaxProbes");
+
+    const std::size_t col_count = ActiveColTableSize(ir);
+    if (!ir.col_loads.entries.empty()) {
+        if (ir.col_loads.entries.size() > kStageMaxActiveCols)
+            return Fail(error_out, "col_loads count exceeds kStageMaxActiveCols");
+        for (std::size_t i = 0u; i < ir.col_loads.entries.size(); ++i) {
+            const auto &e = ir.col_loads.entries[i];
+            if (e.load_id != static_cast<uint16_t>(i))
+                return Fail(error_out, "col_loads entry load_id is non-sequential");
+            if (!ValidateColumnDescriptor(ColumnViewToStageInput(e), error_out)) return false;
+        }
+    } else {
+        StageColLoadTable probe_dedup;
+        for (const auto &c : ir.columns) {
+            if (!ValidateColumnDescriptor(c, error_out)) return false;
+            bool conflict = false;
+            const uint16_t id = probe_dedup.Intern(c, &conflict);
+            if (conflict) return Fail(error_out, "conflicting dtypes for deduplicated column input");
+            if (id == kStageInvalidLoadId)
+                return Fail(error_out, "unique active column count exceeds kStageMaxActiveCols");
+        }
+    }
+
+    if (ir.sip_bloom.enabled != 0u && ir.sip_bloom.key_load_id >= col_count) {
+        return Fail(error_out, "sip_bloom.key_load_id out of range");
+    }
+
+    for (const auto &in_list : ir.in_lists) {
+        if (in_list.load_id >= col_count) return Fail(error_out, "in_list.load_id out of range");
+        const StageColumnInput col = GetActiveColInput(ir, in_list.load_id);
+        const bool dict_code_match =
+            (col.source_kind == StageSourceKind::VARCHAR_DICT_REF ||
+             col.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) &&
+            in_list.dtype == TENZZA_DTYPE_U32;
+        if (in_list.dtype != col.dtype && !dict_code_match)
+            return Fail(error_out, "in_list.dtype does not match column dtype");
+        const std::size_t count =
+            in_list.raw_values.empty() ? static_cast<std::size_t>(in_list.num_values)
+                                       : in_list.raw_values.size();
+        if (count == 0u || count > kStageMaxInListValues)
+            return Fail(error_out, "in_list value count must be in 1..64");
+        if (!in_list.raw_values.empty() && in_list.num_values != 0u &&
+            in_list.num_values != in_list.raw_values.size()) {
+            return Fail(error_out, "in_list.num_values mismatches raw_values size");
+        }
+        if (in_list.use_bitset != 0u) {
+            if (!IsInt64OrNarrowerDType(in_list.dtype))
+                return Fail(error_out, "in_list.use_bitset requires integer dtype");
+            if (!in_list.raw_values.empty() &&
+                !CanUseInListBitset(in_list.dtype, in_list.raw_values)) {
+                return Fail(error_out, "in_list values exceed 64-value bitset span");
+            }
+        }
+    }
+
+    // Validate probe static metadata before SSA dependency walk.
+    for (const auto &p : ir.probes) {
+        if (!IsValidProbeKind(p.kind)) return Fail(error_out, "invalid StageProbeKind");
+        if (p.build_table_id == 0u || p.build_table_id > kStageMaxProbes)
+            return Fail(error_out, "probe build_table_id must be in 1..kStageMaxProbes");
+        if (p.num_keys == 0u || p.num_keys > kStageMaxKeys)
+            return Fail(error_out, "probe num_keys must be in 1..kStageMaxKeys");
+        if (p.num_keys < 8u && (static_cast<unsigned>(p.null_eq_mask) >> p.num_keys) != 0u)
+            return Fail(error_out, "probe null_eq_mask has bits set beyond num_keys");
+        for (uint8_t k = 0u; k < p.num_keys; ++k) {
+            if (p.key_regs[k] >= kStageMaxRegs) return Fail(error_out, "probe key_reg out of range");
+            if (!IsScalarDType(p.key_dtypes[k])) return Fail(error_out, "probe key_dtype must be scalar");
+        }
+        const bool produces_rid =
+            p.kind == StageProbeKind::UNIQUE_INNER || p.kind == StageProbeKind::UNIQUE_LEFT;
+        if (produces_rid && p.out_build_rid_reg >= kStageMaxRegs)
+            return Fail(error_out, "UNIQUE probe missing valid out_build_rid_reg");
+        if (!produces_rid && p.out_build_rid_reg != kStageNoReg)
+            return Fail(error_out, "SEMI/ANTI probe must set out_build_rid_reg == kStageNoReg");
+    }
+
+    std::array<bool, kStageMaxRegs> reg_defined{};
+    std::array<int32_t, kStageMaxRegs> reg_dtype{};
+    reg_dtype.fill(-1);
+    std::vector<bool> probe_fired(ir.probes.size(), false);
+
+    auto fire_ready_probes = [&]() -> bool {
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (std::size_t pi = 0u; pi < ir.probes.size(); ++pi) {
+                if (probe_fired[pi]) continue;
+                const auto &p = ir.probes[pi];
+                bool ready = true;
+                for (uint8_t k = 0u; k < p.num_keys; ++k) {
+                    if (!reg_defined[p.key_regs[k]]) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (!ready) continue;
+                for (uint8_t k = 0u; k < p.num_keys; ++k) {
+                    if (reg_dtype[p.key_regs[k]] != p.key_dtypes[k]) {
+                        return Fail(error_out, "probe key register dtype mismatch");
+                    }
+                }
+                if (p.out_build_rid_reg != kStageNoReg) {
+                    if (reg_defined[p.out_build_rid_reg]) {
+                        return Fail(error_out, "duplicate SSA definition for probe out_build_rid_reg");
+                    }
+                    reg_defined[p.out_build_rid_reg] = true;
+                    reg_dtype[p.out_build_rid_reg] = TENZZA_DTYPE_I32;
+                }
+                probe_fired[pi] = true;
+                progress = true;
+            }
+        }
+        return true;
+    };
+
+    for (std::size_t pc = 0u; pc < ir.instrs.size(); ++pc) {
+        if (!fire_ready_probes()) return false;
+        const auto &ins = ir.instrs[pc];
+        if (ins.opcode == 0u || ins.opcode > TENZZA_EOP_DECIMAL128_DIV ||
+            ins.opcode == TENZZA_EOP_STRING_SLICE_LIT || ins.opcode == TENZZA_EOP_STRING_SUBSTR) {
+            return Fail(error_out, "unsupported StageExprInstr opcode");
+        }
+        if (ins.dst_reg >= kStageMaxRegs) {
+            return Fail(error_out, "instruction dst_reg out of range");
+        }
+        if (reg_defined[ins.dst_reg]) {
+            return Fail(error_out, "SSA violation: register defined more than once");
+        }
+        if (!IsScalarDType(ins.result_dtype) &&
+            !(ins.opcode == TENZZA_EOP_COLUMN && ins.result_dtype == TENZZA_DTYPE_VARCHAR)) {
+            return Fail(error_out, "unsupported instruction result_dtype");
+        }
+
+        if (ins.opcode == TENZZA_EOP_COLUMN) {
+            if (ins.load_id >= col_count) {
+                return Fail(error_out, "COLUMN instruction load_id out of range");
+            }
+            const StageColumnInput col = GetActiveColInput(ir, ins.load_id);
+            const bool dict_as_u32 =
+                (col.source_kind == StageSourceKind::VARCHAR_DICT_REF ||
+                 col.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) &&
+                ins.result_dtype == TENZZA_DTYPE_U32;
+            if (col.dtype != static_cast<int32_t>(ins.result_dtype) && !dict_as_u32) {
+                return Fail(error_out, "COLUMN instruction result_dtype mismatches column dtype");
+            }
+            if (col.source_kind == StageSourceKind::INDEXED_GATHER) {
+                if (col.index_reg >= kStageMaxRegs || !reg_defined[col.index_reg]) {
+                    return Fail(error_out, "INDEXED_GATHER index_reg used before definition");
+                }
+            }
+        } else if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) {
+            if (ir.num_string_preds == 0u || ins.src0_reg >= ir.num_string_preds) {
+                return Fail(error_out, "STRING_PRED_REF index exceeds num_string_preds");
+            }
+        }
+
+        const uint8_t mask = StageInstrRegOperandMask(ins.opcode, ins.src1_reg, ins.aux_u8);
+        const uint8_t srcs[3] = {ins.src0_reg, ins.src1_reg, ins.src2_reg};
+        for (unsigned pos = 0u; pos < 3u; ++pos) {
+            if ((mask & (1u << pos)) == 0u) continue;
+            if (srcs[pos] >= kStageMaxRegs || !reg_defined[srcs[pos]]) {
+                return Fail(error_out, "SSA violation: operand register used before definition");
+            }
+        }
+
+        reg_defined[ins.dst_reg] = true;
+        reg_dtype[ins.dst_reg] = static_cast<int32_t>(ins.result_dtype);
+    }
+
+    if (!fire_ready_probes()) return false;
+    for (bool fired : probe_fired) {
+        if (!fired) {
+            return Fail(error_out, "probe step has undefined or cyclic key register dependency");
+        }
+    }
+
+    // Validate filter clauses.
+    for (const auto &f : ir.filters) {
+        switch (static_cast<StageFilterKind>(f.kind)) {
+        case StageFilterKind::EXPR_PRED:
+            if (f.pred_reg >= kStageMaxRegs || !reg_defined[f.pred_reg]) {
+                return Fail(error_out, "filter EXPR_PRED pred_reg undefined");
+            }
+            if (reg_dtype[f.pred_reg] != TENZZA_DTYPE_BOOL) {
+                return Fail(error_out, "filter EXPR_PRED pred_reg must have BOOL dtype");
+            }
+            if (f.instr_begin > f.instr_end || f.instr_end > ir.instrs.size()) {
+                return Fail(error_out, "filter EXPR_PRED instruction span out of range");
+            }
+            break;
+        case StageFilterKind::IN_LIST:
+            if (f.in_list_idx >= ir.in_lists.size()) {
+                return Fail(error_out, "filter IN_LIST index out of range");
+            }
+            break;
+        case StageFilterKind::SIP_BLOOM:
+            if (ir.sip_bloom.enabled == 0u) {
+                return Fail(error_out, "filter SIP_BLOOM clause requires sip_bloom.enabled");
+            }
+            break;
+        default:
+            return Fail(error_out, "invalid StageFilterClause kind");
+        }
+    }
+
+    // Validate sink spec.
+    const auto &s = ir.sink;
+    switch (s.kind) {
+    case StageKind::EXPR_PROJECT:
+        if (s.num_project_cols == 0u || s.num_project_cols > kStageMaxProjectCols) {
+            return Fail(error_out, "EXPR_PROJECT num_project_cols must be in 1..16");
+        }
+        for (uint8_t i = 0u; i < s.num_project_cols; ++i) {
+            if (s.project_regs[i] >= kStageMaxRegs || !reg_defined[s.project_regs[i]]) {
+                return Fail(error_out, "EXPR_PROJECT output register undefined");
+            }
+            if (!IsScalarDType(s.project_dtypes[i]) ||
+                reg_dtype[s.project_regs[i]] != s.project_dtypes[i]) {
+                return Fail(error_out, "EXPR_PROJECT output dtype mismatch");
+            }
+        }
+        break;
+    case StageKind::FILTER_BITMASK:
+        if (ir.filters.empty() && ir.sip_bloom.enabled == 0u &&
+            ir.has_input_filter_bitmask == 0u) {
+            return Fail(error_out, "FILTER_BITMASK stage requires at least one filter source");
+        }
+        break;
+    case StageKind::AGG_UNGROUPED:
+    case StageKind::AGG_GROUPED: {
+        if (!IsValidAggMode(s.agg_mode)) {
+            return Fail(error_out, "invalid StageAggMode");
+        }
+        if (s.kind == StageKind::AGG_UNGROUPED) {
+            if (s.num_keys != 0u || s.agg_mode != StageAggMode::UNGROUPED_A0) {
+                return Fail(error_out, "AGG_UNGROUPED requires 0 keys and UNGROUPED_A0 mode");
+            }
+            if (s.num_aggs == 0u || s.num_aggs > kStageMaxAggs) {
+                return Fail(error_out, "AGG_UNGROUPED num_aggs must be in 1..16");
+            }
+        } else {
+            if (s.num_keys == 0u || s.num_keys > kStageMaxKeys) {
+                return Fail(error_out, "AGG_GROUPED num_keys must be in 1..8");
+            }
+            if (s.agg_mode == StageAggMode::UNGROUPED_A0) {
+                return Fail(error_out, "AGG_GROUPED cannot use UNGROUPED_A0 mode");
+            }
+            if (s.num_aggs > kStageMaxAggs) {
+                return Fail(error_out, "AGG_GROUPED num_aggs exceeds kStageMaxAggs");
+            }
+            for (uint8_t k = 0u; k < s.num_keys; ++k) {
+                if (s.key_regs[k] >= kStageMaxRegs || !reg_defined[s.key_regs[k]]) {
+                    return Fail(error_out, "AGG_GROUPED key register undefined");
+                }
+                if (!IsScalarDType(s.key_dtypes[k])) {
+                    return Fail(error_out, "AGG_GROUPED key dtype must be scalar");
+                }
+                if (reg_dtype[s.key_regs[k]] != s.key_dtypes[k] &&
+                    !(s.key_is_dict_u32[k] != 0u && reg_dtype[s.key_regs[k]] == TENZZA_DTYPE_U32)) {
+                    return Fail(error_out, "AGG_GROUPED key register dtype mismatch");
+                }
+            }
+        }
+        for (uint8_t a = 0u; a < s.num_aggs; ++a) {
+            const auto &item = s.aggs[a];
+            if (!IsScalarDType(item.out_dtype)) {
+                return Fail(error_out, "aggregate out_dtype must be scalar");
+            }
+            if (item.has_val != 0u) {
+                if (item.val_reg >= kStageMaxRegs || !reg_defined[item.val_reg]) {
+                    return Fail(error_out, "aggregate val_reg undefined");
+                }
+                if (!IsScalarDType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_VARCHAR) {
+                    return Fail(error_out, "aggregate val_dtype unsupported");
+                }
+            }
+        }
+        break;
+    }
+    case StageKind::TOPN_BLOCK: {
+        if (s.limit_k == 0u) {
+            return Fail(error_out, "TOPN_BLOCK limit_k must be >= 1");
+        }
+        const uint64_t bound =
+            static_cast<uint64_t>(s.limit_k) + static_cast<uint64_t>(s.offset_m);
+        if (bound > kStageMaxTopKBound) {
+            return Fail(error_out, "TOPN_BLOCK limit_k + offset_m exceeds kStageMaxTopKBound");
+        }
+        if (s.num_order_keys == 0u || s.num_order_keys > kStageMaxTopKKeys) {
+            return Fail(error_out, "TOPN_BLOCK num_order_keys must be in 1..4");
+        }
+        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
+            const auto &ok = s.order_keys[k];
+            if (ok.key_reg >= kStageMaxRegs || !reg_defined[ok.key_reg]) {
+                return Fail(error_out, "TOPN_BLOCK order key register undefined");
+            }
+            if (!IsScalarDType(ok.dtype) || reg_dtype[ok.key_reg] != ok.dtype) {
+                return Fail(error_out, "TOPN_BLOCK order key dtype must match scalar register");
+            }
+        }
+        break;
+    }
+    case StageKind::RADIX_SCATTER:
+        if (s.num_hash_keys == 0u || s.num_hash_keys > kStageMaxKeys) {
+            return Fail(error_out, "RADIX_SCATTER num_hash_keys must be in 1..8");
+        }
+        if (s.num_radix_bits == 0u || s.num_radix_bits > 16u) {
+            return Fail(error_out, "RADIX_SCATTER num_radix_bits must be in 1..16");
+        }
+        for (uint8_t k = 0u; k < s.num_hash_keys; ++k) {
+            if (s.hash_key_regs[k] >= kStageMaxRegs || !reg_defined[s.hash_key_regs[k]]) {
+                return Fail(error_out, "RADIX_SCATTER hash_key_reg undefined");
+            }
+        }
+        break;
+    }
+
+    return true;
+}
+
+bool CanonicalizeStageIR(const StageIR &raw,
+                         StageIR &canonical_out,
+                         StageLiteralBindings &bindings_out,
+                         StageSignature &sig_out,
+                         std::string &error_out) {
+    return CanonicalizeStageIR(raw, nullptr, canonical_out, bindings_out, sig_out, error_out);
+}
+
+bool CanonicalizeStageIR(const StageIR &raw,
+                         const StageLiteralBindings *raw_literals_in,
+                         StageIR &canonical_out,
+                         StageLiteralBindings &bindings_out,
+                         StageSignature &sig_out,
+                         std::string &error_out) {
+    canonical_out = StageIR{};
+    bindings_out.Clear();
+    sig_out = StageSignature{};
+    error_out.clear();
+
+    if (!ValidateStageIR(raw, error_out)) {
+        return false;
+    }
+
+    StageIR canon{};
+    canon.kind = raw.kind;
+    canon.target_cap_flags = raw.target_cap_flags;
+    canon.has_input_filter_bitmask = (raw.has_input_filter_bitmask != 0u) ? 1u : 0u;
+    canon.num_string_preds = raw.num_string_preds;
+
+    std::array<uint8_t, kStageMaxRegs> reg_map{};
+    reg_map.fill(kStageNoReg);
+    uint8_t next_reg = 0u;
+
+    auto intern_col = [&](uint16_t raw_col_idx, uint16_t &load_id_out) -> bool {
+        StageColumnInput col = GetActiveColInput(raw, raw_col_idx);
+        if (col.source_kind == StageSourceKind::INDEXED_GATHER) {
+            if (col.index_reg >= kStageMaxRegs || reg_map[col.index_reg] == kStageNoReg) {
+                return Fail(error_out, "INDEXED_GATHER index_reg missing canonical mapping");
+            }
+            col.index_reg = reg_map[col.index_reg];
+        }
+        bool conflict = false;
+        const uint16_t id = canon.col_loads.Intern(col, &conflict);
+        if (conflict || id == kStageInvalidLoadId) {
+            return Fail(error_out, "failed to intern column into StageColLoadTable");
+        }
+        load_id_out = id;
+        return true;
+    };
+
+    std::vector<bool> probe_emitted(raw.probes.size(), false);
+    auto emit_ready_probes = [&]() -> bool {
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (std::size_t pi = 0u; pi < raw.probes.size(); ++pi) {
+                if (probe_emitted[pi]) continue;
+                const auto &rp = raw.probes[pi];
+                bool ready = true;
+                for (uint8_t k = 0u; k < rp.num_keys; ++k) {
+                    if (reg_map[rp.key_regs[k]] == kStageNoReg) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (!ready) continue;
+                StageProbeStep cp{};
+                cp.kind = rp.kind;
+                cp.build_table_id = rp.build_table_id;
+                cp.num_keys = rp.num_keys;
+                cp.null_eq_mask = rp.null_eq_mask;
+                for (uint8_t k = 0u; k < rp.num_keys; ++k) {
+                    cp.key_regs[k] = reg_map[rp.key_regs[k]];
+                    cp.key_dtypes[k] = rp.key_dtypes[k];
+                }
+                if (rp.out_build_rid_reg != kStageNoReg) {
+                    if (next_reg >= kStageMaxRegs) {
+                        return Fail(error_out, "canonical register budget exhausted");
+                    }
+                    cp.out_build_rid_reg = next_reg++;
+                    reg_map[rp.out_build_rid_reg] = cp.out_build_rid_reg;
+                }
+                canon.probes.push_back(cp);
+                probe_emitted[pi] = true;
+                progress = true;
+            }
+        }
+        return true;
+    };
+
+    canon.instrs.reserve(raw.instrs.size());
+    for (std::size_t pc = 0u; pc < raw.instrs.size(); ++pc) {
+        if (!emit_ready_probes()) return false;
+        const auto &ri = raw.instrs[pc];
+        StageExprInstr ci{};
+        ci.opcode = ri.opcode;
+        ci.result_dtype = ri.result_dtype;
+        ci.flags = ri.flags;
+        ci.aux_u8 = ri.aux_u8;
+
+        if (ri.opcode == TENZZA_EOP_COLUMN) {
+            uint16_t lid = kStageInvalidLoadId;
+            if (!intern_col(ri.load_id, lid)) return false;
+            ci.load_id = lid;
+        } else if (ri.opcode == TENZZA_EOP_STRING_PRED_REF) {
+            ci.src0_reg = ri.src0_reg;
+        } else {
+            const uint8_t mask = StageInstrRegOperandMask(ri.opcode, ri.src1_reg, ri.aux_u8);
+            if ((mask & 1u) != 0u) ci.src0_reg = reg_map[ri.src0_reg];
+            if ((mask & 2u) != 0u) ci.src1_reg = reg_map[ri.src1_reg];
+            if ((mask & 4u) != 0u) ci.src2_reg = reg_map[ri.src2_reg];
+        }
+
+        // Literal extraction: move all scalar immediates into bindings_out and zero them in IR.
+        if (ri.opcode == TENZZA_EOP_CONSTANT) {
+            if ((ri.flags & kStageInstrFlagConstNull) == 0u) {
+                if (ri.result_dtype == TENZZA_DTYPE_I128) {
+                    uint64_t lo = static_cast<uint64_t>(ri.imm_i64);
+                    uint64_t hi = ri.imm_u64;
+                    if (ri.const_slot_idx != kStageNoSlot && raw_literals_in != nullptr) {
+                        if (static_cast<std::size_t>(ri.const_slot_idx) + 1u >=
+                            raw_literals_in->words.size()) {
+                            return Fail(error_out, "pre-bound I128 literal slot out of range");
+                        }
+                        lo = raw_literals_in->words[ri.const_slot_idx];
+                        hi = raw_literals_in->words[ri.const_slot_idx + 1u];
+                    }
+                    ci.const_slot_idx = bindings_out.AppendI128(lo, hi);
+                } else {
+                    uint64_t word = static_cast<uint64_t>(ri.imm_i64);
+                    if (ri.const_slot_idx != kStageNoSlot && raw_literals_in != nullptr) {
+                        if (ri.const_slot_idx >= raw_literals_in->words.size()) {
+                            return Fail(error_out, "pre-bound scalar literal slot out of range");
+                        }
+                        word = raw_literals_in->words[ri.const_slot_idx];
+                    }
+                    ci.const_slot_idx = bindings_out.AppendU64(word);
+                }
+            }
+        } else if (HasSingleImmediateConst(ri)) {
+            uint64_t word = static_cast<uint64_t>(ri.imm_i64);
+            if (ri.const_slot_idx != kStageNoSlot && raw_literals_in != nullptr) {
+                if (ri.const_slot_idx >= raw_literals_in->words.size()) {
+                    return Fail(error_out, "pre-bound immediate literal slot out of range");
+                }
+                word = raw_literals_in->words[ri.const_slot_idx];
+            }
+            ci.const_slot_idx = bindings_out.AppendU64(word);
+            if (PreservesImmU64Metadata(ri.opcode)) {
+                ci.imm_u64 = ri.imm_u64;
+            }
+        } else {
+            if (PreservesImmI64Metadata(ri.opcode)) ci.imm_i64 = ri.imm_i64;
+            if (PreservesImmU64Metadata(ri.opcode)) ci.imm_u64 = ri.imm_u64;
+        }
+
+        if (next_reg >= kStageMaxRegs) {
+            return Fail(error_out, "canonical register budget exhausted");
+        }
+        ci.dst_reg = next_reg++;
+        reg_map[ri.dst_reg] = ci.dst_reg;
+        ci.norm_compute_width = ComputeNormComputeWidth(ci);
+        canon.instrs.push_back(ci);
+    }
+    if (!emit_ready_probes()) return false;
+
+    // Canonicalize SIP bloom.
+    if (raw.sip_bloom.enabled != 0u) {
+        uint16_t lid = kStageInvalidLoadId;
+        if (!intern_col(raw.sip_bloom.key_load_id, lid)) return false;
+        canon.sip_bloom.enabled = 1u;
+        canon.sip_bloom.has_zonemap = (raw.sip_bloom.has_zonemap != 0u) ? 1u : 0u;
+        canon.sip_bloom.key_load_id = lid;
+    }
+
+    // Canonicalize IN-lists & extract their values into bindings_out.
+    canon.in_lists.reserve(raw.in_lists.size());
+    for (const auto &ril : raw.in_lists) {
+        StageInListSpec cil{};
+        uint16_t lid = kStageInvalidLoadId;
+        if (!intern_col(ril.load_id, lid)) return false;
+        cil.load_id = lid;
+        cil.dtype = ril.dtype;
+        cil.negated = (ril.negated != 0u) ? 1u : 0u;
+        cil.has_null_entry = (ril.has_null_entry != 0u) ? 1u : 0u;
+        cil.use_bitset = (ril.use_bitset != 0u) ? 1u : 0u;
+        cil.const_base_slot = static_cast<uint16_t>(bindings_out.words.size());
+        if (!ril.raw_values.empty()) {
+            cil.num_values = static_cast<uint16_t>(ril.raw_values.size());
+            for (uint64_t v : ril.raw_values) {
+                bindings_out.words.push_back(v);
+            }
+        } else {
+            cil.num_values = ril.num_values;
+            for (uint16_t j = 0u; j < ril.num_values; ++j) {
+                uint64_t v = 0ULL;
+                if (ril.const_base_slot != kStageNoSlot && raw_literals_in != nullptr) {
+                    const std::size_t src_idx =
+                        static_cast<std::size_t>(ril.const_base_slot) + j;
+                    if (src_idx >= raw_literals_in->words.size()) {
+                        return Fail(error_out, "pre-bound in_list literal slot out of range");
+                    }
+                    v = raw_literals_in->words[src_idx];
+                }
+                bindings_out.words.push_back(v);
+            }
+        }
+        canon.in_lists.push_back(std::move(cil));
+    }
+
+    // Canonicalize filter clauses while strictly respecting may_throw reordering barriers.
+    canon.filters.reserve(raw.filters.size());
+    for (const auto &rf : raw.filters) {
+        StageFilterClause cf{};
+        cf.kind = rf.kind;
+        cf.may_throw = (rf.may_throw != 0u) ? 1u : 0u;
+        if (rf.kind == static_cast<uint8_t>(StageFilterKind::EXPR_PRED)) {
+            cf.pred_reg = reg_map[rf.pred_reg];
+            cf.in_list_idx = kStageNoSlot;
+            cf.instr_begin = rf.instr_begin;
+            cf.instr_end = rf.instr_end;
+            if (cf.may_throw == 0u &&
+                ExprPredMayThrow(canon.instrs, cf.pred_reg, cf.instr_begin, cf.instr_end)) {
+                cf.may_throw = 1u;
+            }
+        } else if (rf.kind == static_cast<uint8_t>(StageFilterKind::IN_LIST)) {
+            cf.pred_reg = kStageNoReg;
+            cf.in_list_idx = rf.in_list_idx;
+        } else {
+            cf.pred_reg = kStageNoReg;
+            cf.in_list_idx = kStageNoSlot;
+        }
+        canon.filters.push_back(cf);
+    }
+
+    // Reorder pure no-throw clauses only within contiguous non-throwing segments
+    // separated by may_throw barriers (never crossing a barrier).
+    std::size_t seg = 0u;
+    while (seg < canon.filters.size()) {
+        if (canon.filters[seg].may_throw != 0u) {
+            ++seg;
+            continue;
+        }
+        std::size_t end = seg + 1u;
+        while (end < canon.filters.size() && canon.filters[end].may_throw == 0u) {
+            ++end;
+        }
+        if (end - seg > 1u && !SegmentDependsOnExprPredReg(canon, seg, end)) {
+            std::stable_sort(
+                canon.filters.begin() + static_cast<std::ptrdiff_t>(seg),
+                canon.filters.begin() + static_cast<std::ptrdiff_t>(end),
+                [](const StageFilterClause &a, const StageFilterClause &b) {
+                    return FilterPriority(a.kind) < FilterPriority(b.kind);
+                });
+        }
+        seg = end;
+    }
+
+    // Canonicalize sink specification (remapping SSA registers & zeroing unused tail slots).
+    canon.sink = StageSinkSpec{};
+    canon.sink.kind = raw.sink.kind;
+    switch (raw.sink.kind) {
+    case StageKind::EXPR_PROJECT:
+        canon.sink.num_project_cols = raw.sink.num_project_cols;
+        canon.sink.dual_scalar_sum = (raw.sink.dual_scalar_sum != 0u) ? 1u : 0u;
+        for (uint8_t i = 0u; i < raw.sink.num_project_cols; ++i) {
+            canon.sink.project_regs[i] = reg_map[raw.sink.project_regs[i]];
+            canon.sink.project_dtypes[i] = raw.sink.project_dtypes[i];
+        }
+        break;
+    case StageKind::FILTER_BITMASK:
+        break;
+    case StageKind::AGG_UNGROUPED:
+    case StageKind::AGG_GROUPED:
+        canon.sink.num_keys = raw.sink.num_keys;
+        canon.sink.num_aggs = raw.sink.num_aggs;
+        canon.sink.agg_mode = raw.sink.agg_mode;
+        canon.sink.has_global_filter_bitmask =
+            (raw.sink.has_global_filter_bitmask != 0u) ? 1u : 0u;
+        canon.sink.track_overflow_flag = (raw.sink.track_overflow_flag != 0u) ? 1u : 0u;
+        for (uint8_t k = 0u; k < raw.sink.num_keys; ++k) {
+            canon.sink.key_regs[k] = reg_map[raw.sink.key_regs[k]];
+            canon.sink.key_dtypes[k] = raw.sink.key_dtypes[k];
+            canon.sink.key_is_dict_u32[k] = (raw.sink.key_is_dict_u32[k] != 0u) ? 1u : 0u;
+        }
+        for (uint8_t a = 0u; a < raw.sink.num_aggs; ++a) {
+            StageAggItemSpec item = raw.sink.aggs[a];
+            item.has_val = (item.has_val != 0u) ? 1u : 0u;
+            item.has_filter_mask = (item.has_filter_mask != 0u) ? 1u : 0u;
+            item.checked_i128 = (item.checked_i128 != 0u) ? 1u : 0u;
+            item.val_reg = (item.has_val != 0u) ? reg_map[item.val_reg] : kStageNoReg;
+            canon.sink.aggs[a] = item;
+        }
+        break;
+    case StageKind::TOPN_BLOCK:
+        canon.sink.limit_k = raw.sink.limit_k;
+        canon.sink.offset_m = raw.sink.offset_m;
+        canon.sink.num_order_keys = raw.sink.num_order_keys;
+        canon.sink.stable_tiebreak = (raw.sink.stable_tiebreak != 0u) ? 1u : 0u;
+        for (uint8_t k = 0u; k < raw.sink.num_order_keys; ++k) {
+            StageOrderKeySpec ok = raw.sink.order_keys[k];
+            ok.key_reg = reg_map[ok.key_reg];
+            ok.desc = (ok.desc != 0u) ? 1u : 0u;
+            ok.nulls_first = (ok.nulls_first != 0u) ? 1u : 0u;
+            canon.sink.order_keys[k] = ok;
+        }
+        break;
+    case StageKind::RADIX_SCATTER:
+        canon.sink.num_hash_keys = raw.sink.num_hash_keys;
+        canon.sink.num_radix_bits = raw.sink.num_radix_bits;
+        for (uint8_t k = 0u; k < raw.sink.num_hash_keys; ++k) {
+            canon.sink.hash_key_regs[k] = reg_map[raw.sink.hash_key_regs[k]];
+        }
+        break;
+    }
+
+    // Mirror canonical col_loads into canon.columns with canonical_slot populated.
+    canon.columns.reserve(canon.col_loads.entries.size());
+    for (const auto &e : canon.col_loads.entries) {
+        canon.columns.push_back(ColumnViewToStageInput(e));
+    }
+
+    sig_out = ComputeCanonicalSignature(canon);
+    canonical_out = std::move(canon);
+    return true;
+}
+
+bool LowerExprProgramToStageIR(const TenzzaExprProgramDesc &program,
+                               const TenzzaColumnView *inputs,
+                               uint32_t count,
+                               int32_t output_dtype,
+                               StageIR &raw_out,
+                               StageLiteralBindings &raw_literals_out,
+                               std::string &error_out) {
+    raw_out = StageIR{};
+    raw_literals_out.Clear();
+    error_out.clear();
+
+    if ((count > 0u && !inputs) || program.num_inputs > count) {
+        return Fail(error_out, "invalid inputs pointer or count");
+    }
+    if (program.num_instructions == 0u || program.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
+        return Fail(error_out, "program.num_instructions out of range");
+    }
+    if (program.output_reg >= 64u || program.max_live_regs > 64u) {
+        return Fail(error_out, "program register bounds exceed 64");
+    }
+    if (program.collation_is_non_binary != 0u) {
+        return Fail(error_out, "non-binary collation unsupported in StageIR");
+    }
+    if (!IsScalarDType(output_dtype) || output_dtype != static_cast<int32_t>(program.output_dtype)) {
+        return Fail(error_out, "output_dtype unsupported or mismatches program.output_dtype");
+    }
+
+    StageIR stage{};
+    stage.kind = StageKind::EXPR_PROJECT;
+
+    // Map each referenced input column (preserving raw input index as orig_col_idx).
+    std::vector<uint16_t> input_to_col_idx(count, kStageInvalidLoadId);
+    auto ensure_input_col = [&](uint32_t idx, uint16_t &col_idx_out) -> bool {
+        if (idx >= count) {
+            return Fail(error_out, "COLUMN input index out of range");
+        }
+        if (input_to_col_idx[idx] != kStageInvalidLoadId) {
+            col_idx_out = input_to_col_idx[idx];
+            return true;
+        }
+        const auto &v = inputs[idx];
+        if (v.d_indexed_row_ids != nullptr) {
+            return Fail(error_out, "deferred d_indexed_row_ids unsupported in expression lowering");
+        }
+        StageSourceKind sk = StageSourceKind::FLAT;
+        switch (v.storage_kind) {
+        case TENZZA_STORAGE_FLAT:
+            sk = StageSourceKind::FLAT;
+            break;
+        case TENZZA_STORAGE_FIXED_COMP_REF:
+            sk = StageSourceKind::FIXED_COMP_REF;
+            break;
+        case TENZZA_STORAGE_VARCHAR_DICT_REF:
+            sk = StageSourceKind::VARCHAR_DICT_REF;
+            break;
+        case TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT:
+            sk = StageSourceKind::VARCHAR_DICT_TRANSIENT;
+            break;
+        default:
+            return Fail(error_out, "unsupported TenzzaColumnStorageKind for StageIR");
+        }
+        StageColumnInput col{};
+        col.dtype = v.dtype;
+        col.source_kind = sk;
+        col.has_nulls = (v.has_nulls != 0u) ? 1u : 0u;
+        col.source_table_id = 0u;
+        col.orig_col_idx = static_cast<uint16_t>(idx);
+        col.canonical_slot = 0u;
+        col.index_reg = kStageNoReg;
+        if (!ValidateColumnDescriptor(col, error_out)) return false;
+        if (stage.columns.size() >= kStageMaxActiveCols) {
+            return Fail(error_out, "active column count exceeds kStageMaxActiveCols");
+        }
+        const uint16_t slot = static_cast<uint16_t>(stage.columns.size());
+        stage.columns.push_back(col);
+        input_to_col_idx[idx] = slot;
+        col_idx_out = slot;
+        return true;
+    };
+
+    // Convert virtual register bytecode into pure SSA StageExprInstrs.
+    std::array<uint8_t, 64u> vreg_to_ssa{};
+    vreg_to_ssa.fill(kStageNoReg);
+    std::array<int32_t, 64u> vreg_dtype{};
+    vreg_dtype.fill(-1);
+    uint8_t next_ssa_reg = 0u;
+    uint8_t max_string_pred_plus1 = 0u;
+
+    stage.instrs.reserve(program.num_instructions);
+    for (uint16_t pc = 0u; pc < program.num_instructions; ++pc) {
+        const auto &op = program.instructions[pc];
+        if (op.dst_reg >= 64u || op.opcode == 0u || op.opcode > TENZZA_EOP_DECIMAL128_DIV ||
+            op.opcode == TENZZA_EOP_STRING_SLICE_LIT || op.opcode == TENZZA_EOP_STRING_SUBSTR) {
+            return Fail(error_out, "unsupported bytecode instruction for StageIR lowering");
+        }
+        if ((op.opcode == TENZZA_EOP_ADD || op.opcode == TENZZA_EOP_SUBTRACT) && op.aux_u8 != 0u) {
+            return Fail(error_out, "unsupported temporal aux_u8 on ADD/SUBTRACT");
+        }
+        if (op.opcode == TENZZA_EOP_DECIMAL128_DIV && op.result_type == TENZZA_DTYPE_F64) {
+            return Fail(error_out, "DECIMAL128_DIV F64 mode unsupported in StageIR lowering");
+        }
+
+        StageExprInstr ins{};
+        ins.opcode = op.opcode;
+        ins.result_dtype = op.result_type;
+        ins.flags = op.flags;
+        ins.aux_u8 = op.aux_u8;
+        ins.imm_i64 = op.imm_i64;
+        ins.imm_u64 = op.imm_u64;
+
+        if (op.opcode == TENZZA_EOP_COLUMN) {
+            uint16_t col_idx = kStageInvalidLoadId;
+            if (!ensure_input_col(op.src0_reg, col_idx)) return false;
+            ins.load_id = col_idx;
+        } else if (op.opcode == TENZZA_EOP_STRING_PRED_REF) {
+            ins.src0_reg = op.src0_reg;
+            if (static_cast<unsigned>(op.src0_reg) + 1u > max_string_pred_plus1) {
+                max_string_pred_plus1 = static_cast<uint8_t>(op.src0_reg + 1u);
+            }
+        } else {
+            const uint8_t mask = StageInstrRegOperandMask(op.opcode, op.src1_reg, op.aux_u8);
+            if ((mask & 1u) != 0u) {
+                if (op.src0_reg >= 64u || vreg_to_ssa[op.src0_reg] == kStageNoReg) {
+                    return Fail(error_out, "bytecode src0_reg undefined");
+                }
+                ins.src0_reg = vreg_to_ssa[op.src0_reg];
+            }
+            if ((mask & 2u) != 0u) {
+                if (op.src1_reg >= 64u || vreg_to_ssa[op.src1_reg] == kStageNoReg) {
+                    return Fail(error_out, "bytecode src1_reg undefined");
+                }
+                ins.src1_reg = vreg_to_ssa[op.src1_reg];
+            }
+            if ((mask & 4u) != 0u) {
+                if (op.src2_reg >= 64u || vreg_to_ssa[op.src2_reg] == kStageNoReg) {
+                    return Fail(error_out, "bytecode src2_reg undefined");
+                }
+                ins.src2_reg = vreg_to_ssa[op.src2_reg];
+            }
+        }
+
+        // Record extracted literals in raw_literals_out while retaining raw immediates on
+        // stage.instrs so both 5-arg and 6-arg CanonicalizeStageIR() work seamlessly.
+        if (op.opcode == TENZZA_EOP_CONSTANT && (op.flags & kStageInstrFlagConstNull) == 0u) {
+            if (op.result_type == TENZZA_DTYPE_I128) {
+                (void)raw_literals_out.AppendI128(static_cast<uint64_t>(op.imm_i64), op.imm_u64);
+            } else {
+                (void)raw_literals_out.AppendU64(static_cast<uint64_t>(op.imm_i64));
+            }
+        } else if (HasSingleImmediateConst(ins)) {
+            (void)raw_literals_out.AppendU64(static_cast<uint64_t>(op.imm_i64));
+        }
+
+        if (next_ssa_reg >= kStageMaxRegs) {
+            return Fail(error_out, "SSA register limit exceeded during lowering");
+        }
+        ins.dst_reg = next_ssa_reg++;
+        vreg_to_ssa[op.dst_reg] = ins.dst_reg;
+        vreg_dtype[op.dst_reg] = static_cast<int32_t>(op.result_type);
+        stage.instrs.push_back(ins);
+    }
+
+    if (vreg_to_ssa[program.output_reg] == kStageNoReg ||
+        vreg_dtype[program.output_reg] != output_dtype) {
+        return Fail(error_out, "program.output_reg undefined or dtype mismatch");
+    }
+
+    stage.num_string_preds = max_string_pred_plus1;
+    stage.sink.kind = StageKind::EXPR_PROJECT;
+    stage.sink.num_project_cols = 1u;
+    stage.sink.project_regs[0] = vreg_to_ssa[program.output_reg];
+    stage.sink.project_dtypes[0] = output_dtype;
+
+    if (!ValidateStageIR(stage, error_out)) {
+        return false;
+    }
+
+    raw_out = std::move(stage);
+    return true;
+}
+
+} // namespace tenzza::jit
