@@ -297,3 +297,92 @@ def test_logical_fd_strip_parity_telemetry_and_throw_safety(
             )
             == expected_interval
         )
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_logical_fd_strip_short_circuit_limit_throw_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """P0-1 regression: short-circuiting LIMIT 1 over GROUP BY k, k - 1 MUST NOT
+    swallow OutOfRangeException on either CPU-fallback streaming LIMIT or tight-VRAM
+    GPU partitioned COUNT(DISTINCT lower(s)).
+    """
+    device = _gpu_device()
+    db_path = tmp_path / "fd_limit_throw.db"
+    with duckdb.connect(str(db_path), config={"threads": 2}) as con:
+        # Multi-chunk distinct groups with INT32_MIN at the tail so streaming LIMIT 1
+        # would stop at chunk 0 if `k - 1` were hoisted above LogicalAggregate.
+        con.execute(
+            """
+            CREATE TABLE fd_big_throw AS
+            SELECT (i + 1)::INTEGER AS k, 'grp_' || CAST(i % 64 AS VARCHAR) AS s
+            FROM range(25000) t(i)
+            UNION ALL
+            SELECT (-2147483648)::INTEGER AS k, 'tail_overflow' AS s
+            """
+        )
+        # Larger VARCHAR + INT table exercising partitioned COUNT(DISTINCT lower(s))
+        # under tight VRAM budget (128 MB) with INT32_MIN present.
+        con.execute(
+            """
+            CREATE TABLE fd_dist_big AS
+            SELECT
+                (i % 15000)::INTEGER AS k,
+                'StrPayload_' || CAST(i AS VARCHAR) || '_' || REPEAT('x', 32) AS s
+            FROM range(60000) t(i)
+            UNION ALL
+            SELECT (-2147483648)::INTEGER AS k, 'TailDistinctPayload' AS s
+            """
+        )
+        con.execute("CHECKPOINT")
+
+    cpu_fallback_queries = [
+        "SELECT k, k - 1, histogram(s) FROM fd_big_throw GROUP BY 1, 2 LIMIT 1",
+        "SELECT k, histogram(s) FROM fd_big_throw GROUP BY k, k - 1 LIMIT 1",
+    ]
+    gpu_distinct_limit_sql = (
+        "SELECT k, k - 1, COUNT(DISTINCT lower(s)) FROM fd_dist_big GROUP BY 1, 2 LIMIT 1"
+    )
+
+    # Confirm DuckDB 1.3.0 CPU oracle throws OutOfRangeException on all three queries.
+    with duckdb.connect(str(db_path), read_only=True, config={"threads": 2}) as cpu:
+        for sql in cpu_fallback_queries + [gpu_distinct_limit_sql]:
+            with pytest.raises(duckdb.OutOfRangeException):
+                cpu.execute(sql).fetchall()
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.setenv("TENZZA_VERIFY_PLAN_INVARIANTS", "1")
+
+    # 1. CPU-fallback streaming LIMIT (`mode="auto"`, `histogram(s)` forces CPU fallback).
+    with tenzza.connect(
+        str(db_path),
+        mode="auto",
+        device=device,
+        read_only=True,
+        cpu_threads=2,
+    ) as auto_con:
+        auto_con.execute(f"SET tenzza_disable_specializations = {disabled}")
+        for sql in cpu_fallback_queries:
+            with pytest.raises(duckdb.OutOfRangeException):
+                auto_con.execute(sql).fetchall()
+
+    # 2. Tight-VRAM GPU partitioned COUNT(DISTINCT lower(s)) LIMIT 1 on DS=0 and DS=1.
+    monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", "128")
+    with tenzza.connect(
+        str(db_path),
+        mode="gpu",
+        device=device,
+        require_native=True,
+        read_only=True,
+        cpu_threads=2,
+    ) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations = {disabled}")
+        ex_txt, ex_extra = _explain_logical_opt_extra(gpu, gpu_distinct_limit_sql)
+        assert "FunctionalDependencyStrip" not in ex_extra.get("fired_rules", ""), ex_txt
+        with pytest.raises(duckdb.OutOfRangeException):
+            gpu.execute(gpu_distinct_limit_sql).fetchall()
+        mstats = _read_memory_stats(gpu)
+        assert int(mstats["query_live_bytes"]) == 0, mstats
+

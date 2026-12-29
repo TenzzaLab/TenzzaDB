@@ -144,6 +144,30 @@ bool AncestorHasUnsafeRefs(const std::vector<LogicalOperator *> &ancestors) {
     return false;
 }
 
+bool AncestorHasShortCircuitLimit(const std::vector<LogicalOperator *> &ancestors) {
+    for (size_t i = ancestors.size(); i > 0u; --i) {
+        const LogicalOperator *anc = ancestors[i - 1u];
+        if (anc == nullptr) {
+            return true;
+        }
+        switch (anc->type) {
+        case LogicalOperatorType::LOGICAL_ORDER_BY:
+        case LogicalOperatorType::LOGICAL_TOP_N:
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+        case LogicalOperatorType::LOGICAL_WINDOW:
+            // Full pipeline breaker consumes all rows before emitting row 0.
+            return false;
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_SAMPLE:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
 bool ValidateDependentFdExpr(const Expression &expr,
                              const BaseKeyMap &g_base,
                              bool &referenced_any_base,
@@ -417,21 +441,28 @@ bool ApplyFdStripToAggregate(unique_ptr<LogicalOperator> &root,
     }
 
     // Pass 2: strip deterministic derivations referencing a non-empty subset of G_base.
-    for (size_t g = 0u; g < orig_G; ++g) {
-        if (is_stripped[g] != 0u) {
-            continue;
-        }
-        const Expression *resolved = resolve_group_expr(*agg.groups[g]);
-        if (resolved->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            continue;
-        }
-        if (resolved->return_type != agg.groups[g]->return_type) {
-            continue;
-        }
-        bool referenced_any = false;
-        if (ValidateDependentFdExpr(*resolved, g_base, referenced_any, 0) && referenced_any) {
-            is_stripped[g] = 1u;
-            dep_resolved[g] = resolved;
+    // Decline Pass-2 derived-expression hoisting underneath a short-circuiting
+    // LOGICAL_LIMIT / LOGICAL_SAMPLE (with no intervening full pipeline breaker),
+    // keeping Pass-1 duplicate bare BoundColumnRefExpression stripping only so
+    // streaming LIMIT pull paths can never suppress throws on unpulled groups.
+    const bool has_short_circuit_limit_ancestor = AncestorHasShortCircuitLimit(ancestors);
+    if (!has_short_circuit_limit_ancestor) {
+        for (size_t g = 0u; g < orig_G; ++g) {
+            if (is_stripped[g] != 0u) {
+                continue;
+            }
+            const Expression *resolved = resolve_group_expr(*agg.groups[g]);
+            if (resolved->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                continue;
+            }
+            if (resolved->return_type != agg.groups[g]->return_type) {
+                continue;
+            }
+            bool referenced_any = false;
+            if (ValidateDependentFdExpr(*resolved, g_base, referenced_any, 0) && referenced_any) {
+                is_stripped[g] = 1u;
+                dep_resolved[g] = resolved;
+            }
         }
     }
 
@@ -595,11 +626,11 @@ bool ApplyFdStripToAggregate(unique_ptr<LogicalOperator> &root,
 
     RemappedRefLog remapped_ancestor_refs;
     RemapBindingsOutsideNode(*root, node.get(), ancestor_remap, remapped_ancestor_refs, 0);
-    root->ResolveOperatorTypes();
 
     // Fail-closed invariant verification with exact rollback on any violation.
     bool inv_ok = true;
     try {
+        root->ResolveOperatorTypes();
         VerifyLogicalPlanInvariants(*root, "FunctionalDependencyStrip");
     } catch (const Exception &) {
         inv_ok = false;
