@@ -12,11 +12,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -43,6 +45,13 @@ inline uint64_t IoAlignDown4K(uint64_t v) noexcept {
 
 inline uint64_t IoAlignUp4K(uint64_t v) noexcept {
     return (v + (kIoAlign4K - 1ULL)) & ~(kIoAlign4K - 1ULL);
+}
+
+inline bool IsValidIoRange(uint64_t file_off, uint64_t byte_len) noexcept {
+    constexpr uint64_t kMaxIoOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (byte_len > kMaxIoOff || file_off > kMaxIoOff - byte_len) return false;
+    if (file_off + byte_len > kMaxIoOff - (kIoAlign4K - 1ULL)) return false;
+    return true;
 }
 
 // Reusable 4 KiB-aligned host scratch buffer for O_DIRECT physical reads and spill bounce.
@@ -254,8 +263,10 @@ struct IoUringBatchEngine {
     }
 
     // Submits and reaps up to sq_entries/cq_entries concurrent IORING_OP_READ ops in flight.
-    // Retries short reads and EINTR/EAGAIN automatically; reports per-request POSIX err_code.
-    void ReadBatch(std::vector<PhysicalReadReq> &reqs) {
+    // Retries short reads and EINTR/EAGAIN automatically; stops enqueueing immediately on
+    // abort/cancel or fatal io_uring_enter error while safely reaping kernel-owned in-flight ops.
+    template <typename ShouldAbortFn>
+    void ReadBatch(std::vector<PhysicalReadReq> &reqs, ShouldAbortFn &&should_abort) {
         const size_t n = reqs.size();
         if (n == 0u) return;
         if (!Ready()) {
@@ -289,9 +300,25 @@ struct IoUringBatchEngine {
         size_t pend_cursor = 0u;
         uint32_t kernel_inflight = 0u;
         uint32_t unsubmitted = 0u;
+        bool fatal_err = false;
+        int fatal_errno = 0;
+        bool aborted = false;
         const uint32_t smask = *sq_mask;
         const uint32_t cmask = *cq_mask;
         uint32_t local_sq_tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+
+        auto fail_remaining = [&](int err) {
+            while (pend_cursor < pending.size()) {
+                auto &r = reqs[pending[pend_cursor++]];
+                if (r.err_code == 0) r.err_code = err;
+            }
+            for (size_t i = 0u; i < n; ++i) {
+                if (reqs[i].err_code == 0 && filled[i] < reqs[i].min_bytes &&
+                    reqs[i].min_bytes > 0u) {
+                    reqs[i].err_code = err;
+                }
+            }
+        };
 
         auto drain_cqes = [&]() {
             uint32_t h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
@@ -309,20 +336,26 @@ struct IoUringBatchEngine {
                     filled[idx] += got;
                     req.bytes_read = static_cast<ssize_t>(filled[idx]);
                     if (filled[idx] >= req.min_bytes) {
-                        req.err_code = 0;
+                        if (!fatal_err && !aborted) req.err_code = 0;
+                    } else if (fatal_err || aborted) {
+                        if (req.err_code == 0) req.err_code = fatal_err ? fatal_errno : ECANCELED;
                     } else if (filled[idx] < req.length) {
                         pending.push_back(idx);
                     } else {
                         req.err_code = EIO;
                     }
                 } else if (res == 0) {
-                    req.err_code = (filled[idx] >= req.min_bytes) ? 0 : EIO;
+                    if (filled[idx] >= req.min_bytes) {
+                        if (!fatal_err && !aborted) req.err_code = 0;
+                    } else if (req.err_code == 0) {
+                        req.err_code = fatal_err ? fatal_errno : (aborted ? ECANCELED : EIO);
+                    }
                 } else {
                     const int err = -res;
-                    if (err == EINTR || err == EAGAIN) {
+                    if (!fatal_err && !aborted && (err == EINTR || err == EAGAIN)) {
                         pending.push_back(idx);
-                    } else {
-                        req.err_code = err;
+                    } else if (req.err_code == 0) {
+                        req.err_code = fatal_err ? fatal_errno : (aborted ? ECANCELED : err);
                     }
                 }
             }
@@ -330,32 +363,41 @@ struct IoUringBatchEngine {
         };
 
         while (pend_cursor < pending.size() || unsubmitted > 0u || kernel_inflight > 0u) {
-            const uint32_t sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
-            uint32_t added = 0u;
-            while (pend_cursor < pending.size() &&
-                   (kernel_inflight + unsubmitted) < max_in_flight &&
-                   (local_sq_tail - sq_h) < sq_entries) {
-                const size_t idx = pending[pend_cursor++];
-                const auto &req = reqs[idx];
-                const uint32_t done = filled[idx];
-                const uint32_t rem = req.length - done;
-                const uint32_t slot = local_sq_tail & smask;
-                struct io_uring_sqe &sqe = sqes[slot];
-                std::memset(&sqe, 0, sizeof(sqe));
-                sqe.opcode = IORING_OP_READ;
-                sqe.fd = req.fd;
-                sqe.off = req.offset + done;
-                sqe.addr = reinterpret_cast<uint64_t>(req.buf + done);
-                sqe.len = rem;
-                sqe.user_data = static_cast<uint64_t>(idx);
-                sq_array[slot] = slot;
-                ++local_sq_tail;
-                ++added;
-                ++unsubmitted;
+            if (!aborted && !fatal_err && should_abort()) {
+                aborted = true;
+                fail_remaining(ECANCELED);
             }
-            if (added > 0u) {
-                __atomic_store_n(sq_tail, local_sq_tail, __ATOMIC_RELEASE);
+
+            if (!aborted && !fatal_err) {
+                const uint32_t sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                uint32_t added = 0u;
+                while (pend_cursor < pending.size() &&
+                       (kernel_inflight + unsubmitted) < max_in_flight &&
+                       (local_sq_tail - sq_h) < sq_entries) {
+                    const size_t idx = pending[pend_cursor++];
+                    const auto &req = reqs[idx];
+                    const uint32_t done = filled[idx];
+                    const uint32_t rem = req.length - done;
+                    const uint32_t slot = local_sq_tail & smask;
+                    struct io_uring_sqe &sqe = sqes[slot];
+                    std::memset(&sqe, 0, sizeof(sqe));
+                    sqe.opcode = IORING_OP_READ;
+                    sqe.fd = req.fd;
+                    sqe.off = req.offset + done;
+                    sqe.addr = reinterpret_cast<uint64_t>(req.buf + done);
+                    sqe.len = rem;
+                    sqe.user_data = static_cast<uint64_t>(idx);
+                    sq_array[slot] = slot;
+                    ++local_sq_tail;
+                    ++added;
+                    ++unsubmitted;
+                }
+                if (added > 0u) {
+                    __atomic_store_n(sq_tail, local_sq_tail, __ATOMIC_RELEASE);
+                }
             }
+
+            if (unsubmitted == 0u && kernel_inflight == 0u) break;
 
             const uint32_t avail_cq =
                 __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE) -
@@ -367,7 +409,7 @@ struct IoUringBatchEngine {
 
             const uint32_t total_active = kernel_inflight + unsubmitted;
             const uint32_t want_complete =
-                (pend_cursor < pending.size())
+                (!aborted && pend_cursor < pending.size())
                     ? std::min<uint32_t>(total_active, std::max<uint32_t>(1u, max_in_flight / 4u))
                     : total_active;
             const uint32_t enter_min = (avail_cq >= want_complete) ? 0u : want_complete;
@@ -381,22 +423,25 @@ struct IoUringBatchEngine {
                     drain_cqes();
                     continue;
                 }
-                // Fatal io_uring_enter error: fail unsubmitted/pending reqs, finish any kernel ops.
-                while (pend_cursor < pending.size()) {
-                    reqs[pending[pend_cursor++]].err_code = err;
-                }
-                for (size_t i = 0u; i < n; ++i) {
-                    if (reqs[i].err_code == 0 && filled[i] < reqs[i].min_bytes &&
-                        reqs[i].min_bytes > 0u) {
-                        reqs[i].err_code = err;
-                    }
-                }
+                // Fatal io_uring_enter error: never re-enter kernel or re-enqueue; poll any
+                // already-in-flight CQEs up to a bounded timeout so kernel DMA finishes before
+                // scratch reuse, then Close() the desynchronized ring for clean pread fallback.
+                fatal_err = true;
+                fatal_errno = err;
+                fail_remaining(err);
                 unsubmitted = 0u;
-                if (kernel_inflight == 0u) break;
-                drain_cqes();
-                if (kernel_inflight == 0u) break;
-                std::this_thread::yield();
-                continue;
+                const auto drain_t0 = std::chrono::steady_clock::now();
+                while (kernel_inflight > 0u) {
+                    drain_cqes();
+                    if (kernel_inflight == 0u) break;
+                    if (std::chrono::steady_clock::now() - drain_t0 >
+                        std::chrono::milliseconds(500)) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                Close();
+                break;
             }
             const uint32_t consumed = std::min<uint32_t>(unsubmitted, static_cast<uint32_t>(rc));
             unsubmitted -= consumed;
@@ -409,7 +454,8 @@ struct IoUringBatchEngine {
     void Close() {}
     bool Ready() const noexcept { return false; }
     int ReadSync(int, void *, uint32_t, uint64_t, ssize_t &) { return ENOSYS; }
-    void ReadBatch(std::vector<PhysicalReadReq> &reqs) {
+    template <typename ShouldAbortFn>
+    void ReadBatch(std::vector<PhysicalReadReq> &reqs, ShouldAbortFn &&) {
         for (auto &r : reqs) r.err_code = ENOSYS;
     }
 #endif
@@ -450,12 +496,13 @@ inline int FallbackPreadReq(PhysicalReadReq &req, GetBufferedFdFn &&get_buffered
 
 // Sorts, coalesces (respecting kCoalesceMaxGapBytes / kCoalesceMaxSpanBytes and O_DIRECT 4 KiB
 // alignment), allocates into `scratch`, and executes all merged spans in ONE batched io_uring pass.
-template <typename GetBufferedFdFn>
+template <typename GetBufferedFdFn, typename ShouldAbortFn>
 inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logical_spans,
                                         bool enable_coalescing,
                                         AlignedIoScratch &scratch,
                                         IoUringBatchEngine *uring,
                                         GetBufferedFdFn &&get_buffered_fd,
+                                        ShouldAbortFn &&should_abort,
                                         std::vector<ResolvedSpanLoc> &resolved_out,
                                         std::vector<MergedPhysicalSpan> &merged_out,
                                         uint64_t &coalesced_ios_out,
@@ -465,6 +512,10 @@ inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logic
     coalesced_ios_out = 0ULL;
     first_err_out = 0;
     if (logical_spans.empty()) return true;
+    if (should_abort()) {
+        first_err_out = ECANCELED;
+        return false;
+    }
 
     std::vector<size_t> order;
     order.reserve(logical_spans.size());
@@ -474,6 +525,10 @@ inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logic
             return false;
         }
         if (logical_spans[i].byte_length == 0ULL) continue;
+        if (!IsValidIoRange(logical_spans[i].file_offset, logical_spans[i].byte_length)) {
+            first_err_out = EINVAL;
+            return false;
+        }
         order.push_back(i);
     }
     if (order.empty()) return true;
@@ -499,7 +554,8 @@ inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logic
         bool merged = false;
         if (enable_coalescing && !merged_out.empty()) {
             auto &cur = merged_out.back();
-            if (cur.fd == s.fd && a_off <= cur.aligned_end + kCoalesceMaxGapBytes) {
+            if (cur.fd == s.fd &&
+                (a_off <= cur.aligned_end || (a_off - cur.aligned_end) <= kCoalesceMaxGapBytes)) {
                 const uint64_t next_a_end = std::max(cur.aligned_end, a_end);
                 if (next_a_end - cur.aligned_off <= kCoalesceMaxSpanBytes) {
                     cur.aligned_end = next_a_end;
@@ -537,10 +593,11 @@ inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logic
     }
 
     uint64_t total_buf_bytes = 0ULL;
+    const uint64_t max_size_t = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
     for (auto &m : merged_out) {
         m.buf_off = total_buf_bytes;
         const uint64_t span_len = m.aligned_end - m.aligned_off;
-        if (span_len > 0x7FFFF000ULL) {
+        if (span_len > 0x7FFFF000ULL || total_buf_bytes > max_size_t - span_len) {
             first_err_out = ENOBUFS;
             return false;
         }
@@ -562,8 +619,13 @@ inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logic
     }
 
     if (uring != nullptr && uring->Ready()) {
-        uring->ReadBatch(reqs);
+        uring->ReadBatch(reqs, should_abort);
         for (size_t i = 0u; i < reqs.size(); ++i) {
+            if (should_abort()) {
+                if (reqs[i].err_code == 0) reqs[i].err_code = ECANCELED;
+                first_err_out = ECANCELED;
+                return false;
+            }
             if (reqs[i].err_code == EINVAL) {
                 const int bfd = get_buffered_fd(reqs[i].fd);
                 if (bfd >= 0) {
@@ -577,6 +639,11 @@ inline bool PlanAndExecutePhysicalSpans(const std::vector<LogicalSpanReq> &logic
         }
     } else {
         for (size_t i = 0u; i < reqs.size(); ++i) {
+            if (should_abort()) {
+                reqs[i].err_code = ECANCELED;
+                first_err_out = ECANCELED;
+                return false;
+            }
             reqs[i].err_code = FallbackPreadReq(reqs[i], get_buffered_fd);
         }
     }

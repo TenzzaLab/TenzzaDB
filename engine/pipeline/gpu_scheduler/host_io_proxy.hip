@@ -123,14 +123,16 @@ int32_t HostIoProxy::Init(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg
     device_id_ = device_id;
     cfg_ = cfg;
 
-    uint32_t cap = (cfg_.sq_ring_capacity == 0u) ? kDefaultSqRingCapacity : cfg_.sq_ring_capacity;
-    cap = NextPow2U32(std::max<uint32_t>(cap, kDefaultSqRingCapacity));
-    if (cap < kMinSqRingCapacity) cap = kMinSqRingCapacity;
+    // Floor to kDefaultSqRingCapacity (2048 -> ~192 KiB < 256 KiB Spec cap) and
+    // kDefaultMaxInFlightIos (256) so callers passing legacy defaults (1024/64) still feed
+    // multi-RG coalesced io_uring batches without changing external adapter configs.
+    const uint32_t req_cap = (cfg_.sq_ring_capacity == 0u) ? kDefaultSqRingCapacity : cfg_.sq_ring_capacity;
+    uint32_t cap = NextPow2U32(std::max<uint32_t>(req_cap, kDefaultSqRingCapacity));
     if (cap > kMaxSqRingCapacity) cap = kMaxSqRingCapacity;
     ring_cap_ = cap;
     ring_mask_ = cap - 1u;
 
-    if (cfg_.max_in_flight_ios == 0u || cfg_.max_in_flight_ios < kDefaultMaxInFlightIos) {
+    if (cfg_.max_in_flight_ios < kDefaultMaxInFlightIos) {
         cfg_.max_in_flight_ios = kDefaultMaxInFlightIos;
     }
     if (cfg_.max_in_flight_ios > 512u) cfg_.max_in_flight_ios = 512u;
@@ -481,6 +483,10 @@ bool HostIoProxy::ExecuteReadSpan(int fd, uint64_t file_off, uint64_t byte_len,
         return false;
     }
     if (byte_len == 0ULL) return true;
+    if (!IsValidIoRange(file_off, byte_len)) {
+        err_out = EINVAL;
+        return false;
+    }
 
     const uint64_t aligned_off = AlignDown4K(file_off);
     const uint64_t prefix = file_off - aligned_off;
@@ -670,6 +676,10 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
             err_out = 0;
             return true;
         }
+        if (!IsValidIoRange(foff, len)) {
+            err_out = EINVAL;
+            return false;
+        }
         const uint64_t need = AlignUp4K((foff - AlignDown4K(foff)) + len);
         if (!sc.Ensure(static_cast<size_t>(need))) {
             err_out = ENOMEM;
@@ -746,6 +756,20 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
     }
 
     auto get_bfd = [this](int fd) -> int { return GetBufferedFd(fd); };
+    auto should_abort = [this]() -> bool {
+        if (session_aborted_ ||
+            __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u ||
+            session_stop_req_.load(std::memory_order_acquire) ||
+            stop_worker_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (session_meta_.cancel_token_handle != 0ULL &&
+            tenzza::runtime::IsCancelTokenTriggered(session_meta_.cancel_token_handle)) {
+            HandleAbort(TENZZA_PRIM_ERR_CANCELLED);
+            return true;
+        }
+        return false;
+    };
     IoUringBatchEngine *uring_eng = (uring_ != nullptr) ? &uring_->eng : nullptr;
 
     size_t pos = 0u;
@@ -884,8 +908,9 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
                     std::vector<MergedPhysicalSpan> p1_merged;
                     uint64_t p1_coal = 0ULL;
                     if (!PlanAndExecutePhysicalSpans(p1_spans, cfg_.enable_coalescing != 0u,
-                                                     ext->aux_bounce, uring_eng, get_bfd, p1_res,
-                                                     p1_merged, p1_coal, fail_err)) {
+                                                     ext->aux_bounce, uring_eng, get_bfd,
+                                                     should_abort, p1_res, p1_merged, p1_coal,
+                                                     fail_err)) {
                         run_ok = false;
                     }
                     for (size_t j = 0u; run_ok && j < p1_items.size(); ++j) {
@@ -1214,8 +1239,9 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
                 uint64_t batch_coal = 0ULL;
                 if (run_ok && !p2_spans.empty()) {
                     if (!PlanAndExecutePhysicalSpans(p2_spans, cfg_.enable_coalescing != 0u,
-                                                     ext->io_bounce, uring_eng, get_bfd, p2_res,
-                                                     p2_merged, batch_coal, fail_err)) {
+                                                     ext->io_bounce, uring_eng, get_bfd,
+                                                     should_abort, p2_res, p2_merged, batch_coal,
+                                                     fail_err)) {
                         run_ok = false;
                     }
                 }
@@ -1647,6 +1673,12 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
 
             if (!run_ok) {
                 if (fail_err == 0) fail_err = EIO;
+                if (fail_err == ECANCELED &&
+                    (session_last_errno_ == TENZZA_PRIM_ERR_CANCELLED ||
+                     (session_meta_.cancel_token_handle != 0ULL &&
+                      tenzza::runtime::IsCancelTokenTriggered(session_meta_.cancel_token_handle)))) {
+                    fail_err = TENZZA_PRIM_ERR_CANCELLED;
+                }
                 tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
                 HandleAbort(fail_err);
                 if (cur_sidx != kInvalidSpanId) {

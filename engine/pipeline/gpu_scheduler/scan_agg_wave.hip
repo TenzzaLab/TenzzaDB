@@ -365,11 +365,15 @@ __device__ __forceinline__ bool RgZoneMapAlwaysMatches(const ScanAggKernelState 
             (m.has_zone_map != 0u && m.null_count == 0ULL && m.validity_mode != TZDB_VAL_ALL_NULL);
         if (!no_nulls) return false;
         if (pred.op == TENZZA_GPUSCHED_PRED_IS_NOT_NULL) continue;
-        if (m.has_zone_map == 0u || IsVarcharInnerCodec(m.inner_codec)) return false;
+        if (m.has_zone_map == 0u || m.is_floating != 0u || IsVarcharInnerCodec(m.inner_codec)) return false;
         if ((pred.flags & kPredFlagIsFloat) != 0u) return false;
-        if ((pred.flags & kPredFlagIsUnsigned) != 0u) {
+        const bool pred_uns = (pred.flags & kPredFlagIsUnsigned) != 0u;
+        if (pred_uns && m.is_signed != 0u) return false;
+        if (!pred_uns && m.is_signed == 0u && m.elem_bytes == 8u) return false;
+        if (pred_uns) {
             const uint64_t mn = static_cast<uint64_t>(m.min_i64);
             const uint64_t mx = static_cast<uint64_t>(m.max_i64);
+            if (mn > mx) return false;
             const uint64_t lo = static_cast<uint64_t>(pred.lo_i64);
             const uint64_t hi = static_cast<uint64_t>(pred.hi_i64);
             bool ok = false;
@@ -382,6 +386,7 @@ __device__ __forceinline__ bool RgZoneMapAlwaysMatches(const ScanAggKernelState 
             else if (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN) ok = (mn >= lo && mx <= hi);
             if (!ok) return false;
         } else {
+            if (m.min_i64 > m.max_i64) return false;
             bool ok = false;
             if (pred.op == TENZZA_GPUSCHED_PRED_EQ) ok = (m.min_i64 == pred.lo_i64 && m.max_i64 == pred.lo_i64);
             else if (pred.op == TENZZA_GPUSCHED_PRED_NE) ok = (m.max_i64 < pred.lo_i64 || m.min_i64 > pred.lo_i64);
@@ -1021,7 +1026,7 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                     const uint32_t base = (gslot ^ (gslot >> 7u)) & (kSmemAggCap - 1u);
                     for (uint32_t pr = 0u; pr < 8u; ++pr) {
                         const uint32_t cand = (base + pr) & (kSmemAggCap - 1u);
-                        const uint32_t cur = s_gslot[cand];
+                        const uint32_t cur = tenzza_dev_atomic_load_u32(&s_gslot[cand]);
                         if (cur == gslot) {
                             cidx = cand;
                             break;
