@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from decimal import Decimal
 import hashlib
 import json
+import math
 import mmap
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -118,6 +121,11 @@ class _ArbitratorStats(ctypes.Structure):
     ]
 
 
+def _parse_device_ordinal(device: str) -> int:
+    match = re.fullmatch(r"(?:cuda|gpu|rocm|hip|metal):(\d+)", device.strip().lower())
+    return int(match.group(1)) if match else 0
+
+
 def _query_live_vram_bytes(device_id: int = 0) -> int | None:
     maps_path = Path("/proc/self/maps")
     if not maps_path.is_file():
@@ -142,14 +150,14 @@ def _query_live_vram_bytes(device_id: int = 0) -> int | None:
 def _check_ext4_filesystem(data_dir: Path, allow_non_ext4: bool) -> str:
     data_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["df", "-T", str(data_dir)],
+        ["df", "-PT", str(data_dir)],
         capture_output=True,
         text=True,
         check=True,
     )
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if len(lines) < 2:
-        raise RuntimeError(f"unexpected `df -T` output for {data_dir}: {proc.stdout!r}")
+        raise RuntimeError(f"unexpected `df -PT` output for {data_dir}: {proc.stdout!r}")
     fs_type = lines[-1].split()[1]
     if fs_type != "ext4" and not allow_non_ext4:
         raise RuntimeError(
@@ -158,6 +166,83 @@ def _check_ext4_filesystem(data_dir: Path, allow_non_ext4: bool) -> str:
             "for non-AC-8 testing)"
         )
     return fs_type
+
+
+def _fsync_file(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+_LIBC_MINCORE = None
+
+
+def _get_libc_mincore() -> ctypes.CDLL:
+    global _LIBC_MINCORE
+    if _LIBC_MINCORE is not None:
+        return _LIBC_MINCORE
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int64,
+    ]
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    libc.mincore.restype = ctypes.c_int
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.munmap.restype = ctypes.c_int
+    _LIBC_MINCORE = libc
+    return libc
+
+
+def _measure_os_cached_bytes(path: Path) -> int:
+    """Measures resident OS page-cache bytes for `path` via chunked Linux mincore(2)."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    file_size = path.stat().st_size
+    if file_size == 0:
+        return 0
+    page_size = int(os.sysconf("SC_PAGE_SIZE"))
+    chunk_bytes = 64 * 1024 * 1024  # 64 MiB chunks -> <= 16 KiB mincore vector per step
+    if chunk_bytes % page_size != 0:
+        chunk_bytes = ((chunk_bytes + page_size - 1) // page_size) * page_size
+    libc = _get_libc_mincore()
+    map_failed = ctypes.c_void_p(-1).value
+    cached_pages = 0
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        for offset in range(0, file_size, chunk_bytes):
+            length = min(chunk_bytes, file_size - offset)
+            num_pages = (length + page_size - 1) // page_size
+            addr = libc.mmap(None, length, mmap.PROT_READ, mmap.MAP_SHARED, fd, offset)
+            if addr is None or addr == map_failed:
+                err = ctypes.get_errno()
+                raise OSError(err, f"mmap failed for {path} at offset {offset}: {os.strerror(err)}")
+            try:
+                vec = (ctypes.c_ubyte * num_pages)()
+                rc = libc.mincore(addr, length, vec)
+                if rc != 0:
+                    err = ctypes.get_errno()
+                    raise OSError(
+                        err, f"mincore failed for {path} at offset {offset}: {os.strerror(err)}"
+                    )
+                cached_pages += sum(b & 1 for b in bytes(vec))
+            finally:
+                libc.munmap(addr, length)
+    finally:
+        os.close(fd)
+    return min(file_size, cached_pages * page_size)
 
 
 def _probe_o_direct(tzdb_path: Path) -> dict[str, Any]:
@@ -230,6 +315,7 @@ def _worktree_subprocess_env(vram_budget_mb: int) -> dict[str, str]:
     if default_ext.is_file():
         env.setdefault("TENZZA_EXTENSION_PATH", str(default_ext))
     env["TENZZA_VRAM_BUDGET_MB"] = str(vram_budget_mb)
+    env["TENZZA_TZDB_DIRECT_IO"] = "1"
     env.pop("TENZZA_SCHEDULER", None)
     return env
 
@@ -258,6 +344,8 @@ def _ensure_dataset(
                 and manifest.get("has_subpage_index") is True
                 and int(manifest.get("tzdb_bytes", 0)) == tzdb_path.stat().st_size
             ):
+                _fsync_file(shell_db)
+                _fsync_file(tzdb_path)
                 manifest["reused"] = True
                 return manifest
         except (ValueError, OSError):
@@ -346,11 +434,14 @@ def _ensure_dataset(
     finally:
         gen_con.close()
 
-    # Touch shell_db mtime older than tzdb_path to ensure companion freshness check passes cleanly.
+    # Touch shell_db mtime older than tzdb_path to ensure companion freshness check passes cleanly,
+    # then fsync both files so POSIX_FADV_DONTNEED evicts 100% of dirty pages cleanly.
     tz_stat = tzdb_path.stat()
     if shell_db.stat().st_mtime_ns >= tz_stat.st_mtime_ns:
         older_ns = tz_stat.st_mtime_ns - 1_000_000
         os.utime(shell_db, ns=(older_ns, older_ns))
+    _fsync_file(shell_db)
+    _fsync_file(tzdb_path)
 
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -369,8 +460,30 @@ def _ensure_dataset(
     return manifest
 
 
+def _exact_sort_cell(value: Any) -> tuple[int, Decimal, int, str]:
+    """Total-order sort key across None, bool, int/Decimal/float (exact precision), and str."""
+    if value is None:
+        return (0, Decimal(0), 0, "")
+    if isinstance(value, bool):
+        return (1, Decimal(int(value)), 0, "")
+    if isinstance(value, int):
+        return (2, Decimal(value), 0, "")
+    if isinstance(value, Decimal):
+        if value.is_nan():
+            return (4, Decimal(0), 0, "nan")
+        return (2, value, 0, "")
+    if isinstance(value, float):
+        if math.isnan(value):
+            return (4, Decimal(0), 0, "nan")
+        if math.isinf(value):
+            return (1, Decimal(0), -1, "-inf") if value < 0 else (3, Decimal(0), 1, "+inf")
+        sign_tie = 0 if (value == 0.0 and math.copysign(1.0, value) < 0) else 1
+        return (2, Decimal.from_float(value), sign_tie, "")
+    return (5, Decimal(0), 0, str(value))
+
+
 def _digest_rows(rows: list[tuple[Any, ...]]) -> dict[str, Any]:
-    rows_sorted = sorted(rows, key=lambda r: tuple("" if v is None else v for v in r))
+    rows_sorted = sorted(rows, key=lambda r: tuple(_exact_sort_cell(v) for v in r))
     hasher = hashlib.sha256()
     for row in rows_sorted:
         hasher.update(("|".join("NULL" if v is None else str(v) for v in row) + "\n").encode("utf-8"))
@@ -390,9 +503,14 @@ def _run_worker(worker_spec_json: str) -> int:
     shell_db = spec["shell_db"]
     scheduler = spec["scheduler"]
     device = spec["device"]
+    device_id = _parse_device_ordinal(device)
     cpu_threads = int(spec["cpu_threads"])
     workload_name = spec["workload"]
     sql = WORKLOAD_SPECS[workload_name]["sql"]
+
+    tzdb_direct_io = os.environ.get("TENZZA_TZDB_DIRECT_IO", "")
+    if tzdb_direct_io != "1":
+        raise RuntimeError(f"Expected TENZZA_TZDB_DIRECT_IO=1 in cold worker, got {tzdb_direct_io!r}")
 
     with tenzza.connect(
         shell_db,
@@ -421,12 +539,13 @@ def _run_worker(worker_spec_json: str) -> int:
         post_sched = tenzza.scheduler_stats(con).to_dict()
         post_storage = dict(tenzza.storage_stats(con))
         post_status = tenzza.status(con).to_dict()
-        post_query_live_vram = _query_live_vram_bytes(0)
+        post_query_live_vram = _query_live_vram_bytes(device_id)
 
     digest = _digest_rows(rows)
     result = {
         "workload": workload_name,
         "scheduler": scheduler,
+        "tzdb_direct_io": tzdb_direct_io,
         "warmup_ms": round(warmup_ms, 3),
         "elapsed_ms": round(elapsed_ms, 3),
         "pre_resident_bytes": pre_resident_bytes,
@@ -458,6 +577,7 @@ def _spawn_cold_run(
     cpu_threads: int,
 ) -> dict[str, Any]:
     _drop_os_page_cache([tzdb_path, shell_db])
+    pre_os_cached_bytes = _measure_os_cached_bytes(tzdb_path)
     worker_spec = json.dumps(
         {
             "shell_db": str(shell_db),
@@ -475,6 +595,7 @@ def _spawn_cold_run(
         text=True,
         timeout=600,
     )
+    post_os_cached_bytes = _measure_os_cached_bytes(tzdb_path)
     if proc.returncode != 0:
         raise RuntimeError(
             f"Cold worker failed (workload={workload}, scheduler={scheduler}, rc={proc.returncode}):\n"
@@ -483,7 +604,10 @@ def _spawn_cold_run(
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(f"Empty worker output for workload={workload}, scheduler={scheduler}")
-    return json.loads(lines[-1])
+    payload = json.loads(lines[-1])
+    payload["pre_os_cached_bytes"] = pre_os_cached_bytes
+    payload["post_os_cached_bytes"] = post_os_cached_bytes
+    return payload
 
 
 def _resolve_device(explicit: str | None) -> str:
@@ -580,7 +704,7 @@ def _print_summary_table(report: dict[str, Any]) -> None:
         f"Data dir: {report['data_dir']} (fs={report['fs_type']}, O_DIRECT={report['o_direct_probe']['o_direct_ok']})\n"
         f"Dataset : {ds['rows']:,} rows, {ds['tzdb_gib']:.3f} GiB .tzdb vNext "
         f"({report['ooc_ratio']:.2f}x of {report['vram_budget_mb']} MiB VRAM budget, "
-        f"reused={ds['reused']})"
+        f"ooc_ratio_ok={report['ooc_ratio_ok']}, reused={ds['reused']})"
     )
     header = (
         f"{'Workload':<28} {'CPU med(ms)':>11} {'GPU med(ms)':>11} {'Speedup':>8} "
@@ -598,7 +722,9 @@ def _print_summary_table(report: dict[str, Any]) -> None:
             f"{tel['subpages_skipped']:>8} {tel['coalesced_ios']:>7} {spill_mb:>8.1f} "
             f"{tel['io_transport']:>9} {status:>6}"
         )
-    print(f"\nOverall correctness & cold-start gates: {'PASS' if report['all_functional_pass'] else 'FAIL'}")
+    if report["global_failures"]:
+        print(f"\nGlobal AC-8 failures                  : {', '.join(report['global_failures'])}")
+    print(f"Overall correctness & cold-start gates: {'PASS' if report['all_functional_pass'] else 'FAIL'}")
     print(f"Overall AC-8 gates                    : {'PASS' if report['all_ac8_pass'] else 'FAIL'}")
 
 
@@ -613,6 +739,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--vram-budget-mb must be > 0")
     if args.interleave <= 0:
         parser.error("--interleave must be >= 1")
+    if args.cpu_threads <= 0:
+        parser.error("--cpu-threads must be >= 1")
+
+    args.data_dir = args.data_dir.resolve()
+    if args.output is not None:
+        args.output = args.output.resolve()
 
     selected_workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
     unknown = [w for w in selected_workloads if w not in WORKLOAD_SPECS]
@@ -634,6 +766,9 @@ def main(argv: list[str] | None = None) -> int:
 
     budget_bytes = args.vram_budget_mb * 1024 * 1024
     ooc_ratio = dataset["tzdb_bytes"] / float(budget_bytes)
+    ooc_ratio_ok = ooc_ratio >= 5.0
+    o_direct_cache_cap = max(32 * 1024 * 1024, int(0.02 * dataset["tzdb_bytes"]))
+    require_live_vram_check = sys.platform.startswith("linux")
 
     workload_reports: dict[str, Any] = {}
     all_functional_pass = True
@@ -675,13 +810,31 @@ def main(argv: list[str] | None = None) -> int:
             and r["digest"]["sha256"] == ref_digest["sha256"]
             for r in (*cpu_runs, *gpu_runs)
         )
-        cold_start_ok = all(r["pre_resident_bytes"] == 0 for r in (*cpu_runs, *gpu_runs))
+        cold_start_ok = all(
+            r["pre_resident_bytes"] == 0 and r["pre_os_cached_bytes"] == 0
+            for r in (*cpu_runs, *gpu_runs)
+        )
+        o_direct_runtime_ok = all(
+            gr["post_os_cached_bytes"] <= o_direct_cache_cap for gr in gpu_runs
+        )
 
         gpu_checks: list[str] = []
         if not parity_ok:
             gpu_checks.append("parity_mismatch")
-        if not cold_start_ok:
+        if not all(r["pre_resident_bytes"] == 0 for r in (*cpu_runs, *gpu_runs)):
             gpu_checks.append("resident_bytes_nonzero_at_start")
+        for idx, r in enumerate((*cpu_runs, *gpu_runs)):
+            if r["pre_os_cached_bytes"] != 0:
+                gpu_checks.append(
+                    f"run{idx}({r['scheduler']}):pre_os_cached_bytes={r['pre_os_cached_bytes']}"
+                )
+
+        for idx, cr in enumerate(cpu_runs):
+            cst = cr["scheduler_stats"]
+            if cst["active_scheduler"] == "gpu":
+                gpu_checks.append(f"cpu_run{idx}:active_scheduler=gpu")
+            if int(cst["gpu_queries_executed"]) != 0:
+                gpu_checks.append(f"cpu_run{idx}:gpu_queries_executed={cst['gpu_queries_executed']}")
 
         for idx, gr in enumerate(gpu_runs):
             st = gr["scheduler_stats"]
@@ -693,12 +846,26 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_checks.append(f"run{idx}:waves_executed=0")
             if st["io_transport"] != "io_uring":
                 gpu_checks.append(f"run{idx}:io_transport={st['io_transport']}")
+            if "io_error_count" in st and int(st["io_error_count"]) != 0:
+                gpu_checks.append(f"run{idx}:io_error_count={st['io_error_count']}")
+            if gr["status_summary"]["last_error"]:
+                gpu_checks.append(f"run{idx}:last_error={gr['status_summary']['last_error']}")
+            if int(gr["storage_stats"]["eviction_count"]) != 0:
+                gpu_checks.append(f"run{idx}:eviction_count={gr['storage_stats']['eviction_count']}")
+            if gr["post_os_cached_bytes"] > o_direct_cache_cap:
+                gpu_checks.append(
+                    f"run{idx}:post_os_cached_bytes={gr['post_os_cached_bytes']}>{o_direct_cache_cap}"
+                )
             if spec["require_subpages_skipped"] and int(st["subpages_skipped"]) <= 0:
                 gpu_checks.append(f"run{idx}:subpages_skipped=0")
             if spec["require_coalesced_ios"] and int(st["coalesced_ios"]) <= 0:
                 gpu_checks.append(f"run{idx}:coalesced_ios=0")
-            if gr["post_query_live_vram_bytes"] not in (None, 0):
-                gpu_checks.append(f"run{idx}:vram_leak={gr['post_query_live_vram_bytes']}")
+            live_vram = gr["post_query_live_vram_bytes"]
+            if require_live_vram_check:
+                if live_vram != 0:
+                    gpu_checks.append(f"run{idx}:post_query_live_vram_bytes={live_vram}")
+            elif live_vram not in (None, 0):
+                gpu_checks.append(f"run{idx}:vram_leak={live_vram}")
 
         cpu_times = [r["elapsed_ms"] for r in cpu_runs]
         gpu_times = [r["elapsed_ms"] for r in gpu_runs]
@@ -718,8 +885,6 @@ def main(argv: list[str] | None = None) -> int:
                     ac8_failures.append(
                         f"run{idx}:spill={st['spill_bytes']},unspill={st['unspill_bytes']}"
                     )
-                if int(gr["storage_stats"]["eviction_count"]) != 0:
-                    ac8_failures.append(f"run{idx}:eviction_count={gr['storage_stats']['eviction_count']}")
         target = spec["speedup_target"]
         if target is not None and speedup_med < float(target):
             ac8_failures.append(f"speedup={speedup_med:.2f}x<{target:.2f}x")
@@ -741,6 +906,13 @@ def main(argv: list[str] | None = None) -> int:
             "speedup_target": target,
             "parity_ok": parity_ok,
             "cold_start_ok": cold_start_ok,
+            "o_direct_runtime_ok": o_direct_runtime_ok,
+            "o_direct_cache_cap_bytes": o_direct_cache_cap,
+            "pre_os_cached_bytes": [r["pre_os_cached_bytes"] for r in gpu_runs],
+            "post_os_cached_bytes": [r["post_os_cached_bytes"] for r in gpu_runs],
+            "cpu_pre_os_cached_bytes": [r["pre_os_cached_bytes"] for r in cpu_runs],
+            "cpu_post_os_cached_bytes": [r["post_os_cached_bytes"] for r in cpu_runs],
+            "post_query_live_vram_bytes": [r["post_query_live_vram_bytes"] for r in gpu_runs],
             "result_digest": ref_digest,
             "gpu_telemetry": {
                 "active_scheduler": last_gpu_st["active_scheduler"],
@@ -754,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
                 "spill_bytes": int(last_gpu_st["spill_bytes"]),
                 "unspill_bytes": int(last_gpu_st["unspill_bytes"]),
                 "vram_pool_bytes": int(last_gpu_st["vram_pool_bytes"]),
+                "eviction_count": int(gpu_runs[-1]["storage_stats"]["eviction_count"]),
             },
             "cpu_status_summary": cpu_runs[-1]["status_summary"],
             "functional_pass": functional_pass,
@@ -761,20 +934,26 @@ def main(argv: list[str] | None = None) -> int:
             "failures": ac8_failures,
         }
 
-    if not args.no_enforce_perf_targets and ooc_ratio < 5.0:
-        all_ac8_pass = False
+    global_failures: list[str] = []
+    if not ooc_ratio_ok:
+        global_failures.append(f"ooc_ratio={ooc_ratio:.3f}x<5.00x")
+    all_ac8_pass = all_ac8_pass and ooc_ratio_ok
 
     report = {
         "schema_version": 1,
         "data_dir": str(args.data_dir),
         "fs_type": fs_type,
         "o_direct_probe": o_direct_probe,
+        "tzdb_direct_io": "1",
         "device": device,
         "vram_budget_mb": args.vram_budget_mb,
         "interleave": args.interleave,
         "ooc_ratio": round(ooc_ratio, 3),
+        "ooc_ratio_ok": ooc_ratio_ok,
+        "o_direct_cache_cap_bytes": o_direct_cache_cap,
         "dataset": dataset,
         "workloads": workload_reports,
+        "global_failures": global_failures,
         "all_functional_pass": all_functional_pass,
         "all_ac8_pass": all_ac8_pass,
     }

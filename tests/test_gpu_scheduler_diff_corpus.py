@@ -346,22 +346,36 @@ def _create_corpus_datasets(base_dir: Path, gpu_device: str) -> dict[str, str]:
 
 
 _PARITY_HELPERS = r'''
+from decimal import Decimal
 import math
 
 def _sort_key(row):
     out = []
     for c in row:
         if c is None:
-            out.append((0, 0.0, ""))
-        elif isinstance(c, float) and math.isnan(c):
-            out.append((2, 0.0, "nan"))
-        elif isinstance(c, (int, float)):
-            out.append((1, float(c), ""))
+            out.append((0, Decimal(0), 0, ""))
+        elif isinstance(c, bool):
+            out.append((1, Decimal(int(c)), 0, ""))
+        elif isinstance(c, int):
+            out.append((2, Decimal(c), 0, ""))
+        elif isinstance(c, Decimal):
+            if c.is_nan():
+                out.append((4, Decimal(0), 0, "nan"))
+            else:
+                out.append((2, c, 0, ""))
+        elif isinstance(c, float):
+            if math.isnan(c):
+                out.append((4, Decimal(0), 0, "nan"))
+            elif math.isinf(c):
+                out.append((1, Decimal(0), -1, "-inf") if c < 0 else (3, Decimal(0), 1, "+inf"))
+            else:
+                sign_tie = 0 if (c == 0.0 and math.copysign(1.0, c) < 0) else 1
+                out.append((2, Decimal.from_float(c), sign_tie, ""))
         else:
-            out.append((1, 0.0, str(c)))
+            out.append((5, Decimal(0), 0, str(c)))
     return tuple(out)
 
-def assert_rows_parity(actual, expected, ordered: bool = False, label: str = ""):
+def assert_rows_parity(actual, expected, ordered: bool = False, label: str = "", check_zero_sign: bool = True):
     assert len(actual) == len(expected), f"[{label}] row count {len(actual)} != {len(expected)}"
     a_rows = list(actual) if ordered else sorted(actual, key=_sort_key)
     e_rows = list(expected) if ordered else sorted(expected, key=_sort_key)
@@ -370,6 +384,12 @@ def assert_rows_parity(actual, expected, ordered: bool = False, label: str = "")
         for ci, (av, ev) in enumerate(zip(ar, er)):
             if isinstance(av, float) and isinstance(ev, float):
                 if math.isnan(av) and math.isnan(ev):
+                    continue
+                if av == 0.0 and ev == 0.0:
+                    if check_zero_sign:
+                        assert math.copysign(1.0, av) == math.copysign(1.0, ev), (
+                            f"[{label}] row {idx} col {ci}: zero sign mismatch {av!r} != {ev!r}"
+                        )
                     continue
                 assert math.isclose(av, ev, rel_tol=1e-7, abs_tol=1e-7), (
                     f"[{label}] row {idx} col {ci}: {av!r} != {ev!r}"
@@ -576,8 +596,27 @@ try:
             assert st.subpages_read > 0, (name, st)
             assert st.coalesced_ios > 0, (name, st)
 
-        assert_rows_parity(gpu_rows, ref_rows, ordered=ordered, label=f"ds={ds_flag}:gpu_vs_duckdb:{{name}}")
-        assert_rows_parity(gpu_rows, cpu_rows, ordered=ordered, label=f"ds={ds_flag}:gpu_vs_cpu:{{name}}")
+        # In SQL GROUP BY over float/double keys, -0.0 and +0.0 merge into one equivalence
+        # class; hash engines may return either zero sign as representative while GpuScheduler
+        # canonicalizes to +0.0. All other queries enforce exact zero-sign parity.
+        strict_zero_sign = name not in (
+            "float_negzero_nan_group_key",
+            "double_negzero_nan_group_key",
+        )
+        assert_rows_parity(
+            gpu_rows,
+            ref_rows,
+            ordered=ordered,
+            label=f"ds={ds_flag}:gpu_vs_duckdb:{{name}}",
+            check_zero_sign=strict_zero_sign,
+        )
+        assert_rows_parity(
+            gpu_rows,
+            cpu_rows,
+            ordered=ordered,
+            label=f"ds={ds_flag}:gpu_vs_cpu:{{name}}",
+            check_zero_sign=strict_zero_sign,
+        )
 
     final_st = tenzza.scheduler_stats(gpu_con)
     assert final_st.gpu_queries_executed == len(eligible_queries), final_st
@@ -602,6 +641,23 @@ try:
     assert w_st.active_scheduler == "cpu", w_st
     assert w_st.gpu_fallback_to_cpu_count == 1, w_st
     assert w_st.last_fallback_reason.startswith("[OWNER:"), w_st
+
+    # Exercise catalog-empty dim_empty table across INNER/SEMI/ANTI/LEFT joins for exact parity.
+    gpu_con.execute("SET tenzza_required = false")
+    for ename, esql in (
+        ("dim_empty_inner", "SELECT COUNT(*), SUM(f.c_bs_planar) FROM corpus_vnext f JOIN dim_empty d ON f.join_k = d.k"),
+        ("dim_empty_semi", "SELECT COUNT(*), SUM(f.c_bs_planar) FROM corpus_vnext f SEMI JOIN dim_empty d ON f.join_k = d.k"),
+        ("dim_empty_anti", "SELECT COUNT(*), SUM(f.c_bs_planar) FROM corpus_vnext f ANTI JOIN dim_empty d ON f.join_k = d.k"),
+        ("dim_empty_left", "SELECT COUNT(*), COUNT(d.dpay), SUM(f.c_bs_planar) FROM corpus_vnext f LEFT JOIN dim_empty d ON f.join_k = d.k"),
+    ):
+        e_ref = ref_con.execute(esql).fetchall()
+        e_gpu = gpu_con.execute(esql).fetchall()
+        e_cpu = cpu_con.execute(esql).fetchall()
+        assert_rows_parity(e_gpu, e_ref, label=f"ds={ds_flag}:gpu_vs_duckdb:{{ename}}")
+        assert_rows_parity(e_gpu, e_cpu, label=f"ds={ds_flag}:gpu_vs_cpu:{{ename}}")
+
+    cpu_st = tenzza.scheduler_stats(cpu_con)
+    assert cpu_st.gpu_queries_executed == 0, cpu_st
 finally:
     ref_con.close()
     gpu_con.close()
@@ -664,6 +720,8 @@ try:
     for r in ref_rows:
         assert gpu_map.get(r[0]) == r[1:], (r[0], gpu_map.get(r[0]), r[1:])
         assert cpu_map.get(r[0]) == r[1:], (r[0], cpu_map.get(r[0]), r[1:])
+    cpu_st = tenzza.scheduler_stats(cpu_con)
+    assert cpu_st.gpu_queries_executed == 0, cpu_st
 finally:
     ref_con.close()
     gpu_con.close()
