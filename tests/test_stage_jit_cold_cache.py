@@ -488,7 +488,8 @@ def test_j5_sql_all_stage_paths_cold_nonblocking_and_warm_reuse(tmp_path: Path) 
     db_path = tmp_path / "j5_sql_all_paths.duckdb"
     jit_cache_dir = tmp_path / "empty_jit_cache"
     jit_cache_dir.mkdir(parents=True, exist_ok=True)
-    _build_wide_and_deep_db(db_path, n_rows=8192)
+    n_rows = 36_000
+    _build_wide_and_deep_db(db_path, n_rows=n_rows)
 
     queries = {
         "expr_project": (
@@ -562,7 +563,7 @@ con = tenzza.connect({str(db_path)!r}, mode="gpu", device={device!r}, read_only=
 try:
     # Warm up one-time CUDA primary context, ScratchArenaPool, & libnvrtc loader (0 StageIR
     # compiles) before timing cold-miss StageIR queries so we measure pure cold-dispatch latency.
-    assert con.execute("SELECT SUM(id) FROM stage_j5_t").fetchall() == [(8192 * 8191 // 2,)]
+    assert con.execute("SELECT SUM(id) FROM stage_j5_t").fetchall() == [({n_rows * (n_rows - 1) // 2},)]
     st_pre = read_st()
     assert st_pre.async_enqueued == 0 and st_pre.resident_modules == 0, (
         st_pre.async_enqueued,
@@ -577,14 +578,16 @@ try:
         cold_ms[name] = (time.perf_counter() - t0) * 1000.0
     st_status_cold = tenzza.status(con)
 
-    # Wait for background compiles to reach exact quiescence.
+    # Wait for background compiles across multiple StageIR paths to reach exact quiescence.
+    jit_cache_dir = Path({str(jit_cache_dir)!r})
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         s = read_st()
-        if s.async_enqueued >= 1 and (s.compile_succeeded + s.compile_failed) >= s.async_enqueued and s.resident_modules >= 1:
+        if s.async_enqueued >= 3 and (s.compile_succeeded + s.compile_failed) >= s.async_enqueued and s.resident_modules >= 3:
             break
         time.sleep(0.02)
     st_mid = read_st()
+    bins_mid = sorted(p.name for p in jit_cache_dir.rglob("*.bin"))
 
     warm_res = {{name: con.execute(sql).fetchall() for name, sql in queries.items()}}
     st_warm = read_st()
@@ -596,6 +599,7 @@ print("RESULT_JSON:" + json.dumps({{
     "cold_res": cold_res,
     "warm_res": warm_res,
     "cold_ms": cold_ms,
+    "bins_mid": bins_mid,
     "cold_fallback": int(st_status_cold["cpu_fallback_executions"]),
     "warm_fallback": int(st_status_warm["cpu_fallback_executions"]),
     "mid": {{
@@ -638,11 +642,14 @@ print("RESULT_JSON:" + json.dumps({{
         _assert_rows_equal([tuple(r) for r in out["cold_res"][name]], expected[name], f"cold:{name}")
         _assert_rows_equal([tuple(r) for r in out["warm_res"][name]], expected[name], f"warm:{name}")
 
-    assert out["mid"]["ok"] >= 1, out["mid"]
+    assert out["mid"]["ok"] >= 3, out["mid"]
+    assert out["mid"]["res"] >= 3, out["mid"]
     assert out["mid"]["fail"] == 0, out["mid"]
     assert (out["mid"]["ok"] + out["mid"]["fail"]) >= out["mid"]["enq"], out["mid"]
-    assert out["warm"]["hits"] > out["mid"]["hits"], (
-        f"Expected warm cache_hits increment: mid={out['mid']} warm={out['warm']}"
+    assert any(n.startswith("e5filt_") for n in out["bins_mid"]), out["bins_mid"]
+    assert sum(n.startswith("e5agg_") for n in out["bins_mid"]) >= 2, out["bins_mid"]
+    assert out["warm"]["hits"] >= out["mid"]["hits"] + 3, (
+        f"Expected >= 3 warm cache_hits across StageIR paths: mid={out['mid']} warm={out['warm']}"
     )
     assert out["warm"]["ok"] == out["mid"]["ok"], (
         f"Warm rerun unexpectedly recompiled: mid={out['mid']} warm={out['warm']}"
@@ -650,13 +657,80 @@ print("RESULT_JSON:" + json.dumps({{
 
 
 @_REQUIRES_GPU
-def test_j5_compile_timeout_and_circuit_breaker_quiescence() -> None:
-    """Verify TENZZA_JIT_COMPILE_TIMEOUT_MS=1 trips the slow-compile circuit breaker cleanly
-    without stalling callers, preserves exact E3 VM parity, avoids wasted enqueues while open,
-    and maintains compile_succeeded + compile_failed >= async_enqueued."""
+def test_j5_compile_timeout_and_circuit_breaker_quiescence(tmp_path: Path) -> None:
+    """Verify full circuit-breaker lifecycle & env parser safety:
+    1. Warm HIT_MEM & HIT_DISK modules still execute while breaker is OPEN.
+    2. OPEN -> HALF-OPEN failed probe re-opens breaker with a refreshed cooldown.
+    3. OPEN -> HALF-OPEN -> CLOSED recovery after cooldown once compile time is within budget.
+    4. Invalid/zero/negative env values (-1, 0, abc) parse safely without crash/wraparound.
+    """
+    disk_dir = tmp_path / "cb_disk_cache"
+    disk_dir.mkdir(parents=True, exist_ok=True)
+
+    # Phase 0: Pre-populate a real on-disk binary for p_disk (n_adds=11) under normal timeout.
+    prewarm_script = f"""
+import ctypes as ct
+import json
+import sys
+import numpy as np
+
+for p in ({str(PROJECT_ROOT)!r}, {str(PROJECT_ROOT / "python")!r}):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from tests.c_abi import test_expr_e3_e4_c_api as vm
+from tenzza._probe import find_engine_library
+
+lib = ct.CDLL(str(find_engine_library()))
+col_p = ct.POINTER(vm.TenzzaColumnView)
+prog_p = ct.POINTER(vm.TenzzaExprProgramDesc)
+lib.tenzza_expr_jit_eval.argtypes = [prog_p, col_p, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint8, col_p, ct.c_int32]
+lib.tenzza_expr_jit_eval.restype = ct.c_int32
+
+def make_prog(n_adds):
+    ins = [
+        vm._instr(vm.TENZZA_EOP_COLUMN, 0, vm.TENZZA_DTYPE_I64, src0=0),
+        vm._instr(vm.TENZZA_EOP_CONSTANT, 1, vm.TENZZA_DTYPE_I64, imm_i64=3),
+        vm._instr(vm.TENZZA_EOP_MULTIPLY, 2, vm.TENZZA_DTYPE_I64, 0, 1, flags=vm.FLAG_CHECKED),
+        vm._instr(vm.TENZZA_EOP_CONSTANT, 3, vm.TENZZA_DTYPE_I64, imm_i64=7),
+    ]
+    cur = 2
+    for i in range(n_adds):
+        dst = 4 + (i % 10)
+        ins.append(vm._instr(vm.TENZZA_EOP_ADD, dst, vm.TENZZA_DTYPE_I64, cur, 3, flags=vm.FLAG_CHECKED))
+        cur = dst
+    return vm._build_program(ins, output_reg=cur, output_dtype=vm.TENZZA_DTYPE_I64, num_inputs=1)
+
+rt = vm.GpuRuntime(lib)
+try:
+    vals = np.arange(128, dtype=np.int64)
+    src = vm._upload_fixed_col(rt, vals, vm.TENZZA_DTYPE_I64)
+    dst = vm._alloc_fixed_dst(rt, len(vals), vm.TENZZA_DTYPE_I64, 8)
+    p_disk = make_prog(11)
+    rc = lib.tenzza_expr_jit_eval(ct.byref(p_disk), ct.byref(src), 1, None, 0, 1, ct.byref(dst[0]), 0)
+finally:
+    rt.free_all()
+print("RESULT_JSON:" + json.dumps({{"rc": rc}}))
+"""
+    pre = _run_isolated_python(
+        prewarm_script,
+        {
+            "TENZZA_JIT_DISK_CACHE": "1",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(disk_dir),
+            "TENZZA_JIT_COMPILE_TIMEOUT_MS": "5000",
+            "TENZZA_JIT_SYNC_COMPILE": None,
+            "TENZZA_FORCE_VARIANT": None,
+        },
+    )
+    assert pre["rc"] == HIT_EXECUTED
+    assert list(disk_dir.rglob("*.bin")), "Expected prewarmed disk .bin for HIT_DISK test"
+
+    # Phase 1: Full OPEN / warm HIT_MEM + HIT_DISK / HALF-OPEN fail refresh / HALF-OPEN -> CLOSED
+    # recovery + invalid/zero/negative env parsing in a fresh isolated process.
     script = f"""
 import ctypes as ct
 import json
+import os
 import sys
 import time
 import numpy as np
@@ -723,14 +797,53 @@ def make_prog(n_adds):
         cur = dst
     return vm._build_program(ins, output_reg=cur, output_dtype=vm.TENZZA_DTYPE_I64, num_inputs=1)
 
+def dump(s):
+    return [int(s.cache_hits), int(s.compile_succeeded), int(s.compile_failed), int(s.async_enqueued), int(s.resident_modules)]
+
 rt = vm.GpuRuntime(lib)
 try:
     vals = np.arange(128, dtype=np.int64)
     src = vm._upload_fixed_col(rt, vals, vm.TENZZA_DTYPE_I64)
     dst = vm._alloc_fixed_dst(rt, len(vals), vm.TENZZA_DTYPE_I64, 8)
-    lib.tenzza_expr_jit_clear_cache()
 
-    # Slow compile #1 -> non-blocking miss, background timeout records compile_failed=1.
+    # First verify invalid/negative/zero env values parse safely without crash or wraparound:
+    for bad_val in ("-1", "abc", ""):
+        os.environ["TENZZA_JIT_COMPILE_TIMEOUT_MS"] = bad_val
+        os.environ["TENZZA_JIT_CIRCUIT_BREAKER_THRESHOLD"] = bad_val
+        os.environ["TENZZA_JIT_CIRCUIT_BREAKER_COOLDOWN_MS"] = bad_val
+        os.environ["TENZZA_JIT_MAX_ACTIVE_COLS"] = bad_val
+        os.environ["TENZZA_JIT_MAX_INSTRS"] = bad_val
+        p_env = make_prog(1)
+        rc_env = lib.tenzza_expr_jit_eval(ct.byref(p_env), ct.byref(src), 1, None, 0, 1, ct.byref(dst[0]), 0)
+        assert rc_env == 0, f"bad_val={{bad_val!r}} gave rc={{rc_env}}"
+        assert np.array_equal(rt.download(dst[1], len(vals), np.int64), vals * 3 + 7)
+
+    # Zero timeout disables timeout; zero active-cols cap declines cleanly with 0 enqueue.
+    os.environ["TENZZA_JIT_COMPILE_TIMEOUT_MS"] = "0"
+    os.environ["TENZZA_JIT_CIRCUIT_BREAKER_THRESHOLD"] = "0"
+    os.environ["TENZZA_JIT_CIRCUIT_BREAKER_COOLDOWN_MS"] = "0"
+    os.environ["TENZZA_JIT_MAX_ACTIVE_COLS"] = "0"
+    os.environ["TENZZA_JIT_MAX_INSTRS"] = "128"
+    p_zero = make_prog(12)
+    rc_zero_cap = lib.tenzza_expr_jit_eval(ct.byref(p_zero), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    assert rc_zero_cap == 2, rc_zero_cap
+    os.environ.pop("TENZZA_JIT_MAX_ACTIVE_COLS", None)
+    os.environ.pop("TENZZA_JIT_MAX_INSTRS", None)
+    # With timeout=0 & threshold=0, compiling a brand-new shape succeeds cleanly (0 == disabled).
+    rc_zero_to = lib.tenzza_expr_jit_eval(ct.byref(p_zero), ct.byref(src), 1, None, 0, 1, ct.byref(dst[0]), 0)
+    assert rc_zero_to == 0, rc_zero_to
+    assert np.array_equal(rt.download(dst[1], len(vals), np.int64), vals * 3 + 84)
+
+    # Pre-warm p_mem (n_adds=1) into in-memory LRU (already compiled above!).
+    # Now activate aggressive timeout=1ms, threshold=2, cooldown=400ms (do NOT call clear_cache
+    # so disk cache stays active for HIT_DISK verification!).
+    os.environ["TENZZA_JIT_COMPILE_TIMEOUT_MS"] = "1"
+    os.environ["TENZZA_JIT_CIRCUIT_BREAKER_THRESHOLD"] = "2"
+    os.environ["TENZZA_JIT_CIRCUIT_BREAKER_COOLDOWN_MS"] = "400"
+
+    st0 = wait_q()
+
+    # Slow compile #1 -> non-blocking miss, background timeout records compile_failed += 1.
     p1 = make_prog(2)
     t0 = time.perf_counter()
     rc1 = lib.tenzza_expr_jit_eval(ct.byref(p1), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
@@ -745,59 +858,120 @@ try:
     rc2 = lib.tenzza_expr_jit_eval(ct.byref(p2), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
     st2 = wait_q()
 
-    # Query #3 while circuit breaker is OPEN -> immediately UNAVAILABLE with 0 new enqueues!
+    # While circuit breaker is OPEN:
+    # (a1) Cold p3 declines immediately (UNAVAILABLE, 0 new enqueues), E3 fallback exact.
     p3 = make_prog(6)
     t3 = time.perf_counter()
     rc3 = lib.tenzza_expr_jit_eval(ct.byref(p3), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
     ms3 = (time.perf_counter() - t3) * 1000.0
     st3 = read_st()
-
-    # Immediate E3 fallback for p3 still produces exact output.
     dst_e3 = vm._alloc_fixed_dst(rt, len(vals), vm.TENZZA_DTYPE_I64, 8)
     assert vm._eval_engine(lib, "E3", p3, [src], dst_e3[0]) == vm.TENZZA_EXPR_OK
-    got3 = rt.download(dst_e3[1], len(vals), np.int64)
-    assert np.array_equal(got3, vals * 3 + 42)
+    assert np.array_equal(rt.download(dst_e3[1], len(vals), np.int64), vals * 3 + 42)
 
-    # Clear resets circuit breaker & resident_modules cleanly.
+    # (a2) Warm HIT_MEM (p_mem) STILL executes while breaker is OPEN!
+    p_mem = make_prog(1)
+    rc_warm_mem = lib.tenzza_expr_jit_eval(ct.byref(p_mem), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    assert np.array_equal(rt.download(dst[1], len(vals), np.int64), vals * 3 + 7)
+    st_after_mem = read_st()
+
+    # (a3) Warm HIT_DISK (p_disk, n_adds=11, NOT in memory yet!) STILL loads from disk & executes
+    # while breaker is OPEN without triggering NVRTC!
+    p_disk = make_prog(11)
+    rc_warm_disk = lib.tenzza_expr_jit_eval(ct.byref(p_disk), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    assert np.array_equal(rt.download(dst[1], len(vals), np.int64), vals * 3 + 77)
+    st_after_disk = read_st()
+
+    # (b) Failed half-open probe: wait past 400ms cooldown with timeout STILL 1ms ->
+    # p4 is admitted as half-open probe, times out, and re-opens breaker with a FRESH 400ms cooldown!
+    time.sleep(0.50)
+    p4 = make_prog(7)
+    rc4_probe_fail = lib.tenzza_expr_jit_eval(ct.byref(p4), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    st4 = wait_q()
+
+    # Immediately submit p5 right after failed probe -> MUST be rejected (UNAVAILABLE, 0 new enqueues)
+    # proving the failed half-open probe refreshed circuit_open_until!
+    p5 = make_prog(8)
+    rc5_reopened = lib.tenzza_expr_jit_eval(ct.byref(p5), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    st5 = read_st()
+
+    # (c) OPEN -> HALF-OPEN -> CLOSED recovery: restore normal 5000ms timeout, wait past 400ms cooldown,
+    # submit p6 (half-open probe succeeds and closes breaker), then IMMEDIATELY submit p7 (no sleep!)
+    # and verify p7 also compiles & executes (breaker is CLOSED)!
+    os.environ["TENZZA_JIT_COMPILE_TIMEOUT_MS"] = "5000"
+    time.sleep(0.50)
+    p6 = make_prog(9)
+    rc6_probe_ok = lib.tenzza_expr_jit_eval(ct.byref(p6), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    st6 = wait_q()
+    rc6_hit = lib.tenzza_expr_jit_eval(ct.byref(p6), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    assert np.array_equal(rt.download(dst[1], len(vals), np.int64), vals * 3 + 63)
+
+    p7 = make_prog(10)
+    rc7_closed = lib.tenzza_expr_jit_eval(ct.byref(p7), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    st7 = wait_q()
+    rc7_hit = lib.tenzza_expr_jit_eval(ct.byref(p7), ct.byref(src), 1, None, 0, 0, ct.byref(dst[0]), 0)
+    assert np.array_equal(rt.download(dst[1], len(vals), np.int64), vals * 3 + 70)
+
     lib.tenzza_expr_jit_clear_cache()
     st_cleared = read_st()
 finally:
     rt.free_all()
 
 print("RESULT_JSON:" + json.dumps({{
-    "rc1": rc1,
-    "ms1": ms1,
-    "rc1_rep": rc1_rep,
-    "rc2": rc2,
-    "rc3": rc3,
-    "ms3": ms3,
-    "st1": [int(st1.compile_succeeded), int(st1.compile_failed), int(st1.async_enqueued), int(st1.resident_modules)],
-    "st2": [int(st2.compile_succeeded), int(st2.compile_failed), int(st2.async_enqueued), int(st2.resident_modules)],
-    "st3": [int(st3.compile_succeeded), int(st3.compile_failed), int(st3.async_enqueued), int(st3.resident_modules)],
+    "st0": dump(st0),
+    "rc1": rc1, "ms1": ms1, "rc1_rep": rc1_rep, "st1": dump(st1),
+    "rc2": rc2, "st2": dump(st2),
+    "rc3": rc3, "ms3": ms3, "st3": dump(st3),
+    "rc_warm_mem": rc_warm_mem, "st_after_mem": dump(st_after_mem),
+    "rc_warm_disk": rc_warm_disk, "st_after_disk": dump(st_after_disk),
+    "rc4_probe_fail": rc4_probe_fail, "st4": dump(st4),
+    "rc5_reopened": rc5_reopened, "st5": dump(st5),
+    "rc6_probe_ok": rc6_probe_ok, "rc6_hit": rc6_hit, "st6": dump(st6),
+    "rc7_closed": rc7_closed, "rc7_hit": rc7_hit, "st7": dump(st7),
     "cleared_res": int(st_cleared.resident_modules),
 }}))
 """
     out = _run_isolated_python(
         script,
         {
-            "TENZZA_JIT_DISK_CACHE": "0",
-            "TENZZA_JIT_COMPILE_TIMEOUT_MS": "1",
-            "TENZZA_JIT_CIRCUIT_BREAKER_THRESHOLD": "2",
-            "TENZZA_JIT_CIRCUIT_BREAKER_COOLDOWN_MS": "60000",
+            "TENZZA_JIT_DISK_CACHE": "1",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(disk_dir),
             "TENZZA_JIT_SYNC_COMPILE": None,
             "TENZZA_FORCE_VARIANT": None,
         },
     )
-    assert out["rc1"] == MISS_ENQUEUED
-    assert out["ms1"] < 200.0
+    # dump = [hits, compile_ok, compile_fail, async_enq, resident]
+    h0, ok0, f0, e0, _ = out["st0"]
+    assert ok0 >= 1 and f0 == 0 and (ok0 + f0) >= e0, out
+
+    # Slow #1 & #2 trip breaker OPEN
+    assert out["rc1"] == MISS_ENQUEUED and out["ms1"] < 200.0
     assert out["rc1_rep"] == COMPILE_FAILED
-    assert out["st1"] == [0, 1, 1, 0], out
+    assert out["st1"][1:4] == [ok0, f0 + 1, e0 + 1], out
     assert out["rc2"] == MISS_ENQUEUED
-    assert out["st2"] == [0, 2, 2, 0], out
-    # Circuit breaker OPEN -> declines immediately without enqueuing!
-    assert out["rc3"] == UNAVAILABLE, out
-    assert out["ms3"] < 50.0, out
-    assert out["st3"] == [0, 2, 2, 0], out
+    assert out["st2"][1:4] == [ok0, f0 + 2, e0 + 2], out
+
+    # OPEN: cold p3 declines with 0 new enqueues, while warm HIT_MEM & HIT_DISK STILL succeed!
+    assert out["rc3"] == UNAVAILABLE and out["ms3"] < 50.0, out
+    assert out["st3"][1:4] == [ok0, f0 + 2, e0 + 2], out
+    assert out["rc_warm_mem"] == HIT_EXECUTED, out
+    assert out["st_after_mem"][0] == out["st3"][0] + 1, out
+    assert out["st_after_mem"][1:4] == [ok0, f0 + 2, e0 + 2], out
+    assert out["rc_warm_disk"] == HIT_EXECUTED, out
+    assert out["st_after_disk"][0] == out["st_after_mem"][0] + 1, out
+    assert out["st_after_disk"][1:4] == [ok0, f0 + 2, e0 + 2], out
+
+    # HALF-OPEN failed probe re-opens breaker with fresh cooldown (p5 rejected immediately!)
+    assert out["rc4_probe_fail"] == MISS_ENQUEUED, out
+    assert out["st4"][1:4] == [ok0, f0 + 3, e0 + 3], out
+    assert out["rc5_reopened"] == UNAVAILABLE, out
+    assert out["st5"][1:4] == [ok0, f0 + 3, e0 + 3], out
+
+    # HALF-OPEN -> CLOSED recovery: p6 probe succeeds, then p7 immediately enqueues & compiles!
+    assert out["rc6_probe_ok"] == MISS_ENQUEUED and out["rc6_hit"] == HIT_EXECUTED, out
+    assert out["st6"][1:4] == [ok0 + 1, f0 + 3, e0 + 4], out
+    assert out["rc7_closed"] == MISS_ENQUEUED and out["rc7_hit"] == HIT_EXECUTED, out
+    assert out["st7"][1:4] == [ok0 + 2, f0 + 3, e0 + 5], out
     assert out["cleared_res"] == 0
 
 

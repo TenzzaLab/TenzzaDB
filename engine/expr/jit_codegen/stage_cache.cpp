@@ -95,11 +95,12 @@ struct StageCacheAux {
     SteadyClock::time_point circuit_open_until{};
     std::vector<const void *> probe_entries;
 
-    // Set only if StopWorkerForExit(bounded_for_process_exit=true) actually timed out and
-    // detached the background thread during atexit; avoids invoking driver module unload after
-    // external _dl_fini() teardown.
-    std::atomic<bool> detached_for_exit{false};
-    std::vector<StageModuleHandle> leaked_on_detached_exit;
+    // Set inside StopWorkerForExit(bounded_for_process_exit=true) strictly before waiting or
+    // detaching so no thread invokes driver cuModuleUnload() during process-exit teardown.
+    // Non-immortal ~StageModuleCache() passes bounded_for_process_exit=false so unit tests
+    // continue unloading cleanly with zero leaks.
+    std::atomic<bool> exiting_for_process_exit{false};
+    std::vector<StageModuleHandle> leaked_on_process_exit;
 
     // Atomic telemetry snapshot for lock-free/leaf-lock reads from stage_runtime.cpp.
     mutable std::mutex snap_mu;
@@ -284,12 +285,18 @@ void StageModuleCache::RemoveInflightLocked(const std::shared_ptr<Entry> &target
 
 void StageModuleCache::StopWorkerForExit(bool bounded_for_process_exit,
                                          std::chrono::milliseconds exit_timeout) {
-    stopping_.store(true, std::memory_order_release);
     auto aux = FindAux(this);
+    if (bounded_for_process_exit && aux) {
+        aux->exiting_for_process_exit.store(true, std::memory_order_release);
+    }
+    stopping_.store(true, std::memory_order_release);
     std::thread to_join;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
+        if (bounded_for_process_exit && aux) {
+            aux->exiting_for_process_exit.store(true, std::memory_order_release);
+        }
         for (const auto &job : pending_) {
             if (job->entry->state == EntryState::Pending) {
                 job->entry->state = EntryState::Aborted;
@@ -326,9 +333,6 @@ void StageModuleCache::StopWorkerForExit(bool bounded_for_process_exit,
     if (bounded_for_process_exit) {
         std::unique_lock<std::mutex> lk(mu_);
         const bool exited = done_cv_.wait_for(lk, exit_timeout, [&] { return worker_exited_; });
-        if (!exited && aux) {
-            aux->detached_for_exit.store(true, std::memory_order_release);
-        }
         lk.unlock();
         if (!exited) {
             to_join.detach();
@@ -441,9 +445,21 @@ StageModuleHandle StageModuleCache::CompileAndLoad(const StageCompileRequest &re
         }
         StageModuleHandle mod = callbacks_.load_binary(req.key, binary_out, stopping_);
         compile_us_out = ElapsedUs(t0);
-        if (!mod || stopping_.load(std::memory_order_acquire) ||
-            (timeout_us > 0ULL && compile_us_out > timeout_us)) {
+        if (!mod) {
             binary_out.clear();
+            return {};
+        }
+        if (stopping_.load(std::memory_order_acquire)) {
+            // Hand non-null `mod` to PublishCompiled with empty binary_out (skipping disk store)
+            // so process-exit teardown can stash it under mu_ without invoking cuModuleUnload().
+            binary_out.clear();
+            return mod;
+        }
+        if (timeout_us > 0ULL && compile_us_out > timeout_us) {
+            binary_out.clear();
+            if (stopping_.load(std::memory_order_acquire)) {
+                return mod;
+            }
             return {};
         }
         return mod;
@@ -487,7 +503,6 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
     std::shared_ptr<Entry> retired;
     StageModuleHandle discard_mod;
     StageCacheStatus status = StageCacheStatus::COMPILE_FAILED;
-    bool keep_discard_alive_for_detached_exit = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (clear_worker_active) {
@@ -497,30 +512,29 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
             EraseSyncInFlight(aux->sync_in_flight, entry.get());
         }
         const bool was_probe = ErasePointer(aux->probe_entries, entry.get());
+        const bool is_stopping = stop_ || stopping_.load(std::memory_order_acquire);
 
-        if (stop_ || gen != generation_) {
+        if (is_stopping || gen != generation_) {
             RemoveInflightLocked(entry);
             if (entry->state == EntryState::Pending) {
                 entry->state = EntryState::Aborted;
                 entry->resolved_status =
-                    stop_ ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
+                    is_stopping ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
             }
             if (was_probe) {
                 aux->half_open_probe_active = false;
             }
             discard_mod = std::move(mod);
-            if (stop_ && aux->detached_for_exit.load(std::memory_order_acquire) && discard_mod) {
-                aux->leaked_on_detached_exit.push_back(std::move(discard_mod));
-                keep_discard_alive_for_detached_exit = true;
+            if (is_stopping && aux->exiting_for_process_exit.load(std::memory_order_acquire) &&
+                discard_mod) {
+                aux->leaked_on_process_exit.push_back(std::move(discard_mod));
             }
-            status = stop_ ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
+            status = is_stopping ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
         } else {
             RemoveInflightLocked(entry);
             stats_.total_compile_us += compile_us;
             if (mod) {
-                aux->consecutive_slow_compiles = 0u;
-                aux->circuit_open = false;
-                aux->half_open_probe_active = false;
+                ResetCircuitBreakerLocked(*aux);
                 entry->module = mod;
                 entry->state = EntryState::Ready;
                 entry->resolved_status =
@@ -547,14 +561,16 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
                 const bool timed_out = (timeout_us > 0ULL && compile_us > timeout_us);
                 if (timed_out) {
                     ++aux->consecutive_slow_compiles;
-                    const uint32_t threshold = EffectiveCircuitBreakerThreshold();
-                    if ((threshold > 0u && aux->consecutive_slow_compiles >= threshold) ||
-                        was_probe) {
-                        aux->circuit_open = true;
-                        aux->circuit_open_until =
-                            SteadyClock::now() +
-                            std::chrono::milliseconds(EffectiveCircuitBreakerCooldownMs());
-                    }
+                }
+                const uint32_t threshold = EffectiveCircuitBreakerThreshold();
+                if (threshold == 0u) {
+                    ResetCircuitBreakerLocked(*aux);
+                } else if ((timed_out && aux->consecutive_slow_compiles >= threshold) ||
+                           was_probe) {
+                    aux->circuit_open = true;
+                    aux->circuit_open_until =
+                        SteadyClock::now() +
+                        std::chrono::milliseconds(EffectiveCircuitBreakerCooldownMs());
                 }
                 if (was_probe) {
                     aux->half_open_probe_active = false;
@@ -583,9 +599,7 @@ StageCacheStatus StageModuleCache::PublishCompiled(const StageCacheKey &key,
     done_cv_.notify_all();
     // Release any evicted or discarded handle outside mu_.
     retired.reset();
-    if (!keep_discard_alive_for_detached_exit) {
-        discard_mod.reset();
-    }
+    discard_mod.reset();
     return status;
 }
 
@@ -639,10 +653,15 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                 // Steal unstarted queued job so sync callers never stall behind slow queue entries.
                 for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
                     if ((*pit)->entry == existing) {
+                        try {
+                            aux->sync_in_flight.emplace_back((*pit)->entry.get(),
+                                                             (*pit)->generation);
+                        } catch (...) {
+                            // OOM growing sync_in_flight: leave pending_ intact and wait on worker.
+                            break;
+                        }
                         stolen_job = std::move(*pit);
                         pending_.erase(pit);
-                        aux->sync_in_flight.emplace_back(stolen_job->entry.get(),
-                                                         stolen_job->generation);
                         UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_,
                                                 generation_, stop_);
                         break;
@@ -718,17 +737,24 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                 from_seed ? StageCacheStatus::HIT_SEED : StageCacheStatus::HIT_DISK;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (stop_ || gen != generation_) {
+                const bool is_stopping = stop_ || stopping_.load(std::memory_order_acquire);
+                if (is_stopping || gen != generation_) {
                     RemoveInflightLocked(entry);
                     if (entry->state == EntryState::Pending) {
                         entry->state = EntryState::Aborted;
                         entry->resolved_status =
-                            stop_ ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
+                            is_stopping ? StageCacheStatus::STOPPED
+                                        : StageCacheStatus::MISS_ENQUEUED;
                     }
                     discard_mod = std::move(disk_mod);
-                    retry_after_clear = (block && !stop_);
+                    if (is_stopping &&
+                        aux->exiting_for_process_exit.load(std::memory_order_acquire) &&
+                        discard_mod) {
+                        aux->leaked_on_process_exit.push_back(std::move(discard_mod));
+                    }
+                    retry_after_clear = (block && !is_stopping);
                     hit_status =
-                        stop_ ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
+                        is_stopping ? StageCacheStatus::STOPPED : StageCacheStatus::MISS_ENQUEUED;
                 } else {
                     RemoveInflightLocked(entry);
                     entry->module = disk_mod;
@@ -850,11 +876,23 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                         }
                     }
                 } else {
-                    if (register_probe) {
-                        aux->probe_entries.push_back(entry.get());
+                    try {
+                        if (register_probe) {
+                            aux->probe_entries.push_back(entry.get());
+                        }
+                        aux->sync_in_flight.emplace_back(entry.get(), gen);
+                        compile_inline = true;
+                    } catch (...) {
+                        if (register_probe) {
+                            ErasePointer(aux->probe_entries, entry.get());
+                            aux->half_open_probe_active = false;
+                        }
+                        RemoveInflightLocked(entry);
+                        entry->state = EntryState::Aborted;
+                        entry->resolved_status = StageCacheStatus::COMPILE_FAILED;
+                        early_status = StageCacheStatus::COMPILE_FAILED;
+                        notify_done = true;
                     }
-                    aux->sync_in_flight.emplace_back(entry.get(), gen);
-                    compile_inline = true;
                 }
             }
             UpdateAuxSnapshotLocked(*aux, stats_, pending_.size(), worker_active_, generation_,

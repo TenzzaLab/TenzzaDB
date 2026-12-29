@@ -122,7 +122,6 @@ struct StageCompilePayload {
 // Tracks explicit tenzza_expr_jit_clear_cache() invocations even before first compile
 // so post-Clear() async lookups honor B5 cold-miss semantics (MISS_ENQUEUED) deterministically.
 std::atomic<bool> g_clear_bypass_disk{false};
-std::atomic<bool> g_stage_runtime_started{false};
 std::atomic<bool> g_stage_runtime_exiting{false};
 std::atomic<StageModuleCache *> g_stage_cache_ptr{nullptr};
 
@@ -211,7 +210,6 @@ StageModuleCache &GlobalStageCache(int init_device_id = 0) {
             cache->Clear(/*clear_disk=*/false);
         }
         g_stage_cache_ptr.store(cache, std::memory_order_seq_cst);
-        g_stage_runtime_started.store(true, std::memory_order_seq_cst);
         if (g_clear_bypass_disk.load(std::memory_order_seq_cst) && !cache->IsSeedBypassed()) {
             cache->Clear(/*clear_disk=*/false);
         }
@@ -1037,10 +1035,10 @@ void GetStageJitStats(TenzzaExprJitStats &stats_out) noexcept {
     stats_out = {};
     try {
         if (!RtcAvailable()) return;
-        if (g_stage_runtime_started.load(std::memory_order_acquire)) {
+        if (auto *cache = g_stage_cache_ptr.load(std::memory_order_acquire)) {
             StageCacheStats st{};
             uint32_t current_gen_pending = 0u;
-            ReadStageCacheTelemetrySnapshot(GlobalStageCache(), st, current_gen_pending);
+            ReadStageCacheTelemetrySnapshot(*cache, st, current_gen_pending);
             stats_out.cache_hits = st.hits + st.disk_hits + st.seed_hits;
             stats_out.cache_misses = st.misses;
             // Preserve frozen TenzzaExprJitStats contract: async_enqueued tracks all
