@@ -552,29 +552,78 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
     hplan.total_bm_words = total_bm_words;
     hplan.global_filter = plan->d_global_filter_bitmask_or_null;
 
+    struct BmInlineExprStage {
+        TenzzaExprProgramDesc prog{};
+        tenzza::expr::ExprProgramMeta meta{};
+        std::vector<tenzza::expr::ExprDeviceCol> inputs;
+    };
     std::vector<std::shared_ptr<void>> pins;
-    std::vector<tenzza::expr::tiny::TinyAluProgV2> h_tiny_progs;
-    int32_t key_tiny_idx[2] = {-1, -1};
-    int32_t std_tiny_idx[TENZZA_AGG_MAX_AGGS], hint_tiny_idx[TENZZA_AGG_MAX_AGGS];
-    for (uint32_t i = 0u; i < TENZZA_AGG_MAX_AGGS; ++i) { std_tiny_idx[i] = -1; hint_tiny_idx[i] = -1; }
+    std::vector<BmInlineExprStage> h_inline_exprs;
+    int32_t key_expr_idx[2] = {-1, -1};
+    int32_t std_expr_idx[TENZZA_AGG_MAX_AGGS], hint_expr_idx[TENZZA_AGG_MAX_AGGS];
+    for (uint32_t i = 0u; i < TENZZA_AGG_MAX_AGGS; ++i) { std_expr_idx[i] = -1; hint_expr_idx[i] = -1; }
 
     auto resolve_scalar = [&](uint8_t is_expr, const TenzzaExprProgramDesc *prog, uint32_t col_idx,
                               bool distinct_only, tenzza::expr::CompressedFixedColDev &col_out,
-                              uint8_t &dtype_out, int32_t &tiny_idx_out) -> int32_t {
+                              uint8_t &dtype_out, int32_t &expr_idx_out) -> int32_t {
         if (is_expr != 0u) {
             if (!prog) return TENZZA_AGG_ERR_INVALID_ARG;
+            if (prog->collation_is_non_binary != 0u) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+            if (prog->num_instructions == 0u ||
+                prog->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
+                return TENZZA_AGG_ERR_INVALID_ARG;
+            }
             if (distinct_only ? !IsBmDistinctInputDType(prog->output_dtype) : !IsBmFixedScalarDType(prog->output_dtype)) {
                 return TENZZA_AGG_ERR_UNSUPPORTED;
             }
-            tenzza::expr::tiny::TinyAluProgV2 tp{};
-            bool used_comp = false;
-            if (!tenzza::expr::tiny::TryCompileTinyAluProgV2(
-                    *prog, table->cols, table->num_cols, table->row_count, device_id, pins, tp, used_comp)) {
+            // Densely remap referenced TENZZA_EOP_COLUMN indices so wide tables (>32 cols
+            // or tables containing unreferenced VARCHAR columns) stay inline-evaluable.
+            TenzzaExprProgramDesc remapped = *prog;
+            uint32_t used_orig[tenzza::expr::inlined::kInlineMaxInputs]{};
+            TenzzaColumnView used_views[tenzza::expr::inlined::kInlineMaxInputs]{};
+            uint32_t num_used = 0u;
+            const uint32_t max_col =
+                (prog->num_inputs > 0u) ? static_cast<uint32_t>(prog->num_inputs) : table->num_cols;
+            for (uint16_t pc = 0u; pc < remapped.num_instructions; ++pc) {
+                TenzzaExprInstr &ins = remapped.instructions[pc];
+                if (ins.opcode != TENZZA_EOP_COLUMN) continue;
+                const uint32_t orig_c = ins.src0_reg;
+                if (orig_c >= max_col || orig_c >= table->num_cols) return TENZZA_AGG_ERR_INVALID_ARG;
+                uint32_t dense = num_used;
+                for (uint32_t s = 0u; s < num_used; ++s) {
+                    if (used_orig[s] == orig_c) { dense = s; break; }
+                }
+                if (dense == num_used) {
+                    if (num_used >= tenzza::expr::inlined::kInlineMaxInputs) {
+                        return TENZZA_AGG_ERR_UNSUPPORTED;
+                    }
+                    if (table->cols[orig_c].d_indexed_row_ids != nullptr) {
+                        return TENZZA_AGG_ERR_UNSUPPORTED;
+                    }
+                    used_orig[num_used] = orig_c;
+                    used_views[num_used] = table->cols[orig_c];
+                    ++num_used;
+                }
+                ins.src0_reg = static_cast<uint8_t>(dense);
+            }
+            remapped.num_inputs = static_cast<uint8_t>(num_used);
+
+            BmInlineExprStage stage{};
+            stage.prog = remapped;
+            if (!tenzza::expr::inlined::CanInlineEvalFixedProgram(
+                    &stage.prog, (num_used > 0u) ? used_views : nullptr, num_used,
+                    table->row_count, stage.meta)) {
                 return TENZZA_AGG_ERR_UNSUPPORTED;
             }
-            dtype_out = tp.output_dtype;
-            tiny_idx_out = static_cast<int32_t>(h_tiny_progs.size());
-            h_tiny_progs.push_back(tp);
+            stage.inputs.resize(num_used);
+            for (uint32_t c = 0u; c < num_used; ++c) {
+                const int32_t rrc = tenzza::expr::ResolveDeviceCol(
+                    used_views[c], table->row_count, device_id, pins, stage.inputs[c]);
+                if (rrc != TENZZA_EXPR_OK) return TENZZA_AGG_ERR_UNSUPPORTED;
+            }
+            dtype_out = stage.prog.output_dtype;
+            expr_idx_out = static_cast<int32_t>(h_inline_exprs.size());
+            h_inline_exprs.push_back(std::move(stage));
             return TENZZA_AGG_OK;
         }
         if (col_idx >= table->num_cols) return TENZZA_AGG_ERR_INVALID_ARG;
@@ -588,7 +637,7 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
             return TENZZA_AGG_ERR_UNSUPPORTED;
         }
         dtype_out = static_cast<uint8_t>(cv.dtype);
-        tiny_idx_out = -1;
+        expr_idx_out = -1;
         return TENZZA_AGG_OK;
     };
 
@@ -615,12 +664,12 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
             for (uint32_t k = 0u; k < plan->num_keys; ++k) {
                 const TenzzaAggKeySpec &ks = plan->keys[k];
                 const int32_t krc = resolve_scalar(ks.is_expr, ks.expr_program_or_null, ks.col_idx, false,
-                                                   hplan.fkeys[k].col, hplan.fkeys[k].dtype, key_tiny_idx[k]);
+                                                   hplan.fkeys[k].col, hplan.fkeys[k].dtype, key_expr_idx[k]);
                 if (krc != TENZZA_AGG_OK) return krc;
                 if (hplan.fkeys[k].dtype == TENZZA_DTYPE_F32 || hplan.fkeys[k].dtype == TENZZA_DTYPE_F64) {
                     return TENZZA_AGG_ERR_UNSUPPORTED;
                 }
-                hplan.fkeys[k].has_expr = (key_tiny_idx[k] >= 0) ? 1u : 0u;
+                hplan.fkeys[k].has_expr = (key_expr_idx[k] >= 0) ? 1u : 0u;
                 if (result_inout->out_key_cols != nullptr &&
                     result_inout->out_key_cols[k].dtype != static_cast<int32_t>(hplan.fkeys[k].dtype)) {
                     return TENZZA_AGG_ERR_INVALID_ARG;
@@ -664,9 +713,9 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
             hd.filter_bits = as.d_filter_bitmask_or_null;
             uint8_t dummy_dt = 0u;
             const int32_t drc = resolve_scalar(as.has_expr_input, as.expr_input_or_null, as.value_col_idx, true,
-                                               hd.col, dummy_dt, hint_tiny_idx[hplan.num_hints]);
+                                               hd.col, dummy_dt, hint_expr_idx[hplan.num_hints]);
             if (drc != TENZZA_AGG_OK) return drc;
-            hd.has_expr = (hint_tiny_idx[hplan.num_hints] >= 0) ? 1u : 0u;
+            hd.has_expr = (hint_expr_idx[hplan.num_hints] >= 0) ? 1u : 0u;
             hplan.hints[hplan.num_hints++] = hd;
             continue;
         }
@@ -677,9 +726,9 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
         sa.has_filter = as.has_filter_mask ? 1u : 0u; sa.filter_bits = as.d_filter_bitmask_or_null;
         if (as.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
             const int32_t arc = resolve_scalar(as.has_expr_input, as.expr_input_or_null, as.value_col_idx, false,
-                                               sa.col, sa.in_dtype, std_tiny_idx[hplan.num_std_aggs]);
+                                               sa.col, sa.in_dtype, std_expr_idx[hplan.num_std_aggs]);
             if (arc != TENZZA_AGG_OK) return arc;
-            sa.has_expr = (std_tiny_idx[hplan.num_std_aggs] >= 0) ? 1u : 0u;
+            sa.has_expr = (std_expr_idx[hplan.num_std_aggs] >= 0) ? 1u : 0u;
             if (as.agg_op == TENZZA_AGG_OP_SUM_I128 &&
                 (sa.in_dtype == TENZZA_DTYPE_F32 || sa.in_dtype == TENZZA_DTYPE_F64)) return TENZZA_AGG_ERR_UNSUPPORTED;
             if (as.agg_op == TENZZA_AGG_OP_AVG &&
@@ -699,6 +748,11 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
         hplan.std_aggs[hplan.num_std_aggs++] = sa;
     }
 
+    if (hplan.key_mode == 0 && result_inout->capacity_groups < 1ULL) {
+        result_inout->out_num_groups = 1ULL;
+        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
+    }
+
     ScratchBudgetTracker tracker(plan->vram_budget_bytes);
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
@@ -707,36 +761,6 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream, nullptr)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
-    if (!h_flex.empty()) {
-        if (!d_flex_buf.Alloc(h_flex.size() * sizeof(GaggFlexVarcharRef), &tracker) ||
-            HipFail(hipMemcpyAsync(d_flex_buf.ptr, h_flex.data(), h_flex.size() * sizeof(GaggFlexVarcharRef),
-                                   hipMemcpyHostToDevice, stream))) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        hplan.str_key_col.d_flex = d_flex_buf.As<GaggFlexVarcharRef>();
-    }
-    DeviceBuf d_tiny_buf;
-    if (!h_tiny_progs.empty()) {
-        const size_t tb = h_tiny_progs.size() * sizeof(tenzza::expr::tiny::TinyAluProgV2);
-        if (!d_tiny_buf.Alloc(tb, &tracker) ||
-            HipFail(hipMemcpyAsync(d_tiny_buf.ptr, h_tiny_progs.data(), tb, hipMemcpyHostToDevice, stream))) {
-            return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        }
-        const auto *d_tp = d_tiny_buf.As<tenzza::expr::tiny::TinyAluProgV2>();
-        for (uint32_t k = 0u; k < 2u; ++k) if (key_tiny_idx[k] >= 0) hplan.fkeys[k].tiny_expr = d_tp + key_tiny_idx[k];
-        for (uint32_t s = 0u; s < hplan.num_std_aggs; ++s) if (std_tiny_idx[s] >= 0) hplan.std_aggs[s].tiny_expr = d_tp + std_tiny_idx[s];
-        for (uint32_t h = 0u; h < hplan.num_hints; ++h) if (hint_tiny_idx[h] >= 0) hplan.hints[h].tiny_expr = d_tp + hint_tiny_idx[h];
-    }
-
-    DeviceBuf d_plan_buf;
-    if (!d_plan_buf.Alloc(sizeof(BmPlanDev), &tracker) ||
-        HipFail(hipMemcpyAsync(d_plan_buf.ptr, &hplan, sizeof(BmPlanDev), hipMemcpyHostToDevice, stream))) {
-        return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    }
-    const BmPlanDev *d_plan_ptr = d_plan_buf.As<BmPlanDev>();
-
-    if (hplan.key_mode == 0 && result_inout->capacity_groups < 1ULL) {
-        result_inout->out_num_groups = 1ULL;
-        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
-    }
     if (hplan.key_mode != 0 && table->row_count == 0ULL) return FinalizeBmEmptyGrouped(stream, plan, result_inout);
 
     DeviceBuf d_owned_rep;
@@ -766,10 +790,75 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
         ov.out_agg_dtype[a] = static_cast<uint8_t>(result_inout->out_agg_cols[a].dtype);
     }
 
-    const size_t meta_cnt = 4u + TENZZA_AGG_MAX_AGGS;
-    DeviceBuf d_meta, d_flags;
+    DeviceBuf d_inline_buf, d_plan_buf, d_meta, d_flags;
     StreamSyncGuard eval_guard;
     eval_guard.Arm(stream);
+
+    if (!h_flex.empty()) {
+        if (!d_flex_buf.Alloc(h_flex.size() * sizeof(GaggFlexVarcharRef), &tracker)) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+        if (!StageH2DAsync(d_flex_buf.ptr, h_flex.data(), h_flex.size() * sizeof(GaggFlexVarcharRef), stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        hplan.str_key_col.d_flex = d_flex_buf.As<GaggFlexVarcharRef>();
+    }
+    if (!h_inline_exprs.empty()) {
+        const size_t prog_sz = AlignUp(sizeof(TenzzaExprProgramDesc), 64u);
+        const size_t meta_sz = AlignUp(sizeof(tenzza::expr::ExprProgramMeta), 64u);
+        std::vector<size_t> item_offs(h_inline_exprs.size(), 0u);
+        size_t total_bytes = 0u;
+        for (size_t i = 0u; i < h_inline_exprs.size(); ++i) {
+            item_offs[i] = total_bytes;
+            const size_t in_sz = AlignUp(
+                std::max<size_t>(1u, h_inline_exprs[i].inputs.size()) *
+                    sizeof(tenzza::expr::ExprDeviceCol),
+                64u);
+            total_bytes += prog_sz + meta_sz + in_sz;
+        }
+        std::vector<uint8_t> h_blob(total_bytes, 0u);
+        for (size_t i = 0u; i < h_inline_exprs.size(); ++i) {
+            uint8_t *dst = h_blob.data() + item_offs[i];
+            std::memcpy(dst, &h_inline_exprs[i].prog, sizeof(TenzzaExprProgramDesc));
+            std::memcpy(dst + prog_sz, &h_inline_exprs[i].meta,
+                        sizeof(tenzza::expr::ExprProgramMeta));
+            if (!h_inline_exprs[i].inputs.empty()) {
+                std::memcpy(dst + prog_sz + meta_sz, h_inline_exprs[i].inputs.data(),
+                            h_inline_exprs[i].inputs.size() * sizeof(tenzza::expr::ExprDeviceCol));
+            }
+        }
+        if (!d_inline_buf.Alloc(total_bytes, &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!StageH2DAsync(d_inline_buf.ptr, h_blob.data(), total_bytes, stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        const uint8_t *d_base = d_inline_buf.As<uint8_t>();
+        auto make_ref = [&](int32_t idx) -> tenzza::expr::inlined::ExprInlineProgramRef {
+            tenzza::expr::inlined::ExprInlineProgramRef ref{};
+            const uint8_t *p = d_base + item_offs[static_cast<size_t>(idx)];
+            const auto &st = h_inline_exprs[static_cast<size_t>(idx)];
+            ref.d_prog = reinterpret_cast<const TenzzaExprProgramDesc *>(p);
+            ref.d_meta = reinterpret_cast<const tenzza::expr::ExprProgramMeta *>(p + prog_sz);
+            ref.d_inputs = st.inputs.empty()
+                               ? nullptr
+                               : reinterpret_cast<const tenzza::expr::ExprDeviceCol *>(
+                                     p + prog_sz + meta_sz);
+            ref.num_inputs = static_cast<uint32_t>(st.inputs.size());
+            ref.active = 1u;
+            ref.output_dtype = st.prog.output_dtype;
+            return ref;
+        };
+        for (uint32_t k = 0u; k < 2u; ++k) if (key_expr_idx[k] >= 0) hplan.fkeys[k].inline_expr = make_ref(key_expr_idx[k]);
+        for (uint32_t s = 0u; s < hplan.num_std_aggs; ++s) if (std_expr_idx[s] >= 0) hplan.std_aggs[s].inline_expr = make_ref(std_expr_idx[s]);
+        for (uint32_t h = 0u; h < hplan.num_hints; ++h) if (hint_expr_idx[h] >= 0) hplan.hints[h].inline_expr = make_ref(hint_expr_idx[h]);
+    }
+
+    if (!d_plan_buf.Alloc(sizeof(BmPlanDev), &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    if (!StageH2DAsync(d_plan_buf.ptr, &hplan, sizeof(BmPlanDev), stream)) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    const BmPlanDev *d_plan_ptr = d_plan_buf.As<BmPlanDev>();
+
+    const size_t meta_cnt = 4u + TENZZA_AGG_MAX_AGGS;
     if (!d_meta.Alloc(meta_cnt * sizeof(uint32_t), &tracker) || !d_flags.Alloc(8u * sizeof(uint32_t), &tracker) ||
         HipFail(hipMemsetAsync(d_meta.ptr, 0, meta_cnt * sizeof(uint32_t), stream)) ||
         HipFail(hipMemsetAsync(d_flags.ptr, 0, 8u * sizeof(uint32_t), stream))) return TENZZA_AGG_ERR_DEVICE_ALLOC;

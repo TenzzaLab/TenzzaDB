@@ -8,7 +8,7 @@
 
 #include "common/semantics/floating_mean.hpp"
 #include "tenzza_agg_api.h"
-#include "expr/tiny_alu_device.hpp"
+#include "expr/expr_compressed_reader.hpp"
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "common/fusion_and_vm/fusion_axes.hpp"
 #include "runtime/device_context.hpp"
@@ -38,7 +38,7 @@ struct BmDistinctHintDev {
     uint8_t is_signed, has_expr, has_filter, _pad;
     tenzza::expr::CompressedFixedColDev col;
     const uint64_t *filter_bits;
-    const tenzza::expr::tiny::TinyAluProgV2 *tiny_expr;
+    tenzza::expr::inlined::ExprInlineProgramRef inline_expr;
 };
 
 struct BmStdAggDev {
@@ -47,13 +47,13 @@ struct BmStdAggDev {
     uint8_t in_dtype, out_dtype, is_int_avg, has_expr, has_filter, _pad[3];
     tenzza::expr::CompressedFixedColDev col;
     const uint64_t *filter_bits;
-    const tenzza::expr::tiny::TinyAluProgV2 *tiny_expr;
+    tenzza::expr::inlined::ExprInlineProgramRef inline_expr;
 };
 
 struct BmKeyColDev {
     uint8_t dtype, has_expr, _pad[6];
     tenzza::expr::CompressedFixedColDev col;
-    const tenzza::expr::tiny::TinyAluProgV2 *tiny_expr;
+    tenzza::expr::inlined::ExprInlineProgramRef inline_expr;
 };
 
 struct BmPlanDev {
@@ -148,20 +148,28 @@ __device__ __forceinline__ void BmAtomicAddI128(uint64_t *lo_ptr, int64_t *hi_pt
     if (dh != 0LL) AtomicAddU64(reinterpret_cast<uint64_t *>(hi_ptr), static_cast<uint64_t>(dh));
 }
 
-__device__ __forceinline__ bool BmLoadVal64(uint8_t has_expr, const tenzza::expr::tiny::TinyAluProgV2 *tp,
-                                            const tenzza::expr::CompressedFixedColDev &col, uint64_t row,
-                                            uint64_t &raw, bool &valid, uint32_t *d_comp_fb,
-                                            uint32_t *d_expr_ovf) {
+__device__ __forceinline__ bool BmLoadVal64(
+    uint8_t has_expr, const tenzza::expr::inlined::ExprInlineProgramRef &expr_ref,
+    const tenzza::expr::CompressedFixedColDev &col, uint64_t row, uint64_t &raw, bool &valid,
+    uint32_t *d_comp_fb, uint32_t *d_expr_ovf) {
     raw = 0ULL;
     valid = false;
-    bool ovf = false, fb = false;
-    if (has_expr != 0u && tp != nullptr) {
-        tenzza::expr::tiny::EvalTinyAluProgV2Dev(*tp, row, nullptr, raw, valid, ovf, fb);
-        if (ovf) { if (d_expr_ovf) atomicOr(d_expr_ovf, 1u); return false; }
-        if (fb)  { if (d_comp_fb)  atomicOr(d_comp_fb, 1u);  return false; }
-    } else {
-        tenzza::expr::LoadCompressedFixedScalar64Dev(col, 0u, row, nullptr, raw, valid, fb);
-        if (fb) { if (d_comp_fb) atomicOr(d_comp_fb, 1u); return false; }
+    if (has_expr != 0u && expr_ref.active != 0u) {
+        const auto res = tenzza::expr::inlined::EvalFixedExprRow64Call(
+            expr_ref.d_prog, expr_ref.d_meta, expr_ref.d_inputs, row);
+        if (res.overflow != 0u) {
+            if (d_expr_ovf) atomicOr(d_expr_ovf, 1u);
+            return false;
+        }
+        raw = res.val;
+        valid = (res.valid != 0u);
+        return true;
+    }
+    bool fb = false;
+    tenzza::expr::LoadCompressedFixedScalar64Dev(col, 0u, row, nullptr, raw, valid, fb);
+    if (fb) {
+        if (d_comp_fb) atomicOr(d_comp_fb, 1u);
+        return false;
     }
     return true;
 }
@@ -239,7 +247,7 @@ __device__ __forceinline__ bool BmTryPackGaggVarcharShort128(const GaggDeviceCol
 __device__ __forceinline__ bool BmLoadFixedKey(const BmKeyColDev &kc, uint64_t row, uint64_t &ord_out,
                                                bool &valid_out, uint32_t *d_comp_fb, uint32_t *d_expr_ovf) {
     uint64_t raw = 0ULL;
-    if (!BmLoadVal64(kc.has_expr, kc.tiny_expr, kc.col, row, raw, valid_out, d_comp_fb, d_expr_ovf)) return false;
+    if (!BmLoadVal64(kc.has_expr, kc.inline_expr, kc.col, row, raw, valid_out, d_comp_fb, d_expr_ovf)) return false;
     ord_out = valid_out ? BmScalarToOrderKey64(kc.dtype, raw) : 0ULL;
     return true;
 }
@@ -291,7 +299,7 @@ __device__ __forceinline__ void BmAccumStdToSlotAtomic(const BmPlanDev &p, uint6
         if (sa.agg_op == TENZZA_AGG_OP_COUNT_STAR) { AtomicAddU64(&slots[s].count, 1ULL); continue; }
         uint64_t raw = 0ULL;
         bool valid = false;
-        if (!BmLoadVal64(sa.has_expr, sa.tiny_expr, sa.col, row, raw, valid, d_comp_fb, d_expr_ovf) || !valid) continue;
+        if (!BmLoadVal64(sa.has_expr, sa.inline_expr, sa.col, row, raw, valid, d_comp_fb, d_expr_ovf) || !valid) continue;
         AtomicAddU64(&slots[s].count, 1ULL);
         if (sa.agg_op == TENZZA_AGG_OP_COUNT) continue;
         if (sa.agg_op == TENZZA_AGG_OP_SUM_I128 || (sa.agg_op == TENZZA_AGG_OP_AVG && sa.is_int_avg != 0u)) {
@@ -318,7 +326,7 @@ __device__ __forceinline__ void BmAccumDistinctToSlot(const BmPlanDev &p, uint64
         if (hd.has_filter != 0u && hd.filter_bits != nullptr && !RowIsValid(hd.filter_bits, row)) continue;
         uint64_t raw = 0ULL;
         bool valid = false;
-        if (!BmLoadVal64(hd.has_expr, hd.tiny_expr, hd.col, row, raw, valid, d_comp_fb, d_expr_ovf) || !valid) continue;
+        if (!BmLoadVal64(hd.has_expr, hd.inline_expr, hd.col, row, raw, valid, d_comp_fb, d_expr_ovf) || !valid) continue;
         uint32_t off = 0u;
         if (!BmComputeDistinctOffset(hd, raw, off, d_oor)) continue;
         if (hd.max_span == 64u) tenzza::common::fusion::BitmaskDistinctSet64(bm_base + hd.word_offset, off);
@@ -355,7 +363,7 @@ __global__ void BmUngroupedKernel(const BmPlanDev *d_plan, uint64_t row_count, B
             if (sa.has_filter != 0u && sa.filter_bits != nullptr && !RowIsValid(sa.filter_bits, r)) continue;
             if (sa.agg_op == TENZZA_AGG_OP_COUNT_STAR) { ++loc_std[s].count; continue; }
             uint64_t raw = 0ULL; bool valid = false;
-            if (!BmLoadVal64(sa.has_expr, sa.tiny_expr, sa.col, r, raw, valid, &d_flags[1], &d_flags[2]) || !valid) continue;
+            if (!BmLoadVal64(sa.has_expr, sa.inline_expr, sa.col, r, raw, valid, &d_flags[1], &d_flags[2]) || !valid) continue;
             ++loc_std[s].count;
             if (sa.agg_op == TENZZA_AGG_OP_COUNT) continue;
             if (sa.agg_op == TENZZA_AGG_OP_SUM_I128 || (sa.agg_op == TENZZA_AGG_OP_AVG && sa.is_int_avg != 0u)) {
@@ -383,7 +391,7 @@ __global__ void BmUngroupedKernel(const BmPlanDev *d_plan, uint64_t row_count, B
             const BmDistinctHintDev &hd = p.hints[h];
             if (hd.has_filter != 0u && hd.filter_bits != nullptr && !RowIsValid(hd.filter_bits, r)) continue;
             uint64_t raw = 0ULL; bool valid = false;
-            if (!BmLoadVal64(hd.has_expr, hd.tiny_expr, hd.col, r, raw, valid, &d_flags[1], &d_flags[2]) || !valid) continue;
+            if (!BmLoadVal64(hd.has_expr, hd.inline_expr, hd.col, r, raw, valid, &d_flags[1], &d_flags[2]) || !valid) continue;
             uint32_t off = 0u;
             if (!BmComputeDistinctOffset(hd, raw, off, &d_flags[0])) continue;
             const uint32_t widx = hd.word_offset + (off >> 6u);
@@ -505,7 +513,7 @@ __device__ __forceinline__ bool BmBuildPackedPayload(const BmPlanDev &p, uint64_
         } else {
             uint64_t sv = 0ULL;
             bool s_ok = false;
-            if (!BmLoadVal64(sa.has_expr, sa.tiny_expr, sa.col, r, sv, s_ok, &d_flags[1], &d_flags[2])) {
+            if (!BmLoadVal64(sa.has_expr, sa.inline_expr, sa.col, r, sv, s_ok, &d_flags[1], &d_flags[2])) {
                 return false;
             }
             if (s_ok) {
@@ -889,7 +897,7 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
     if (ov.has_out_keys != 0u && (p.key_mode == 1 || p.key_mode == 2)) {
         for (uint32_t k = 0u; k < p.num_keys && k < 2u; ++k) {
             uint64_t raw = 0ULL; bool ok = false;
-            (void)BmLoadVal64(p.fkeys[k].has_expr, p.fkeys[k].tiny_expr, p.fkeys[k].col, rep_row,
+            (void)BmLoadVal64(p.fkeys[k].has_expr, p.fkeys[k].inline_expr, p.fkeys[k].col, rep_row,
                               raw, ok, &d_flags[1], &d_flags[2]);
             if (ok) {
                 if (p.fkeys[k].dtype == TENZZA_DTYPE_F32) {

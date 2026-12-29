@@ -571,6 +571,183 @@ __global__ void A0FinalReduceToSoaKernel(GaggAggDesc ad, const GaggPartialAggSta
     if (tid == 0u) UnpackPartialToSoaSlot(ad, s_part[0], 0ULL, dst);
 }
 
+struct FilterProgSmemFast {
+    TenzzaExprProgramDesc prog;
+    tenzza::expr::ExprProgramMeta meta;
+    tenzza::expr::ExprDeviceCol inputs[tenzza::expr::inlined::kInlineMaxInputs];
+};
+
+struct EmptyFilterSmemFast {
+    uint32_t unused;
+};
+
+__device__ __forceinline__ void AccumulatePlainColToPartial(const GaggAggDesc &ad, uint64_t r,
+                                                            GaggPartialAggState &acc,
+                                                            uint32_t *d_overflow) {
+    if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
+        acc.u0 += 1ULL;
+        return;
+    }
+    bool has_vlen = false;
+    int64_t vlen = 0LL;
+    if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+        uint32_t seg_hint = 0xFFFFFFFFu;
+        vlen = LoadVarcharTransformedLenDevWithHint(ad.val_col, r, seg_hint);
+        if (vlen < 0LL) return;
+        has_vlen = true;
+    } else if (!ColRowValid(ad.val_col, r)) {
+        return;
+    }
+    switch (ad.agg_op) {
+    case TENZZA_AGG_OP_COUNT:
+        acc.u0 += 1ULL;
+        break;
+    case TENZZA_AGG_OP_SUM_I128: {
+        const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
+                                : LoadNumericAsI128(ad.val_col, r);
+        tenzza::runtime::semantics::SignedI128 cur{acc.u0, static_cast<int64_t>(acc.u1)};
+        tenzza::runtime::semantics::SignedI128 next{};
+        if (!tenzza::runtime::semantics::CheckedAddI128(cur, v, next)) atomicOr(d_overflow, 1u);
+        acc.u0 = next.lo;
+        acc.u1 = static_cast<uint64_t>(next.hi);
+        acc.u2 = (next.hi < 0) ? ~0ULL : 0ULL;
+        acc.u3 += 1ULL;
+        break;
+    }
+    case TENZZA_AGG_OP_SUM_F64: {
+        const double x =
+            has_vlen ? static_cast<double>(vlen) : LoadNumericAsDouble(ad.val_col, r);
+        acc.d0 = (acc.u3 == 0ULL) ? x : (acc.d0 + x);
+        acc.u3 += 1ULL;
+        break;
+    }
+    case TENZZA_AGG_OP_AVG:
+        if (ad.is_int_avg != 0u) {
+            const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
+                                    : LoadNumericAsI128(ad.val_col, r);
+            tenzza::runtime::semantics::SignedI128 cur{acc.u0, static_cast<int64_t>(acc.u1)};
+            tenzza::runtime::semantics::SignedI128 next{};
+            (void)tenzza::runtime::semantics::CheckedAddI128(cur, v, next);
+            acc.u0 = next.lo;
+            acc.u1 = static_cast<uint64_t>(next.hi);
+            acc.u2 = (next.hi < 0) ? ~0ULL : 0ULL;
+        } else {
+            const double x =
+                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDouble(ad.val_col, r);
+            acc.d0 = (acc.u3 == 0ULL) ? x : (acc.d0 + x);
+        }
+        acc.u3 += 1ULL;
+        break;
+    case TENZZA_AGG_OP_MIN:
+    case TENZZA_AGG_OP_MAX: {
+        const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
+        if (IsRowIdMinMaxCol(ad.val_col)) {
+            const uint32_t cur = static_cast<uint32_t>(acc.u0);
+            if (cur == kEmptyRowId) {
+                acc.u0 = r;
+            } else {
+                const int cmp = CompareSingleValuesNonNull(ad.val_col, r, cur);
+                if (is_min ? (cmp < 0) : (cmp > 0)) acc.u0 = r;
+            }
+        } else {
+            const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                                         : EncodeTotalOrderKey64Fixed(ad.val_col, r);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, r);
+            if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
+            if (mm_tag > acc.u3) acc.u3 = mm_tag;
+        }
+        break;
+    }
+    case TENZZA_AGG_OP_VAR_SAMP:
+    case TENZZA_AGG_OP_VAR_POP:
+    case TENZZA_AGG_OP_STDDEV_SAMP:
+    case TENZZA_AGG_OP_STDDEV_POP: {
+        WelfordState wf{acc.u3, acc.d0, acc.d1};
+        WelfordAdd(wf, has_vlen ? static_cast<double>(vlen) : LoadNumericAsDouble(ad.val_col, r));
+        acc.u3 = wf.count;
+        acc.d0 = wf.mean;
+        acc.d1 = wf.m2;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+template <bool kInlineFilter, bool kInlineAggExpr>
+__launch_bounds__(256, 2)
+__global__ void A0FusedMultiAggBlockReduceKernel(
+    GaggAggSet aggs, GaggInlineAggExprSet inline_exprs, const uint32_t *d_active_rows_or_null,
+    uint64_t num_rows, GaggPartialAggState *block_out, uint32_t *d_overflow) {
+    constexpr uint32_t kMaxFusedA0 = 4u;
+    __shared__ GaggPartialAggState s_part[kBlockThreads];
+    __shared__ std::conditional_t<kInlineFilter, FilterProgSmemFast, EmptyFilterSmemFast> s_filt;
+    if constexpr (kInlineFilter) {
+        tenzza::expr::inlined::LoadInlineProgramToShared(inline_exprs.filter_prog, s_filt.prog,
+                                                         s_filt.meta, s_filt.inputs);
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t na = aggs.num_aggs;
+    GaggPartialAggState acc[kMaxFusedA0];
+    for (uint32_t a = 0u; a < na; ++a) acc[a] = IdentityPartial(aggs.aggs[a]);
+
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    bool aborted = false;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
+         i += stride) {
+        const uint64_t r =
+            d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
+        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
+        if constexpr (kInlineFilter) {
+            const auto fres = tenzza::expr::inlined::EvalFixedExprRow64Call(
+                &s_filt.prog, &s_filt.meta, s_filt.inputs, r);
+            if (fres.overflow != 0u) {
+                atomicOr(d_overflow, 1u);
+                aborted = true;
+                break;
+            }
+            if (fres.valid == 0u || fres.val == 0ULL) continue;
+        }
+        for (uint32_t a = 0u; a < na; ++a) {
+            const GaggAggDesc &ad = aggs.aggs[a];
+            if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+            if constexpr (kInlineAggExpr) {
+                if ((inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
+                    const auto &aref = inline_exprs.agg_progs[a];
+                    const auto ares = tenzza::expr::inlined::EvalFixedExprRow64Call(
+                        aref.d_prog, aref.d_meta, aref.d_inputs, r);
+                    if (ares.overflow != 0u) {
+                        atomicOr(d_overflow, 1u);
+                        aborted = true;
+                        break;
+                    }
+                    if (ares.valid != 0u) {
+                        AccumulateInlineScalarToPartial(ad, aref.output_dtype, ares.val, acc[a],
+                                                        d_overflow, r);
+                    }
+                    continue;
+                }
+            }
+            AccumulatePlainColToPartial(ad, r, acc[a], d_overflow);
+        }
+        if (aborted) break;
+    }
+
+    for (uint32_t a = 0u; a < na; ++a) {
+        s_part[tid] = acc[a];
+        __syncthreads();
+        for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) CombinePartialInPlace(aggs.aggs[a], s_part[tid], s_part[tid + s], d_overflow);
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            block_out[static_cast<size_t>(a) * gridDim.x + blockIdx.x] = s_part[0];
+        }
+        __syncthreads();
+    }
+}
+
 
 // Fast 2-kernel active-row compaction for selective global filter bitmasks (< 25% selectivity).
 __global__ void CountBitmaskPopcntKernel(const uint64_t *bitmask, uint64_t num_words,
@@ -772,6 +949,137 @@ int32_t RunA0Ungrouped(const GaggResolvedContext &ctx, TenzzaAggResultDesc *resu
             A0FinalReduceToSoaKernel<<<1u, kBlockThreads, 0, stream>>>(
                 ad, d_part, nblocks, soa.ptrs[a], d_overflow);
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+    }
+
+    const int32_t mrc = MaterializeFinalOutputs(stream, sc.h_meta(), ctx, 1ULL, d_rep, soa, nullptr,
+                                                /*use_welford_soa=*/true, result, tracker,
+                                                d_overflow);
+    if (mrc != TENZZA_AGG_OK) return mrc;
+    result->executed_variant = TENZZA_AGG_VARIANT_A0_TREE_RLE;
+    result->spill_triggered = 0u;
+    result->partitions_processed = 0u;
+    return TENZZA_AGG_OK;
+}
+
+int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TenzzaAggResultDesc *result,
+                            int32_t device_id, ScratchBudgetTracker &tracker) {
+    if (result->capacity_groups < 1ULL) {
+        result->out_num_groups = 1ULL;
+        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
+    }
+    if (ctx.has_any_distinct) return TENZZA_AGG_ERR_UNSUPPORTED;
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        if (IsVarcharMinMaxAgg(ctx.aggs.aggs[a])) {
+            return TENZZA_AGG_ERR_UNSUPPORTED;
+        }
+    }
+
+    DefaultStreamFence fence;
+    const uint64_t eff_rows = ctx.active_row_count;
+    const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, 1ULL, /*alloc_welford=*/true);
+    const uint32_t max_a0_blocks = (eff_rows >= 1000000ULL) ? 1024u : 256u;
+    const uint32_t nblocks =
+        (eff_rows > 0ULL)
+            ? std::min<uint32_t>(max_a0_blocks, std::max<uint32_t>(1u, GridBlocksFor(eff_rows)))
+            : 1u;
+    constexpr uint32_t kBatchCap = 4u;
+    const uint32_t max_batch_aggs = std::min<uint32_t>(ctx.aggs.num_aggs, kBatchCap);
+    const size_t part_slots = static_cast<size_t>(nblocks) * std::max<uint32_t>(1u, max_batch_aggs);
+    const size_t part_bytes = AlignUp(part_slots * sizeof(GaggPartialAggState));
+    const size_t need_dev = soa_bytes + part_bytes + kScratchAlign * 4u;
+
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        tenzza::runtime::arena_pool::ExecLane::FAST, need_dev, device_id);
+    if (!sc || !sc.Ensure(need_dev, 4096u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    tracker.RecordUsed(tracker.current_bytes + need_dev);
+
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    AggSoaSet soa{};
+    if (!AllocAndInitAggSoa(ctx.aggs, 1ULL, ba, stream, soa, /*alloc_welford=*/true)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    auto *d_part = ba.Alloc<GaggPartialAggState>(part_slots);
+    auto *d_overflow = ba.Alloc<uint32_t>(1u);
+    auto *d_rep = ba.Alloc<uint32_t>(1u);
+    if (!d_part || !d_overflow || !d_rep) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    if (HipFail(hipMemsetAsync(d_overflow, 0, sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_rep, 0xFF, sizeof(uint32_t), stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+
+    if (eff_rows > 0ULL) {
+        const bool has_filt = ctx.has_inline_filter;
+        const bool has_agg = ctx.has_inline_agg_expr;
+        if (ctx.aggs.num_aggs <= kBatchCap) {
+            if (has_filt && has_agg) {
+                A0FusedMultiAggBlockReduceKernel<true, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+            } else if (has_filt) {
+                A0FusedMultiAggBlockReduceKernel<true, false><<<nblocks, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+            } else if (has_agg) {
+                A0FusedMultiAggBlockReduceKernel<false, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+            } else {
+                for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                    A0BlockReduceKernel<<<nblocks, kBlockThreads, 0, stream>>>(
+                        ctx.aggs.aggs[a], ctx.aggs.global_filter, ctx.d_active_rows, eff_rows,
+                        d_part + static_cast<size_t>(a) * nblocks, d_overflow);
+                }
+            }
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                A0FinalReduceToSoaKernel<<<1u, kBlockThreads, 0, stream>>>(
+                    ctx.aggs.aggs[a], d_part + static_cast<size_t>(a) * nblocks, nblocks,
+                    soa.ptrs[a], d_overflow);
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        } else {
+            // Batch >4 aggs in groups of 4 to avoid 1-by-1 full-table scans (preserves DS=1 parity).
+            for (uint32_t base = 0u; base < ctx.aggs.num_aggs; base += kBatchCap) {
+                const uint32_t cnt = std::min<uint32_t>(kBatchCap, ctx.aggs.num_aggs - base);
+                GaggAggSet sub_aggs{};
+                sub_aggs.num_aggs = cnt;
+                sub_aggs.global_filter = ctx.aggs.global_filter;
+                GaggInlineAggExprSet sub_inl{};
+                sub_inl.filter_prog = ctx.inline_exprs.filter_prog;
+                uint32_t sub_mask = 0u;
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    sub_aggs.aggs[j] = ctx.aggs.aggs[base + j];
+                    if ((ctx.inline_exprs.inline_agg_mask & (1u << (base + j))) != 0u) {
+                        sub_inl.agg_progs[j] = ctx.inline_exprs.agg_progs[base + j];
+                        sub_mask |= (1u << j);
+                    }
+                }
+                sub_inl.inline_agg_mask = sub_mask;
+                const bool b_has_agg = (sub_mask != 0u);
+                if (has_filt && b_has_agg) {
+                    A0FusedMultiAggBlockReduceKernel<true, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                        sub_aggs, sub_inl, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+                } else if (has_filt) {
+                    A0FusedMultiAggBlockReduceKernel<true, false><<<nblocks, kBlockThreads, 0, stream>>>(
+                        sub_aggs, sub_inl, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+                } else if (b_has_agg) {
+                    A0FusedMultiAggBlockReduceKernel<false, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                        sub_aggs, sub_inl, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+                } else {
+                    for (uint32_t j = 0u; j < cnt; ++j) {
+                        A0BlockReduceKernel<<<nblocks, kBlockThreads, 0, stream>>>(
+                            sub_aggs.aggs[j], sub_aggs.global_filter, ctx.d_active_rows, eff_rows,
+                            d_part + static_cast<size_t>(j) * nblocks, d_overflow);
+                    }
+                }
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    A0FinalReduceToSoaKernel<<<1u, kBlockThreads, 0, stream>>>(
+                        ctx.aggs.aggs[base + j], d_part + static_cast<size_t>(j) * nblocks,
+                        nblocks, soa.ptrs[base + j], d_overflow);
+                    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+            }
         }
     }
 

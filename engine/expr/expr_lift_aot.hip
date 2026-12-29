@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure native GPU GPU Expr Engine: E1 (algebraic/RLE/dict lift) and E2 (TileLang AOT templates).
-// Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe), ScratchArenaPool-backed.
+// Thin E1 (algebraic/RLE/dict lift) and E2 (TileLang AOT templates) orchestrators.
+// General bytecode programs forward to unified StageIR / E3 VM (zero duplicate device VM).
+// Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe), ScratchArenaPool-backed.
 
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/jit_codegen/stage_launch_gpu.hpp"
+#include "expr/jit_codegen/stage_runtime.hpp"
 #include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
-#include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/runtime_policy.hpp"
+#include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "tilelang/generated_kernels.hpp"
 
@@ -15,6 +19,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <vector>
 
 namespace tenzza::expr::lift_aot {
 namespace {
@@ -23,10 +29,8 @@ constexpr uint32_t kBlockThreads = 256u;
 constexpr uint32_t kReduceBlocks = 256u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr size_t kScratchAlign = 256u;
-constexpr uint64_t kMaxChunkRows = 1ULL << 30; // Divisible by 64 for aligned bitmask words.
+constexpr uint64_t kMaxChunkRows = 1ULL << 30;
 constexpr uint32_t kMaxEvalInputs = 16u;
-constexpr uint8_t kFlagConstNull = 1u;
-constexpr uint8_t kFlagCheckedOverflow = 2u;
 
 inline size_t AlignUp(size_t n, size_t align = kScratchAlign) { return (n + align - 1u) & ~(align - 1u); }
 
@@ -57,11 +61,13 @@ inline int32_t ValidateDevice(int32_t device_id) {
 }
 
 inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need) {
-    return (need <= tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes) ? tenzza::runtime::arena_pool::ExecLane::FAST
-                                                                : tenzza::runtime::arena_pool::ExecLane::HEAVY;
+    return (need <= tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes)
+               ? tenzza::runtime::arena_pool::ExecLane::FAST
+               : tenzza::runtime::arena_pool::ExecLane::HEAVY;
 }
 
 using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamScopedDeviceBuf;
 
 struct ScratchSession {
     DefaultStreamFence fence;
@@ -112,13 +118,6 @@ struct ScratchSession {
     template <typename T>
     bool H2D(T *d, const T *h, size_t n = 1u) {
         return !HipFail(hipMemcpyAsync(d, h, sizeof(T) * n, hipMemcpyHostToDevice, stream));
-    }
-
-    TenzzaExprProgramDesc *UploadProgram(const TenzzaExprProgramDesc *prog) {
-        auto *d_prog = prog ? Alloc<TenzzaExprProgramDesc>(1u) : nullptr;
-        if (!d_prog) return nullptr;
-        std::memcpy(lease.h_meta(), prog, sizeof(TenzzaExprProgramDesc));
-        return H2D(d_prog, reinterpret_cast<const TenzzaExprProgramDesc *>(lease.h_meta()), 1u) ? d_prog : nullptr;
     }
 
     bool Sync() { return !HipFail(hipStreamSynchronize(stream)); }
@@ -182,7 +181,8 @@ inline bool FoldSplit128(int64_t sum_hi, int64_t sum_lo, tenzza::runtime::semant
         u_hi << 32u,
         static_cast<int64_t>((u_hi >> 32u) | ((sum_hi < 0) ? (~0ULL << 32u) : 0ULL)),
     };
-    return tenzza::runtime::semantics::CheckedAddI128(hi_shifted, tenzza::runtime::semantics::MakeI128FromI64(sum_lo), out);
+    return tenzza::runtime::semantics::CheckedAddI128(
+        hi_shifted, tenzza::runtime::semantics::MakeI128FromI64(sum_lo), out);
 }
 
 inline int32_t FinishEmpty(TenzzaColumnView *dst_out, double *h_scalar_sum_out) {
@@ -191,8 +191,71 @@ inline int32_t FinishEmpty(TenzzaColumnView *dst_out, double *h_scalar_sum_out) 
     return TENZZA_EXPR_OK;
 }
 
+inline int32_t ValidateLiftProgram(const TenzzaExprProgramDesc *prog, uint32_t avail_inputs) {
+    if (!prog) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (prog->collation_is_non_binary != 0u) return TENZZA_EXPR_ERR_NON_BINARY_COLLATION;
+    if (prog->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) return TENZZA_EXPR_ERR_PROGRAM_TOO_LARGE;
+    if (prog->num_instructions == 0u || prog->num_inputs > avail_inputs || avail_inputs > kMaxEvalInputs) {
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
+    if ((prog->flags & (TENZZA_EXPR_FLAG_USES_INT128 | TENZZA_EXPR_FLAG_PRODUCES_VARCHAR)) != 0u ||
+        !IsScalarNumericOrBool(prog->output_dtype)) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+    return TENZZA_EXPR_OK;
+}
+
+// Evaluates a general scalar bytecode program via StageIR (when eligible) or canonical E3 VM
+// into a StreamScopedDeviceBuf (called strictly outside any ScratchSession ArenaPool lease).
+inline int32_t EvalProgramToScopedView(const TenzzaExprProgramDesc *prog,
+                                       const TenzzaColumnView *inputs, uint32_t num_inputs,
+                                       uint64_t eval_rows, int32_t device_id,
+                                       StreamScopedDeviceBuf &buf_out,
+                                       TenzzaColumnView &view_out) {
+    if (const int32_t vrc = ValidateLiftProgram(prog, num_inputs); vrc != TENZZA_EXPR_OK) return vrc;
+    const int32_t out_dt = static_cast<int32_t>(prog->output_dtype);
+    size_t raw_val_bytes = 0u;
+    if (eval_rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - 63u) ||
+        MulOverflow(static_cast<size_t>(eval_rows), DTypeByteWidth(out_dt), &raw_val_bytes)) {
+        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    }
+    const size_t val_bytes = AlignUp(std::max<size_t>(1u, raw_val_bytes));
+    const size_t valid_bytes = AlignUp(std::max<size_t>(1u, static_cast<size_t>((eval_rows + 63u) >> 6u)) * sizeof(uint64_t));
+    if (val_bytes > std::numeric_limits<size_t>::max() - valid_bytes ||
+        !buf_out.Alloc(val_bytes + valid_bytes, device_id)) {
+        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    }
+
+    view_out = TenzzaColumnView{};
+    view_out.d_data = buf_out.ptr;
+    view_out.d_valid_bits = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(buf_out.ptr) + val_bytes);
+    view_out.row_count = eval_rows;
+    view_out.dtype = out_dt;
+    view_out.storage_kind = TENZZA_STORAGE_FLAT;
+    if (eval_rows == 0ULL) return TENZZA_EXPR_OK;
+
+    TenzzaColumnView sliced[kMaxEvalInputs]{};
+    for (uint32_t i = 0u; i < num_inputs; ++i) {
+        sliced[i] = inputs[i];
+        if (sliced[i].storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && sliced[i].store_table_rows == 0ULL) {
+            sliced[i].store_table_rows = inputs[i].row_count;
+        }
+        sliced[i].row_count = eval_rows;
+    }
+
+    if (!tenzza::runtime::IsSpecializationsDisabledEffective(prog) &&
+        eval_rows >= tenzza::jit::StageMinRowsThreshold()) {
+        const int32_t jrc = tenzza::jit::TryRunStageExprProject(
+            prog, sliced, num_inputs, nullptr, nullptr, 0u, /*block_for_compile=*/false,
+            &view_out, device_id);
+        if (jrc == TENZZA_EXPR_JIT_HIT_EXECUTED) return TENZZA_EXPR_OK;
+        if (jrc < 0 && jrc != TENZZA_EXPR_JIT_COMPILE_FAILED) return jrc;
+    }
+    return tenzza_expr_eval_vm(prog, sliced, num_inputs, nullptr, 0u, &view_out, device_id);
+}
+
 // ---------------------------------------------------------------------------
-// Portable Wave32/Wave64-Safe Device Primitives & Compact Register Evaluator
+// Portable Wave32/Wave64-Safe Thin Lift & TileLang Adapter Kernels
 // ---------------------------------------------------------------------------
 
 struct DeviceColRef {
@@ -204,15 +267,8 @@ struct DeviceColRef {
     uint8_t valid_is_u8 = 0u;
 };
 
-struct DeviceInputSet {
-    uint32_t count = 0u;
-    DeviceColRef cols[kMaxEvalInputs];
-};
-
 __device__ inline bool ColRefValid(const DeviceColRef &col, uint64_t row) {
-    if (col.valid_is_u8 != 0u) {
-        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
-    }
+    if (col.valid_is_u8 != 0u) return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
     return tenzza::runtime::prim::BitmaskRowValid(col.valid_bits, row);
 }
 
@@ -248,12 +304,7 @@ __device__ inline void BlockReduceAddF64(double *s_sum, double val, double *d_ou
     if (tid == 0u && s_sum[0] != 0.0) AtomicAdd(d_out, s_sum[0]);
 }
 
-__device__ inline bool IsFloatDType(uint8_t dt) { return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64; }
-__device__ inline bool IsUnsignedDType(uint8_t dt) {
-    return dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64;
-}
-
-__device__ inline uint64_t LoadRawToReg(const void *data, int32_t dt, uint64_t row) {
+__device__ inline uint64_t LoadRawScalar64(const void *data, int32_t dt, uint64_t row) {
     switch (dt) {
     case TENZZA_DTYPE_I8:   return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(data)[row]));
     case TENZZA_DTYPE_I16:  return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int16_t *>(data)[row]));
@@ -266,26 +317,12 @@ __device__ inline uint64_t LoadRawToReg(const void *data, int32_t dt, uint64_t r
     case TENZZA_DTYPE_F32:  return static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(static_cast<const float *>(data)[row]));
     case TENZZA_DTYPE_F64:  return tenzza::runtime::semantics::DoubleToBits(static_cast<const double *>(data)[row]);
     case TENZZA_DTYPE_BOOL: return static_cast<const uint8_t *>(data)[row] != 0u ? 1ULL : 0ULL;
-    default:            return 0ULL;
+    default:                return 0ULL;
     }
 }
 
-__device__ inline double RegToDouble(uint64_t reg, uint8_t dt) {
-    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::BitsToDouble(reg);
-    if (dt == TENZZA_DTYPE_F32) return static_cast<double>(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(reg)));
-    if (IsUnsignedDType(dt)) return static_cast<double>(reg);
-    if (dt == TENZZA_DTYPE_BOOL) return reg != 0ULL ? 1.0 : 0.0;
-    return static_cast<double>(static_cast<int64_t>(reg));
-}
-
-__device__ inline int64_t RegToI64(uint64_t reg, uint8_t dt) {
-    if (dt == TENZZA_DTYPE_F64) return static_cast<int64_t>(tenzza::runtime::semantics::BitsToDouble(reg));
-    if (dt == TENZZA_DTYPE_F32) return static_cast<int64_t>(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(reg)));
-    return (dt == TENZZA_DTYPE_BOOL) ? (reg != 0ULL ? 1LL : 0LL) : static_cast<int64_t>(reg);
-}
-
 __device__ inline uint64_t LoadColRefToReg(const DeviceColRef &col, uint64_t row) {
-    if (col.fixed_width == 0u) return LoadRawToReg(col.data, col.dtype, row);
+    if (col.fixed_width == 0u) return LoadRawScalar64(col.data, col.dtype, row);
     if (col.dtype == TENZZA_DTYPE_F32) {
         return static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(static_cast<const float *>(col.data)[row]));
     }
@@ -298,31 +335,25 @@ __device__ inline uint64_t LoadColRefToReg(const DeviceColRef &col, uint64_t row
     else if (col.fixed_width == 4u) sv = static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
     else sv = static_cast<const int64_t *>(col.data)[row];
     if (col.dtype == TENZZA_DTYPE_BOOL) return (sv != 0LL) ? 1ULL : 0ULL;
-    if (IsUnsignedDType(static_cast<uint8_t>(col.dtype))) {
+    if (tenzza::expr::IsUnsignedIntDType(static_cast<uint8_t>(col.dtype))) {
         return static_cast<uint64_t>(sv) & tenzza::expr::UnsignedMaxFor(static_cast<uint8_t>(col.dtype));
     }
     return static_cast<uint64_t>(sv);
 }
 
 __device__ inline double LoadColRefAsDouble(const DeviceColRef &col, uint64_t row) {
-    return RegToDouble(LoadColRefToReg(col, row), static_cast<uint8_t>(col.dtype));
+    return tenzza::expr::Scalar64ToDouble(static_cast<uint8_t>(col.dtype), LoadColRefToReg(col, row));
 }
 
 __device__ inline double LoadNumericAsDouble(const void *data, int32_t dt, uint64_t row) {
-    return RegToDouble(LoadRawToReg(data, dt, row), static_cast<uint8_t>(dt));
+    return tenzza::expr::Scalar64ToDouble(static_cast<uint8_t>(dt), LoadRawScalar64(data, dt, row));
 }
 
-__device__ inline uint64_t DoubleToReg(double v, uint8_t dt) {
-    return (dt == TENZZA_DTYPE_F32) ? static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(static_cast<float>(v)))
-                                : tenzza::runtime::semantics::DoubleToBits(v);
-}
-
-__device__ inline void StoreRegToDst(void *data, int32_t dst_dt, uint64_t row, uint64_t reg,
-                                     uint8_t reg_dt, bool valid) {
+__device__ inline void StoreDoubleToDst(void *data, int32_t dst_dt, uint64_t row, double dv, bool valid) {
     if (!data) return;
-    const int64_t iv = valid ? RegToI64(reg, reg_dt) : 0LL;
-    const double dv = valid ? RegToDouble(reg, reg_dt) : 0.0;
-    const uint64_t uv = valid ? (IsFloatDType(reg_dt) ? static_cast<uint64_t>(dv) : reg) : 0ULL;
+    const double v = valid ? dv : 0.0;
+    const int64_t iv = valid ? static_cast<int64_t>(dv) : 0LL;
+    const uint64_t uv = valid ? static_cast<uint64_t>(dv) : 0ULL;
     switch (dst_dt) {
     case TENZZA_DTYPE_I8:   static_cast<int8_t *>(data)[row] = static_cast<int8_t>(iv); break;
     case TENZZA_DTYPE_I16:  static_cast<int16_t *>(data)[row] = static_cast<int16_t>(iv); break;
@@ -332,252 +363,12 @@ __device__ inline void StoreRegToDst(void *data, int32_t dst_dt, uint64_t row, u
     case TENZZA_DTYPE_U16:  static_cast<uint16_t *>(data)[row] = static_cast<uint16_t>(uv); break;
     case TENZZA_DTYPE_U32:  static_cast<uint32_t *>(data)[row] = static_cast<uint32_t>(uv); break;
     case TENZZA_DTYPE_U64:  static_cast<uint64_t *>(data)[row] = uv; break;
-    case TENZZA_DTYPE_F32:  static_cast<float *>(data)[row] = static_cast<float>(dv); break;
-    case TENZZA_DTYPE_F64:  static_cast<double *>(data)[row] = dv; break;
-    case TENZZA_DTYPE_BOOL: static_cast<uint8_t *>(data)[row] = (iv != 0LL) ? 1u : 0u; break;
+    case TENZZA_DTYPE_F32:  static_cast<float *>(data)[row] = static_cast<float>(v); break;
+    case TENZZA_DTYPE_F64:  static_cast<double *>(data)[row] = v; break;
+    case TENZZA_DTYPE_BOOL: static_cast<uint8_t *>(data)[row] = (valid && dv != 0.0) ? 1u : 0u; break;
     default: break;
     }
 }
-
-__device__ inline bool EvalBinaryCmp(uint8_t op, uint64_t ra, uint8_t ta, uint64_t rb, uint8_t tb) {
-    if (IsFloatDType(ta) || IsFloatDType(tb)) {
-        const double a = RegToDouble(ra, ta), b = RegToDouble(rb, tb);
-        switch (op) {
-        case TENZZA_EOP_EQUAL:                 return tenzza::runtime::semantics::DoubleEqDuckDB(a, b);
-        case TENZZA_EOP_NOT_EQUAL:             return !tenzza::runtime::semantics::DoubleEqDuckDB(a, b);
-        case TENZZA_EOP_LESS_THAN:             return tenzza::runtime::semantics::DoubleLtDuckDB(a, b);
-        case TENZZA_EOP_LESS_THAN_OR_EQUAL:    return !tenzza::runtime::semantics::DoubleLtDuckDB(b, a);
-        case TENZZA_EOP_GREATER_THAN:          return tenzza::runtime::semantics::DoubleLtDuckDB(b, a);
-        case TENZZA_EOP_GREATER_THAN_OR_EQUAL: return !tenzza::runtime::semantics::DoubleLtDuckDB(a, b);
-        default: return false;
-        }
-    }
-    const int64_t a = RegToI64(ra, ta), b = RegToI64(rb, tb);
-    switch (op) {
-    case TENZZA_EOP_EQUAL:                 return a == b;
-    case TENZZA_EOP_NOT_EQUAL:             return a != b;
-    case TENZZA_EOP_LESS_THAN:             return a < b;
-    case TENZZA_EOP_LESS_THAN_OR_EQUAL:    return a <= b;
-    case TENZZA_EOP_GREATER_THAN:          return a > b;
-    case TENZZA_EOP_GREATER_THAN_OR_EQUAL: return a >= b;
-    default: return false;
-    }
-}
-
-__device__ inline bool EvalIntBinaryOp(uint8_t op, int64_t a, int64_t b, bool chk, uint8_t dec_w,
-                                       int64_t &r, bool &is_null) {
-    is_null = false;
-    bool ok = true;
-    const uint64_t ua = static_cast<uint64_t>(a), ub = static_cast<uint64_t>(b);
-    switch (op) {
-    case TENZZA_EOP_ADD:              ok = chk ? tenzza::runtime::semantics::CheckedAddI64(a, b, r) : ((r = static_cast<int64_t>(ua + ub)), true); break;
-    case TENZZA_EOP_SUBTRACT:         ok = chk ? tenzza::runtime::semantics::CheckedSubI64(a, b, r) : ((r = static_cast<int64_t>(ua - ub)), true); break;
-    case TENZZA_EOP_MULTIPLY:         ok = chk ? tenzza::runtime::semantics::CheckedMulI64(a, b, r) : ((r = static_cast<int64_t>(ua * ub)), true); break;
-    case TENZZA_EOP_DIVIDE:
-    case TENZZA_EOP_INT_DIV:          return tenzza::runtime::semantics::IntDivI64DuckDB(a, b, r, is_null);
-    case TENZZA_EOP_MOD:              return tenzza::runtime::semantics::IntModI64DuckDB(a, b, r, is_null);
-    case TENZZA_EOP_DECIMAL_ADD:      ok = tenzza::runtime::semantics::CheckedAddI64(a, b, r); break;
-    case TENZZA_EOP_DECIMAL_SUBTRACT: ok = tenzza::runtime::semantics::CheckedSubI64(a, b, r); break;
-    case TENZZA_EOP_DECIMAL_MULTIPLY: ok = tenzza::runtime::semantics::CheckedMulI64(a, b, r); break;
-    default:                        return false;
-    }
-    if (ok && dec_w > 0u && op >= TENZZA_EOP_DECIMAL_ADD && op <= TENZZA_EOP_DECIMAL_MULTIPLY) {
-        ok = tenzza::runtime::semantics::Decimal128FitsWidth(tenzza::runtime::semantics::MakeI128FromI64(r), dec_w);
-    }
-    return ok;
-}
-
-__device__ inline void EvalCompactProgramRow(const TenzzaExprProgramDesc &prog,
-                                             const DeviceInputSet &in_set, uint64_t row,
-                                             uint64_t &out_val, uint8_t &out_dtype,
-                                             bool &out_valid, uint32_t *d_overflow) {
-    uint64_t regs[TENZZA_EXPR_MAX_REGISTERS];
-    uint8_t rtype[TENZZA_EXPR_MAX_REGISTERS];
-    uint16_t vmask = 0u;
-    for (uint32_t i = 0u; i < TENZZA_EXPR_MAX_REGISTERS; ++i) {
-        regs[i] = 0ULL; rtype[i] = static_cast<uint8_t>(TENZZA_DTYPE_I64);
-    }
-    auto get_v = [&](uint8_t r) -> bool { return ((vmask >> r) & 1u) != 0u; };
-    auto set_r = [&](uint8_t r, uint64_t v, uint8_t dt, bool ok) {
-        regs[r] = ok ? v : 0ULL; rtype[r] = dt;
-        vmask = ok ? static_cast<uint16_t>(vmask | (1u << r))
-                   : static_cast<uint16_t>(vmask & ~(1u << r));
-    };
-
-    for (uint32_t pc = 0u; pc < prog.num_instructions; ++pc) {
-        const TenzzaExprInstr &ins = prog.instructions[pc];
-        const uint8_t op = ins.opcode, d = ins.dst_reg, s0 = ins.src0_reg, s1 = ins.src1_reg, s2 = ins.src2_reg;
-        const uint8_t rt = ins.result_type;
-        const bool chk = (ins.flags & kFlagCheckedOverflow) != 0u;
-        if (op == TENZZA_EOP_COLUMN) {
-            const DeviceColRef &col = in_set.cols[s0];
-            const bool ok = ColRefValid(col, row);
-            set_r(d, ok ? LoadColRefToReg(col, row) : 0ULL, static_cast<uint8_t>(col.dtype), ok);
-        } else if (op == TENZZA_EOP_CONSTANT) {
-            if (ins.flags & kFlagConstNull) set_r(d, 0ULL, rt, false);
-            else if (rt == TENZZA_DTYPE_F32) {
-                const uint64_t raw = static_cast<uint64_t>(ins.imm_i64);
-                const uint32_t fbits =
-                    ((raw >> 32u) == 0ULL)
-                        ? static_cast<uint32_t>(raw)
-                        : tenzza::runtime::semantics::FloatToBits(
-                              static_cast<float>(tenzza::runtime::semantics::BitsToDouble(raw)));
-                set_r(d, static_cast<uint64_t>(fbits), rt, true);
-            } else set_r(d, static_cast<uint64_t>(ins.imm_i64), rt, true);
-        } else if (op == TENZZA_EOP_REFERENCE) {
-            set_r(d, regs[s0], rtype[s0], get_v(s0));
-        } else if ((op >= TENZZA_EOP_ADD && op <= TENZZA_EOP_DIVIDE) || op == TENZZA_EOP_INT_DIV || op == TENZZA_EOP_MOD ||
-                   (op >= TENZZA_EOP_DECIMAL_ADD && op <= TENZZA_EOP_DECIMAL_MULTIPLY)) {
-            if (!get_v(s0) || !get_v(s1)) { set_r(d, 0ULL, rt, false); }
-            else if (op <= TENZZA_EOP_DIVIDE && (IsFloatDType(rt) || IsFloatDType(rtype[s0]) || IsFloatDType(rtype[s1]))) {
-                const double a = RegToDouble(regs[s0], rtype[s0]), b = RegToDouble(regs[s1], rtype[s1]);
-                const double r = (op == TENZZA_EOP_ADD) ? (a + b) : (op == TENZZA_EOP_SUBTRACT) ? (a - b)
-                               : (op == TENZZA_EOP_MULTIPLY) ? (a * b) : tenzza::runtime::semantics::FloatDivDuckDB(a, b);
-                set_r(d, DoubleToReg(r, rt), rt, true);
-            } else {
-                int64_t r = 0; bool is_null = false;
-                if (!EvalIntBinaryOp(op, RegToI64(regs[s0], rtype[s0]), RegToI64(regs[s1], rtype[s1]), chk, ins.aux_u8, r, is_null)) {
-                    if (d_overflow) AtomicOr(d_overflow, 1u);
-                    set_r(d, 0ULL, rt, false);
-                } else {
-                    set_r(d, static_cast<uint64_t>(r), rt, !is_null);
-                }
-            }
-        } else if (op == TENZZA_EOP_NEG || op == TENZZA_EOP_ABS) {
-            if (!get_v(s0)) set_r(d, 0ULL, rt, false);
-            else if (IsFloatDType(rt) || IsFloatDType(rtype[s0])) {
-                if (rt == TENZZA_DTYPE_F32 && rtype[s0] == TENZZA_DTYPE_F32) {
-                    const uint32_t fb = static_cast<uint32_t>(regs[s0]);
-                    const uint32_t res_fb =
-                        (op == TENZZA_EOP_NEG)
-                            ? tenzza::runtime::semantics::FloatToBits(
-                                  -tenzza::runtime::semantics::BitsToFloat(fb))
-                            : (fb & 0x7FFFFFFFu);
-                    set_r(d, static_cast<uint64_t>(res_fb), rt, true);
-                } else {
-                    const double a = RegToDouble(regs[s0], rtype[s0]);
-                    set_r(d, DoubleToReg((op == TENZZA_EOP_NEG) ? -a : fabs(a), rt), rt, true);
-                }
-            } else {
-                const int64_t a = RegToI64(regs[s0], rtype[s0]);
-                int64_t r = a; bool ok_a = true;
-                if (op == TENZZA_EOP_NEG || a < 0) {
-                    ok_a = chk ? tenzza::runtime::semantics::CheckedNegI64(a, r) : ((r = static_cast<int64_t>(0ULL - static_cast<uint64_t>(a))), true);
-                }
-                if (!ok_a) { if (d_overflow) AtomicOr(d_overflow, 1u); set_r(d, 0ULL, rt, false); }
-                else set_r(d, static_cast<uint64_t>(r), rt, true);
-            }
-        } else if (op >= TENZZA_EOP_EQUAL && op <= TENZZA_EOP_GREATER_THAN_OR_EQUAL) {
-            const bool v = get_v(s0) && get_v(s1);
-            set_r(d, (v && EvalBinaryCmp(op, regs[s0], rtype[s0], regs[s1], rtype[s1])) ? 1ULL : 0ULL,
-                  static_cast<uint8_t>(TENZZA_DTYPE_BOOL), v);
-        } else if (op == TENZZA_EOP_AND || op == TENZZA_EOP_OR) {
-            bool ob = false, ov = false;
-            if (op == TENZZA_EOP_AND) tenzza::runtime::semantics::SqlAnd(regs[s0] != 0ULL, get_v(s0), regs[s1] != 0ULL, get_v(s1), ob, ov);
-            else tenzza::runtime::semantics::SqlOr(regs[s0] != 0ULL, get_v(s0), regs[s1] != 0ULL, get_v(s1), ob, ov);
-            set_r(d, ob ? 1ULL : 0ULL, static_cast<uint8_t>(TENZZA_DTYPE_BOOL), ov);
-        } else if (op == TENZZA_EOP_NOT) {
-            set_r(d, (get_v(s0) && regs[s0] == 0ULL) ? 1ULL : 0ULL, static_cast<uint8_t>(TENZZA_DTYPE_BOOL), get_v(s0));
-        } else if (op == TENZZA_EOP_IS_NULL || op == TENZZA_EOP_IS_NOT_NULL) {
-            set_r(d, (op == TENZZA_EOP_IS_NULL) ? (get_v(s0) ? 0ULL : 1ULL) : (get_v(s0) ? 1ULL : 0ULL),
-                  static_cast<uint8_t>(TENZZA_DTYPE_BOOL), true);
-        } else if (op == TENZZA_EOP_COALESCE) {
-            if (get_v(s0)) set_r(d, regs[s0], rt, true); else set_r(d, regs[s1], rt, get_v(s1));
-        } else if (op == TENZZA_EOP_NULLIF) {
-            if (!get_v(s0)) set_r(d, 0ULL, rt, false);
-            else if (!get_v(s1)) set_r(d, regs[s0], rt, true);
-            else {
-                const bool eq = EvalBinaryCmp(TENZZA_EOP_EQUAL, regs[s0], rtype[s0], regs[s1], rtype[s1]);
-                set_r(d, eq ? 0ULL : regs[s0], rt, !eq);
-            }
-        } else if (op == TENZZA_EOP_CASE_WHEN) {
-            if (get_v(s0) && regs[s0] != 0ULL) set_r(d, regs[s1], rt, get_v(s1)); else set_r(d, regs[s2], rt, get_v(s2));
-        } else if (op == TENZZA_EOP_CAST) {
-            if (!get_v(s0)) set_r(d, 0ULL, rt, false);
-            else if (IsFloatDType(rt)) set_r(d, DoubleToReg(RegToDouble(regs[s0], rtype[s0]), rt), rt, true);
-            else if (rt == TENZZA_DTYPE_BOOL) set_r(d, (IsFloatDType(rtype[s0]) ? RegToDouble(regs[s0], rtype[s0]) != 0.0 : regs[s0] != 0ULL) ? 1ULL : 0ULL, rt, true);
-            else if (IsUnsignedDType(rt)) set_r(d, IsFloatDType(rtype[s0]) ? static_cast<uint64_t>(RegToDouble(regs[s0], rtype[s0])) : regs[s0], rt, true);
-            else set_r(d, static_cast<uint64_t>(RegToI64(regs[s0], rtype[s0])), rt, true);
-        } else if (tenzza::expr::IsTemporalOpcode(op)) {
-            const uint8_t eff_rt =
-                (op == TENZZA_EOP_EXTRACT_EPOCH)
-                    ? ((rt == TENZZA_DTYPE_F32) ? static_cast<uint8_t>(TENZZA_DTYPE_F32)
-                                            : static_cast<uint8_t>(TENZZA_DTYPE_F64))
-                    : ((rt == TENZZA_DTYPE_I32) ? static_cast<uint8_t>(TENZZA_DTYPE_I32)
-                                            : static_cast<uint8_t>(TENZZA_DTYPE_I64));
-            if (!get_v(s0)) {
-                set_r(d, 0ULL, eff_rt, false);
-            } else {
-                uint64_t res = 0ULL;
-                bool tv = true;
-                tenzza::expr::EvalTemporal64(op, rtype[s0], eff_rt, regs[s0], res, &tv);
-                set_r(d, res, eff_rt, tv);
-            }
-        } else {
-            set_r(d, 0ULL, rt, false);
-        }
-    }
-    out_val = regs[prog.output_reg];
-    out_dtype = rtype[prog.output_reg];
-    out_valid = get_v(prog.output_reg);
-}
-
-__device__ inline void EvalAffineOrProg(const TenzzaExprProgramDesc *d_prog, const DeviceInputSet &in_set,
-                                        uint64_t row, double a, double b, double c,
-                                        uint64_t &out_reg, uint8_t &out_dt, bool &out_ok,
-                                        uint32_t *d_overflow) {
-    if (d_prog) { EvalCompactProgramRow(*d_prog, in_set, row, out_reg, out_dt, out_ok, d_overflow); return; }
-    out_dt = static_cast<uint8_t>(TENZZA_DTYPE_F64);
-    out_ok = ColRefValid(in_set.cols[0], row) &&
-             (in_set.count < 2u || ColRefValid(in_set.cols[1], row));
-    if (!out_ok) { out_reg = 0ULL; return; }
-    const double x = LoadColRefAsDouble(in_set.cols[0], row);
-    const double y = (in_set.count >= 2u) ? LoadColRefAsDouble(in_set.cols[1], row) : 0.0;
-    out_reg = tenzza::runtime::semantics::DoubleToBits(a * x + b * y + c);
-}
-
-inline int32_t ValidateCompactProgram(const TenzzaExprProgramDesc *prog, uint32_t avail_inputs) {
-    if (!prog) return TENZZA_EXPR_ERR_INVALID_ARG;
-    if (prog->collation_is_non_binary != 0u) return TENZZA_EXPR_ERR_NON_BINARY_COLLATION;
-    if (prog->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) return TENZZA_EXPR_ERR_PROGRAM_TOO_LARGE;
-    if (prog->num_instructions == 0u || prog->output_reg >= TENZZA_EXPR_MAX_REGISTERS) return TENZZA_EXPR_ERR_INVALID_ARG;
-    if ((prog->flags & 3u) != 0u || !IsScalarNumericOrBool(prog->output_dtype)) return TENZZA_EXPR_ERR_UNSUPPORTED;
-    if (prog->num_inputs > avail_inputs || avail_inputs > kMaxEvalInputs) return TENZZA_EXPR_ERR_INVALID_ARG;
-    for (uint32_t i = 0u; i < prog->num_instructions; ++i) {
-        const TenzzaExprInstr &ins = prog->instructions[i];
-        const uint8_t op = ins.opcode;
-        if (ins.dst_reg >= TENZZA_EXPR_MAX_REGISTERS) return TENZZA_EXPR_ERR_UNSUPPORTED;
-        if (op == TENZZA_EOP_COLUMN) {
-            if (ins.src0_reg >= avail_inputs) return TENZZA_EXPR_ERR_INVALID_ARG;
-        } else if (op == TENZZA_EOP_CONSTANT) {
-            if (!IsScalarNumericOrBool(ins.result_type)) return TENZZA_EXPR_ERR_UNSUPPORTED;
-        } else if (op == TENZZA_EOP_CASE_WHEN) {
-            if (ins.src0_reg >= TENZZA_EXPR_MAX_REGISTERS || ins.src1_reg >= TENZZA_EXPR_MAX_REGISTERS ||
-                ins.src2_reg >= TENZZA_EXPR_MAX_REGISTERS) return TENZZA_EXPR_ERR_INVALID_ARG;
-        } else if (op == TENZZA_EOP_NOT || op == TENZZA_EOP_CAST || op == TENZZA_EOP_REFERENCE ||
-                   (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) ||
-                   (op >= TENZZA_EOP_IS_NULL && op <= TENZZA_EOP_ABS) ||
-                   (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE)) {
-            if (ins.src0_reg >= TENZZA_EXPR_MAX_REGISTERS) return TENZZA_EXPR_ERR_INVALID_ARG;
-        } else if ((op >= TENZZA_EOP_ADD && op <= TENZZA_EOP_OR) ||
-                   (op >= TENZZA_EOP_DECIMAL_ADD && op <= TENZZA_EOP_DECIMAL_MULTIPLY) ||
-                   (op >= TENZZA_EOP_COALESCE && op <= TENZZA_EOP_MOD)) {
-            if ((op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT) && ins.aux_u8 != 0u) {
-                return TENZZA_EXPR_ERR_UNSUPPORTED;
-            }
-            if (ins.src0_reg >= TENZZA_EXPR_MAX_REGISTERS || ins.src1_reg >= TENZZA_EXPR_MAX_REGISTERS) {
-                return TENZZA_EXPR_ERR_INVALID_ARG;
-            }
-        } else {
-            return TENZZA_EXPR_ERR_UNSUPPORTED;
-        }
-    }
-    return TENZZA_EXPR_OK;
-}
-
-// ---------------------------------------------------------------------------
-// E1 & E2 GPU Kernels (100% Wave32/Wave64 Safe)
-// ---------------------------------------------------------------------------
 
 __global__ void LinearSumKernel(DeviceColRef col0, DeviceColRef col1, uint32_t num_cols,
                                 uint64_t row_count, double *d_sum_xy, uint64_t *d_valid_cnt) {
@@ -607,10 +398,10 @@ __global__ void LinearSumKernel(DeviceColRef col0, DeviceColRef col1, uint32_t n
     }
 }
 
-__global__ void RleEvalKernel(const TenzzaExprProgramDesc *d_prog, DeviceInputSet in_set,
-                              const uint32_t *d_run_lengths, uint64_t num_runs, double a, double b,
-                              double c, void *dst_data, uint64_t *dst_valid, int32_t dst_dt,
-                              double *d_sum_out, uint32_t *d_ovf, uint32_t *d_any_null) {
+__global__ void RleWeightReduceKernel(const void *eval_vals, const uint64_t *eval_valid,
+                                      int32_t eval_dt, const uint32_t *d_run_lengths,
+                                      uint64_t num_runs, void *dst_data, uint64_t *dst_valid,
+                                      int32_t dst_dt, double *d_sum_out, uint32_t *d_any_null) {
     __shared__ double s_sum[kBlockThreads];
     __shared__ uint8_t s_valid[kBlockThreads];
     double local_sum = 0.0;
@@ -619,33 +410,65 @@ __global__ void RleEvalKernel(const TenzzaExprProgramDesc *d_prog, DeviceInputSe
         const uint64_t r = br + threadIdx.x;
         uint8_t is_valid = 0u;
         if (r < num_runs) {
-            uint64_t reg = 0ULL; uint8_t dt = static_cast<uint8_t>(TENZZA_DTYPE_F64); bool ok = true;
-            EvalAffineOrProg(d_prog, in_set, r, a, b, c, reg, dt, ok, d_ovf);
-            const double weighted = ok ? (RegToDouble(reg, dt) * static_cast<double>(d_run_lengths[r])) : 0.0;
+            const bool ok = tenzza::runtime::prim::BitmaskRowValid(eval_valid, r);
+            const double weighted = ok ? (LoadNumericAsDouble(eval_vals, eval_dt, r) * static_cast<double>(d_run_lengths[r])) : 0.0;
             if (ok) { local_sum += weighted; is_valid = 1u; }
             else if (d_any_null) AtomicOr(d_any_null, 1u);
-            if (dst_data) StoreRegToDst(dst_data, dst_dt, r, tenzza::runtime::semantics::DoubleToBits(weighted),
-                                        static_cast<uint8_t>(TENZZA_DTYPE_F64), ok);
+            if (dst_data) StoreDoubleToDst(dst_data, dst_dt, r, weighted, ok);
         }
         PackBlockValidBits(s_valid, is_valid, br, num_runs, dst_valid);
     }
     BlockReduceAddF64(s_sum, local_sum, d_sum_out);
 }
 
-__global__ void DictDomainEvalKernel(const TenzzaExprProgramDesc *d_prog, DeviceInputSet dict_in,
-                                     uint64_t num_unique, double a, double b, double c,
-                                     void *d_dict_out, uint64_t *d_dict_valid, int32_t out_dt,
-                                     uint32_t *d_ovf) {
+__global__ void RleAffineKernel(DeviceColRef col0, DeviceColRef col1, uint32_t num_cols,
+                                const uint32_t *d_run_lengths, uint64_t num_runs,
+                                double a, double b, double c, void *dst_data, uint64_t *dst_valid,
+                                int32_t dst_dt, double *d_sum_out, uint32_t *d_any_null) {
+    __shared__ double s_sum[kBlockThreads];
+    __shared__ uint8_t s_valid[kBlockThreads];
+    double local_sum = 0.0;
+    const uint64_t grid_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < num_runs; br += grid_stride) {
+        const uint64_t r = br + threadIdx.x;
+        uint8_t is_valid = 0u;
+        if (r < num_runs) {
+            const bool ok = ColRefValid(col0, r) && (num_cols < 2u || ColRefValid(col1, r));
+            double weighted = 0.0;
+            if (ok) {
+                const double x = LoadColRefAsDouble(col0, r);
+                const double y = (num_cols >= 2u) ? LoadColRefAsDouble(col1, r) : 0.0;
+                weighted = (a * x + b * y + c) * static_cast<double>(d_run_lengths[r]);
+                local_sum += weighted;
+                is_valid = 1u;
+            } else if (d_any_null) {
+                AtomicOr(d_any_null, 1u);
+            }
+            if (dst_data) StoreDoubleToDst(dst_data, dst_dt, r, weighted, ok);
+        }
+        PackBlockValidBits(s_valid, is_valid, br, num_runs, dst_valid);
+    }
+    BlockReduceAddF64(s_sum, local_sum, d_sum_out);
+}
+
+__global__ void DictAffineDomainKernel(DeviceColRef col0, DeviceColRef col1, uint32_t num_cols,
+                                       uint64_t num_unique, double a, double b, double c,
+                                       void *d_dict_out, uint64_t *d_dict_valid, int32_t out_dt) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint64_t grid_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < num_unique; br += grid_stride) {
         const uint64_t u = br + threadIdx.x;
         uint8_t is_valid = 0u;
         if (u < num_unique) {
-            uint64_t reg = 0ULL; uint8_t dt = static_cast<uint8_t>(out_dt); bool ok = true;
-            EvalAffineOrProg(d_prog, dict_in, u, a, b, c, reg, dt, ok, d_ovf);
-            is_valid = ok ? 1u : 0u;
-            StoreRegToDst(d_dict_out, out_dt, u, reg, dt, ok);
+            const bool ok = ColRefValid(col0, u) && (num_cols < 2u || ColRefValid(col1, u));
+            double val = 0.0;
+            if (ok) {
+                const double x = LoadColRefAsDouble(col0, u);
+                const double y = (num_cols >= 2u) ? LoadColRefAsDouble(col1, u) : 0.0;
+                val = a * x + b * y + c;
+                is_valid = 1u;
+            }
+            StoreDoubleToDst(d_dict_out, out_dt, u, val, ok);
         }
         PackBlockValidBits(s_valid, is_valid, br, num_unique, d_dict_valid);
     }
@@ -685,12 +508,12 @@ __global__ void DictMapScatterKernel(const void *d_dict_vals, const uint64_t *d_
             }
             if (ok) {
                 is_valid = 1u;
-                const uint64_t reg = LoadRawToReg(d_dict_vals, out_dt, code);
-                if (dst_data) StoreRegToDst(dst_data, out_dt, r, reg, static_cast<uint8_t>(out_dt), true);
-                if (d_sum_out) local_sum += RegToDouble(reg, static_cast<uint8_t>(out_dt));
+                const uint64_t reg = LoadRawScalar64(d_dict_vals, out_dt, code);
+                if (dst_data) tenzza::expr::StoreScalar64ToCol(dst_data, static_cast<uint8_t>(out_dt), r, reg);
+                if (d_sum_out) local_sum += tenzza::expr::Scalar64ToDouble(static_cast<uint8_t>(out_dt), reg);
             } else {
                 if (d_any_null) AtomicOr(d_any_null, 1u);
-                if (dst_data) StoreRegToDst(dst_data, out_dt, r, 0ULL, static_cast<uint8_t>(out_dt), false);
+                if (dst_data) tenzza::expr::StoreScalar64ToCol(dst_data, static_cast<uint8_t>(out_dt), r, 0ULL);
             }
         }
         PackBlockValidBits(s_valid, is_valid, br, row_count, dst_valid);
@@ -799,18 +622,6 @@ inline int32_t ResolveLiftColRef(const TenzzaColumnView &v, uint64_t row_count, 
     return TENZZA_EXPR_OK;
 }
 
-inline int32_t ResolveInputSet(const TenzzaColumnView *inputs, uint32_t count, uint64_t row_count,
-                               int32_t device_id, std::vector<std::shared_ptr<void>> &pins,
-                               DeviceInputSet &out) {
-    out = DeviceInputSet{};
-    out.count = count;
-    for (uint32_t i = 0u; i < count; ++i) {
-        const int32_t rc = ResolveLiftColRef(inputs[i], row_count, device_id, pins, out.cols[i]);
-        if (rc != TENZZA_EXPR_OK) return rc;
-    }
-    return TENZZA_EXPR_OK;
-}
-
 int32_t EvalLiftLinearSum(const TenzzaExprLiftSpec *spec, const TenzzaColumnView *inputs,
                           uint32_t num_inputs, TenzzaColumnView *dst_out, double *h_scalar_sum_out,
                           int32_t device_id) {
@@ -845,7 +656,9 @@ int32_t EvalLiftLinearSum(const TenzzaExprLiftSpec *spec, const TenzzaColumnView
     *h_scalar_sum_out = spec->coeff_a * h_sum_xy[0] + (num_inputs == 2u ? spec->coeff_b * h_sum_xy[1] : 0.0) +
                         spec->coeff_c * static_cast<double>(*h_cnt);
     if (dst_out && dst_out->d_data && dst_out->dtype == TENZZA_DTYPE_F64 && dst_out->row_count == 1u) {
-        if (!sess.H2D(static_cast<double *>(dst_out->d_data), h_scalar_sum_out) || !sess.Sync()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        if (!sess.H2D(static_cast<double *>(dst_out->d_data), h_scalar_sum_out) || !sess.Sync()) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
     }
     return TENZZA_EXPR_OK;
 }
@@ -855,10 +668,14 @@ int32_t EvalLiftRle(const TenzzaExprProgramDesc *prog, const TenzzaExprLiftSpec 
                     TenzzaColumnView *dst_out, double *h_scalar_sum_out, int32_t device_id) {
     // STRICTLY !seg_has_null-gated: fail closed on nullable RLE segments!
     if (spec->seg_has_null != 0u) return TENZZA_EXPR_ERR_UNSUPPORTED;
-    if ((!h_scalar_sum_out && !dst_out) || !inputs || num_inputs == 0u || num_inputs > kMaxEvalInputs) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if ((!h_scalar_sum_out && !dst_out) || !inputs || num_inputs == 0u || num_inputs > kMaxEvalInputs) {
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
     if (prog) {
-        if (const int32_t prc = ValidateCompactProgram(prog, num_inputs); prc != TENZZA_EXPR_OK) return prc;
-    } else if (num_inputs > 2u) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (const int32_t prc = ValidateLiftProgram(prog, num_inputs); prc != TENZZA_EXPR_OK) return prc;
+    } else if (num_inputs > 2u) {
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
     const uint64_t num_runs = spec->num_runs;
     for (uint32_t i = 0u; i < num_inputs; ++i) {
         if (const int32_t rc = ValidateScalarInputView(&inputs[i]); rc != TENZZA_EXPR_OK) return rc;
@@ -871,42 +688,60 @@ int32_t EvalLiftRle(const TenzzaExprProgramDesc *prog, const TenzzaExprLiftSpec 
     if (num_runs == 0u) return FinishEmpty(dst_out, h_scalar_sum_out);
     if (!spec->d_rle_run_lengths) return TENZZA_EXPR_ERR_INVALID_ARG;
 
+    StreamScopedDeviceBuf eval_buf(device_id);
+    TenzzaColumnView eval_view{};
     std::vector<std::shared_ptr<void>> pins;
-    DeviceInputSet in_set{};
-    if (const int32_t rrc = ResolveInputSet(inputs, num_inputs, num_runs, device_id, pins, in_set);
-        rrc != TENZZA_EXPR_OK) {
-        return rrc;
+    DeviceColRef c0{}, c1{};
+    if (prog) {
+        const int32_t erc = EvalProgramToScopedView(prog, inputs, num_inputs, num_runs, device_id,
+                                                    eval_buf, eval_view);
+        if (erc != TENZZA_EXPR_OK) return erc;
+    } else {
+        if (const int32_t rc = ResolveLiftColRef(inputs[0], num_runs, device_id, pins, c0); rc != TENZZA_EXPR_OK) return rc;
+        if (num_inputs == 2u) {
+            if (const int32_t rc = ResolveLiftColRef(inputs[1], num_runs, device_id, pins, c1); rc != TENZZA_EXPR_OK) return rc;
+        }
     }
 
     ScratchSession sess;
-    if (const int32_t orc = sess.Open(AlignUp(sizeof(TenzzaExprProgramDesc)) + 4096u, 4096u, device_id); orc != TENZZA_EXPR_OK) return orc;
-    TenzzaExprProgramDesc *d_prog = prog ? sess.UploadProgram(prog) : nullptr;
-    if (prog && !d_prog) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    if (const int32_t orc = sess.Open(4096u, 256u, device_id); orc != TENZZA_EXPR_OK) return orc;
+    if (prog) eval_buf.BindStream(sess.stream);
     double *d_sum = sess.AllocZero<double>(1u);
-    uint32_t *d_flags = sess.AllocZero<uint32_t>(2u);
-    if (!d_sum || !d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    uint32_t *d_any_null = sess.AllocZero<uint32_t>(1u);
+    if (!d_sum || !d_any_null) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
 
-    RleEvalKernel<<<std::max(1u, GridBlocksFor(num_runs)), kBlockThreads, 0, sess.stream>>>(
-        d_prog, in_set, spec->d_rle_run_lengths, num_runs, spec->coeff_a,
-        spec->coeff_b, spec->coeff_c, dst_out ? dst_out->d_data : nullptr, dst_out ? dst_out->d_valid_bits : nullptr,
-        dst_out ? dst_out->dtype : static_cast<int32_t>(TENZZA_DTYPE_F64),
-        h_scalar_sum_out ? d_sum : nullptr, &d_flags[0], &d_flags[1]);
-    uint8_t *hm = sess.lease.h_meta() + AlignUp(sizeof(TenzzaExprProgramDesc), 64u);
-    auto *h_sum = reinterpret_cast<double *>(hm);
-    auto *h_flags = reinterpret_cast<uint32_t *>(hm + 16u);
-    if (HipFail(hipGetLastError()) || !sess.D2H(h_sum, d_sum) || !sess.D2H(h_flags, d_flags, 2u) || !sess.Sync()) {
+    const uint32_t grid = std::max(1u, GridBlocksFor(num_runs));
+    if (prog) {
+        RleWeightReduceKernel<<<grid, kBlockThreads, 0, sess.stream>>>(
+            eval_view.d_data, eval_view.has_nulls ? eval_view.d_valid_bits : nullptr, eval_view.dtype,
+            spec->d_rle_run_lengths, num_runs, dst_out ? dst_out->d_data : nullptr,
+            dst_out ? dst_out->d_valid_bits : nullptr,
+            dst_out ? dst_out->dtype : static_cast<int32_t>(TENZZA_DTYPE_F64),
+            h_scalar_sum_out ? d_sum : nullptr, d_any_null);
+    } else {
+        RleAffineKernel<<<grid, kBlockThreads, 0, sess.stream>>>(
+            c0, c1, num_inputs, spec->d_rle_run_lengths, num_runs, spec->coeff_a, spec->coeff_b,
+            spec->coeff_c, dst_out ? dst_out->d_data : nullptr,
+            dst_out ? dst_out->d_valid_bits : nullptr,
+            dst_out ? dst_out->dtype : static_cast<int32_t>(TENZZA_DTYPE_F64),
+            h_scalar_sum_out ? d_sum : nullptr, d_any_null);
+    }
+    auto *h_sum = reinterpret_cast<double *>(sess.lease.h_meta());
+    auto *h_any_null = reinterpret_cast<uint32_t *>(sess.lease.h_meta() + 16u);
+    if (HipFail(hipGetLastError()) || !sess.D2H(h_sum, d_sum) || !sess.D2H(h_any_null, d_any_null) || !sess.Sync()) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
-    if (h_flags[0] != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
     if (h_scalar_sum_out) *h_scalar_sum_out = *h_sum;
-    if (dst_out) { dst_out->row_count = num_runs; dst_out->has_nulls = h_flags[1] ? 1u : 0u; }
+    if (dst_out) { dst_out->row_count = num_runs; dst_out->has_nulls = *h_any_null ? 1u : 0u; }
     return TENZZA_EXPR_OK;
 }
 
 int32_t EvalLiftDictDomain(const TenzzaExprProgramDesc *prog, const TenzzaExprLiftSpec *spec,
                            const TenzzaColumnView *inputs, uint32_t num_inputs,
                            TenzzaColumnView *dst_out, double *h_scalar_sum_out, int32_t device_id) {
-    if (!inputs || num_inputs < 2u || num_inputs > kMaxEvalInputs + 1u || (!dst_out && !h_scalar_sum_out)) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (!inputs || num_inputs < 2u || num_inputs > kMaxEvalInputs + 1u || (!dst_out && !h_scalar_sum_out)) {
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
     const uint32_t num_dict_cols = num_inputs - 1u;
     const TenzzaColumnView &codes_col = inputs[num_inputs - 1u];
     for (uint32_t i = 0u; i < num_dict_cols; ++i) {
@@ -918,10 +753,12 @@ int32_t EvalLiftDictDomain(const TenzzaExprProgramDesc *prog, const TenzzaExprLi
 
     int32_t out_dt = dst_out ? dst_out->dtype : static_cast<int32_t>(TENZZA_DTYPE_F64);
     if (prog) {
-        if (const int32_t prc = ValidateCompactProgram(prog, num_dict_cols); prc != TENZZA_EXPR_OK) return prc;
+        if (const int32_t prc = ValidateLiftProgram(prog, num_dict_cols); prc != TENZZA_EXPR_OK) return prc;
         out_dt = static_cast<int32_t>(prog->output_dtype);
         if (dst_out && dst_out->dtype != out_dt) return TENZZA_EXPR_ERR_INVALID_ARG;
-    } else if (num_dict_cols > 2u) return TENZZA_EXPR_ERR_INVALID_ARG;
+    } else if (num_dict_cols > 2u) {
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
     if (dst_out) {
         if (const int32_t rc = ValidateFlatView(dst_out); rc != TENZZA_EXPR_OK) return rc;
         if (codes_col.row_count > 0u && !dst_out->d_data) return TENZZA_EXPR_ERR_INVALID_ARG;
@@ -930,50 +767,68 @@ int32_t EvalLiftDictDomain(const TenzzaExprProgramDesc *prog, const TenzzaExprLi
     if (row_count == 0u) return FinishEmpty(dst_out, h_scalar_sum_out);
 
     std::vector<std::shared_ptr<void>> pins;
-    DeviceInputSet dict_set{};
-    DeviceColRef c_ref{};
-    if (const int32_t rc = ResolveInputSet(inputs, num_dict_cols, num_unique, device_id, pins, dict_set);
-        rc != TENZZA_EXPR_OK) {
-        return rc;
-    }
-    if (const int32_t rc = ResolveLiftColRef(codes_col, row_count, device_id, pins, c_ref);
-        rc != TENZZA_EXPR_OK) {
+    DeviceColRef c_ref{}, d0{}, d1{};
+    if (const int32_t rc = ResolveLiftColRef(codes_col, row_count, device_id, pins, c_ref); rc != TENZZA_EXPR_OK) {
         return rc;
     }
 
-    const size_t dict_val_bytes = AlignUp(std::max<size_t>(1u, static_cast<size_t>(num_unique) * DTypeByteWidth(out_dt)));
-    const size_t dict_valid_bytes = AlignUp(std::max<size_t>(1u, static_cast<size_t>((num_unique + 63u) >> 6u)) * sizeof(uint64_t));
+    StreamScopedDeviceBuf dict_eval_buf(device_id);
+    TenzzaColumnView dict_eval_view{};
+    if (prog) {
+        const int32_t erc = EvalProgramToScopedView(prog, inputs, num_dict_cols, num_unique,
+                                                    device_id, dict_eval_buf, dict_eval_view);
+        if (erc != TENZZA_EXPR_OK) return erc;
+    } else if (num_unique > 0u) {
+        if (const int32_t rc = ResolveLiftColRef(inputs[0], num_unique, device_id, pins, d0); rc != TENZZA_EXPR_OK) return rc;
+        if (num_dict_cols == 2u) {
+            if (const int32_t rc = ResolveLiftColRef(inputs[1], num_unique, device_id, pins, d1); rc != TENZZA_EXPR_OK) return rc;
+        }
+    }
+
+    const size_t dict_val_bytes = prog ? 0u : AlignUp(std::max<size_t>(1u, static_cast<size_t>(num_unique) * DTypeByteWidth(out_dt)));
+    const size_t dict_valid_bytes = prog ? 0u : AlignUp(std::max<size_t>(1u, static_cast<size_t>((num_unique + 63u) >> 6u)) * sizeof(uint64_t));
     ScratchSession sess;
-    if (const int32_t orc = sess.Open(AlignUp(sizeof(TenzzaExprProgramDesc)) + dict_val_bytes + dict_valid_bytes + 4096u, 4096u, device_id);
-        orc != TENZZA_EXPR_OK) return orc;
-    TenzzaExprProgramDesc *d_prog = prog ? sess.UploadProgram(prog) : nullptr;
-    if (prog && !d_prog) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    void *d_dict_vals = sess.AllocBytes(dict_val_bytes);
-    auto *d_dict_valid = static_cast<uint64_t *>(sess.AllocBytes(dict_valid_bytes));
-    double *d_sum = sess.AllocZero<double>(1u);
-    uint32_t *d_flags = sess.AllocZero<uint32_t>(3u);
-    if (!d_dict_vals || !d_dict_valid || !d_sum || !d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-
-    if (num_unique > 0u) {
-        DictDomainEvalKernel<<<std::max(1u, GridBlocksFor(num_unique)), kBlockThreads, 0, sess.stream>>>(
-            d_prog, dict_set, num_unique, spec->coeff_a, spec->coeff_b,
-            spec->coeff_c, d_dict_vals, d_dict_valid, out_dt, &d_flags[0]);
-        if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    if (const int32_t orc = sess.Open(dict_val_bytes + dict_valid_bytes + 4096u, 256u, device_id);
+        orc != TENZZA_EXPR_OK) {
+        return orc;
     }
+    if (prog) dict_eval_buf.BindStream(sess.stream);
+
+    const void *d_dict_vals = nullptr;
+    const uint64_t *d_dict_valid = nullptr;
+    if (prog) {
+        d_dict_vals = dict_eval_view.d_data;
+        d_dict_valid = dict_eval_view.has_nulls ? dict_eval_view.d_valid_bits : nullptr;
+    } else {
+        void *d_vals = sess.AllocBytes(dict_val_bytes);
+        auto *d_valid = static_cast<uint64_t *>(sess.AllocBytes(dict_valid_bytes));
+        if (!d_vals || !d_valid) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        if (num_unique > 0u) {
+            DictAffineDomainKernel<<<std::max(1u, GridBlocksFor(num_unique)), kBlockThreads, 0, sess.stream>>>(
+                d0, d1, num_dict_cols, num_unique, spec->coeff_a, spec->coeff_b, spec->coeff_c,
+                d_vals, d_valid, out_dt);
+            if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        d_dict_vals = d_vals;
+        d_dict_valid = d_valid;
+    }
+
+    double *d_sum = sess.AllocZero<double>(1u);
+    uint32_t *d_flags = sess.AllocZero<uint32_t>(2u);
+    if (!d_sum || !d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+
     DictMapScatterKernel<<<std::max(1u, GridBlocksFor(row_count)), kBlockThreads, 0, sess.stream>>>(
         d_dict_vals, d_dict_valid, num_unique, c_ref, row_count, dst_out ? dst_out->d_data : nullptr,
         dst_out ? dst_out->d_valid_bits : nullptr, out_dt, h_scalar_sum_out ? d_sum : nullptr,
-        &d_flags[1], &d_flags[2]);
-    uint8_t *hm = sess.lease.h_meta() + AlignUp(sizeof(TenzzaExprProgramDesc), 64u);
-    auto *h_sum = reinterpret_cast<double *>(hm);
-    auto *h_flags = reinterpret_cast<uint32_t *>(hm + 16u);
-    if (HipFail(hipGetLastError()) || !sess.D2H(h_sum, d_sum) || !sess.D2H(h_flags, d_flags, 3u) || !sess.Sync()) {
+        &d_flags[0], &d_flags[1]);
+    auto *h_sum = reinterpret_cast<double *>(sess.lease.h_meta());
+    auto *h_flags = reinterpret_cast<uint32_t *>(sess.lease.h_meta() + 16u);
+    if (HipFail(hipGetLastError()) || !sess.D2H(h_sum, d_sum) || !sess.D2H(h_flags, d_flags, 2u) || !sess.Sync()) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
-    if (h_flags[0] != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
-    if (h_flags[1] != 0u) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (h_flags[0] != 0u) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (h_scalar_sum_out) *h_scalar_sum_out = *h_sum;
-    if (dst_out) { dst_out->row_count = row_count; dst_out->has_nulls = h_flags[2] ? 1u : 0u; }
+    if (dst_out) { dst_out->row_count = row_count; dst_out->has_nulls = h_flags[1] ? 1u : 0u; }
     return TENZZA_EXPR_OK;
 }
 
@@ -1204,7 +1059,9 @@ int32_t EvalAotDecimalRevenue(const TenzzaColumnView *inputs, uint32_t num_input
         if (h_flags[0] != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
         tenzza::runtime::semantics::SignedI128 chunk128{};
         if (!FoldSplit128(h_sum[0], h_sum[1], chunk128) ||
-            !tenzza::runtime::semantics::CheckedAddI128(total128, chunk128, total128)) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+            !tenzza::runtime::semantics::CheckedAddI128(total128, chunk128, total128)) {
+            return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        }
     }
     if (dec_width > 0 && !tenzza::runtime::semantics::Decimal128FitsWidth(total128, static_cast<uint32_t>(dec_width))) {
         return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
@@ -1216,7 +1073,9 @@ int32_t EvalAotDecimalRevenue(const TenzzaColumnView *inputs, uint32_t num_input
         if (dst_out->d_valid_bits || inputs[0].d_valid_bits || inputs[1].d_valid_bits) {
             BitmaskAndOrFillKernel<<<std::max(1u, GridBlocksFor((n + 63u) >> 6u)), kBlockThreads, 0, sess.stream>>>(
                 inputs[0].d_valid_bits, inputs[1].d_valid_bits, n, dst_out->d_valid_bits, &d_flags[1]);
-            if (HipFail(hipGetLastError()) || !sess.D2H(&h_flags[1], &d_flags[1]) || !sess.Sync()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            if (HipFail(hipGetLastError()) || !sess.D2H(&h_flags[1], &d_flags[1]) || !sess.Sync()) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
             dst_out->has_nulls = h_flags[1] ? 1u : 0u;
         }
     }
@@ -1224,7 +1083,9 @@ int32_t EvalAotDecimalRevenue(const TenzzaColumnView *inputs, uint32_t num_input
         auto *h_out128 = reinterpret_cast<TenzzaI128 *>(sess.lease.h_meta() + 64u);
         h_out128->lo = total128.lo;
         h_out128->hi = total128.hi;
-        if (!sess.H2D(static_cast<TenzzaI128 *>(dst_out->d_data), h_out128) || !sess.Sync()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        if (!sess.H2D(static_cast<TenzzaI128 *>(dst_out->d_data), h_out128) || !sess.Sync()) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
         dst_out->row_count = 1u;
         dst_out->has_nulls = 0u;
     }
@@ -1240,9 +1101,9 @@ extern "C" {
 uint32_t tenzza_expr_abi_version(void) { return TENZZA_EXPR_ABI_VERSION; }
 
 int32_t tenzza_expr_eval_lift(const TenzzaExprProgramDesc *program_or_null,
-                               const TenzzaExprLiftSpec *lift_spec, const TenzzaColumnView *inputs,
-                               uint32_t num_inputs, TenzzaColumnView *dst_out,
-                               double *h_scalar_sum_out_or_null, int32_t device_id) {
+                              const TenzzaExprLiftSpec *lift_spec, const TenzzaColumnView *inputs,
+                              uint32_t num_inputs, TenzzaColumnView *dst_out,
+                              double *h_scalar_sum_out_or_null, int32_t device_id) {
     if (!lift_spec) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (const int32_t drc = tenzza::expr::lift_aot::ValidateDevice(device_id); drc != TENZZA_EXPR_OK) return drc;
     switch (lift_spec->lift_kind) {
@@ -1257,9 +1118,9 @@ int32_t tenzza_expr_eval_lift(const TenzzaExprProgramDesc *program_or_null,
 }
 
 int32_t tenzza_expr_eval_aot(int32_t aot_template, const TenzzaColumnView *inputs,
-                              uint32_t num_inputs, int64_t param0, int64_t param1,
-                              TenzzaColumnView *dst_out, double *h_scalar_sum_out_or_null,
-                              int32_t device_id) {
+                             uint32_t num_inputs, int64_t param0, int64_t param1,
+                             TenzzaColumnView *dst_out, double *h_scalar_sum_out_or_null,
+                             int32_t device_id) {
     if (const int32_t drc = tenzza::expr::lift_aot::ValidateDevice(device_id); drc != TENZZA_EXPR_OK) return drc;
     switch (aot_template) {
     case TENZZA_AOT_CONDITIONAL_AFFINE_SUM:
