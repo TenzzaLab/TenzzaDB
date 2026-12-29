@@ -5,6 +5,7 @@
 
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_skip_index.hpp"
+#include "storage/tzdb_subpage.hpp"
 #include "abi/native_backend.hpp"
 #include "abi/primitives_loader.hpp"
 #include "lz4.hpp"
@@ -740,10 +741,12 @@ struct EncodedChunkItem {
     TzdbChunkDesc desc;
     TzdbRgAggStats agg;
     TzdbRgSkipIndexData skip_idx;
+    TzdbRgSubPageEntry subpage;
     std::vector<uint8_t> bytes;
     EncodedChunkItem() {
         std::memset(&desc, 0, sizeof(desc));
         std::memset(&agg, 0, sizeof(agg));
+        std::memset(&subpage, 0, sizeof(subpage));
     }
 };
 
@@ -860,21 +863,29 @@ bool PlanCoalescedSpans(const TzdbTableHandle &handle, uint32_t col_idx, const u
 
 // Outer substream & fixed RG encoders (tzdb_encode_fixed.cpp)
 void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_t> &out_bytes,
-                              TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr);
+                              TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr,
+                              TzdbRgSubPageEntry *out_subpage = nullptr,
+                              bool emit_subpage_index = false);
 void CompressOuterSubstreamsCpu(const uint8_t *inner, uint32_t inner_len,
                                 const std::vector<uint32_t> &substream_ends,
                                 uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
                                 uint8_t &out_outer_codec);
 void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_pref,
                           std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                          TzdbRgAggStats *out_agg = nullptr);
+                          TzdbRgAggStats *out_agg = nullptr,
+                          TzdbRgSubPageEntry *out_subpage = nullptr,
+                          bool emit_subpage_index = false);
 
 // VARCHAR & cross-column ref encoders (tzdb_encode_varchar.cpp)
 void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<uint8_t> &out_bytes,
-                                TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr);
+                                TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr,
+                                TzdbRgSubPageEntry *out_subpage = nullptr,
+                                bool emit_subpage_index = false);
 void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_codec_pref,
                             std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                            TzdbRgAggStats *out_agg = nullptr);
+                            TzdbRgAggStats *out_agg = nullptr,
+                            TzdbRgSubPageEntry *out_subpage = nullptr,
+                            bool emit_subpage_index = false);
 int SelectFixedRefDeltaTarget(const std::vector<FlattenedColumn> &cols,
                               const std::vector<TzdbColSchema> &schemas, uint32_t c,
                               uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col);
@@ -882,33 +893,39 @@ bool EncodeFixedRefDeltaWithTarget(const std::vector<FlattenedColumn> &cols,
                                    const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                    uint32_t ref_idx, uint32_t rg_rows, uint32_t outer_codec_pref,
                                    std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                                   TzdbRgAggStats *out_agg = nullptr);
+                                   TzdbRgAggStats *out_agg = nullptr,
+                                   TzdbRgSubPageEntry *out_subpage = nullptr);
 bool TryEncodeFixedRefDeltaFastCpu(const std::vector<FlattenedColumn> &cols,
                                    const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                    uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col,
                                    uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
-                                   TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr);
+                                   TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr,
+                                   TzdbRgSubPageEntry *out_subpage = nullptr);
 int SelectVarcharRefMaskTarget(const std::vector<FlattenedColumn> &cols,
                                const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col);
 bool EncodeVarcharRefMaskWithTarget(const std::vector<FlattenedColumn> &cols, uint32_t c,
                                     uint32_t ref_idx, uint32_t rg_rows, uint32_t outer_codec_pref,
                                     std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                                    TzdbRgAggStats *out_agg = nullptr);
+                                    TzdbRgAggStats *out_agg = nullptr,
+                                    TzdbRgSubPageEntry *out_subpage = nullptr);
 bool TryEncodeVarcharRefMaskFastCpu(const std::vector<FlattenedColumn> &cols,
                                     const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                     uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col,
                                     uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
-                                    TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr);
+                                    TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr,
+                                    TzdbRgSubPageEntry *out_subpage = nullptr);
 
 // RG flattener, stripe flusher & footer writer (tzdb_writer_stripe_footer.cpp)
 void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &schema,
                             uint64_t row_start, uint32_t row_count,
                             std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                            TzdbRgAggStats *out_agg = nullptr);
+                            TzdbRgAggStats *out_agg = nullptr,
+                            TzdbRgSubPageEntry *out_subpage = nullptr);
 void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uint32_t row_count,
                               std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                              TzdbRgAggStats *out_agg = nullptr);
+                              TzdbRgAggStats *out_agg = nullptr,
+                              TzdbRgSubPageEntry *out_subpage = nullptr);
 void InitFlattenedColumn(FlattenedColumn &col, const TzdbColSchema &schema,
                          uint32_t rg_target_rows);
 void ResetFlattenedColumnKeepingCapacity(FlattenedColumn &col);
@@ -921,7 +938,9 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
                        std::vector<TzdbRgAggStats> &all_agg_stats, bool emit_agg_stats,
                        std::string &err,
                        std::vector<TzdbRgSkipIndexData> *all_skip_idx = nullptr,
-                       bool emit_skip_index = false);
+                       bool emit_skip_index = false,
+                       std::vector<TzdbRgSubPageEntry> *all_subpages = nullptr,
+                       bool emit_subpage_index = false);
 bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              const std::vector<TzdbColSchema> &col_schemas,
                              const std::vector<TzdbStripeDesc> &stripes,
@@ -930,7 +949,8 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              uint32_t outer_codec_pref, uint64_t &out_footer_offset,
                              uint8_t &out_footer_codec, uint64_t &out_footer_comp_bytes,
                              uint64_t &out_footer_uncomp_bytes, std::string &err,
-                             const std::vector<TzdbRgSkipIndexData> *skip_idx = nullptr);
+                             const std::vector<TzdbRgSkipIndexData> *skip_idx = nullptr,
+                             const std::vector<TzdbRgSubPageEntry> *subpages = nullptr);
 void PopulateSuperblock(TzdbSuperblock &sb, uint32_t num_cols, uint32_t num_stripes,
                         uint64_t total_rows, uint64_t footer_offset, uint64_t footer_comp_bytes,
                         uint64_t footer_uncomp_bytes, uint32_t footer_outer_codec,

@@ -391,7 +391,7 @@ void Visit(const Snapshot &snap, const std::function<void(DataChunk &)> &visit,
     Require(index == snap->groups.size() && offset == snap->meta.total_logical_rows, "incomplete append");
 }
 
-Handle Materialize(const Snapshot &snap, const std::string &target) {
+Handle Materialize(const Snapshot &snap, const std::string &target, bool emit_subpage_index) {
     struct Restore {
         bool previous;
         ~Restore() { materializing = previous; }
@@ -402,6 +402,7 @@ Handle Materialize(const Snapshot &snap, const std::string &target) {
     options.col_names = snap->base->col_names();
     options.col_types = snap->base->duckdb_types();
     options.emit_agg_stats = snap->base->has_agg_stats();
+    options.emit_subpage_index = emit_subpage_index;
     if (snap->base->rg_count()) options.outer_codec_pref = snap->base->chunk(0, 0).outer_codec;
     TzdbParallelWriter writer;
     std::string error;
@@ -484,7 +485,7 @@ Handle PinDeltaView(Handle base, std::string &err) {
             }
         }
         snap->view_path.reset(new Scratch(ScratchPrefix(path, "tenzza-view")));
-        snap->view = Materialize(snap, snap->view_path->path);
+        snap->view = Materialize(snap, snap->view_path->path, snap->base->has_subpage_index());
         std::lock_guard<std::mutex> lock(state->cache);
         if (Current(snap->manifest.fd, path + ".tzdl")) state->active = snap;
         return Handle(snap, snap->view.get());
@@ -566,7 +567,9 @@ Mutation Compact(const std::string &path) {
         Snapshot pinned = Pin(path);
         if (!pinned->HasDelta()) return Mutation{pinned->meta.live_rows, 0, pinned->meta.snapshot_epoch};
         Scratch temp(path + ".compact.tmp");
-        Handle target = Materialize(pinned, temp.path);
+        Handle target = Materialize(
+            pinned, temp.path,
+            pinned->base->has_subpage_index() || TzdbDefaultEmitSubPageIndex());
         WriterLock lock(path);
         Snapshot next = Pin(path);
         if (!SameBase(pinned, next)) continue;

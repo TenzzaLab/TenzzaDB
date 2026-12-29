@@ -12,9 +12,11 @@ namespace tzdb_detail {
 // ============================================================================
 
 void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_t> &out_bytes,
-                              TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg) {
+                              TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg,
+                              TzdbRgSubPageEntry *out_subpage, bool emit_subpage_index) {
     std::memset(&out_desc, 0, sizeof(out_desc));
     if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
+    if (out_subpage) std::memset(out_subpage, 0, sizeof(*out_subpage));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
@@ -195,6 +197,9 @@ void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_
         out_desc.uncompressed_bytes = 0u;
         out_desc.compressed_bytes = 0u;
         out_bytes.clear();
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(in.row_count, 0u, TZDB_INNER_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -258,6 +263,16 @@ void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_
     }
     out_desc.uncompressed_bytes = static_cast<uint32_t>(out_bytes.size());
     out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+    if (out_subpage) {
+        if (emit_subpage_index) {
+            BuildTzdbSubPageEntryForUncompressedInner(
+                out_desc, out_bytes.empty() ? nullptr : out_bytes.data(),
+                out_desc.uncompressed_bytes, *out_subpage);
+        } else {
+            InitWholeRgSubPageEntry(in.row_count, out_desc.compressed_bytes, out_desc.inner_codec,
+                                    *out_subpage);
+        }
+    }
 }
 
 // ============================================================================
@@ -790,9 +805,11 @@ void ScanNonNullFixedTyped(const uint8_t *data, uint32_t n, uint32_t sample_stri
 
 void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_pref,
                           std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                          TzdbRgAggStats *out_agg) {
+                          TzdbRgAggStats *out_agg, TzdbRgSubPageEntry *out_subpage,
+                          bool emit_subpage_index) {
     std::memset(&out_desc, 0, sizeof(out_desc));
     if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
+    if (out_subpage) std::memset(out_subpage, 0, sizeof(*out_subpage));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
@@ -1153,6 +1170,9 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         out_desc.uncompressed_bytes = 0u;
         out_desc.compressed_bytes = 0u;
         out_bytes.clear();
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(n, 0u, TZDB_INNER_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -1177,6 +1197,9 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         }
         out_desc.uncompressed_bytes = total;
         out_desc.compressed_bytes = total;
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(n, total, TZDB_INNER_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -1292,6 +1315,9 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
                                    out_desc.outer_codec);
         out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(n, out_desc.compressed_bytes, TZDB_INNER_RLE, *out_subpage);
+        }
         return;
     }
 
@@ -1356,8 +1382,9 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             }
             sub_ends.push_back(total);
             out_desc.uncompressed_bytes = total;
-            CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
-                                       out_desc.outer_codec);
+            CompressOuterSubstreamsWithSubPagesCpu(inner.data(), total, sub_ends, outer_codec_pref,
+                                                   out_desc, emit_subpage_index, out_bytes,
+                                                   out_desc.outer_codec, out_subpage);
             out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
             return;
         }
@@ -1550,8 +1577,10 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                                     in.valid_bits, vbytes);
                     }
                     out_desc.uncompressed_bytes = total;
-                    CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref,
-                                               out_bytes, out_desc.outer_codec);
+                    CompressOuterSubstreamsWithSubPagesCpu(inner.data(), total, sub_ends,
+                                                           outer_codec_pref, out_desc,
+                                                           emit_subpage_index, out_bytes,
+                                                           out_desc.outer_codec, out_subpage);
                     out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
                     return;
                 }
@@ -1611,6 +1640,10 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             CompressOuterSubstreamsCpu(inner.data(), data_bytes, sub_ends, outer_codec_pref,
                                        out_bytes, out_desc.outer_codec);
             out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+            if (out_subpage) {
+                InitWholeRgSubPageEntry(n, out_desc.compressed_bytes, TZDB_INNER_BYTE_SPLIT,
+                                        *out_subpage);
+            }
             return;
         }
 
@@ -1750,8 +1783,9 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         }
         if (need_vbits) sub_ends.push_back(total);
         out_desc.uncompressed_bytes = total;
-        CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
-                                   out_desc.outer_codec);
+        CompressOuterSubstreamsWithSubPagesCpu(inner.data(), total, sub_ends, outer_codec_pref,
+                                               out_desc, emit_subpage_index, out_bytes,
+                                               out_desc.outer_codec, out_subpage);
         out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
 
         // 2e. Wide incompressible 64-bit integers with exact span <= 62 bits -> exact-width FOR_BP
@@ -1797,6 +1831,14 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                 out_desc.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
                 out_desc.uncompressed_bytes = ftotal;
                 out_desc.compressed_bytes = ftotal;
+                if (out_subpage) {
+                    if (emit_subpage_index) {
+                        BuildTzdbSubPageEntryForUncompressedInner(out_desc, out_bytes.data(),
+                                                                  ftotal, *out_subpage);
+                    } else {
+                        InitWholeRgSubPageEntry(n, ftotal, TZDB_INNER_FOR_BP, *out_subpage);
+                    }
+                }
             }
         }
         return;
@@ -1837,13 +1879,14 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         }
         if (need_vbits) sub_ends.push_back(total);
         out_desc.uncompressed_bytes = total;
-        CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
-                                   out_desc.outer_codec);
+        CompressOuterSubstreamsWithSubPagesCpu(inner.data(), total, sub_ends, outer_codec_pref,
+                                               out_desc, emit_subpage_index, out_bytes,
+                                               out_desc.outer_codec, out_subpage);
         out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
         return;
     }
 
-    EncodeFixedRgCpuFallback(in, out_bytes, out_desc, out_agg);
+    EncodeFixedRgCpuFallback(in, out_bytes, out_desc, out_agg, out_subpage, emit_subpage_index);
 }
 
 } // namespace tzdb_detail

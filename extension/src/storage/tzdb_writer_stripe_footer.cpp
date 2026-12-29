@@ -126,9 +126,10 @@ inline bool FixedBytesEqualAll(const uint8_t *src, idx_t cnt, uint32_t eb, const
 void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &schema,
                             uint64_t row_start, uint32_t row_count,
                             std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                            TzdbRgAggStats *out_agg) {
+                            TzdbRgAggStats *out_agg, TzdbRgSubPageEntry *out_subpage) {
     std::memset(&out_desc, 0, sizeof(out_desc));
     if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
+    if (out_subpage) std::memset(out_subpage, 0, sizeof(*out_subpage));
     out_desc.row_start = row_start;
     out_desc.row_count = row_count;
     out_desc.inner_codec = TZDB_INNER_CONSTANT;
@@ -156,6 +157,9 @@ void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &sche
             if (is_floating) out_agg->flags |= TZDB_RG_AGG_FLAG_SUM_F64;
         }
         out_bytes.clear();
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(row_count, 0u, TZDB_INNER_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -236,15 +240,19 @@ void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &sche
     std::memcpy(out_bytes.data(), fc.const_fixed_val, eb);
     out_desc.uncompressed_bytes = data_bytes;
     out_desc.compressed_bytes = data_bytes;
+    if (out_subpage) {
+        InitWholeRgSubPageEntry(row_count, data_bytes, TZDB_INNER_CONSTANT, *out_subpage);
+    }
 }
 
 // Zero-GPU O(1) emitter for all-NULL or all-valid constant VARCHAR RG chunks (including all-"").
 // Bit-exact match with GPU encoder wire format, ZoneMap, and Bloom64.
 void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uint32_t row_count,
                               std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                              TzdbRgAggStats *out_agg) {
+                              TzdbRgAggStats *out_agg, TzdbRgSubPageEntry *out_subpage) {
     std::memset(&out_desc, 0, sizeof(out_desc));
     if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
+    if (out_subpage) std::memset(out_subpage, 0, sizeof(*out_subpage));
     out_desc.row_start = row_start;
     out_desc.row_count = row_count;
     out_desc.inner_codec = TZDB_INNER_VARCHAR_CONSTANT;
@@ -263,6 +271,9 @@ void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uin
         out_desc.zone_map.reserved[0] |= TZDB_ZM_FLAG_ALL_ASCII;
         if (out_agg) out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
         out_bytes.clear();
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(row_count, 0u, TZDB_INNER_VARCHAR_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -306,6 +317,9 @@ void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uin
     }
     out_desc.uncompressed_bytes = data_sz;
     out_desc.compressed_bytes = data_sz;
+    if (out_subpage) {
+        InitWholeRgSubPageEntry(row_count, data_sz, TZDB_INNER_VARCHAR_CONSTANT, *out_subpage);
+    }
 }
 
 void InitFlattenedColumn(FlattenedColumn &col, const TzdbColSchema &schema,
@@ -1202,7 +1216,8 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
                        std::vector<TzdbChunkDesc> &all_chunks,
                        std::vector<TzdbRgAggStats> &all_agg_stats, bool emit_agg_stats,
                        std::string &err, std::vector<TzdbRgSkipIndexData> *all_skip_idx,
-                       bool emit_skip_index) {
+                       bool emit_skip_index, std::vector<TzdbRgSubPageEntry> *all_subpages,
+                       bool emit_subpage_index) {
     if (stripe.num_rgs == 0u) {
         return true;
     }
@@ -1227,6 +1242,10 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
         all_skip_idx->reserve(all_skip_idx->size() +
                               static_cast<size_t>(num_cols) * stripe.num_rgs);
     }
+    if (emit_subpage_index && all_subpages != nullptr) {
+        all_subpages->reserve(all_subpages->size() +
+                              static_cast<size_t>(num_cols) * stripe.num_rgs);
+    }
 
     for (uint32_t c = 0u; c < num_cols; ++c) {
         cur = tzdb_align_up_u64(cur, TZDB_BLOCK_ALIGN);
@@ -1247,6 +1266,9 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
             }
             if (emit_skip_index && all_skip_idx != nullptr) {
                 all_skip_idx->push_back(std::move(item.skip_idx));
+            }
+            if (emit_subpage_index && all_subpages != nullptr) {
+                all_subpages->push_back(item.subpage);
             }
         }
         write_plans[c].total_bytes = col_bytes;
@@ -1400,7 +1422,8 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              uint32_t outer_codec_pref, uint64_t &out_footer_offset,
                              uint8_t &out_footer_codec, uint64_t &out_footer_comp_bytes,
                              uint64_t &out_footer_uncomp_bytes, std::string &err,
-                             const std::vector<TzdbRgSkipIndexData> *skip_idx) {
+                             const std::vector<TzdbRgSkipIndexData> *skip_idx,
+                             const std::vector<TzdbRgSubPageEntry> *subpages) {
     const uint32_t num_cols = static_cast<uint32_t>(col_schemas.size());
     const uint32_t num_stripes = static_cast<uint32_t>(stripes.size());
     uint64_t total_rgs_64 = 0ULL;
@@ -1415,12 +1438,16 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     const uint32_t total_rgs = static_cast<uint32_t>(total_rgs_64);
     const bool has_agg = (!chunks.empty() && agg_stats.size() == chunks.size());
     const bool has_skip = (skip_idx != nullptr && skip_idx->size() == chunks.size());
+    const bool has_subpage = (subpages != nullptr && subpages->size() == chunks.size());
 
     const uint64_t col_chunks_raw_bytes =
         static_cast<uint64_t>(total_rgs) * sizeof(TzdbChunkDesc);
     const uint64_t col_agg_raw_bytes =
         has_agg ? (static_cast<uint64_t>(total_rgs) * sizeof(TzdbRgAggStats)) : 0ULL;
-    if (col_chunks_raw_bytes > 0xFFFFFFFFULL || col_agg_raw_bytes > 0xFFFFFFFFULL) {
+    const uint64_t col_subpage_raw_bytes =
+        has_subpage ? (static_cast<uint64_t>(total_rgs) * sizeof(TzdbRgSubPageEntry)) : 0ULL;
+    if (col_chunks_raw_bytes > 0xFFFFFFFFULL || col_agg_raw_bytes > 0xFFFFFFFFULL ||
+        col_subpage_raw_bytes > 0xFFFFFFFFULL) {
         err = "SerializeAndWriteFooter: per-column metadata blob exceeds 32-bit size limit";
         return false;
     }
@@ -1430,11 +1457,15 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     std::vector<std::vector<TzdbChunkDesc>> col_chunks(num_cols);
     std::vector<std::vector<TzdbRgAggStats>> col_aggs;
     std::vector<std::vector<TzdbRgSkipIndexData>> col_skips;
+    std::vector<std::vector<TzdbRgSubPageEntry>> col_subpages;
     if (has_agg) {
         col_aggs.resize(num_cols);
     }
     if (has_skip) {
         col_skips.resize(num_cols);
+    }
+    if (has_subpage) {
+        col_subpages.resize(num_cols);
     }
     for (uint32_t c = 0u; c < num_cols; ++c) {
         col_chunks[c].resize(total_rgs);
@@ -1443,6 +1474,9 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
         }
         if (has_skip) {
             col_skips[c].resize(total_rgs);
+        }
+        if (has_subpage) {
+            col_subpages[c].resize(total_rgs);
         }
     }
     std::vector<uint64_t> col_comp_bytes(num_cols, 0ULL);
@@ -1479,6 +1513,9 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 if (has_skip) {
                     col_skips[c][global_rg] = (*skip_idx)[raw_idx];
                 }
+                if (has_subpage) {
+                    col_subpages[c][global_rg] = (*subpages)[raw_idx];
+                }
             }
         }
         rg_base += sd.num_rgs_in_stripe;
@@ -1509,6 +1546,17 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
         skip_bloom_blobs.resize(num_cols);
         skip_trigram_blobs.resize(num_cols);
     }
+    std::vector<TzdbSubPageColDirEntry> col_subpage_dirs;
+    std::vector<std::vector<uint8_t>> subpage_blobs;
+    if (has_subpage) {
+        col_subpage_dirs.resize(num_cols);
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            std::memset(&col_subpage_dirs[c], 0, sizeof(TzdbSubPageColDirEntry));
+            col_subpage_dirs[c].num_rgs = total_rgs;
+            col_subpage_dirs[c].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+        }
+        subpage_blobs.resize(num_cols);
+    }
 
     if (total_rgs > 0u && num_cols > 0u) {
         std::atomic<bool> skip_failed(false);
@@ -1533,6 +1581,16 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 if (!SerializeColumnSkipIndexBlobs(col_skips[c], is_vc, meta_codec_pref,
                                                    col_skip_entries[c], skip_bloom_blobs[c],
                                                    skip_trigram_blobs[c], lerr)) {
+                    if (!skip_failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(skip_err_mu);
+                        skip_first_err = lerr;
+                    }
+                }
+            }
+            if (has_subpage && !skip_failed.load(std::memory_order_acquire)) {
+                std::string lerr;
+                if (!SerializeColumnSubPageBlob(col_subpages[c], meta_codec_pref,
+                                                col_subpage_dirs[c], subpage_blobs[c], lerr)) {
                     if (!skip_failed.exchange(true, std::memory_order_acq_rel)) {
                         std::lock_guard<std::mutex> lk(skip_err_mu);
                         skip_first_err = lerr;
@@ -1604,6 +1662,12 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                     cur += skip_trigram_blobs[c].size();
                 }
             }
+
+            if (has_subpage && !subpage_blobs[c].empty()) {
+                cur = tzdb_align_up_u64(cur, 8u);
+                col_subpage_dirs[c].subpages_file_offset = cur;
+                cur += subpage_blobs[c].size();
+            }
         }
     }
 
@@ -1636,6 +1700,14 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                                 skip_trigram_blobs[c].data(), se.trigram_compressed_bytes);
                 }
             }
+            if (has_subpage) {
+                const TzdbSubPageColDirEntry &sd = col_subpage_dirs[c];
+                if (sd.subpages_compressed_bytes > 0u) {
+                    std::memcpy(meta_buf.data() +
+                                    static_cast<size_t>(sd.subpages_file_offset - meta_start_offset),
+                                subpage_blobs[c].data(), sd.subpages_compressed_bytes);
+                }
+            }
         }
         if (!PwriteAll(fd, meta_buf.data(), meta_buf.size(), meta_start_offset, err)) {
             return false;
@@ -1651,7 +1723,8 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     fh.num_stripes = num_stripes;
     fh.num_chunks = static_cast<uint32_t>(chunks.size());
     fh.flags = TZDB_FOOTER_FLAG_COL_INDEXED | (has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u) |
-               (has_skip ? TZDB_FOOTER_FLAG_SKIP_INDEX : 0u);
+               (has_skip ? TZDB_FOOTER_FLAG_SKIP_INDEX : 0u) |
+               (has_subpage ? TZDB_FOOTER_FLAG_SUBPAGE_INDEX : 0u);
     fh.total_rows = total_rows;
 
     const size_t cols_bytes = col_schemas.size() * sizeof(TzdbColSchema);
@@ -1660,8 +1733,11 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     const size_t rg_counts_bytes = rg_row_counts.size() * sizeof(uint32_t);
     const size_t skip_entries_bytes =
         has_skip ? (col_skip_entries.size() * sizeof(TzdbColSkipIndexEntry)) : 0u;
+    const size_t subpage_entries_bytes =
+        has_subpage ? (col_subpage_dirs.size() * sizeof(TzdbSubPageColDirEntry)) : 0u;
     const size_t raw_size = sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes +
-                            col_entries_bytes + rg_counts_bytes + skip_entries_bytes;
+                            col_entries_bytes + rg_counts_bytes + skip_entries_bytes +
+                            subpage_entries_bytes;
 
     std::vector<uint8_t> raw_footer(raw_size);
     size_t pos = 0u;
@@ -1686,6 +1762,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     if (skip_entries_bytes > 0u) {
         std::memcpy(raw_footer.data() + pos, col_skip_entries.data(), skip_entries_bytes);
         pos += skip_entries_bytes;
+    }
+    if (subpage_entries_bytes > 0u) {
+        std::memcpy(raw_footer.data() + pos, col_subpage_dirs.data(), subpage_entries_bytes);
+        pos += subpage_entries_bytes;
     }
 
     out_footer_offset = footer_offset;
