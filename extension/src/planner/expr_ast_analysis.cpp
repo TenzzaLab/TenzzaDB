@@ -13,6 +13,7 @@
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 #include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -522,6 +523,51 @@ void InitSupersetAggSkeleton(const ExecNode &tpl, uint64_t max_c, bool has_c, si
 } // namespace
 
 // --- 1. Core Pure-AST Primitives, Non-Throwing Proof & Projection Inlining ---
+bool ExprMayThrowAtRuntimeAst(const Expression &expr) {
+    if (condition_policy::NeedsActiveRows(expr)) return true;
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
+        if (!bc.child) return true;
+        const LogicalType &src = bc.child->return_type, &dst = bc.return_type;
+        return TryCastMayThrow(src, dst) ||
+               (!bc.try_cast && src != dst && !IsLosslessIntWidening(src, dst, true) &&
+                !(dst.id() == LogicalTypeId::DOUBLE &&
+                  (src.id() == LogicalTypeId::FLOAT || IsIntegralTypeId(src.id())))) ||
+               ExprMayThrowAtRuntimeAst(*bc.child);
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string n = CanonicalFuncName(fn);
+        static const char *const kR[] = {
+            "/", "//", "%", "div", "mod", "fdiv", "fmod", "pow", "power", "sqrt", "ln", "log",
+            "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "acosh", "atanh",
+            "degrees", "radians", "factorial", "strptime", "epoch_ms", "date_diff", "datediff",
+            "date_sub", "datesub", "list_extract", "array_extract", "element_at", "json_extract",
+            "chr", "lpad", "rpad", "like_escape", "not_like_escape", "ilike_escape",
+            "not_ilike_escape", "error", "assert_true"};
+        for (size_t i = 0u; i < sizeof(kR) / sizeof(kR[0]); ++i) if (n == kR[i]) return true;
+        if ((n == "date_part" || n == "datepart" || n == "extract" || n == "date_trunc" ||
+             n == "datetrunc") &&
+            (fn.children.empty() || !fn.children[0] ||
+             fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) return true;
+        const LogicalTypeId rt = fn.return_type.id();
+        if (n == "-" && (rt == LogicalTypeId::INTERVAL || rt == LogicalTypeId::TIMESTAMP ||
+                         rt == LogicalTypeId::TIMESTAMP_TZ)) return true;
+        if ((n == "+" || n == "-" || n == "*" || n == "abs") &&
+            (fn.return_type.IsIntegral() || rt == LogicalTypeId::DECIMAL)) return true;
+        if ((n == "regexp_matches" || n == "regexp_full_match" || n == "regexp_extract" ||
+             n == "regexp_replace") &&
+            fn.children.size() >= 2u && fn.children[1] &&
+            fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return true;
+    }
+    bool risky = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) {
+        if (!risky && ExprMayThrowAtRuntimeAst(c)) risky = true;
+    });
+    return risky;
+}
+
 ExpressionType FlipComparisonType(ExpressionType et) {
     if (et == ExpressionType::COMPARE_LESSTHAN) return ExpressionType::COMPARE_GREATERTHAN;
     if (et == ExpressionType::COMPARE_LESSTHANOREQUALTO) return ExpressionType::COMPARE_GREATERTHANOREQUALTO;

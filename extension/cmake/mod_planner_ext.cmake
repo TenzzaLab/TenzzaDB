@@ -10,4 +10,5 @@ list(
   EXTENSION_SOURCES
   src/planner/expr_ast_analysis.cpp
   src/planner/extended_op_classifiers.cpp
-  src/planner/fragment_pushdown_ext.cpp)
+  src/planner/fragment_pushdown_ext.cpp
+  src/planner/group_cap_plan.cpp)

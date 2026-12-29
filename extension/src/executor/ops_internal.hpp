@@ -115,16 +115,6 @@ static_assert(offsetof(S1LocalDictSliceAggSpecAbi, pred_pattern_or_null) == 40u,
 static_assert(offsetof(S1LocalDictSliceAggSpecAbi, collation_is_non_binary) == 48u,
               "S1LocalDictSliceAggSpecAbi::collation_is_non_binary offset mismatch");
 
-typedef int32_t (*TenzzaLocalDictSliceGroupAggFn)(const TenzzaColumnView *,
-                                                  const S1LocalDictSliceAggSpecAbi *,
-                                                  uint64_t *,
-                                                  TenzzaColumnView *,
-                                                  uint64_t **,
-                                                  uint64_t **,
-                                                  TenzzaColumnView *,
-                                                  TenzzaColumnView *,
-                                                  int32_t);
-
 typedef int32_t (*TenzzaLocalDictCountPredFn)(const TenzzaColumnView *,
                                               int32_t,
                                               const TenzzaLikePatternDesc *,
@@ -133,13 +123,11 @@ typedef int32_t (*TenzzaLocalDictCountPredFn)(const TenzzaColumnView *,
 
 struct S1LocalDictAggApi {
     bool resolved;
-    TenzzaLocalDictSliceGroupAggFn slice_group_agg;
     TenzzaLocalDictCountPredFn count_pred;
 
     S1LocalDictAggApi()
-        : resolved(false), slice_group_agg(nullptr), count_pred(nullptr) {}
+        : resolved(false), count_pred(nullptr) {}
 
-    bool HasSliceGroupAgg() const { return slice_group_agg != nullptr; }
     bool HasCountPred() const { return count_pred != nullptr; }
 };
 
