@@ -26,6 +26,7 @@ inline constexpr uint32_t kStageMaxProjectCols = 16u;
 inline constexpr uint8_t kStageInstrFlagConstNull = 0x01u;
 inline constexpr uint8_t kStageInstrFlagChecked = 0x02u;
 inline constexpr uint8_t kStageInstrFlagUtf8 = 0x04u;
+inline constexpr uint8_t kStageInstrFlagLogicalCast = 0x08u;
 
 inline constexpr uint32_t kStageTargetCapNone = 0u;
 inline constexpr uint32_t kStageTargetCapWarp64 = (1u << 0);

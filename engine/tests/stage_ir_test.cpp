@@ -176,46 +176,57 @@ void TestLowerAndCanonicalizeLiteralInvariance() {
            bw2.words[1] == 0xDEADBEEFULL);
     assert(canon_w1.instrs[0].imm_i64 == 0LL && canon_w1.instrs[0].imm_u64 == 0ULL);
 
-    // Narrow-int compute width normalization vs exact cast/checked width preservation.
+    // Narrow-int compute width normalization vs exact width preservation on width-sensitive ops.
     StageIR narrow_ir{};
     narrow_ir.kind = StageKind::EXPR_PROJECT;
     narrow_ir.columns.push_back({TENZZA_DTYPE_I16, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+    // Width-preserving COLUMN / CONSTANT / BIT_AND / COALESCE normalize I16 -> 32b.
     narrow_ir.instrs.push_back(
         {TENZZA_EOP_COLUMN, 5u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u, 0u,
          kStageNoSlot, 0LL, 0ULL, 0u, {}});
     narrow_ir.instrs.push_back(
         {TENZZA_EOP_CONSTANT, 9u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u,
          kStageInvalidLoadId, kStageNoSlot, 7LL, 0ULL, 0u, {}});
-    // Unchecked narrow arithmetic -> norm_compute_width == 32.
     narrow_ir.instrs.push_back(
-        {TENZZA_EOP_ADD, 2u, 5u, 9u, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u, kStageInvalidLoadId,
+        {TENZZA_EOP_BIT_AND, 2u, 5u, 9u, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u, kStageInvalidLoadId,
          kStageNoSlot, 0LL, 0ULL, 0u, {}});
-    // Checked narrow arithmetic -> preserves exact width 16.
     narrow_ir.instrs.push_back(
-        {TENZZA_EOP_ADD, 11u, 5u, 9u, kStageNoReg, TENZZA_DTYPE_I16, kStageInstrFlagChecked, 0u,
+        {TENZZA_EOP_COALESCE, 6u, 2u, 9u, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u, kStageInvalidLoadId,
+         kStageNoSlot, 0LL, 0ULL, 0u, {}});
+    // Width-sensitive arithmetic/bit ops (ADD, BIT_NOT, BIT_SHL, CAST) preserve exact bit width!
+    narrow_ir.instrs.push_back(
+        {TENZZA_EOP_ADD, 11u, 5u, 9u, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u,
          kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
-    // Cast to I8 -> preserves exact width 8.
     narrow_ir.instrs.push_back(
-        {TENZZA_EOP_CAST, 3u, 2u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I8, 0u, TENZZA_DTYPE_I16,
+        {TENZZA_EOP_BIT_NOT, 12u, 5u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I16, 0u, 0u,
+         kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+    narrow_ir.instrs.push_back(
+        {TENZZA_EOP_CAST, 3u, 6u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I8, 0u, TENZZA_DTYPE_I16,
          kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
     narrow_ir.sink.kind = StageKind::EXPR_PROJECT;
-    narrow_ir.sink.num_project_cols = 2u;
+    narrow_ir.sink.num_project_cols = 3u;
     narrow_ir.sink.project_regs[0] = 11u;
     narrow_ir.sink.project_dtypes[0] = TENZZA_DTYPE_I16;
-    narrow_ir.sink.project_regs[1] = 3u;
-    narrow_ir.sink.project_dtypes[1] = TENZZA_DTYPE_I8;
+    narrow_ir.sink.project_regs[1] = 12u;
+    narrow_ir.sink.project_dtypes[1] = TENZZA_DTYPE_I16;
+    narrow_ir.sink.project_regs[2] = 3u;
+    narrow_ir.sink.project_dtypes[2] = TENZZA_DTYPE_I8;
 
     StageIR narrow_canon;
     StageLiteralBindings narrow_bind;
     StageSignature narrow_sig;
     assert(CanonicalizeStageIR(narrow_ir, narrow_canon, narrow_bind, narrow_sig, err));
-    // Verify canonical sequential SSA renumbering: 5->0, 9->1, 2->2, 11->3, 3->4.
-    assert(narrow_canon.instrs[0].dst_reg == 0u);
-    assert(narrow_canon.instrs[1].dst_reg == 1u);
+    assert(ValidateStageIR(narrow_canon, err));
+    // Verify canonical sequential SSA renumbering: 5->0, 9->1, 2->2, 6->3, 11->4, 12->5, 3->6.
+    assert(narrow_canon.instrs[0].dst_reg == 0u && narrow_canon.instrs[0].norm_compute_width == 32u);
+    assert(narrow_canon.instrs[1].dst_reg == 1u && narrow_canon.instrs[1].norm_compute_width == 32u);
     assert(narrow_canon.instrs[2].dst_reg == 2u && narrow_canon.instrs[2].norm_compute_width == 32u);
-    assert(narrow_canon.instrs[3].dst_reg == 3u && narrow_canon.instrs[3].norm_compute_width == 16u);
-    assert(narrow_canon.instrs[4].dst_reg == 4u && narrow_canon.instrs[4].norm_compute_width == 8u);
-    assert(narrow_canon.sink.project_regs[0] == 3u && narrow_canon.sink.project_regs[1] == 4u);
+    assert(narrow_canon.instrs[3].dst_reg == 3u && narrow_canon.instrs[3].norm_compute_width == 32u);
+    assert(narrow_canon.instrs[4].dst_reg == 4u && narrow_canon.instrs[4].norm_compute_width == 16u);
+    assert(narrow_canon.instrs[5].dst_reg == 5u && narrow_canon.instrs[5].norm_compute_width == 16u);
+    assert(narrow_canon.instrs[6].dst_reg == 6u && narrow_canon.instrs[6].norm_compute_width == 8u);
+    assert(narrow_canon.sink.project_regs[0] == 4u && narrow_canon.sink.project_regs[1] == 5u &&
+           narrow_canon.sink.project_regs[2] == 6u);
 }
 
 void TestColLoadTableDeduplication() {
@@ -979,6 +990,361 @@ void TestStageModuleCacheLifecycleAndB5() {
     }
 }
 
+void TestReviewHardeningAndEdgeCases() {
+    std::string err;
+
+    // 1. P1 #1: StageInstrMayThrow coverage (SQRT/LN/LOG10/BIT_SHL/ADD_MONTHS_INTERVAL/TRY_CAST+LogicalCast).
+    {
+        auto mk = [](uint8_t op, uint8_t dt, uint8_t flags = 0u) {
+            StageExprInstr ins{};
+            ins.opcode = op;
+            ins.result_dtype = dt;
+            ins.flags = flags;
+            return ins;
+        };
+        assert(StageInstrMayThrow(mk(TENZZA_EOP_SQRT, TENZZA_DTYPE_F64)));
+        assert(StageInstrMayThrow(mk(TENZZA_EOP_LN, TENZZA_DTYPE_F64)));
+        assert(StageInstrMayThrow(mk(TENZZA_EOP_LOG10, TENZZA_DTYPE_F64)));
+        assert(StageInstrMayThrow(mk(TENZZA_EOP_BIT_SHL, TENZZA_DTYPE_I64)));
+        assert(StageInstrMayThrow(mk(TENZZA_EOP_ADD_MONTHS_INTERVAL, TENZZA_DTYPE_I32)));
+        assert(!StageInstrMayThrow(mk(TENZZA_EOP_TRY_CAST, TENZZA_DTYPE_I64, 0u)));
+        assert(StageInstrMayThrow(mk(TENZZA_EOP_TRY_CAST, TENZZA_DTYPE_I64, kStageInstrFlagLogicalCast)));
+    }
+
+    // 2. P1 #1: ExprPredMayThrow walks backward cone even when [instr_begin, instr_end) is narrow,
+    //    AND SegmentDependsOnExprPredReg propagates through StageProbeStep out_build_rid_reg.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::FILTER_BITMASK;
+        ir.sink.kind = StageKind::FILTER_BITMASK;
+        ir.columns.push_back({TENZZA_DTYPE_F64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        ir.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u});
+        // Instr 0: COL f64 -> r0; Instr 1: SQRT(r0) -> r1 (throws); Instr 2: CONST 1.0 -> r2;
+        // Instr 3: GT(r1, r2) -> r3. Clause 0 spans ONLY [3, 4) — backward cone MUST still find SQRT!
+        ir.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_F64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        ir.instrs.push_back({TENZZA_EOP_SQRT, 1u, 0u, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_F64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        ir.instrs.push_back({TENZZA_EOP_CONSTANT, 2u, kStageNoReg, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_F64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot,
+                             static_cast<int64_t>(0x3FF0000000000000ULL), 0ULL, 0u, {}});
+        ir.instrs.push_back({TENZZA_EOP_GREATER_THAN, 3u, 1u, 2u, kStageNoReg,
+                             TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        ir.sip_bloom = {1u, 0u, 1u};
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 3u, kStageNoSlot, 3u, 4u});
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
+
+        StageIR canon;
+        StageLiteralBindings bind;
+        StageSignature sig;
+        assert(CanonicalizeStageIR(ir, canon, bind, sig, err));
+        // SQRT in upstream cone marked clause 0 as may_throw=1, preventing SIP_BLOOM from crossing it!
+        assert(canon.filters[0].kind == static_cast<uint8_t>(StageFilterKind::EXPR_PRED));
+        assert(canon.filters[0].may_throw == 1u);
+        assert(canon.filters[1].kind == static_cast<uint8_t>(StageFilterKind::SIP_BLOOM));
+    }
+    {
+        // Non-throwing EXPR_PRED defines probe key r0 -> probe produces build_rid r3 -> IN_LIST uses r3.
+        // IN_LIST MUST NOT reorder ahead of EXPR_PRED because of probe dependency propagation.
+        StageIR ir{};
+        ir.kind = StageKind::FILTER_BITMASK;
+        ir.sink.kind = StageKind::FILTER_BITMASK;
+        ir.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        ir.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 1u, 0u, 3u, 0u});
+        ir.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_I64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        ir.instrs.push_back({TENZZA_EOP_CONSTANT, 1u, kStageNoReg, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_I64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        ir.instrs.push_back({TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, kStageNoReg,
+                             TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        StageProbeStep p{};
+        p.kind = StageProbeKind::UNIQUE_INNER;
+        p.build_table_id = 1u;
+        p.num_keys = 1u;
+        p.key_regs[0] = 0u;
+        p.key_dtypes[0] = TENZZA_DTYPE_I64;
+        p.out_build_rid_reg = 3u;
+        ir.probes.push_back(p);
+        StageInListSpec il{};
+        il.load_id = 1u;
+        il.dtype = TENZZA_DTYPE_I64;
+        il.raw_values = {10ULL, 20ULL};
+        ir.in_lists.push_back(il);
+        // Omitted span (0, 0) tests backward cone + probe fixed-point propagation!
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 2u, kStageNoSlot, 0u, 0u});
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, 0u, 0u, 0u});
+
+        StageIR canon;
+        StageLiteralBindings bind;
+        StageSignature sig;
+        assert(CanonicalizeStageIR(ir, canon, bind, sig, err));
+        assert(canon.filters[0].kind == static_cast<uint8_t>(StageFilterKind::EXPR_PRED));
+        assert(canon.filters[1].kind == static_cast<uint8_t>(StageFilterKind::IN_LIST));
+    }
+
+    // 3. P1 #4: ValidateStageIR rejects undefined INDEXED_GATHER on sip_bloom/in_lists,
+    //    VARCHAR register operand on scalar ops (allowing IS_NULL/REFERENCE), and agg val_reg dtype mismatch.
+    {
+        StageIR bad_sb{};
+        bad_sb.kind = StageKind::FILTER_BITMASK;
+        bad_sb.sink.kind = StageKind::FILTER_BITMASK;
+        bad_sb.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 0u, 0u, 9u, 0u});
+        bad_sb.sip_bloom = {1u, 0u, 0u};
+        assert(!ValidateStageIR(bad_sb, err));
+
+        StageIR bad_il{};
+        bad_il.kind = StageKind::FILTER_BITMASK;
+        bad_il.sink.kind = StageKind::FILTER_BITMASK;
+        bad_il.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 0u, 0u, 9u, 0u});
+        StageInListSpec il{};
+        il.load_id = 0u;
+        il.dtype = TENZZA_DTYPE_I64;
+        il.raw_values = {1ULL};
+        bad_il.in_lists.push_back(il);
+        bad_il.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, 0u, 0u, 0u});
+        assert(!ValidateStageIR(bad_il, err));
+
+        // VARCHAR register passed to scalar EQUAL must fail; passed to IS_NULL / REFERENCE succeeds.
+        StageIR v_ir{};
+        v_ir.kind = StageKind::EXPR_PROJECT;
+        v_ir.sink.kind = StageKind::EXPR_PROJECT;
+        v_ir.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::VARCHAR_DICT_REF, 1u, 0u, 0u, 0u, kStageNoReg, 0u});
+        v_ir.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg,
+                               TENZZA_DTYPE_VARCHAR, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        v_ir.instrs.push_back({TENZZA_EOP_EQUAL, 1u, 0u, 0u, kStageNoReg,
+                               TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        v_ir.sink.num_project_cols = 1u;
+        v_ir.sink.project_regs[0] = 1u;
+        v_ir.sink.project_dtypes[0] = TENZZA_DTYPE_BOOL;
+        assert(!ValidateStageIR(v_ir, err));
+
+        v_ir.instrs[1] = {TENZZA_EOP_REFERENCE, 1u, 0u, kStageNoReg, kStageNoReg,
+                          TENZZA_DTYPE_VARCHAR, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}};
+        v_ir.instrs.push_back({TENZZA_EOP_IS_NULL, 2u, 1u, kStageNoReg, kStageNoReg,
+                               TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        v_ir.sink.project_regs[0] = 2u;
+        assert(ValidateStageIR(v_ir, err));
+
+        // Agg val_reg dtype mismatch rejected; U32 dict code for VARCHAR val_dtype allowed;
+        // unused filter_mask_idx zeroed on canonicalization (P2 #4).
+        StageIR agg_ir{};
+        agg_ir.kind = StageKind::AGG_UNGROUPED;
+        agg_ir.sink.kind = StageKind::AGG_UNGROUPED;
+        agg_ir.sink.agg_mode = StageAggMode::UNGROUPED_A0;
+        agg_ir.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        agg_ir.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg,
+                                 TENZZA_DTYPE_I64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        agg_ir.sink.num_aggs = 1u;
+        agg_ir.sink.aggs[0] = {TENZZA_AGG_OP_SUM_F64, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64,
+                               0u, 1u, 0u, 9u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        assert(!ValidateStageIR(agg_ir, err)); // I64 reg vs F64 val_dtype -> rejected!
+
+        agg_ir.sink.aggs[0].agg_op = TENZZA_AGG_OP_SUM_I128;
+        agg_ir.sink.aggs[0].val_dtype = TENZZA_DTYPE_I64;
+        agg_ir.sink.aggs[0].out_dtype = TENZZA_DTYPE_I128;
+        StageIR agg_c1, agg_c2;
+        StageLiteralBindings ab1, ab2;
+        StageSignature as1, as2;
+        assert(CanonicalizeStageIR(agg_ir, agg_c1, ab1, as1, err));
+        assert(agg_c1.sink.aggs[0].filter_mask_idx == 0u);
+        agg_ir.sink.aggs[0].filter_mask_idx = 0u;
+        assert(CanonicalizeStageIR(agg_ir, agg_c2, ab2, as2, err));
+        assert(as1 == as2);
+
+        // Dict U32 code feeding VARCHAR aggregate val_dtype is accepted.
+        StageIR dict_agg{};
+        dict_agg.kind = StageKind::AGG_UNGROUPED;
+        dict_agg.sink.kind = StageKind::AGG_UNGROUPED;
+        dict_agg.sink.agg_mode = StageAggMode::UNGROUPED_A0;
+        dict_agg.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::VARCHAR_DICT_REF, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        dict_agg.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg,
+                                   TENZZA_DTYPE_U32, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        dict_agg.sink.num_aggs = 1u;
+        dict_agg.sink.aggs[0] = {TENZZA_AGG_OP_COUNT, TENZZA_DTYPE_VARCHAR, TENZZA_DTYPE_I64,
+                                 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        assert(ValidateStageIR(dict_agg, err));
+    }
+
+    // 4. P2: CanUseInListBitset boundary spans (INT64_MIN..INT64_MAX, span 63 vs 64).
+    {
+        const uint64_t imin = static_cast<uint64_t>(INT64_MIN);
+        const uint64_t imax = static_cast<uint64_t>(INT64_MAX);
+        assert(!CanUseInListBitset(TENZZA_DTYPE_I64, {imin, imax}));
+        assert(CanUseInListBitset(TENZZA_DTYPE_I64, {imin, imin + 63ULL}));
+        assert(!CanUseInListBitset(TENZZA_DTYPE_I64, {imin, imin + 64ULL}));
+        assert(CanUseInListBitset(TENZZA_DTYPE_I32, {static_cast<uint64_t>(-32LL), 31ULL}));
+        assert(!CanUseInListBitset(TENZZA_DTYPE_I32, {static_cast<uint64_t>(-32LL), 32ULL}));
+        assert(CanUseInListBitset(TENZZA_DTYPE_U64, {100ULL, 163ULL}));
+        assert(!CanUseInListBitset(TENZZA_DTYPE_U64, {100ULL, 164ULL}));
+    }
+
+    // 5. P2: NaN / -0.0 float literal bit preservation, 5-arg vs 6-arg canonicalization parity,
+    //    CASE_WHEN/COALESCE/IS_NULL lowering, count > 256 & STRING_PRED_REF >= 255 fail-closed,
+    //    and StageColLoadTable dtype conflict & non-aliasing.
+    {
+        TenzzaColumnView col = MakeFlatCol(TENZZA_DTYPE_F64, 1u);
+        TenzzaExprProgramDesc p{};
+        p.num_instructions = 6u;
+        p.output_reg = 5u;
+        p.output_dtype = TENZZA_DTYPE_F64;
+        p.num_inputs = 1u;
+        p.max_live_regs = 6u;
+        const uint64_t neg_zero_bits = 0x8000000000000000ULL;
+        const uint64_t qnan_bits = 0x7FF8000000000000ULL;
+        p.instructions[0] = {TENZZA_EOP_COLUMN, 0u, 0u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u, 0LL, 0ULL};
+        p.instructions[1] = {TENZZA_EOP_IS_NULL, 1u, 0u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, 0LL, 0ULL};
+        p.instructions[2] = {TENZZA_EOP_CONSTANT, 2u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u, static_cast<int64_t>(neg_zero_bits), 0ULL};
+        p.instructions[3] = {TENZZA_EOP_CONSTANT, 3u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u, static_cast<int64_t>(qnan_bits), 0ULL};
+        p.instructions[4] = {TENZZA_EOP_COALESCE, 4u, 0u, 2u, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u, 0LL, 0ULL};
+        p.instructions[5] = {TENZZA_EOP_CASE_WHEN, 5u, 1u, 3u, 4u, TENZZA_DTYPE_F64, 0u, 0u, 0LL, 0ULL};
+
+        StageIR raw, c5, c6;
+        StageLiteralBindings raw_lit, b5, b6;
+        StageSignature s5, s6;
+        assert(LowerExprProgramToStageIR(p, &col, 1u, TENZZA_DTYPE_F64, raw, raw_lit, err));
+        assert(raw.instrs[2].const_slot_idx == 0u && raw.instrs[3].const_slot_idx == 1u);
+        assert(CanonicalizeStageIR(raw, c5, b5, s5, err));
+        assert(CanonicalizeStageIR(raw, &raw_lit, c6, b6, s6, err));
+        assert(s5 == s6 && b5 == b6 && c5 == c6);
+        assert(b5.words.size() == 2u && b5.words[0] == neg_zero_bits && b5.words[1] == qnan_bits);
+
+        // Fail-closed count > 256 and STRING_PRED_REF src0_reg == 255.
+        assert(!LowerExprProgramToStageIR(p, &col, 257u, TENZZA_DTYPE_F64, raw, raw_lit, err));
+        TenzzaExprProgramDesc bad_sp{};
+        bad_sp.num_instructions = 1u;
+        bad_sp.output_reg = 0u;
+        bad_sp.output_dtype = TENZZA_DTYPE_BOOL;
+        bad_sp.instructions[0] = {TENZZA_EOP_STRING_PRED_REF, 0u, 255u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, 0LL, 0ULL};
+        assert(!LowerExprProgramToStageIR(bad_sp, nullptr, 0u, TENZZA_DTYPE_BOOL, raw, raw_lit, err));
+
+        // StageColLoadTable dtype conflict & distinct-column non-aliasing.
+        StageColLoadTable tbl;
+        bool conflict = false;
+        assert(tbl.Intern({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u}, &conflict) == 0u);
+        assert(!conflict);
+        assert(tbl.Intern({TENZZA_DTYPE_F64, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u}, &conflict) == kStageInvalidLoadId);
+        assert(conflict);
+        assert(tbl.Intern({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 2u, 0u, kStageNoReg, 0u}, &conflict) == 1u);
+        assert(tbl.Intern({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 1u, 1u, 0u, kStageNoReg, 0u}, &conflict) == 2u);
+        assert(tbl.Intern({TENZZA_DTYPE_I64, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 1u, 0u, kStageNoReg, 0u}, &conflict) == 3u);
+        assert(tbl.Size() == 4u);
+    }
+
+    // 6. P1 #3: StageModuleCache sync job-stealing & concurrent Clear(true) race
+    //    (zero stale .bin resurrection and sync caller never receives bogus MISS_ENQUEUED).
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool blocker_started = false;
+        bool release_blocker = false;
+        bool sync_compile_started = false;
+        bool release_sync_compile = false;
+        std::atomic<int> blocker_compiles{0};
+        std::atomic<int> stolen_compiles{0};
+        std::atomic<int> race_compiles{0};
+        std::mutex disk_mu;
+        std::vector<std::string> disk_files;
+
+        StageCompileCallbacks cb{};
+        cb.compile_to_binary = [&](const StageCompileRequest &req,
+                                   std::vector<uint8_t> &out,
+                                   const std::atomic<bool> &) -> bool {
+            if (req.key.ir_hash == "e5expr_block_worker") {
+                blocker_compiles.fetch_add(1, std::memory_order_relaxed);
+                std::unique_lock<std::mutex> lk(mu);
+                blocker_started = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release_blocker; });
+            } else if (req.key.ir_hash == "e5expr_steal_me") {
+                stolen_compiles.fetch_add(1, std::memory_order_relaxed);
+            } else if (req.key.ir_hash == "e5expr_clear_race") {
+                const int n = race_compiles.fetch_add(1, std::memory_order_relaxed);
+                if (n == 0) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    sync_compile_started = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&] { return release_sync_compile; });
+                }
+            }
+            out.assign(req.key.ir_hash.begin(), req.key.ir_hash.end());
+            return true;
+        };
+        cb.load_binary = [](const StageCacheKey &,
+                            const std::vector<uint8_t> &bytes,
+                            const std::atomic<bool> &) -> StageModuleHandle {
+            return std::make_shared<std::string>(bytes.begin(), bytes.end());
+        };
+        cb.store_disk = [&](const StageCacheKey &key, const std::vector<uint8_t> &) -> bool {
+            std::lock_guard<std::mutex> lk(disk_mu);
+            disk_files.push_back(key.ir_hash);
+            return true;
+        };
+        cb.clear_disk = [&]() {
+            std::lock_guard<std::mutex> lk(disk_mu);
+            disk_files.clear();
+        };
+
+        StageModuleCache cache(16u, 8u, std::move(cb));
+        StageModuleHandle mod;
+        // Occupy worker with slow job, queue second job, then steal it synchronously!
+        assert(cache.LookupOrEnqueueAsync(MakeReq("e5expr_block_worker"), mod) ==
+               StageCacheStatus::MISS_ENQUEUED);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return blocker_started; });
+        }
+        assert(cache.LookupOrEnqueueAsync(MakeReq("e5expr_steal_me"), mod) ==
+               StageCacheStatus::MISS_ENQUEUED);
+        assert(cache.LookupOrCompileSync(MakeReq("e5expr_steal_me"), mod) ==
+               StageCacheStatus::COMPILED_SYNC);
+        assert(stolen_compiles.load() == 1);
+        assert(*std::static_pointer_cast<std::string>(mod) == "e5expr_steal_me");
+
+        // Clear(true) while blocker_worker is mid-compile -> blocker must NEVER resurrect .bin!
+        cache.Clear(/*clear_disk=*/true);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_blocker = true;
+        }
+        cv.notify_all();
+        // Wait for blocker worker to finish its stale compile before inspecting disk_files.
+        for (int spin = 0; spin < 200 && cache.Stats().pending_jobs > 0u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        {
+            std::lock_guard<std::mutex> lk(disk_mu);
+            assert(disk_files.empty());
+        }
+
+        // Sync compile interrupted by Clear(true) MUST retry under new generation (never return MISS_ENQUEUED).
+        StageCacheStatus sync_st = StageCacheStatus::MISS_ENQUEUED;
+        StageModuleHandle race_mod;
+        std::thread sync_th([&] {
+            sync_st = cache.LookupOrCompileSync(MakeReq("e5expr_clear_race"), race_mod);
+        });
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return sync_compile_started; });
+        }
+        cache.Clear(/*clear_disk=*/true);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_sync_compile = true;
+        }
+        cv.notify_all();
+        sync_th.join();
+        assert(sync_st == StageCacheStatus::COMPILED_SYNC);
+        assert(race_mod != nullptr &&
+               *std::static_pointer_cast<std::string>(race_mod) == "e5expr_clear_race");
+        assert(race_compiles.load() == 2);
+        {
+            std::lock_guard<std::mutex> lk(disk_mu);
+            // Only the post-Clear() generation's .bin is persisted (never the stale gen 0).
+            assert(disk_files.size() == 1u && disk_files[0] == "e5expr_clear_race");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -988,6 +1354,7 @@ int main() {
     TestMayThrowBarrierAndValidationFailClosed();
     TestDiskAndSeedCacheIsolation();
     TestStageModuleCacheLifecycleAndB5();
+    TestReviewHardeningAndEdgeCases();
     std::puts("stage_ir_test: ALL PASSED");
     return 0;
 }

@@ -143,6 +143,7 @@ void StageModuleCache::Clear(bool clear_disk) {
     retired.Clear();
 
     if (clear_disk && callbacks_.clear_disk) {
+        std::lock_guard<std::mutex> disk_lk(disk_io_mu_);
         try {
             callbacks_.clear_disk();
         } catch (...) {
@@ -179,7 +180,9 @@ StageCacheStatus StageModuleCache::LookupOrCompileSync(const StageCompileRequest
 }
 
 StageModuleHandle StageModuleCache::CompileAndLoad(const StageCompileRequest &req,
+                                                   std::vector<uint8_t> &binary_out,
                                                    uint64_t &compile_us_out) noexcept {
+    binary_out.clear();
     compile_us_out = 0ULL;
     if (!callbacks_.compile_to_binary || !callbacks_.load_binary ||
         stopping_.load(std::memory_order_acquire)) {
@@ -187,28 +190,52 @@ StageModuleHandle StageModuleCache::CompileAndLoad(const StageCompileRequest &re
     }
     const auto t0 = SteadyClock::now();
     try {
-        std::vector<uint8_t> binary;
-        if (!callbacks_.compile_to_binary(req, binary, stopping_) || binary.empty()) {
+        if (!callbacks_.compile_to_binary(req, binary_out, stopping_) || binary_out.empty()) {
+            binary_out.clear();
             compile_us_out = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0)
                     .count());
             return {};
         }
-        if (stopping_.load(std::memory_order_acquire)) return {};
-        StageModuleHandle mod = callbacks_.load_binary(req.key, binary, stopping_);
+        if (stopping_.load(std::memory_order_acquire)) {
+            binary_out.clear();
+            return {};
+        }
+        StageModuleHandle mod = callbacks_.load_binary(req.key, binary_out, stopping_);
         compile_us_out = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0)
                 .count());
-        if (!mod) return {};
-        if (callbacks_.store_disk && !stopping_.load(std::memory_order_acquire)) {
-            (void)callbacks_.store_disk(req.key, binary);
+        if (!mod) {
+            binary_out.clear();
+            return {};
         }
         return mod;
     } catch (...) {
+        binary_out.clear();
         compile_us_out = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0)
                 .count());
         return {};
+    }
+}
+
+void StageModuleCache::PersistBinaryIfCurrent(const StageCacheKey &key,
+                                              uint64_t gen,
+                                              const std::vector<uint8_t> &binary) noexcept {
+    if (!callbacks_.store_disk || binary.empty() || stopping_.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Lock order strictly disk_io_mu_ -> mu_. Serializes against Clear(true) so a stale
+    // pre-Clear() compilation can never resurrect a .bin file after Clear(true) completes.
+    std::lock_guard<std::mutex> disk_lk(disk_io_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || gen != generation_) return;
+    }
+    try {
+        (void)callbacks_.store_disk(key, binary);
+    } catch (...) {
+        return;
     }
 }
 
@@ -296,7 +323,7 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
                                               bool block,
                                               bool allow_seed) {
     module_out.reset();
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         std::shared_ptr<Entry> entry;
         std::shared_ptr<Job> stolen_job;
         uint64_t gen = 0ULL;
@@ -365,11 +392,18 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
         }
 
         if (stolen_job) {
+            std::vector<uint8_t> binary;
             uint64_t compile_us = 0ULL;
-            StageModuleHandle mod = CompileAndLoad(stolen_job->req, compile_us);
-            return PublishCompiled(stolen_job->req.key, stolen_job->entry, stolen_job->generation,
-                                   std::move(mod), compile_us, /*from_sync=*/true,
-                                   /*clear_worker_active=*/false, module_out);
+            StageModuleHandle mod = CompileAndLoad(stolen_job->req, binary, compile_us);
+            if (mod) PersistBinaryIfCurrent(stolen_job->req.key, stolen_job->generation, binary);
+            const StageCacheStatus st = PublishCompiled(
+                stolen_job->req.key, stolen_job->entry, stolen_job->generation, std::move(mod),
+                compile_us, /*from_sync=*/true, /*clear_worker_active=*/false, module_out);
+            if (st == StageCacheStatus::MISS_ENQUEUED &&
+                !stopping_.load(std::memory_order_acquire)) {
+                continue;
+            }
+            return st;
         }
 
         if (!run_disk_then_compile) return StageCacheStatus::STOPPED;
@@ -504,12 +538,21 @@ StageCacheStatus StageModuleCache::LookupImpl(const StageCompileRequest &req,
             return early_status;
         }
 
+        std::vector<uint8_t> binary;
         uint64_t compile_us = 0ULL;
-        StageModuleHandle mod = CompileAndLoad(req, compile_us);
-        return PublishCompiled(req.key, entry, gen, std::move(mod), compile_us,
-                               /*from_sync=*/true, /*clear_worker_active=*/false, module_out);
+        StageModuleHandle mod = CompileAndLoad(req, binary, compile_us);
+        if (mod) PersistBinaryIfCurrent(req.key, gen, binary);
+        const StageCacheStatus st = PublishCompiled(
+            req.key, entry, gen, std::move(mod), compile_us,
+            /*from_sync=*/true, /*clear_worker_active=*/false, module_out);
+        if (st == StageCacheStatus::MISS_ENQUEUED &&
+            !stopping_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        return st;
     }
-    return StageCacheStatus::STOPPED;
+    return stopping_.load(std::memory_order_acquire) ? StageCacheStatus::STOPPED
+                                                     : StageCacheStatus::COMPILE_FAILED;
 }
 
 void StageModuleCache::WorkerLoop() {
@@ -540,8 +583,10 @@ void StageModuleCache::WorkerLoopBody() {
             worker_active_ = true;
         }
 
+        std::vector<uint8_t> binary;
         uint64_t compile_us = 0ULL;
-        StageModuleHandle mod = CompileAndLoad(job->req, compile_us);
+        StageModuleHandle mod = CompileAndLoad(job->req, binary, compile_us);
+        if (mod) PersistBinaryIfCurrent(job->req.key, job->generation, binary);
         StageModuleHandle ignored_out;
         (void)PublishCompiled(job->req.key, job->entry, job->generation, std::move(mod),
                               compile_us, /*from_sync=*/false, /*clear_worker_active=*/true,

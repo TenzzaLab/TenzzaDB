@@ -175,7 +175,11 @@ private:
     void EnsureWorkerStartedLocked();
     void RemoveInflightLocked(const std::shared_ptr<Entry> &target);
     StageModuleHandle CompileAndLoad(const StageCompileRequest &req,
+                                     std::vector<uint8_t> &binary_out,
                                      uint64_t &compile_us_out) noexcept;
+    void PersistBinaryIfCurrent(const StageCacheKey &key,
+                                uint64_t gen,
+                                const std::vector<uint8_t> &binary) noexcept;
     StageCacheStatus PublishCompiled(const StageCacheKey &key,
                                      const std::shared_ptr<Entry> &entry,
                                      uint64_t gen,
@@ -192,6 +196,8 @@ private:
     StageCompileCallbacks callbacks_;
 
     mutable std::mutex mu_;
+    // Serializes store_disk against Clear(true) clear_disk; lock order strictly disk_io_mu_ -> mu_.
+    std::mutex disk_io_mu_;
     std::condition_variable work_cv_;
     std::condition_variable done_cv_;
     CompletedLru completed_;
