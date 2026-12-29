@@ -1237,6 +1237,8 @@ bool GpuScanSource::NextDeviceTableMorsel(DeviceId dev_id, TenzzaStream, uint32_
     if (stacked_filter_opt_ && mt.row_count > 0ULL) {
         ScopedActivePlanGuard fg(state_, &stacked_filter_opt_->phys_plan);
         mt = scan_source_detail::ApplyFilterNodeOnMorselCore(state_, *stacked_filter_opt_, std::move(mt));
+    } else if (stacked_filter_opt_) {
+        mt = MakeEmptyNodeTable(*stacked_filter_opt_, static_cast<int32_t>(dev_id));
     }
     tout = std::move(mt); emitted_rows_ += tout.row_count; ++next_morsel_id_; return true;
 }
