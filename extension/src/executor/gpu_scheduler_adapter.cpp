@@ -93,6 +93,40 @@ bool MarkFallback(TenzzaSchedulerPolicy pol, const std::string &rsn, GpuSchedule
     out.executed_on_gpu_scheduler = false; out.is_gpu_policy_fallback = (pol == TenzzaSchedulerPolicy::GPU);
     out.fallback_reason = rsn; return false;
 }
+bool IsTightVramRc(int32_t rc) { return rc == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS || rc == TENZZA_PRIM_ERR_DEVICE_ALLOC; }
+std::string FormatGpuSchedRcReason(const char *op, int32_t rc) {
+    static const char *const kWhy[] = {"invalid_arg", "unsupported_dtype", "device_oom", "kernel_launch_failed",
+        "group_or_expr_overflow", "vram_headroom_or_chunk_bounds", "cancelled", "io_error", "unsupported_kernel_shape"};
+    const int32_t idx = -rc - 1;
+    return std::string("[OWNER:AQE_RUNTIME] ") + op + ((idx >= 0 && idx < 9) ? (std::string("_") + kWhy[idx]) : ("_status_" + std::to_string(rc)));
+}
+bool ReclaimUnpinnedStoreForGpuSched(const PrimitivesApiTable &papi, int32_t dev_i32, uint64_t target_bytes, uint64_t *budget_out = nullptr) {
+    TenzzaMemoryArbitratorStats before{}, after{};
+    if (!papi.mem_arbitrator_stats || papi.mem_arbitrator_stats(dev_i32, &before) != TENZZA_PRIM_OK || before.store_live_bytes == 0ULL) return false;
+    const uint64_t unpinned = (before.store_live_bytes > before.store_pinned_bytes) ? (before.store_live_bytes - before.store_pinned_bytes) : 0ULL;
+    if (unpinned == 0ULL) return false;
+    const uint64_t want = (target_bytes > 0ULL && target_bytes < unpinned) ? target_bytes : unpinned;
+    uint64_t reclaimed = 0ULL, r2 = 0ULL;
+    if (dev_i32 == 0) { if (const auto *s = NativeEngineBackend::FastGpuColumnStoreAPI()) { if (s->evict_to_free) (void)s->evict_to_free(want, &reclaimed); } }
+    if (reclaimed < want && papi.mem_reclaim) { (void)papi.mem_reclaim(dev_i32, (want - reclaimed) + before.query_pool_cached_bytes + before.scratch_live_bytes, &r2); reclaimed += r2; }
+    const bool have_after = (papi.mem_arbitrator_stats(dev_i32, &after) == TENZZA_PRIM_OK);
+    if (have_after && budget_out && after.effective_budget_bytes > 0ULL) {
+        const uint64_t live = after.store_live_bytes + after.query_live_bytes + after.scratch_live_bytes;
+        const uint64_t free_b = (after.effective_budget_bytes > live) ? (after.effective_budget_bytes - live) : 0ULL;
+        *budget_out = (free_b > 0ULL) ? free_b : after.effective_budget_bytes;
+    }
+    return reclaimed > 0ULL || (have_after && after.store_live_bytes < before.store_live_bytes);
+}
+template <typename Fn>
+bool RunGpuSchedAttempt(const PrimitivesApiTable &papi, const PoolKey &pkey, const TenzzaGpuSchedulerConfig &cfg,
+                        int32_t dev_i32, uint64_t &live_budget, Fn exec_fn, int32_t &rc_out) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        { ExclusiveGpuSchedHandle sh(papi, pkey, cfg); if (!sh.Handle()) return false; rc_out = exec_fn(sh.Handle()); HandlePrimStatus(rc_out, sh); }
+        const uint64_t tgt = (live_budget > 0ULL) ? std::min<uint64_t>(live_budget, 512ULL << 20) : (512ULL << 20);
+        if (!(attempt == 0 && IsTightVramRc(rc_out) && ReclaimUnpinnedStoreForGpuSched(papi, dev_i32, tgt, &live_budget))) break;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -151,37 +185,35 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
     const PoolKey pkey{dev_i32, 0ULL, 0ULL, 1024u, 3u, 64u, 1u, 1u};
     const uint32_t ng = static_cast<uint32_t>(plan.group_key_outs.size()), na = static_cast<uint32_t>(plan.agg_specs.size());
 
+    uint64_t live_budget = sin.live_effective_budget_bytes;
     auto finish_agg = [&](uint64_t rows, const GpuSchedAggHostBufs &bufs, const TenzzaGpuSchedulerStats &st,
                           const char *vid, const char *fam) -> bool {
         if (!EmitGpuSchedAggResultToCollection(exec_ctx.client, plan, rows, bufs, out_collection, err)) return MarkFallback(policy, err, out);
         out.executed_on_gpu_scheduler = true; out.stats = st; out.variant_id = vid; out.operator_family = fam; return true;
     };
     auto run_spill_agg = [&]() -> bool {
-        ExclusiveGpuSchedHandle sh(papi, pkey, cfg);
-        if (!sh.Handle()) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
         const uint32_t mg = ComputeSafeSpillAggMaxGroups(plan.tz_handle->total_rows());
         GpuSchedAggHostBufs bufs; bufs.Allocate(ng, na, mg);
-        TenzzaGpuSchedSpillAggDesc d; FillGpuSchedSpillAggDesc(plan, opts.query_id, opts.cancel_token_handle, sin.live_effective_budget_bytes, mg, bufs, d);
-        TenzzaGpuSchedSpillAggResult res{}; const int32_t rc = papi.gpu_scheduler_exec_spill_agg(sh.Handle(), &d, &res);
-        HandlePrimStatus(rc, sh);
-        if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] spill_agg_rc_" + std::to_string(rc), out);
+        TenzzaGpuSchedSpillAggResult res{}; int32_t rc = TENZZA_PRIM_OK;
+        if (!RunGpuSchedAttempt(papi, pkey, cfg, dev_i32, live_budget, [&](uint64_t h) {
+                TenzzaGpuSchedSpillAggDesc d; FillGpuSchedSpillAggDesc(plan, opts.query_id, opts.cancel_token_handle, live_budget, mg, bufs, d);
+                res = {}; return papi.gpu_scheduler_exec_spill_agg(h, &d, &res);
+            }, rc)) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
+        if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, FormatGpuSchedRcReason("spill_agg", rc), out);
         return finish_agg(res.out_group_count, bufs, res.stats, "gpu_scheduler.spill_agg", "gpu_scheduler_spill_agg");
     };
 
     if (plan.route == GpuSchedulerRouteKind::GpuSpillAgg) { if (!run_spill_agg()) return false; }
     else if (plan.route == GpuSchedulerRouteKind::GpuScanAgg) {
         int32_t rc = TENZZA_PRIM_OK; TenzzaGpuSchedScanAggResult res{}; GpuSchedAggHostBufs bufs;
-        {
-            ExclusiveGpuSchedHandle sh(papi, pkey, cfg);
-            if (!sh.Handle()) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
-            const uint32_t mg = ComputeSafeScanAggMaxGroups(plan.tz_handle->total_rows(), ng, na, sin.live_effective_budget_bytes);
-            bufs.Allocate(ng, na, mg);
-            TenzzaGpuSchedScanAggDesc d; FillGpuSchedScanAggDesc(plan, opts.query_id, opts.cancel_token_handle, mg, bufs, d);
-            rc = papi.gpu_scheduler_exec_scan_agg(sh.Handle(), &d, &res);
-            HandlePrimStatus(rc, sh);
-        }
+        if (!RunGpuSchedAttempt(papi, pkey, cfg, dev_i32, live_budget, [&](uint64_t h) {
+                const uint32_t mg = ComputeSafeScanAggMaxGroups(plan.tz_handle->total_rows(), ng, na, live_budget);
+                bufs.Allocate(ng, na, mg);
+                TenzzaGpuSchedScanAggDesc d; FillGpuSchedScanAggDesc(plan, opts.query_id, opts.cancel_token_handle, mg, bufs, d);
+                res = {}; return papi.gpu_scheduler_exec_scan_agg(h, &d, &res);
+            }, rc)) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
         if (rc == TENZZA_PRIM_ERR_OVERFLOW && plan.supports_spill) { if (!run_spill_agg()) return false; }
-        else if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scan_agg_rc_" + std::to_string(rc), out);
+        else if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, FormatGpuSchedRcReason("scan_agg", rc), out);
         else if (!finish_agg(res.out_group_count, bufs, res.stats, "gpu_scheduler.scan_agg", "gpu_scheduler_scan_agg")) return false;
     } else if (plan.route == GpuSchedulerRouteKind::GpuSipProbe) {
         if (!plan.sip_build_child) return MarkFallback(policy, "[OWNER:PLANNER_LOWER] missing_sip_build", out);
@@ -199,36 +231,35 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
         if (!BuildSipHostTables(plan, build_coll, st, null_bp, err)) return MarkFallback(policy, null_bp ? "[OWNER:AQE_RUNTIME] sip_null_build_payload" : err, out);
         DeviceBuffer d_bloom(st.bloom_bits.size() * 8u, dev_i32), d_keys(st.ht_keys.size() * 8u, dev_i32);
         DeviceBuffer d_occ(st.ht_occupied.size(), dev_i32), d_pay(st.ht_payloads.size() * 8u, dev_i32);
-        d_bloom.CopyFromHost(st.bloom_bits.data(), d_bloom.SizeBytes());
-        d_keys.CopyFromHost(st.ht_keys.data(), d_keys.SizeBytes());
-        d_occ.CopyFromHost(st.ht_occupied.data(), d_occ.SizeBytes());
-        d_pay.CopyFromHost(st.ht_payloads.data(), d_pay.SizeBytes());
+        d_bloom.CopyFromHost(st.bloom_bits.data(), d_bloom.SizeBytes()); d_keys.CopyFromHost(st.ht_keys.data(), d_keys.SizeBytes());
+        d_occ.CopyFromHost(st.ht_occupied.data(), d_occ.SizeBytes()); d_pay.CopyFromHost(st.ht_payloads.data(), d_pay.SizeBytes());
 
-        ExclusiveGpuSchedHandle sh(papi, pkey, cfg);
-        if (!sh.Handle()) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
-        const uint32_t mg = plan.sip_pair_mode
-            ? static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(65536ULL, plan.tz_handle->total_rows()), 4194304ULL))
-            : ComputeSafeScanAggMaxGroups(plan.tz_handle->total_rows(), ng, na, sin.live_effective_budget_bytes);
-        TenzzaGpuSchedSipProbeDesc d; TenzzaGpuSchedSipProbeResult res{};
+        TenzzaGpuSchedSipProbeResult res{}; int32_t rc = TENZZA_PRIM_OK;
+        std::vector<int64_t> rids; std::vector<uint64_t> bidx; std::vector<uint8_t> bval; GpuSchedAggHostBufs bufs;
+        const bool ran = RunGpuSchedAttempt(papi, pkey, cfg, dev_i32, live_budget, [&](uint64_t h) {
+            const uint32_t mg = plan.sip_pair_mode
+                ? static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(65536ULL, plan.tz_handle->total_rows()), 4194304ULL))
+                : ComputeSafeScanAggMaxGroups(plan.tz_handle->total_rows(), ng, na, live_budget);
+            TenzzaGpuSchedSipProbeDesc d; res = {};
+            if (plan.sip_pair_mode) {
+                rids.assign(mg, 0LL); bidx.assign(mg, 0ULL); bval.assign(mg, 0u);
+                int64_t *rp = rids.data(); uint64_t *bp = bidx.data(); uint8_t *vp = bval.data();
+                FillGpuSchedSipProbeDesc(plan, opts.query_id, opts.cancel_token_handle, st, d_bloom.As<uint64_t>(), d_keys.As<int64_t>(), d_occ.As<uint8_t>(), d_pay.As<int64_t>(), mg, nullptr, &rp, &bp, &vp, d);
+                return papi.gpu_scheduler_exec_sip_probe(h, &d, &res);
+            }
+            bufs.Allocate(ng, na, mg);
+            FillGpuSchedSipProbeDesc(plan, opts.query_id, opts.cancel_token_handle, st, d_bloom.As<uint64_t>(), d_keys.As<int64_t>(), d_occ.As<uint8_t>(), d_pay.As<int64_t>(), mg, &bufs, nullptr, nullptr, nullptr, d);
+            return papi.gpu_scheduler_exec_sip_probe(h, &d, &res);
+        }, rc);
+        d_bloom.Reset(); d_keys.Reset(); d_occ.Reset(); d_pay.Reset();
+        if (!ran) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
+        if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, FormatGpuSchedRcReason(plan.sip_pair_mode ? "sip_pair" : "sip_agg", rc), out);
         if (plan.sip_pair_mode) {
-            std::vector<int64_t> rids(mg, 0LL); std::vector<uint64_t> bidx(mg, 0ULL); std::vector<uint8_t> bval(mg, 0u);
-            int64_t *rp = rids.data(); uint64_t *bp = bidx.data(); uint8_t *vp = bval.data();
-            FillGpuSchedSipProbeDesc(plan, opts.query_id, opts.cancel_token_handle, st, d_bloom.As<uint64_t>(), d_keys.As<int64_t>(), d_occ.As<uint8_t>(), d_pay.As<int64_t>(), mg, nullptr, &rp, &bp, &vp, d);
-            const int32_t rc = papi.gpu_scheduler_exec_sip_probe(sh.Handle(), &d, &res);
-            d_bloom.Reset(); d_keys.Reset(); d_occ.Reset(); d_pay.Reset(); HandlePrimStatus(rc, sh);
-            if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] sip_pair_rc_" + std::to_string(rc), out);
             if (!EmitGpuSchedSipPairsToCollection(exec_ctx.client, plan, build_coll, res.out_row_or_group_count, rids, bidx, bval, out_collection, err))
                 return MarkFallback(policy, err, out);
             out.executed_on_gpu_scheduler = true; out.stats = res.stats;
             out.variant_id = "gpu_scheduler.sip_probe"; out.operator_family = "gpu_scheduler_sip_probe";
-        } else {
-            GpuSchedAggHostBufs bufs; bufs.Allocate(ng, na, mg);
-            FillGpuSchedSipProbeDesc(plan, opts.query_id, opts.cancel_token_handle, st, d_bloom.As<uint64_t>(), d_keys.As<int64_t>(), d_occ.As<uint8_t>(), d_pay.As<int64_t>(), mg, &bufs, nullptr, nullptr, nullptr, d);
-            const int32_t rc = papi.gpu_scheduler_exec_sip_probe(sh.Handle(), &d, &res);
-            d_bloom.Reset(); d_keys.Reset(); d_occ.Reset(); d_pay.Reset(); HandlePrimStatus(rc, sh);
-            if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] sip_agg_rc_" + std::to_string(rc), out);
-            if (!finish_agg(res.out_row_or_group_count, bufs, res.stats, "gpu_scheduler.sip_probe", "gpu_scheduler_sip_probe")) return false;
-        }
+        } else if (!finish_agg(res.out_row_or_group_count, bufs, res.stats, "gpu_scheduler.sip_probe", "gpu_scheduler_sip_probe")) return false;
     } else return false;
 
     stats_out.executed_on_gpu = true; stats_out.storage_backend = StorageBackendKind::DUCKDB;

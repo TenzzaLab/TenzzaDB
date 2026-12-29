@@ -885,3 +885,196 @@ print("CONCURRENT_4T_CLEAN_EXIT_OK")
     res = _run_isolated_python(script, timeout=180)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert "CONCURRENT_4T_CLEAN_EXIT_OK" in res.stdout
+
+
+def _create_tight_vram_switch_db(
+    tmp_path: Path, row_count: int = 16_000_000
+) -> tuple[Path, Path]:
+    """Creates a multi-column high-entropy .tzdb table reproducing 512 MiB auto->cpu->gpu reclaim."""
+    import tenzza
+
+    ref_db = tmp_path / "tight_ref.duckdb"
+    shell_db = tmp_path / "tight_shell.duckdb"
+    tzdb_path = tmp_path / "tight_shell.tight_facts.tzdb"
+
+    con = duckdb.connect(str(ref_db), config={"threads": "4"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE tight_facts AS
+            SELECT
+                CAST(i % 64 AS INTEGER) AS grp,
+                CASE
+                    WHEN (i % 122880) < 7680 AND (i % 16) = 0 THEN 7::INTEGER
+                    ELSE CAST(100 + ((i * 2654435761) & 65535) AS INTEGER)
+                END AS sel_k,
+                CAST((hash(i + 1) & 72057594037927935::UBIGINT)::BIGINT - 36028797018963968 AS BIGINT) AS p0,
+                CAST((hash(i + 2) & 72057594037927935::UBIGINT)::BIGINT - 36028797018963968 AS BIGINT) AS p1,
+                CAST((hash(i + 3) & 72057594037927935::UBIGINT)::BIGINT - 36028797018963968 AS BIGINT) AS p2,
+                CAST((hash(i + 4) & 72057594037927935::UBIGINT)::BIGINT - 36028797018963968 AS BIGINT) AS p3
+            FROM range({row_count}) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    shell = duckdb.connect(str(shell_db), config={"threads": "4"})
+    try:
+        shell.execute(
+            """
+            CREATE TABLE tight_facts (
+                grp INTEGER,
+                sel_k INTEGER,
+                p0 BIGINT,
+                p1 BIGINT,
+                p2 BIGINT,
+                p3 BIGINT
+            );
+            CHECKPOINT;
+            """
+        )
+    finally:
+        shell.close()
+
+    writer = tenzza.connect(ref_db, mode="auto", device="cpu", cpu_threads=4)
+    try:
+        row = writer.execute(
+            "SELECT * FROM tenzza_write_tzdb(?, 'tight_facts', 'SELECT * FROM tight_facts', 'none')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert row is not None and row[0] == row_count
+    finally:
+        writer.close()
+
+    return ref_db, shell_db
+
+
+def test_gpu_scheduler_tight_vram_512mb_auto_cpu_gpu_reclaim_and_readable_fallback(tmp_path):
+    gpu_device = _resolve_gpu_device()
+    if gpu_device is None:
+        pytest.skip("GPU device unavailable")
+
+    ref_db, shell_db = _create_tight_vram_switch_db(tmp_path, row_count=16_000_000)
+
+    switch_script = f"""
+{_COMMON_HELPER_SNIPPET}
+import duckdb, tenzza
+
+sql_dense = (
+    "SELECT grp, COUNT(*) AS cnt, SUM(p0) AS s0, SUM(p1) AS s1, SUM(p2) AS s2, SUM(p3) AS s3 "
+    "FROM tight_facts GROUP BY grp"
+)
+sql_sel = (
+    "SELECT grp, COUNT(*) AS cnt, SUM(p0) AS s0, SUM(p1) AS s1, SUM(p2) AS s2, SUM(p3) AS s3 "
+    "FROM tight_facts WHERE sel_k = 7 GROUP BY grp"
+)
+ref_con = duckdb.connect({str(ref_db)!r}, read_only=True)
+exp_dense = ref_con.execute(sql_dense).fetchall()
+exp_sel = ref_con.execute(sql_sel).fetchall()
+ref_con.close()
+
+con = tenzza.connect({str(shell_db)!r}, mode="auto", device={gpu_device!r}, scheduler="auto", read_only=True, cpu_threads=4)
+try:
+    # 1. Cold 'auto' routes OOC query to GpuScheduler with zero resident column-store cache.
+    r_auto = con.execute(sql_dense).fetchall()
+    assert_rows_equal(r_auto, exp_dense, label="512mb:cold_auto")
+    st1 = tenzza.scheduler_stats(con)
+    ss1 = tenzza.storage_stats(con)
+    assert st1.scheduler_policy == "auto", st1
+    assert st1.active_scheduler == "gpu", st1
+    assert st1.waves_executed > 0, st1
+    assert st1.gpu_fallback_to_cpu_count == 0, st1
+    assert ss1["resident_bytes"] == 0, ss1
+
+    # 2. Switch to 'cpu' -> loads unpinned columns into GpuColumnStore, filling most of 512 MiB budget.
+    con.execute("SET tenzza_scheduler = 'cpu'")
+    assert_rows_equal(con.execute(sql_sel).fetchall(), exp_sel, label="512mb:cpu_fill")
+    st2 = tenzza.scheduler_stats(con)
+    ss2 = tenzza.storage_stats(con)
+    assert st2.scheduler_policy == "cpu", st2
+    assert st2.active_scheduler == "cpu", st2
+    assert ss2["resident_bytes"] > (256 << 20), ss2
+
+    # 3. Switch BACK to 'gpu' (direct SQL): must reclaim unpinned cache and succeed on GpuScheduler.
+    con.execute("SET tenzza_scheduler = 'gpu'")
+    r_gpu = con.execute(sql_dense).fetchall()
+    assert_rows_equal(r_gpu, exp_dense, label="512mb:gpu_direct_reclaim")
+    st3 = tenzza.scheduler_stats(con)
+    ss3 = tenzza.storage_stats(con)
+    assert st3.scheduler_policy == "gpu", st3
+    assert st3.active_scheduler == "gpu", st3
+    assert st3.waves_executed > 0, st3
+    assert st3.gpu_fallback_to_cpu_count == 0, st3
+    assert st3.last_fallback_reason == "", st3
+    assert ss3["resident_bytes"] < ss2["resident_bytes"], (ss3, ss2)
+    assert ss3["eviction_count"] > ss2["eviction_count"], (ss3, ss2)
+
+    # 4. Re-fill store via 'cpu', then PREPARE/EXECUTE under 'gpu' -> also reclaims cleanly.
+    con.execute("SET tenzza_scheduler = 'cpu'")
+    con.execute("PREPARE p_tight AS " + sql_sel)
+    assert_rows_equal(con.execute("EXECUTE p_tight").fetchall(), exp_sel, label="512mb:prep_cpu_refill")
+    ss4 = tenzza.storage_stats(con)
+    assert ss4["resident_bytes"] > (256 << 20), ss4
+
+    con.execute("SET tenzza_scheduler = 'gpu'")
+    r_gpu2 = con.execute("EXECUTE p_tight").fetchall()
+    assert_rows_equal(r_gpu2, exp_sel, label="512mb:prep_gpu_reclaim")
+    st5 = tenzza.scheduler_stats(con)
+    ss5 = tenzza.storage_stats(con)
+    assert st5.active_scheduler == "gpu", st5
+    assert st5.waves_executed > 0, st5
+    assert st5.gpu_fallback_to_cpu_count == 0, st5
+    assert st5.last_fallback_reason == "", st5
+    assert ss5["resident_bytes"] < ss4["resident_bytes"], (ss5, ss4)
+    assert ss5["eviction_count"] > ss4["eviction_count"], (ss5, ss4)
+    assert query_live_vram_bytes(0) == 0
+finally:
+    con.close()
+print("TIGHT_512MB_SWITCH_RECLAIM_OK")
+"""
+    res = _run_isolated_python(
+        switch_script,
+        env_overrides={"TENZZA_VRAM_BUDGET_MB": "512"},
+        timeout=240,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "TIGHT_512MB_SWITCH_RECLAIM_OK" in res.stdout
+
+    # 5. Verify readable symbolic fallback reason (no raw scan_agg_rc_-N) on forced bounds failure.
+    fallback_script = f"""
+{_COMMON_HELPER_SNIPPET}
+import duckdb, tenzza
+
+sql = (
+    "SELECT grp, COUNT(*) AS cnt, SUM(p0) AS s0, SUM(p1) AS s1, SUM(p2) AS s2, SUM(p3) AS s3 "
+    "FROM tight_facts GROUP BY grp"
+)
+ref_con = duckdb.connect({str(ref_db)!r}, read_only=True)
+expected = ref_con.execute(sql).fetchall()
+ref_con.close()
+
+con = tenzza.connect({str(shell_db)!r}, mode="auto", device={gpu_device!r}, scheduler="gpu", read_only=True, cpu_threads=4)
+try:
+    rows = con.execute(sql).fetchall()
+    assert_rows_equal(rows, expected, label="8mb:readable_fallback_parity")
+    st = tenzza.scheduler_stats(con)
+    assert st.gpu_fallback_to_cpu_count >= 1, st
+    assert st.last_fallback_reason.startswith("[OWNER:AQE_RUNTIME] "), st
+    assert "_rc_-" not in st.last_fallback_reason, st
+    assert "scan_agg_rc_" not in st.last_fallback_reason, st
+    assert (
+        "vram_headroom_or_chunk_bounds" in st.last_fallback_reason
+        or "device_oom" in st.last_fallback_reason
+    ), st
+finally:
+    con.close()
+print("READABLE_FALLBACK_REASON_OK")
+"""
+    res_fb = _run_isolated_python(
+        fallback_script,
+        env_overrides={"TENZZA_VRAM_BUDGET_MB": "8"},
+        timeout=240,
+    )
+    assert res_fb.returncode == 0, f"stdout:\n{res_fb.stdout}\nstderr:\n{res_fb.stderr}"
+    assert "READABLE_FALLBACK_REASON_OK" in res_fb.stdout

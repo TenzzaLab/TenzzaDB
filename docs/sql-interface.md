@@ -51,7 +51,7 @@ Run a UTF-8 SQL file (or `--file -` for stdin) and emit machine-readable JSON:
   --file query.sql
 ```
 
-Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-status` prints a single JSON line to `stderr` merging the **26-column** `tenzza_status()` snapshot, the **9-column** `tenzza_storage_stats()` fields, and **9 GPU-Scheduler telemetry fields** (`scheduler_policy`, `active_scheduler`, `gpu_scheduler_waves_executed`, `gpu_scheduler_subpages_read`, `gpu_scheduler_subpages_skipped`, `gpu_scheduler_coalesced_ios`, `gpu_scheduler_spill_bytes`, `gpu_scheduler_unspill_bytes`, `gpu_scheduler_io_transport`) from **`tenzza_scheduler_stats()`**, keeping `stdout` clean and parseable.
+Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-status` prints a single JSON line to `stderr` merging the **26-column** `tenzza_status()` snapshot, the **9-column** `tenzza_storage_stats()` fields, and **9 GPU-Scheduler telemetry fields** (`scheduler_policy`, `active_scheduler`, `gpu_scheduler_waves_executed`, `gpu_scheduler_subpages_read`, `gpu_scheduler_subpages_skipped`, `gpu_scheduler_coalesced_ios`, `gpu_scheduler_spill_bytes`, `gpu_scheduler_unspill_bytes`, `gpu_scheduler_io_transport`) from **`tenzza_scheduler_stats()`**, keeping `stdout` clean and parseable. Note that `storage_backend` and `io_transport` in `--show-status` JSON come from `tenzza_storage_stats()`, whereas `gpu_scheduler_io_transport` reports the active `GpuScheduler` transport, and `kernel_tier` includes `fused` for fused/wave execution.
 
 The CLI writes one JSON object per row in a JSON array. Repeated column names receive the first available numeric suffix while preserving all original names. For example, `amount, amount, amount_1` becomes `amount, amount_2, amount_1`. Non-finite numbers use the strings `"NaN"`, `"inf"` and `"-inf"`, including inside nested values. SQL `NULL` stays JSON `null`.
 
@@ -107,13 +107,14 @@ For per-connection attach without patching global `duckdb.connect`, use `tenzza.
   - `tenzza_device`: `'auto'` (default) | `'cpu'` | `'gpu'` | `'cuda:N'` | `'gpu:N'`
   - `tenzza_expression_fusion`: `'auto'` (default) | `'on'` | `'off'`
   - `tenzza_scheduler`: `'auto'` (default) | `'cpu'` | `'gpu'` (case-insensitive; session `SET` at `SettingScope::LOCAL` overrides `TENZZA_SCHEDULER`; invalid values throw `InvalidInputException` with clean same-session recovery; dynamically re-evaluated on every `PREPARE`/`EXECUTE`)
-- **SQL Table & Copy Functions**:
+- **SQL Scalar, Table & Copy Functions**:
   - `tenzza_status()` — read-only 26-column execution telemetry (untouched)
   - `tenzza_storage_stats()` — read-only 9-column storage & VRAM cache telemetry
   - `tenzza_scheduler_stats()` — read-only, observer-safe, hook-exempt 16-column dual-scheduler telemetry (0 `dlopen`)
-  - `tenzza_warmup()` — idempotent zero-table-scan GPU runtime pre-warm
-  - `CALL tenzza_pin(table_name [, col_list])` / `CALL tenzza_unpin(table_name [, col_list])` — explicit VRAM pinning (`<= 80%` VRAM store budget, auto-invalidated on DML)
-  - `tenzza_scan_tzdb(path)`, `tenzza_write_tzdb(tzdb_path, table_name, source_sql [, outer_codec])`, `tenzza_append_tzdb(tzdb_path, source_sql [, outer_codec])`, `tenzza_delete_tzdb(tzdb_path, predicate_sql)`, `tenzza_compact_tzdb(tzdb_path)`, `tenzza_tzdb_info(tzdb_path)` (8 columns, column 8 `has_subpage_index`), `tenzza_tzdb_substream_stats(tzdb_path, col_name)`
+  - `SELECT tenzza_warmup()` — **scalar** SQL function (not a table function) for idempotent zero-table-scan GPU runtime pre-warm
+  - `CALL tenzza_pin(table_name [, ['col1', 'col2']])` / `CALL tenzza_unpin(table_name [, ['col1', 'col2']])` — explicit VRAM pinning (`col_list` is a `VARCHAR[]` list; `<= 80%` VRAM store budget, auto-invalidated on DML)
+  - `tenzza_scan_tzdb(path)` — direct DuckDB/CPU table-function reader (hook-exempt; does not dispatch to GPU or `GpuScheduler`). To query `.tzdb` files on GPU / `GpuScheduler`, attach them as companion sidecars (`<db_stem>.<table_name>.tzdb` alongside a checkpointed DuckDB shell table opened `read_only=True`).
+  - `tenzza_write_tzdb(tzdb_path, table_name, source_sql [, outer_codec])` (executes `source_sql` on a separate internal connection — use persistent tables or table functions like `range(...)`, not session `TEMP TABLE`s), `tenzza_append_tzdb(tzdb_path, source_sql [, outer_codec])`, `tenzza_delete_tzdb(tzdb_path, predicate_sql)`, `tenzza_compact_tzdb(tzdb_path)`, `tenzza_tzdb_info(tzdb_path)` (8 columns, column 8 `has_subpage_index`), `tenzza_tzdb_substream_stats(tzdb_path, col_name)`
   - `tenzza_plan_json(sql [, enable_optimizer := true])`
   - `read_vortex(path)`
   - `COPY ... TO 'path.tzdb' (FORMAT TENZZA [, CODEC '...'] [, SUBPAGE_INDEX true|false] [, SKIP_INDEX true|false])`
@@ -138,10 +139,13 @@ For per-connection attach without patching global `duckdb.connect`, use `tenzza.
 
 ## `.tzdb` vNext Sub-Page Format Controls & Compatibility
 
+- **GPU & `GpuScheduler` Querying (Companion Sidecar Attachment)**:
+  - `tenzza_scan_tzdb(path)` is a direct DuckDB/CPU table-function reader (hook-exempt; it does not dispatch to GPU or `GpuScheduler`).
+  - To query `.tzdb` files on GPU / `GpuScheduler`, place the `.tzdb` file as a companion sidecar (`<db_stem>.<table_name>.tzdb` alongside a checkpointed DuckDB shell table opened `read_only=True`) and query the table directly via standard SQL.
 - **Writer Controls**:
   - `COPY ... TO 'path.tzdb' (FORMAT TENZZA, SUBPAGE_INDEX true|false)` explicitly enables or disables the additive 16-way Sub-Page directory (`TZDB_FOOTER_FLAG_SUBPAGE_INDEX = 16u`, 7,680 rows per sub-page, 6 `TzdbSubPageLayoutKind`s `0..5`).
-  - `TENZZA_TZDB_EMIT_SUBPAGE_INDEX=0|1` sets the process-wide default for `COPY` and `tenzza_write_tzdb` when `SUBPAGE_INDEX` is not passed explicitly (unset defaults to **`true`**).
-  - Every row group enforces a per-RG **`<= +2%` size-inflation gate** (falling back to `TZDB_SP_LAYOUT_WHOLE_RG` when sub-page-aligned outer framing would inflate `compressed_bytes` by `> 2%`), while preserving `superblock.flags == 0` and `has_agg_stats == false`.
+  - `TENZZA_TZDB_EMIT_SUBPAGE_INDEX=0|1` sets the process-wide default for `COPY` and `tenzza_write_tzdb` when `SUBPAGE_INDEX` is not passed explicitly (unset defaults to **`true`**). `tenzza_write_tzdb` runs `source_sql` on a separate internal connection (use persistent tables or table functions such as `range(...)`, not session `TEMP TABLE`s).
+  - Every row group enforces a per-RG **`<= +2%` size-inflation gate** (falling back to `TZDB_SP_LAYOUT_WHOLE_RG` when sub-page-aligned outer framing would inflate `compressed_bytes` by `> 2%`), while preserving `superblock.flags == 0` and `has_agg_stats == false`. Tiny sub-250 KiB files carry a fixed ~4 KiB footer/directory alignment floor (multi-MB files measure `< +0.01%`).
 - **Inspection (`tenzza_tzdb_info(path)` — 8 Columns)**:
   - Columns: `column_name`, `logical_type`, `num_rgs`, `compressed_bytes`, `uncompressed_bytes`, `inner_codecs`, `outer_codecs`, and column 8 **`has_subpage_index` (`BOOLEAN`)**.
 - **Append & Compaction Inheritance**:
@@ -198,7 +202,7 @@ All three telemetry functions are strictly **read-only / non-mutating** and exem
 | `11` | `native_physical_children` | `UBIGINT` | Physical DuckDB child operators handed off |
 | `12` | `selected_engine` | `VARCHAR` | `"tenzza"` or `"duckdb"` |
 | `13` | `physical_variant` | `VARCHAR` | Selected `KernelRegistry` physical variant (e.g. `agg.l2_radix`, `gpu_fragment`) |
-| `14` | `kernel_tier` | `VARCHAR` | Executed tier (`tier1`, `tier2`, `tilelang`, `duckdb_fallback`, `none`) |
+| `14` | `kernel_tier` | `VARCHAR` | Executed tier (`tier1`, `tier2`, `tilelang`, `fused`, `duckdb_fallback`, `none`) |
 | `15` | `operator_family` | `VARCHAR` | Executed operator family |
 | `16` | `support_code` | `VARCHAR` | Support classification (`SUPPORTED`, `NATIVE_PLAN_UNAVAILABLE`, etc.) |
 | `17` | `support_message` | `VARCHAR` | Human-readable support / fallback diagnostic |
