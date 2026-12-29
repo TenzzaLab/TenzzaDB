@@ -45,13 +45,35 @@ def _assert_row_equal(ar: tuple[Any, ...], er: tuple[Any, ...], ctx: str) -> Non
         assert _vals_equal(av, ev), f"{ctx}: col {col}: got {av!r}, expected {ev!r}"
 
 
-def _assert_native_clean(con: duckdb.DuckDBPyConnection, ctx: str) -> None:
+def _assert_native_clean(
+    con: duckdb.DuckDBPyConnection, ctx: str, forbid_join_variant: bool = False
+) -> None:
     st = tenzza.status(con)
     assert st.get("selected_engine") == "tenzza", (ctx, st)
     assert st.get("support_code") == "SUPPORTED", (ctx, st)
     assert int(st.get("cpu_fallback_executions", 0)) == 0, (ctx, st)
     msg = str(st.get("support_message") or "")
     assert not re.search(r"host_scalar_rows=[1-9]", msg), (ctx, st)
+    if forbid_join_variant:
+        pv = str(st.get("physical_variant") or "")
+        of = str(st.get("operator_family") or "")
+        assert not pv.startswith("join."), (ctx, st)
+        assert "join" not in of.lower(), (ctx, st)
+
+
+def _canon_key(vals: tuple[Any, ...]) -> tuple[Any, ...]:
+    out: list[Any] = []
+    for v in vals:
+        if isinstance(v, float):
+            if math.isnan(v):
+                out.append(("__NAN__",))
+            elif v == 0.0:
+                out.append(0.0)
+            else:
+                out.append(v)
+        else:
+            out.append(v)
+    return tuple(out)
 
 
 def _query_mem_stats(con: duckdb.DuckDBPyConnection) -> dict[str, int]:
@@ -81,10 +103,10 @@ def _assert_unordered_group_subset(
 ) -> None:
     expected_len = min(limit, max(0, len(oracle_rows) - offset))
     assert len(got) == expected_len, f"{ctx}: got {len(got)} rows, expected {expected_len}"
-    oracle_map = {row[:key_cols]: row for row in oracle_rows}
+    oracle_map = {_canon_key(row[:key_cols]): row for row in oracle_rows}
     seen: set[tuple[Any, ...]] = set()
     for row in got:
-        k = row[:key_cols]
+        k = _canon_key(row[:key_cols])
         assert k in oracle_map, f"{ctx}: unexpected group key {k!r}"
         assert k not in seen, f"{ctx}: duplicate group key {k!r}"
         seen.add(k)
@@ -102,10 +124,18 @@ SELECT
     ((i % 101) - 50)::BIGINT AS v_i64,
     (i % 31)::INTEGER AS d_val,
     (i % 3 <> 0) AS keep_flag,
-    CASE WHEN i = 349999 THEN 'not_an_int' ELSE ((i % 97)::VARCHAR) END AS bad_txt,
-    CASE WHEN i = 349999 THEN (-2147483648)::INTEGER ELSE ((i % 97)::INTEGER) END AS min_i32,
-    CASE WHEN i = 349999 THEN (-2147483648)::INTEGER ELSE (i % 5000)::INTEGER END AS k_ovf
-FROM range(350000) AS t(i);
+    CASE WHEN i = 449999 THEN 'not_an_int' ELSE ((i % 97)::VARCHAR) END AS bad_txt,
+    CASE WHEN i = 449999 THEN (-2147483648)::INTEGER ELSE ((i % 97)::INTEGER) END AS min_i32,
+    CASE WHEN i = 449999 THEN (-2147483648)::INTEGER ELSE (i % 5000)::INTEGER END AS k_ovf,
+    CASE WHEN i >= 449997 THEN 999999 ELSE (i % 100)::INTEGER END AS k_late,
+    CASE WHEN i >= 449998 THEN 170141183460469231731687303715884105727::HUGEINT ELSE 1::HUGEINT END AS h_ovf,
+    CASE
+        WHEN i = 449997 THEN 1e308::DOUBLE
+        WHEN i = 449998 THEN -1e308::DOUBLE
+        WHEN i = 449999 THEN 1e308::DOUBLE
+        ELSE (i % 17)::DOUBLE
+    END AS d_skew
+FROM range(450000) AS t(i);
 
 CREATE TABLE gc_low_ndv AS
 SELECT
@@ -113,6 +143,29 @@ SELECT
     (i % 5)::INTEGER AS g5,
     'g_' || ((i % 5)::VARCHAR) AS gs5,
     (i % 19)::BIGINT AS v
+FROM range(300000) AS t(i);
+
+CREATE TABLE gc_float AS
+SELECT
+    CASE
+        WHEN i % 500 = 0 THEN NULL::DOUBLE
+        WHEN i % 500 = 1 THEN 'NaN'::DOUBLE
+        WHEN i % 500 = 2 THEN (-0.0)::DOUBLE
+        WHEN i % 500 = 3 THEN (0.0)::DOUBLE
+        ELSE ((i % 4000)::DOUBLE * 0.25)
+    END AS f_key,
+    CASE
+        WHEN i % 600 = 0 THEN NULL
+        ELSE 'fv_' || ((i % 1200)::VARCHAR)
+    END AS f_str,
+    CASE
+        WHEN i % 500 = 0 THEN NULL::FLOAT
+        WHEN i % 500 = 1 THEN 'NaN'::FLOAT
+        WHEN i % 500 = 2 THEN (-0.0)::FLOAT
+        WHEN i % 500 = 3 THEN (0.0)::FLOAT
+        ELSE ((i % 4000)::FLOAT * 0.25)
+    END AS f32_key,
+    ((i % 37) - 18)::BIGINT AS f_val
 FROM range(300000) AS t(i);
 """
 
@@ -239,6 +292,31 @@ def test_group_cap_distinct_and_agg_parity(
             "FROM gc_big GROUP BY k_small",
             1, 20, 0,
         ),
+        # P2-4: FLOAT/DOUBLE -0.0/+0.0 & NaN keys (including mixed DOUBLE + VARCHAR)
+        (
+            "agg_double_neg0_nan_null",
+            "SELECT f_key, COUNT(*) AS c, SUM(f_val) AS s FROM gc_float GROUP BY f_key LIMIT 15",
+            "SELECT f_key, COUNT(*) AS c, SUM(f_val) AS s FROM gc_float GROUP BY f_key",
+            1, 15, 0,
+        ),
+        (
+            "agg_float32_neg0_nan_null",
+            "SELECT f32_key, COUNT(*) AS c, SUM(f_val) AS s FROM gc_float GROUP BY f32_key LIMIT 15",
+            "SELECT f32_key, COUNT(*) AS c, SUM(f_val) AS s FROM gc_float GROUP BY f32_key",
+            1, 15, 0,
+        ),
+        (
+            "agg_mixed_double_varchar_neg0_nan",
+            "SELECT f_key, f_str, COUNT(*) AS c, SUM(f_val) AS s FROM gc_float GROUP BY f_key, f_str LIMIT 15",
+            "SELECT f_key, f_str, COUNT(*) AS c, SUM(f_val) AS s FROM gc_float GROUP BY f_key, f_str",
+            2, 15, 0,
+        ),
+        (
+            "distinct_mixed_double_varchar_neg0_nan",
+            "SELECT DISTINCT f_key, f_str FROM gc_float LIMIT 15 OFFSET 2",
+            "SELECT DISTINCT f_key, f_str FROM gc_float",
+            2, 15, 2,
+        ),
     ]
 
     with duckdb.connect(db, read_only=True, config={"threads": 2}) as cpu:
@@ -258,7 +336,7 @@ def test_group_cap_distinct_and_agg_parity(
         for name, lsql, _, kcols, lim, off in unordered_cases:
             ctx = f"ds={int(disable_spec)}/morsel={morsel_rows}/{name}"
             got = con.execute(lsql).fetchall()
-            _assert_native_clean(con, ctx)
+            _assert_native_clean(con, ctx, forbid_join_variant=True)
             _assert_unordered_group_subset(got, oracles[name], kcols, lim, off, ctx)
             _assert_zero_leaks_and_evictions(con, base_ev, ctx)
 
@@ -279,7 +357,7 @@ def test_group_cap_declines_and_throw_parity(
     ordered_decline_cases = [
         (
             "having_decline",
-            "SELECT k_small, COUNT(*) AS c FROM gc_big GROUP BY k_small HAVING COUNT(*) > 6000 ORDER BY k_small NULLS LAST LIMIT 5",
+            "SELECT k_small, COUNT(*) AS c FROM gc_big GROUP BY k_small HAVING COUNT(*) > 8500 ORDER BY k_small NULLS LAST LIMIT 5",
         ),
         (
             "order_by_decline",
@@ -326,6 +404,44 @@ def test_group_cap_declines_and_throw_parity(
             duckdb.ConversionException,
             65536,
         ),
+        # P0-1: pushed TableFilter / ExpressionFilter on SEQ_SCAN under StreamingRowGroup
+        (
+            "throwing_table_filter_distinct_streaming",
+            "SELECT DISTINCT k_int FROM gc_big WHERE CAST(bad_txt AS INTEGER) >= 0 LIMIT 5",
+            duckdb.ConversionException,
+            65536,
+        ),
+        (
+            "throwing_table_filter_groupby_zero_agg_streaming",
+            "SELECT k_int FROM gc_big WHERE CAST(bad_txt AS INTEGER) >= 0 GROUP BY k_int LIMIT 5",
+            duckdb.ConversionException,
+            65536,
+        ),
+        # P0-2: non-seed throwing aggregate functions declined fail-closed
+        (
+            "throwing_sum_hugeint_non_seed_whole",
+            "SELECT k_late, SUM(h_ovf) FROM gc_big GROUP BY k_late LIMIT 5",
+            duckdb.OutOfRangeException,
+            0,
+        ),
+        (
+            "throwing_sum_hugeint_non_seed_streaming",
+            "SELECT k_late, SUM(h_ovf) FROM gc_big GROUP BY k_late LIMIT 5",
+            duckdb.OutOfRangeException,
+            65536,
+        ),
+        (
+            "throwing_var_samp_non_seed_whole",
+            "SELECT k_late, VAR_SAMP(d_skew) FROM gc_big GROUP BY k_late LIMIT 5",
+            duckdb.OutOfRangeException,
+            0,
+        ),
+        (
+            "throwing_skewness_non_seed_whole",
+            "SELECT k_late, SKEWNESS(d_skew) FROM gc_big GROUP BY k_late LIMIT 5",
+            duckdb.OutOfRangeException,
+            0,
+        ),
     ]
 
     with duckdb.connect(db, read_only=True, config={"threads": 2}) as cpu:
@@ -354,12 +470,12 @@ def test_group_cap_declines_and_throw_parity(
             _assert_zero_leaks_and_evictions(con, base_ev, ctx)
 
         # Unordered HAVING LIMIT without ORDER BY must still honor HAVING predicate
-        having_unord_sql = "SELECT k_small, COUNT(*) AS c FROM gc_big GROUP BY k_small HAVING COUNT(*) > 6000 LIMIT 5"
+        having_unord_sql = "SELECT k_small, COUNT(*) AS c FROM gc_big GROUP BY k_small HAVING COUNT(*) > 8500 LIMIT 5"
         got_hu = con.execute(having_unord_sql).fetchall()
         _assert_native_clean(con, f"ds={int(disable_spec)}/having_unordered")
         assert len(got_hu) == 5
         for _, cnt in got_hu:
-            assert cnt > 6000
+            assert cnt > 8500
 
         got_pct = con.execute(limit_pct_sql).fetchall()
         _assert_native_clean(con, f"ds={int(disable_spec)}/limit_percent")
@@ -402,7 +518,7 @@ def test_group_cap_low_ndv_skew_safeguard(
                 (i % 12)::INTEGER AS low_k,
                 ((i % 97) - 48)::BIGINT AS val,
                 (i % 41)::INTEGER AS dcol
-            FROM range(2500000) AS t(i);
+            FROM range(5500000) AS t(i);
             """
         )
 
@@ -440,6 +556,6 @@ def test_group_cap_low_ndv_skew_safeguard(
         for name, lsql, _ in cases:
             ctx = f"ds={int(disable_spec)}/morsel={morsel_rows}/{name}"
             got = con.execute(lsql).fetchall()
-            _assert_native_clean(con, ctx)
+            _assert_native_clean(con, ctx, forbid_join_variant=True)
             _assert_unordered_group_subset(got, oracles[name], 1, 10, 0, ctx)
             _assert_zero_leaks_and_evictions(con, base_ev, ctx)

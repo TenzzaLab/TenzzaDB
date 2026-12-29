@@ -257,9 +257,9 @@ bool ExecuteLimitOverOrderBy(ExecRuntimeState &state, const ExecNode &ln, const 
 }
 
 struct ScopedGroupCapStatsGuard {
-    ExecRuntimeState &st; std::vector<std::string> ev; std::string pv, pf; GpuProfileCollector *pr;
-    explicit ScopedGroupCapStatsGuard(ExecRuntimeState &s) : st(s), ev(s.stats.executed_variants), pv(s.stats.primary_variant), pf(s.stats.primary_operator_family), pr(s.profiler) { st.profiler = nullptr; }
-    ~ScopedGroupCapStatsGuard() noexcept { st.stats.executed_variants = std::move(ev); st.stats.primary_variant = std::move(pv); st.stats.primary_operator_family = std::move(pf); st.profiler = pr; }
+    ExecRuntimeState &st; std::vector<std::string> ev; std::string pv, pf; GpuProfileCollector *pr; bool active;
+    explicit ScopedGroupCapStatsGuard(ExecRuntimeState &s, bool mute_prof = true) : st(s), ev(s.stats.executed_variants), pv(s.stats.primary_variant), pf(s.stats.primary_operator_family), pr(s.profiler), active(true) { if (mute_prof) st.profiler = nullptr; }
+    ~ScopedGroupCapStatsGuard() noexcept { if (active) { st.stats.executed_variants = std::move(ev); st.stats.primary_variant = std::move(pv); st.stats.primary_operator_family = std::move(pf); } st.profiler = pr; }
     ScopedGroupCapStatsGuard(const ScopedGroupCapStatsGuard &) = delete; ScopedGroupCapStatsGuard &operator=(const ScopedGroupCapStatsGuard &) = delete;
 };
 
@@ -271,12 +271,13 @@ bool ExecuteGroupCapLimit(ExecRuntimeState &state, const ExecNode &node, const P
     if (is_shared(*plan.target)) return false; else for (size_t i = 0u; i < plan.peeled_projs.size(); ++i) if (is_shared(*plan.peeled_projs[i])) return false;
     const ExecNode &child_node = *plan.target->children[0]; const DeviceId dev = static_cast<DeviceId>(state.device_id);
     const ExecNode seed_node = BuildGroupCapSeedDistinctNode(*plan.target, false), merge_node = BuildGroupCapSeedDistinctNode(*plan.target, true);
+    ScopedGroupCapStatsGuard outer_guard(state, false);
     auto finish_out = [&](DeviceTable &&res, bool rec_empty = false) -> bool {
         if (res.row_count) { EnsureHostTableUploadedToGpu(state, res); ScopedStoreRefPinGuard pin(res, nullptr); res = SliceTable(res, plan.offset_val, plan.limit_val, state.device_id); }
         else if (rec_empty) { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); RecordEmptyGroupedAggVariant(state, nullptr); }
-        if (!res.row_count) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+        if (!res.row_count) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); outer_guard.active = false; return true; }
         res.bindings = plan.target->output_bindings; for (size_t p = plan.peeled_projs.size(); p > 0u; --p) res = ExecuteWssProjWithInput(state, *plan.peeled_projs[p - 1u], std::move(res));
-        res.bindings = node.output_bindings; out_table = std::move(res); return true;
+        res.bindings = node.output_bindings; out_table = std::move(res); outer_guard.active = false; return true;
     };
     auto run_agg = [&](DeviceTable &&inp) -> DeviceTable { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); ScopedActivePlanGuard rp(state, nullptr); return ExecuteAggregateNodeImpl(state, *plan.target, nullptr, nullptr, &inp); };
     auto finish_parts = [&](std::vector<DeviceTable> &pts) -> bool {
@@ -316,7 +317,7 @@ bool ExecuteGroupCapLimit(ExecRuntimeState &state, const ExecNode &node, const P
             }
             return false;
         };
-        if (plan.zero_agg_mode) { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); DeviceTable seeds, m; while (seeds.row_count < plan.cap && pull_m(m)) accum_seeds(seeds, std::move(m)); return finish_out(std::move(seeds), !seeds.row_count); }
+        if (plan.zero_agg_mode) { try { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); DeviceTable seeds, m; while (seeds.row_count < plan.cap && pull_m(m)) accum_seeds(seeds, std::move(m)); return finish_out(std::move(seeds), !seeds.row_count); } catch (const FlatVarcharOverflowException &) { return false; } }
         std::vector<DeviceTable> p1_ms, mparts; DeviceTable seeds, m; uint64_t p1_rows = 0ULL, max_mr = 4194304ULL, accum = 0ULL; bool p1_hit = false;
         const uint64_t lhr = QueryLiveArbitratorHeadroomBytes(state.device_id), ehr = (lhr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (2ULL << 30) : lhr;
         std::unique_ptr<GpuAggSink> rs;
@@ -358,12 +359,13 @@ bool ExecuteGroupCapLimit(ExecRuntimeState &state, const ExecNode &node, const P
     if (!total_rows) return finish_out(DeviceTable(), true); else if (!plan.zero_agg_mode && total_rows <= 262144ULL) return finish_out(run_agg(std::move(child)));
     const uint64_t max_scan = plan.zero_agg_mode ? total_rows : (total_rows / 4ULL);
     try {
+        if (plan.zero_agg_mode && state.profiler) state.profiler->RecordNodeAttribution(*plan.target);
         { std::unique_ptr<ScopedGroupCapStatsGuard> sg(plan.zero_agg_mode ? nullptr : new ScopedGroupCapStatsGuard(state));
           for (uint64_t cur = 0ULL, win = 65536ULL; cur < max_scan && seeds.row_count < plan.cap; win = std::min<uint64_t>(plan.zero_agg_mode ? 4194304ULL : 1048576ULL, win * 4ULL)) {
               CheckQueryCancelled(state.exec_ctx.client); const uint64_t take = std::min<uint64_t>(win, max_scan - cur);
               accum_seeds(seeds, (!cur && take == total_rows && !child.has_filter_bitmask) ? ShareTable(child) : SliceTable(child, cur, take, state.device_id)); cur += take;
           } }
-        if (plan.zero_agg_mode) { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); return finish_out(std::move(seeds)); }
+        if (plan.zero_agg_mode) return finish_out(std::move(seeds));
         if (seeds.row_count < plan.cap) { seeds = DeviceTable(); return finish_out(run_agg(std::move(child))); }
         prep_seeds(seeds); const ExecNode fsemi = plan.has_mixed_fixed_varchar_keys ? BuildGroupCapSemiJoinNode(*plan.target, child_node, seed_node, true) : ExecNode();
         matched = probe_semi(plan.has_mixed_fixed_varchar_keys ? &fsemi : nullptr, BuildGroupCapSemiJoinNode(*plan.target, child_node, seed_node, false), child, seeds);
