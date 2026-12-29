@@ -104,7 +104,7 @@ canary-cxx23:
 	$(CXX) -std=c++23 -Wall -Wextra -Werror -I$(CURDIR)/include -c $(CURDIR)/tests/canary_cxx23.cpp -o $(CANARY_BUILD_DIR)/canary_cxx23.o
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/jit_structural_ir_test.cpp $(CURDIR)/expr/jit_codegen/structural_ir.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_emitter.cpp -o $(CANARY_BUILD_DIR)/jit_structural_ir_test
 	$(CANARY_BUILD_DIR)/jit_structural_ir_test
-	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/stage_ir_test.cpp $(CURDIR)/expr/jit_codegen/stage_ir.cpp $(CURDIR)/expr/jit_codegen/stage_cache.cpp $(CURDIR)/expr/jit_codegen/jit_disk_cache.cpp -o $(CANARY_BUILD_DIR)/stage_ir_test -ldl
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/stage_ir_test.cpp $(CURDIR)/expr/jit_codegen/stage_ir.cpp $(CURDIR)/expr/jit_codegen/stage_cache.cpp $(CURDIR)/expr/jit_codegen/jit_disk_cache.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_dialect.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_core.cpp $(CURDIR)/expr/jit_codegen/stage_emitter.cpp -o $(CANARY_BUILD_DIR)/stage_ir_test -ldl
 	$(CANARY_BUILD_DIR)/stage_ir_test
 	@if [ -f "$(DUCKDB_INCLUDE_DIR)/duckdb.hpp" ]; then \
 		$(CXX) -std=c++23 -Wall -Wextra -Werror -isystem $(DUCKDB_INCLUDE_DIR) -c $(CURDIR)/server/tenzza_server.cpp -o $(CANARY_BUILD_DIR)/tenzza_server.o; \
