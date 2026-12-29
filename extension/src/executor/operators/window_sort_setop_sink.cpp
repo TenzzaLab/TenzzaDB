@@ -13,8 +13,10 @@
 #include "executor/composite_keys.hpp"
 #include "executor/dag_cte_cache.hpp"
 #include "executor/dict_propagation.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/gpu_micro_ops.hpp"
+#include "executor/operators/agg_sink.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -28,6 +30,7 @@
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/gpu_cost_model.hpp"
+#include "planner/group_cap_plan.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -251,6 +254,123 @@ bool ExecuteLimitOverOrderBy(ExecRuntimeState &state, const ExecNode &ln, const 
         else { EnsureHostTableUploadedToGpu(state, sg); sg = ExecuteWssProjWithInput(state, *pc[p - 1u], std::move(sg)); }
     }
     sg.bindings = ln.output_bindings; out_table = std::move(sg); return true;
+}
+
+struct ScopedGroupCapStatsGuard {
+    ExecRuntimeState &st; std::vector<std::string> ev; std::string pv, pf; GpuProfileCollector *pr;
+    explicit ScopedGroupCapStatsGuard(ExecRuntimeState &s) : st(s), ev(s.stats.executed_variants), pv(s.stats.primary_variant), pf(s.stats.primary_operator_family), pr(s.profiler) { st.profiler = nullptr; }
+    ~ScopedGroupCapStatsGuard() noexcept { st.stats.executed_variants = std::move(ev); st.stats.primary_variant = std::move(pv); st.stats.primary_operator_family = std::move(pf); st.profiler = pr; }
+    ScopedGroupCapStatsGuard(const ScopedGroupCapStatsGuard &) = delete; ScopedGroupCapStatsGuard &operator=(const ScopedGroupCapStatsGuard &) = delete;
+};
+
+bool ExecuteGroupCapLimit(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *ccb, DeviceTable &out_table) {
+    GroupCapPlan plan;
+    if (!state.forced_variant.empty() || !AnalyzeGroupCapLimitPlan(node, plan)) return false;
+    const bool has_dag = (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u);
+    auto is_shared = [&](const ExecNode &n) { return has_dag && state.dag_cte_cache->FindBinding(n) != nullptr; };
+    if (is_shared(*plan.target)) return false; else for (size_t i = 0u; i < plan.peeled_projs.size(); ++i) if (is_shared(*plan.peeled_projs[i])) return false;
+    const ExecNode &child_node = *plan.target->children[0]; const DeviceId dev = static_cast<DeviceId>(state.device_id);
+    const ExecNode seed_node = BuildGroupCapSeedDistinctNode(*plan.target, false), merge_node = BuildGroupCapSeedDistinctNode(*plan.target, true);
+    auto finish_out = [&](DeviceTable &&res, bool rec_empty = false) -> bool {
+        if (res.row_count) { EnsureHostTableUploadedToGpu(state, res); ScopedStoreRefPinGuard pin(res, nullptr); res = SliceTable(res, plan.offset_val, plan.limit_val, state.device_id); }
+        else if (rec_empty) { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); RecordEmptyGroupedAggVariant(state, nullptr); }
+        if (!res.row_count) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+        res.bindings = plan.target->output_bindings; for (size_t p = plan.peeled_projs.size(); p > 0u; --p) res = ExecuteWssProjWithInput(state, *plan.peeled_projs[p - 1u], std::move(res));
+        res.bindings = node.output_bindings; out_table = std::move(res); return true;
+    };
+    auto run_agg = [&](DeviceTable &&inp) -> DeviceTable { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); ScopedActivePlanGuard rp(state, nullptr); return ExecuteAggregateNodeImpl(state, *plan.target, nullptr, nullptr, &inp); };
+    auto finish_parts = [&](std::vector<DeviceTable> &pts) -> bool {
+        if (pts.empty()) return finish_out(DeviceTable(), true);
+        DeviceTable comb = (pts.size() == 1u) ? std::move(pts[0]) : ConcatDeviceTablesOnGpu(state, pts, child_node.output_types, child_node.output_bindings);
+        pts.clear(); return finish_out(run_agg(std::move(comb)));
+    };
+    auto accum_seeds = [&](DeviceTable &seeds, DeviceTable &&wt) {
+        if (!wt.row_count) return;
+        EnsureHostTableUploadedToGpu(state, wt); DeviceTable ck; { ScopedActivePlanGuard rp(state, nullptr); ck = ExecuteAggregateNodeImpl(state, seed_node, nullptr, nullptr, &wt); }
+        if (!ck.row_count) return; else EnsureHostTableUploadedToGpu(state, ck);
+        if (!seeds.row_count) seeds = std::move(ck); else { std::vector<DeviceTable> pts; pts.push_back(std::move(seeds)); pts.push_back(std::move(ck)); DeviceTable cat = ConcatDeviceTablesOnGpu(state, pts, seed_node.output_types, seed_node.output_bindings); ScopedActivePlanGuard rp(state, nullptr); seeds = ExecuteAggregateNodeImpl(state, merge_node, nullptr, nullptr, &cat); EnsureHostTableUploadedToGpu(state, seeds); }
+        if (seeds.row_count > plan.cap) { seeds = SliceTable(seeds, 0ULL, plan.cap, state.device_id); seeds.bindings = seed_node.output_bindings; }
+    };
+    auto probe_semi = [&](const ExecNode *fn, const ExecNode &sn, const DeviceTable &pr, const DeviceTable &sd) -> DeviceTable {
+        auto rj = [&](const ExecNode &jn, const DeviceTable &p) -> DeviceTable { ScopedGroupCapStatsGuard sg(state); ScopedActivePlanGuard rp(state, nullptr); join_sink_detail::JoinExecOptions jo; jo.rewrite_depth = 1; return GpuJoinProbeOp::ExecuteJoinOnTables(state, jn, p, sd, jo); };
+        if (!fn) return rj(sn, pr);
+        DeviceTable pre = rj(*fn, pr); const uint64_t pn = ObserveEffectiveRowsWss(state, pre);
+        if (pn && pre.has_filter_bitmask && SaturatingMulU64(pn, 8ULL) <= pre.row_count && pn <= 1048576ULL) EnsureCompactedOnGpu(pre, state.device_id);
+        return pn ? rj(sn, pre) : std::move(pre);
+    };
+    auto prep_seeds = [&](DeviceTable &seeds) { EnsureHostTableUploadedToGpu(state, seeds); EnsureCompactedOnGpu(seeds, state.device_id); EnsureTableFlatOnGpu(seeds, state.device_id); seeds.bindings = seed_node.output_bindings; };
+
+    std::vector<const ExecNode *> ops_bu; const ExecNode *leaf = nullptr; bool linear_stream = false; AqeScanModeDecision scan_dec;
+    if (scan_source_detail::UnwindLinearScanFilterProjChain(child_node, ops_bu, leaf) && leaf && leaf->kind == ExecNodeKind::SEQ_SCAN) {
+        bool ok_s = !is_shared(*leaf) && !(plan.zero_agg_mode && GroupCapLinearChainMayThrow(*leaf, ops_bu));
+        for (size_t i = 0u; ok_s && i < ops_bu.size(); ++i) ok_s = !is_shared(*ops_bu[i]);
+        if (ok_s) { bool st_ok = false; scan_dec = scan_source_detail::SelectScanMorselMode(state, *leaf, &leaf->phys_plan, false, (!ops_bu.empty() && ops_bu[0]->kind == ExecNodeKind::FILTER) ? ops_bu[0] : nullptr, &st_ok); linear_stream = (scan_dec.mode == AqeScanMorselChoice::StreamingRowGroup); }
+    }
+    if (linear_stream) {
+        GpuScanSource source(state, *leaf, nullptr, &leaf->phys_plan, true, &scan_dec); const uint64_t cmr = scan_dec.morsel_rows ? scan_dec.morsel_rows : 262144ULL;
+        auto pull_m = [&](DeviceTable &m) -> bool {
+            for (bool sr = false; source.NextDeviceTableMorsel(dev, nullptr, 0u, cmr, m, sr);) {
+                CheckQueryCancelled(state.exec_ctx.client);
+                if (m.row_count && !ops_bu.empty()) { ScopedStoreRefPinGuard pin(m, nullptr); m = scan_source_detail::ApplyLinearUnaryOpsOnMorsel(state, ops_bu, std::move(m), false); }
+                if (ObserveEffectiveRowsWss(state, m)) { EnsureHostTableUploadedToGpu(state, m); return true; }
+            }
+            return false;
+        };
+        if (plan.zero_agg_mode) { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); DeviceTable seeds, m; while (seeds.row_count < plan.cap && pull_m(m)) accum_seeds(seeds, std::move(m)); return finish_out(std::move(seeds), !seeds.row_count); }
+        std::vector<DeviceTable> p1_ms, mparts; DeviceTable seeds, m; uint64_t p1_rows = 0ULL, max_mr = 4194304ULL, accum = 0ULL; bool p1_hit = false;
+        const uint64_t lhr = QueryLiveArbitratorHeadroomBytes(state.device_id), ehr = (lhr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (2ULL << 30) : lhr;
+        std::unique_ptr<GpuAggSink> rs;
+        auto start_rolling = [&](std::vector<DeviceTable> &buf) -> bool { rs.reset(new GpuAggSink(state, *plan.target, plan.target->phys_plan, dev, nullptr, nullptr, state.aqe_driver, 0)); if (!rs->CanDecomposeRollingMerge()) return false; for (size_t i = 0u; i < buf.size(); ++i) rs->ConsumeDeviceTableMorsel(dev, nullptr, 0u, std::move(buf[i]), false); buf.clear(); return true; };
+        auto finish_rs = [&]() { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); return finish_out(rs->FinalizeTable(dev, nullptr, nullptr, 0u, 0u)); };
+        try {
+            while (seeds.row_count < plan.cap && pull_m(m)) {
+                if (p1_ms.empty()) max_mr = std::min<uint64_t>(4194304ULL, ehr / std::max<uint64_t>(64ULL, SaturatingMulU64(4ULL, std::max<uint64_t>(8ULL, EstimateObservedRowBytes(m)))));
+                { ScopedGroupCapStatsGuard sg(state); accum_seeds(seeds, ShareTable(m)); }
+                p1_rows = SaturatingAddU64(p1_rows, ObserveEffectiveRowsWss(state, m)); p1_ms.push_back(std::move(m));
+                if (seeds.row_count < plan.cap && p1_rows > std::min<uint64_t>(max_mr, 2097152ULL)) { p1_hit = true; break; }
+            }
+            if (seeds.row_count < plan.cap) {
+                seeds = DeviceTable(); if (p1_ms.empty()) return finish_out(DeviceTable(), true);
+                if (!start_rolling(p1_ms)) return p1_hit ? false : finish_parts(p1_ms);
+                while (p1_hit && pull_m(m)) rs->ConsumeDeviceTableMorsel(dev, nullptr, 0u, std::move(m), false);
+                return finish_rs();
+            }
+            prep_seeds(seeds); const ExecNode semi_node = BuildGroupCapSemiJoinNode(*plan.target, child_node, seed_node, false), fsemi = plan.has_mixed_fixed_varchar_keys ? BuildGroupCapSemiJoinNode(*plan.target, child_node, seed_node, true) : ExecNode();
+            for (size_t p1_idx = 0u; (p1_idx < p1_ms.size()) ? (m = std::move(p1_ms[p1_idx++]), true) : pull_m(m);) {
+                DeviceTable mt = probe_semi(plan.has_mixed_fixed_varchar_keys ? &fsemi : nullptr, semi_node, m, seeds); m = DeviceTable(); const uint64_t mn = ObserveEffectiveRowsWss(state, mt); if (!mn) continue;
+                if (rs) { if (mt.has_filter_bitmask && SaturatingMulU64(mn, 8ULL) <= mt.row_count && mn <= 1048576ULL) EnsureCompactedOnGpu(mt, state.device_id); rs->ConsumeDeviceTableMorsel(dev, nullptr, 0u, std::move(mt), false); continue; }
+                EnsureCompactedOnGpu(mt, state.device_id); accum = SaturatingAddU64(accum, mt.row_count); mparts.push_back(std::move(mt));
+                if (accum > max_mr && !start_rolling(mparts)) return false;
+            }
+        } catch (const FlatVarcharOverflowException &) { return false; }
+        seeds = DeviceTable(); p1_ms.clear(); return rs ? finish_rs() : finish_parts(mparts);
+    }
+    DeviceTable child, seeds, matched;
+    try { child = ExecuteWssChildNode(state, child_node, ccb); } catch (const FlatVarcharOverflowException &) { return false; }
+    EnsureHostTableUploadedToGpu(state, child); ScopedStoreRefPinGuard child_pin(child, nullptr);
+    uint64_t total_rows = ObserveEffectiveRowsWss(state, child);
+    if (!plan.zero_agg_mode && total_rows <= 262144ULL) return finish_out(run_agg(std::move(child)));
+    if (child.has_filter_bitmask && child.filter_surviving_row_ids.Empty() && child.row_count && !(child.has_filter_surviving_count && !child.filter_surviving_count) && GetPrimitivesApi().library_loaded && GetPrimitivesApi().select_nonzero) {
+        DeviceBuffer d_ids(((child.has_filter_surviving_count && child.filter_surviving_count <= child.row_count) ? std::max<uint64_t>(1ULL, child.filter_surviving_count) : child.row_count) * sizeof(uint32_t), state.device_id);
+        uint64_t surv = 0ULL; CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, child.filter_bitmask.As<uint64_t>(), child.row_count, d_ids.As<uint32_t>(), &surv, state.device_id), "GroupCap:select_nonzero");
+        state.RecordKernelLaunch(1ULL); child.filter_surviving_row_ids = std::move(d_ids); child.has_filter_surviving_count = true; child.filter_surviving_count = surv; total_rows = surv;
+    }
+    if (!total_rows) return finish_out(DeviceTable(), true); else if (!plan.zero_agg_mode && total_rows <= 262144ULL) return finish_out(run_agg(std::move(child)));
+    const uint64_t max_scan = plan.zero_agg_mode ? total_rows : (total_rows / 4ULL);
+    try {
+        { std::unique_ptr<ScopedGroupCapStatsGuard> sg(plan.zero_agg_mode ? nullptr : new ScopedGroupCapStatsGuard(state));
+          for (uint64_t cur = 0ULL, win = 65536ULL; cur < max_scan && seeds.row_count < plan.cap; win = std::min<uint64_t>(plan.zero_agg_mode ? 4194304ULL : 1048576ULL, win * 4ULL)) {
+              CheckQueryCancelled(state.exec_ctx.client); const uint64_t take = std::min<uint64_t>(win, max_scan - cur);
+              accum_seeds(seeds, (!cur && take == total_rows && !child.has_filter_bitmask) ? ShareTable(child) : SliceTable(child, cur, take, state.device_id)); cur += take;
+          } }
+        if (plan.zero_agg_mode) { if (state.profiler) state.profiler->RecordNodeAttribution(*plan.target); return finish_out(std::move(seeds)); }
+        if (seeds.row_count < plan.cap) { seeds = DeviceTable(); return finish_out(run_agg(std::move(child))); }
+        prep_seeds(seeds); const ExecNode fsemi = plan.has_mixed_fixed_varchar_keys ? BuildGroupCapSemiJoinNode(*plan.target, child_node, seed_node, true) : ExecNode();
+        matched = probe_semi(plan.has_mixed_fixed_varchar_keys ? &fsemi : nullptr, BuildGroupCapSemiJoinNode(*plan.target, child_node, seed_node, false), child, seeds);
+    } catch (const FlatVarcharOverflowException &) { seeds = DeviceTable(); return plan.zero_agg_mode ? false : finish_out(run_agg(std::move(child))); }
+    ScopedStoreRefPinGuard match_pin(matched, nullptr); seeds = DeviceTable(); child = DeviceTable(); const uint64_t out_n = ObserveEffectiveRowsWss(state, matched);
+    if (matched.has_filter_bitmask && SaturatingMulU64(out_n, 8ULL) <= matched.row_count && out_n <= 1048576ULL) EnsureCompactedOnGpu(matched, state.device_id);
+    return finish_out(run_agg(std::move(matched)));
 }
 
 inline bool IsDistinctAggEligibleType(const LogicalType &t) { return t.id() != LogicalTypeId::INTERVAL && !t.IsNested(); }
@@ -537,7 +657,9 @@ DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &no
     if (node.has_limit && node.limit_val == 0LL && (!node.has_offset || node.offset_val >= 0LL) && state.forced_variant.empty())
         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
     if (node.children.size() == 1u && node.children[0]) {
-        const ExecNode *inner = PeelUnaryProjFilter(node.children[0].get()); DeviceTable fo;
+        DeviceTable fo;
+        { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteGroupCapLimit(state, node, ccb, fo)) return fo; }
+        const ExecNode *inner = PeelUnaryProjFilter(node.children[0].get());
         switch (inner ? inner->kind : ExecNodeKind::PROJECTION) {
         case ExecNodeKind::ORDER_BY: { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteLimitOverOrderBy(state, node, plan, ccb, fo)) return fo; } break;
         case ExecNodeKind::AGGREGATE:

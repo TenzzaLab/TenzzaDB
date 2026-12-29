@@ -509,7 +509,6 @@ const S1LocalDictAggApi &GetS1LocalDictAggApi() {
     if (api.resolved) return api;
 #if !defined(_WIN32)
     if (void *h = OpenEngineSharedLibHandle()) {
-        if (void *p0 = dlsym(h, "tenzza_string_local_dict_slice_group_agg")) std::memcpy(&api.slice_group_agg, &p0, sizeof(api.slice_group_agg));
         if (void *p1 = dlsym(h, "tenzza_string_local_dict_count_pred")) std::memcpy(&api.count_pred, &p1, sizeof(api.count_pred));
         api.resolved = true;
     }

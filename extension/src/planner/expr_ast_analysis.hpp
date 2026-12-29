@@ -70,6 +70,7 @@ bool CollectExprRefsAst(const Expression &expr, std::unordered_set<uint64_t> &bi
 bool CollectExprReferencedSlots(const vector<ColumnBinding> &bindings, size_t max_slots, const Expression &expr, bool require_all_found, std::unordered_set<size_t> &slots_out);
 bool ResolveSingleReferencedSlot(const vector<ColumnBinding> &bindings, size_t max_slots, const Expression &expr, size_t &slot_out);
 bool IsNonThrowingExpr(const Expression &expr, NonThrowingProofMode mode = NonThrowingProofMode::PAYLOAD_PRUNER);
+bool ExprMayThrowAtRuntimeAst(const Expression &expr);
 std::shared_ptr<TzdbTableHandle> ResolveTzdbHandleForScan(ClientContext &client, const ExecNode &scan_node);
 bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const ExecNode &proj_node,
                            const std::unordered_map<uint64_t, size_t> *bmap_or_null = nullptr,

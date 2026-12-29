@@ -15,8 +15,7 @@
 #include "executor/ops_internal.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "plan/func_alias_canonical.hpp"
-#include "planner/expr_cast_policy.hpp"
-#include "planner/expr_compiler/condition_policy.hpp"
+#include "planner/expr_ast_analysis.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -75,44 +74,6 @@ bool ExprHasRegexOrUnicodeCaseOrIlike(const Expression &expr) {
     return found;
 }
 
-bool PredMayThrowAtRuntimeImpl(const Expression &expr) {
-    if (condition_policy::NeedsActiveRows(expr)) return true;
-    const ExpressionClass cls = expr.GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_CAST) {
-        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
-        if (!bc.child) return true;
-        const LogicalType &src = bc.child->return_type, &dst = bc.return_type;
-        return TryCastMayThrow(src, dst) ||
-               (!bc.try_cast && src != dst && !ast_analysis::IsLosslessIntWidening(src, dst, true) &&
-                !(dst.id() == LogicalTypeId::DOUBLE && (src.id() == LogicalTypeId::FLOAT || ast_analysis::IsIntegralTypeId(src.id())))) ||
-               PredMayThrowAtRuntimeImpl(*bc.child);
-    }
-    if (cls == ExpressionClass::BOUND_FUNCTION) {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string n = CanonicalFuncName(fn);
-        static const char *const kR[] = {
-            "/", "//", "%", "div", "mod", "fdiv", "fmod", "pow", "power", "sqrt", "ln", "log",
-            "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "acosh", "atanh",
-            "degrees", "radians", "factorial", "strptime", "epoch_ms", "date_diff", "datediff", "date_sub", "datesub",
-            "list_extract", "array_extract", "element_at", "json_extract", "chr", "lpad", "rpad",
-            "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape",
-            "error", "assert_true"};
-        for (size_t i = 0u; i < sizeof(kR) / sizeof(kR[0]); ++i) if (n == kR[i]) return true;
-        if ((n == "date_part" || n == "datepart" || n == "extract" || n == "date_trunc" || n == "datetrunc") &&
-            (fn.children.empty() || !fn.children[0] || fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) return true;
-        const LogicalTypeId rt = fn.return_type.id();
-        if (n == "-" && (rt == LogicalTypeId::INTERVAL || rt == LogicalTypeId::TIMESTAMP || rt == LogicalTypeId::TIMESTAMP_TZ)) return true;
-        if ((n == "+" || n == "-" || n == "*" || n == "abs") && (fn.return_type.IsIntegral() || rt == LogicalTypeId::DECIMAL)) return true;
-        if ((n == "regexp_matches" || n == "regexp_full_match" || n == "regexp_extract" || n == "regexp_replace") &&
-            fn.children.size() >= 2u && fn.children[1] && fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return true;
-    }
-    bool risky = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) {
-        if (!risky && PredMayThrowAtRuntimeImpl(c)) risky = true;
-    });
-    return risky;
-}
-
 std::atomic<uint32_t> g_enc_hints_active(0u);
 std::mutex g_enc_hints_mu;
 std::vector<std::pair<std::thread::id, const std::vector<uint8_t> *>> g_enc_hints_slots;
@@ -169,7 +130,7 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
                                         const std::vector<size_t> &ref_slots) {
     CostOrderedPred r;
     r.orig_idx = orig_idx; r.expr = &expr; r.ref_slots = ref_slots;
-    r.may_throw = PredMayThrowAtRuntimeImpl(expr);
+    r.may_throw = ast_analysis::ExprMayThrowAtRuntimeAst(expr);
     bool touches_vc = dyn_dispatch::ExprTouchesVarcharType(expr), has_comp_vc = false;
     uint64_t vc_b = 0ULL, fx_b = 0ULL;
     uint8_t worst_fx = FENC_FIXED_CONST_RLE;
@@ -251,7 +212,7 @@ bool RunCatchingOverflowOrConv(Fn &&fn) {
 
 namespace ops_detail {
 
-bool PredMayThrowAtRuntime(const Expression &expr) { return PredMayThrowAtRuntimeImpl(expr); }
+bool PredMayThrowAtRuntime(const Expression &expr) { return ast_analysis::ExprMayThrowAtRuntimeAst(expr); }
 
 // Retired narrow StoreRef empty-pred shortcut (Wave S2); link-compat stubs until callers are pruned.
 bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &, const DeviceTable &, const Expression &, DeviceBuffer &) { return false; }
