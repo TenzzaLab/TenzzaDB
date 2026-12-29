@@ -310,6 +310,7 @@ static void LoadTenzza(DatabaseInstance &database) {
     con.BeginTransaction();
     RegisterTenzzaPlanFunctions(con);
     tenzza::RegisterTenzzaStatusFunction(con);
+    tenzza::RegisterTenzzaSchedulerStatsFunction(con);
     tenzza::RegisterTenzzaStorageStatsFunction(con);
     tenzza::RegisterTenzzaExplainAnalyzeFunctions(con);
     RegisterTenzzaAdmissionStatsFunction(con);

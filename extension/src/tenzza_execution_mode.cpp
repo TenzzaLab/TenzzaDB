@@ -41,6 +41,20 @@ void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &paramet
     GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
+void ValidateSchedulerPolicy(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)scope;
+    if (parameter.IsNull()) {
+        throw InvalidInputException(
+            "invalid tenzza_scheduler 'NULL'; expected auto, cpu, or gpu");
+    }
+    const TenzzaSchedulerPolicy parsed = ParseTenzzaSchedulerPolicy(parameter.ToString());
+    const string canonical(TenzzaSchedulerPolicyName(parsed));
+    if (parameter.ToString() != canonical) {
+        parameter = Value(canonical);
+    }
+    GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
 void ValidateProfile(ClientContext &context, SetScope scope, Value &parameter) {
     (void)scope;
     const bool enable = !parameter.IsNull() && BooleanValue::Get(parameter);
@@ -179,6 +193,10 @@ TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context) {
     return ParseTenzzaFusionPolicy(value.ToString());
 }
 
+TenzzaSchedulerPolicy GetTenzzaSchedulerPolicy(ClientContext &context) {
+    return ResolveTenzzaSchedulerPolicy(context);
+}
+
 bool IsTenzzaProfileEnvEnabled() {
     const char *raw = std::getenv("TENZZA_PROFILE");
     if (raw == nullptr || raw[0] == '\0') {
@@ -230,6 +248,9 @@ void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {
     config.AddExtensionOption("tenzza_expression_fusion",
                               "Expression fusion policy: auto, on, or off",
                               LogicalType::VARCHAR, Value("auto"), ValidateFusionPolicy);
+    config.AddExtensionOption("tenzza_scheduler",
+                              "Dual-scheduler policy: auto, cpu, or gpu",
+                              LogicalType::VARCHAR, Value("auto"), ValidateSchedulerPolicy);
     config.AddExtensionOption("tenzza_profile",
                               "Enable per-operator GPU execution profiling (EXPLAIN ANALYZE / JSON)",
                               LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateProfile);

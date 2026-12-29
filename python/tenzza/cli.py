@@ -15,9 +15,11 @@ from .connection import (
     DEFAULT_MEMORY_LIMIT,
     FUSION_VALUES,
     MODE_VALUES,
+    SCHEDULER_VALUES,
     STORAGE_STATS_COLUMNS,
     connect,
     normalize_mode,
+    scheduler_stats as fetch_scheduler_stats,
     status as fetch_status,
     storage_stats as fetch_storage_stats,
 )
@@ -121,6 +123,22 @@ def _build_status_payload(connection) -> dict[str, object]:
             payload[key] = storage[key]
     for key, value in storage.items():
         payload.setdefault(key, value)
+    try:
+        sched = fetch_scheduler_stats(connection)
+    except Exception as exc:
+        if "invalid tenzza_scheduler" in str(exc).lower():
+            raise
+        sched = None
+    if sched is not None:
+        payload["scheduler_policy"] = sched["scheduler_policy"]
+        payload["active_scheduler"] = sched["active_scheduler"]
+        payload["gpu_scheduler_waves_executed"] = sched["waves_executed"]
+        payload["gpu_scheduler_subpages_read"] = sched["subpages_read"]
+        payload["gpu_scheduler_subpages_skipped"] = sched["subpages_skipped"]
+        payload["gpu_scheduler_coalesced_ios"] = sched["coalesced_ios"]
+        payload["gpu_scheduler_spill_bytes"] = sched["spill_bytes"]
+        payload["gpu_scheduler_unspill_bytes"] = sched["unspill_bytes"]
+        payload["gpu_scheduler_io_transport"] = sched["io_transport"]
     return payload
 
 
@@ -132,6 +150,7 @@ def _run_sql(arguments: argparse.Namespace) -> int:
         device=arguments.device,
         required=arguments.required,
         fusion=arguments.fusion,
+        scheduler=arguments.scheduler,
         cpu_threads=arguments.cpu_threads,
         read_only=arguments.read_only,
         memory_limit=arguments.memory_limit,
@@ -200,6 +219,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="expression fusion policy: auto (default), on, or off",
     )
     sql_parser.add_argument(
+        "--scheduler",
+        choices=SCHEDULER_VALUES,
+        default=None,
+        help="dual-scheduler policy: auto | cpu | gpu (default: inherit TENZZA_SCHEDULER or auto)",
+    )
+    sql_parser.add_argument(
         "--read-only",
         action="store_true",
         help="open the database read-only (enables safe resident scan reuse)",
@@ -245,7 +270,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     sql_parser.add_argument(
         "--show-status",
         action="store_true",
-        help="emit JSON execution status (26-col) and storage stats (9-col) to stderr",
+        help="emit JSON execution status (26-col), storage stats (9-col), and scheduler stats to stderr",
     )
     source = sql_parser.add_mutually_exclusive_group(required=False)
     source.add_argument("--query", default=None, help="inline SQL query string")

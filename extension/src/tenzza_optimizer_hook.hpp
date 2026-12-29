@@ -3,6 +3,7 @@
 
 #include "common/telemetry_and_profile.hpp"
 #include "tenzza_execution_mode.hpp"
+#include "tenzza_primitives_api.h"
 #include "tenzza_support.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -42,6 +43,23 @@ struct TenzzaHookSnapshot {
     string kernel_tier = "none";
     string operator_family;
     string physical_variant;
+};
+
+struct TenzzaSchedulerStatsSnapshot {
+    string active_scheduler = "none";
+    string io_transport = "none";
+    uint64_t gpu_queries_executed = 0;
+    uint64_t cpu_queries_executed = 0;
+    uint64_t gpu_fallback_to_cpu_count = 0;
+    string last_fallback_reason;
+    uint64_t waves_executed = 0;
+    uint64_t subpages_read = 0;
+    uint64_t subpages_skipped = 0;
+    uint64_t coalesced_ios = 0;
+    uint64_t ring_wait_us = 0;
+    uint64_t spill_bytes = 0;
+    uint64_t unspill_bytes = 0;
+    uint64_t vram_pool_bytes = 0;
 };
 
 struct TenzzaSemanticFilterSignature {
@@ -241,16 +259,24 @@ public:
         text_out = last_profile_text;
     }
     TenzzaHookSnapshot Snapshot();
+    void RecordSchedulerCpuExecution(const std::string &fallback_reason_opt = std::string());
+    void RecordSchedulerGpuExecution(const TenzzaGpuSchedulerStats &stats);
+    void RecordSchedulerNoneExecution();
+    void RecordSchedulerGpuFallbackToCpu(const std::string &reason);
+    TenzzaSchedulerStatsSnapshot SchedulerSnapshot();
 
 private:
     RebindQueryInfo GuardPreparedPolicy(ClientContext &context, PreparedStatementData &prepared,
                                         RebindQueryInfo current_rebind);
     void RecordPreparedDuckDbFallback();
+    void RecordDuckDbFallbackSchedulerIfUnrecorded(ClientContext &context);
     void InvalidateOptimizerPlanningLocked();
     bool IsActiveOptimizerEpochLocked(const TenzzaOptimizerEpoch &epoch) const;
 
     mutex state_lock;
     TenzzaHookSnapshot state;
+    TenzzaSchedulerStatsSnapshot scheduler_state;
+    idx_t last_scheduler_recorded_query_epoch = 0;
     idx_t query_epoch_sequence = 0;
     idx_t optimizer_epoch_sequence = 0;
     idx_t current_query_epoch = 0;
@@ -297,6 +323,7 @@ private:
 shared_ptr<TenzzaClientContextState> GetOrCreateTenzzaState(ClientContext &context);
 void RegisterTenzzaOptimizerHook(const Connection &connection);
 void RegisterTenzzaStatusFunction(const Connection &connection);
+void RegisterTenzzaSchedulerStatsFunction(const Connection &connection);
 
 } // namespace tenzza
 } // namespace duckdb

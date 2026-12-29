@@ -32,6 +32,7 @@ bool IsTenzzaRequired(ClientContext &context);
 TenzzaFusionPolicy ParseTenzzaFusionPolicy(const string &value);
 const char *TenzzaFusionPolicyName(TenzzaFusionPolicy policy);
 TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context);
+TenzzaSchedulerPolicy GetTenzzaSchedulerPolicy(ClientContext &context);
 bool IsTenzzaProfileEnvEnabled();
 bool IsTenzzaProfileEnabled(ClientContext &context);
 ExecutionTier ResolveTenzzaEnvExecutionTier();

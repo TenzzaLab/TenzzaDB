@@ -155,6 +155,15 @@ struct PrimitivesApiTable {
     // M3 Fast Pinned D2H Batch Transfer (1 symbol)
     decltype(&tenzza_memcpy_d2h_pinned_batch) memcpy_d2h_pinned_batch;
 
+    // GPU-Based Scheduler (7 symbols)
+    decltype(&tenzza_gpu_scheduler_probe) gpu_scheduler_probe;
+    decltype(&tenzza_gpu_scheduler_create) gpu_scheduler_create;
+    decltype(&tenzza_gpu_scheduler_destroy) gpu_scheduler_destroy;
+    decltype(&tenzza_gpu_scheduler_exec_scan_agg) gpu_scheduler_exec_scan_agg;
+    decltype(&tenzza_gpu_scheduler_exec_sip_probe) gpu_scheduler_exec_sip_probe;
+    decltype(&tenzza_gpu_scheduler_exec_spill_agg) gpu_scheduler_exec_spill_agg;
+    decltype(&tenzza_gpu_scheduler_stats) gpu_scheduler_stats;
+
     PrimitivesApiTable()
         : library_loaded(false),
           abi_version(0),
@@ -225,7 +234,14 @@ struct PrimitivesApiTable {
           stream_ring_record_and_wait(nullptr),
           stream_ring_sync_all(nullptr),
           stream_ring_destroy(nullptr),
-          memcpy_d2h_pinned_batch(nullptr) {}
+          memcpy_d2h_pinned_batch(nullptr),
+          gpu_scheduler_probe(nullptr),
+          gpu_scheduler_create(nullptr),
+          gpu_scheduler_destroy(nullptr),
+          gpu_scheduler_exec_scan_agg(nullptr),
+          gpu_scheduler_exec_sip_probe(nullptr),
+          gpu_scheduler_exec_spill_agg(nullptr),
+          gpu_scheduler_stats(nullptr) {}
 
     bool HasDeviceMemoryApi() const {
         return library_loaded && device_alloc != nullptr && device_free != nullptr &&
@@ -293,11 +309,25 @@ struct PrimitivesApiTable {
     bool HasPinnedD2HBatchApi() const {
         return library_loaded && memcpy_d2h_pinned_batch != nullptr;
     }
+
+    bool HasGpuSchedulerApi() const {
+        return library_loaded && gpu_scheduler_probe != nullptr &&
+               gpu_scheduler_create != nullptr && gpu_scheduler_destroy != nullptr &&
+               gpu_scheduler_exec_scan_agg != nullptr &&
+               gpu_scheduler_exec_sip_probe != nullptr &&
+               gpu_scheduler_exec_spill_agg != nullptr &&
+               gpu_scheduler_stats != nullptr;
+    }
 };
 
 // Lock-free atomic check: true iff libtenzza_engine was already loaded via this loader.
 // NEVER triggers dlopen.
 bool IsPrimitivesEngineLoadedNow();
+
+// Lock-free non-loading availability probe for GPU-Based Scheduler:
+// returns false immediately when !IsPrimitivesEngineLoadedNow() without EVER triggering
+// dlopen or GPU driver init; caches the probe result once the primitives engine is loaded.
+bool IsGpuSchedulerAvailableNow();
 
 // Non-loading thread-local check for tenzza_runtime_get_disable_specializations_thread().
 // Uses the cached PrimitivesApiTable fast path when already loaded; otherwise probes

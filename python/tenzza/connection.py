@@ -25,6 +25,7 @@ from ._probe import (
 MODE_VALUES: tuple[str, ...] = ("auto", "duckdb", "gpu")
 PUBLIC_MODE_VALUES: tuple[str, ...] = MODE_VALUES
 FUSION_VALUES: tuple[str, ...] = ("auto", "on", "off")
+SCHEDULER_VALUES: tuple[str, ...] = ("auto", "cpu", "gpu")
 DEFAULT_MEMORY_LIMIT = "6GB"
 DEFAULT_EXTENSION_PATH = (
     PROJECT_ROOT
@@ -75,6 +76,25 @@ STORAGE_STATS_COLUMNS: tuple[str, ...] = (
     "resident_bytes",
     "storage_backend",
     "io_transport",
+)
+
+SCHEDULER_STATS_COLUMNS: tuple[str, ...] = (
+    "scheduler_policy",
+    "active_scheduler",
+    "gpu_scheduler_available",
+    "io_transport",
+    "gpu_queries_executed",
+    "cpu_queries_executed",
+    "gpu_fallback_to_cpu_count",
+    "last_fallback_reason",
+    "waves_executed",
+    "subpages_read",
+    "subpages_skipped",
+    "coalesced_ios",
+    "ring_wait_us",
+    "spill_bytes",
+    "unspill_bytes",
+    "vram_pool_bytes",
 )
 
 _MEMORY_LIMIT_PATTERN = re.compile(r"^[1-9]\d*(?:K|M|G|T)I?B$", re.IGNORECASE)
@@ -218,6 +238,98 @@ class TenzzaStatus(dict[str, Any]):
         return str(self["last_error"])
 
 
+class TenzzaSchedulerStats(dict[str, Any]):
+    """Read-only 16-column dual-scheduler telemetry aligned with ``tenzza_scheduler_stats()``.
+
+    Supports both typed attribute access (``st.active_scheduler``) and standard
+    dictionary / JSON serialization (``st["active_scheduler"]``, ``json.dumps(st)``).
+    """
+
+    COLUMNS: tuple[str, ...] = SCHEDULER_STATS_COLUMNS
+
+    @classmethod
+    def from_row(cls, columns: Sequence[str], row: Sequence[Any]) -> TenzzaSchedulerStats:
+        if len(columns) != len(row):
+            raise ValueError(
+                f"tenzza_scheduler_stats() column/value length mismatch: {len(columns)} vs {len(row)}"
+            )
+        return cls(zip(columns, row))
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> TenzzaSchedulerStats:
+        return cls(data)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self)
+
+    def __repr__(self) -> str:
+        return f"TenzzaSchedulerStats({dict.__repr__(self)})"
+
+    @property
+    def scheduler_policy(self) -> str:
+        return str(self["scheduler_policy"])
+
+    @property
+    def active_scheduler(self) -> str:
+        return str(self["active_scheduler"])
+
+    @property
+    def gpu_scheduler_available(self) -> bool:
+        return bool(self["gpu_scheduler_available"])
+
+    @property
+    def io_transport(self) -> str:
+        return str(self["io_transport"])
+
+    @property
+    def gpu_queries_executed(self) -> int:
+        return int(self["gpu_queries_executed"])
+
+    @property
+    def cpu_queries_executed(self) -> int:
+        return int(self["cpu_queries_executed"])
+
+    @property
+    def gpu_fallback_to_cpu_count(self) -> int:
+        return int(self["gpu_fallback_to_cpu_count"])
+
+    @property
+    def last_fallback_reason(self) -> str:
+        return str(self["last_fallback_reason"])
+
+    @property
+    def waves_executed(self) -> int:
+        return int(self["waves_executed"])
+
+    @property
+    def subpages_read(self) -> int:
+        return int(self["subpages_read"])
+
+    @property
+    def subpages_skipped(self) -> int:
+        return int(self["subpages_skipped"])
+
+    @property
+    def coalesced_ios(self) -> int:
+        return int(self["coalesced_ios"])
+
+    @property
+    def ring_wait_us(self) -> int:
+        return int(self["ring_wait_us"])
+
+    @property
+    def spill_bytes(self) -> int:
+        return int(self["spill_bytes"])
+
+    @property
+    def unspill_bytes(self) -> int:
+        return int(self["unspill_bytes"])
+
+    @property
+    def vram_pool_bytes(self) -> int:
+        return int(self["vram_pool_bytes"])
+
+
 def _extension_path(explicit_path: str | os.PathLike[str] | None) -> Path:
     resolved = resolve_extension_path(explicit_path, required=True)
     assert resolved is not None
@@ -301,6 +413,21 @@ def normalize_fusion(fusion: str) -> str:
     return normalized
 
 
+def normalize_scheduler(scheduler: str) -> str:
+    """Validate and normalize dual-scheduler policy to ``auto``, ``cpu``, or ``gpu``."""
+
+    if not isinstance(scheduler, str):
+        raise ValueError(
+            f"scheduler must be one of {', '.join(SCHEDULER_VALUES)}; got {scheduler!r}"
+        )
+    normalized = scheduler.strip().lower()
+    if normalized not in SCHEDULER_VALUES:
+        raise ValueError(
+            f"scheduler must be one of {', '.join(SCHEDULER_VALUES)}; got {scheduler!r}"
+        )
+    return normalized
+
+
 def _resolve_required(
     required: bool | None,
     require_native: bool | None,
@@ -325,12 +452,14 @@ def _validate_runtime_options(
     mode: str,
     device: str,
     fusion: str,
+    scheduler: str | None = None,
     required: bool | None = None,
     require_native: bool | None = None,
-) -> tuple[str, str, str, bool]:
+) -> tuple[str, str, str, bool, str | None]:
     canonical_mode = normalize_mode(mode)
     device_norm = normalize_device(device)
     fusion_norm = normalize_fusion(fusion)
+    scheduler_norm = normalize_scheduler(scheduler) if scheduler is not None else None
     is_required = _resolve_required(required, require_native)
     if canonical_mode == "gpu" and device_norm == "cpu":
         raise ValueError(
@@ -338,7 +467,7 @@ def _validate_runtime_options(
             "Use `--mode auto` (or `SET tenzza_execution_mode='auto'`) for automatic "
             "DuckDB CPU fallback, or `--mode duckdb`."
         )
-    return canonical_mode, device_norm, fusion_norm, is_required
+    return canonical_mode, device_norm, fusion_norm, is_required, scheduler_norm
 
 
 def _validate_connection_limits(
@@ -401,15 +530,23 @@ def load(
     required: bool | None = None,
     require_native: bool | None = None,
     fusion: str = "auto",
+    scheduler: str | None = None,
     extension_path: str | os.PathLike[str] | None = None,
     engine_library: str | os.PathLike[str] | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """Attach TenzzaDB to an existing DuckDB connection and configure execution options."""
 
-    canonical_mode, device_norm, fusion_norm, is_required = _validate_runtime_options(
+    (
+        canonical_mode,
+        device_norm,
+        fusion_norm,
+        is_required,
+        scheduler_norm,
+    ) = _validate_runtime_options(
         mode=mode,
         device=device,
         fusion=fusion,
+        scheduler=scheduler,
         required=required,
         require_native=require_native,
     )
@@ -431,6 +568,8 @@ def load(
     raw.execute(f"SET tenzza_device='{sql_device}'")
     raw.execute(f"SET tenzza_required={'true' if is_required else 'false'}")
     raw.execute(f"SET tenzza_expression_fusion='{fusion_norm}'")
+    if scheduler_norm is not None:
+        raw.execute(f"SET tenzza_scheduler='{scheduler_norm}'")
     if sys.platform == "darwin" and canonical_mode == "auto" and find_engine_library():
         warmup(raw)
     return raw
@@ -451,6 +590,7 @@ def connect(
     required: bool | None = None,
     require_native: bool | None = None,
     fusion: str = "auto",
+    scheduler: str | None = None,
     cpu_threads: int | None = None,
     read_only: bool = False,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
@@ -464,6 +604,7 @@ def connect(
         mode=mode,
         device=device,
         fusion=fusion,
+        scheduler=scheduler,
         required=required,
         require_native=require_native,
     )
@@ -502,6 +643,7 @@ def connect(
                 required=required,
                 require_native=require_native,
                 fusion=fusion,
+                scheduler=scheduler,
                 extension_path=extension_path,
                 engine_library=engine_library,
             )
@@ -518,6 +660,7 @@ def enable(
     required: bool | None = None,
     require_native: bool | None = None,
     fusion: str = "auto",
+    scheduler: str | None = None,
     cpu_threads: int | None = None,
     memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
     temp_directory: str | os.PathLike[str] | None = None,
@@ -531,10 +674,11 @@ def enable(
     """
 
     global _ORIG_DUCKDB_CONNECT, _ENABLED
-    _, _, _, is_required = _validate_runtime_options(
+    _, _, _, is_required, scheduler_norm = _validate_runtime_options(
         mode=mode,
         device=device,
         fusion=fusion,
+        scheduler=scheduler,
         required=required,
         require_native=require_native,
     )
@@ -554,6 +698,7 @@ def enable(
                 "device": device,
                 "required": is_required,
                 "fusion": fusion,
+                "scheduler": scheduler_norm,
                 "cpu_threads": cpu_threads,
                 "memory_limit": limit_text,
                 "temp_directory": temp_directory,
@@ -603,6 +748,7 @@ def enable(
                         device=defaults["device"],
                         required=defaults["required"],
                         fusion=defaults["fusion"],
+                        scheduler=defaults["scheduler"],
                         extension_path=defaults["extension_path"],
                         engine_library=defaults["engine_library"],
                     )
@@ -653,6 +799,18 @@ def storage_stats(connection: Any) -> dict[str, Any]:
     if row is None:
         raise RuntimeError("tenzza_storage_stats() returned no rows")
     return dict(zip((item[0] for item in cursor.description), row))
+
+
+def scheduler_stats(connection: Any) -> TenzzaSchedulerStats:
+    """Return the read-only 16-column dual-scheduler telemetry snapshot."""
+
+    raw = _raw_connection(connection)
+    cursor = raw.execute("SELECT * FROM tenzza_scheduler_stats()")
+    row = cursor.fetchone()
+    if row is None:
+        raise RuntimeError("tenzza_scheduler_stats() returned no rows")
+    columns = tuple(item[0] for item in cursor.description)
+    return TenzzaSchedulerStats.from_row(columns, row)
 
 
 def warmup(connection: Any) -> bool:
@@ -745,6 +903,7 @@ class TenzzaConnection:
         required: bool | None = None,
         require_native: bool | None = None,
         fusion: str = "auto",
+        scheduler: str | None = None,
         cpu_threads: int | None = None,
         read_only: bool = False,
         memory_limit: str = DEFAULT_MEMORY_LIMIT,
@@ -759,6 +918,7 @@ class TenzzaConnection:
             required=required,
             require_native=require_native,
             fusion=fusion,
+            scheduler=scheduler,
             cpu_threads=cpu_threads,
             read_only=read_only,
             memory_limit=memory_limit,
@@ -785,6 +945,7 @@ class TenzzaConnection:
         required: bool | None = None,
         require_native: bool | None = None,
         fusion: str = "auto",
+        scheduler: str | None = None,
     ) -> TenzzaConnection:
         load(
             self._connection,
@@ -793,6 +954,7 @@ class TenzzaConnection:
             required=required,
             require_native=require_native,
             fusion=fusion,
+            scheduler=scheduler,
         )
         return self
 
@@ -801,6 +963,9 @@ class TenzzaConnection:
 
     def storage_stats(self) -> dict[str, Any]:
         return storage_stats(self._connection)
+
+    def scheduler_stats(self) -> TenzzaSchedulerStats:
+        return scheduler_stats(self._connection)
 
     def warmup(self) -> bool:
         return warmup(self._connection)
@@ -840,9 +1005,12 @@ __all__ = [
     "MODE_VALUES",
     "PROJECT_ROOT",
     "PUBLIC_MODE_VALUES",
+    "SCHEDULER_STATS_COLUMNS",
+    "SCHEDULER_VALUES",
     "STATUS_COLUMNS",
     "STORAGE_STATS_COLUMNS",
     "TenzzaConnection",
+    "TenzzaSchedulerStats",
     "TenzzaStatus",
     "connect",
     "default_cpu_threads",
@@ -853,7 +1021,9 @@ __all__ = [
     "normalize_device",
     "normalize_fusion",
     "normalize_mode",
+    "normalize_scheduler",
     "pin",
+    "scheduler_stats",
     "status",
     "storage_stats",
     "unpin",

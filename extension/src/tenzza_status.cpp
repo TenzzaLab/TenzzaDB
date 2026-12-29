@@ -42,6 +42,23 @@ namespace tenzza {
 namespace {
 
 constexpr const char *TENZZA_STATUS_FUNCTION = "tenzza_status";
+constexpr const char *TENZZA_SCHEDULER_STATS_FUNCTION = "tenzza_scheduler_stats";
+
+const char *TenzzaGpuSchedTransportName(uint32_t kind) {
+    switch (static_cast<TenzzaGpuSchedTransportKind>(kind)) {
+    case TENZZA_GPUSCHED_TRANSPORT_PREAD:
+        return "pread";
+    case TENZZA_GPUSCHED_TRANSPORT_IO_URING:
+        return "io_uring";
+    case TENZZA_GPUSCHED_TRANSPORT_GDS:
+        return "gds";
+    case TENZZA_GPUSCHED_TRANSPORT_METAL_UMA:
+        return "metal_uma";
+    case TENZZA_GPUSCHED_TRANSPORT_NONE:
+    default:
+        return "none";
+    }
+}
 
 uint32_t DetectMaxCpuCores() {
     const unsigned int hw = std::thread::hardware_concurrency();
@@ -199,6 +216,106 @@ void TenzzaStatusFunction(ClientContext &context, TableFunctionInput &input,
     output.SetValue(23, 0, Value::UBIGINT(snapshot.native_append_time_ns));
     output.SetValue(24, 0, Value::UBIGINT(snapshot.native_compute_time_ns));
     output.SetValue(25, 0, Value(snapshot.last_error));
+    data.finished = true;
+}
+
+struct TenzzaSchedulerStatsBindData : public TableFunctionData {
+    explicit TenzzaSchedulerStatsBindData(shared_ptr<TenzzaClientContextState> state_p)
+        : state(std::move(state_p)) {
+    }
+
+    shared_ptr<TenzzaClientContextState> state;
+};
+
+struct TenzzaSchedulerStatsGlobalState : public GlobalTableFunctionState {
+    explicit TenzzaSchedulerStatsGlobalState(shared_ptr<TenzzaClientContextState> state_p)
+        : state(std::move(state_p)) {
+    }
+
+    shared_ptr<TenzzaClientContextState> state;
+    bool finished = false;
+};
+
+unique_ptr<FunctionData> TenzzaSchedulerStatsBind(ClientContext &context,
+                                                  TableFunctionBindInput &,
+                                                  vector<LogicalType> &return_types,
+                                                  vector<string> &names) {
+    // Locked 16-column tenzza_scheduler_stats() schema.
+    return_types = {
+        LogicalType::VARCHAR,   // 0: scheduler_policy
+        LogicalType::VARCHAR,   // 1: active_scheduler
+        LogicalType::BOOLEAN,   // 2: gpu_scheduler_available
+        LogicalType::VARCHAR,   // 3: io_transport
+        LogicalType::UBIGINT,   // 4: gpu_queries_executed
+        LogicalType::UBIGINT,   // 5: cpu_queries_executed
+        LogicalType::UBIGINT,   // 6: gpu_fallback_to_cpu_count
+        LogicalType::VARCHAR,   // 7: last_fallback_reason
+        LogicalType::UBIGINT,   // 8: waves_executed
+        LogicalType::UBIGINT,   // 9: subpages_read
+        LogicalType::UBIGINT,   // 10: subpages_skipped
+        LogicalType::UBIGINT,   // 11: coalesced_ios
+        LogicalType::UBIGINT,   // 12: ring_wait_us
+        LogicalType::UBIGINT,   // 13: spill_bytes
+        LogicalType::UBIGINT,   // 14: unspill_bytes
+        LogicalType::UBIGINT,   // 15: vram_pool_bytes
+    };
+    names = {
+        "scheduler_policy",
+        "active_scheduler",
+        "gpu_scheduler_available",
+        "io_transport",
+        "gpu_queries_executed",
+        "cpu_queries_executed",
+        "gpu_fallback_to_cpu_count",
+        "last_fallback_reason",
+        "waves_executed",
+        "subpages_read",
+        "subpages_skipped",
+        "coalesced_ios",
+        "ring_wait_us",
+        "spill_bytes",
+        "unspill_bytes",
+        "vram_pool_bytes",
+    };
+    auto state = GetOrCreateTenzzaState(context);
+    state->MarkHookOptIn();
+    return make_uniq<TenzzaSchedulerStatsBindData>(std::move(state));
+}
+
+unique_ptr<GlobalTableFunctionState> TenzzaSchedulerStatsInit(ClientContext &,
+                                                              TableFunctionInitInput &input) {
+    auto &bind_data = input.bind_data->Cast<TenzzaSchedulerStatsBindData>();
+    return make_uniq<TenzzaSchedulerStatsGlobalState>(bind_data.state);
+}
+
+void TenzzaSchedulerStatsFunction(ClientContext &context, TableFunctionInput &input,
+                                  DataChunk &output) {
+    auto &data = input.global_state->Cast<TenzzaSchedulerStatsGlobalState>();
+    if (data.finished) {
+        return;
+    }
+    const TenzzaSchedulerStatsSnapshot snapshot = data.state->SchedulerSnapshot();
+    const string active_policy = TenzzaSchedulerPolicyName(GetTenzzaSchedulerPolicy(context));
+    // Strictly lock-free non-loading check: NEVER triggers dlopen or GPU driver init.
+    const bool gpu_sched_available = IsGpuSchedulerAvailableNow();
+
+    output.SetCardinality(1);
+    output.SetValue(0, 0, Value(active_policy));
+    output.SetValue(1, 0, Value(snapshot.active_scheduler));
+    output.SetValue(2, 0, Value::BOOLEAN(gpu_sched_available));
+    output.SetValue(3, 0, Value(snapshot.io_transport));
+    output.SetValue(4, 0, Value::UBIGINT(snapshot.gpu_queries_executed));
+    output.SetValue(5, 0, Value::UBIGINT(snapshot.cpu_queries_executed));
+    output.SetValue(6, 0, Value::UBIGINT(snapshot.gpu_fallback_to_cpu_count));
+    output.SetValue(7, 0, Value(snapshot.last_fallback_reason));
+    output.SetValue(8, 0, Value::UBIGINT(snapshot.waves_executed));
+    output.SetValue(9, 0, Value::UBIGINT(snapshot.subpages_read));
+    output.SetValue(10, 0, Value::UBIGINT(snapshot.subpages_skipped));
+    output.SetValue(11, 0, Value::UBIGINT(snapshot.coalesced_ios));
+    output.SetValue(12, 0, Value::UBIGINT(snapshot.ring_wait_us));
+    output.SetValue(13, 0, Value::UBIGINT(snapshot.spill_bytes));
+    output.SetValue(14, 0, Value::UBIGINT(snapshot.unspill_bytes));
+    output.SetValue(15, 0, Value::UBIGINT(snapshot.vram_pool_bytes));
     data.finished = true;
 }
 
@@ -735,6 +852,76 @@ TenzzaHookSnapshot TenzzaClientContextState::Snapshot() {
     return state;
 }
 
+void TenzzaClientContextState::RecordSchedulerCpuExecution(
+    const std::string &fallback_reason_opt) {
+    lock_guard<mutex> guard(state_lock);
+    scheduler_state.active_scheduler = "cpu";
+    scheduler_state.cpu_queries_executed++;
+    if (!fallback_reason_opt.empty()) {
+        scheduler_state.gpu_fallback_to_cpu_count++;
+        scheduler_state.last_fallback_reason = fallback_reason_opt;
+    }
+    scheduler_state.waves_executed = 0;
+    scheduler_state.subpages_read = 0;
+    scheduler_state.subpages_skipped = 0;
+    scheduler_state.coalesced_ios = 0;
+    scheduler_state.ring_wait_us = 0;
+    scheduler_state.spill_bytes = 0;
+    scheduler_state.unspill_bytes = 0;
+    scheduler_state.vram_pool_bytes = 0;
+}
+
+void TenzzaClientContextState::RecordSchedulerGpuExecution(
+    const TenzzaGpuSchedulerStats &stats) {
+    lock_guard<mutex> guard(state_lock);
+    scheduler_state.active_scheduler = "gpu";
+    scheduler_state.io_transport = TenzzaGpuSchedTransportName(stats.transport_kind);
+    scheduler_state.gpu_queries_executed++;
+    scheduler_state.last_fallback_reason.clear();
+    scheduler_state.waves_executed = stats.waves_executed;
+    scheduler_state.subpages_read = stats.subpages_read;
+    scheduler_state.subpages_skipped = stats.subpages_skipped;
+    scheduler_state.coalesced_ios = stats.coalesced_ios;
+    scheduler_state.ring_wait_us = stats.ring_wait_ns / 1000ULL;
+    scheduler_state.spill_bytes = stats.spill_bytes;
+    scheduler_state.unspill_bytes = stats.unspill_bytes;
+    scheduler_state.vram_pool_bytes = stats.vram_pool_bytes;
+}
+
+void TenzzaClientContextState::RecordSchedulerNoneExecution() {
+    lock_guard<mutex> guard(state_lock);
+    scheduler_state.active_scheduler = "none";
+    scheduler_state.waves_executed = 0;
+    scheduler_state.subpages_read = 0;
+    scheduler_state.subpages_skipped = 0;
+    scheduler_state.coalesced_ios = 0;
+    scheduler_state.ring_wait_us = 0;
+    scheduler_state.spill_bytes = 0;
+    scheduler_state.unspill_bytes = 0;
+    scheduler_state.vram_pool_bytes = 0;
+}
+
+void TenzzaClientContextState::RecordSchedulerGpuFallbackToCpu(const std::string &reason) {
+    lock_guard<mutex> guard(state_lock);
+    scheduler_state.active_scheduler = "cpu";
+    scheduler_state.cpu_queries_executed++;
+    scheduler_state.gpu_fallback_to_cpu_count++;
+    scheduler_state.last_fallback_reason = reason;
+    scheduler_state.waves_executed = 0;
+    scheduler_state.subpages_read = 0;
+    scheduler_state.subpages_skipped = 0;
+    scheduler_state.coalesced_ios = 0;
+    scheduler_state.ring_wait_us = 0;
+    scheduler_state.spill_bytes = 0;
+    scheduler_state.unspill_bytes = 0;
+    scheduler_state.vram_pool_bytes = 0;
+}
+
+TenzzaSchedulerStatsSnapshot TenzzaClientContextState::SchedulerSnapshot() {
+    lock_guard<mutex> guard(state_lock);
+    return scheduler_state;
+}
+
 void TenzzaClientContextState::RecordPlanningTelemetry(const FragmentPlan *plan_key,
                                                        const PlanningTelemetry &telemetry) {
     lock_guard<mutex> guard(state_lock);
@@ -817,6 +1004,14 @@ void RegisterTenzzaStatusFunction(const Connection &connection) {
     auto &catalog = Catalog::GetSystemCatalog(*connection.context);
     TableFunction function(TENZZA_STATUS_FUNCTION, {}, TenzzaStatusFunction,
                            TenzzaStatusBind, TenzzaStatusInit);
+    CreateTableFunctionInfo info(function);
+    catalog.CreateTableFunction(*connection.context, info);
+}
+
+void RegisterTenzzaSchedulerStatsFunction(const Connection &connection) {
+    auto &catalog = Catalog::GetSystemCatalog(*connection.context);
+    TableFunction function(TENZZA_SCHEDULER_STATS_FUNCTION, {}, TenzzaSchedulerStatsFunction,
+                           TenzzaSchedulerStatsBind, TenzzaSchedulerStatsInit);
     CreateTableFunctionInfo info(function);
     catalog.CreateTableFunction(*connection.context, info);
 }

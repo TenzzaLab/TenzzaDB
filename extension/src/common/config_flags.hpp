@@ -258,5 +258,63 @@ inline bool IsVerifyPlanInvariantsEnabled(const ClientContext &ctx) {
     return false;
 }
 
+enum class TenzzaSchedulerPolicy : uint8_t {
+    AUTO = 0,
+    CPU = 1,
+    GPU = 2,
+};
+
+inline const char *TenzzaSchedulerPolicyName(TenzzaSchedulerPolicy policy) {
+    switch (policy) {
+    case TenzzaSchedulerPolicy::AUTO:
+        return "auto";
+    case TenzzaSchedulerPolicy::CPU:
+        return "cpu";
+    case TenzzaSchedulerPolicy::GPU:
+        return "gpu";
+    }
+    return "auto";
+}
+
+inline TenzzaSchedulerPolicy ParseTenzzaSchedulerPolicy(const std::string &raw) {
+    const std::string normalized =
+        StringUtil::Lower(config_detail::TrimAsciiWhitespace(raw));
+    if (normalized == "auto") {
+        return TenzzaSchedulerPolicy::AUTO;
+    }
+    if (normalized == "cpu") {
+        return TenzzaSchedulerPolicy::CPU;
+    }
+    if (normalized == "gpu") {
+        return TenzzaSchedulerPolicy::GPU;
+    }
+    throw InvalidInputException(
+        "invalid tenzza_scheduler '%s'; expected auto, cpu, or gpu", raw);
+}
+
+inline TenzzaSchedulerPolicy ResolveEnvTenzzaSchedulerPolicy() {
+    const char *env_raw = std::getenv("TENZZA_SCHEDULER");
+    if (env_raw == nullptr || env_raw[0] == '\0') {
+        return TenzzaSchedulerPolicy::AUTO;
+    }
+    return ParseTenzzaSchedulerPolicy(std::string(env_raw));
+}
+
+inline TenzzaSchedulerPolicy ResolveTenzzaSchedulerPolicy(const ClientContext &ctx) {
+    Value value;
+    SettingLookupResult lookup = ctx.TryGetCurrentSetting("tenzza_scheduler", value);
+    if (lookup && !value.IsNull() && lookup.GetScope() == SettingScope::LOCAL) {
+        return ParseTenzzaSchedulerPolicy(value.ToString());
+    }
+    const char *env_raw = std::getenv("TENZZA_SCHEDULER");
+    if (env_raw != nullptr && env_raw[0] != '\0') {
+        return ParseTenzzaSchedulerPolicy(std::string(env_raw));
+    }
+    if (lookup && !value.IsNull()) {
+        return ParseTenzzaSchedulerPolicy(value.ToString());
+    }
+    return TenzzaSchedulerPolicy::AUTO;
+}
+
 } // namespace tenzza
 } // namespace duckdb

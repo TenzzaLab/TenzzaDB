@@ -22,6 +22,8 @@ namespace tenzza {
 namespace {
 
 std::atomic<bool> g_primitives_engine_loaded(false);
+// -1 = unprobed, 0 = unavailable, 1 = available.
+std::atomic<int> g_gpu_scheduler_available_cache(-1);
 
 struct PrimitivesLoaderState {
     std::mutex mu;
@@ -56,6 +58,7 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
     state.table = PrimitivesApiTable();
     state.initialized = true;
     g_primitives_engine_loaded.store(false, std::memory_order_release);
+    g_gpu_scheduler_available_cache.store(-1, std::memory_order_release);
 
 #if !defined(_WIN32)
     const std::vector<std::string> candidates = BuildEngineLibraryCandidates(
@@ -77,7 +80,6 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
     state.handle = loaded;
     state.table.library_loaded = true;
     state.table.library_path = loaded_path;
-    g_primitives_engine_loaded.store(true, std::memory_order_release);
 
     state.table.abi_version_fn =
         ResolveSym<TenzzaPrimAbiVersionFn>(loaded, "tenzza_prim_abi_version");
@@ -236,6 +238,27 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
     state.table.memcpy_d2h_pinned_batch =
         ResolveSym<decltype(state.table.memcpy_d2h_pinned_batch)>(
             loaded, "tenzza_memcpy_d2h_pinned_batch");
+
+    // GPU-Based Scheduler (7 symbols)
+    state.table.gpu_scheduler_probe = ResolveSym<decltype(state.table.gpu_scheduler_probe)>(
+        loaded, "tenzza_gpu_scheduler_probe");
+    state.table.gpu_scheduler_create = ResolveSym<decltype(state.table.gpu_scheduler_create)>(
+        loaded, "tenzza_gpu_scheduler_create");
+    state.table.gpu_scheduler_destroy = ResolveSym<decltype(state.table.gpu_scheduler_destroy)>(
+        loaded, "tenzza_gpu_scheduler_destroy");
+    state.table.gpu_scheduler_exec_scan_agg =
+        ResolveSym<decltype(state.table.gpu_scheduler_exec_scan_agg)>(
+            loaded, "tenzza_gpu_scheduler_exec_scan_agg");
+    state.table.gpu_scheduler_exec_sip_probe =
+        ResolveSym<decltype(state.table.gpu_scheduler_exec_sip_probe)>(
+            loaded, "tenzza_gpu_scheduler_exec_sip_probe");
+    state.table.gpu_scheduler_exec_spill_agg =
+        ResolveSym<decltype(state.table.gpu_scheduler_exec_spill_agg)>(
+            loaded, "tenzza_gpu_scheduler_exec_spill_agg");
+    state.table.gpu_scheduler_stats = ResolveSym<decltype(state.table.gpu_scheduler_stats)>(
+        loaded, "tenzza_gpu_scheduler_stats");
+
+    g_primitives_engine_loaded.store(true, std::memory_order_release);
 #endif
 }
 
@@ -243,6 +266,27 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
 
 bool IsPrimitivesEngineLoadedNow() {
     return g_primitives_engine_loaded.load(std::memory_order_acquire);
+}
+
+bool IsGpuSchedulerAvailableNow() {
+    if (!IsPrimitivesEngineLoadedNow()) {
+        return false;
+    }
+    const int cached = g_gpu_scheduler_available_cache.load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    const PrimitivesApiTable &api = GetPrimitivesApi();
+    bool avail = false;
+    if (api.HasGpuSchedulerApi()) {
+        TenzzaGpuSchedulerCaps caps;
+        std::memset(&caps, 0, sizeof(caps));
+        if (api.gpu_scheduler_probe(0, &caps) == TENZZA_PRIM_OK && caps.available != 0u) {
+            avail = true;
+        }
+    }
+    g_gpu_scheduler_available_cache.store(avail ? 1 : 0, std::memory_order_release);
+    return avail;
 }
 
 bool IsNativeDisableSpecializationsThreadActive() {

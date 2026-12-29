@@ -62,6 +62,7 @@ namespace {
 
 constexpr const char *TENZZA_STATE_KEY = "tenzza_optimizer_hook";
 constexpr const char *TENZZA_STATUS_FUNCTION = "tenzza_status";
+constexpr const char *TENZZA_SCHEDULER_STATS_FUNCTION = "tenzza_scheduler_stats";
 constexpr const char *TENZZA_STORAGE_STATS_FUNCTION = "tenzza_storage_stats";
 constexpr const char *TENZZA_WARMUP_FUNCTION = "tenzza_warmup";
 constexpr const char *TENZZA_PIN_FUNCTION = "tenzza_pin";
@@ -123,6 +124,7 @@ bool PlanContainsStatusFunction(const LogicalOperator &op) {
     if (op.type == LogicalOperatorType::LOGICAL_GET) {
         auto &get = op.Cast<LogicalGet>();
         if (get.function.name == TENZZA_STATUS_FUNCTION ||
+            get.function.name == TENZZA_SCHEDULER_STATS_FUNCTION ||
             get.function.name == TENZZA_STORAGE_STATS_FUNCTION ||
             get.function.name == TENZZA_PIN_FUNCTION ||
             get.function.name == TENZZA_UNPIN_FUNCTION ||
@@ -166,6 +168,7 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
     if (op.type == PhysicalOperatorType::TABLE_SCAN) {
         auto &scan = op.Cast<PhysicalTableScan>();
         if (scan.function.name == TENZZA_STATUS_FUNCTION ||
+            scan.function.name == TENZZA_SCHEDULER_STATS_FUNCTION ||
             scan.function.name == TENZZA_STORAGE_STATS_FUNCTION ||
             scan.function.name == TENZZA_PIN_FUNCTION ||
             scan.function.name == TENZZA_UNPIN_FUNCTION ||
@@ -680,6 +683,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     };
     const bool require_native = IsTenzzaRequired(input.context);
     const auto fusion_policy = GetTenzzaFusionPolicy(input.context);
+    const auto scheduler_policy = GetTenzzaSchedulerPolicy(input.context);
     const ExecutionTier active_tier = ResolveTenzzaExecutionTier(input.context);
     const bool is_tier1 = (active_tier == ExecutionTier::Tier1Base);
     const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
@@ -768,7 +772,8 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                     cpu_plan->kind == TzdbCpuPlanKind::EMPTY_RESULT;
                                 if (forced_variant.empty()) {
                                     if (!is_const_or_empty) {
-                                        if (!is_tier1) {
+                                        if (!is_tier1 &&
+                                            scheduler_policy != TenzzaSchedulerPolicy::GPU) {
                                             cpu_plan->storage_metadata_only = true;
                                             cpu_plan->constant_values = std::move(meta_values);
                                             claim_cpu_plan = true;
@@ -801,6 +806,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                     }
                                 }
                             } else if (forced_variant.empty() && !gpu_ready_now &&
+                                       scheduler_policy != TenzzaSchedulerPolicy::GPU &&
                                        semantic_filters.complete &&
                                        exec_mode == TenzzaExecutionMode::AUTO && !require_native &&
                                        !ShouldPreferGpuUngroupedFixedAgg(input.context,
@@ -841,6 +847,15 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     if (whole_query_claimed || provenance_rejected || forced_unknown || forced_disabled_by_tier1) {
         return;
+    }
+
+    if (active_plan->type == LogicalOperatorType::LOGICAL_EXECUTE &&
+        active_plan->children.empty()) {
+        auto &execute_op = active_plan->Cast<LogicalExecute>();
+        if (execute_op.prepared && execute_op.prepared->physical_plan &&
+            PhysicalPlanContainsTzdbCpuSource(execute_op.prepared->physical_plan->Root())) {
+            return;
+        }
     }
 
     if (!get_fast_gpu_ready()) {
@@ -991,7 +1006,66 @@ bool PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(const PhysicalOperator
     return false;
 }
 
+bool PhysicalPlanContainsScanTzdbCpuSource(const PhysicalOperator &op) {
+    if (const auto *src = dynamic_cast<const PhysicalTzdbCpuSource *>(&op)) {
+        const auto &cpu_plan = src->GetCpuPlan();
+        if (cpu_plan && cpu_plan->kind != TzdbCpuPlanKind::CONSTANT_ROW &&
+            cpu_plan->kind != TzdbCpuPlanKind::EMPTY_RESULT) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan &&
+            PhysicalPlanContainsScanTzdbCpuSource(prepare.prepared->physical_plan->Root())) {
+            return true;
+        }
+        return false;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return PhysicalPlanContainsScanTzdbCpuSource(op.Cast<PhysicalExecute>().plan);
+    }
+    const auto kids = op.GetChildren();
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (PhysicalPlanContainsScanTzdbCpuSource(kids[i].get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+void TenzzaClientContextState::RecordDuckDbFallbackSchedulerIfUnrecorded(
+    ClientContext &context) {
+    {
+        lock_guard<mutex> guard(state_lock);
+        if (current_query_epoch != 0 &&
+            last_scheduler_recorded_query_epoch == current_query_epoch) {
+            return;
+        }
+        if (current_query_epoch != 0) {
+            last_scheduler_recorded_query_epoch = current_query_epoch;
+        }
+    }
+    const auto exec_mode = GetTenzzaExecutionMode(context);
+    if (exec_mode == TenzzaExecutionMode::DUCKDB) {
+        RecordSchedulerNoneExecution();
+        return;
+    }
+    const auto scheduler_policy = GetTenzzaSchedulerPolicy(context);
+    const string norm_device = NormalizeTenzzaDevice(GetTenzzaDevice(context));
+    if (exec_mode == TenzzaExecutionMode::AUTO && norm_device == "cpu" &&
+        scheduler_policy == TenzzaSchedulerPolicy::GPU && !IsTenzzaRequired(context)) {
+        RecordSchedulerGpuFallbackToCpu("[OWNER:AQE_RUNTIME] cpu_device_selected");
+        return;
+    }
+    if (scheduler_policy == TenzzaSchedulerPolicy::GPU && !IsTenzzaRequired(context)) {
+        RecordSchedulerGpuFallbackToCpu("[OWNER:PLAN_ADMIT] duckdb_fallback");
+        return;
+    }
+    RecordSchedulerCpuExecution();
+}
 
 RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
     ClientContext &context, PreparedStatementData &prepared, RebindQueryInfo current_rebind) {
@@ -1012,6 +1086,10 @@ RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
         }
         if (current_tier == ExecutionTier::Tier1Base &&
             PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(root)) {
+            return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        if (ResolveTenzzaSchedulerPolicy(context) == TenzzaSchedulerPolicy::GPU &&
+            PhysicalPlanContainsScanTzdbCpuSource(root)) {
             return RebindQueryInfo::ATTEMPT_TO_REBIND;
         }
         if (PhysicalPlanContainsGpuFragment(root)) {
@@ -1064,6 +1142,7 @@ RebindQueryInfo TenzzaClientContextState::OnExecutePrepared(
             if (!PhysicalPlanContainsGpuFragment(root) &&
                 !PhysicalPlanContainsTzdbCpuSource(root)) {
                 RecordPreparedDuckDbFallback();
+                RecordDuckDbFallbackSchedulerIfUnrecorded(context);
             }
         }
     }
@@ -1130,6 +1209,7 @@ RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
              prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT);
         if (!is_prepare_only && executes_query) {
             RecordExecutionPath("duckdb_fallback", "duckdb");
+            RecordSchedulerNoneExecution();
         } else {
             RecordExecutionPath("none", "");
         }
@@ -1322,6 +1402,7 @@ RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
             RecordExecutionPath("none", "");
         } else {
             RecordExecutionPath("duckdb_fallback", "duckdb");
+            RecordDuckDbFallbackSchedulerIfUnrecorded(context);
         }
     } else if (prepare_mode != PreparedStatementMode::PREPARE_ONLY &&
                prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
@@ -1330,6 +1411,7 @@ RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
         if (!PhysicalPlanContainsGpuFragment(outer_root) &&
             !PhysicalPlanContainsTzdbCpuSource(outer_root)) {
             RecordPreparedDuckDbFallback();
+            RecordDuckDbFallbackSchedulerIfUnrecorded(context);
         }
     }
     return RebindQueryInfo::DO_NOT_REBIND;
@@ -1352,18 +1434,21 @@ void TenzzaClientContextState::RecordTzdbCpuExecution(const string &operator_fam
                operator_family_p.compare(0, 9, "tzdb_cpu_") == 0) {
         kernel_tier = "fused";
     }
-    lock_guard<mutex> guard(state_lock);
-    state.native_query_executions++;
-    state.selected_engine = "tenzza";
-    state.support_code = "SUPPORTED";
-    state.native_physical_children = 0;
-    state.kernel_tier = std::move(kernel_tier);
-    state.operator_family = operator_family_p;
-    state.physical_variant = std::move(resolved_variant);
-    state.last_error.clear();
-    state.native_scan_time_ns = 0;
-    state.native_append_time_ns = 0;
-    state.native_compute_time_ns = 0;
+    {
+        lock_guard<mutex> guard(state_lock);
+        state.native_query_executions++;
+        state.selected_engine = "tenzza";
+        state.support_code = "SUPPORTED";
+        state.native_physical_children = 0;
+        state.kernel_tier = std::move(kernel_tier);
+        state.operator_family = operator_family_p;
+        state.physical_variant = std::move(resolved_variant);
+        state.last_error.clear();
+        state.native_scan_time_ns = 0;
+        state.native_append_time_ns = 0;
+        state.native_compute_time_ns = 0;
+    }
+    RecordSchedulerCpuExecution();
 }
 
 shared_ptr<TenzzaClientContextState> GetOrCreateTenzzaState(ClientContext &context) {
