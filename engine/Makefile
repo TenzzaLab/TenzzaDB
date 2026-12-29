@@ -116,8 +116,6 @@ canary-cxx23:
 		$(CXX) -std=c++23 -Wall -Wextra -Werror -I$(CURDIR)/include -x c++ -fsyntax-only "$$hdr" || exit 1; \
 	done
 	$(CXX) -std=c++23 -Wall -Wextra -Werror -I$(CURDIR)/include -c $(CURDIR)/tests/canary_cxx23.cpp -o $(CANARY_BUILD_DIR)/canary_cxx23.o
-	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/jit_structural_ir_test.cpp $(CURDIR)/expr/jit_codegen/structural_ir.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_emitter.cpp -o $(CANARY_BUILD_DIR)/jit_structural_ir_test
-	$(CANARY_BUILD_DIR)/jit_structural_ir_test
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/stage_ir_test.cpp $(CURDIR)/expr/jit_codegen/stage_ir.cpp $(CURDIR)/expr/jit_codegen/stage_cache.cpp $(CURDIR)/expr/jit_codegen/jit_disk_cache.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_dialect.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_core.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_agg_sink.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp $(CURDIR)/expr/jit_codegen/stage_emitter.cpp -o $(CANARY_BUILD_DIR)/stage_ir_test -ldl
 	$(CANARY_BUILD_DIR)/stage_ir_test
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I$(CURDIR)/include -I$(CURDIR) $(CURDIR)/tests/stage_sink_test.cpp $(CURDIR)/expr/jit_codegen/stage_ir.cpp $(CURDIR)/expr/jit_codegen/cuda_hip_dialect.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_core.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_agg_sink.cpp $(CURDIR)/expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp $(CURDIR)/expr/jit_codegen/stage_emitter.cpp -o $(CANARY_BUILD_DIR)/stage_sink_test

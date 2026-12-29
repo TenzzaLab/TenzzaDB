@@ -11,11 +11,14 @@
 #include "expr/jit_codegen/stage_cache.hpp"
 #include "expr/jit_codegen/stage_emitter.hpp"
 #include "expr/jit_codegen/stage_ir.hpp"
+#include "runtime/workspace_policy.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +31,15 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+static_assert(TENZZA_EXPR_FLAG_USES_INT128 == (1u << 0));
+static_assert(TENZZA_EXPR_FLAG_PRODUCES_VARCHAR == (1u << 1));
+static_assert(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS == (1u << 2));
+static_assert((TENZZA_EXPR_FLAG_USES_INT128 & TENZZA_EXPR_FLAG_PRODUCES_VARCHAR) == 0u);
+static_assert((TENZZA_EXPR_FLAG_USES_INT128 & TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS) == 0u);
+static_assert((TENZZA_EXPR_FLAG_PRODUCES_VARCHAR & TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS) == 0u);
+static_assert(sizeof(TenzzaExprProgramDesc) <= TENZZA_EXPR_MAX_PROGRAM_BYTES);
+static_assert(offsetof(TenzzaExprProgramDesc, instructions) == 336u);
 
 namespace {
 
@@ -2063,6 +2075,168 @@ void TestJ2ReviewFixesP0AndP1() {
     }
 }
 
+void TestExprProjectLiteralNonLeakageAndRoundBinding() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+    std::string err;
+
+    TenzzaColumnView column = MakeFlatCol(TENZZA_DTYPE_I64, 0u);
+    TenzzaExprProgramDesc desc = MakeSimpleAddProgram(987654321LL, 0u);
+    desc.instructions[2].dst_reg = 2u;
+    desc.output_reg = 2u;
+    desc.max_live_regs = 3u;
+
+    StageIR raw, canon;
+    StageLiteralBindings raw_lit, bind;
+    StageSignature sig;
+    auto lower_and_canon = [&]() {
+        return LowerExprProgramToStageIR(desc, &column, 1u, desc.output_dtype, raw, raw_lit, err) &&
+               CanonicalizeStageIR(raw, canon, bind, sig, err);
+    };
+
+    assert(lower_and_canon());
+    const StageSignature original = sig;
+    assert(bind.words.size() == 1u && bind.words[0] == 987654321ULL);
+    assert(canon.instrs[1].const_slot_idx == 0u && canon.instrs[1].imm_i64 == 0LL);
+
+    const StageEmitResult emitted = emitter.Emit(canon, sig);
+    assert(emitted.ok && emitted.error.empty());
+    assert(emitted.entry_name.starts_with("tenzza_stage_k_") &&
+           emitted.source.find(emitted.entry_name) != std::string::npos);
+    for (const char *token : {"extern \"C\"", "__global__", "d_consts", "d_abort_flag", "atomic"}) {
+        assert(emitted.source.find(token) != std::string::npos);
+    }
+    for (const char *token :
+         {"987654321", "#include", "store_table_hash", "store_col_idx", "SELECT ", "WHERE "}) {
+        assert(emitted.source.find(token) == std::string::npos);
+    }
+
+    // Mutating literal values and table/storage metadata preserves signature and emitted source.
+    desc.instructions[1].imm_i64 = -91LL;
+    desc.instructions[1].imm_u64 = 42ULL;
+    column.store_table_hash = 101ULL;
+    column.store_col_idx = 4u;
+    column.row_count = 900ULL;
+    assert(lower_and_canon());
+    assert(sig == original && bind.words.size() == 1u &&
+           bind.words[0] == static_cast<uint64_t>(-91LL));
+    const StageEmitResult next_emitted = emitter.Emit(canon, sig);
+    assert(next_emitted.ok && next_emitted.source == emitted.source &&
+           next_emitted.entry_name == emitted.entry_name);
+
+    // Changing opcode changes structural signature; invalid dtype / instruction count fail closed.
+    desc.instructions[2].opcode = TENZZA_EOP_MULTIPLY;
+    assert(lower_and_canon() && sig != original);
+    desc.instructions[1].result_type = TENZZA_DTYPE_VARCHAR;
+    assert(!LowerExprProgramToStageIR(desc, &column, 1u, desc.output_dtype, raw, raw_lit, err));
+    desc.instructions[1].result_type = TENZZA_DTYPE_I64;
+    desc.num_instructions = TENZZA_EXPR_MAX_INSTRUCTIONS + 1u;
+    assert(!LowerExprProgramToStageIR(desc, &column, 1u, desc.output_dtype, raw, raw_lit, err));
+
+    // Single-immediate ROUND literal extraction: changing imm_i64 preserves signature & updates slot.
+    TenzzaExprProgramDesc rdesc{};
+    rdesc.num_inputs = 0u;
+    rdesc.num_instructions = 2u;
+    rdesc.max_live_regs = 2u;
+    rdesc.output_reg = 1u;
+    rdesc.output_dtype = TENZZA_DTYPE_I64;
+    rdesc.instructions[0] = {TENZZA_EOP_CONSTANT, 0u, kStageNoReg, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_I64, 0u, 0u, 987654321LL, 0ULL};
+    rdesc.instructions[1] = {TENZZA_EOP_ROUND, 1u, 0u, kStageNoReg, kStageNoReg,
+                             TENZZA_DTYPE_I64, 0u, 0u, 4LL, 0ULL};
+    assert(LowerExprProgramToStageIR(rdesc, nullptr, 0u, TENZZA_DTYPE_I64, raw, raw_lit, err));
+    assert(CanonicalizeStageIR(raw, canon, bind, sig, err));
+    const StageSignature rounded_sig = sig;
+    assert(bind.words.size() == 2u && bind.words[1] == 4ULL);
+    assert(canon.instrs[1].const_slot_idx == 1u && canon.instrs[1].imm_i64 == 0LL);
+
+    rdesc.instructions[1].imm_i64 = -2LL;
+    assert(LowerExprProgramToStageIR(rdesc, nullptr, 0u, TENZZA_DTYPE_I64, raw, raw_lit, err));
+    assert(CanonicalizeStageIR(raw, canon, bind, sig, err));
+    assert(sig == rounded_sig && bind.words.size() == 2u &&
+           bind.words[1] == static_cast<uint64_t>(-2LL));
+}
+
+void TestLruCacheLifetime() {
+    tenzza::common::runtime_utils::LruCache<int, int> cache(2u);
+    cache.Put(1, std::make_shared<int>(11));
+    cache.Put(2, std::make_shared<int>(22));
+    auto active = cache.Get(1);
+    std::weak_ptr<int> observed = active;
+    auto retired = cache.Put(3, std::make_shared<int>(33));
+    assert(*retired == 22 && cache.Size() == 2u && !cache.Get(2));
+    cache.Put(4, std::make_shared<int>(44));
+    assert(!cache.Get(1) && !observed.expired());
+    cache.Clear();
+    assert(!cache.Size() && *active == 11);
+    active.reset();
+    assert(observed.expired());
+}
+
+void CheckDynamicPoolLimits() {
+    using tenzza::runtime::workspace::ComputeDynamicPoolLimits;
+    using tenzza::runtime::workspace::MiB;
+    constexpr uint64_t GiB = 1024ULL * MiB;
+
+    // 1. Backwards-compatible 6-arg call on 24 GiB dedicated GPU.
+    {
+        const auto lim = ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, 5ULL * GiB, 0ULL, 0ULL, 0ULL);
+        assert(lim.max_cache_bytes == 4ULL * GiB);
+        assert(lim.max_cache_bytes >= lim.warm_floor_bytes);
+        assert(lim.max_block_bytes <= lim.max_cache_bytes);
+    }
+
+    // 2. 24 GiB WDDM/WSL2 host with 5.5 GiB external VRAM: keep cache ~3.0-3.5 GiB and total
+    //    store (5 GiB) + cache + external (5.5 GiB) comfortably below 16 GiB WDDM wall.
+    {
+        const uint64_t ext = (55ULL * GiB) / 10ULL;
+        const uint64_t store = 5ULL * GiB;
+        const auto lim = ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, store, 0ULL, 0ULL, 0ULL, ext);
+        assert(lim.max_cache_bytes >= 3ULL * GiB);
+        assert(lim.max_cache_bytes <= (36ULL * GiB) / 10ULL);
+        assert(store + lim.max_cache_bytes + ext < 15ULL * GiB);
+        assert(lim.soft_vram_ceiling < 14ULL * GiB);
+        assert(lim.phys_vram_ceiling <= (145ULL * GiB) / 10ULL);
+        assert(lim.max_cache_bytes >= lim.warm_floor_bytes);
+        assert(lim.max_block_bytes <= lim.max_cache_bytes);
+    }
+
+    // 3. 24 GiB dedicated Linux host with 0.5 GiB external VRAM stays at 4.0 GiB.
+    {
+        const auto lim =
+            ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, 5ULL * GiB, 0ULL, 0ULL, 0ULL, 512ULL * MiB);
+        assert(lim.max_cache_bytes == 4ULL * GiB);
+    }
+
+    // 4. 80 GiB GPU stays capped <= 4.0 GiB unless TENZZA_POOL_MAX_MB overrides it.
+    {
+        const auto lim =
+            ComputeDynamicPoolLimits(80ULL * GiB, 0ULL, 10ULL * GiB, 0ULL, 0ULL, 0ULL, 512ULL * MiB);
+        assert(lim.max_cache_bytes == 4ULL * GiB);
+        const auto ovr =
+            ComputeDynamicPoolLimits(80ULL * GiB, 0ULL, 10ULL * GiB, 0ULL, 8ULL * GiB, 0ULL, 512ULL * MiB);
+        assert(ovr.max_cache_bytes == 8ULL * GiB);
+    }
+
+    // 5. Small GPUs, explicit budgets, and extreme external pressure never underflow.
+    for (uint64_t cap : {1ULL * GiB, 2ULL * GiB, 4ULL * GiB}) {
+        const auto lim = ComputeDynamicPoolLimits(cap, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+        assert(lim.max_cache_bytes >= lim.warm_floor_bytes);
+        assert(lim.max_block_bytes <= lim.max_cache_bytes);
+        const auto exp = ComputeDynamicPoolLimits(24ULL * GiB, cap, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+        assert(exp.soft_vram_ceiling <= cap);
+        assert(exp.max_cache_bytes <= std::max<uint64_t>(exp.warm_floor_bytes, cap / 2ULL));
+    }
+    {
+        const auto extreme =
+            ComputeDynamicPoolLimits(24ULL * GiB, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 24ULL * GiB);
+        assert(extreme.soft_vram_ceiling == 0ULL);
+        assert(extreme.warm_floor_bytes == 0ULL);
+        assert(extreme.max_cache_bytes == 0ULL);
+        assert(extreme.max_block_bytes == 0ULL);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2077,6 +2251,9 @@ int main() {
     TestFilterBitmaskInListBitsetSingleLoadAnd3VL();
     TestSipBloomMayThrowOrderAndSourceKinds();
     TestJ2ReviewFixesP0AndP1();
+    TestExprProjectLiteralNonLeakageAndRoundBinding();
+    TestLruCacheLifetime();
+    CheckDynamicPoolLimits();
     std::puts("stage_ir_test: ALL PASSED");
     return 0;
 }

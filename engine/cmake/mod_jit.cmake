@@ -1,9 +1,6 @@
 list(APPEND _tenzza_mod_host_sources
-    expr/jit_codegen/structural_ir.cpp
-    expr/jit_codegen/cuda_hip_emitter.cpp
     expr/jit_codegen/rtc_loader.cpp
     expr/jit_codegen/jit_disk_cache.cpp
-    expr/jit_codegen/jit_cache.cpp
     expr/jit_codegen/stage_ir.cpp
     expr/jit_codegen/stage_cache.cpp
     expr/jit_codegen/cuda_hip_dialect.cpp
