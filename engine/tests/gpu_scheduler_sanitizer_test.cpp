@@ -2275,24 +2275,201 @@ int main() {
         std::printf("[TEST] P Review Regressions (WHOLE_RG nsp=1, NaN ZM, Corrupt IO, E3 Guards) PASS\n");
     }
 
-    // 19. Test F: SIP Probe & Spill Agg clean UNSUPPORTED stubs + stats API
+    // 19. Test Q: S3b SIP Bloom Join Probe (INNER/SEMI/ANTI/LEFT, skewed build, NULL keys, pair mode, zero-match)
     {
-        TenzzaGpuSchedSipProbeDesc sip_d{};
-        TenzzaGpuSchedSipProbeResult sip_r{};
-        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sip_d, &sip_r) ==
-                  TENZZA_PRIM_ERR_UNSUPPORTED,
-              "exec_sip_probe stub status mismatch");
+        auto hmix = [](uint64_t x) -> uint64_t {
+            x ^= x >> 30u; x *= 0xBF58476D1CE4E5B9ULL; x ^= x >> 27u; x *= 0x94D049BB133111EBULL; return x ^ (x >> 31u);
+        };
+        constexpr uint32_t kSipRgs = 2u;
+        constexpr uint64_t kBloomBits = 8192ULL, kBloomSeed = 0x51B10042ULL, kHtSlots = 1024ULL;
+        std::vector<uint64_t> h_bloom(kBloomBits >> 6u, 0ULL);
+        std::vector<int64_t> h_htk(kHtSlots, 0LL), h_htp(kHtSlots, 0LL);
+        std::vector<uint8_t> h_hto(kHtSlots, 0u);
+        auto insert_build = [&](int64_t k, int64_t pay) {
+            const uint64_t h1 = hmix(static_cast<uint64_t>(k) ^ kBloomSeed), h2 = hmix(h1 ^ 0x9E3779B97F4A7C15ULL);
+            for (uint64_t b : {h1 & (kBloomBits - 1ULL), h2 & (kBloomBits - 1ULL), (h1 + h2) & (kBloomBits - 1ULL)}) h_bloom[b >> 6u] |= (1ULL << (b & 63u));
+            uint64_t sl = h1 & (kHtSlots - 1ULL);
+            while (h_hto[sl] != 0u) sl = (sl + 1ULL) & (kHtSlots - 1ULL);
+            h_hto[sl] = 1u; h_htk[sl] = k; h_htp[sl] = pay;
+        };
+        insert_build(777LL, 100LL); insert_build(777LL, 200LL); insert_build(777LL, 300LL); insert_build(888LL, 50LL);
+        std::map<int64_t, std::vector<int64_t>> build_ref = {{777LL, {100LL, 200LL, 300LL}}, {888LL, {50LL}}}, exp_pairs;
+        void *d_bloom = nullptr, *d_htk = nullptr, *d_hto = nullptr, *d_htp = nullptr;
+        CHECK(tenzza_device_alloc(h_bloom.size() * 8u, &d_bloom, dev) == TENZZA_PRIM_OK && tenzza_device_alloc(kHtSlots * 8u, &d_htk, dev) == TENZZA_PRIM_OK &&
+              tenzza_device_alloc(kHtSlots, &d_hto, dev) == TENZZA_PRIM_OK && tenzza_device_alloc(kHtSlots * 8u, &d_htp, dev) == TENZZA_PRIM_OK &&
+              tenzza_memcpy_h2d(d_bloom, h_bloom.data(), h_bloom.size() * 8u, dev) == TENZZA_PRIM_OK && tenzza_memcpy_h2d(d_htk, h_htk.data(), kHtSlots * 8u, dev) == TENZZA_PRIM_OK &&
+              tenzza_memcpy_h2d(d_hto, h_hto.data(), kHtSlots, dev) == TENZZA_PRIM_OK && tenzza_memcpy_h2d(d_htp, h_htp.data(), kHtSlots * 8u, dev) == TENZZA_PRIM_OK, "Q dev setup");
 
-        TenzzaGpuSchedSpillAggDesc sp_d{};
-        TenzzaGpuSchedSpillAggResult sp_r{};
-        CHECK(tenzza_gpu_scheduler_exec_spill_agg(sched, &sp_d, &sp_r) ==
-                  TENZZA_PRIM_ERR_UNSUPPORTED,
-              "exec_spill_agg stub status mismatch");
+        std::vector<TenzzaGpuSchedColChunkMeta> pk_chunks(2u * kSipRgs), pp_chunks(2u * kSipRgs);
+        std::map<int64_t, std::pair<uint64_t, int64_t>> exp_inner;
+        uint64_t exp_semi_cnt = 0ULL, exp_anti_cnt = 0ULL, exp_left_all = 0ULL, exp_left_bn = 0ULL;
+        int64_t exp_left_bsum = 0LL;
+        for (uint32_t rg = 0u; rg < kSipRgs; ++rg) {
+            std::vector<int64_t> jk(kRgRows), pgrp(kRgRows), pval(kRgRows); std::vector<int32_t> pflt(kRgRows, 0); std::vector<uint8_t> jval(kRgRows, 1u), pv_val(kRgRows, 1u);
+            for (uint32_t r = 0u; r < kRgRows; ++r) {
+                const uint32_t sp = r / TZDB_SUBPAGE_ROWS;
+                const bool hot_sp = (rg == 0u && (sp == 1u || sp == 5u)) || (rg == 1u && sp == 12u);
+                jval[r] = (r % 11u == 0u) ? 0u : 1u; pflt[r] = (sp == 1u || sp == 5u || sp == 12u) ? 1 : 0;
+                jk[r] = (hot_sp && jval[r] && (r % 17u == 0u)) ? ((r % 34u == 0u) ? 777LL : 888LL) : (100000LL + static_cast<int64_t>(rg) * 500000LL + static_cast<int64_t>(r));
+                pgrp[r] = static_cast<int64_t>(r % 8u); pval[r] = static_cast<int64_t>((r % 50u) + 1u); pv_val[r] = (r % 13u == 0u) ? 0u : 1u;
+                auto it = jval[r] ? build_ref.find(jk[r]) : build_ref.end();
+                if (it != build_ref.end()) {
+                    ++exp_semi_cnt;
+                    for (int64_t bp : it->second) {
+                        ++exp_inner[pgrp[r]].first; if (pv_val[r]) exp_inner[pgrp[r]].second += pval[r];
+                        exp_pairs[static_cast<int64_t>(static_cast<uint64_t>(rg) * kRgRows + r)].push_back(bp);
+                        if (pflt[r] == 1) { ++exp_left_all; ++exp_left_bn; exp_left_bsum += bp; }
+                    }
+                } else if (pflt[r] == 1) { ++exp_anti_cnt; ++exp_left_all; }
+            }
+            const uint64_t r0 = static_cast<uint64_t>(rg) * kRgRows;
+            pk_chunks[rg] = WriteRawFixedChunk<int64_t>(store, jk, &jval, r0, true, false); pk_chunks[kSipRgs + rg] = WriteRawFixedChunk<int32_t>(store, pflt, nullptr, r0, true, false);
+            pp_chunks[rg] = WriteForBpChunkI64(store, pgrp, nullptr, r0, 8u); pp_chunks[kSipRgs + rg] = WriteRawFixedChunk<int64_t>(store, pval, &pv_val, r0, true, false);
+        }
 
+        TenzzaGpuSchedSipProbeDesc sd{};
+        sd.d_bloom_bits = static_cast<const uint64_t *>(d_bloom); sd.bloom_num_bits = kBloomBits; sd.bloom_hash_seed = kBloomSeed;
+        sd.d_ht_keys = static_cast<const int64_t *>(d_htk); sd.d_ht_occupied = static_cast<const uint8_t *>(d_hto);
+        sd.d_ht_payloads = static_cast<const int64_t *>(d_htp); sd.ht_slot_count = kHtSlots;
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_INNER; sd.num_rgs = kSipRgs; sd.num_probe_key_cols = 2u; sd.num_probe_payload_cols = 2u;
+        sd.num_group_keys = 1u; sd.num_aggs = 3u; sd.max_groups = 64u; sd.probe_key_chunks = pk_chunks.data(); sd.probe_payload_chunks = pp_chunks.data();
+        uint32_t qgk_slot = 0u;
+        TenzzaGpuSchedAggSpec qaggs[3] = {{TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, 1u, 1u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, TENZZA_NO_COL, 2u, 0u}};
+        std::vector<int64_t> q_gk(64u), q_s1_hi(64u), q_s2_hi(64u); std::vector<uint64_t> q_cnt(64u), q_s1_lo(64u), q_s2_lo(64u);
+        int64_t *q_gkp[1] = {q_gk.data()}, *q_hip[3] = {nullptr, q_s1_hi.data(), q_s2_hi.data()};
+        uint64_t *q_lop[3] = {q_cnt.data(), q_s1_lo.data(), q_s2_lo.data()};
+        sd.group_key_payload_slots = &qgk_slot; sd.aggs = qaggs; sd.out_group_keys = q_gkp; sd.out_agg_lo = q_lop; sd.out_agg_hi = q_hip;
+        TenzzaGpuSchedSipProbeResult sr{};
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK &&
+              sr.stats.subpages_skipped >= 29ULL && sr.bloom_pruned_subpages >= 29ULL && sr.stats.waves_executed > 0ULL &&
+              sr.out_row_or_group_count == exp_inner.size(), "Q1 INNER");
+        for (uint64_t i = 0u; i < sr.out_row_or_group_count; ++i) CHECK(q_cnt[i] == exp_inner[q_gk[i]].first && static_cast<int64_t>(q_s1_lo[i]) == exp_inner[q_gk[i]].second, "Q1 agg");
+
+        TenzzaGpuSchedPredSpec qpred{}; qpred.col_slot = 1u; qpred.op = TENZZA_GPUSCHED_PRED_EQ; qpred.lo_i64 = 1LL;
+        uint64_t u_lo[3]{}; int64_t u_hi[3]{}; uint64_t *u_lop[3] = {&u_lo[0], &u_lo[1], &u_lo[2]}; int64_t *u_hip[3] = {nullptr, &u_hi[1], &u_hi[2]};
+        TenzzaGpuSchedAggSpec uaggs[3] = {{TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u}, {TENZZA_GPUSCHED_AGG_COUNT_COL, TENZZA_NO_COL, 1u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, TENZZA_NO_COL, 2u, 0u}};
+        sd.num_group_keys = 0u; sd.out_group_keys = nullptr; sd.group_key_payload_slots = nullptr; sd.aggs = uaggs; sd.out_agg_lo = u_lop; sd.out_agg_hi = u_hip;
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_SEMI; sd.num_aggs = 1u;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && u_lo[0] == exp_semi_cnt && sr.bloom_pruned_subpages >= 29ULL, "Q2 SEMI");
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_ANTI; sd.num_probe_preds = 1u; sd.probe_preds = &qpred;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && u_lo[0] == exp_anti_cnt, "Q2 ANTI");
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_LEFT; sd.num_aggs = 3u;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && u_lo[0] == exp_left_all && u_lo[1] == exp_left_bn && static_cast<int64_t>(u_lo[2]) == exp_left_bsum, "Q2 LEFT");
+        std::vector<int64_t> prids(8192u); std::vector<uint64_t> pbpay(8192u); std::vector<uint8_t> pbval(8192u);
+        int64_t *prp[1] = {prids.data()}; uint64_t *pbpp[1] = {pbpay.data()}; uint8_t *pbvp[1] = {pbval.data()};
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_INNER; sd.num_probe_preds = 0u; sd.num_aggs = 0u; sd.max_groups = 8192u;
+        sd.out_group_keys = prp; sd.out_agg_lo = pbpp; sd.out_agg_valid = pbvp; sd.out_agg_hi = nullptr;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && sr.out_row_or_group_count == sr.matched_rows && sr.matched_rows > 0ULL, "Q2 pair");
+        std::map<int64_t, std::vector<int64_t>> got_pairs;
+        for (uint64_t i = 0u; i < sr.out_row_or_group_count; ++i) { CHECK(pbval[i] == 1u, "Q2 pval"); got_pairs[prids[i]].push_back(static_cast<int64_t>(pbpay[i])); }
+        CHECK(got_pairs.size() == exp_pairs.size(), "Q2 pkeys");
+        for (auto &kv : got_pairs) { auto ev = exp_pairs[kv.first]; std::sort(kv.second.begin(), kv.second.end()); std::sort(ev.begin(), ev.end()); CHECK(kv.second == ev, "Q2 ppay"); }
+        // Pair overflow + zero-match INNER/LEFT/ANTI + mismatched row_count guard
+        sd.max_groups = 1u;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_ERR_OVERFLOW, "Q2 pair ovf");
+        sd.max_groups = 8192u; sd.ht_slot_count = 0ULL; sd.d_bloom_bits = nullptr; sd.bloom_num_bits = 0ULL;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && sr.out_row_or_group_count == 0ULL && sr.stats.subpages_skipped == 32ULL, "Q2 zero");
+        sd.num_aggs = 1u; sd.aggs = uaggs; sd.out_agg_lo = u_lop; sd.out_agg_hi = u_hip; sd.out_group_keys = nullptr; sd.out_agg_valid = nullptr;
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_LEFT;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && u_lo[0] == static_cast<uint64_t>(kSipRgs) * kRgRows, "Q2 LEFT empty");
+        sd.join_kind = TENZZA_GPUSCHED_JOIN_ANTI;
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_OK && u_lo[0] == static_cast<uint64_t>(kSipRgs) * kRgRows, "Q2 ANTI empty");
+        auto bad_pk = pk_chunks; bad_pk[kSipRgs].row_count = kRgRows - 1u; sd.probe_key_chunks = bad_pk.data();
+        CHECK(tenzza_gpu_scheduler_exec_sip_probe(sched, &sd, &sr) == TENZZA_PRIM_ERR_INVALID_ARG, "Q2 row_count mismatch");
+        CHECK(tenzza_device_free(d_bloom, dev) == TENZZA_PRIM_OK && tenzza_device_free(d_htk, dev) == TENZZA_PRIM_OK &&
+              tenzza_device_free(d_hto, dev) == TENZZA_PRIM_OK && tenzza_device_free(d_htp, dev) == TENZZA_PRIM_OK && QueryLiveBytes(dev) == 0ULL, "Q cleanup");
+        std::printf("[TEST] Q SIP Bloom Probe PASS\n");
+    }
+
+    // 20. Test R: S3b Out-of-Core Spill/Unspill Agg (Tier-1 Pinned + Tier-2 NVMe, .tzdb + resident, IO error & cancel)
+    {
+        TenzzaGpuSchedulerConfig scfg = cfg; scfg.vram_pool_budget_bytes = 4ULL << 20; scfg.host_spill_cap_bytes = 256ULL << 10;
+        uint64_t ssched = 0ULL; CHECK(tenzza_gpu_scheduler_create(dev, &scfg, &ssched) == TENZZA_PRIM_OK, "R create");
+        constexpr uint32_t kSpRgs = 2u, kNdv = 16384u, kMaxG = 32768u, kResRows = 131072u;
+        std::vector<TenzzaGpuSchedColChunkMeta> sp_chunks(4u * kSpRgs);
+        struct RRef { uint64_t cnt = 0ULL, umax = 0ULL; __int128 ssum = 0, usum = 0; double fmin = 1e300; bool fhas = false; };
+        std::map<std::pair<uint8_t, int64_t>, RRef> exp_r;
+        const double neg_z = std::copysign(0.0, -1.0), qnan = std::numeric_limits<double>::quiet_NaN();
+        for (uint32_t rg = 0u; rg < kSpRgs; ++rg) {
+            std::vector<int64_t> gk(kRgRows), sv(kRgRows); std::vector<uint64_t> uv(kRgRows); std::vector<double> fv(kRgRows); std::vector<uint8_t> gval(kRgRows, 1u);
+            for (uint32_t r = 0u; r < kRgRows; ++r) {
+                const uint32_t gidx = (rg * kRgRows + r) % (kNdv + 1u);
+                gval[r] = (gidx == kNdv) ? 0u : 1u; gk[r] = gval[r] ? (static_cast<int64_t>(gidx) - 8000LL) : 0LL;
+                sv[r] = static_cast<int64_t>((r % 101u) - 50); uv[r] = (1ULL << 63) + static_cast<uint64_t>(r % 1000u);
+                fv[r] = (r % 257u == 0u) ? qnan : ((r % 19u == 0u) ? neg_z : static_cast<double>(r % 37u) * 0.5);
+                auto &rf = exp_r[{gval[r], gk[r]}]; ++rf.cnt; rf.ssum += sv[r]; rf.usum += static_cast<unsigned __int128>(uv[r]);
+                if (uv[r] > rf.umax) rf.umax = uv[r];
+                if (!std::isnan(fv[r]) && (!rf.fhas || fv[r] < rf.fmin)) { rf.fmin = fv[r]; rf.fhas = true; }
+            }
+            const uint64_t r0 = static_cast<uint64_t>(rg) * kRgRows;
+            sp_chunks[rg] = WriteRawFixedChunk<int64_t>(store, gk, &gval, r0, true, false);
+            sp_chunks[kSpRgs + rg] = WriteRawFixedChunk<int64_t>(store, sv, nullptr, r0, true, false);
+            sp_chunks[2u * kSpRgs + rg] = WriteRawFixedChunk<uint64_t>(store, uv, nullptr, r0, false, false);
+            sp_chunks[3u * kSpRgs + rg] = WriteRawFixedChunk<double>(store, fv, nullptr, r0, true, true);
+        }
+        uint32_t rk_slot = 0u;
+        TenzzaGpuSchedAggSpec raggs[8] = {
+            {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, 1u, 1u, 0u},
+            {TENZZA_GPUSCHED_AGG_SUM_I128, 2u, 2u, 0u}, {TENZZA_GPUSCHED_AGG_MAX_I64, 2u, 3u, 0u},
+            {TENZZA_GPUSCHED_AGG_MIN_F64, 3u, 4u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_F64, 1u, 5u, 0u},
+            {TENZZA_GPUSCHED_AGG_MIN_F64, 1u, 6u, 0u}, {TENZZA_GPUSCHED_AGG_MAX_F64, 2u, 7u, 0u}};
+        std::vector<int64_t> ogk(kMaxG), os1h(kMaxG), os2h(kMaxG); std::vector<uint8_t> ogv(kMaxG), ofv(kMaxG);
+        std::vector<uint64_t> ocnt(kMaxG), os1l(kMaxG), os2l(kMaxG), oumx(kMaxG), ofmn(kMaxG), oisf(kMaxG), oimn(kMaxG), oumxf(kMaxG);
+        int64_t *ogkp[1] = {ogk.data()}, *ohip[8] = {nullptr, os1h.data(), os2h.data(), nullptr, nullptr, nullptr, nullptr, nullptr};
+        uint8_t *ogvp[1] = {ogv.data()}, *ovalp[8] = {nullptr, nullptr, nullptr, nullptr, ofv.data(), nullptr, nullptr, nullptr};
+        uint64_t *olop[8] = {ocnt.data(), os1l.data(), os2l.data(), oumx.data(), ofmn.data(), oisf.data(), oimn.data(), oumxf.data()};
+        TenzzaGpuSchedSpillAggDesc spd{};
+        spd.vram_budget_bytes = 4ULL << 20; spd.num_rgs = kSpRgs; spd.num_input_cols = 4u; spd.num_group_keys = 1u; spd.num_aggs = 8u;
+        spd.num_radix_partitions = 16u; spd.max_groups = kMaxG; spd.input_chunks = sp_chunks.data(); spd.group_key_col_slots = &rk_slot;
+        spd.aggs = raggs; spd.out_group_keys = ogkp; spd.out_group_key_valid = ogvp; spd.out_agg_lo = olop; spd.out_agg_hi = ohip; spd.out_agg_valid = ovalp;
+        TenzzaGpuSchedSpillAggResult spr{};
+        CHECK(tenzza_gpu_scheduler_exec_spill_agg(ssched, &spd, &spr) == TENZZA_PRIM_OK && spr.stats.spill_bytes > (256ULL << 10) &&
+              spr.stats.unspill_bytes == spr.stats.spill_bytes && spr.partitions_spilled == 16u && spr.stats.waves_executed > 0ULL && spr.out_group_count == exp_r.size(), "R1");
+        for (uint64_t i = 0u; i < spr.out_group_count; ++i) {
+            auto it = exp_r.find({ogv[i], ogv[i] ? ogk[i] : 0LL}); CHECK(it != exp_r.end(), "R1 key");
+            const __int128 gs1 = (static_cast<__int128>(os1h[i]) << 64) | os1l[i];
+            const unsigned __int128 gs2 = (static_cast<unsigned __int128>(static_cast<uint64_t>(os2h[i])) << 64) | os2l[i];
+            double fgot = 0.0, sfg = 0.0, mfg = 0.0, ufg = 0.0;
+            std::memcpy(&fgot, &ofmn[i], 8u); std::memcpy(&sfg, &oisf[i], 8u); std::memcpy(&mfg, &oimn[i], 8u); std::memcpy(&ufg, &oumxf[i], 8u);
+            CHECK(ocnt[i] == it->second.cnt && gs1 == it->second.ssum && gs2 == static_cast<unsigned __int128>(it->second.usum) &&
+                  oumx[i] == it->second.umax && ofv[i] == (it->second.fhas ? 1u : 0u) && (!it->second.fhas || fgot == it->second.fmin) &&
+                  sfg == static_cast<double>(static_cast<int64_t>(it->second.ssum)) && mfg >= -50.0 && mfg <= 50.0 &&
+                  ufg == static_cast<double>(it->second.umax), "R1 agg");
+        }
+        auto bad_sp = sp_chunks; bad_sp[kSpRgs].row_count = kRgRows - 1u; spd.input_chunks = bad_sp.data();
+        CHECK(tenzza_gpu_scheduler_exec_spill_agg(ssched, &spd, &spr) == TENZZA_PRIM_ERR_INVALID_ARG, "R1 row_count mismatch");
+        spd.input_chunks = sp_chunks.data();
+        CHECK(QueryLiveBytes(dev) == 0ULL, "R1 VRAM");
+
+        std::vector<int64_t> r_k(kResRows), r_v(kResRows); std::map<int64_t, std::pair<uint64_t, int64_t>> exp_res;
+        for (uint32_t i = 0u; i < kResRows; ++i) { r_k[i] = i % 8192u; r_v[i] = (i % 97u) - 40; ++exp_res[r_k[i]].first; exp_res[r_k[i]].second += r_v[i]; }
+        void *d_rk = nullptr, *d_rv = nullptr;
+        CHECK(tenzza_device_alloc(kResRows * 8u, &d_rk, dev) == TENZZA_PRIM_OK && tenzza_device_alloc(kResRows * 8u, &d_rv, dev) == TENZZA_PRIM_OK &&
+              tenzza_memcpy_h2d(d_rk, r_k.data(), kResRows * 8u, dev) == TENZZA_PRIM_OK && tenzza_memcpy_h2d(d_rv, r_v.data(), kResRows * 8u, dev) == TENZZA_PRIM_OK, "R2 dev");
+        TenzzaColumnView rcols[2]{};
+        rcols[0].d_data = d_rk; rcols[0].row_count = kResRows; rcols[0].dtype = TENZZA_DTYPE_I64; rcols[0].storage_kind = TENZZA_STORAGE_FLAT;
+        rcols[1].d_data = d_rv; rcols[1].row_count = kResRows; rcols[1].dtype = TENZZA_DTYPE_I64; rcols[1].storage_kind = TENZZA_STORAGE_FLAT;
+        TenzzaGpuSchedSpillAggDesc rdesc = spd; rdesc.vram_budget_bytes = 2ULL << 20; rdesc.num_rgs = 1u; rdesc.num_input_cols = 2u; rdesc.num_aggs = 2u;
+        rdesc.input_chunks = nullptr; rdesc.resident_cols = rcols;
+        CHECK(tenzza_gpu_scheduler_exec_spill_agg(ssched, &rdesc, &spr) == TENZZA_PRIM_OK && spr.stats.spill_bytes > 0ULL &&
+              spr.stats.unspill_bytes == spr.stats.spill_bytes && spr.partitions_spilled > 0u && spr.out_group_count == exp_res.size(), "R2 spill");
+        for (uint64_t i = 0u; i < spr.out_group_count; ++i) CHECK(ocnt[i] == exp_res[ogk[i]].first && static_cast<int64_t>(os1l[i]) == exp_res[ogk[i]].second, "R2 agg");
+        CHECK(tenzza_device_free(d_rk, dev) == TENZZA_PRIM_OK && tenzza_device_free(d_rv, dev) == TENZZA_PRIM_OK && QueryLiveBytes(dev) == 0ULL, "R2 free");
+
+        TenzzaGpuSchedulerConfig bcfg = scfg; bcfg.host_spill_cap_bytes = 1ULL; bcfg.spill_temp_dir = "/nonexistent_tenzza_spill_dir_xyz";
+        uint64_t bsched = 0ULL; CHECK(tenzza_gpu_scheduler_create(dev, &bcfg, &bsched) == TENZZA_PRIM_OK, "R3 bad");
+        const auto bt0 = std::chrono::steady_clock::now();
+        CHECK(tenzza_gpu_scheduler_exec_spill_agg(bsched, &spd, &spr) == TENZZA_PRIM_ERR_IO &&
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - bt0).count() < 100 &&
+              tenzza_gpu_scheduler_destroy(bsched) == TENZZA_PRIM_OK && QueryLiveBytes(dev) == 0ULL, "R3 IO err");
+        uint64_t rtok = 0ULL;
+        CHECK(tenzza_cancel_token_create(dev, &rtok) == TENZZA_PRIM_OK && tenzza_cancel_token_trigger(rtok) == TENZZA_PRIM_OK, "R3 tok");
+        spd.cancel_token_handle = rtok;
+        CHECK(tenzza_gpu_scheduler_exec_spill_agg(ssched, &spd, &spr) == TENZZA_PRIM_ERR_CANCELLED &&
+              tenzza_cancel_token_destroy(rtok) == TENZZA_PRIM_OK && tenzza_gpu_scheduler_destroy(ssched) == TENZZA_PRIM_OK && QueryLiveBytes(dev) == 0ULL, "R3 cancel");
         TenzzaGpuSchedulerStats st{};
-        CHECK(tenzza_gpu_scheduler_stats(sched, &st) == TENZZA_PRIM_OK, "stats failed");
-        CHECK(st.waves_executed > 0ULL && st.transport_kind != TENZZA_GPUSCHED_TRANSPORT_NONE,
-              "stats fields invalid");
+        CHECK(tenzza_gpu_scheduler_stats(sched, &st) == TENZZA_PRIM_OK && st.waves_executed > 0ULL && st.transport_kind != TENZZA_GPUSCHED_TRANSPORT_NONE, "stats");
+        std::printf("[TEST] R Out-of-Core Spill/Unspill Agg PASS\n");
     }
 
     CHECK(tenzza_gpu_scheduler_destroy(sched) == TENZZA_PRIM_OK, "destroy failed");

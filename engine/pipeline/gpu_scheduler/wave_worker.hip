@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // GPU-Based Scheduler Pure-C11 Exports (7 symbols) & Handle Lifecycle Registry.
-// Delegates `exec_scan_agg` into `scan_agg_wave.hip` (keeping every TU well below
-// the 1,500 LOC soft cap) while retaining `probe`/`create`/`destroy`/`stats` and
-// `exec_sip_probe`/`exec_spill_agg` stubs.
-// Portable across NVIDIA CUDA and AMD ROCm HIP (zero idle GPU VRAM at create()).
+// Delegates `exec_scan_agg`, `exec_sip_probe`, and `exec_spill_agg` into dedicated
+// wave-worker TUs (`scan_agg_wave.hip`, `sip_probe_wave.hip`, `spill_agg_wave.hip`)
+// keeping every TU well below the 1,500 LOC soft cap while retaining `probe`/
+// `create`/`destroy`/`stats` with zero idle GPU VRAM at create().
+// Portable across NVIDIA CUDA and AMD ROCm HIP.
 
 #include "pipeline/gpu_scheduler/host_io_proxy.hpp"
 #include "pipeline/gpu_scheduler/ring_protocol.hpp"
@@ -23,7 +24,7 @@
 
 namespace tenzza::pipeline::gpu_sched {
 
-// Defined in scan_agg_wave.hip.
+// Defined in scan_agg_wave.hip, sip_probe_wave.hip, and spill_agg_wave.hip.
 int32_t RunScanAggWaveSession(int32_t device_id,
                               const TenzzaGpuSchedulerConfig &cfg,
                               HostIoProxy &proxy,
@@ -31,6 +32,22 @@ int32_t RunScanAggWaveSession(int32_t device_id,
                               hipEvent_t wave_ev,
                               const TenzzaGpuSchedScanAggDesc *desc,
                               TenzzaGpuSchedScanAggResult *result_out);
+
+int32_t RunSipProbeWaveSession(int32_t device_id,
+                               const TenzzaGpuSchedulerConfig &cfg,
+                               HostIoProxy &proxy,
+                               hipStream_t s_comp,
+                               hipEvent_t wave_ev,
+                               const TenzzaGpuSchedSipProbeDesc *desc,
+                               TenzzaGpuSchedSipProbeResult *result_out);
+
+int32_t RunSpillAggWaveSession(int32_t device_id,
+                               const TenzzaGpuSchedulerConfig &cfg,
+                               HostIoProxy &proxy,
+                               hipStream_t s_comp,
+                               hipEvent_t wave_ev,
+                               const TenzzaGpuSchedSpillAggDesc *desc,
+                               TenzzaGpuSchedSpillAggResult *result_out);
 
 namespace {
 
@@ -215,12 +232,22 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_sip_probe(
     TenzzaGpuSchedSipProbeResult *result_out) {
     using namespace tenzza::pipeline::gpu_sched;
     if (desc == nullptr || result_out == nullptr) return TENZZA_PRIM_ERR_INVALID_ARG;
-    auto inst = LookupScheduler(handle);
-    if (!inst) return TENZZA_PRIM_ERR_INVALID_ARG;
     std::memset(result_out, 0, sizeof(*result_out));
-    result_out->stats.transport_kind = inst->proxy.TransportKind();
-    result_out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
-    return TENZZA_PRIM_ERR_UNSUPPORTED;
+
+    auto inst = LookupScheduler(handle);
+    if (!inst) {
+        result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+
+    std::lock_guard<std::mutex> exec_lk(inst->exec_mu);
+    const int32_t rc = RunSipProbeWaveSession(inst->device_id, inst->cfg, inst->proxy, inst->s_comp,
+                                              inst->wave_ev, desc, result_out);
+    if (result_out->stats.waves_executed > 0ULL || result_out->stats.io_error_count > 0u) {
+        std::lock_guard<std::mutex> slk(inst->stats_mu);
+        inst->last_stats = result_out->stats;
+    }
+    return rc;
 }
 
 TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_spill_agg(
@@ -229,12 +256,22 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_spill_agg(
     TenzzaGpuSchedSpillAggResult *result_out) {
     using namespace tenzza::pipeline::gpu_sched;
     if (desc == nullptr || result_out == nullptr) return TENZZA_PRIM_ERR_INVALID_ARG;
-    auto inst = LookupScheduler(handle);
-    if (!inst) return TENZZA_PRIM_ERR_INVALID_ARG;
     std::memset(result_out, 0, sizeof(*result_out));
-    result_out->stats.transport_kind = inst->proxy.TransportKind();
-    result_out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
-    return TENZZA_PRIM_ERR_UNSUPPORTED;
+
+    auto inst = LookupScheduler(handle);
+    if (!inst) {
+        result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+
+    std::lock_guard<std::mutex> exec_lk(inst->exec_mu);
+    const int32_t rc = RunSpillAggWaveSession(inst->device_id, inst->cfg, inst->proxy, inst->s_comp,
+                                              inst->wave_ev, desc, result_out);
+    if (result_out->stats.waves_executed > 0ULL || result_out->stats.io_error_count > 0u) {
+        std::lock_guard<std::mutex> slk(inst->stats_mu);
+        inst->last_stats = result_out->stats;
+    }
+    return rc;
 }
 
 TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_scan_agg(
