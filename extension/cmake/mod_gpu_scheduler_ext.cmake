@@ -5,7 +5,9 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/optimizer/physical/gpu_scheduler_eligibility.cpp)
+  src/optimizer/physical/gpu_scheduler_eligibility.cpp
+  src/planner/gpu_scheduler_lowerer.cpp
+  src/executor/gpu_scheduler_adapter.cpp)
 
 add_executable(
   tenzza_gpu_scheduler_routing_test

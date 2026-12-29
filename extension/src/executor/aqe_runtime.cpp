@@ -620,6 +620,49 @@ AqeScanDeclineDecision AqeRuntimeDriver::AuthorizeScanSingleShotDecline(
     return dec;
 }
 
+AqeSchedulerSelectDecision AqeRuntimeDriver::SelectActiveScheduler(
+    const AqeSchedulerSelectInput &in, GpuProfileCollector *profile_opt,
+    AqeRuntimeDriver *driver_opt) {
+    AqeSchedulerSelectDecision dec;
+    auto emit = [&](const char *k, const char *f, const char *t, const std::string &det) {
+        dec.has_trigger = true;
+        dec.trigger = MakeAqeTrigger(in.stage_id, k, f, t, in.measured_input_rows, in.measured_input_rows, det);
+        RecordScanTrigger(dec.trigger, profile_opt, driver_opt);
+    };
+    auto reject = [&](const std::string &r) {
+        if (in.policy == TenzzaSchedulerPolicy::GPU) {
+            dec.is_gpu_policy_fallback = true; dec.reason = r;
+            emit("SchedulerFallback", "GpuScheduler", "CpuScheduler", r);
+        }
+        return dec;
+    };
+    if (in.policy == TenzzaSchedulerPolicy::CPU) return dec;
+    if (in.has_forced_variant) return reject(std::string(OwnerTag(OwnerComponent::AqeRuntime)) + " forced_variant_requested");
+    if (in.static_route == GpuSchedulerRouteKind::CpuOnly) {
+        return reject(!in.static_ineligible_reason.empty()
+                          ? in.static_ineligible_reason
+                          : std::string(OwnerTag(OwnerComponent::OptimizerRoute)) + " ineligible_plan_shape");
+    }
+    if (!in.gpu_scheduler_available) return reject(std::string(OwnerTag(OwnerComponent::AqeRuntime)) + " gpu_scheduler_unavailable");
+    if (!in.is_tzdb_source) return reject(std::string(OwnerTag(OwnerComponent::AqeRuntime)) + " non_tzdb_source");
+    if (in.policy == TenzzaSchedulerPolicy::GPU) {
+        dec.active = ActiveSchedulerKind::GpuScheduler; dec.effective_route = in.static_route;
+        emit("SchedulerSelect", "CpuScheduler", "GpuScheduler", "explicit_gpu_scheduler_policy");
+        return dec;
+    }
+    const bool known = (in.live_effective_budget_bytes > 0ULL);
+    const bool cold_ooc = !in.all_cols_resident_in_store && known && (in.cold_col_bytes > in.live_store_headroom_bytes);
+    const bool tight_spill = (in.static_route == GpuSchedulerRouteKind::GpuSpillAgg) && !in.all_cols_resident_in_store &&
+                             known && (in.has_explicit_tight_budget || in.live_effective_budget_bytes <= (512ULL << 20));
+    if (cold_ooc || tight_spill) {
+        dec.active = ActiveSchedulerKind::GpuScheduler; dec.effective_route = in.static_route;
+        emit("SchedulerSelect", "CpuScheduler", "GpuScheduler",
+             cold_ooc ? ("auto_ooc_cold=" + std::to_string(in.cold_col_bytes) + ">hr=" + std::to_string(in.live_store_headroom_bytes))
+                      : "auto_tight_vram_spill_agg");
+    }
+    return dec;
+}
+
 void AqeRuntimeDriver::RecordTrigger(const AqeTriggerRecord &rec) {
     triggers_.push_back(rec);
     if (profile_opt_ != nullptr) profile_opt_->RecordAqeTrigger(rec);

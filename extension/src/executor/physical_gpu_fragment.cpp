@@ -745,7 +745,11 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     };
                     const auto pt0 = std::chrono::steady_clock::now();
                     uint64_t live = 0ULL, pre_req = 0ULL, pre_budget = QueryLiveVramBudgetZeroAlloc(fragment_plan->gpu_device_id, live); std::string pre_reason;
-                    const bool pre_hit = CheckSelectorVramPrecheckRecursive(*fragment_plan->exec_root, pre_budget, false, 0, pre_req, pre_reason);
+                    const bool gpu_sched_bypass =
+                        (fragment_plan->exec_root->phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly &&
+                         ResolveTenzzaSchedulerPolicy(context.client) != TenzzaSchedulerPolicy::CPU);
+                    const bool pre_hit = !gpu_sched_bypass &&
+                        CheckSelectorVramPrecheckRecursive(*fragment_plan->exec_root, pre_budget, false, 0, pre_req, pre_reason);
                     planning_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - pt0).count());
                     if (pre_hit) {
                         handle_vram(GpuVramBudgetExceeded(pre_req, pre_budget, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + pre_reason), true);

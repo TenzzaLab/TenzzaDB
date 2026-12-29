@@ -292,8 +292,23 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     }
 
     const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
+    uint64_t admission_vram_bytes = cost_est.estimated_vram_bytes;
+    if (root.phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly &&
+        ResolveTenzzaSchedulerPolicy(exec_ctx.client) != TenzzaSchedulerPolicy::CPU) {
+        uint64_t live_budget = 0ULL;
+        if (prim_api.mem_arbitrator_stats != nullptr) {
+            TenzzaMemoryArbitratorStats mst{};
+            if (prim_api.mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK) {
+                live_budget = mst.effective_budget_bytes;
+            }
+        }
+        const uint64_t transient_cap =
+            (live_budget > 0ULL) ? std::max<uint64_t>(16ULL << 20, live_budget / 2ULL)
+                                 : (128ULL << 20);
+        admission_vram_bytes = std::min<uint64_t>(admission_vram_bytes, transient_cap);
+    }
     ScopedGpuAdmission admission(exec_ctx.client, device_id, mem_query.QueryId(),
-                                 cost_est.estimated_vram_bytes, cancel_bridge.TokenHandle(), true);
+                                 admission_vram_bytes, cancel_bridge.TokenHandle(), true);
 
     const uint64_t configured_morsel_rows = GetConfiguredMorselRows(exec_ctx.client);
     bool use_morsel = false;
@@ -329,6 +344,7 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     pipe_opts.forced_variant = forced_variant;
     pipe_opts.use_morsel_pipeline = use_morsel;
     pipe_opts.morsel_rows = effective_morsel_rows;
+    pipe_opts.query_id = mem_query.QueryId();
     pipe_opts.cancel_token_handle = cancel_bridge.TokenHandle();
     pipe_opts.skip_fast_stage_shortcuts =
         !forced_variant.empty() || use_morsel ||

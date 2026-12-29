@@ -268,6 +268,28 @@ struct AqeScanDeclineDecision {
           trigger() {}
 };
 
+// Measured-only dual-scheduler selection (Spec v3 §2.1.1 3-way `auto` precedence).
+enum class ActiveSchedulerKind : uint8_t { CpuScheduler = 0, GpuScheduler = 1 };
+
+struct AqeSchedulerSelectInput {
+    TenzzaSchedulerPolicy policy = TenzzaSchedulerPolicy::AUTO;
+    GpuSchedulerRouteKind static_route = GpuSchedulerRouteKind::CpuOnly;
+    bool supports_spill = false, gpu_scheduler_available = false, has_forced_variant = false;
+    bool is_tzdb_source = false, all_cols_resident_in_store = false, has_explicit_tight_budget = false;
+    uint64_t cold_col_bytes = 0ULL, live_store_headroom_bytes = 0ULL;
+    uint64_t live_effective_budget_bytes = 0ULL, measured_input_rows = 0ULL;
+    uint32_t stage_id = 0u;
+    std::string static_ineligible_reason;
+};
+
+struct AqeSchedulerSelectDecision {
+    ActiveSchedulerKind active = ActiveSchedulerKind::CpuScheduler;
+    GpuSchedulerRouteKind effective_route = GpuSchedulerRouteKind::CpuOnly;
+    bool is_gpu_policy_fallback = false, has_trigger = false;
+    std::string reason;
+    AqeTriggerRecord trigger;
+};
+
 // Configuration & result for RowGroup-aligned VRAM overflow retry.
 struct AqeOverflowRetryConfig {
     uint32_t stage_id;
@@ -363,6 +385,11 @@ public:
 
     static AqeScanDeclineDecision AuthorizeScanSingleShotDecline(
         const AqeScanDeclineInput &input,
+        GpuProfileCollector *profile_opt = nullptr,
+        AqeRuntimeDriver *driver_opt = nullptr);
+
+    static AqeSchedulerSelectDecision SelectActiveScheduler(
+        const AqeSchedulerSelectInput &input,
         GpuProfileCollector *profile_opt = nullptr,
         AqeRuntimeDriver *driver_opt = nullptr);
 

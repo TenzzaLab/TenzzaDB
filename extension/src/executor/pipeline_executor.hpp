@@ -217,6 +217,7 @@ struct PipelineExecOptions {
     std::string forced_variant;
     bool use_morsel_pipeline;
     uint64_t morsel_rows;
+    uint64_t query_id;
     uint64_t cancel_token_handle;
     bool skip_fast_stage_shortcuts;
 
@@ -224,6 +225,7 @@ struct PipelineExecOptions {
         : forced_variant(),
           use_morsel_pipeline(false),
           morsel_rows(0ULL),
+          query_id(0ULL),
           cancel_token_handle(0ULL),
           skip_fast_stage_shortcuts(false) {}
 };

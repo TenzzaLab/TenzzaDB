@@ -14,6 +14,7 @@
 
 #include "executor/dag_cte_cache.hpp"
 #include "executor/expr_eval.hpp"
+#include "executor/gpu_scheduler_adapter.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_partitioned_distinct.hpp"
@@ -448,12 +449,28 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
     GpuPipelineExecOutcome outcome;
     const bool allow_auto_cpu = (exec_mode == TenzzaExecutionMode::AUTO && !IsTenzzaRequired(exec_ctx.client));
 
+    const TenzzaSchedulerPolicy sched_policy = ResolveTenzzaSchedulerPolicy(exec_ctx.client);
+    const bool gs_eligible = (sched_policy != TenzzaSchedulerPolicy::CPU) &&
+                             (graph.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly ||
+                              (root_opt != nullptr && root_opt->phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly));
     uint64_t req_bytes = 0ULL; std::string skip_reason;
-    if (DetectVramPrecheckSkipped(graph, root_opt, req_bytes, skip_reason)) {
+    if (!gs_eligible && DetectVramPrecheckSkipped(graph, root_opt, req_bytes, skip_reason)) {
         if (profile_opt) profile_opt->RecordHostFallbackReason(skip_reason);
         outcome.executed_on_gpu = false; outcome.host_fallback_reason = skip_reason;
         if (allow_auto_cpu) { outcome.cpu_fallback_requested = true; return outcome; }
         throw GpuVramBudgetExceeded(req_bytes, 0ULL, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + skip_reason);
+    }
+
+    AqeRuntimeDriver aqe_driver(graph.stats_feedback_sink, profile_opt, graph.execution_tier);
+    GpuSchedulerExecOutcome gs_out;
+    if (root_opt != nullptr &&
+        ExecuteViaGpuSchedulerIfSelected(exec_ctx, graph, *root_opt, device_id, opts,
+                                         out_collection, stats_out, hook_state,
+                                         &aqe_driver, profile_opt, gs_out)) {
+        if (hook_state != nullptr) hook_state->RecordSchedulerGpuExecution(gs_out.stats);
+        outcome.executed_on_gpu = true; outcome.cpu_fallback_requested = false;
+        outcome.stages_scheduled = 1u; outcome.aqe_triggers = aqe_driver.RecordedTriggers();
+        return outcome;
     }
 
     const bool need_stream_ring = opts.use_morsel_pipeline || opts.morsel_rows > 0ULL ||
@@ -462,7 +479,6 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
     PipelineBufferRegistry registry;
     ScopedRegistryDrain abort_guard(registry, stream_ctx);
     cte_delim_detail::CteRegistryState cte_reg_state;
-    AqeRuntimeDriver aqe_driver(graph.stats_feedback_sink, profile_opt, graph.execution_tier);
 
     std::unordered_map<uint32_t, uint32_t> stage_consumers;
     for (size_t i = 0u; i < graph.stages.size(); ++i)
@@ -562,6 +578,19 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
         if (root_opt != nullptr && !root_executed) { uint64_t ob = 0ULL; bool ms = false; execute_root_native(0u, ob, ms); }
         if (stream_ctx.HasActiveRing() && !root_executed) stream_ctx.SyncAll();
         registry.DrainAllOnAbort(stream_ctx);
+        if (hook_state != nullptr) {
+            if (sched_policy == TenzzaSchedulerPolicy::GPU) {
+                const std::string fb =
+                    !gs_out.fallback_reason.empty()
+                        ? gs_out.fallback_reason
+                        : (!graph.gpu_sched_ineligible_reason.empty()
+                               ? graph.gpu_sched_ineligible_reason
+                               : std::string("[OWNER:OPTIMIZER_ROUTE] ineligible_plan_shape"));
+                hook_state->RecordSchedulerGpuFallbackToCpu(fb);
+            } else {
+                hook_state->RecordSchedulerCpuExecution();
+            }
+        }
         outcome.executed_on_gpu = true; outcome.cpu_fallback_requested = false;
         outcome.aqe_triggers = aqe_driver.RecordedTriggers();
         return outcome;
