@@ -217,13 +217,13 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
         sec.row_body += "            if (!bitValid(d_in_filter, r)) { active = false; break; }\n";
     }
     if (ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ir)) {
-        if (!FilterBrick::EmitSipBloom(ctx, "active", "            ", sec.row_body, true)) {
+        if (!FilterBrick::EmitSipBloom(ctx, "active", "            ", sec.row_body)) {
             error_out = ctx.error;
             return false;
         }
     }
     for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) {
-        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", "            ", sec.row_body, true)) {
+        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", "            ", sec.row_body)) {
             error_out = ctx.error;
             return false;
         }
@@ -437,13 +437,13 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
         sec.row_body += "                if (!bitValid(d_in_filter, r)) { active = false; break; }\n";
     }
     if (ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ir)) {
-        if (!FilterBrick::EmitSipBloom(ctx, "active", "                ", sec.row_body, true)) {
+        if (!FilterBrick::EmitSipBloom(ctx, "active", "                ", sec.row_body)) {
             error_out = ctx.error;
             return false;
         }
     }
     for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) {
-        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", "                ", sec.row_body, true)) {
+        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", "                ", sec.row_body)) {
             error_out = ctx.error;
             return false;
         }
@@ -519,10 +519,18 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
     res.entry_name = "tenzza_stage_k_" + sig.FormatHex();
     BrickEmitContext ctx(canonical_ir, dialect_);
     if (opts.use_comp_cfg_override) {
-        ctx.flags.comp_cfg = opts.comp_cfg_override;
-        ctx.flags.comp_cache = (opts.comp_cfg_override.num_comp > 0u);
-        ctx.num_comp_cols = opts.comp_cfg_override.num_comp;
-        ctx.smem_comp_cols = opts.comp_cfg_override.smem_comp;
+        if (opts.comp_cfg_override.smem_comp > kStageSmemCompCap) {
+            res.error = "StageEmitter: comp_cfg_override.smem_comp exceeds kStageSmemCompCap";
+            return res;
+        }
+        StageCompEmitConfig cfg = opts.comp_cfg_override;
+        cfg.num_comp = ctx.num_comp_cols;
+        const uint32_t max_smem =
+            (ctx.num_comp_cols < kStageSmemCompCap) ? ctx.num_comp_cols : kStageSmemCompCap;
+        if (cfg.smem_comp > max_smem) cfg.smem_comp = max_smem;
+        ctx.flags.comp_cfg = cfg;
+        ctx.flags.comp_cache = (ctx.num_comp_cols > 0u);
+        ctx.smem_comp_cols = cfg.smem_comp;
         ctx.use_comp_cache = (ctx.smem_comp_cols > 0u);
     }
 

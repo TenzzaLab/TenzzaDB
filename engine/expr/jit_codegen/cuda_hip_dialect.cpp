@@ -335,27 +335,10 @@ template<class Dest, class Src> __device__ __forceinline__ Cell<Dest> convert(Sr
         constexpr Int low = lower<Dest>();
         constexpr Word high = upper<Dest>();
         if constexpr (Src(0.5) != 0) {
-            const double d = double(val);
-            if (!isfinite(d)) return missing<Dest>(strict);
-            const double rd = rint(d);
-            if constexpr (Dest(-1) < 0) {
-                if constexpr (sizeof(Dest) == 8) {
-                    if (d < -9223372036854775808.0 || d >= 9223372036854775808.0 ||
-                        rd < -9223372036854775808.0 || rd >= 9223372036854775808.0) {
-                        return missing<Dest>(strict);
-                    }
-                } else {
-                    if (d < double(low) || rd < double(low) || rd > double(high)) {
-                        return missing<Dest>(strict);
-                    }
-                }
-                return good(Dest(Int(rd)));
-            } else {
-                if (d < 0.0 || rd < 0.0 || rd >= 18446744073709551616.0 || Word(rd) > high) {
-                    return missing<Dest>(strict);
-                }
-                return good(Dest(Word(rd)));
-            }
+            const double real = double(val), lim = double(high) + 1.0;
+            if (!(real >= double(low) && real < lim)) return missing<Dest>(strict);
+            const double rd = nearbyint(real);
+            return good(rd == lim ? Dest(low) : Dest(rd));
         } else {
             if constexpr (Src(-1) < 0) {
                 if (Int(val) < low || (val >= 0 && Word(val) > high)) return missing<Dest>(strict);
@@ -397,12 +380,22 @@ __device__ __forceinline__ bool decScaleRoundI64(Int v, int ss, int ds, Int& out
     out = neg ? Int(0ULL - q) : Int(q);
     return true;
 }
+__device__ __forceinline__ bool timestampPair(int src, int dst) {
+    if (src == 2) return dst >= 4;
+    if (src < 4 || dst < 2) return false;
+    if (dst == 2 || dst == 3 || dst == 6) return true;
+    if (src == 7) return false;
+    if (src == 5) return dst == 7;
+    return true;
+}
 template<class Dest, class Src> __device__ __forceinline__ Cell<Dest> convertLogical(Src raw_v, Word meta, int src_dt, int dst_dt, bool is_try) {
     const int sdom = int(meta & 255u), ddom = int((meta >> 8u) & 255u), sw = int((meta >> 16u) & 255u),
               ss = int((meta >> 24u) & 255u), dw = int((meta >> 32u) & 255u), ds = int((meta >> 40u) & 255u);
-    const bool throws = !is_try || (sdom >= 4 && ((sdom == 2 && ddom >= 4) || (sdom >= 4 && ddom >= 2)));
+    const bool tp = timestampPair(sdom, ddom);
+    const bool throws = !is_try || (sdom >= 4 && tp);
     if (sdom == 8) { const Word b = Word(raw_v); return good(Dest(b + (((b & 0xFFFFFFULL) * 1000000ULL) << 24u))); }
     if (sdom >= 2 || ddom >= 2) {
+        if (!tp) return missing<Dest>(throws);
         const Int x = Int(raw_v), inf = (sdom == 2) ? 2147483647LL : 9223372036854775807LL;
         if (x == inf || x == -inf) {
             if (ddom == 3 || (sdom == 5 && ddom == 2)) return missing<Dest>(throws);
@@ -1229,6 +1222,7 @@ void CudaHipDialect::EmitWaveBallot64(const std::string &pred_expr,
     out += indent + "    __syncthreads();\n";
     out += indent + "    const uint32_t _wb_pair = (" + tid_expr + " >> 6u) * 2u;\n";
     out += indent + "    " + dst_word_var + " = Word((" + s_wmask_expr + ")[_wb_pair]) | (Word((" + s_wmask_expr + ")[_wb_pair + 1u]) << 32u);\n";
+    out += indent + "    __syncthreads();\n";
     out += indent + "}\n";
     out += "#else\n";
     out += indent + "{\n";
@@ -1237,6 +1231,7 @@ void CudaHipDialect::EmitWaveBallot64(const std::string &pred_expr,
     out += indent + "    __syncthreads();\n";
     out += indent + "    const uint32_t _wb_pair = (" + tid_expr + " >> 6u) * 2u;\n";
     out += indent + "    " + dst_word_var + " = Word((" + s_wmask_expr + ")[_wb_pair]) | (Word((" + s_wmask_expr + ")[_wb_pair + 1u]) << 32u);\n";
+    out += indent + "    __syncthreads();\n";
     out += indent + "}\n";
     out += "#endif\n";
 }

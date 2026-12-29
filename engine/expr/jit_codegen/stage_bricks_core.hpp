@@ -80,20 +80,19 @@ public:
                                std::string &reg_load_out,
                                uint32_t *smem_bytes_out = nullptr);
 
-    // Emits a single SIP_BLOOM check (can be invoked by clause or standalone SIP-only filter).
+    // Emits a single SIP_BLOOM check inside an active do { ... } while (false); row scope.
     static bool EmitSipBloom(BrickEmitContext &ctx,
                              const std::string &active_var,
                              const std::string &indent,
-                             std::string &out,
-                             bool break_on_false = true);
+                             std::string &out);
 
-    // Emits ir.filters[clause_idx] (SIP_BLOOM, IN_LIST, or EXPR_PRED).
+    // Emits ir.filters[clause_idx] (SIP_BLOOM, IN_LIST, or EXPR_PRED) inside an active
+    // do { ... } while (false); row scope (fail-closed if ctx.in_row_do_loop is false).
     static bool EmitFilterClause(BrickEmitContext &ctx,
                                  std::size_t clause_idx,
                                  const std::string &active_var,
                                  const std::string &indent,
-                                 std::string &out,
-                                 bool break_on_false = true);
+                                 std::string &out);
 };
 
 // Emits SSA StageExprInstr nodes lazily, strictly honoring exact result_dtype bit widths.

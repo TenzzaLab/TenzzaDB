@@ -28,6 +28,10 @@ constexpr bool IsFloatDType(int32_t dt) noexcept {
     return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
 }
 
+constexpr bool IsNumeric64DType(int32_t dt) noexcept {
+    return IsSignedIntDType(dt) || IsUnsignedIntDType(dt) || IsFloatDType(dt);
+}
+
 constexpr bool IsScalarEmitDType(int32_t dt) noexcept {
     return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL) || dt == TENZZA_DTYPE_I128;
 }
@@ -52,9 +56,8 @@ string NarrowCastFromU64Expr(int32_t dtype, const string &word_expr) {
     }
 }
 
-string RejectAction(const string &active_var, bool break_on_false) {
-    return break_on_false ? ("{ " + active_var + " = false; break; }")
-                          : ("{ " + active_var + " = false; }");
+string RejectAction(const string &active_var) {
+    return "{ " + active_var + " = false; break; }";
 }
 
 bool FailCtx(BrickEmitContext &ctx, const string &msg) {
@@ -213,7 +216,7 @@ bool SourceBrick::EmitColumnLoadIfNeeded(BrickEmitContext &ctx,
         if (col.has_nulls != 0u) ctx.flags.comp_cfg.need_null = true;
 
         const string cs_s = to_string(cs);
-        if (cs < kStageSmemCompCap) {
+        if (ctx.use_comp_cache && cs < ctx.smem_comp_cols) {
             out += indent + "const CompLoadRes c" + id + "_lr = loadCompScalar(d_cols->d_comp[" +
                    cs_s + "u], " + cs_s + "u, " + row + ", s_comp);\n";
         } else {
@@ -389,8 +392,10 @@ bool FilterBrick::EmitBlockSetup(BrickEmitContext &ctx,
 bool FilterBrick::EmitSipBloom(BrickEmitContext &ctx,
                                const std::string &active_var,
                                const std::string &indent,
-                               std::string &out,
-                               bool break_on_false) {
+                               std::string &out) {
+    if (!ctx.in_row_do_loop) {
+        return FailCtx(ctx, "FilterBrick::EmitSipBloom requires ctx.in_row_do_loop == true");
+    }
     if (ctx.ir.sip_bloom.enabled == 0u) {
         return FailCtx(ctx, "FilterBrick: SIP_BLOOM clause emitted with sip_bloom disabled");
     }
@@ -412,7 +417,7 @@ bool FilterBrick::EmitSipBloom(BrickEmitContext &ctx,
     ctx.flags.hash64 = true;
 
     const string id = to_string(lid);
-    const string rej = RejectAction(active_var, break_on_false);
+    const string rej = RejectAction(active_var);
     string kh;
     switch (col.dtype) {
     case TENZZA_DTYPE_I8:
@@ -446,14 +451,13 @@ bool FilterBrick::EmitSipBloom(BrickEmitContext &ctx,
         return FailCtx(ctx, "FilterBrick: unsupported SIP_BLOOM scalar dtype");
     }
 
-    const string guard = break_on_false ? "" : (active_var + " && ");
-    out += indent + "if (" + guard + "!c" + id + "_ok) " + rej + "\n";
+    out += indent + "if (!c" + id + "_ok) " + rej + "\n";
     if (ctx.ir.sip_bloom.has_zonemap != 0u && IsSignedIntDType(col.dtype)) {
-        out += indent + "if (" + guard + "d_cols->sip_has_zonemap != 0u && (Int(c" + id +
+        out += indent + "if (d_cols->sip_has_zonemap != 0u && (Int(c" + id +
                "_v) < d_cols->sip_min_i64 || Int(c" + id + "_v) > d_cols->sip_max_i64)) " +
                rej + "\n";
     }
-    out += indent + "if (" + guard + "!sipBloomTest(d_cols->d_sip_bloom_words, d_cols->sip_bloom_num_blocks, " +
+    out += indent + "if (!sipBloomTest(d_cols->d_sip_bloom_words, d_cols->sip_bloom_num_blocks, " +
            kh + ")) " + rej + "\n";
     return true;
 }
@@ -462,18 +466,19 @@ bool FilterBrick::EmitFilterClause(BrickEmitContext &ctx,
                                    std::size_t clause_idx,
                                    const std::string &active_var,
                                    const std::string &indent,
-                                   std::string &out,
-                                   bool break_on_false) {
+                                   std::string &out) {
+    if (!ctx.in_row_do_loop) {
+        return FailCtx(ctx, "FilterBrick::EmitFilterClause requires ctx.in_row_do_loop == true");
+    }
     if (clause_idx >= ctx.ir.filters.size()) {
         return FailCtx(ctx, "FilterBrick: clause_idx out of range");
     }
     const auto &clause = ctx.ir.filters[clause_idx];
-    const string rej = RejectAction(active_var, break_on_false);
-    const string guard = break_on_false ? "" : (active_var + " && ");
+    const string rej = RejectAction(active_var);
 
     switch (static_cast<StageFilterKind>(clause.kind)) {
     case StageFilterKind::SIP_BLOOM:
-        return EmitSipBloom(ctx, active_var, indent, out, break_on_false);
+        return EmitSipBloom(ctx, active_var, indent, out);
 
     case StageFilterKind::IN_LIST: {
         if (clause.in_list_idx >= ctx.ir.in_lists.size()) {
@@ -491,19 +496,16 @@ bool FilterBrick::EmitFilterClause(BrickEmitContext &ctx,
         if (il.negated != 0u && il.has_null_entry != 0u) {
             out += indent + "/* IN_LIST #" + to_string(clause.in_list_idx) +
                    ": NOT IN with NULL entry always yields FALSE/NULL in WHERE */\n";
-            if (break_on_false) {
-                out += indent + active_var + " = false; break;\n";
-            } else {
-                out += indent + active_var + " = false;\n";
-            }
+            out += indent + active_var + " = false; break;\n";
             return true;
         }
         if (!SourceBrick::EmitColumnLoadIfNeeded(ctx, il.load_id, indent, out)) {
             return false;
         }
         const string lid = to_string(il.load_id);
-        const string k = to_string(clause.in_list_idx);
-        out += indent + "if (" + guard + "!c" + lid + "_ok) " + rej + "\n";
+        const string ik = to_string(clause.in_list_idx);
+        const string ck = "f" + to_string(clause_idx);
+        out += indent + "if (!c" + lid + "_ok) " + rej + "\n";
 
         if (il.use_bitset != 0u) {
             if (!IsSignedIntDType(il.dtype) && !IsUnsignedIntDType(il.dtype)) {
@@ -511,25 +513,26 @@ bool FilterBrick::EmitFilterClause(BrickEmitContext &ctx,
             }
             if (!ctx.in_list_bitset_ready[clause.in_list_idx]) {
                 EmitInlineInListBitsetBuild(il, clause.in_list_idx, indent, out);
+                ctx.in_list_bitset_ready[clause.in_list_idx] = true;
             }
             if (IsSignedIntDType(il.dtype)) {
-                out += indent + "const Int in" + k + "_val = Int(c" + lid + "_v);\n";
-                out += indent + "const Word in" + k + "_off = Word(in" + k + "_val) - Word(in" + k + "_base);\n";
-                out += indent + "const bool in" + k + "_hit = (in" + k + "_val >= in" + k +
-                       "_base) && (in" + k + "_off < 64ULL) && (((in" + k + "_mask >> in" + k +
+                out += indent + "const Int " + ck + "_val = Int(c" + lid + "_v);\n";
+                out += indent + "const Word " + ck + "_off = Word(" + ck + "_val) - Word(in" + ik + "_base);\n";
+                out += indent + "const bool " + ck + "_hit = (" + ck + "_val >= in" + ik +
+                       "_base) && (" + ck + "_off < 64ULL) && (((in" + ik + "_mask >> " + ck +
                        "_off) & 1ULL) != 0ULL);\n";
             } else {
-                out += indent + "const Word in" + k + "_val = Word(c" + lid + "_v);\n";
-                out += indent + "const Word in" + k + "_off = in" + k + "_val - in" + k + "_base;\n";
-                out += indent + "const bool in" + k + "_hit = (in" + k + "_val >= in" + k +
-                       "_base) && (in" + k + "_off < 64ULL) && (((in" + k + "_mask >> in" + k +
+                out += indent + "const Word " + ck + "_val = Word(c" + lid + "_v);\n";
+                out += indent + "const Word " + ck + "_off = " + ck + "_val - in" + ik + "_base;\n";
+                out += indent + "const bool " + ck + "_hit = (" + ck + "_val >= in" + ik +
+                       "_base) && (" + ck + "_off < 64ULL) && (((in" + ik + "_mask >> " + ck +
                        "_off) & 1ULL) != 0ULL);\n";
             }
         } else {
             const string bslot = to_string(il.const_base_slot);
             const string nval = to_string(il.num_values);
             const string type = ctx.dialect.ScalarTypeName(il.dtype);
-            out += indent + "bool in" + k + "_hit = false;\n";
+            out += indent + "bool " + ck + "_hit = false;\n";
             if (il.num_values <= 8u) {
                 out += indent + "#pragma unroll\n";
             }
@@ -539,26 +542,26 @@ bool FilterBrick::EmitFilterClause(BrickEmitContext &ctx,
                 ctx.flags.compare = true;
                 out += indent + "    if (compare(c" + lid + "_v, " +
                        ctx.dialect.BitsToFloatExpr("d_consts[" + bslot + "u + _ij]") +
-                       ") == 0) { in" + k + "_hit = true; break; }\n";
+                       ") == 0) { " + ck + "_hit = true; break; }\n";
             } else if (il.dtype == TENZZA_DTYPE_F64) {
                 ctx.flags.float_bits = true;
                 ctx.flags.compare = true;
                 out += indent + "    if (compare(c" + lid + "_v, " +
                        ctx.dialect.BitsToDoubleExpr("d_consts[" + bslot + "u + _ij]") +
-                       ") == 0) { in" + k + "_hit = true; break; }\n";
+                       ") == 0) { " + ck + "_hit = true; break; }\n";
             } else if (il.dtype == TENZZA_DTYPE_BOOL) {
                 out += indent + "    if (c" + lid + "_v == static_cast<Byte>(d_consts[" + bslot +
-                       "u + _ij] != 0ULL)) { in" + k + "_hit = true; break; }\n";
+                       "u + _ij] != 0ULL)) { " + ck + "_hit = true; break; }\n";
             } else {
                 out += indent + "    if (c" + lid + "_v == static_cast<" + type + ">(d_consts[" +
-                       bslot + "u + _ij])) { in" + k + "_hit = true; break; }\n";
+                       bslot + "u + _ij])) { " + ck + "_hit = true; break; }\n";
             }
             out += indent + "}\n";
         }
         if (il.negated == 0u) {
-            out += indent + "if (" + guard + "!in" + k + "_hit) " + rej + "\n";
+            out += indent + "if (!" + ck + "_hit) " + rej + "\n";
         } else {
-            out += indent + "if (" + guard + "in" + k + "_hit) " + rej + "\n";
+            out += indent + "if (" + ck + "_hit) " + rej + "\n";
         }
         return true;
     }
@@ -571,9 +574,9 @@ bool FilterBrick::EmitFilterClause(BrickEmitContext &ctx,
             return false;
         }
         const string pname = "r" + to_string(clause.pred_reg);
-        out += indent + "if (" + guard + pname + ".failed) { local_ovf = true; local_aborted = true; " +
-               active_var + " = false;" + (break_on_false ? " break;" : "") + " }\n";
-        out += indent + "if (" + guard + "(!" + pname + ".valid || !" + pname + ".value)) " + rej + "\n";
+        out += indent + "if (" + pname + ".failed) { local_ovf = true; local_aborted = true; " +
+               active_var + " = false; break; }\n";
+        out += indent + "if (!" + pname + ".valid || !" + pname + ".value) " + rej + "\n";
         return true;
     }
     }
@@ -692,17 +695,26 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         rhs = first;
         break;
     case TENZZA_EOP_CASE_WHEN:
+        if (sdts[0] != TENZZA_DTYPE_BOOL || sdts[1] != dt || sdts[2] != dt) {
+            return FailCtx(ctx, "ComputeBrick: CASE_WHEN requires BOOL condition and matching branch dtypes");
+        }
         strict = false;
         failed = first + ".failed";
         rhs = "(" + first + ".valid && " + left + ") ? " + second + " : " + names[2];
         break;
     case TENZZA_EOP_COALESCE:
+        if (sdts[0] != dt || sdts[1] != dt) {
+            return FailCtx(ctx, "ComputeBrick: COALESCE operand dtype mismatch");
+        }
         strict = false;
         failed = first + ".failed";
         rhs = first + ".valid ? " + first + " : " + second;
         break;
     case TENZZA_EOP_AND:
     case TENZZA_EOP_OR: {
+        if (dt != TENZZA_DTYPE_BOOL || sdts[0] != TENZZA_DTYPE_BOOL || sdts[1] != TENZZA_DTYPE_BOOL) {
+            return FailCtx(ctx, "ComputeBrick: AND/OR requires BOOL operands and BOOL result");
+        }
         strict = false;
         const bool is_or = (op == TENZZA_EOP_OR);
         const string t = is_or ? "" : "!";
@@ -712,10 +724,16 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         break;
     }
     case TENZZA_EOP_NOT:
+        if (dt != TENZZA_DTYPE_BOOL || sdts[0] != TENZZA_DTYPE_BOOL) {
+            return FailCtx(ctx, "ComputeBrick: NOT requires BOOL operand and BOOL result");
+        }
         rhs = mk_good("!" + left);
         break;
     case TENZZA_EOP_IS_NULL:
     case TENZZA_EOP_IS_NOT_NULL:
+        if (dt != TENZZA_DTYPE_BOOL) {
+            return FailCtx(ctx, "ComputeBrick: IS_NULL/IS_NOT_NULL requires BOOL result");
+        }
         strict = false;
         rhs = mk_good(string(op == TENZZA_EOP_IS_NULL ? "!" : "") + first + ".valid");
         break;
@@ -723,6 +741,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     case TENZZA_EOP_IS_FALSE:
     case TENZZA_EOP_IS_NOT_TRUE:
     case TENZZA_EOP_IS_NOT_FALSE:
+        if (dt != TENZZA_DTYPE_BOOL || sdts[0] != TENZZA_DTYPE_BOOL) {
+            return FailCtx(ctx, "ComputeBrick: IS_TRUE/IS_FALSE requires BOOL operand and BOOL result");
+        }
         strict = false;
         rhs = mk_good(string(op >= TENZZA_EOP_IS_NOT_TRUE ? "!(" : "(") + first + ".valid && " +
                       (op == TENZZA_EOP_IS_FALSE || op == TENZZA_EOP_IS_NOT_FALSE ? "!" : "") +
@@ -730,6 +751,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         break;
     case TENZZA_EOP_IS_DISTINCT_FROM:
     case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
+        if (dt != TENZZA_DTYPE_BOOL || sdts[0] != sdts[1]) {
+            return FailCtx(ctx, "ComputeBrick: IS_[NOT_]DISTINCT_FROM requires matching operands and BOOL result");
+        }
         strict = false;
         ctx.flags.compare = true;
         rhs = mk_good(string(op == TENZZA_EOP_IS_DISTINCT_FROM ? "!(" : "(") + first +
@@ -737,12 +761,18 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
                       " == 0))");
         break;
     case TENZZA_EOP_NULLIF:
+        if (sdts[0] != dt || sdts[1] != dt) {
+            return FailCtx(ctx, "ComputeBrick: NULLIF operand dtype mismatch");
+        }
         strict = false;
         ctx.flags.compare = true;
         rhs = "((" + valid + ") && " + cmp + " == 0) ? " + null_v + " : " + first;
         break;
     case TENZZA_EOP_GREATEST:
     case TENZZA_EOP_LEAST:
+        if (sdts[0] != dt || sdts[1] != dt) {
+            return FailCtx(ctx, "ComputeBrick: GREATEST/LEAST operand dtype mismatch");
+        }
         strict = false;
         ctx.flags.compare = true;
         rhs = "(!" + first + ".valid || (" + second + ".valid && " + cmp +
@@ -754,6 +784,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     case TENZZA_EOP_LESS_THAN_OR_EQUAL:
     case TENZZA_EOP_GREATER_THAN:
     case TENZZA_EOP_GREATER_THAN_OR_EQUAL: {
+        if (dt != TENZZA_DTYPE_BOOL || sdts[0] != sdts[1]) {
+            return FailCtx(ctx, "ComputeBrick: comparison requires matching operand dtypes and BOOL result");
+        }
         static constexpr const char *kTests[6] = {" == 0", " != 0", " < 0", " <= 0", " > 0", " >= 0"};
         ctx.flags.compare = true;
         rhs = mk_good(cmp + kTests[op - TENZZA_EOP_EQUAL]);
@@ -765,6 +798,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     case TENZZA_EOP_DIVIDE:
     case TENZZA_EOP_INT_DIV:
     case TENZZA_EOP_MOD:
+        if (op == TENZZA_EOP_INT_DIV && is_flt) {
+            return FailCtx(ctx, "ComputeBrick: INT_DIV unsupported on floating-point dtype");
+        }
         if (is_flt) {
             if (op == TENZZA_EOP_DIVIDE) {
                 ctx.flags.canonical_nan = true;
@@ -773,14 +809,23 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
                 const string r_dbl = (sdts[1] == TENZZA_DTYPE_I128) ? ("wideToDouble(" + right + ")") : ("double(" + right + ")");
                 rhs = mk_good(ctx.dialect.CanonicalizeNaNExpr(
                     dt, type + "(" + l_dbl + ") / " + type + "(" + r_dbl + ")"));
-            } else if (op == TENZZA_EOP_MOD || op == TENZZA_EOP_INT_DIV) {
+            } else if (op == TENZZA_EOP_MOD) {
+                if (sdts[0] != dt || sdts[1] != dt) {
+                    return FailCtx(ctx, "ComputeBrick: float MOD requires matching operand dtypes");
+                }
                 rhs = "(" + right + " == 0) ? " + null_v + " : " +
                       mk_good(string(dt == TENZZA_DTYPE_F32 ? "fmodf(" : "fmod(") + left + ", " + right + ")");
             } else {
+                if (sdts[0] != dt || sdts[1] != dt) {
+                    return FailCtx(ctx, "ComputeBrick: float arithmetic requires matching operand dtypes");
+                }
                 const string bop = (op == TENZZA_EOP_ADD) ? " + " : (op == TENZZA_EOP_SUBTRACT ? " - " : " * ");
                 rhs = mk_good(left + bop + right);
             }
         } else if (is_wide) {
+            if (sdts[0] != TENZZA_DTYPE_I128 || sdts[1] != TENZZA_DTYPE_I128) {
+                return FailCtx(ctx, "ComputeBrick: I128 arithmetic requires I128 operands");
+            }
             ctx.flags.decimal = true;
             if (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY) {
                 rhs = "fixed<Wide>(" + code + ", " + left + ", " + right + ", 0, 0)";
@@ -789,6 +834,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
                       string(op == TENZZA_EOP_MOD ? "true" : "false") + ")";
             }
         } else {
+            if (sdts[0] != dt || sdts[1] != dt) {
+                return FailCtx(ctx, "ComputeBrick: integer arithmetic requires matching operand dtypes");
+            }
             // Strictly honor exact result_dtype width for narrow/64-bit checked arithmetic.
             ctx.flags.int_arith = true;
             rhs = "arithmetic<" + type + ", " + code + ">(static_cast<" + type + ">(" + left +
@@ -803,10 +851,23 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     case TENZZA_EOP_DECIMAL128_SUB:
     case TENZZA_EOP_DECIMAL128_MUL:
     case TENZZA_EOP_DECIMAL128_DIV: {
-        ctx.flags.decimal = true;
         const bool is_div = (op == TENZZA_EOP_DECIMAL_DIV || op == TENZZA_EOP_DECIMAL128_DIV);
         const bool is_d128 = (op >= TENZZA_EOP_DECIMAL128_ADD && op <= TENZZA_EOP_DECIMAL128_MUL) ||
                              (op == TENZZA_EOP_DECIMAL128_DIV);
+        if (is_d128) {
+            if (dt != TENZZA_DTYPE_I128 ||
+                (sdts[0] != TENZZA_DTYPE_I64 && sdts[0] != TENZZA_DTYPE_I128) ||
+                (sdts[1] != TENZZA_DTYPE_I64 && sdts[1] != TENZZA_DTYPE_I128) ||
+                ins.aux_u8 > 38u) {
+                return FailCtx(ctx, "ComputeBrick: DECIMAL128 op requires I128 result and I64/I128 operands");
+            }
+        } else {
+            if ((dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64 && dt != TENZZA_DTYPE_I128) ||
+                sdts[0] != dt || sdts[1] != dt) {
+                return FailCtx(ctx, "ComputeBrick: DECIMAL op requires matching I32/I64/I128 operands and result");
+            }
+        }
+        ctx.flags.decimal = true;
         const int act = is_div ? 6 : (3 + int(op - (is_d128 ? TENZZA_EOP_DECIMAL128_ADD : TENZZA_EOP_DECIMAL_ADD)));
         const uint32_t w = is_wide
                                ? (ins.aux_u8 ? uint32_t(ins.aux_u8) : 38u)
@@ -820,6 +881,11 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     }
     case TENZZA_EOP_DECIMAL_ROUND:
     case TENZZA_EOP_DECIMAL_TRUNC: {
+        if (sdts[0] != dt ||
+            (dt != TENZZA_DTYPE_I16 && dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64 &&
+             dt != TENZZA_DTYPE_I128)) {
+            return FailCtx(ctx, "ComputeBrick: DECIMAL_ROUND/TRUNC requires matching I16/I32/I64/I128 dtype");
+        }
         if (use == 1u && ins.const_slot_idx == kStageNoSlot) {
             return FailCtx(ctx, "ComputeBrick: DECIMAL_ROUND/TRUNC missing const_slot_idx");
         }
@@ -835,9 +901,20 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     }
     case TENZZA_EOP_CAST:
     case TENZZA_EOP_TRY_CAST:
+        if (op == TENZZA_EOP_TRY_CAST && ins.aux_u8 != 0u) {
+            return FailCtx(ctx, "ComputeBrick: temporal TRY_CAST (aux_u8 != 0) unsupported");
+        }
         if ((ins.flags & expr::cast::kLogicalCast) != 0u) {
             if (is_wide || sdts[0] == TENZZA_DTYPE_I128) {
                 return FailCtx(ctx, "ComputeBrick: logical cast unsupported on I128");
+            }
+            if (!expr::cast::ValidSpec(ins.imm_u64, static_cast<uint8_t>(sdts[0]),
+                                       static_cast<uint8_t>(dt))) {
+                return FailCtx(ctx, "ComputeBrick: invalid logical cast spec");
+            }
+            const auto sp = expr::cast::Decode(ins.imm_u64);
+            if (sp.src == expr::cast::INTERVAL_KEY || sp.dst == expr::cast::INTERVAL_KEY) {
+                return FailCtx(ctx, "ComputeBrick: INTERVAL_KEY logical cast unsupported");
             }
             ctx.flags.logical_casts = true;
             rhs = "convertLogical<" + type + ">(" + left + ", " + to_string(ins.imm_u64) + "ULL, " +
@@ -868,6 +945,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         break;
     case TENZZA_EOP_NEG:
     case TENZZA_EOP_ABS:
+        if (sdts[0] != dt) {
+            return FailCtx(ctx, "ComputeBrick: NEG/ABS operand dtype mismatch");
+        }
         if (is_flt) {
             rhs = mk_good(op == TENZZA_EOP_NEG
                               ? ("-" + left)
@@ -901,6 +981,14 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
     case TENZZA_EOP_LN:
     case TENZZA_EOP_LOG10:
     case TENZZA_EOP_EXP: {
+        const bool float_only = (op >= TENZZA_EOP_SQRT);
+        if (float_only) {
+            if (!is_flt || sdts[0] != dt || (op == TENZZA_EOP_POW && sdts[1] != dt)) {
+                return FailCtx(ctx, "ComputeBrick: SQRT/POW/LN/LOG10/EXP requires matching floating-point dtype");
+            }
+        } else if (!IsNumeric64DType(dt) || sdts[0] != dt) {
+            return FailCtx(ctx, "ComputeBrick: FLOOR/CEIL/TRUNC requires matching numeric64 dtype");
+        }
         static constexpr const char *kFns[10] = {
             "floor", "ceil", "trunc", "", "", "sqrt", "pow", "log", "log10", "exp"};
         string fn = kFns[op - TENZZA_EOP_FLOOR];
