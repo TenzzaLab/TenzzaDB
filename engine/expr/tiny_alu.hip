@@ -8,7 +8,8 @@
 #include "tenzza_expr_api.h"
 #include "tenzza_join_api.h"
 #include "expr/tiny_alu_device.hpp"
-#include "expr/jit_codegen/fused_agg_jit.hpp"
+#include "expr/jit_codegen/stage_launch_gpu.hpp"
+#include "expr/jit_codegen/stage_runtime.hpp"
 #include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -393,15 +394,30 @@ extern "C" int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *progra
 
     if (bitmask_out) {
         bool e5_handled = false;
-        const TenzzaExprStatus e5_st = tenzza::jit::TryRunE5BitmaskFilter(
+        const TenzzaExprStatus e5_st = tenzza::jit::TryRunStageFilterBitmask(
             program, inputs, num_inputs, row_count, d_filter_bits_or_null,
-            dst_out->d_valid_bits, device_id, nullptr, &e5_handled);
+            dst_out->d_valid_bits, device_id, nullptr, &e5_handled, nullptr,
+            /*ignore_min_rows=*/tenzza::jit::IsStageExprTinyAluForced());
         if (e5_handled) {
             if (e5_st == TENZZA_EXPR_OK) {
                 dst_out->row_count = row_count;
                 dst_out->has_nulls = 0u;
             }
             return static_cast<int32_t>(e5_st);
+        }
+    } else {
+        const bool force_stage =
+            tenzza::jit::ShouldBlockStageCompile() || tenzza::jit::IsStageExprTinyAluForced();
+        if (force_stage || row_count >= tenzza::jit::StageMinRowsThreshold()) {
+            const int32_t jrc = tenzza::jit::TryRunStageExprProject(
+                program, inputs, num_inputs, d_filter_bits_or_null, nullptr, 0u, force_stage,
+                dst_out, device_id);
+            if (jrc == TENZZA_EXPR_JIT_HIT_EXECUTED) {
+                return TENZZA_EXPR_OK;
+            }
+            if (jrc < 0 && jrc != TENZZA_EXPR_JIT_COMPILE_FAILED) {
+                return jrc;
+            }
         }
     }
 
@@ -559,8 +575,8 @@ extern "C" int32_t tenzza_expr_eval_bitmask_sip(
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }
 
-    tenzza::jit::FusedSipBloomDesc sip_desc{};
-    const tenzza::jit::FusedSipBloomDesc *sip_ptr = nullptr;
+    tenzza::jit::StageSipBloomDesc sip_desc{};
+    const tenzza::jit::StageSipBloomDesc *sip_ptr = nullptr;
     if (sip_bloom_or_null != nullptr) {
         sip_desc.d_bloom_words = static_cast<const uint32_t *>(sip_bloom_or_null->d_bloom_words);
         sip_desc.num_blocks = sip_bloom_or_null->num_blocks;
@@ -572,7 +588,7 @@ extern "C" int32_t tenzza_expr_eval_bitmask_sip(
     }
 
     bool e5_handled = false;
-    const TenzzaExprStatus e5_st = tenzza::jit::TryRunE5BitmaskFilter(
+    const TenzzaExprStatus e5_st = tenzza::jit::TryRunStageFilterBitmask(
         program, inputs, num_inputs, row_count, d_in_filter_bits_or_null, d_dst_bits, device_id,
         h_popcount_out_or_null, &e5_handled, sip_ptr);
     if (e5_handled) return static_cast<int32_t>(e5_st);

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unified GPU launch & runtime orchestration interface for StageIR JIT pipelines:
+//   - EXPR_PROJECT   (TryRunStageExprProject)
+//   - FILTER_BITMASK (TryRunStageFilterBitmask, incl. IN_LIST bitset + SIP Bloom)
+//   - AGG_UNGROUPED / AGG_GROUPED (TryRunStageAggFused: A0/SMEM/GLOBAL/DIRECT, 8-agg batching)
+//   - TOPN_BLOCK     (TryRunStageBlockTopK: bounded K+M<=512, <=4 keys, GPU 2nd-pass merge)
+// Host-safe header: zero vendor CUDA/HIP runtime includes.
+#pragma once
+
+#include "expr/jit_codegen/stage_emitter.hpp"
+#include "expr/jit_codegen/stage_runtime.hpp"
+#include "tenzza_agg_api.h"
+#include "tenzza_expr_api.h"
+#include "tenzza_sort_api.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace tenzza::jit {
+
+// Optional live Join SIP 512-bit Blocked Bloom + signed-I64 ZoneMap pushdown descriptor.
+struct StageSipBloomDesc {
+    const uint32_t *d_bloom_words = nullptr;
+    uint64_t num_blocks = 0ULL;
+    int64_t min_i64 = 0LL;
+    int64_t max_i64 = 0LL;
+    uint32_t key_col_idx = TENZZA_NO_COL;
+    uint32_t has_zonemap = 0u;
+};
+
+// Plan descriptor for whole-stage StageIR fused aggregation with optional SIP Bloom pushdown.
+struct StageAggPlanDesc {
+    const TenzzaTableDesc *input_table = nullptr;
+    const TenzzaAggPlanDesc *plan = nullptr;
+    const TenzzaAggFusedExprInput *fused_expr_or_null = nullptr;
+    const uint32_t *d_sip_bloom_words_or_null = nullptr;
+    uint64_t sip_bloom_num_blocks = 0ULL;
+    int64_t sip_min_i64 = 0LL;
+    int64_t sip_max_i64 = 0LL;
+    uint32_t sip_key_col_idx = TENZZA_NO_COL;
+    uint32_t sip_has_zonemap = 0u;
+};
+
+// Variable-length host-side descriptor matching StageKernelCols device ABI.
+struct StageKernelColsHost {
+    std::vector<StageFlatColArg> flat;
+    std::vector<StageCompColArg> comp;
+    std::vector<const uint64_t *> agg_filter;
+    const uint32_t *d_sip_bloom_words = nullptr;
+    uint64_t sip_bloom_num_blocks = 0ULL;
+    int64_t sip_min_i64 = 0LL;
+    int64_t sip_max_i64 = 0LL;
+    uint32_t sip_has_zonemap = 0u;
+};
+
+// Shared column resolver & deduplicator (FLAT + FIXED_COMP_REF + lazy_flat) across StageIR runners.
+struct StageGpuColTable {
+    uint64_t row_count = 0ULL;
+    int32_t device_id = 0;
+    std::vector<StageResolvedInput> host_inputs;
+    std::vector<StageFlatColArg> flat_args;
+    std::vector<StageCompColArg> comp_args;
+    std::vector<std::shared_ptr<void>> pins;
+
+    bool RegisterResolved(const StageResolvedInput &ri, const StageFlatColArg &flat_arg,
+                          const StageCompColArg &comp_arg, uint32_t &idx_out);
+    bool ResolveScalarView(const TenzzaColumnView &v, int32_t want_dtype, uint32_t &idx_out);
+    bool ResolveProgramInputs(const TenzzaExprProgramDesc &prog,
+                              const TenzzaColumnView *views, uint32_t num_views,
+                              std::vector<uint32_t> &col_map_out);
+    void PopulateKernelColsHost(const StageBuiltPlan &plan, StageKernelColsHost &out) const;
+};
+
+// Device staging helpers shared by jit_api.hip, sort_tiny_alu_topn.hip, and stage_launch_gpu.hip.
+size_t StageKernelColsStageBytes(const StageKernelColsHost &h) noexcept;
+bool StageKernelColsUploadAsync(const StageKernelColsHost &h,
+                                uint8_t *d_base, size_t d_cap, size_t &d_off,
+                                uint8_t *h_stage, size_t &h_off,
+                                void *stream_handle,
+                                StageKernelCols *&d_kcols_out);
+
+// Executes a single-output StageIR EXPR_PROJECT kernel (FLAT, FIXED_COMP_REF, optional
+// input filter bitmask, optional string predicate array).
+int32_t TryRunStageExprProject(const TenzzaExprProgramDesc *program,
+                               const TenzzaColumnView *inputs,
+                               uint32_t num_inputs,
+                               const uint64_t *d_in_filter_bits_or_null,
+                               const uint8_t *d_string_preds_or_null,
+                               uint32_t num_string_preds,
+                               bool block_for_compile,
+                               TenzzaColumnView *dst_out,
+                               int32_t device_id);
+
+// Executes a StageIR FILTER_BITMASK kernel over FLAT and/or FIXED_COMP_REF columns with
+// conjunctive AND splitting, IN_LIST bitset/scan, and optional SIP Bloom + ZoneMap pushdown.
+TenzzaExprStatus TryRunStageFilterBitmask(const TenzzaExprProgramDesc *prog,
+                                          const TenzzaColumnView *cols,
+                                          uint32_t num_cols,
+                                          uint64_t row_count,
+                                          const uint64_t *in_filter_bits_or_null,
+                                          uint64_t *dst_bits,
+                                          int32_t device_id,
+                                          uint64_t *out_popcount_or_null,
+                                          bool *out_handled,
+                                          const StageSipBloomDesc *sip_bloom_or_null = nullptr,
+                                          bool ignore_min_rows = false);
+
+// Executes a StageIR fused aggregation pipeline (Ungrouped A0, DirectArray, SmemHash, GlobalHash)
+// with transparent 8-agg chunked batching, 8K NDV sampling, DictCodeU32 materialization,
+// -0.0-exact float rep-row gather, 192-bit/I128 keys, d_overflow_flag, and caller_stream support.
+TenzzaAggStatus TryRunStageAggFused(const StageAggPlanDesc *agg_plan,
+                                    TenzzaAggResultDesc *result_inout,
+                                    int32_t device_id,
+                                    bool *out_handled);
+
+// Executes a StageIR BlockTopKSink + GPU 2nd-pass global merge for bounded Top-N
+// (limit_k + offset_m <= 512, 1..4 fixed numeric keys, optional inline key exprs & filter mask).
+int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
+                             const TenzzaSortPlanDesc *plan,
+                             const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
+                             const uint64_t *d_filter_bitmask_or_null,
+                             uint32_t *d_out_row_ids,
+                             uint64_t *h_out_count,
+                             int32_t device_id,
+                             bool *out_handled);
+
+} // namespace tenzza::jit

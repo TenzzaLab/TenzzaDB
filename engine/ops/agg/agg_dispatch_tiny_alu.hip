@@ -3,7 +3,8 @@
 
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/agg_tiny_alu_device.hpp"
-#include "expr/jit_codegen/fused_agg_jit.hpp"
+#include "expr/jit_codegen/stage_ir.hpp"
+#include "expr/jit_codegen/stage_launch_gpu.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/runtime_policy.hpp"
 #include "tenzza_join_api.h"
@@ -1119,11 +1120,14 @@ extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input_table,
 
     if (!IsAggSpecializationsDisabled(plan, nullptr) &&
         input_table->row_count >= 2000000ULL && plan->has_limit == 0u &&
-        plan->num_keys > 0u && plan->num_keys <= tenzza::jit::kFusedMaxGroupedKeys &&
+        plan->num_keys > 0u && plan->num_keys <= tenzza::jit::kStageMaxKeys &&
         plan->num_aggs > 0u && plan->variant_hint == TENZZA_AGG_VARIANT_AUTO) {
+        tenzza::jit::StageAggPlanDesc stage_plan{};
+        stage_plan.input_table = input_table;
+        stage_plan.plan = plan;
         bool e5_handled = false;
-        const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
-            input_table, plan, nullptr, result_inout, device_id, &e5_handled);
+        const TenzzaAggStatus e5_st = tenzza::jit::TryRunStageAggFused(
+            &stage_plan, result_inout, device_id, &e5_handled);
         if (e5_handled) return static_cast<int32_t>(e5_st);
     }
 
@@ -1172,9 +1176,13 @@ extern "C" int32_t tenzza_agg_eval_fused(
     }
     const bool disable_spec = IsAggSpecializationsDisabled(plan, fused_expr_or_null);
     if (!disable_spec && (fused_expr_or_null != nullptr || any_plan_expr_or_checked)) {
+        tenzza::jit::StageAggPlanDesc stage_plan{};
+        stage_plan.input_table = input_table;
+        stage_plan.plan = plan;
+        stage_plan.fused_expr_or_null = fused_expr_or_null;
         bool e5_handled = false;
-        const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
-            input_table, plan, fused_expr_or_null, result_inout, device_id, &e5_handled);
+        const TenzzaAggStatus e5_st = tenzza::jit::TryRunStageAggFused(
+            &stage_plan, result_inout, device_id, &e5_handled);
         if (e5_handled) return static_cast<int32_t>(e5_st);
     }
 
@@ -1749,7 +1757,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
         if (!disable_spec) {
             bool e5_fhandled = false;
             uint64_t e5_pass = 0ULL;
-            const TenzzaExprStatus e5_fst = tenzza::jit::TryRunE5BitmaskFilter(
+            const TenzzaExprStatus e5_fst = tenzza::jit::TryRunStageFilterBitmask(
                 fprog, fcols, fnum_cols, rows, plan->d_global_filter_bitmask_or_null,
                 d_filt_bitmask.As<uint64_t>(), device_id, &e5_pass, &e5_fhandled);
             if (e5_fhandled) {
@@ -2046,7 +2054,7 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(
         return TENZZA_AGG_ERR_UNSUPPORTED;
     }
 
-    tenzza::jit::FusedAggPlan fplan{};
+    tenzza::jit::StageAggPlanDesc fplan{};
     fplan.input_table = table;
     fplan.plan = plan;
     fplan.fused_expr_or_null = fused_expr_or_null;
@@ -2060,7 +2068,7 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(
 
     bool e5_handled = false;
     const TenzzaAggStatus e5_st =
-        tenzza::jit::TryRunE5FusedAgg(&fplan, result_inout, device_id, &e5_handled);
+        tenzza::jit::TryRunStageAggFused(&fplan, result_inout, device_id, &e5_handled);
     if (e5_handled) return static_cast<int32_t>(e5_st);
     return TENZZA_AGG_ERR_UNSUPPORTED;
 }

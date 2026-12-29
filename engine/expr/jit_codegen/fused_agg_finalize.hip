@@ -98,12 +98,27 @@ __device__ __forceinline__ void WriteZeroKeyDst(const FusedFinalKeyDesc &kd, uin
     switch (kd.dtype) {
     case TENZZA_DTYPE_F32: static_cast<float *>(kd.dst_data)[idx] = 0.0f; break;
     case TENZZA_DTYPE_F64: static_cast<double *>(kd.dst_data)[idx] = 0.0; break;
+    case TENZZA_DTYPE_I128: static_cast<TenzzaI128 *>(kd.dst_data)[idx] = TenzzaI128{0ULL, 0LL}; break;
     default: WriteU64IntDst(kd.dst_data, kd.dtype, idx, 0ULL); break;
     }
 }
 
 __device__ __forceinline__ void WriteDecodedKeyField(const FusedFinalKeyDesc &kd, uint64_t idx,
-                                                     uint64_t raw) {
+                                                     uint64_t raw, uint32_t rep_row) {
+    if (kd.requires_rep_gather != 0u && kd.src_rep_data != nullptr) {
+        if (kd.dtype == TENZZA_DTYPE_F32) {
+            const float v = static_cast<const float *>(kd.src_rep_data)[rep_row];
+            static_cast<float *>(kd.dst_data)[idx] =
+                tenzza::runtime::semantics::CanonicalizeNaNF32(v);
+            return;
+        }
+        if (kd.dtype == TENZZA_DTYPE_F64) {
+            const double v = static_cast<const double *>(kd.src_rep_data)[rep_row];
+            static_cast<double *>(kd.dst_data)[idx] =
+                tenzza::runtime::semantics::CanonicalizeNaNF64(v);
+            return;
+        }
+    }
     if (kd.is_dict_code != 0u) {
         static_cast<uint32_t *>(kd.dst_data)[idx] = static_cast<uint32_t>(raw);
     } else if (kd.has_bias != 0u) {
@@ -207,8 +222,8 @@ __device__ __forceinline__ uint8_t FinalizeAggValueDev(
 }
 
 __device__ __forceinline__ void CombineA0PartialDev(uint8_t agg_op, uint8_t input_dtype,
-                                                    uint8_t is_int_avg, FusedA0Partial &dst,
-                                                    const FusedA0Partial &src) {
+                                                    uint8_t is_int_avg, StageA0Partial &dst,
+                                                    const StageA0Partial &src) {
     if (agg_op == TENZZA_AGG_OP_COUNT_STAR || agg_op == TENZZA_AGG_OP_COUNT) {
         dst.u0 += src.u0;
         return;
@@ -256,15 +271,15 @@ __device__ __forceinline__ void CombineA0PartialDev(uint8_t agg_op, uint8_t inpu
 }
 
 __global__ void FusedA0FinalizeKernel(const FusedA0FinalPlan *__restrict__ d_fplan,
-                                      const FusedA0Partial *__restrict__ d_partials,
+                                      const StageA0Partial *__restrict__ d_partials,
                                       uint32_t num_blocks, uint32_t *__restrict__ d_any_null,
                                       uint32_t *__restrict__ d_overflow) {
-    __shared__ FusedA0Partial s_red[kFusedBlockThreads];
+    __shared__ StageA0Partial s_red[kFusedBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint32_t num_aggs = d_fplan->num_aggs;
     for (uint32_t a = 0u; a < num_aggs; ++a) {
         const FusedFinalAggDesc desc = d_fplan->aggs[a];
-        FusedA0Partial acc{0ULL, 0ULL, 0ULL, 0ULL};
+        StageA0Partial acc{0ULL, 0ULL, 0ULL, 0ULL};
         for (uint32_t b = tid; b < num_blocks; b += kFusedBlockThreads) {
             CombineA0PartialDev(desc.agg_op, desc.input_dtype, desc.is_int_avg, acc,
                                 d_partials[static_cast<size_t>(a) * num_blocks + b]);
@@ -279,7 +294,7 @@ __global__ void FusedA0FinalizeKernel(const FusedA0FinalPlan *__restrict__ d_fpl
             __syncthreads();
         }
         if (tid == 0u) {
-            const FusedA0Partial tot = s_red[0];
+            const StageA0Partial tot = s_red[0];
             const double fsum = tenzza::runtime::semantics::BitsToDouble(tot.u0);
             const uint8_t vf = FinalizeAggValueDev(desc, tot.u0, tot.u1, tot.u2, tot.u3, fsum,
                                                    0ULL, d_overflow);
@@ -290,9 +305,17 @@ __global__ void FusedA0FinalizeKernel(const FusedA0FinalPlan *__restrict__ d_fpl
     }
 }
 
+__device__ __forceinline__ bool IsModeBSlotOccupied(uint64_t sl, uint64_t ht_cap, uint8_t key_words,
+                                                    const uint64_t *d_ht_k0,
+                                                    const uint32_t *d_ht_rep) {
+    if (key_words == 2u) return d_ht_k0[sl] != kFusedEmptyKey64;
+    if (key_words == 3u) return d_ht_rep[sl] < 0xFFFFFFFEu;
+    return (sl < ht_cap) ? (d_ht_k0[sl] != kFusedEmptyKey64) : (d_ht_rep[sl] != kFusedEmptyRow);
+}
+
 __global__ void FusedBCountOccupiedKernel(const uint64_t *__restrict__ d_ht_k0,
                                           const uint32_t *__restrict__ d_ht_rep, uint64_t ht_cap,
-                                          uint32_t extra_slots, uint8_t key_is_128,
+                                          uint32_t extra_slots, uint8_t key_words,
                                           uint32_t *__restrict__ d_count) {
     __shared__ uint32_t s_cnt[kFusedBlockThreads];
     const uint32_t tid = threadIdx.x;
@@ -300,11 +323,7 @@ __global__ void FusedBCountOccupiedKernel(const uint64_t *__restrict__ d_ht_k0,
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     uint32_t local = 0u;
     for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; sl < total; sl += stride) {
-        const bool occ = (key_is_128 != 0u)
-                             ? (d_ht_k0[sl] != kFusedEmptyKey64)
-                             : ((sl < ht_cap) ? (d_ht_k0[sl] != kFusedEmptyKey64)
-                                              : (d_ht_rep[sl] != kFusedEmptyRow));
-        if (occ) ++local;
+        if (IsModeBSlotOccupied(sl, ht_cap, key_words, d_ht_k0, d_ht_rep)) ++local;
     }
     s_cnt[tid] = local;
     __syncthreads();
@@ -317,21 +336,30 @@ __global__ void FusedBCountOccupiedKernel(const uint64_t *__restrict__ d_ht_k0,
 
 __global__ void FusedBCompactSlotsKernel(const uint64_t *__restrict__ d_ht_k0,
                                          const uint32_t *__restrict__ d_ht_rep, uint64_t ht_cap,
-                                         uint32_t extra_slots, uint8_t key_is_128,
+                                         uint32_t extra_slots, uint8_t key_words,
                                          uint32_t *__restrict__ d_occ_slots,
                                          uint32_t *__restrict__ d_cursor) {
     const uint64_t total = ht_cap + static_cast<uint64_t>(extra_slots);
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; sl < total;
          sl += stride) {
-        const bool occ = (key_is_128 != 0u)
-                             ? (d_ht_k0[sl] != kFusedEmptyKey64)
-                             : ((sl < ht_cap) ? (d_ht_k0[sl] != kFusedEmptyKey64)
-                                              : (d_ht_rep[sl] != kFusedEmptyRow));
-        if (!occ) continue;
+        if (!IsModeBSlotOccupied(sl, ht_cap, key_words, d_ht_k0, d_ht_rep)) continue;
         const uint32_t dst = atomicAdd(d_cursor, 1u);
         d_occ_slots[dst] = static_cast<uint32_t>(sl);
     }
+}
+
+__device__ __forceinline__ uint64_t ExtractBitsFrom3Words(uint64_t w0, uint64_t w1, uint64_t w2,
+                                                          uint32_t bit_off, uint32_t val_bits) {
+    const uint64_t mask = (val_bits >= 64u) ? ~0ULL : ((1ULL << val_bits) - 1ULL);
+    const uint32_t wi = bit_off >> 6u;
+    const uint32_t bo = bit_off & 63u;
+    const uint64_t lo_w = (wi == 0u) ? w0 : ((wi == 1u) ? w1 : w2);
+    if (bo + val_bits <= 64u) {
+        return (lo_w >> bo) & mask;
+    }
+    const uint64_t hi_w = (wi == 0u) ? w1 : w2;
+    return ((lo_w >> bo) | (hi_w << (64u - bo))) & mask;
 }
 
 __global__ void FusedBFinalizeFromSlotsKernel(
@@ -346,7 +374,7 @@ __global__ void FusedBFinalizeFromSlotsKernel(
     const uint32_t num_keys = d_fplan->num_keys;
     const uint32_t num_aggs = d_fplan->num_aggs;
     const bool has_keys = (d_fplan->has_out_keys != 0u);
-    const bool is_128 = (d_fplan->key_is_128 != 0u);
+    const uint8_t key_words = d_fplan->key_words;
     const uint64_t bstride = static_cast<uint64_t>(gridDim.x) * kFusedBlockThreads;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kFusedBlockThreads;
@@ -354,33 +382,43 @@ __global__ void FusedBFinalizeFromSlotsKernel(
         const uint64_t i = block_row + tid;
         const bool active = (i < out_groups);
         const uint32_t sl = active ? d_occ_slots[i] : 0u;
+        const uint32_t rep_row = active
+                                     ? ((key_words == 2u)
+                                            ? static_cast<uint32_t>(d_ht_k0[sl] & 0xFFFFFFFFULL)
+                                            : d_ht_rep[sl])
+                                     : 0u;
 
         if (active && d_rep_out != nullptr) {
-            d_rep_out[i] = is_128 ? static_cast<uint32_t>(d_ht_k0[sl] & 0xFFFFFFFFULL) : d_ht_rep[sl];
+            d_rep_out[i] = rep_row;
         }
 
         if (has_keys) {
-            const uint64_t raw_k64 = (!is_128 && active)
+            const uint64_t raw_k64 = (key_words == 1u && active)
                                          ? ((static_cast<uint64_t>(sl) == ht_cap)
                                                 ? kFusedEmptyKey64
                                                 : ((static_cast<uint64_t>(sl) < ht_cap) ? d_ht_k0[sl] : 0ULL))
                                          : 0ULL;
-            const uint64_t ent128 = (is_128 && active) ? d_ht_k0[sl] : 0ULL;
+            const uint64_t ent128 = (key_words == 2u && active) ? d_ht_k0[sl] : 0ULL;
             const uint32_t nmask128 = static_cast<uint32_t>((ent128 >> 33u) & 0xFFULL);
-            const uint64_t w0_128 = (is_128 && active) ? d_ht_k1[sl] : 0ULL;
-            const uint64_t w1_128 = (is_128 && active) ? d_ht_k2[sl] : 0ULL;
+            const uint64_t w0 = (key_words >= 2u && active)
+                                    ? ((key_words == 2u) ? d_ht_k1[sl] : d_ht_k0[sl])
+                                    : 0ULL;
+            const uint64_t w1 = (key_words >= 2u && active)
+                                    ? ((key_words == 2u) ? d_ht_k2[sl] : d_ht_k1[sl])
+                                    : 0ULL;
+            const uint64_t w2 = (key_words == 3u && active) ? d_ht_k2[sl] : 0ULL;
 
             for (uint32_t k = 0u; k < num_keys; ++k) {
                 const FusedFinalKeyDesc kd = d_fplan->keys[k];
                 uint8_t vf = 0u;
                 if (active) {
-                    if (!is_128) {
+                    if (key_words == 1u) {
                         if (kd.single_direct != 0u) {
                             if (static_cast<uint64_t>(sl) == ht_cap + 1ULL) {
                                 WriteZeroKeyDst(kd, i);
                                 vf = 0u;
                             } else {
-                                WriteDecodedKeyField(kd, i, raw_k64);
+                                WriteDecodedKeyField(kd, i, raw_k64, rep_row);
                                 vf = 1u;
                             }
                         } else {
@@ -396,29 +434,39 @@ __global__ void FusedBFinalizeFromSlotsKernel(
                                                           ? ~0ULL
                                                           : ((1ULL << kd.val_bits) - 1ULL);
                                 const uint64_t raw = (raw_k64 >> kd.bit_offset) & mask;
-                                WriteDecodedKeyField(kd, i, raw);
+                                WriteDecodedKeyField(kd, i, raw, rep_row);
                                 vf = 1u;
                             }
                         }
-                    } else {
+                    } else if (key_words == 2u) {
                         if (((nmask128 >> k) & 1u) != 0u) {
                             WriteZeroKeyDst(kd, i);
                             vf = 0u;
+                        } else if (num_keys == 1u && kd.dtype == TENZZA_DTYPE_I128) {
+                            static_cast<TenzzaI128 *>(kd.dst_data)[i] =
+                                TenzzaI128{w0, static_cast<int64_t>(w1)};
+                            vf = 1u;
                         } else {
-                            const uint64_t mask = (kd.val_bits >= 64u)
-                                                      ? ~0ULL
-                                                      : ((1ULL << kd.val_bits) - 1ULL);
-                            uint64_t raw = 0ULL;
-                            if (static_cast<uint32_t>(kd.bit_offset) + kd.val_bits <= 64u) {
-                                raw = (w0_128 >> kd.bit_offset) & mask;
-                            } else if (kd.bit_offset >= 64u) {
-                                raw = (w1_128 >> (kd.bit_offset - 64u)) & mask;
-                            } else {
-                                raw = ((w0_128 >> kd.bit_offset) |
-                                       (w1_128 << (64u - kd.bit_offset))) &
-                                      mask;
-                            }
-                            WriteDecodedKeyField(kd, i, raw);
+                            const uint64_t raw =
+                                ExtractBitsFrom3Words(w0, w1, 0ULL, kd.bit_offset, kd.val_bits);
+                            WriteDecodedKeyField(kd, i, raw, rep_row);
+                            vf = 1u;
+                        }
+                    } else {
+                        const uint64_t nw = (kd.null_bit_pos < 64u)
+                                                ? w0
+                                                : ((kd.null_bit_pos < 128u) ? w1 : w2);
+                        const bool valid =
+                            (kd.has_null_bit != 0u)
+                                ? (((nw >> (kd.null_bit_pos & 63u)) & 1ULL) != 0ULL)
+                                : true;
+                        if (!valid) {
+                            WriteZeroKeyDst(kd, i);
+                            vf = 0u;
+                        } else {
+                            const uint64_t raw =
+                                ExtractBitsFrom3Words(w0, w1, w2, kd.bit_offset, kd.val_bits);
+                            WriteDecodedKeyField(kd, i, raw, rep_row);
                             vf = 1u;
                         }
                     }
@@ -429,7 +477,7 @@ __global__ void FusedBFinalizeFromSlotsKernel(
 
         for (uint32_t a = 0u; a < num_aggs; ++a) {
             const FusedFinalAggDesc ad = d_fplan->aggs[a];
-            const FusedAggSoaSlotPtrs &sp = d_fplan->soa.ptrs[a];
+            const StageAggSoaSlotPtrs &sp = d_fplan->soa.ptrs[a];
             uint8_t vf = 0u;
             if (active) {
                 uint64_t u0 = 0ULL, u1 = 0ULL, u2 = 0ULL, cnt = 0ULL;
@@ -567,6 +615,10 @@ __device__ __forceinline__ uint64_t SampleReadFlatVal(const FusedSampleKeyArg &k
     case TENZZA_DTYPE_F32:  return static_cast<uint64_t>(tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(ka.flat.data)[row]));
     case TENZZA_DTYPE_F64:  return tenzza::runtime::prim::DoubleToCanonicalOrderKey(static_cast<const double *>(ka.flat.data)[row]);
     case TENZZA_DTYPE_BOOL: return (static_cast<const uint8_t *>(ka.flat.data)[row] != 0u) ? 1ULL : 0ULL;
+    case TENZZA_DTYPE_I128: {
+        const TenzzaI128 w = static_cast<const TenzzaI128 *>(ka.flat.data)[row];
+        return SampleSplitMix64(w.lo) ^ SampleSplitMix64(static_cast<uint64_t>(w.hi));
+    }
     default: return 0ULL;
     }
 }
@@ -574,7 +626,7 @@ __device__ __forceinline__ uint64_t SampleReadFlatVal(const FusedSampleKeyArg &k
 __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, uint64_t row,
                                                  uint32_t &cached_seg_io,
                                                  uint64_t &val_out, bool &ok_out) {
-    if (ka.storage_kind == FusedColStorageKind::DictCodeU32) {
+    if (ka.storage_kind == FusedSampleColKind::DictCodeU32) {
         const uint32_t code = static_cast<const uint32_t *>(ka.flat.data)[row];
         ok_out = (code != kFusedEmptyRow);
         if (ok_out && ka.has_nulls != 0u && ka.flat.valid != nullptr) {
@@ -584,7 +636,7 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
         val_out = ok_out ? static_cast<uint64_t>(code) : 0ULL;
         return true;
     }
-    if (ka.storage_kind == FusedColStorageKind::CompressedFixed) {
+    if (ka.storage_kind == FusedSampleColKind::CompressedFixed) {
         const auto *segs = reinterpret_cast<const StoreSegDesc *>(ka.comp.d_segs);
         if (ka.comp.num_segs == 0u || segs == nullptr) return false;
         uint32_t seg_idx = cached_seg_io;
@@ -686,6 +738,42 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
             } else {
                 return false;
             }
+        } else if (seg.encoding == 5) { // BYTE_SPLIT segment
+            const uint8_t *sb = ka.comp.d_payload + seg.payload_off;
+            const uint64_t base_val =
+                static_cast<uint64_t>(tenzza::expr::CompReadU32(sb)) |
+                (static_cast<uint64_t>(tenzza::expr::CompReadU32(sb + 4u)) << 32u);
+            const uint32_t n_rows = tenzza::expr::CompReadU32(sb + 8u);
+            const uint32_t eb = tenzza::expr::CompReadU32(sb + 12u);
+            const uint32_t ab = tenzza::expr::CompReadU32(sb + 16u);
+            const uint32_t bs_flags = tenzza::expr::CompReadU32(sb + 20u);
+            const uint64_t sf =
+                ((bs_flags & 2u) != 0u)
+                    ? (static_cast<uint64_t>(tenzza::expr::CompReadU32(sb + 24u)) |
+                       (static_cast<uint64_t>(tenzza::expr::CompReadU32(sb + 28u)) << 32u))
+                    : 1ULL;
+            const uint64_t scale = (sf > 1ULL) ? sf : 1ULL;
+            if (ab == 0u || ab > 8u || eb == 0u || eb > 8u || lr >= n_rows) return false;
+            const uint8_t *planes = sb + 32u;
+            if ((bs_flags & 1u) == 0u) {
+                uint64_t delta = 0ULL;
+                for (uint32_t b = 0u; b < ab; ++b) {
+                    delta |= static_cast<uint64_t>(planes[static_cast<uint64_t>(b) * n_rows + lr])
+                             << (b * 8u);
+                }
+                raw = tenzza::expr::CompExtendRaw(base_val + delta * scale, w, sgn);
+            } else {
+                uint64_t acc = 0ULL;
+                for (uint32_t k = 1u; k <= lr; ++k) {
+                    uint64_t zz = 0ULL;
+                    for (uint32_t b = 0u; b < ab; ++b) {
+                        zz |= static_cast<uint64_t>(planes[static_cast<uint64_t>(b) * n_rows + k])
+                              << (b * 8u);
+                    }
+                    acc += (zz >> 1u) ^ (0ULL - (zz & 1ULL));
+                }
+                raw = tenzza::expr::CompExtendRaw(base_val + acc * scale, w, sgn);
+            }
         } else {
             return false;
         }
@@ -695,7 +783,7 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
 
     ok_out = true;
     if (ka.has_nulls != 0u && ka.flat.valid != nullptr) {
-        if (ka.storage_kind == FusedColStorageKind::FlatByteValid) {
+        if (ka.storage_kind == FusedSampleColKind::FlatByteValid) {
             ok_out = (static_cast<const uint8_t *>(ka.flat.valid)[row] != 0u);
         } else {
             const uint64_t wv = static_cast<const uint64_t *>(ka.flat.valid)[row >> 6u];
@@ -855,7 +943,7 @@ __global__ void FusedSampleKeysNdvReduceKernel(const uint32_t *__restrict__ d_ht
 
 void LaunchFusedA0Finalize(hipStream_t stream,
                            const FusedA0FinalPlan *d_fplan,
-                           const FusedA0Partial *d_partials,
+                           const StageA0Partial *d_partials,
                            uint32_t num_blocks,
                            uint32_t *d_any_null,
                            uint32_t *d_overflow) {
@@ -866,19 +954,19 @@ void LaunchFusedA0Finalize(hipStream_t stream,
 void LaunchFusedBCountOccupied(hipStream_t stream, uint32_t grid,
                                const uint64_t *d_ht_k0,
                                const uint32_t *d_ht_rep,
-                               uint64_t ht_cap, uint32_t extra_slots, uint8_t key_is_128,
+                               uint64_t ht_cap, uint32_t extra_slots, uint8_t key_words,
                                uint32_t *d_count) {
     FusedBCountOccupiedKernel<<<grid, kFusedBlockThreads, 0, stream>>>(
-        d_ht_k0, d_ht_rep, ht_cap, extra_slots, key_is_128, d_count);
+        d_ht_k0, d_ht_rep, ht_cap, extra_slots, key_words, d_count);
 }
 
 void LaunchFusedBCompactSlots(hipStream_t stream, uint32_t grid,
                               const uint64_t *d_ht_k0,
                               const uint32_t *d_ht_rep,
-                              uint64_t ht_cap, uint32_t extra_slots, uint8_t key_is_128,
+                              uint64_t ht_cap, uint32_t extra_slots, uint8_t key_words,
                               uint32_t *d_occ_slots, uint32_t *d_cursor) {
     FusedBCompactSlotsKernel<<<grid, kFusedBlockThreads, 0, stream>>>(
-        d_ht_k0, d_ht_rep, ht_cap, extra_slots, key_is_128, d_occ_slots, d_cursor);
+        d_ht_k0, d_ht_rep, ht_cap, extra_slots, key_words, d_occ_slots, d_cursor);
 }
 
 void LaunchFusedBFinalizeFromSlots(hipStream_t stream, uint32_t grid,
