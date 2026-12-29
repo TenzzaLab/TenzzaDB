@@ -8,9 +8,11 @@ namespace tenzza {
 namespace tzdb_detail {
 
 void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<uint8_t> &out_bytes,
-                                TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg) {
+                                TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg,
+                                TzdbRgSubPageEntry *out_subpage, bool emit_subpage_index) {
     std::memset(&out_desc, 0, sizeof(out_desc));
     if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
+    if (out_subpage) std::memset(out_subpage, 0, sizeof(*out_subpage));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
@@ -60,6 +62,9 @@ void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<ui
         out_desc.uncompressed_bytes = 0u;
         out_desc.compressed_bytes = 0u;
         out_bytes.clear();
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(in.row_count, 0u, TZDB_INNER_VARCHAR_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -91,6 +96,14 @@ void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<ui
     out_desc.extra_u32_1 = in.bytes_len;
     out_desc.uncompressed_bytes = total;
     out_desc.compressed_bytes = total;
+    if (out_subpage) {
+        if (emit_subpage_index) {
+            BuildTzdbSubPageEntryForUncompressedInner(
+                out_desc, out_bytes.empty() ? nullptr : out_bytes.data(), total, *out_subpage);
+        } else {
+            InitWholeRgSubPageEntry(in.row_count, total, TZDB_INNER_VARCHAR_RAW, *out_subpage);
+        }
+    }
 }
 
 namespace {
@@ -313,9 +326,11 @@ void SortUniqueStrRefsRadix(std::vector<UniqueStrRef> &uniques,
 
 void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_codec_pref,
                             std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                            TzdbRgAggStats *out_agg) {
+                            TzdbRgAggStats *out_agg, TzdbRgSubPageEntry *out_subpage,
+                            bool emit_subpage_index) {
     std::memset(&out_desc, 0, sizeof(out_desc));
     if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
+    if (out_subpage) std::memset(out_subpage, 0, sizeof(*out_subpage));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
@@ -327,6 +342,9 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         out_desc.zone_map.reserved[0] |= TZDB_ZM_FLAG_ALL_ASCII;
         out_bytes.clear();
         if (out_agg) out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(0u, 0u, TZDB_INNER_VARCHAR_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -608,6 +626,9 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         out_desc.uncompressed_bytes = 0u;
         out_desc.compressed_bytes = 0u;
         out_bytes.clear();
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(n, 0u, TZDB_INNER_VARCHAR_CONSTANT, *out_subpage);
+        }
         return;
     }
 
@@ -645,6 +666,10 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
                                    out_desc.outer_codec);
         out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+        if (out_subpage) {
+            InitWholeRgSubPageEntry(n, out_desc.compressed_bytes, TZDB_INNER_VARCHAR_CONSTANT,
+                                    *out_subpage);
+        }
         return;
     }
 
@@ -682,8 +707,9 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         out_desc.extra_u32_0 = n + 1u;
         out_desc.extra_u32_1 = in.bytes_len;
         out_desc.uncompressed_bytes = total;
-        CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
-                                   out_desc.outer_codec);
+        CompressOuterSubstreamsWithSubPagesCpu(inner.data(), total, sub_ends, outer_codec_pref,
+                                               out_desc, emit_subpage_index, out_bytes,
+                                               out_desc.outer_codec, out_subpage);
         out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
         return;
     }
@@ -891,8 +917,9 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
     out_desc.extra_u32_1 = dict_bytes_u32;
     out_desc.zone_map.distinct_count = num_u;
     out_desc.uncompressed_bytes = total;
-    CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
-                               out_desc.outer_codec);
+    CompressOuterSubstreamsWithSubPagesCpu(inner.data(), total, sub_ends, outer_codec_pref,
+                                           out_desc, emit_subpage_index, out_bytes,
+                                           out_desc.outer_codec, out_subpage);
     out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
 }
 
@@ -1030,7 +1057,7 @@ bool EncodeFixedRefDeltaWithTarget(const std::vector<FlattenedColumn> &cols,
                                    const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                    uint32_t ref_idx, uint32_t rg_rows, uint32_t outer_codec_pref,
                                    std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                                   TzdbRgAggStats *out_agg) {
+                                   TzdbRgAggStats *out_agg, TzdbRgSubPageEntry *out_subpage) {
     const TzdbColSchema &sc = schemas[c];
     const uint32_t eb = sc.type_width;
     const FlattenedColumn &fc = cols[c];
@@ -1279,6 +1306,10 @@ bool EncodeFixedRefDeltaWithTarget(const std::vector<FlattenedColumn> &cols,
     CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
                                out_desc.outer_codec);
     out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+    if (out_subpage) {
+        InitWholeRgSubPageEntry(rg_rows, out_desc.compressed_bytes, TZDB_INNER_FIXED_REF_DELTA,
+                                *out_subpage);
+    }
     return true;
 }
 
@@ -1286,11 +1317,13 @@ bool TryEncodeFixedRefDeltaFastCpu(const std::vector<FlattenedColumn> &cols,
                                    const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                    uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col,
                                    uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
-                                   TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg) {
+                                   TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg,
+                                   TzdbRgSubPageEntry *out_subpage) {
     const int best_ref = SelectFixedRefDeltaTarget(cols, schemas, c, rg_rows, is_ref_col);
     if (best_ref < 0) return false;
     return EncodeFixedRefDeltaWithTarget(cols, schemas, c, static_cast<uint32_t>(best_ref),
-                                         rg_rows, outer_codec_pref, out_bytes, out_desc, out_agg);
+                                         rg_rows, outer_codec_pref, out_bytes, out_desc, out_agg,
+                                         out_subpage);
 }
 
 // General depth-1 cross-column VARCHAR equality/empty-mask selector & encoder.
@@ -1368,7 +1401,7 @@ int SelectVarcharRefMaskTarget(const std::vector<FlattenedColumn> &cols,
 bool EncodeVarcharRefMaskWithTarget(const std::vector<FlattenedColumn> &cols, uint32_t c,
                                     uint32_t ref_idx, uint32_t rg_rows, uint32_t outer_codec_pref,
                                     std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
-                                    TzdbRgAggStats *out_agg) {
+                                    TzdbRgAggStats *out_agg, TzdbRgSubPageEntry *out_subpage) {
     const FlattenedColumn &fc = cols[c];
     const bool c_has_null = fc.has_null;
     const uint64_t *c_vbits = c_has_null ? fc.valid_bits.data() : nullptr;
@@ -1528,6 +1561,10 @@ bool EncodeVarcharRefMaskWithTarget(const std::vector<FlattenedColumn> &cols, ui
     CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
                                out_desc.outer_codec);
     out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+    if (out_subpage) {
+        InitWholeRgSubPageEntry(rg_rows, out_desc.compressed_bytes, TZDB_INNER_VARCHAR_REF_MASK,
+                                *out_subpage);
+    }
     return true;
 }
 
@@ -1535,11 +1572,13 @@ bool TryEncodeVarcharRefMaskFastCpu(const std::vector<FlattenedColumn> &cols,
                                     const std::vector<TzdbColSchema> &schemas, uint32_t c,
                                     uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col,
                                     uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
-                                    TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg) {
+                                    TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg,
+                                    TzdbRgSubPageEntry *out_subpage) {
     const int best_ref = SelectVarcharRefMaskTarget(cols, schemas, c, rg_rows, is_ref_col);
     if (best_ref < 0) return false;
     return EncodeVarcharRefMaskWithTarget(cols, c, static_cast<uint32_t>(best_ref), rg_rows,
-                                          outer_codec_pref, out_bytes, out_desc, out_agg);
+                                          outer_codec_pref, out_bytes, out_desc, out_agg,
+                                          out_subpage);
 }
 
 } // namespace tzdb_detail

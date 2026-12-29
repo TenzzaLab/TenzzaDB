@@ -142,11 +142,13 @@ struct TzdbParallelWriter::Impl {
     std::map<uint64_t, CompletedRgCommit> reorder_rgs;
     bool emit_agg_stats;
     bool emit_skip_index;
+    bool emit_subpage_index;
     ActiveStripeBuffer active_stripe;
     std::vector<TzdbStripeDesc> all_stripes;
     std::vector<TzdbChunkDesc> all_chunks;
     std::vector<TzdbRgAggStats> all_agg_stats;
     std::vector<TzdbRgSkipIndexData> all_skip_idx;
+    std::vector<TzdbRgSubPageEntry> all_subpages;
     std::chrono::steady_clock::time_point t0;
 
     // Bounded async RG encode queue + recycled TzdbLocalRgBuffer::Impl free-list: decouples
@@ -209,6 +211,7 @@ struct TzdbParallelWriter::Impl {
           next_commit_rg_seq(0ULL),
           emit_agg_stats(false),
           emit_skip_index(false),
+          emit_subpage_index(false),
           enc_queued_bytes(0u),
           max_encode_workers(4u),
           max_queued_rgs(8u),
@@ -264,6 +267,7 @@ struct TzdbParallelWriter::Impl {
         // 1. O(1) zero-GPU fast-path for all-NULL and all-valid constant columns.
         const bool emit_agg = emit_agg_stats;
         const bool emit_skip = emit_skip_index;
+        const bool emit_sp = emit_subpage_index;
         std::vector<uint32_t> gpu_fixed_cols;
         gpu_fixed_cols.reserve(fixed_col_indices.size());
         for (size_t k = 0; k < fixed_col_indices.size(); ++k) {
@@ -271,7 +275,8 @@ struct TzdbParallelWriter::Impl {
             const FlattenedColumn &fc = cols[c];
             if (fc.all_null || (fc.all_constant && !fc.has_null)) {
                 EmitConstantFixedChunk(fc, col_schemas[c], 0ULL, rg_rows, rg_encoded[c].bytes,
-                                       rg_encoded[c].desc, emit_agg ? &rg_encoded[c].agg : nullptr);
+                                       rg_encoded[c].desc, emit_agg ? &rg_encoded[c].agg : nullptr,
+                                       emit_sp ? &rg_encoded[c].subpage : nullptr);
             } else {
                 gpu_fixed_cols.push_back(c);
             }
@@ -284,7 +289,8 @@ struct TzdbParallelWriter::Impl {
             const FlattenedColumn &fc = cols[c];
             if (fc.all_null || (fc.all_constant && !fc.has_null)) {
                 EmitConstantVarcharChunk(fc, 0ULL, rg_rows, rg_encoded[c].bytes, rg_encoded[c].desc,
-                                         emit_agg ? &rg_encoded[c].agg : nullptr);
+                                         emit_agg ? &rg_encoded[c].agg : nullptr,
+                                         emit_sp ? &rg_encoded[c].subpage : nullptr);
                 if (emit_skip) {
                     BuildVarcharConstantRgSkipIndex(fc.all_null, fc.const_str_val,
                                                     rg_encoded[c].skip_idx);
@@ -358,6 +364,10 @@ struct TzdbParallelWriter::Impl {
                             item.bytes.assign(fixed_dst.data() + off,
                                               fixed_dst.data() + off + cbytes);
                         }
+                        if (emit_sp) {
+                            BuildOrReframeGpuEncodedChunkSubPage(outer_codec_pref, true, item.bytes,
+                                                                 item.desc, item.subpage);
+                        }
                     }
                     return;
                 }
@@ -372,7 +382,9 @@ struct TzdbParallelWriter::Impl {
 
             for (uint32_t k = 0u; k < nf; ++k) {
                 const uint32_t c = gpu_fixed_cols[k];
-                EncodeFixedRgCpuFallback(inputs[k], rg_encoded[c].bytes, rg_encoded[c].desc);
+                EncodeFixedRgCpuFallback(inputs[k], rg_encoded[c].bytes, rg_encoded[c].desc,
+                                         nullptr, emit_sp ? &rg_encoded[c].subpage : nullptr,
+                                         emit_sp);
             }
         };
 
@@ -413,6 +425,12 @@ struct TzdbParallelWriter::Impl {
                     } else {
                         rg_encoded[c].bytes.clear();
                     }
+                    if (emit_sp) {
+                        BuildOrReframeGpuEncodedChunkSubPage(outer_codec_pref, true,
+                                                             rg_encoded[c].bytes,
+                                                             rg_encoded[c].desc,
+                                                             rg_encoded[c].subpage);
+                    }
                     return;
                 }
                 if (rc == TENZZA_CODEC_ERR_DEVICE) {
@@ -424,7 +442,8 @@ struct TzdbParallelWriter::Impl {
                 }
             }
 
-            EncodeVarcharRgCpuFallback(in, rg_encoded[c].bytes, rg_encoded[c].desc);
+            EncodeVarcharRgCpuFallback(in, rg_encoded[c].bytes, rg_encoded[c].desc, nullptr,
+                                       emit_sp ? &rg_encoded[c].subpage : nullptr, emit_sp);
         };
 
         // 2. Multi-core general CPU encoder (Zstd/LZ4 + ByteSplit/DictBS/VarcharSubstream)
@@ -442,11 +461,12 @@ struct TzdbParallelWriter::Impl {
 
             auto encode_one_fixed = [&](uint32_t c, int preselected_ref) {
                 TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
+                TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
                 if (preselected_ref >= 0 &&
                     EncodeFixedRefDeltaWithTarget(cols, col_schemas, c,
                                                   static_cast<uint32_t>(preselected_ref), rg_rows,
                                                   outer_codec_pref, rg_encoded[c].bytes,
-                                                  rg_encoded[c].desc, agg_ptr)) {
+                                                  rg_encoded[c].desc, agg_ptr, sp_ptr)) {
                     return;
                 }
                 const TzdbColSchema &sc = col_schemas[c];
@@ -463,15 +483,16 @@ struct TzdbParallelWriter::Impl {
                 in.is_floating = IsTzdbFixedFloating(sc.logical_type) ? 1u : 0u;
                 in.has_null = fc.has_null ? 1u : 0u;
                 EncodeFixedRgFastCpu(in, outer_codec_pref, rg_encoded[c].bytes, rg_encoded[c].desc,
-                                     agg_ptr);
+                                     agg_ptr, sp_ptr, emit_sp);
             };
 
             auto encode_one_varchar = [&](uint32_t c, int preselected_ref) {
                 TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
+                TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
                 if (preselected_ref >= 0 &&
                     EncodeVarcharRefMaskWithTarget(cols, c, static_cast<uint32_t>(preselected_ref),
                                                    rg_rows, outer_codec_pref, rg_encoded[c].bytes,
-                                                   rg_encoded[c].desc, agg_ptr)) {
+                                                   rg_encoded[c].desc, agg_ptr, sp_ptr)) {
                     return;
                 }
                 const FlattenedColumn &fc = cols[c];
@@ -485,7 +506,7 @@ struct TzdbParallelWriter::Impl {
                 in.bytes_len = static_cast<uint32_t>(fc.str_bytes.size());
                 in.has_null = fc.has_null ? 1u : 0u;
                 EncodeVarcharRgFastCpu(in, outer_codec_pref, rg_encoded[c].bytes,
-                                       rg_encoded[c].desc, agg_ptr);
+                                       rg_encoded[c].desc, agg_ptr, sp_ptr, emit_sp);
             };
 
             std::vector<uint8_t> is_ref_col(num_cols, 0u);
@@ -496,9 +517,10 @@ struct TzdbParallelWriter::Impl {
                 for (size_t k = 0u; k < gpu_fixed_cols.size(); ++k) {
                     const uint32_t c = gpu_fixed_cols[k];
                     TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
+                    TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
                     if (TryEncodeFixedRefDeltaFastCpu(cols, col_schemas, c, rg_rows, is_ref_col,
                                                       outer_codec_pref, rg_encoded[c].bytes,
-                                                      rg_encoded[c].desc, agg_ptr)) {
+                                                      rg_encoded[c].desc, agg_ptr, sp_ptr)) {
                         is_ref_col[c] = 1u;
                         continue;
                     }
@@ -507,9 +529,10 @@ struct TzdbParallelWriter::Impl {
                 for (size_t vi = 0u; vi < sorted_vcols.size(); ++vi) {
                     const uint32_t c = sorted_vcols[vi];
                     TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
+                    TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
                     if (TryEncodeVarcharRefMaskFastCpu(cols, col_schemas, c, rg_rows, is_ref_col,
                                                        outer_codec_pref, rg_encoded[c].bytes,
-                                                       rg_encoded[c].desc, agg_ptr)) {
+                                                       rg_encoded[c].desc, agg_ptr, sp_ptr)) {
                         is_ref_col[c] = 1u;
                         continue;
                     }
@@ -826,7 +849,8 @@ struct TzdbParallelWriter::Impl {
                     std::string lerr;
                     const bool ok = FlushStripeToFile(fd, work, file_cursor, all_stripes,
                                                       all_chunks, all_agg_stats, emit_agg_stats,
-                                                      lerr, &all_skip_idx, emit_skip_index);
+                                                      lerr, &all_skip_idx, emit_skip_index,
+                                                      &all_subpages, emit_subpage_index);
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(flush_mu);
                         if (!flush_failed) {
@@ -962,10 +986,12 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
         impl_->col_schemas = existing->col_schemas();
         impl_->emit_agg_stats = existing->has_agg_stats();
         impl_->emit_skip_index = existing->has_skip_index();
+        impl_->emit_subpage_index = existing->has_subpage_index();
     } else {
         impl_->col_schemas = input_schemas;
         impl_->emit_agg_stats = opts.emit_agg_stats;
         impl_->emit_skip_index = opts.emit_skip_index;
+        impl_->emit_subpage_index = opts.emit_subpage_index;
     }
 
     static std::atomic<uint64_t> s_tmp_seq(0ULL);
@@ -1151,7 +1177,8 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
         if (!FlushStripeToFile(impl_->fd, impl_->active_stripe, impl_->file_cursor,
                                impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
                                impl_->emit_agg_stats, err, &impl_->all_skip_idx,
-                               impl_->emit_skip_index)) {
+                               impl_->emit_skip_index, &impl_->all_subpages,
+                               impl_->emit_subpage_index)) {
             return false;
         }
         ++impl_->next_stripe_idx;
@@ -1174,7 +1201,8 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
                                  impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
                                  final_total_rows, impl_->outer_codec_pref, footer_offset,
                                  footer_codec, footer_comp_bytes, footer_uncomp_bytes, err,
-                                 impl_->emit_skip_index ? &impl_->all_skip_idx : nullptr)) {
+                                 impl_->emit_skip_index ? &impl_->all_skip_idx : nullptr,
+                                 impl_->emit_subpage_index ? &impl_->all_subpages : nullptr)) {
         return false;
     }
 

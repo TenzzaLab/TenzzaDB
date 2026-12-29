@@ -6,6 +6,7 @@
 #pragma once
 
 #include "storage/compressed_storage_source.hpp"
+#include "tenzza_primitives_api.h"
 #include "tenzza_storage_api.h"
 #include "tenzza_tzdb_format.h"
 
@@ -138,6 +139,10 @@ bool TzdbDefaultEmitAggStats();
 // via environment (`TENZZA_TZDB_EMIT_SKIP_INDEX=1`); always false by default.
 bool TzdbDefaultEmitSkipIndex();
 
+// Returns true when `.tzdb` vNext per-RG Sub-Page index metadata should be emitted.
+// Defaults to true unless explicitly disabled via `TENZZA_TZDB_EMIT_SUBPAGE_INDEX=0`.
+bool TzdbDefaultEmitSubPageIndex();
+
 struct TzdbColSkipIndexLoaded;
 
 // ============================================================================
@@ -193,6 +198,29 @@ public:
     // under col_load_mus_ with zero Open()-time I/O overhead; 100% backward compatible).
     bool has_skip_index() const { return has_skip_index_; }
     bool HasSkipIndexForCol(uint32_t col_idx) const;
+
+    // Optional `.tzdb` vNext per-RG Sub-Page directory (lazy-loaded per column under
+    // col_load_mus_ with zero Open()-time I/O overhead). ResolveSubPageEntry works on both
+    // vNext (has_subpage_index()==true) and legacy v1/v2 files.
+    bool has_subpage_index() const { return has_subpage_index_; }
+    const TzdbRgSubPageEntry &subpage_entry(uint32_t col_idx, uint32_t rg_idx) const {
+        if (!has_subpage_index_ || col_idx >= sb_.num_cols ||
+            col_subpages_loaded_[col_idx].load(std::memory_order_acquire) == 0u) {
+            EnsureColumnSubPagesLoadedOrThrow(col_idx);
+        }
+        return col_subpages_[col_idx][rg_idx];
+    }
+    bool ResolveSubPageEntry(uint32_t col_idx, uint32_t rg_idx, TzdbRgSubPageEntry &out_entry,
+                             std::string &err) const;
+    int fd(bool prefer_direct = true) const {
+        return (prefer_direct && fd_direct_ >= 0 &&
+                !direct_disabled_.load(std::memory_order_relaxed))
+                   ? fd_direct_
+                   : fd_buffered_;
+    }
+    bool ResolveGpuSchedColChunkMetas(const std::vector<uint32_t> &col_indices,
+                                      std::vector<TenzzaGpuSchedColChunkMeta> &out_metas,
+                                      std::string &err, bool prefer_direct_fd = true) const;
     bool MayContainBloomFixed(uint32_t col_idx, uint32_t rg_idx, const void *val_bytes,
                               size_t len) const;
     bool MayContainBloomStr(uint32_t col_idx, uint32_t rg_idx, const uint8_t *ptr,
@@ -387,6 +415,8 @@ private:
     bool EnsureColumnAggStatsLoaded(uint32_t col_idx, std::string &err) const;
     void EnsureColumnAggStatsLoadedOrThrow(uint32_t col_idx) const;
     bool EnsureColumnSkipIndexLoaded(uint32_t col_idx, std::string &err) const;
+    bool EnsureColumnSubPagesLoaded(uint32_t col_idx, std::string &err) const;
+    void EnsureColumnSubPagesLoadedOrThrow(uint32_t col_idx) const;
     bool MaterializeRefColumnWave(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
                                   std::vector<std::vector<uint8_t>> &out_mat_chunks,
                                   std::string &err) const;
@@ -413,6 +443,7 @@ private:
     uint32_t total_rgs_;
     bool has_agg_stats_;
     bool has_skip_index_;
+    bool has_subpage_index_;
     bool is_col_indexed_;
     std::vector<TzdbColSchema> col_schemas_;
     std::vector<LogicalType> duckdb_types_;
@@ -420,6 +451,7 @@ private:
     std::vector<TzdbStripeDesc> stripes_;
     std::vector<TzdbColFooterEntry> col_footer_entries_;
     std::vector<TzdbColSkipIndexEntry> col_skip_entries_;
+    std::vector<TzdbSubPageColDirEntry> col_subpage_dirs_;
 
     // Per-column lazy metadata storage. Outer vectors are sized once in Open() and never
     // reallocated; each inner vector is populated once under its striped mutex and published via
@@ -430,9 +462,11 @@ private:
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_chunks_loaded_;
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_agg_loaded_;
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_skip_loaded_;
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> col_subpages_loaded_;
     mutable std::vector<std::vector<TzdbChunkDesc>> col_chunks_;
     mutable std::vector<std::vector<TzdbRgAggStats>> col_agg_stats_;
     mutable std::vector<std::shared_ptr<TzdbColSkipIndexLoaded>> col_skip_data_;
+    mutable std::vector<std::vector<TzdbRgSubPageEntry>> col_subpages_;
 
     std::vector<uint8_t> col_has_ref_chunks_;
     std::vector<uint64_t> col_compressed_bytes_;
@@ -562,13 +596,15 @@ struct TzdbParallelWriteOptions {
     bool append;
     bool emit_agg_stats;
     bool emit_skip_index;
+    bool emit_subpage_index;
 
     TzdbParallelWriteOptions()
         : outer_codec_pref(TENZZA_TZDB_OUTER_PREF_AUTO),
           rg_target_rows(122880u),
           append(false),
           emit_agg_stats(false),
-          emit_skip_index(false) {}
+          emit_skip_index(false),
+          emit_subpage_index(TzdbDefaultEmitSubPageIndex()) {}
 };
 
 // Per-worker-thread incremental RG accumulator (zero DataChunk cloning; O(1) constant / all-NULL
