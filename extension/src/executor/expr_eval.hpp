@@ -70,6 +70,7 @@ struct ExecRuntimeState {
     std::vector<const DeviceTable *> delim_stack;
     GpuFusionBoundaryKind active_fusion_boundary;
     std::vector<ActiveSipBloomBinding> active_sip_blooms;
+    bool in_dict_peel_eval;
 
     ExecRuntimeState(ExecutionContext &ctx, int32_t dev_id, const std::string &forced,
                         ExecutionStats &st, TenzzaClientContextState *hs)
@@ -91,7 +92,8 @@ struct ExecRuntimeState {
           cte_registry(nullptr),
           aqe_driver(nullptr),
           active_stream_slot(0u),
-          active_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE) {}
+          active_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE),
+          in_dict_peel_eval(false) {}
 
     ExecutionTier EffectiveExecutionTier() const {
         if (active_node_plan != nullptr &&
@@ -119,6 +121,16 @@ public:
 private:
     ExecRuntimeState &state_;
     const PhysicalNodePlan *prev_;
+};
+
+class ScopedDictPeelEvalGuard {
+public:
+    explicit ScopedDictPeelEvalGuard(ExecRuntimeState &st) : st_(st), prev_(st.in_dict_peel_eval) { st_.in_dict_peel_eval = true; }
+    ~ScopedDictPeelEvalGuard() noexcept { st_.in_dict_peel_eval = prev_; }
+    ScopedDictPeelEvalGuard(const ScopedDictPeelEvalGuard &) = delete;
+    ScopedDictPeelEvalGuard &operator=(const ScopedDictPeelEvalGuard &) = delete;
+private:
+    ExecRuntimeState &st_; bool prev_;
 };
 
 // RAII guard suppressing live SIP Bloom pushdown while executing shared/cached producer

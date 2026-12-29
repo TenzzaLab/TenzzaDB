@@ -3,5 +3,6 @@
 
 set(TENZZA_ENGINE_LOADER_SOURCES
   src/abi/engine_loader.cpp
+  src/abi/local_dict_weights_bridge.cpp
 )
 list(APPEND EXTENSION_SOURCES ${TENZZA_ENGINE_LOADER_SOURCES})

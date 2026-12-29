@@ -5,4 +5,5 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/planner/fd_strip_and_rewriters.cpp)
+  src/planner/fd_strip_and_rewriters.cpp
+  src/planner/dict_peel_and_weighted_plan.cpp)

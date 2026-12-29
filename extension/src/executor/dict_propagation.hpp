@@ -17,6 +17,10 @@
 namespace duckdb {
 namespace tenzza {
 
+// Layer 1A generic single-column dictionary peeling (evaluate once over M entries + map/gather).
+bool EvalDictPeeledExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                             const Expression &expr, ExprLoweringSite site, DeviceColumn &out_col);
+
 // Returns true iff `dict_col` is a low-cardinality VARCHAR_DICT_TRANSIENT eligible for
 // O(M) dictionary-entry LUT evaluation + O(N) u32 code gather (M <= 65536 && N > 4 * M).
 bool IsEligibleForTransientDictUnaryLut(const ExecRuntimeState &state,

@@ -71,6 +71,8 @@ struct EngineSingletonState {
     TenzzaTzdbCodecAPI tzdb_api;
     std::atomic<const TenzzaTzdbCodecAPI *> cached_tzdb_api;
     std::atomic<bool> tzdb_api_resolved;
+    TenzzaLocalDictWeightsAPI local_dict_api;
+    std::atomic<const TenzzaLocalDictWeightsAPI *> cached_local_dict_api;
     std::atomic<bool> local_dict_api_resolved;
     std::atomic<bool> local_dict_api_available;
 
@@ -94,6 +96,7 @@ struct EngineSingletonState {
           tzdb_fallback_handle(nullptr),
           cached_tzdb_api(nullptr),
           tzdb_api_resolved(false),
+          cached_local_dict_api(nullptr),
           local_dict_api_resolved(false),
           local_dict_api_available(false) {}
 
@@ -602,32 +605,42 @@ const TenzzaTzdbCodecAPI *NativeEngineBackend::TzdbCodecAPI() {
 #endif
 }
 
-bool NativeEngineBackend::HasLocalDictWeightsApi() {
+const TenzzaLocalDictWeightsAPI *NativeEngineBackend::LocalDictWeightsAPI() {
 #if defined(__linux__) || defined(__APPLE__)
     auto &ws = GetEngineSingleton();
     if (ws.local_dict_api_resolved.load(std::memory_order_acquire)) {
-        return ws.local_dict_api_available.load(std::memory_order_relaxed);
+        return ws.cached_local_dict_api.load(std::memory_order_relaxed);
     }
     if (!FastGpuColumnStoreAPI()) {
-        return false;
+        return nullptr;
     }
     std::lock_guard<std::mutex> guard(ws.lock);
     if (ws.local_dict_api_resolved.load(std::memory_order_relaxed)) {
-        return ws.local_dict_api_available.load(std::memory_order_relaxed);
+        return ws.cached_local_dict_api.load(std::memory_order_relaxed);
     }
     if (!ws.handle) {
-        return false;
+        return nullptr;
     }
-    const bool avail =
-        dlsym(ws.handle, "tenzza_storage_local_dict_weights_prepare") != nullptr &&
-        dlsym(ws.handle, "tenzza_storage_local_dict_weights_materialize") != nullptr &&
-        dlsym(ws.handle, "tenzza_storage_local_dict_weights_destroy") != nullptr;
+    ws.local_dict_api = TenzzaLocalDictWeightsAPI();
+    ws.local_dict_api.prepare = ResolveSym<TenzzaLocalDictWeightsAPI::PrepareFn>(
+        ws.handle, "tenzza_storage_local_dict_weights_prepare");
+    ws.local_dict_api.materialize = ResolveSym<TenzzaLocalDictWeightsAPI::MaterializeFn>(
+        ws.handle, "tenzza_storage_local_dict_weights_materialize");
+    ws.local_dict_api.destroy = ResolveSym<TenzzaLocalDictWeightsAPI::DestroyFn>(
+        ws.handle, "tenzza_storage_local_dict_weights_destroy");
+    const bool avail = ws.local_dict_api.Complete();
+    ws.cached_local_dict_api.store(avail ? &ws.local_dict_api : nullptr,
+                                   std::memory_order_relaxed);
     ws.local_dict_api_available.store(avail, std::memory_order_relaxed);
     ws.local_dict_api_resolved.store(true, std::memory_order_release);
-    return avail;
+    return ws.cached_local_dict_api.load(std::memory_order_relaxed);
 #else
-    return false;
+    return nullptr;
 #endif
+}
+
+bool NativeEngineBackend::HasLocalDictWeightsApi() {
+    return LocalDictWeightsAPI() != nullptr;
 }
 
 } // namespace tenzza

@@ -1442,6 +1442,8 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
             state.RecordKernelLaunch(1ULL); return fc;
         }
     }
+    DeviceColumn peeled_col;
+    if (EvalDictPeeledExprOnGpu(state, input, expr, site, peeled_col)) return peeled_col;
     DeviceColumn cr;
     if (EvalChunkedFixedExprOnGpu(state, input, expr, site, cr)) return cr;
     try {

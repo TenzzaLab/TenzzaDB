@@ -131,6 +131,25 @@ struct TenzzaTzdbCodecAPI {
     }
 };
 
+struct TenzzaLocalDictWeightsAPI {
+    typedef int32_t (*PrepareFn)(uint64_t, uint64_t, uint32_t, const uint64_t *, uint64_t,
+                                 uint64_t, TenzzaLocalDictWeightsPlan *, void **, int32_t);
+    typedef int32_t (*MaterializeFn)(void *, void *, uint32_t *, uint32_t *, uint64_t *,
+                                     int64_t *, int32_t);
+    typedef void (*DestroyFn)(void *);
+
+    PrepareFn prepare;
+    MaterializeFn materialize;
+    DestroyFn destroy;
+
+    TenzzaLocalDictWeightsAPI()
+        : prepare(nullptr), materialize(nullptr), destroy(nullptr) {}
+
+    bool Complete() const {
+        return prepare != nullptr && materialize != nullptr && destroy != nullptr;
+    }
+};
+
 class NativeEngineBackend {
 public:
     NativeEngineBackend() = delete;
@@ -178,6 +197,9 @@ public:
 
     // Process-wide single-instance `.tzdb` codec API backed by libtenzza_engine.{so,dylib}.
     static const TenzzaTzdbCodecAPI *TzdbCodecAPI();
+
+    // Process-wide single-instance local-dictionary weighted pre-aggregation C ABI table.
+    static const TenzzaLocalDictWeightsAPI *LocalDictWeightsAPI();
 
     // Returns true iff libtenzza_engine.{so,dylib} exports all three local-dictionary
     // weighted pre-aggregation ABI entrypoints (prepare, materialize, destroy).
