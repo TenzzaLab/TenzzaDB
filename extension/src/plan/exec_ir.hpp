@@ -397,6 +397,30 @@ enum class SetOpDispatchKind : uint8_t {
     UnionAllIndexedPreserve = 3,
 };
 
+enum class GpuSchedulerRouteKind : uint8_t {
+    CpuOnly = 0,
+    GpuScanAgg = 1,
+    GpuSipProbe = 2,
+    GpuSpillAgg = 3,
+};
+
+static_assert(static_cast<uint8_t>(GpuSchedulerRouteKind::CpuOnly) == 0u,
+              "GpuSchedulerRouteKind::CpuOnly must have value 0");
+
+inline const char *GpuSchedulerRouteKindName(GpuSchedulerRouteKind kind) {
+    switch (kind) {
+    case GpuSchedulerRouteKind::CpuOnly:
+        return "CpuOnly";
+    case GpuSchedulerRouteKind::GpuScanAgg:
+        return "GpuScanAgg";
+    case GpuSchedulerRouteKind::GpuSipProbe:
+        return "GpuSipProbe";
+    case GpuSchedulerRouteKind::GpuSpillAgg:
+        return "GpuSpillAgg";
+    }
+    return "CpuOnly";
+}
+
 inline const char *OwnerTag(OwnerComponent c) {
     switch (c) {
     case OwnerComponent::PlanAdmit: return "[OWNER:PLAN_ADMIT]";
@@ -865,6 +889,9 @@ struct PhysicalNodePlan {
     bool set_disable_spec_expr_flag;
     bool subtree_multi_agg_matched;
     bool cost_selected;
+    GpuSchedulerRouteKind gpu_sched_route;
+    bool gpu_sched_supports_spill;
+    std::string gpu_sched_ineligible_reason;
     std::vector<uint32_t> fd_stripped_group_indices;
     std::vector<uint32_t> fd_passthrough_agg_indices;
     // Retired opaque rewrite payload slots (kept always-null for IR/test
@@ -925,6 +952,8 @@ struct PhysicalNodePlan {
           set_disable_spec_expr_flag(false),
           subtree_multi_agg_matched(false),
           cost_selected(false),
+          gpu_sched_route(GpuSchedulerRouteKind::CpuOnly),
+          gpu_sched_supports_spill(false),
           unified_cost_selected_ms(0.0),
           unified_cost_alt_ms(0.0) {}
 };
