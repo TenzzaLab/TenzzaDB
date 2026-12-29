@@ -8,6 +8,8 @@ list(APPEND _tenzza_mod_host_sources
     expr/jit_codegen/stage_cache.cpp
     expr/jit_codegen/cuda_hip_dialect.cpp
     expr/jit_codegen/stage_bricks_core.cpp
+    expr/jit_codegen/stage_bricks_agg_sink.cpp
+    expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp
     expr/jit_codegen/stage_emitter.cpp
     expr/jit_codegen/fused_agg_snippets.cpp
     expr/jit_codegen/fused_agg_nkey.cpp

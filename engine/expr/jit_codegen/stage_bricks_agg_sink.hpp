@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure host C++20/C++23 Aggregation Sink Bricks for Modular StageIR JIT:
+//   - UngroupedReduceSink (StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0)
+//   - SmemHashAggSink     (StageKind::AGG_GROUPED,   StageAggMode::SMEM_HASH)
+//   - GlobalHashAggSink   (StageKind::AGG_GROUPED,   StageAggMode::GLOBAL_HASH)
+//   - DirectArrayAggSink  (StageKind::AGG_GROUPED,   StageAggMode::DIRECT_ARRAY)
+// Bit-for-bit ABI compatible with FusedA0Partial, FusedAggSoaDev, and FusedFinalKeyDesc
+// in fused_agg_finalize.hip. Zero CUDA/HIP/Metal runtime headers.
+#pragma once
+
+#include "expr/jit_codegen/stage_bricks_core.hpp"
+#include "expr/jit_codegen/stage_emitter.hpp"
+#include "expr/jit_codegen/stage_ir.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace tenzza::jit {
+
+inline constexpr uint32_t kStageMaxGroupedAggs = 8u;
+inline constexpr uint32_t kStageEmptyRow = 0xFFFFFFFFu;
+inline constexpr uint32_t kStageClaimingRow = 0xFFFFFFFEu;
+inline constexpr uint64_t kStageEmptyKey64 = 0xFFFFFFFFFFFFFFFFULL;
+
+// Per-block partial aggregate state for UngroupedReduceSink (32B, matches FusedA0Partial).
+struct StageA0Partial {
+    uint64_t u0 = 0ULL;
+    uint64_t u1 = 0ULL;
+    uint64_t u2 = 0ULL;
+    uint64_t u3 = 0ULL;
+};
+static_assert(sizeof(StageA0Partial) == 32u, "StageA0Partial ABI size");
+
+// Per-aggregate global hash-table SoA pointers (matches FusedAggSoaSlotPtrs).
+struct StageAggSoaSlotPtrs {
+    uint64_t *u64_a = nullptr;
+    uint64_t *u64_b = nullptr;
+    uint64_t *u64_c = nullptr;
+    uint64_t *u64_d = nullptr;
+    double *f64_a = nullptr;
+};
+static_assert(sizeof(StageAggSoaSlotPtrs) == 40u, "StageAggSoaSlotPtrs ABI size");
+
+// Grouped SoA device descriptor for up to 8 aggregates per kernel chunk (matches FusedAggSoaDev).
+struct StageAggSoaDev {
+    StageAggSoaSlotPtrs ptrs[kStageMaxGroupedAggs]{};
+};
+static_assert(sizeof(StageAggSoaDev) == 320u, "StageAggSoaDev ABI size");
+
+// FusedFinalKeyDesc-compatible metadata for each packed grouped key field.
+struct StageKeyPackField {
+    int32_t dtype = TENZZA_DTYPE_I64;
+    uint8_t val_bits = 0u;      // 1..64 (or 128 for 1-key I128)
+    uint8_t bit_offset = 0u;    // Bit offset in packed words (0..63 / 0..127 / 0..191)
+    uint8_t has_null_bit = 0u;  // 1 iff validity bit (1=valid, 0=null) packed in key words
+    uint8_t null_bit_pos = 0u;  // Bit position of validity bit in key words
+    uint8_t has_bias = 0u;      // 1 iff integer stored biased by bias_u64
+    uint8_t is_dict_code = 0u;  // 1 iff uint32_t DictCodeU32 (0xFFFFFFFFu = NULL)
+    uint8_t single_direct = 0u; // 1 iff num_keys==1 && key_words==1 (ht_cap+1 null slot)
+    uint8_t _pad = 0u;
+    uint64_t bias_u64 = 0ULL;
+
+    bool operator==(const StageKeyPackField &) const = default;
+};
+
+// Packed grouped key layout across 1 (64b), 2 (128b + 8b nmask in header), or 3 (192b) words.
+struct StageKeyPackPlan {
+    uint8_t num_keys = 0u;
+    uint8_t key_words = 0u;     // 1, 2, or 3
+    uint8_t key_is_128 = 0u;    // 1 iff key_words == 2 (matches FusedBFinalPlan.key_is_128)
+    uint8_t key_has_nulls = 0u; // 1 iff nullable keys are tracked
+    uint8_t single_direct = 0u; // 1 iff num_keys == 1 && key_words == 1
+    uint8_t extra_slots = 0u;   // Extra sentinel/null slots appended past ht_cap
+    uint16_t total_bits = 0u;
+    StageKeyPackField fields[kStageMaxKeys]{};
+
+    bool operator==(const StageKeyPackPlan &) const = default;
+};
+
+// Computes deterministic 64b/128b/192b bijective key-packing layout for 1..8 grouped keys
+// (including DictCodeU32, float/double canonicalization, and 1-key I128).
+// Fails closed if keys cannot fit within 192 bits or use unsupported dtypes.
+bool ComputeStageKeyPackPlan(const StageSinkSpec &sink,
+                             StageKeyPackPlan &plan_out,
+                             std::string &error_out);
+
+// Emits UngroupedReduceSink (StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0).
+bool EmitUngroupedReduceSink(BrickEmitContext &ctx,
+                             uint32_t &approx_smem_bytes_out,
+                             std::string &error_out);
+
+// Dispatches SmemHashAggSink / GlobalHashAggSink / DirectArrayAggSink (StageKind::AGG_GROUPED).
+bool EmitGroupedAggSink(BrickEmitContext &ctx,
+                        uint32_t &approx_smem_bytes_out,
+                        std::string &error_out);
+
+// Registers AGG_UNGROUPED and AGG_GROUPED sink emitters on `emitter`.
+void RegisterAggStageSinkEmitters(StageEmitter &emitter);
+
+} // namespace tenzza::jit

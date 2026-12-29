@@ -1722,8 +1722,11 @@ void TestSipBloomMayThrowOrderAndSourceKinds() {
         StageSignature sig;
         assert(CanonicalizeStageIR(agg, canon, bind, sig, err));
 
-        // Unregistered AGG_UNGROUPED fails closed.
-        const auto fail_res = emitter.Emit(canon, sig);
+        // Default StageEmitter auto-registers AGG_UNGROUPED; explicitly clearing it fails closed.
+        assert(emitter.Emit(canon, sig).ok);
+        StageEmitter empty_emitter(dialect);
+        empty_emitter.RegisterSinkEmitter(StageKind::AGG_UNGROUPED, {});
+        const auto fail_res = empty_emitter.Emit(canon, sig);
         assert(!fail_res.ok && !fail_res.error.empty());
 
         // Non-canonical IR (empty col_loads) fails closed.

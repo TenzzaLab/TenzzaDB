@@ -4,6 +4,7 @@
 // portable wave32/wave64 bitmask packing.
 
 #include "expr/jit_codegen/stage_emitter.hpp"
+#include "expr/jit_codegen/stage_bricks_topk_scatter_sink.hpp"
 
 #include <string>
 #include <vector>
@@ -78,7 +79,9 @@ void EmitTypedValueStore(const DialectOps &dialect,
 
 } // namespace
 
-StageEmitter::StageEmitter(const DialectOps &dialect) : dialect_(dialect) {}
+StageEmitter::StageEmitter(const DialectOps &dialect) : dialect_(dialect) {
+    RegisterAllStageSinkEmitters(*this);
+}
 
 void StageEmitter::RegisterSinkEmitter(StageKind kind, StageSinkEmitterFn fn) {
     const std::size_t idx = static_cast<std::size_t>(kind);
@@ -518,6 +521,8 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
 
     res.entry_name = "tenzza_stage_k_" + sig.FormatHex();
     BrickEmitContext ctx(canonical_ir, dialect_);
+    ctx.entry_name = res.entry_name;
+    ctx.block_threads = block_threads;
     if (opts.use_comp_cfg_override) {
         if (opts.comp_cfg_override.smem_comp > kStageSmemCompCap) {
             res.error = "StageEmitter: comp_cfg_override.smem_comp exceeds kStageSmemCompCap";

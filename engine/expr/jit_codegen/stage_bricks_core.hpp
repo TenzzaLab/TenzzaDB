@@ -49,10 +49,12 @@ struct BrickEmitContext {
     std::vector<bool> in_list_bitset_ready;
     uint32_t num_comp_cols = 0u;
     uint32_t smem_comp_cols = 0u;
+    uint32_t block_threads = 256u;
     bool use_comp_cache = false;
     bool in_row_do_loop = false;
     KernelSections sections;
     StagePreludeFlags &flags;
+    std::string entry_name;
     std::string row_var = "r";
     std::string error;
 
