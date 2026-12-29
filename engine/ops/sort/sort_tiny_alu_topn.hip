@@ -279,8 +279,22 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
             return TENZZA_SORT_ERR_NON_BINARY_COLLATION;
         }
         if (ks.use_exact_lex_dict != 0u) return TENZZA_SORT_OK;
-        if (kp != nullptr && tenzza::runtime::IsSpecializationsDisabledEffective(kp)) {
-            return TENZZA_SORT_OK;
+        if (kp != nullptr) {
+            if (tenzza::runtime::IsSpecializationsDisabledEffective(kp)) return TENZZA_SORT_OK;
+            if (kp->num_instructions == 0u ||
+                kp->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS ||
+                kp->num_inputs > input_table->num_cols) {
+                *out_handled = true;
+                return TENZZA_SORT_ERR_INVALID_ARG;
+            }
+            if (!IsFixed64SortDType(static_cast<int32_t>(kp->output_dtype))) return TENZZA_SORT_OK;
+        } else {
+            if (ks.col_idx >= input_table->num_cols ||
+                input_table->cols[ks.col_idx].row_count != rows) {
+                *out_handled = true;
+                return TENZZA_SORT_ERR_INVALID_ARG;
+            }
+            if (!IsFixed64SortDType(input_table->cols[ks.col_idx].dtype)) return TENZZA_SORT_OK;
         }
     }
 

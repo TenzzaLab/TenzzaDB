@@ -105,7 +105,8 @@ TenzzaExprStatus TryRunStageFilterBitmask(const TenzzaExprProgramDesc *prog,
                                           uint64_t *out_popcount_or_null,
                                           bool *out_handled,
                                           const StageSipBloomDesc *sip_bloom_or_null = nullptr,
-                                          bool ignore_min_rows = false);
+                                          bool ignore_min_rows = false,
+                                          void *caller_stream_or_null = nullptr);
 
 // Executes a StageIR fused aggregation pipeline (Ungrouped A0, DirectArray, SmemHash, GlobalHash)
 // with transparent 8-agg chunked batching, 8K NDV sampling, DictCodeU32 materialization,

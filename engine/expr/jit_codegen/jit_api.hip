@@ -240,12 +240,23 @@ extern "C" int32_t tenzza_expr_jit_compute_signature(const TenzzaExprProgramDesc
                                                      uint64_t *hi) try {
     if (!program || !lo || !hi || (count > 0u && !inputs)) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (program->collation_is_non_binary != 0u || !tenzza::jit::IsScalarExprDType(dtype) ||
-        dtype != static_cast<int32_t>(program->output_dtype) || program->num_inputs > count) {
+        dtype != static_cast<int32_t>(program->output_dtype) || program->num_inputs > count ||
+        program->num_instructions == 0u ||
+        program->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
         return TENZZA_EXPR_JIT_UNAVAILABLE;
     }
-    std::vector<tenzza::jit::StageResolvedInput> resolved(count);
-    std::vector<uint32_t> col_map(count, 0u);
+    std::vector<uint8_t> referenced(count, 0u);
+    for (uint16_t pc = 0u; pc < program->num_instructions; ++pc) {
+        const auto &ins = program->instructions[pc];
+        if (ins.opcode != TENZZA_EOP_COLUMN) continue;
+        if (ins.src0_reg >= count) return TENZZA_EXPR_JIT_UNAVAILABLE;
+        referenced[ins.src0_reg] = 1u;
+    }
+    std::vector<tenzza::jit::StageResolvedInput> resolved;
+    resolved.reserve(count);
+    std::vector<uint32_t> col_map(count, UINT32_MAX);
     for (uint32_t i = 0u; i < count; ++i) {
+        if (referenced[i] == 0u) continue;
         const auto &v = inputs[i];
         if (!tenzza::jit::IsScalarExprDType(v.dtype) || v.d_indexed_row_ids != nullptr) {
             return TENZZA_EXPR_JIT_UNAVAILABLE;
@@ -257,13 +268,15 @@ extern "C" int32_t tenzza_expr_jit_compute_signature(const TenzzaExprProgramDesc
         if (v.dtype == TENZZA_DTYPE_I128 && v.storage_kind != TENZZA_STORAGE_FLAT) {
             return TENZZA_EXPR_JIT_UNAVAILABLE;
         }
-        resolved[i].col.dtype = v.dtype;
-        resolved[i].col.source_kind =
+        tenzza::jit::StageResolvedInput ri{};
+        ri.col.dtype = v.dtype;
+        ri.col.source_kind =
             (v.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF)
                 ? tenzza::jit::StageSourceKind::FIXED_COMP_REF
                 : tenzza::jit::StageSourceKind::FLAT;
-        resolved[i].col.has_nulls = (v.has_nulls != 0u) ? 1u : 0u;
-        col_map[i] = i;
+        ri.col.has_nulls = (v.has_nulls != 0u) ? 1u : 0u;
+        col_map[i] = static_cast<uint32_t>(resolved.size());
+        resolved.push_back(ri);
     }
     tenzza::jit::StageBuiltPlan built{};
     std::string err;

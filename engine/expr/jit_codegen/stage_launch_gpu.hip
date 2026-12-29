@@ -190,9 +190,9 @@ bool ResolveDictVarcharCol(StageGpuColTable &tbl, const TenzzaColumnView &v, uin
         if (v.dict_is_canonical == 0u || v.d_dict_valid_bits != nullptr) return false;
         if (tbl.row_count > 0ULL && !v.d_dict_codes) return false;
         ri.col.source_kind = StageSourceKind::VARCHAR_DICT_TRANSIENT;
-        ri.col.has_nulls = (v.has_nulls != 0u && v.d_valid_bits != nullptr) ? 1u : 0u;
+        ri.col.has_nulls = (v.has_nulls != 0u || v.d_valid_bits != nullptr) ? 1u : 0u;
         flat_arg.data = v.d_dict_codes;
-        flat_arg.valid = (ri.col.has_nulls != 0u) ? v.d_valid_bits : nullptr;
+        flat_arg.valid = v.d_valid_bits;
         ri.is_dict_card = (v.dict_cardinality > 0u);
         ri.dict_max_code = (v.dict_cardinality > 0u) ? (v.dict_cardinality - 1u) : 0u;
         dmeta_out = {static_cast<const uint8_t *>(v.d_data), v.d_offs, v.d_lens,
@@ -1075,7 +1075,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
         }
 
         if (!BuildAggStage(bspec, col_tbl.host_inputs, built, build_err)) {
-            if (bspec.agg_mode == StageAggMode::SMEM_HASH && !reuse_shared_ht) {
+            if (bspec.agg_mode == StageAggMode::SMEM_HASH) {
                 bspec.agg_mode = StageAggMode::GLOBAL_HASH;
                 if (!BuildAggStage(bspec, col_tbl.host_inputs, built, build_err)) return TENZZA_AGG_OK;
             } else return TENZZA_AGG_OK;
@@ -1509,7 +1509,8 @@ TenzzaExprStatus TryRunStageFilterBitmask(const TenzzaExprProgramDesc *prog,
                                           uint64_t *out_popcount_or_null,
                                           bool *out_handled,
                                           const StageSipBloomDesc *sip_bloom_or_null,
-                                          bool ignore_min_rows) {
+                                          bool ignore_min_rows,
+                                          void *caller_stream_or_null) {
     if (!out_handled) return TENZZA_EXPR_ERR_INVALID_ARG;
     *out_handled = false;
     if (tenzza::runtime::IsSpecializationsDisabledEffective(prog) || !RtcAvailable()) return TENZZA_EXPR_OK;
@@ -1584,7 +1585,7 @@ TenzzaExprStatus TryRunStageFilterBitmask(const TenzzaExprProgramDesc *prog,
         tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
     if (!lease || !lease.Ensure(stage_bytes, std::max<size_t>(4096u, stage_bytes + kAlign), device_id)) return TENZZA_EXPR_OK;
     hipStream_t stream = lease.stream();
-    if (!fence.Wait(stream, nullptr, device_id)) return TENZZA_EXPR_OK;
+    if (!fence.Wait(stream, static_cast<hipStream_t>(caller_stream_or_null), device_id)) return TENZZA_EXPR_OK;
 
     BumpAlloc ba(lease.d_base(), lease.d_cap());
     uint8_t *h_stage = lease.h_meta();
@@ -1691,9 +1692,22 @@ TenzzaAggStatus TryRunStageAggFused(const StageAggPlanDesc *agg_plan,
             bool fhandled = false;
             const TenzzaExprStatus fst = TryRunStageFilterBitmask(
                 fe->filter_prog_or_null, fcols, fnum, rows, shared_gfilt,
-                shared_filt_buf.As<uint64_t>(), device_id, nullptr, &fhandled);
+                shared_filt_buf.As<uint64_t>(), device_id, nullptr, &fhandled,
+                nullptr, /*ignore_min_rows=*/false, fe->stream_or_null);
             if (fhandled) {
-                if (fst == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) { *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
+                if (fst == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+                    if (fe->d_overflow_flag_or_null) {
+                        if (fe->stream_or_null) {
+                            PropagateExternalOverflow(static_cast<hipStream_t>(fe->stream_or_null),
+                                                      fe->d_overflow_flag_or_null);
+                        } else if (auto ovf_lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                                       tenzza::runtime::arena_pool::ExecLane::FAST, 256u, device_id)) {
+                            PropagateExternalOverflow(ovf_lease.stream(), fe->d_overflow_flag_or_null);
+                        }
+                    }
+                    *out_handled = true;
+                    return TENZZA_AGG_ERR_OVERFLOW;
+                }
                 if (fst != TENZZA_EXPR_OK) { *out_handled = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
                 shared_gfilt = shared_filt_buf.As<uint64_t>();
                 filt_pre_mat = true;
@@ -1702,6 +1716,26 @@ TenzzaAggStatus TryRunStageAggFused(const StageAggPlanDesc *agg_plan,
             }
         }
     }
+
+    // Snapshot result_inout and column view metadata so any later chunk decline restores cleanly.
+    const TenzzaAggResultDesc saved_result = *result_inout;
+    std::vector<TenzzaColumnView> saved_key_cols;
+    if (plan->num_keys > 0u && result_inout->out_key_cols != nullptr) {
+        saved_key_cols.assign(result_inout->out_key_cols, result_inout->out_key_cols + plan->num_keys);
+    }
+    std::vector<TenzzaColumnView> saved_agg_cols(
+        result_inout->out_agg_cols, result_inout->out_agg_cols + plan->num_aggs);
+    auto restore_result_on_decline = [&]() {
+        *result_inout = saved_result;
+        if (!saved_key_cols.empty() && result_inout->out_key_cols != nullptr) {
+            std::memcpy(result_inout->out_key_cols, saved_key_cols.data(),
+                        saved_key_cols.size() * sizeof(TenzzaColumnView));
+        }
+        if (result_inout->out_agg_cols != nullptr) {
+            std::memcpy(result_inout->out_agg_cols, saved_agg_cols.data(),
+                        saved_agg_cols.size() * sizeof(TenzzaColumnView));
+        }
+    };
 
     SharedGroupedHtState shared_ht{};
     uint64_t max_peak = shared_filt_bytes;
@@ -1737,7 +1771,7 @@ TenzzaAggStatus TryRunStageAggFused(const StageAggPlanDesc *agg_plan,
         bool chunk_handled = false;
         const TenzzaAggStatus st = RunSingleBatchStageAgg(
             sub_ap, &sub_res, device_id, (plan->num_keys > 0u) ? &shared_ht : nullptr, is_first, &chunk_handled);
-        if (!chunk_handled) { *out_handled = false; return TENZZA_AGG_OK; }
+        if (!chunk_handled) { restore_result_on_decline(); *out_handled = false; return TENZZA_AGG_OK; }
         max_peak = std::max<uint64_t>(max_peak, shared_filt_bytes + sub_res.peak_scratch_bytes);
         if (st != TENZZA_AGG_OK) {
             result_inout->out_num_groups = sub_res.out_num_groups;

@@ -388,20 +388,21 @@ bool CollectOrEqualChain(const std::vector<StageExprInstr> &instrs,
     return true;
 }
 
-// Splits a top-level AND tree into left-to-right ordered conjunct SSA registers.
-void SplitTopLevelAnd(const std::vector<StageExprInstr> &instrs,
+// Splits a top-level AND tree into ALL left-to-right ordered conjunct SSA registers.
+// Returns false if a shared-DAG AND tree exceeds kStageMaxInstrs (caller falls back safely to root).
+bool SplitTopLevelAnd(const std::vector<StageExprInstr> &instrs,
                       const SsaDefLookup &lut,
                       uint8_t reg,
-                      std::vector<uint8_t> &out,
-                      std::size_t limit) {
+                      std::vector<uint8_t> &out) {
+    if (out.size() >= kStageMaxInstrs) return false;
     const uint8_t u = UnwrapRefReg(instrs, lut, reg);
     const StageExprInstr *ins = lut.Get(instrs, u);
-    if (ins && ins->opcode == TENZZA_EOP_AND && out.size() + 1u < limit) {
-        SplitTopLevelAnd(instrs, lut, ins->src0_reg, out, limit);
-        SplitTopLevelAnd(instrs, lut, ins->src1_reg, out, limit);
-        return;
+    if (ins && ins->opcode == TENZZA_EOP_AND) {
+        return SplitTopLevelAnd(instrs, lut, ins->src0_reg, out) &&
+               SplitTopLevelAnd(instrs, lut, ins->src1_reg, out);
     }
     out.push_back(u);
+    return true;
 }
 
 bool TryEmitInListFromConjunct(const std::vector<StageExprInstr> &instrs,
@@ -449,17 +450,25 @@ bool TryEmitInListFromConjunct(const std::vector<StageExprInstr> &instrs,
 }
 
 // Extracts conjunctive WHERE filter clauses (with IN_LIST bitset/scan recognition) from root_pred_reg.
-void ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg) {
+// Never drops conjuncts: if the merged clause count still exceeds remaining kStageMaxFilters budget,
+// rolls back cleanly to a single EXPR_PRED(root_pred_reg) clause (or fails closed if budget == 0).
+bool ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg, std::string &error_out) {
     SsaDefLookup lut(raw_ir.instrs);
-    const std::size_t budget =
-        (raw_ir.filters.size() < kStageMaxFilters) ? (kStageMaxFilters - raw_ir.filters.size()) : 0u;
-    if (budget == 0u) return;
+    const std::size_t orig_filters_sz = raw_ir.filters.size();
+    const std::size_t orig_in_lists_sz = raw_ir.in_lists.size();
+    if (orig_filters_sz >= kStageMaxFilters) {
+        return FailBuild(error_out, "WHERE filter clause budget exhausted");
+    }
 
     std::vector<uint8_t> conjuncts;
-    SplitTopLevelAnd(raw_ir.instrs, lut, root_pred_reg, conjuncts, budget);
+    bool exceeded_budget = !SplitTopLevelAnd(raw_ir.instrs, lut, root_pred_reg, conjuncts);
 
     std::size_t i = 0u;
-    while (i < conjuncts.size() && raw_ir.filters.size() < kStageMaxFilters) {
+    while (!exceeded_budget && i < conjuncts.size()) {
+        if (raw_ir.filters.size() >= kStageMaxFilters) {
+            exceeded_budget = true;
+            break;
+        }
         // Merge runs of >=2 adjacent `col != const` clauses on the same column into a NOT IN list.
         uint16_t lid0 = kStageInvalidLoadId;
         int32_t dt0 = -1;
@@ -520,6 +529,18 @@ void ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg) {
         raw_ir.filters.push_back(clause);
         ++i;
     }
+
+    if (exceeded_budget) {
+        raw_ir.filters.resize(orig_filters_sz);
+        raw_ir.in_lists.resize(orig_in_lists_sz);
+        StageFilterClause fallback_clause{};
+        fallback_clause.kind = static_cast<uint8_t>(StageFilterKind::EXPR_PRED);
+        fallback_clause.may_throw = 0u;
+        fallback_clause.pred_reg = root_pred_reg;
+        fallback_clause.in_list_idx = kStageNoSlot;
+        raw_ir.filters.push_back(fallback_clause);
+    }
+    return true;
 }
 
 // Removes dead SSA instructions (e.g. OR/EQUAL/AND trees replaced by IN_LIST or conjunct splits)
@@ -1040,7 +1061,7 @@ bool BuildFilterBitmaskStage(const TenzzaExprProgramDesc &filter_prog,
         return FailBuild(error_out, "FILTER_BITMASK root register must be BOOL");
     }
 
-    ExtractWhereFilterClauses(raw, pred_reg);
+    if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     raw.sink.kind = StageKind::FILTER_BITMASK;
 
     return FinalizeBuiltPlan(raw, plan_out, error_out);
@@ -1083,7 +1104,7 @@ bool BuildAggStage(const StageAggBuildInput &spec,
         if (pred_dt != TENZZA_DTYPE_BOOL) {
             return FailBuild(error_out, "Agg filter program must output BOOL");
         }
-        ExtractWhereFilterClauses(raw, pred_reg);
+        if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     }
 
     auto emit_plain_col_load = [&](uint32_t ridx, int32_t want_dt, uint8_t &reg_out) -> bool {
