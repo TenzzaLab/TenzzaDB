@@ -7,6 +7,8 @@
 #define TENZZA_PRIMITIVES_API_H
 
 #include "tenzza_types.h"
+#include "tenzza_tzdb_format.h"
+#include "tenzza_expr_api.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -25,7 +27,9 @@ typedef enum TenzzaPrimStatus {
     TENZZA_PRIM_ERR_KERNEL_LAUNCH = -4,
     TENZZA_PRIM_ERR_OVERFLOW = -5,
     TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS = -6,
-    TENZZA_PRIM_ERR_CANCELLED = -7
+    TENZZA_PRIM_ERR_CANCELLED = -7,
+    TENZZA_PRIM_ERR_IO = -8,
+    TENZZA_PRIM_ERR_UNSUPPORTED = -9
 } TenzzaPrimStatus;
 
 typedef enum TenzzaPrimAggKind {
@@ -560,6 +564,292 @@ int32_t tenzza_memcpy_d2h_pinned_batch(int32_t device_id,
                                        const uint64_t *bytes_arr,
                                        uint32_t num_bufs,
                                        uint64_t cancel_token_handle);
+
+/* --- GPU-Based Scheduler (Wave-Sliced Persistent Worker & Coalescing Host Proxy) --- */
+
+typedef enum TenzzaGpuSchedTransportKind {
+    TENZZA_GPUSCHED_TRANSPORT_NONE = 0,
+    TENZZA_GPUSCHED_TRANSPORT_PREAD = 1,
+    TENZZA_GPUSCHED_TRANSPORT_IO_URING = 2,
+    TENZZA_GPUSCHED_TRANSPORT_GDS = 3,
+    TENZZA_GPUSCHED_TRANSPORT_METAL_UMA = 4
+} TenzzaGpuSchedTransportKind;
+
+typedef enum TenzzaGpuSchedPredOp {
+    TENZZA_GPUSCHED_PRED_EQ = 0,
+    TENZZA_GPUSCHED_PRED_NE = 1,
+    TENZZA_GPUSCHED_PRED_LT = 2,
+    TENZZA_GPUSCHED_PRED_LE = 3,
+    TENZZA_GPUSCHED_PRED_GT = 4,
+    TENZZA_GPUSCHED_PRED_GE = 5,
+    TENZZA_GPUSCHED_PRED_BETWEEN = 6,
+    TENZZA_GPUSCHED_PRED_IS_NULL = 7,
+    TENZZA_GPUSCHED_PRED_IS_NOT_NULL = 8,
+    TENZZA_GPUSCHED_PRED_IN_SET = 9
+} TenzzaGpuSchedPredOp;
+
+typedef enum TenzzaGpuSchedAggOp {
+    TENZZA_GPUSCHED_AGG_COUNT_STAR = 0,
+    TENZZA_GPUSCHED_AGG_COUNT_COL = 1,
+    TENZZA_GPUSCHED_AGG_SUM_I128 = 2,
+    TENZZA_GPUSCHED_AGG_SUM_F64 = 3,
+    TENZZA_GPUSCHED_AGG_MIN_I64 = 4,
+    TENZZA_GPUSCHED_AGG_MAX_I64 = 5,
+    TENZZA_GPUSCHED_AGG_MIN_F64 = 6,
+    TENZZA_GPUSCHED_AGG_MAX_F64 = 7
+} TenzzaGpuSchedAggOp;
+
+typedef enum TenzzaGpuSchedJoinKind {
+    TENZZA_GPUSCHED_JOIN_INNER = 0,
+    TENZZA_GPUSCHED_JOIN_SEMI = 1,
+    TENZZA_GPUSCHED_JOIN_ANTI = 2,
+    TENZZA_GPUSCHED_JOIN_LEFT = 3
+} TenzzaGpuSchedJoinKind;
+
+typedef struct TenzzaGpuSchedulerCaps {
+    uint32_t abi_version;        /* 1 */
+    uint32_t transport_kind;     /* TenzzaGpuSchedTransportKind */
+    uint8_t  available;          /* 1 if supported on device_id */
+    uint8_t  mapped_ring_ok;     /* 1 if host-mapped coherent ring supported */
+    uint8_t  io_uring_ok;        /* 1 if Linux io_uring O_DIRECT supported */
+    uint8_t  uma_zero_dma;       /* 1 on Apple Silicon UMA */
+    uint8_t  gds_ok;             /* 1 if cuFile GDS available */
+    uint8_t  _pad[3];
+    uint64_t recommended_pool_bytes;
+} TenzzaGpuSchedulerCaps;        /* 24 bytes */
+
+typedef struct TenzzaGpuSchedulerConfig {
+    uint64_t vram_pool_budget_bytes; /* 0 => auto from MemoryArbitrator headroom */
+    uint64_t host_spill_cap_bytes;   /* Tier-1 pinned host spill cap before NVMe Tier-2 */
+    uint32_t sq_ring_capacity;       /* Power of 2 (default 1024) */
+    uint32_t wave_budget_ms;         /* Time-slice quantum in ms (default 3, range 1..10) */
+    uint32_t max_in_flight_ios;      /* Host proxy queue depth (default 64) */
+    uint8_t  enable_coalescing;      /* 1 = merge adjacent sub-page SQ reads (default 1) */
+    uint8_t  prefer_o_direct;        /* 1 = use O_DIRECT when supported (default 1) */
+    uint8_t  _pad[2];
+    const char *spill_temp_dir;      /* Optional Tier-2 NVMe temp dir (NULL => /tmp) */
+} TenzzaGpuSchedulerConfig;          /* 40 bytes */
+
+typedef struct TenzzaGpuSchedulerStats {
+    uint64_t waves_executed;
+    uint64_t subpages_read;
+    uint64_t subpages_skipped;
+    uint64_t coalesced_ios;
+    uint64_t ring_wait_ns;
+    uint64_t spill_bytes;
+    uint64_t unspill_bytes;
+    uint64_t vram_pool_bytes;
+    uint32_t transport_kind;         /* TenzzaGpuSchedTransportKind */
+    uint32_t io_error_count;
+} TenzzaGpuSchedulerStats;           /* 72 bytes */
+
+typedef struct TenzzaGpuSchedColChunkMeta {
+    int32_t  fd;                     /* Open POSIX file descriptor */
+    uint32_t compressed_bytes;       /* On-disk byte length of RG chunk */
+    uint64_t file_offset;            /* File offset of RG chunk */
+    uint64_t row_start;              /* Global starting row of RG */
+    uint32_t uncompressed_bytes;     /* Inner payload byte length */
+    uint32_t row_count;              /* Exact row count in RG */
+    int64_t  min_i64;                /* ZoneMap min signed/bit-cast uint64 */
+    int64_t  max_i64;                /* ZoneMap max signed/bit-cast uint64 */
+    double   min_f64;                /* ZoneMap min double */
+    double   max_f64;                /* ZoneMap max double */
+    uint64_t null_count;             /* ZoneMap exact NULL count */
+    uint8_t  inner_codec;            /* TzdbInnerCodec */
+    uint8_t  outer_codec;            /* TenzzaBlockCodecKind */
+    uint8_t  validity_mode;          /* TzdbValidityMode */
+    uint8_t  elem_bytes;             /* 1, 2, 4, 8, 16; 0 for VARCHAR */
+    uint8_t  is_signed;              /* 1 if signed integer */
+    uint8_t  is_floating;            /* 1 if IEEE-754 floating point */
+    uint8_t  has_zone_map;           /* 1 if min/max bounds valid */
+    uint8_t  _pad;
+    TzdbRgSubPageEntry subpage_entry; /* Embedded 96B Sub-Page map */
+} TenzzaGpuSchedColChunkMeta;        /* 176 bytes */
+
+typedef struct TenzzaGpuSchedPredSpec {
+    uint32_t col_slot;               /* Index into filter_cols (0..num_filter_cols-1) */
+    uint32_t op;                     /* TenzzaGpuSchedPredOp */
+    int64_t  lo_i64;                 /* Value or lower bound for integer/date/ts */
+    int64_t  hi_i64;                 /* Upper bound for BETWEEN */
+    double   lo_f64;                 /* Value or lower bound for floating point */
+    double   hi_f64;                 /* Upper bound for BETWEEN */
+    const int64_t *in_set_vals;      /* Optional host pointer to IN_SET int64 values */
+    uint32_t in_set_count;           /* Element count of in_set_vals */
+    uint32_t flags;                  /* bit0: is_floating, bit1: is_unsigned */
+    const TenzzaExprProgramDesc *e3_prog_or_null; /* Optional E3 bytecode filter */
+} TenzzaGpuSchedPredSpec;            /* 64 bytes */
+
+typedef struct TenzzaGpuSchedAggSpec {
+    uint32_t agg_op;                 /* TenzzaGpuSchedAggOp */
+    uint32_t payload_col_slot;       /* Index into payload_cols (ignored for COUNT_STAR) */
+    uint32_t dst_slot;               /* Output slot index */
+    uint32_t flags;                  /* Reserved (0) */
+} TenzzaGpuSchedAggSpec;             /* 16 bytes */
+
+typedef struct TenzzaGpuSchedScanAggDesc {
+    uint64_t query_id;               /* MemoryArbitrator query_id (0 => internal) */
+    uint64_t cancel_token_handle;    /* CancellationToken handle (0 => none) */
+    uint32_t num_rgs;                /* Row-group count */
+    uint32_t num_filter_cols;        /* Filter column count */
+    uint32_t num_payload_cols;       /* Payload column count */
+    uint32_t num_preds;              /* Predicate count */
+    uint32_t num_group_keys;         /* 0 = ungrouped scalar agg, >=1 = grouped */
+    uint32_t num_aggs;               /* Aggregate spec count */
+    uint32_t max_groups;             /* Output group buffer capacity (>=1) */
+    uint32_t limit_k;                /* Optional TopN limit (0 = no limit) */
+    uint8_t  order_desc;             /* 1 = descending TopN order */
+    uint8_t  dst_is_device;          /* 1 = output ptrs are device ptrs, 0 = host ptrs */
+    uint8_t  _pad[2];
+    uint32_t order_agg_slot;         /* Agg slot used for TopN ordering */
+    const TenzzaGpuSchedColChunkMeta *filter_chunks;  /* [col * num_rgs + rg] */
+    const TenzzaGpuSchedColChunkMeta *payload_chunks; /* [col * num_rgs + rg] */
+    const TenzzaGpuSchedPredSpec *preds;              /* [num_preds] */
+    const uint32_t *group_key_payload_slots;          /* [num_group_keys] */
+    const TenzzaGpuSchedAggSpec *aggs;                /* [num_aggs] */
+    int64_t  *const *out_group_keys;                  /* [num_group_keys] -> max_groups */
+    uint8_t  *const *out_group_key_valid;             /* Optional [num_group_keys] */
+    uint64_t *const *out_agg_lo;                      /* [num_aggs] -> max_groups */
+    int64_t  *const *out_agg_hi;                      /* Optional [num_aggs] (SUM_I128 hi) */
+    uint8_t  *const *out_agg_valid;                   /* Optional [num_aggs] */
+} TenzzaGpuSchedScanAggDesc;         /* 136 bytes */
+
+typedef struct TenzzaGpuSchedScanAggResult {
+    uint64_t out_group_count;
+    uint64_t matched_rows;
+    TenzzaGpuSchedulerStats stats;
+    int32_t  status;                 /* TenzzaPrimStatus */
+    uint32_t _pad;
+} TenzzaGpuSchedScanAggResult;       /* 96 bytes */
+
+typedef struct TenzzaGpuSchedSipProbeDesc {
+    uint64_t query_id;
+    uint64_t cancel_token_handle;
+    const uint64_t *d_bloom_bits;
+    uint64_t bloom_num_bits;
+    uint64_t bloom_hash_seed;
+    const int64_t  *d_ht_keys;
+    const uint8_t  *d_ht_occupied;
+    const int64_t  *d_ht_payloads;
+    uint64_t ht_slot_count;
+    uint32_t join_kind;              /* TenzzaGpuSchedJoinKind */
+    uint32_t num_rgs;
+    uint32_t num_probe_key_cols;
+    uint32_t num_probe_payload_cols;
+    uint32_t num_probe_preds;
+    uint32_t num_group_keys;
+    uint32_t num_aggs;
+    uint32_t max_groups;
+    uint8_t  dst_is_device;
+    uint8_t  _pad[7];
+    const TenzzaGpuSchedColChunkMeta *probe_key_chunks;
+    const TenzzaGpuSchedColChunkMeta *probe_payload_chunks;
+    const TenzzaGpuSchedPredSpec *probe_preds;
+    const uint32_t *group_key_payload_slots;
+    const TenzzaGpuSchedAggSpec *aggs;
+    int64_t  *const *out_group_keys;
+    uint8_t  *const *out_group_key_valid;
+    uint64_t *const *out_agg_lo;
+    int64_t  *const *out_agg_hi;
+    uint8_t  *const *out_agg_valid;
+} TenzzaGpuSchedSipProbeDesc;        /* 192 bytes */
+
+typedef struct TenzzaGpuSchedSipProbeResult {
+    uint64_t out_row_or_group_count;
+    uint64_t matched_rows;
+    uint64_t bloom_pruned_subpages;
+    TenzzaGpuSchedulerStats stats;
+    int32_t  status;                 /* TenzzaPrimStatus */
+    uint32_t _pad;
+} TenzzaGpuSchedSipProbeResult;      /* 104 bytes */
+
+typedef struct TenzzaGpuSchedSpillAggDesc {
+    uint64_t query_id;
+    uint64_t cancel_token_handle;
+    uint64_t vram_budget_bytes;
+    uint32_t num_rgs;
+    uint32_t num_input_cols;
+    uint32_t num_group_keys;
+    uint32_t num_aggs;
+    uint32_t num_radix_partitions;
+    uint32_t max_groups;
+    uint8_t  dst_is_device;
+    uint8_t  _pad[7];
+    const TenzzaGpuSchedColChunkMeta *input_chunks;
+    const TenzzaColumnView *resident_cols;
+    const uint32_t *group_key_col_slots;
+    const TenzzaGpuSchedAggSpec *aggs;
+    int64_t  *const *out_group_keys;
+    uint8_t  *const *out_group_key_valid;
+    uint64_t *const *out_agg_lo;
+    int64_t  *const *out_agg_hi;
+    uint8_t  *const *out_agg_valid;
+} TenzzaGpuSchedSpillAggDesc;        /* 128 bytes */
+
+typedef struct TenzzaGpuSchedSpillAggResult {
+    uint64_t out_group_count;
+    uint32_t partitions_spilled;
+    uint32_t _pad0;
+    TenzzaGpuSchedulerStats stats;
+    int32_t  status;                 /* TenzzaPrimStatus */
+    uint32_t _pad1;
+} TenzzaGpuSchedSpillAggResult;      /* 96 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaGpuSchedulerCaps) == 24u, "TenzzaGpuSchedulerCaps must be 24 bytes");
+static_assert(sizeof(TenzzaGpuSchedulerConfig) == 40u, "TenzzaGpuSchedulerConfig must be 40 bytes");
+static_assert(sizeof(TenzzaGpuSchedulerStats) == 72u, "TenzzaGpuSchedulerStats must be 72 bytes");
+static_assert(sizeof(TenzzaGpuSchedColChunkMeta) == 176u, "TenzzaGpuSchedColChunkMeta must be 176 bytes");
+static_assert(sizeof(TenzzaGpuSchedPredSpec) == 64u, "TenzzaGpuSchedPredSpec must be 64 bytes");
+static_assert(sizeof(TenzzaGpuSchedAggSpec) == 16u, "TenzzaGpuSchedAggSpec must be 16 bytes");
+static_assert(sizeof(TenzzaGpuSchedScanAggDesc) == 136u, "TenzzaGpuSchedScanAggDesc must be 136 bytes");
+static_assert(sizeof(TenzzaGpuSchedScanAggResult) == 96u, "TenzzaGpuSchedScanAggResult must be 96 bytes");
+static_assert(sizeof(TenzzaGpuSchedSipProbeDesc) == 192u, "TenzzaGpuSchedSipProbeDesc must be 192 bytes");
+static_assert(sizeof(TenzzaGpuSchedSipProbeResult) == 104u, "TenzzaGpuSchedSipProbeResult must be 104 bytes");
+static_assert(sizeof(TenzzaGpuSchedSpillAggDesc) == 128u, "TenzzaGpuSchedSpillAggDesc must be 128 bytes");
+static_assert(sizeof(TenzzaGpuSchedSpillAggResult) == 96u, "TenzzaGpuSchedSpillAggResult must be 96 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaGpuSchedulerCaps) == 24u, "TenzzaGpuSchedulerCaps must be 24 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedulerConfig) == 40u, "TenzzaGpuSchedulerConfig must be 40 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedulerStats) == 72u, "TenzzaGpuSchedulerStats must be 72 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedColChunkMeta) == 176u, "TenzzaGpuSchedColChunkMeta must be 176 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedPredSpec) == 64u, "TenzzaGpuSchedPredSpec must be 64 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedAggSpec) == 16u, "TenzzaGpuSchedAggSpec must be 16 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedScanAggDesc) == 136u, "TenzzaGpuSchedScanAggDesc must be 136 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedScanAggResult) == 96u, "TenzzaGpuSchedScanAggResult must be 96 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedSipProbeDesc) == 192u, "TenzzaGpuSchedSipProbeDesc must be 192 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedSipProbeResult) == 104u, "TenzzaGpuSchedSipProbeResult must be 104 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedSpillAggDesc) == 128u, "TenzzaGpuSchedSpillAggDesc must be 128 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedSpillAggResult) == 96u, "TenzzaGpuSchedSpillAggResult must be 96 bytes");
+#endif
+
+/* Probes GPU-Based Scheduler capabilities and optimal storage transport for device_id. */
+int32_t tenzza_gpu_scheduler_probe(int32_t device_id, TenzzaGpuSchedulerCaps *caps_out);
+
+/* Creates a reusable GPU-Based Scheduler handle (0 bytes idle GPU VRAM; mapped ring + host proxy). */
+int32_t tenzza_gpu_scheduler_create(int32_t device_id,
+                                    const TenzzaGpuSchedulerConfig *cfg,
+                                    uint64_t *handle_out);
+
+/* Destroys handle, stopping its host proxy and freeing mapped rings (safe no-op on 0). */
+int32_t tenzza_gpu_scheduler_destroy(uint64_t handle);
+
+/* Executes GPU-driven Scan + Filter + Grouped/Ungrouped Agg via time-sliced waves. */
+int32_t tenzza_gpu_scheduler_exec_scan_agg(uint64_t handle,
+                                           const TenzzaGpuSchedScanAggDesc *desc,
+                                           TenzzaGpuSchedScanAggResult *result_out);
+
+/* Executes GPU-driven SIP Bloom Join Probe via time-sliced waves. */
+int32_t tenzza_gpu_scheduler_exec_sip_probe(uint64_t handle,
+                                            const TenzzaGpuSchedSipProbeDesc *desc,
+                                            TenzzaGpuSchedSipProbeResult *result_out);
+
+/* Executes GPU-driven Radix-Partitioned Out-of-Core Spill/Unspill Aggregation. */
+int32_t tenzza_gpu_scheduler_exec_spill_agg(uint64_t handle,
+                                            const TenzzaGpuSchedSpillAggDesc *desc,
+                                            TenzzaGpuSchedSpillAggResult *result_out);
+
+/* Queries last-execution telemetry counters for handle. */
+int32_t tenzza_gpu_scheduler_stats(uint64_t handle, TenzzaGpuSchedulerStats *stats_out);
 
 #ifdef __cplusplus
 }

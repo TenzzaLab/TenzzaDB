@@ -44,7 +44,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 178
+MIN_EXPORTED_TENZZA_SYMBOLS = 191
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -81,6 +81,14 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_stream_ring_destroy",
     # M3 Fast Pinned D2H Batch Transfer (tenzza_primitives_api.h)
     "tenzza_memcpy_d2h_pinned_batch",
+    # GPU-Based Scheduler (tenzza_primitives_api.h)
+    "tenzza_gpu_scheduler_probe",
+    "tenzza_gpu_scheduler_create",
+    "tenzza_gpu_scheduler_destroy",
+    "tenzza_gpu_scheduler_exec_scan_agg",
+    "tenzza_gpu_scheduler_exec_sip_probe",
+    "tenzza_gpu_scheduler_exec_spill_agg",
+    "tenzza_gpu_scheduler_stats",
     # Pure storage & codecs (tenzza_storage_api.h)
     "tenzza_storage_column_store_api",
     "tenzza_storage_arena_pool_stats",

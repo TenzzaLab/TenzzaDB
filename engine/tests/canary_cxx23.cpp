@@ -148,3 +148,44 @@ static_assert(sizeof(TenzzaBitmaskDistinctHint) == 32u);
 static_assert(static_cast<int>(TENZZA_AGG_VARIANT_L2_RADIX) == 10);
 static_assert(static_cast<int>(TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) == 11);
 static_assert(TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT == 0x08u);
+
+// GPU-Based Scheduler & .tzdb vNext Sub-Page ABI Contract Lock checks
+static_assert(TZDB_FOOTER_FLAG_SUBPAGE_INDEX == 16u);
+static_assert(TZDB_SUBPAGE_ROWS == 7680u);
+static_assert(TZDB_SUBPAGES_PER_RG == 16u);
+static_assert(TZDB_SP_FLAG_OUTER_VAL_BLOCK == 1u);
+static_assert(TZDB_SP_FLAG_REF_COL == 2u);
+static_assert(static_cast<int>(TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT) == 5);
+static_assert(sizeof(TzdbSubPageColDirEntry) == 32u);
+static_assert(sizeof(TzdbRgSubPageEntry) == 96u);
+
+static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_IO) == -8);
+static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_UNSUPPORTED) == -9);
+static_assert(sizeof(TenzzaGpuSchedulerCaps) == 24u);
+static_assert(sizeof(TenzzaGpuSchedulerConfig) == 40u);
+static_assert(sizeof(TenzzaGpuSchedulerStats) == 72u);
+static_assert(sizeof(TenzzaGpuSchedColChunkMeta) == 176u);
+static_assert(sizeof(TenzzaGpuSchedPredSpec) == 64u);
+static_assert(sizeof(TenzzaGpuSchedAggSpec) == 16u);
+static_assert(sizeof(TenzzaGpuSchedScanAggDesc) == 136u);
+static_assert(sizeof(TenzzaGpuSchedScanAggResult) == 96u);
+static_assert(sizeof(TenzzaGpuSchedSipProbeDesc) == 192u);
+static_assert(sizeof(TenzzaGpuSchedSipProbeResult) == 104u);
+static_assert(sizeof(TenzzaGpuSchedSpillAggDesc) == 128u);
+static_assert(sizeof(TenzzaGpuSchedSpillAggResult) == 96u);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_probe),
+                             int32_t (*)(int32_t, TenzzaGpuSchedulerCaps *)>);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_create),
+                             int32_t (*)(int32_t, const TenzzaGpuSchedulerConfig *, uint64_t *)>);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_destroy), int32_t (*)(uint64_t)>);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_exec_scan_agg),
+                             int32_t (*)(uint64_t, const TenzzaGpuSchedScanAggDesc *,
+                                         TenzzaGpuSchedScanAggResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_exec_sip_probe),
+                             int32_t (*)(uint64_t, const TenzzaGpuSchedSipProbeDesc *,
+                                         TenzzaGpuSchedSipProbeResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_exec_spill_agg),
+                             int32_t (*)(uint64_t, const TenzzaGpuSchedSpillAggDesc *,
+                                         TenzzaGpuSchedSpillAggResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_stats),
+                             int32_t (*)(uint64_t, TenzzaGpuSchedulerStats *)>);

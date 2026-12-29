@@ -3,13 +3,53 @@
 
 #if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #include <hip/hip_runtime.h>
+#include <cstdint>
 #ifndef TENZZA_GPU_BACKEND_ROCM
 #define TENZZA_GPU_BACKEND_ROCM 1
 #endif
 template <class Fn>
 inline void tenzzaPreferMaxSharedCarveout(Fn) {}
+
+#if defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
+__device__ __forceinline__ uint32_t tenzza_sys_atomic_load_u32(const uint32_t *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ uint64_t tenzza_sys_atomic_load_u64(const uint64_t *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void tenzza_sys_atomic_store_u32(uint32_t *ptr, uint32_t val) {
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void tenzza_sys_atomic_store_u64(uint64_t *ptr, uint64_t val) {
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ uint32_t tenzza_sys_atomic_add_u32(uint32_t *ptr, uint32_t val) {
+    return __hip_atomic_fetch_add(ptr, val, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ void tenzza_sys_threadfence() {
+    __threadfence_system();
+}
+
+__device__ __forceinline__ uint32_t tenzza_dev_atomic_load_u32(const uint32_t *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+__device__ __forceinline__ void tenzza_dev_atomic_store_u32(uint32_t *ptr, uint32_t val) {
+    __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+__device__ __forceinline__ uint32_t tenzza_dev_atomic_sub_u32(uint32_t *ptr, uint32_t val) {
+    return __hip_atomic_fetch_sub(ptr, val, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+}
+#endif
 #else
 #include <cuda_runtime.h>
+#include <cstdint>
 #ifdef __CUDACC__
 #include <cuda/atomic>
 #endif
@@ -34,6 +74,50 @@ __device__ inline bool __hip_atomic_compare_exchange_strong(
                                        cuda::memory_order_acq_rel,
                                        cuda::memory_order_acquire);
 }
+
+__device__ __forceinline__ uint32_t tenzza_sys_atomic_load_u32(const uint32_t *ptr) {
+    cuda::atomic_ref<const uint32_t, cuda::thread_scope_system> ref(*ptr);
+    return ref.load(cuda::memory_order_acquire);
+}
+
+__device__ __forceinline__ uint64_t tenzza_sys_atomic_load_u64(const uint64_t *ptr) {
+    cuda::atomic_ref<const uint64_t, cuda::thread_scope_system> ref(*ptr);
+    return ref.load(cuda::memory_order_acquire);
+}
+
+__device__ __forceinline__ void tenzza_sys_atomic_store_u32(uint32_t *ptr, uint32_t val) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> ref(*ptr);
+    ref.store(val, cuda::memory_order_release);
+}
+
+__device__ __forceinline__ void tenzza_sys_atomic_store_u64(uint64_t *ptr, uint64_t val) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_system> ref(*ptr);
+    ref.store(val, cuda::memory_order_release);
+}
+
+__device__ __forceinline__ uint32_t tenzza_sys_atomic_add_u32(uint32_t *ptr, uint32_t val) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> ref(*ptr);
+    return ref.fetch_add(val, cuda::memory_order_acq_rel);
+}
+
+__device__ __forceinline__ void tenzza_sys_threadfence() {
+    __threadfence_system();
+}
+
+__device__ __forceinline__ uint32_t tenzza_dev_atomic_load_u32(const uint32_t *ptr) {
+    cuda::atomic_ref<const uint32_t, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_acquire);
+}
+
+__device__ __forceinline__ void tenzza_dev_atomic_store_u32(uint32_t *ptr, uint32_t val) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> ref(*ptr);
+    ref.store(val, cuda::memory_order_release);
+}
+
+__device__ __forceinline__ uint32_t tenzza_dev_atomic_sub_u32(uint32_t *ptr, uint32_t val) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> ref(*ptr);
+    return ref.fetch_sub(val, cuda::memory_order_acq_rel);
+}
 #endif
 
 using hipError_t = cudaError_t;
@@ -55,6 +139,8 @@ constexpr hipDeviceAttribute_t hipDeviceAttributeMaxSharedMemoryPerBlock =
 constexpr hipDeviceAttribute_t hipDeviceAttributeMaxThreadsPerBlock =
     cudaDevAttrMaxThreadsPerBlock;
 constexpr hipDeviceAttribute_t hipDeviceAttributeIntegrated = cudaDevAttrIntegrated;
+constexpr hipDeviceAttribute_t hipDeviceAttributeClockRate = cudaDevAttrClockRate;
+constexpr hipDeviceAttribute_t hipDeviceAttributeCanMapHostMemory = cudaDevAttrCanMapHostMemory;
 constexpr unsigned int hipStreamNonBlocking = cudaStreamNonBlocking;
 constexpr unsigned int hipEventDisableTiming = cudaEventDisableTiming;
 constexpr cudaMemcpyKind hipMemcpyHostToDevice = cudaMemcpyHostToDevice;

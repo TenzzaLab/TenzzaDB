@@ -1,6 +1,6 @@
 # Operator Support Matrix
 
-This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **158 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **8-column** `tenzza_admission_stats()`, `SET tenzza_morsel_rows`, `SET tenzza_disable_specializations` / `TENZZA_DISABLE_SPECIALIZATIONS=1`, and `--require-native` fail-closed support codes in **TenzzaDB**.
+This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **191 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **8-column** `tenzza_admission_stats()`, `SET tenzza_morsel_rows`, `SET tenzza_disable_specializations` / `TENZZA_DISABLE_SPECIALIZATIONS=1`, and `--require-native` fail-closed support codes in **TenzzaDB**.
 
 For architectural context, see [Architecture](architecture.md). For CLI/Python API usage, see [SQL Interface](sql-interface.md).
 
@@ -41,7 +41,7 @@ All inspection table functions are strictly **read-only / non-mutating**:
 
 ---
 
-## 3. Exactly 12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`) — 158 Exports
+## 3. Exactly 12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`) — 191 Exports
 
 All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstrict-prototypes -Wpedantic`, `g++ -std=c++11`, `g++ -std=c++20`, and `g++ -std=c++23`, with zero vendor CUDA/HIP/CUB/rocPRIM/DuckDB C++ types (`typedef void *TenzzaStream;`).
 
@@ -55,7 +55,7 @@ All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstric
 ### 3.3 `tenzza_tzdb_format.h` (byte-exact `.tzdb` wire layout)
 - Guard `TENZZA_TZDB_FORMAT_H`; byte-exact `TZDB0001`/`TZMB`/`TZFT` header, stripe, footer, and substream structures with compile-time C11/C++11 size assertions.
 
-### 3.4 `tenzza_primitives_api.h` (70 exports)
+### 3.4 `tenzza_primitives_api.h` (77 exports)
 - Tensor primitives (17): `tenzza_prim_abi_version`, `tenzza_prim_gather`, `tenzza_prim_select_nonzero`, `tenzza_prim_prefix_sum`, `tenzza_prim_radix_sort`, `tenzza_prim_merge_sort`, `tenzza_prim_rle_unique`, `tenzza_prim_binary_search`, `tenzza_prim_repeat_interleave`, `tenzza_prim_reduce_by_key`, `tenzza_prim_histogram_scatter`, `tenzza_prim_elementwise_where`, `tenzza_prim_compress_string`, `tenzza_prim_scatter_bool`, `tenzza_prim_fill_spans_u32`, `tenzza_prim_pack_bool_to_bitmask`, `tenzza_prim_compose_row_ids`.
 - Device & memory pool helpers (10): `tenzza_device_alloc`, `tenzza_device_free`, `tenzza_memcpy_h2d`, `tenzza_memcpy_d2h`, `tenzza_memcpy_d2h_batch`, `tenzza_device_memset`, `tenzza_device_sync`, `tenzza_device_vram_stats`, `tenzza_pool_trim`, `tenzza_pool_idle_bytes`.
 - Base128 leases (2): `tenzza_base128_acquire`, `tenzza_base128_retire`.
@@ -67,6 +67,7 @@ All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstric
 - M3 VRAM-Aware GpuAdmissionGate (3; `TenzzaAdmissionRequest`, `TenzzaAdmissionGrant`, `TenzzaAdmissionStats`): `tenzza_admission_acquire`, `tenzza_admission_release`, `tenzza_admission_stats`.
 - M3 MorselPipeline & Multi-Stream StreamRing (6; `TenzzaMorselPlan`, `TenzzaMorselRange`): `tenzza_morsel_plan_compute`, `tenzza_stream_ring_create`, `tenzza_stream_ring_get_stream`, `tenzza_stream_ring_record_and_wait`, `tenzza_stream_ring_sync_all`, `tenzza_stream_ring_destroy`.
 - M3 Fast Pinned D2H Batch Transfer (1): `tenzza_memcpy_d2h_pinned_batch`.
+- GPU-Based Scheduler (7; `TENZZA_PRIM_ERR_IO = -8`, `TENZZA_PRIM_ERR_UNSUPPORTED = -9`, `TenzzaGpuSchedulerCaps`, `TenzzaGpuSchedulerConfig`, `TenzzaGpuSchedulerStats`, `TenzzaGpuSchedScanAggDesc`, `TenzzaGpuSchedSipProbeDesc`, `TenzzaGpuSchedSpillAggDesc`): `tenzza_gpu_scheduler_probe`, `tenzza_gpu_scheduler_create`, `tenzza_gpu_scheduler_destroy`, `tenzza_gpu_scheduler_exec_scan_agg`, `tenzza_gpu_scheduler_exec_sip_probe`, `tenzza_gpu_scheduler_exec_spill_agg`, `tenzza_gpu_scheduler_stats`.
 
 ### 3.5 `tenzza_storage_api.h` (17 active + 6 M6 contract-locked exports + exact 27-slot `TenzzaColumnStoreAPI`)
 - **Pure storage/cache/codec vtable ONLY — 0 operator/scan slots!**

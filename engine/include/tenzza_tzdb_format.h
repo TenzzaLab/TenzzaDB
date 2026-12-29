@@ -801,6 +801,60 @@ static_assert(sizeof(TzdbColSkipIndexEntry) == 40u, "TzdbColSkipIndexEntry must 
 _Static_assert(sizeof(TzdbColSkipIndexEntry) == 40u, "TzdbColSkipIndexEntry must be 40 bytes");
 #endif
 
+/* ============================================================================
+ * .tzdb vNext Sub-Page Directory Wire Extensions (Purely Additive)
+ * ============================================================================
+ * Appended at canonical column-indexed footer tail position #7 (immediately
+ * after optional TzdbColSkipIndexEntry[num_cols]) ONLY when
+ * (TzdbFooterHeader::flags & TZDB_FOOTER_FLAG_SUBPAGE_INDEX) != 0.
+ * Zero changes to any existing struct size or legacy file layout.
+ */
+#define TZDB_FOOTER_FLAG_SUBPAGE_INDEX 16u /* 1u << 4: appends TzdbSubPageColDirEntry[num_cols] */
+#define TZDB_SUBPAGE_ROWS              7680u /* 16 * 7680 == 122880 nominal RG rows */
+#define TZDB_SUBPAGES_PER_RG           16u
+#define TZDB_SP_FLAG_OUTER_VAL_BLOCK   1u /* Trailing outer block holds validity bitmask */
+#define TZDB_SP_FLAG_REF_COL           2u /* Column chunk references another column */
+
+typedef enum TzdbSubPageLayoutKind {
+    TZDB_SP_LAYOUT_WHOLE_RG = 0,
+    TZDB_SP_LAYOUT_CONTIGUOUS_INNER = 1,
+    TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS = 2,
+    TZDB_SP_LAYOUT_PLANAR_INNER = 3,
+    TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR = 4,
+    TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT = 5
+} TzdbSubPageLayoutKind;
+
+typedef struct TzdbSubPageColDirEntry {
+    uint64_t subpages_file_offset;        /* File offset of compressed TzdbRgSubPageEntry[num_rgs] blob */
+    uint32_t subpages_compressed_bytes;   /* On-disk byte length of subpages blob */
+    uint32_t subpages_uncompressed_bytes; /* Uncompressed bytes (num_rgs * sizeof(TzdbRgSubPageEntry)) */
+    uint32_t num_rgs;                     /* Exact row-group count for this column */
+    uint8_t  outer_codec;                 /* TenzzaBlockCodecKind */
+    uint8_t  subpage_flags;               /* Additive column sub-page flags */
+    uint8_t  reserved[10];                /* Must be 0 */
+} TzdbSubPageColDirEntry;                 /* 32 bytes exact */
+
+typedef struct TzdbRgSubPageEntry {
+    uint32_t sp_offsets[17];              /* [0..num_subpages]: chunk-relative byte offsets */
+    uint32_t header_bytes;                /* Shared leading header/dict bytes at offset 0 */
+    uint32_t valid_offset;                /* Chunk-relative offset of trailing validity (0 if none) */
+    uint32_t valid_bytes;                 /* Byte length of trailing validity span/block */
+    uint16_t rows_per_sp;                 /* Nominal rows per sub-page (7680) */
+    uint8_t  num_subpages;                /* 1..16 */
+    uint8_t  layout_kind;                 /* TzdbSubPageLayoutKind (0..5) */
+    uint32_t flags;                       /* bit0: outer_val_block, bit1: ref_col, bits8..15: plane_count */
+    uint32_t aux_u32;                     /* Optional codec aux (e.g. first_sp_block_idx or bit_width) */
+    uint32_t reserved;                    /* Must be 0 */
+} TzdbRgSubPageEntry;                     /* 96 bytes exact */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TzdbSubPageColDirEntry) == 32u, "TzdbSubPageColDirEntry must be 32 bytes");
+static_assert(sizeof(TzdbRgSubPageEntry) == 96u, "TzdbRgSubPageEntry must be 96 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TzdbSubPageColDirEntry) == 32u, "TzdbSubPageColDirEntry must be 32 bytes");
+_Static_assert(sizeof(TzdbRgSubPageEntry) == 96u, "TzdbRgSubPageEntry must be 96 bytes");
+#endif
+
 #ifdef __cplusplus
 }
 #endif
