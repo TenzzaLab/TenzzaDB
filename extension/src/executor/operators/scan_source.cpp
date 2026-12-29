@@ -1263,7 +1263,10 @@ uint64_t ReadConfiguredMorselRows(const ClientContext &client) {
 }
 
 AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode &sn,
-                                         const PhysicalNodePlan *plan_opt, bool record_aqe_trigger) {
+                                         const PhysicalNodePlan *plan_opt, bool record_aqe_trigger,
+                                         const ExecNode *stacked_filter_opt,
+                                         bool *stacked_filter_accepted_out) {
+    if (stacked_filter_accepted_out != nullptr) *stacked_filter_accepted_out = false;
     const PhysicalNodePlan &plan = (plan_opt != nullptr) ? *plan_opt : sn.phys_plan;
     const auto &papi = GetPrimitivesApi();
     AqeScanModeInput in;
@@ -1275,28 +1278,19 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
     in.fallback_morsel_rows = state.morsel_rows;
     in.stage_id = plan.pipeline_stage_id;
     in.policy = plan.aqe_fallback;
-    if (!sn.scan_lowering.CanPassThroughResidentRefs()) {
-        in.policy.allow_whole_resident_passthrough = false;
-    }
-    if (!sn.scan_lowering.CanWholeCompressedStoreColdLoad()) {
-        in.policy.allow_whole_compressed_store_cold_load = false;
-    }
-    if (!sn.scan_lowering.CanWholeFilteredCompressedScan()) {
-        in.policy.allow_whole_filtered_compressed_scan = false;
-    }
+    if (!sn.scan_lowering.CanPassThroughResidentRefs()) in.policy.allow_whole_resident_passthrough = false;
+    if (!sn.scan_lowering.CanWholeCompressedStoreColdLoad()) in.policy.allow_whole_compressed_store_cold_load = false;
+    if (!sn.scan_lowering.CanWholeFilteredCompressedScan()) in.policy.allow_whole_filtered_compressed_scan = false;
 
     GpuProfileCollector *prof_opt = record_aqe_trigger ? state.profiler : nullptr;
     AqeRuntimeDriver *drv_opt = record_aqe_trigger ? state.aqe_driver : nullptr;
-    if (in.is_zero_row_tzdb_shell) {
-        return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
-    }
+    if (in.is_zero_row_tzdb_shell) return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
 
     const bool tight_hr = (in.live_headroom_bytes == 0ULL);
     const bool et = (in.explicit_morsel_rows > 0ULL);
-    if (!et && !tight_hr && !in.streaming_requested) {
-        return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
-    }
+    if (!et && !tight_hr && !in.streaming_requested) return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
 
+    bool fused_filter_used = false;
 #ifdef TENZZA_PACKED_VARCHAR_130
     if (!et) {
         StoreScanSource src;
@@ -1304,137 +1298,120 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
             in.is_resident_store_source = true;
             in.is_tzdb_store_source = (src.tz != nullptr);
             in.observed_rows = src.total_rows;
-            in.has_explicit_tight_budget =
-                HasExplicitTightVramBudget(papi, static_cast<DeviceId>(state.device_id));
+            in.has_explicit_tight_budget = HasExplicitTightVramBudget(papi, static_cast<DeviceId>(state.device_id));
             if (!tight_hr && (in.policy.allow_whole_resident_passthrough ||
                               in.policy.allow_whole_compressed_store_cold_load)) {
                 std::vector<StoreColSpec> columns;
                 if (ResolveScanOutputSpecs(src, sn, columns) && !columns.empty()) {
-                    bool any_rowid = false;
-                    bool any_cold = false;
-                    const bool can_size_cold =
-                        in.policy.allow_whole_compressed_store_cold_load &&
-                        !in.has_explicit_tight_budget &&
-                        in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
-                        src.tz != nullptr && src.tz->rg_count() > 0u;
+                    bool any_rowid = false, any_cold = false;
+                    const bool can_size_cold = in.policy.allow_whole_compressed_store_cold_load &&
+                                               !in.has_explicit_tight_budget &&
+                                               in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+                                               src.tz != nullptr && src.tz->rg_count() > 0u;
                     bool cold_bytes_ok = can_size_cold;
                     uint64_t cold_bytes = 0ULL;
                     std::unordered_set<uint32_t> seen_cold_cidxs;
                     for (size_t i = 0u; i < columns.size(); ++i) {
                         const StoreColSpec &col = columns[i];
-                        if (col.is_row_id) {
-                            any_rowid = true;
-                            break;
-                        }
-                        if (IsStoreColResident(src, col, nullptr)) {
-                            continue;
-                        }
+                        if (col.is_row_id) { any_rowid = true; break; }
+                        if (IsStoreColResident(src, col, nullptr)) continue;
                         any_cold = true;
-                        if (!cold_bytes_ok) {
-                            continue;
-                        }
-                        if (col.cidx >= src.tz->num_cols()) {
-                            cold_bytes_ok = false;
-                            continue;
-                        }
-                        if (!seen_cold_cidxs.insert(col.cidx).second) {
-                            continue;
-                        }
+                        if (!cold_bytes_ok) continue;
+                        if (col.cidx >= src.tz->num_cols()) { cold_bytes_ok = false; continue; }
+                        if (!seen_cold_cidxs.insert(col.cidx).second) continue;
                         const uint64_t col_bytes = EstimateTzdbFullColGpuBytes(*src.tz, col);
-                        if (col_bytes == 0ULL ||
-                            col_bytes == std::numeric_limits<uint64_t>::max()) {
-                            cold_bytes_ok = false;
-                            continue;
+                        if (col_bytes == 0ULL || col_bytes == std::numeric_limits<uint64_t>::max()) {
+                            cold_bytes_ok = false; continue;
                         }
                         cold_bytes = SaturatingAddU64(cold_bytes, col_bytes);
-                        if (cold_bytes == std::numeric_limits<uint64_t>::max()) {
-                            cold_bytes_ok = false;
-                        }
+                        if (cold_bytes == std::numeric_limits<uint64_t>::max()) cold_bytes_ok = false;
                     }
                     if (!any_rowid) {
                         if (!any_cold) {
                             in.all_outputs_resident = true;
                         } else if (src.tz != nullptr) {
                             in.has_cold_tzdb_columns = true;
-                            if (cold_bytes_ok && cold_bytes > 0ULL &&
-                                cold_bytes < std::numeric_limits<uint64_t>::max()) {
+                            if (cold_bytes_ok && cold_bytes > 0ULL && cold_bytes < std::numeric_limits<uint64_t>::max()) {
                                 in.cold_upload_bytes_known = true;
                                 in.cold_upload_bytes = cold_bytes;
-                                const uint64_t cur_res = GetStoreResidentBytesSafe(src);
-                                in.cold_upload_fits_vram =
-                                    !IsVramTightForColdBaseLoadStorage(
-                                        state.device_id, cur_res, cold_bytes);
+                                in.cold_upload_fits_vram = !IsVramTightForColdBaseLoadStorage(
+                                    state.device_id, GetStoreResidentBytesSafe(src), cold_bytes);
                             }
                         }
                     }
                 }
             } else if (!tight_hr && in.policy.allow_whole_filtered_compressed_scan) {
-                std::vector<StoreColSpec> out_cols;
-                std::vector<StoreColSpec> flt_cols;
-                bool specs_ok =
-                    ResolveScanOutputSpecs(src, sn, out_cols) && !out_cols.empty() &&
-                    !sn.scan_lowering.filter_column_ids.empty();
-                if (specs_ok) {
-                    flt_cols.reserve(sn.scan_lowering.filter_column_ids.size());
-                    for (size_t i = 0u; i < sn.scan_lowering.filter_column_ids.size(); ++i) {
-                        StoreColSpec fsp;
-                        if (!ResolveStoreColSpec(src, sn.scan_lowering.filter_column_ids[i], fsp) ||
-                            fsp.is_row_id) {
-                            specs_ok = false;
-                            break;
+                std::vector<StoreColSpec> sos, out_cols, flt_cols;
+                bool specs_ok = false;
+                if (ResolveScanOutputSpecs(src, sn, sos) && !sos.empty()) {
+                    if (stacked_filter_opt != nullptr) {
+                        std::vector<StoreColSpec> fos;
+                        bool fos_ok = true;
+                        if (!stacked_filter_opt->projection_map.empty()) {
+                            fos.reserve(stacked_filter_opt->projection_map.size());
+                            for (size_t i = 0u; i < stacked_filter_opt->projection_map.size(); ++i) {
+                                const idx_t pm_idx = stacked_filter_opt->projection_map[i];
+                                if (pm_idx >= sos.size()) { fos_ok = false; break; }
+                                fos.push_back(sos[pm_idx]);
+                            }
+                        } else {
+                            fos = sos;
                         }
-                        flt_cols.push_back(fsp);
+                        if (fos_ok && !fos.empty()) {
+                            std::vector<StoreColSpec> fsp; vector<ColumnBinding> fbd;
+                            vector<unique_ptr<Expression>> prs; std::vector<uint8_t> fu;
+                            if (CollectStoreScanFilterSpecsAndPredsCore(src, sn, stacked_filter_opt, sos, fsp, fbd, prs, fu)) {
+                                std::vector<StoreColSpec> afsp;
+                                bool rid_bad = false;
+                                for (size_t i = 0u; !prs.empty() && i < fsp.size(); ++i) {
+                                    if (i < fu.size() && !fu[i]) continue;
+                                    if (fsp[i].is_row_id) { rid_bad = true; break; }
+                                    afsp.push_back(fsp[i]);
+                                }
+                                if (!rid_bad) {
+                                    out_cols = std::move(fos);
+                                    flt_cols = std::move(afsp);
+                                    specs_ok = true;
+                                    fused_filter_used = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!specs_ok && !sn.scan_lowering.filter_column_ids.empty()) {
+                        out_cols = std::move(sos);
+                        flt_cols.reserve(sn.scan_lowering.filter_column_ids.size());
+                        specs_ok = true;
+                        for (size_t i = 0u; i < sn.scan_lowering.filter_column_ids.size(); ++i) {
+                            StoreColSpec fsp;
+                            if (!ResolveStoreColSpec(src, sn.scan_lowering.filter_column_ids[i], fsp) || fsp.is_row_id) {
+                                specs_ok = false; break;
+                            }
+                            flt_cols.push_back(fsp);
+                        }
                     }
                 }
                 if (specs_ok) {
                     bool any_cold = false;
-                    const bool hr_known =
-                        (in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
-                    const bool can_size_cold =
-                        hr_known && !in.has_explicit_tight_budget &&
-                        src.tz != nullptr && src.tz->rg_count() > 0u;
-                    bool cold_bytes_ok = can_size_cold;
+                    const bool hr_known = (in.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+                    bool cold_bytes_ok = hr_known && !in.has_explicit_tight_budget && src.tz != nullptr && src.tz->rg_count() > 0u;
                     uint64_t cold_bytes = 0ULL;
                     std::unordered_set<uint32_t> seen_cidxs;
                     auto inspect_col = [&](const StoreColSpec &col) {
-                        if (col.is_row_id) {
-                            return;
-                        }
-                        if (!seen_cidxs.insert(col.cidx).second) {
-                            return;
-                        }
-                        if (IsStoreColResident(src, col, nullptr)) {
-                            return;
-                        }
+                        if (col.is_row_id || !seen_cidxs.insert(col.cidx).second || IsStoreColResident(src, col, nullptr)) return;
                         any_cold = true;
-                        if (!cold_bytes_ok) {
-                            return;
-                        }
-                        if (col.cidx >= src.tz->num_cols()) {
-                            cold_bytes_ok = false;
-                            return;
-                        }
+                        if (!cold_bytes_ok) return;
+                        if (col.cidx >= src.tz->num_cols()) { cold_bytes_ok = false; return; }
                         const uint64_t col_bytes = EstimateTzdbFullColGpuBytes(*src.tz, col);
-                        if (col_bytes == 0ULL ||
-                            col_bytes == std::numeric_limits<uint64_t>::max()) {
-                            cold_bytes_ok = false;
-                            return;
+                        if (col_bytes == 0ULL || col_bytes == std::numeric_limits<uint64_t>::max()) {
+                            cold_bytes_ok = false; return;
                         }
                         cold_bytes = SaturatingAddU64(cold_bytes, col_bytes);
-                        if (cold_bytes == std::numeric_limits<uint64_t>::max()) {
-                            cold_bytes_ok = false;
-                        }
+                        if (cold_bytes == std::numeric_limits<uint64_t>::max()) cold_bytes_ok = false;
                     };
-                    for (size_t i = 0u; i < out_cols.size(); ++i) {
-                        inspect_col(out_cols[i]);
-                    }
-                    for (size_t i = 0u; i < flt_cols.size(); ++i) {
-                        inspect_col(flt_cols[i]);
-                    }
-                    const uint64_t eval_bytes =
-                        ComputeFilteredCompressedScanEvalBytes(src.total_rows, out_cols, flt_cols);
-                    if (eval_bytes > 0ULL &&
-                        eval_bytes < std::numeric_limits<uint64_t>::max()) {
+                    for (size_t i = 0u; i < out_cols.size(); ++i) inspect_col(out_cols[i]);
+                    for (size_t i = 0u; i < flt_cols.size(); ++i) inspect_col(flt_cols[i]);
+                    const uint64_t eval_bytes = ComputeFilteredCompressedScanEvalBytes(src.total_rows, out_cols, flt_cols);
+                    if (eval_bytes > 0ULL && eval_bytes < std::numeric_limits<uint64_t>::max()) {
                         in.filtered_eval_bytes_known = true;
                         in.filtered_eval_bytes = eval_bytes;
                     }
@@ -1442,20 +1419,19 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
                         in.all_filtered_scan_cols_resident = true;
                     } else if (src.tz != nullptr) {
                         in.has_cold_filtered_scan_tzdb_columns = true;
-                        if (cold_bytes_ok && cold_bytes > 0ULL &&
-                            cold_bytes < std::numeric_limits<uint64_t>::max()) {
+                        if (cold_bytes_ok && cold_bytes > 0ULL && cold_bytes < std::numeric_limits<uint64_t>::max()) {
                             in.cold_upload_bytes_known = true;
                             in.cold_upload_bytes = cold_bytes;
-                            const uint64_t cur_res = GetStoreResidentBytesSafe(src);
-                            in.cold_upload_fits_vram =
-                                !IsVramTightForColdBaseLoadStorage(
-                                    state.device_id, cur_res, cold_bytes);
+                            in.cold_upload_fits_vram = !IsVramTightForColdBaseLoadStorage(
+                                state.device_id, GetStoreResidentBytesSafe(src), cold_bytes);
                         }
                     }
                 }
             }
         }
     }
+#else
+    (void)stacked_filter_opt;
 #endif
 
     const bool passthrough_ready =
@@ -1514,7 +1490,12 @@ AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode
         }
     }
 
-    return AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
+    const AqeScanModeDecision dec = AqeRuntimeDriver::SelectAqeScanMode(in, prof_opt, drv_opt);
+    if (stacked_filter_accepted_out != nullptr) {
+        *stacked_filter_accepted_out =
+            fused_filter_used && (dec.mode == AqeScanMorselChoice::WholeFilteredCompressedScan);
+    }
+    return dec;
 }
 
 bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &sn, MorselMode &mode, uint64_t &mrows, uint32_t &ns) {
@@ -1653,15 +1634,17 @@ bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNod
     const PhysicalNodePlan &root_plan = (plan_opt != nullptr) ? *plan_opt : root.phys_plan;
     const PhysicalNodePlan *leaf_plan = (leaf == &root && plan_opt != nullptr) ? plan_opt : &leaf->phys_plan;
     const DeviceId dev = sctx.GetDeviceId(); const int32_t d32 = static_cast<int32_t>(dev); const auto &papi = GetPrimitivesApi();
-    const AqeScanModeDecision scan_dec = SelectScanMorselMode(state, *leaf, leaf_plan, false);
+    const ExecNode *cand_fflt =
+        (!ops_bu.empty() && ops_bu[0]->kind == ExecNodeKind::FILTER && leaf->kind == ExecNodeKind::SEQ_SCAN)
+            ? ops_bu[0]
+            : nullptr;
+    bool stacked_filter_accepted = false;
+    const AqeScanModeDecision scan_dec =
+        SelectScanMorselMode(state, *leaf, leaf_plan, false, cand_fflt, &stacked_filter_accepted);
     const bool sreq = (scan_dec.mode == AqeScanMorselChoice::StreamingRowGroup);
     const bool is_whole_filtered =
         (scan_dec.mode == AqeScanMorselChoice::WholeFilteredCompressedScan);
-    const ExecNode *fflt =
-        (!sreq && !is_whole_filtered && !ops_bu.empty() &&
-         ops_bu[0]->kind == ExecNodeKind::FILTER && leaf->kind == ExecNodeKind::SEQ_SCAN)
-            ? ops_bu[0]
-            : nullptr;
+    const ExecNode *fflt = (!sreq && (!is_whole_filtered || stacked_filter_accepted)) ? cand_fflt : nullptr;
     std::vector<const ExecNode *> rem(fflt ? (ops_bu.begin() + 1) : ops_bu.begin(), ops_bu.end());
     bool allow_lazy_vc = true, any_rem_filter = false, rem_proj_safe = !rem.empty();
     for (size_t i = 0u; i < rem.size(); ++i) {

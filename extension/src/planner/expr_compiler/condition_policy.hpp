@@ -15,6 +15,46 @@ namespace duckdb {
 namespace tenzza {
 namespace condition_policy {
 
+inline bool IsConstPatternRegexpPred(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const auto &fn = expr.Cast<BoundFunctionExpression>();
+    const std::string n = CanonicalFuncName(fn);
+    if (n != "regexp_matches" && n != "regexp_full_match") return false;
+    if (fn.children.size() < 2u || fn.children.size() > 3u || !fn.children[0] || !fn.children[1]) {
+        return false;
+    }
+    if (fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
+    if (fn.children.size() == 3u &&
+        (!fn.children[2] || fn.children[2]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool ExprCanThrowIgnoringConstRegexp(const Expression &expr) {
+    const auto cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (IsConstPatternRegexpPred(expr)) {
+            return ExprCanThrowIgnoringConstRegexp(*fn.children[0]);
+        }
+        if (fn.function.errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR) return true;
+    } else if (cls == ExpressionClass::BOUND_CAST) {
+        const auto &cast = expr.Cast<BoundCastExpression>();
+        if (!cast.child) return true;
+        const auto &child_type = cast.child->return_type;
+        if (cast.return_type.id() != child_type.id() &&
+            LogicalType::ForceMaxLogicalType(cast.return_type, child_type) == child_type.id()) {
+            return true;
+        }
+    }
+    bool can_throw = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!can_throw && ExprCanThrowIgnoringConstRegexp(child)) can_throw = true;
+    });
+    return can_throw;
+}
+
 // Some DuckDB 1.3 functions can still fail on device even when their bound
 // expression omits the error annotation. Keep that knowledge in the planner.
 inline bool NeedsDeviceCheck(const Expression &expr) {
@@ -22,6 +62,10 @@ inline bool NeedsDeviceCheck(const Expression &expr) {
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         const std::string n = CanonicalFuncName(fn);
+        if ((n == "regexp_matches" || n == "regexp_full_match") &&
+            !IsConstPatternRegexpPred(expr)) {
+            return true;
+        }
         static const char *const checked[] = {
             "error", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "chr", "lpad",
             "rpad", "hamming", "jaccard", "damerau_levenshtein", "decode", "from_hex", "from_base64",
@@ -64,7 +108,7 @@ inline bool NeedsDeviceCheck(const Expression &expr) {
 }
 
 inline bool NeedsActiveRows(const Expression &expr) {
-    return expr.IsVolatile() || expr.CanThrow() || NeedsDeviceCheck(expr);
+    return expr.IsVolatile() || ExprCanThrowIgnoringConstRegexp(expr) || NeedsDeviceCheck(expr);
 }
 
 } // namespace condition_policy

@@ -87,7 +87,7 @@ bool PredMayThrowAtRuntimeImpl(const Expression &expr) {
                 !(dst.id() == LogicalTypeId::DOUBLE && (src.id() == LogicalTypeId::FLOAT || ast_analysis::IsIntegralTypeId(src.id())))) ||
                PredMayThrowAtRuntimeImpl(*bc.child);
     }
-    if (expr.CanThrow()) return true;
+    if (condition_policy::ExprCanThrowIgnoringConstRegexp(expr)) return true;
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         const std::string n = CanonicalFuncName(fn);

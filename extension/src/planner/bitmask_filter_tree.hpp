@@ -4,7 +4,9 @@
 // Strict -std=c++11; ZERO executor/ or optimizer/ includes; ZERO static estimates.
 #pragma once
 
+#include "plan/func_alias_canonical.hpp"
 #include "planner/expr_ast_analysis.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "tenzza_string_api.h"
 
@@ -16,8 +18,10 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -43,7 +47,8 @@ enum class BitmaskFilterNodeKind : uint8_t {
     OR_NODE = 2,
     STRING_OPS_CONJ = 3,
     STRING_OPS_DISJ = 4,
-    FIXED_EXPR = 5
+    FIXED_EXPR = 5,
+    GENERAL_BOOL_EXPR = 6
 };
 
 struct BitmaskFilterNode {
@@ -232,6 +237,76 @@ inline bool IsFixedBitmaskLeafAst(const Expression &expr,
         }
     }
     return true;
+}
+
+inline bool ExprHasDivModOpAst(const Expression &expr) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const std::string ln = CanonicalFuncName(expr.Cast<BoundFunctionExpression>());
+        if (ln == "/" || ln == "//" || ln == "%" || ln == "div" || ln == "mod" ||
+            ln == "fdiv" || ln == "fmod") {
+            return true;
+        }
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &ch) {
+        if (!found && ExprHasDivModOpAst(ch)) found = true;
+    });
+    return found;
+}
+
+inline bool IsGeneralBitmaskLeafAst(const Expression &expr,
+                                    const std::vector<LogicalType> &col_types,
+                                    const std::unordered_map<uint64_t, size_t> &bind_to_slot,
+                                    const std::vector<uint8_t> &col_eligible) {
+    if (expr.return_type.id() != LogicalTypeId::BOOLEAN ||
+        expr.IsVolatile() || expr.HasSubquery() || ast_analysis::ExprContainsErrorFunc(expr) ||
+        condition_policy::NeedsActiveRows(expr) || ExprHasDivModOpAst(expr) ||
+        !ast_analysis::IsNonThrowingExpr(expr, ast_analysis::NonThrowingProofMode::PAYLOAD_PRUNER)) {
+        return false;
+    }
+    ast_analysis::CheckNonBinaryCollationOrThrowAst(expr);
+    std::unordered_set<uint64_t> binds;
+    std::unordered_set<idx_t> refs;
+    bool bad = false;
+    if (!ast_analysis::CollectExprRefsAst(expr, binds, refs, bad) || bad ||
+        (binds.empty() && refs.empty())) {
+        return false;
+    }
+    for (auto it = binds.begin(); it != binds.end(); ++it) {
+        auto sit = bind_to_slot.find(*it);
+        if (sit == bind_to_slot.end() || sit->second >= col_types.size() ||
+            (sit->second < col_eligible.size() && col_eligible[sit->second] == 0u)) {
+            return false;
+        }
+        ast_analysis::CheckNonBinaryCollationTypeOrThrowAst(col_types[sit->second]);
+    }
+    for (auto it = refs.begin(); it != refs.end(); ++it) {
+        const size_t s = static_cast<size_t>(*it);
+        if (s >= col_types.size() || (s < col_eligible.size() && col_eligible[s] == 0u)) {
+            return false;
+        }
+        ast_analysis::CheckNonBinaryCollationTypeOrThrowAst(col_types[s]);
+    }
+    return true;
+}
+
+inline bool HasFastBitmaskLeaf(const BitmaskFilterNode &nd) {
+    switch (nd.kind) {
+    case BitmaskFilterNodeKind::CONST_FALSE:
+    case BitmaskFilterNodeKind::STRING_OPS_CONJ:
+    case BitmaskFilterNodeKind::STRING_OPS_DISJ:
+    case BitmaskFilterNodeKind::FIXED_EXPR:
+        return true;
+    case BitmaskFilterNodeKind::AND_NODE:
+    case BitmaskFilterNodeKind::OR_NODE:
+        for (size_t i = 0u; i < nd.children.size(); ++i) {
+            if (HasFastBitmaskLeaf(nd.children[i])) return true;
+        }
+        return false;
+    case BitmaskFilterNodeKind::GENERAL_BOOL_EXPR:
+    default:
+        return false;
+    }
 }
 
 inline bool ExtractVarcharInListNodeAst(const BoundOperatorExpression &op,
@@ -429,6 +504,7 @@ inline bool BuildBitmaskFilterNodeRec(const Expression &expr,
                 if (k == BitmaskFilterNodeKind::FIXED_EXPR) return 0;
                 if (k == BitmaskFilterNodeKind::STRING_OPS_CONJ ||
                     k == BitmaskFilterNodeKind::STRING_OPS_DISJ) return 1;
+                if (k == BitmaskFilterNodeKind::GENERAL_BOOL_EXPR) return 3;
                 return 2;
             };
             std::stable_sort(kids.begin(), kids.end(),
@@ -462,6 +538,12 @@ inline bool BuildBitmaskFilterNodeRec(const Expression &expr,
         out.fixed_expr = &expr;
         return true;
     }
+    if (IsGeneralBitmaskLeafAst(expr, col_types, bind_to_slot, col_eligible)) {
+        out = BitmaskFilterNode();
+        out.kind = BitmaskFilterNodeKind::GENERAL_BOOL_EXPR;
+        out.fixed_expr = &expr;
+        return true;
+    }
     return false;
 }
 
@@ -476,7 +558,13 @@ inline bool BuildBitmaskFilterTree(const Expression &expr,
     }
     ast_analysis::CheckNonBinaryCollationOrThrowAst(expr);
     size_t budget = kMaxTreeNodes;
-    return BuildBitmaskFilterNodeRec(expr, col_types, bind_to_slot, col_eligible, 0, budget, out);
+    BitmaskFilterNode built;
+    if (!BuildBitmaskFilterNodeRec(expr, col_types, bind_to_slot, col_eligible, 0, budget, built) ||
+        !HasFastBitmaskLeaf(built)) {
+        return false;
+    }
+    out = std::move(built);
+    return true;
 }
 
 } // namespace bitmask_filter
