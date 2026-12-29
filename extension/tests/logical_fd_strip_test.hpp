@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit tests for Logical Rule 10: FunctionalDependencyStrip.
+// Included inside anonymous namespace of tests/logical_optimizer_test.cpp (strict -std=c++11).
+#pragma once
+
+const LogicalAggregate *FindFirstLogicalAgg(const LogicalOperator &op) {
+    if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        return &op.Cast<LogicalAggregate>();
+    }
+    for (size_t c = 0u; c < op.children.size(); ++c) {
+        if (op.children[c]) {
+            const LogicalAggregate *found = FindFirstLogicalAgg(*op.children[c]);
+            if (found != nullptr) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void TestLogicalFdAggregateStripRule() {
+    DuckDB db(nullptr);
+    LoadTenzzaStatic(db);
+    Connection con(db);
+
+    // 11a. Inline GROUP BY k, k + 1, error(k) -> strips k + 1, keeps k and error(k),
+    //      preserves exact output arity/order/types, passes VerifyLogicalPlanInvariants,
+    //      and is idempotent on second application.
+    {
+        auto scan = MakeBaseChunkScan(*con.context, 10u, {LogicalType::BIGINT, LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> aggs;
+        aggs.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+        auto agg = make_uniq<LogicalAggregate>(11u, 12u, std::move(aggs));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(10u, 0u)));
+        vector<unique_ptr<Expression>> add_args;
+        add_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(10u, 0u)));
+        add_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+        agg->groups.push_back(MakeFuncExpr("+", LogicalType::BIGINT, std::move(add_args)));
+        vector<unique_ptr<Expression>> err_args;
+        err_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(10u, 0u)));
+        agg->groups.push_back(MakeFuncExpr("error", LogicalType::BIGINT, std::move(err_args)));
+        agg->children.push_back(std::move(scan));
+
+        // Add an ancestor LogicalProjection referencing all 4 outputs of agg.
+        vector<unique_ptr<Expression>> top_exprs;
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(11u, 0u)));
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(11u, 1u)));
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(11u, 2u)));
+        top_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(12u, 0u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(13u, std::move(top_exprs));
+        plan->children.push_back(std::move(agg));
+        plan->ResolveOperatorTypes();
+
+        uint32_t stripped = 0u;
+        auto rule = MakeFunctionalDependencyStripRule(&stripped);
+        CHECK_TRUE(rule->Apply(*con.context, plan), "11a: inline FD strip must fire");
+        CHECK_TRUE(stripped == 1u, "11a: exactly k + 1 stripped; error(k) preserved");
+        VerifyLogicalPlanInvariants(*plan, "FdStrip_11a");
+
+        const LogicalAggregate *agg_after = FindFirstLogicalAgg(*plan);
+        CHECK_TRUE(agg_after != nullptr && agg_after->groups.size() == 2u,
+                   "11a: agg.groups shrunk from 3 to 2");
+        CHECK_TRUE(plan->types.size() == 4u && plan->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                       plan->children[0]->types.size() == 4u,
+                   "11a: wrapper LogicalProjection preserves exact 4-column output arity");
+
+        // Idempotency check: second application must be a no-op.
+        CHECK_TRUE(!rule->Apply(*con.context, plan), "11a: second application must be idempotent no-op");
+        CHECK_TRUE(stripped == 1u, "11a: stripped count unchanged on re-run");
+    }
+
+    // 11b. Child LogicalProjection unwrapping + dead-slot pruning!
+    //      cproj has [k, k - 1, k - 2, v]; agg groups by [cproj.0, cproj.1, cproj.2] with SUM(cproj.3).
+    //      Derived slots (k - 1, k - 2) must be pruned from cproj; k and v must stay & remap cleanly.
+    {
+        auto scan = MakeBaseChunkScan(*con.context, 20u, {LogicalType::INTEGER, LogicalType::BIGINT});
+        vector<unique_ptr<Expression>> cproj_exprs;
+        cproj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(20u, 0u)));
+        {
+            vector<unique_ptr<Expression>> a1;
+            a1.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(20u, 0u)));
+            a1.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+            cproj_exprs.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(a1)));
+        }
+        {
+            vector<unique_ptr<Expression>> a2;
+            a2.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(20u, 0u)));
+            a2.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+            cproj_exprs.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(a2)));
+        }
+        cproj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(20u, 1u)));
+        auto cproj = make_uniq<LogicalProjection>(21u, std::move(cproj_exprs));
+        cproj->children.push_back(std::move(scan));
+
+        vector<unique_ptr<Expression>> aggs;
+        vector<unique_ptr<Expression>> sum_args;
+        sum_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(21u, 3u)));
+        aggs.push_back(MakeAggExpr("sum", LogicalType::HUGEINT, std::move(sum_args)));
+        auto agg = make_uniq<LogicalAggregate>(22u, 23u, std::move(aggs));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(21u, 0u)));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(21u, 1u)));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(21u, 2u)));
+        GroupingSet gs;
+        gs.insert(0u);
+        gs.insert(1u);
+        gs.insert(2u);
+        agg->grouping_sets.push_back(std::move(gs));
+        agg->children.push_back(std::move(cproj));
+
+        unique_ptr<LogicalOperator> plan = std::move(agg);
+        plan->ResolveOperatorTypes();
+
+        uint32_t stripped = 0u;
+        auto rule = MakeFunctionalDependencyStripRule(&stripped);
+        CHECK_TRUE(rule->Apply(*con.context, plan), "11b: child-projection FD strip must fire");
+        CHECK_TRUE(stripped == 2u, "11b: 2 derived keys stripped");
+        VerifyLogicalPlanInvariants(*plan, "FdStrip_11b");
+
+        const LogicalAggregate *agg_after = FindFirstLogicalAgg(*plan);
+        CHECK_TRUE(agg_after != nullptr && agg_after->groups.size() == 1u,
+                   "11b: agg.groups shrunk from 3 to 1");
+        CHECK_TRUE(agg_after != nullptr && agg_after->grouping_sets.size() == 1u &&
+                       agg_after->grouping_sets[0].size() == 1u &&
+                       agg_after->grouping_sets[0].count(0u) == 1u,
+                   "11b: single grouping_set synced to {0}");
+        CHECK_TRUE(agg_after != nullptr && agg_after->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                       agg_after->children[0]->expressions.size() == 2u,
+                   "11b: dead derived slots pruned from child LogicalProjection (4 -> 2)");
+    }
+
+    // 11c. Child-projection slot referenced by BOTH a stripped group key AND an aggregate
+    //      argument (SUM(k - 1)) MUST NOT be pruned from cproj; duplicate bare key still stripped.
+    {
+        auto scan = MakeBaseChunkScan(*con.context, 30u, {LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> cproj_exprs;
+        cproj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(30u, 0u)));
+        cproj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(30u, 0u)));
+        {
+            vector<unique_ptr<Expression>> a1;
+            a1.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(30u, 0u)));
+            a1.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+            cproj_exprs.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(a1)));
+        }
+        auto cproj = make_uniq<LogicalProjection>(31u, std::move(cproj_exprs));
+        cproj->children.push_back(std::move(scan));
+
+        vector<unique_ptr<Expression>> aggs;
+        vector<unique_ptr<Expression>> sum_args;
+        sum_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(31u, 2u)));
+        aggs.push_back(MakeAggExpr("sum", LogicalType::HUGEINT, std::move(sum_args)));
+        auto agg = make_uniq<LogicalAggregate>(32u, 33u, std::move(aggs));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(31u, 2u)));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(31u, 0u)));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(31u, 1u)));
+        agg->children.push_back(std::move(cproj));
+
+        unique_ptr<LogicalOperator> plan = std::move(agg);
+        plan->ResolveOperatorTypes();
+
+        uint32_t stripped = 0u;
+        auto rule = MakeFunctionalDependencyStripRule(&stripped);
+        CHECK_TRUE(rule->Apply(*con.context, plan), "11c: dependent-before-base + dup key must fire");
+        CHECK_TRUE(stripped == 2u, "11c: both k - 1 (idx 0) and duplicate k (idx 2) stripped");
+        VerifyLogicalPlanInvariants(*plan, "FdStrip_11c");
+
+        const LogicalAggregate *agg_after = FindFirstLogicalAgg(*plan);
+        CHECK_TRUE(agg_after != nullptr && agg_after->groups.size() == 1u, "11c: 1 base key kept");
+        // Slot 1 (duplicate k) pruned, slot 2 (k - 1) kept because SUM(cproj.2) still references it!
+        CHECK_TRUE(agg_after != nullptr && agg_after->children[0]->expressions.size() == 2u,
+                   "11c: dup-only slot pruned while agg-used slot preserved (3 -> 2)");
+    }
+
+    // 11d. Unsound base types MUST decline: FLOAT, DOUBLE, TIME_TZ, INTERVAL, NOCASE VARCHAR.
+    {
+        const LogicalType unsound_types[5] = {
+            LogicalType::FLOAT,
+            LogicalType::DOUBLE,
+            LogicalType::TIME_TZ,
+            LogicalType::INTERVAL,
+            LogicalType::VARCHAR_COLLATION("NOCASE"),
+        };
+        for (size_t i = 0u; i < 5u; ++i) {
+            const idx_t base_t = static_cast<idx_t>(40u + i * 3u);
+            auto scan = MakeBaseChunkScan(*con.context, base_t, {unsound_types[i]});
+            vector<unique_ptr<Expression>> aggs;
+            aggs.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+            auto agg = make_uniq<LogicalAggregate>(base_t + 1u, base_t + 2u, std::move(aggs));
+            agg->groups.push_back(make_uniq<BoundColumnRefExpression>(unsound_types[i], ColumnBinding(base_t, 0u)));
+            vector<unique_ptr<Expression>> fn_args;
+            fn_args.push_back(make_uniq<BoundColumnRefExpression>(unsound_types[i], ColumnBinding(base_t, 0u)));
+            agg->groups.push_back(MakeFuncExpr("lower", LogicalType::VARCHAR, std::move(fn_args)));
+            agg->children.push_back(std::move(scan));
+            unique_ptr<LogicalOperator> plan = std::move(agg);
+            plan->ResolveOperatorTypes();
+
+            uint32_t stripped = 0u;
+            auto rule = MakeFunctionalDependencyStripRule(&stripped);
+            CHECK_TRUE(!rule->Apply(*con.context, plan) && stripped == 0u,
+                       std::string("11d: unsound base type must decline: ") + unsound_types[i].ToString());
+        }
+    }
+
+    // 11e. GROUPING SETS (>1 sets) and constant-only extra group key MUST decline;
+    //      sound discrete types (UHUGEINT, UUID, binary VARCHAR) MUST accept.
+    {
+        auto scan = MakeBaseChunkScan(*con.context, 60u, {LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> aggs;
+        aggs.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+        auto agg = make_uniq<LogicalAggregate>(61u, 62u, std::move(aggs));
+        agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(60u, 0u)));
+        vector<unique_ptr<Expression>> add_args;
+        add_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(60u, 0u)));
+        add_args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        agg->groups.push_back(MakeFuncExpr("+", LogicalType::INTEGER, std::move(add_args)));
+        GroupingSet gs0;
+        gs0.insert(0u);
+        gs0.insert(1u);
+        GroupingSet gs1;
+        gs1.insert(0u);
+        agg->grouping_sets.push_back(std::move(gs0));
+        agg->grouping_sets.push_back(std::move(gs1));
+        agg->children.push_back(std::move(scan));
+        unique_ptr<LogicalOperator> plan = std::move(agg);
+        plan->ResolveOperatorTypes();
+
+        auto rule = MakeFunctionalDependencyStripRule();
+        CHECK_TRUE(!rule->Apply(*con.context, plan), "11e: multi-GROUPING-SETS aggregate must decline");
+    }
+    {
+        const LogicalType sound_types[3] = {
+            LogicalType::UHUGEINT,
+            LogicalType::UUID,
+            LogicalType::VARCHAR,
+        };
+        for (size_t i = 0u; i < 3u; ++i) {
+            const idx_t base_t = static_cast<idx_t>(70u + i * 3u);
+            auto scan = MakeBaseChunkScan(*con.context, base_t, {sound_types[i]});
+            vector<unique_ptr<Expression>> aggs;
+            aggs.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+            auto agg = make_uniq<LogicalAggregate>(base_t + 1u, base_t + 2u, std::move(aggs));
+            agg->groups.push_back(make_uniq<BoundColumnRefExpression>(sound_types[i], ColumnBinding(base_t, 0u)));
+            vector<unique_ptr<Expression>> fn_args;
+            fn_args.push_back(make_uniq<BoundColumnRefExpression>(sound_types[i], ColumnBinding(base_t, 0u)));
+            agg->groups.push_back(MakeFuncExpr("lower", LogicalType::VARCHAR, std::move(fn_args)));
+            agg->children.push_back(std::move(scan));
+            unique_ptr<LogicalOperator> plan = std::move(agg);
+            plan->ResolveOperatorTypes();
+
+            auto rule = MakeFunctionalDependencyStripRule();
+            CHECK_TRUE(rule->Apply(*con.context, plan),
+                       std::string("11e: sound base type must accept: ") + sound_types[i].ToString());
+            VerifyLogicalPlanInvariants(*plan, "FdStrip_11e_sound");
+        }
+    }
+
+    // 11f. End-to-end SQL via LogicalPassManager("LogicalRewrites") + tenzza_disable_rule toggle.
+    {
+        CHECK_TRUE(!con.Query("CREATE TABLE fd_sql_t(k INT, v BIGINT)")->HasError(), "11f: create table");
+        CHECK_TRUE(!con.Query("INSERT INTO fd_sql_t SELECT (i % 16)::INT, i::BIGINT FROM range(100) t(i)")->HasError(),
+                   "11f: insert rows");
+        const std::string sql =
+            "SELECT k, k - 1, k - 2, COUNT(*) AS c FROM fd_sql_t GROUP BY 1, 2, 3 ORDER BY c DESC LIMIT 5";
+
+        // Enabled: auto-registered in LogicalRewrites batch -> fires and shrinks agg.groups to 1.
+        unique_ptr<LogicalOperator> plan = PlanSql(con, sql, false);
+        const LogicalAggregate *agg_before = FindFirstLogicalAgg(*plan);
+        CHECK_TRUE(agg_before != nullptr && agg_before->groups.size() == 3u,
+                   "11f: initial SQL plan starts with 3 group keys");
+        LogicalPassManager pm;
+        std::vector<unique_ptr<LogicalRule>> fp_batch;
+        pm.AddFixedPointBatch("LogicalRewrites", std::move(fp_batch), 4u);
+        PlanningTelemetry tel;
+        CHECK_TRUE(pm.Run(*con.context, plan, &tel), "11f: LogicalRewrites must fire FunctionalDependencyStrip");
+        CHECK_TRUE(ContainsStr(tel.fired_rules, "FunctionalDependencyStrip"),
+                   "11f: fired_rules contains FunctionalDependencyStrip");
+        VerifyLogicalPlanInvariants(*plan, "FdStrip_11f_enabled");
+        const LogicalAggregate *agg_after = FindFirstLogicalAgg(*plan);
+        CHECK_TRUE(agg_after != nullptr && agg_after->groups.size() == 1u,
+                   "11f: SQL plan shrunk to 1 group key");
+
+        // Disabled via SET tenzza_disable_rule = 'FunctionalDependencyStrip'.
+        CHECK_TRUE(!con.Query("SET tenzza_disable_rule = 'FunctionalDependencyStrip'")->HasError(),
+                   "11f: SET tenzza_disable_rule must succeed");
+        unique_ptr<LogicalOperator> plan_dis = PlanSql(con, sql, false);
+        PlanningTelemetry tel_dis;
+        pm.Run(*con.context, plan_dis, &tel_dis);
+        CHECK_TRUE(!ContainsStr(tel_dis.fired_rules, "FunctionalDependencyStrip"),
+                   "11f: disabled FunctionalDependencyStrip must not fire");
+        CHECK_TRUE(tel_dis.disabled_rules == "FunctionalDependencyStrip",
+                   "11f: telemetry disabled_rules records FunctionalDependencyStrip");
+        const LogicalAggregate *agg_dis = FindFirstLogicalAgg(*plan_dis);
+        CHECK_TRUE(agg_dis != nullptr && agg_dis->groups.size() == 3u,
+                   "11f: disabled plan keeps all 3 group keys");
+        CHECK_TRUE(!con.Query("SET tenzza_disable_rule = ''")->HasError(), "11f: reset disable_rule");
+    }
+
+    // 11g. P0-1 regression: short-circuiting LogicalLimit declines Pass-2 derived-key
+    //      hoisting (preserving Pass-1 duplicate bare-key stripping), while full pipeline
+    //      breakers (LogicalTopN / LogicalOrder) still allow derived-key stripping.
+    {
+        // (1) LogicalLimit(1) directly above LogicalAggregate(GROUP BY k, k - 1): must decline.
+        auto scan1 = MakeBaseChunkScan(*con.context, 90u, {LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> aggs1;
+        aggs1.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+        auto agg1 = make_uniq<LogicalAggregate>(91u, 92u, std::move(aggs1));
+        agg1->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(90u, 0u)));
+        vector<unique_ptr<Expression>> sub1;
+        sub1.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(90u, 0u)));
+        sub1.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        agg1->groups.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(sub1)));
+        agg1->children.push_back(std::move(scan1));
+
+        unique_ptr<LogicalOperator> lim1 =
+            make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(1), BoundLimitNode());
+        lim1->children.push_back(std::move(agg1));
+        lim1->ResolveOperatorTypes();
+
+        uint32_t stripped1 = 0u;
+        auto rule1 = MakeFunctionalDependencyStripRule(&stripped1);
+        CHECK_TRUE(!rule1->Apply(*con.context, lim1) && stripped1 == 0u,
+                   "11g(1): LogicalLimit above LogicalAggregate must decline Pass-2 derived key");
+        const LogicalAggregate *a1 = FindFirstLogicalAgg(*lim1);
+        CHECK_TRUE(a1 != nullptr && a1->groups.size() == 2u,
+                   "11g(1): both k and k - 1 remain inside agg.groups under LogicalLimit");
+
+        // (2) LogicalLimit(1) -> LogicalProjection -> LogicalAggregate(GROUP BY k, k, k - 1):
+        //     Pass-1 strips duplicate bare k; Pass-2 declines derived k - 1.
+        auto scan2 = MakeBaseChunkScan(*con.context, 95u, {LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> aggs2;
+        aggs2.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+        auto agg2 = make_uniq<LogicalAggregate>(96u, 97u, std::move(aggs2));
+        agg2->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(95u, 0u)));
+        agg2->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(95u, 0u)));
+        vector<unique_ptr<Expression>> sub2;
+        sub2.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(95u, 0u)));
+        sub2.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        agg2->groups.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(sub2)));
+        agg2->children.push_back(std::move(scan2));
+
+        vector<unique_ptr<Expression>> mid_exprs2;
+        mid_exprs2.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(96u, 0u)));
+        mid_exprs2.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(96u, 2u)));
+        mid_exprs2.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(97u, 0u)));
+        auto proj2 = make_uniq<LogicalProjection>(98u, std::move(mid_exprs2));
+        proj2->children.push_back(std::move(agg2));
+
+        unique_ptr<LogicalOperator> lim2 =
+            make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(1), BoundLimitNode());
+        lim2->children.push_back(std::move(proj2));
+        lim2->ResolveOperatorTypes();
+
+        uint32_t stripped2 = 0u;
+        auto rule2 = MakeFunctionalDependencyStripRule(&stripped2);
+        CHECK_TRUE(rule2->Apply(*con.context, lim2) && stripped2 == 1u,
+                   "11g(2): Pass-1 duplicate bare k stripped while Pass-2 k - 1 declined under Limit");
+        VerifyLogicalPlanInvariants(*lim2, "FdStrip_11g_limit_dup");
+        const LogicalAggregate *a2 = FindFirstLogicalAgg(*lim2);
+        CHECK_TRUE(a2 != nullptr && a2->groups.size() == 2u,
+                   "11g(2): agg.groups shrinks 3 -> 2 (keeping k and k - 1)");
+
+        // (3) LogicalTopN above LogicalAggregate(GROUP BY k, k - 1): full breaker -> strips k - 1.
+        auto scan3 = MakeBaseChunkScan(*con.context, 100u, {LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> aggs3;
+        aggs3.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+        auto agg3 = make_uniq<LogicalAggregate>(101u, 102u, std::move(aggs3));
+        agg3->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(100u, 0u)));
+        vector<unique_ptr<Expression>> sub3;
+        sub3.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(100u, 0u)));
+        sub3.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        agg3->groups.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(sub3)));
+        agg3->children.push_back(std::move(scan3));
+
+        vector<BoundOrderByNode> orders3;
+        orders3.emplace_back(
+            OrderType::DESCENDING, OrderByNullType::NULLS_LAST,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(102u, 0u)));
+        unique_ptr<LogicalOperator> topn3 = make_uniq<LogicalTopN>(std::move(orders3), 1u, 0u);
+        topn3->children.push_back(std::move(agg3));
+        topn3->ResolveOperatorTypes();
+
+        uint32_t stripped3 = 0u;
+        auto rule3 = MakeFunctionalDependencyStripRule(&stripped3);
+        CHECK_TRUE(rule3->Apply(*con.context, topn3) && stripped3 == 1u,
+                   "11g(3): LogicalTopN above LogicalAggregate must still strip derived k - 1");
+        VerifyLogicalPlanInvariants(*topn3, "FdStrip_11g_topn");
+        const LogicalAggregate *a3 = FindFirstLogicalAgg(*topn3);
+        CHECK_TRUE(a3 != nullptr && a3->groups.size() == 1u,
+                   "11g(3): LogicalTopN plan shrunk to 1 group key");
+
+        // (4) LogicalLimit -> LogicalOrder -> LogicalAggregate(GROUP BY k, k - 1):
+        //     intervening LogicalOrder is a full breaker -> strips k - 1.
+        auto scan4 = MakeBaseChunkScan(*con.context, 105u, {LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> aggs4;
+        aggs4.push_back(MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>()));
+        auto agg4 = make_uniq<LogicalAggregate>(106u, 107u, std::move(aggs4));
+        agg4->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(105u, 0u)));
+        vector<unique_ptr<Expression>> sub4;
+        sub4.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(105u, 0u)));
+        sub4.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        agg4->groups.push_back(MakeFuncExpr("-", LogicalType::INTEGER, std::move(sub4)));
+        agg4->children.push_back(std::move(scan4));
+
+        vector<BoundOrderByNode> orders4;
+        orders4.emplace_back(
+            OrderType::DESCENDING, OrderByNullType::NULLS_LAST,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(107u, 0u)));
+        auto ord4 = make_uniq<LogicalOrder>(std::move(orders4));
+        ord4->children.push_back(std::move(agg4));
+        unique_ptr<LogicalOperator> lim4 =
+            make_uniq<LogicalLimit>(BoundLimitNode::ConstantValue(1), BoundLimitNode());
+        lim4->children.push_back(std::move(ord4));
+        lim4->ResolveOperatorTypes();
+
+        uint32_t stripped4 = 0u;
+        auto rule4 = MakeFunctionalDependencyStripRule(&stripped4);
+        CHECK_TRUE(rule4->Apply(*con.context, lim4) && stripped4 == 1u,
+                   "11g(4): LogicalLimit over LogicalOrder must still strip derived k - 1");
+        VerifyLogicalPlanInvariants(*lim4, "FdStrip_11g_limit_order");
+        const LogicalAggregate *a4 = FindFirstLogicalAgg(*lim4);
+        CHECK_TRUE(a4 != nullptr && a4->groups.size() == 1u,
+                   "11g(4): LogicalLimit over LogicalOrder shrunk to 1 group key");
+    }
+}

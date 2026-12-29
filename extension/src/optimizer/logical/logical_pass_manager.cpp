@@ -529,6 +529,9 @@ void LogicalPassManager::AddFixedPointBatch(const std::string &batch_name,
         if (!has_rule("PushJoinBelowOuterJoin")) {
             batch.rules.push_back(MakePushJoinBelowOuterJoinRule());
         }
+        if (!has_rule("FunctionalDependencyStrip")) {
+            batch.rules.push_back(MakeFunctionalDependencyStripRule());
+        }
     }
     batches_.push_back(std::move(batch));
 }

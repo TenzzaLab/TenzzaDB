@@ -85,6 +85,7 @@ unique_ptr<LogicalRule> MakeFilterProvenanceRule(const TenzzaSemanticFilterCaptu
                                                  bool *rejected_out = nullptr);
 unique_ptr<LogicalRule> MakeLeftJoinIsNullToAntiRule(uint32_t *rewritten_out = nullptr);
 unique_ptr<LogicalRule> MakePushJoinBelowOuterJoinRule(uint32_t *pushed_out = nullptr);
+unique_ptr<LogicalRule> MakeFunctionalDependencyStripRule(uint32_t *stripped_out = nullptr);
 
 // Runs the post-DuckDB logical optimizer pipeline (LogicalPassManager + join reordering)
 // with white-box PlanningTelemetry output. Defined in `planner/gpu_post_optimizer.cpp`.

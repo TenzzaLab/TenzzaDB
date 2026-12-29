@@ -13,7 +13,8 @@ list(
   src/optimizer/logical/rules/inline_logical_cse.cpp
   src/optimizer/logical/rules/collapse_trivial_projections.cpp
   src/optimizer/logical/rules/filter_provenance.cpp
-  src/optimizer/logical/rules/outer_join_rewrites.cpp)
+  src/optimizer/logical/rules/outer_join_rewrites.cpp
+  src/optimizer/logical/rules/fd_aggregate_strip.cpp)
 
 add_executable(
   tenzza_logical_optimizer_test

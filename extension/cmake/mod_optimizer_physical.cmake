@@ -9,7 +9,6 @@ list(
   src/optimizer/cost/column_stats_provider.cpp
   src/optimizer/physical/physical_pass_manager.cpp
   src/optimizer/physical/rules/dag_cte_and_rollup_share.cpp
-  src/optimizer/physical/rules/fd_strip.cpp
   src/optimizer/physical/rules/dict_propagation_rule.cpp
   src/optimizer/physical/cost_selectors/join_cost_selectors.cpp
   src/optimizer/physical/cost_selectors/agg_and_fusion_selectors.cpp
