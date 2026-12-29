@@ -2,7 +2,9 @@
 // Pure-C11-ABI host test driver for TenzzaDB GPU-Based Scheduler (compute-sanitizer
 // memcheck & synccheck target). Links only libtenzza_engine.so via engine/include/.
 
+#include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
+#include "tenzza_storage_api.h"
 #include "tenzza_tzdb_format.h"
 #include "tenzza_version.h"
 
@@ -261,6 +263,658 @@ TenzzaGpuSchedColChunkMeta WriteForBpChunkI64(TempChunkStore &store,
         meta.subpage_entry.sp_offsets[s] = 24u + tzdb_bitpack_bytes_u64(r, bw);
     }
     return meta;
+}
+
+void WriteU16Le(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+void AppendBitmask(std::vector<uint8_t> &buf, const std::vector<uint8_t> *valid_flags, uint32_t n,
+                   uint32_t &val_off_out, uint32_t &val_bytes_out, uint64_t &null_cnt_out,
+                   uint8_t &val_mode_out) {
+    val_off_out = 0u;
+    val_bytes_out = 0u;
+    null_cnt_out = 0ULL;
+    val_mode_out = TZDB_VAL_ALL_VALID;
+    if (valid_flags == nullptr) return;
+    val_mode_out = TZDB_VAL_BITMASK;
+    val_off_out = tzdb_align_up_u32(static_cast<uint32_t>(buf.size()), 8u);
+    val_bytes_out = tzdb_valid_bitmask_bytes(n);
+    buf.resize(val_off_out + val_bytes_out, 0u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((*valid_flags)[i]) {
+            buf[val_off_out + (i >> 3u)] |= static_cast<uint8_t>(1u << (i & 7u));
+        } else {
+            ++null_cnt_out;
+        }
+    }
+}
+
+std::vector<uint8_t> EncodeZstdRawFrame(const uint8_t *src, size_t len) {
+    std::vector<uint8_t> out;
+    out.reserve(len + 16u);
+    const uint8_t hdr[5] = {0x28u, 0xB5u, 0x2Fu, 0xFDu, 0xA0u}; // Magic + FHD (4B FCS, SingleSeg)
+    out.insert(out.end(), hdr, hdr + 5u);
+    uint8_t fcs[4]{};
+    WriteU32Le(fcs, static_cast<uint32_t>(len));
+    out.insert(out.end(), fcs, fcs + 4u);
+    if (len == 0u) {
+        out.push_back(1u);
+        out.push_back(0u);
+        out.push_back(0u);
+        return out;
+    }
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t blk = std::min<size_t>(65536u, len - pos);
+        const bool is_last = (pos + blk == len);
+        const uint32_t bh = (static_cast<uint32_t>(blk) << 3u) | (is_last ? 1u : 0u);
+        out.push_back(static_cast<uint8_t>(bh & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bh >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bh >> 16u) & 0xFFu));
+        out.insert(out.end(), src + pos, src + pos + blk);
+        pos += blk;
+    }
+    return out;
+}
+
+std::vector<uint8_t> CompressOuterBlock(const uint8_t *src, uint32_t len, uint8_t codec,
+                                        uint8_t &used_codec_out) {
+    used_codec_out = codec;
+    if (len == 0u || codec == TENZZA_CODEC_NONE) {
+        used_codec_out = TENZZA_CODEC_NONE;
+        return std::vector<uint8_t>(src, src + len);
+    }
+    if (codec == TENZZA_CODEC_ZSTD) {
+        return EncodeZstdRawFrame(src, len);
+    }
+    const uint32_t max_comp = len * 2u + 4096u;
+    std::vector<uint8_t> dst(max_comp, 0u);
+    TenzzaCodecCompressPageDesc pd{};
+    pd.uncompressed_bytes = len;
+    pd.max_compressed_bytes = max_comp;
+    pd.codec = static_cast<int32_t>(codec);
+    uint32_t comp_bytes = 0u;
+    int32_t pstatus = 0;
+    const int32_t rc = tenzza_codec_compress_batch(
+        &pd, 1u, src, len, dst.data(), dst.size(), TENZZA_CODEC_FLAG_HOST_IO, nullptr,
+        &comp_bytes, &pstatus);
+    if (rc == TENZZA_CODEC_OK && pstatus == TENZZA_CODEC_OK && comp_bytes > 0u) {
+        dst.resize(comp_bytes);
+        return dst;
+    }
+    used_codec_out = TENZZA_CODEC_NONE;
+    return std::vector<uint8_t>(src, src + len);
+}
+
+// Wraps explicit uncompressed block slices into a TZMB outer frame and returns file-relative
+// payload offsets of every block (`block_file_offs_out[b]`, with end sentinel at `[num_blocks]`).
+std::vector<uint8_t> BuildOuterFrame(const std::vector<std::vector<uint8_t>> &blocks,
+                                     uint8_t outer_codec,
+                                     std::vector<uint32_t> &block_file_offs_out,
+                                     uint32_t &total_uncomp_out) {
+    const uint32_t nb = static_cast<uint32_t>(blocks.size());
+    std::vector<TzdbOuterBlockDesc> descs(nb);
+    std::vector<uint8_t> pay;
+    uint32_t total_uncomp = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        uint8_t used_c = outer_codec;
+        std::vector<uint8_t> cb = CompressOuterBlock(
+            blocks[b].data(), static_cast<uint32_t>(blocks[b].size()), outer_codec, used_c);
+        descs[b].payload_offset = static_cast<uint32_t>(pay.size());
+        descs[b].compressed_bytes = static_cast<uint32_t>(cb.size());
+        descs[b].uncompressed_bytes = static_cast<uint32_t>(blocks[b].size());
+        descs[b].codec = used_c;
+        pay.insert(pay.end(), cb.begin(), cb.end());
+        total_uncomp += static_cast<uint32_t>(blocks[b].size());
+    }
+    total_uncomp_out = total_uncomp;
+    const uint32_t hdr_bytes =
+        static_cast<uint32_t>(sizeof(TzdbOuterFrameHeader) + nb * sizeof(TzdbOuterBlockDesc));
+    TzdbOuterFrameHeader fhdr{TZDB_OUTER_FRAME_MAGIC, nb, 65536u, total_uncomp};
+    std::vector<uint8_t> frame(hdr_bytes + pay.size(), 0u);
+    std::memcpy(frame.data(), &fhdr, sizeof(fhdr));
+    std::memcpy(frame.data() + sizeof(fhdr), descs.data(), nb * sizeof(TzdbOuterBlockDesc));
+    if (!pay.empty()) std::memcpy(frame.data() + hdr_bytes, pay.data(), pay.size());
+    block_file_offs_out.resize(nb + 1u);
+    for (uint32_t b = 0u; b < nb; ++b) block_file_offs_out[b] = hdr_bytes + descs[b].payload_offset;
+    block_file_offs_out[nb] = hdr_bytes + static_cast<uint32_t>(pay.size());
+    return frame;
+}
+
+TenzzaGpuSchedColChunkMeta FinalizeWholeRgMeta(TempChunkStore &store, const std::vector<uint8_t> &inner,
+                                               uint32_t n, uint8_t inner_codec, uint8_t outer_codec,
+                                               uint8_t vmode, uint8_t elem_b, uint8_t is_signed,
+                                               uint64_t ncnt) {
+    std::vector<uint8_t> disk = inner;
+    if (outer_codec != TENZZA_CODEC_NONE) {
+        std::vector<uint32_t> bo;
+        uint32_t tu = 0u;
+        disk = BuildOuterFrame({inner}, outer_codec, bo, tu);
+    }
+    TenzzaGpuSchedColChunkMeta m{};
+    m.fd = store.fd;
+    m.file_offset = store.AppendAligned(disk);
+    m.compressed_bytes = static_cast<uint32_t>(disk.size());
+    m.uncompressed_bytes = static_cast<uint32_t>(inner.size());
+    m.row_count = n;
+    m.inner_codec = inner_codec;
+    m.outer_codec = outer_codec;
+    m.validity_mode = vmode;
+    m.elem_bytes = elem_b;
+    m.is_signed = is_signed;
+    m.null_count = ncnt;
+    m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_WHOLE_RG;
+    return m;
+}
+
+TenzzaGpuSchedColChunkMeta FinalizePlanarMeta(TempChunkStore &store, const std::vector<uint8_t> &hdr_buf,
+                                              const std::vector<uint8_t> &planes,
+                                              const std::vector<uint8_t> &inner,
+                                              uint32_t n, uint32_t num_planes, uint8_t inner_codec,
+                                              uint8_t outer_codec, uint8_t vmode, uint8_t elem_b,
+                                              uint8_t is_signed, uint64_t ncnt, uint32_t voff,
+                                              uint32_t vbytes, bool has_trailing_val) {
+    const uint32_t hdr_bytes = static_cast<uint32_t>(hdr_buf.size());
+    const uint32_t nsp =
+        std::min<uint32_t>(TZDB_SUBPAGES_PER_RG, (n + TZDB_SUBPAGE_ROWS - 1u) / TZDB_SUBPAGE_ROWS);
+    TenzzaGpuSchedColChunkMeta m{};
+    m.fd = store.fd;
+    m.row_count = n;
+    m.inner_codec = inner_codec;
+    m.outer_codec = outer_codec;
+    m.validity_mode = vmode;
+    m.elem_bytes = elem_b;
+    m.is_signed = is_signed;
+    m.null_count = ncnt;
+    m.uncompressed_bytes = static_cast<uint32_t>(inner.size());
+    m.subpage_entry.num_subpages = static_cast<uint8_t>(nsp);
+    m.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS;
+    m.subpage_entry.header_bytes = hdr_bytes;
+    m.subpage_entry.valid_offset = voff;
+    m.subpage_entry.valid_bytes = vbytes;
+    if (outer_codec == TENZZA_CODEC_NONE) {
+        m.file_offset = store.AppendAligned(inner);
+        m.compressed_bytes = static_cast<uint32_t>(inner.size());
+        if (num_planes == 1u) {
+            m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_CONTIGUOUS_INNER;
+            for (uint32_t s = 0u; s <= nsp; ++s) {
+                m.subpage_entry.sp_offsets[s] = hdr_bytes + std::min<uint32_t>(n, s * TZDB_SUBPAGE_ROWS);
+            }
+        } else {
+            m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_PLANAR_INNER;
+            m.subpage_entry.flags = (num_planes << 8u);
+            m.subpage_entry.sp_offsets[0] = hdr_bytes;
+        }
+    } else {
+        std::vector<std::vector<uint8_t>> blks;
+        blks.push_back(hdr_buf);
+        for (uint32_t p = 0u; p < num_planes; ++p) {
+            for (uint32_t s = 0u; s < nsp; ++s) {
+                const uint32_t r0 = s * TZDB_SUBPAGE_ROWS;
+                const uint32_t r1 = std::min<uint32_t>(n, r0 + TZDB_SUBPAGE_ROWS);
+                blks.emplace_back(planes.begin() + static_cast<size_t>(p) * n + r0,
+                                  planes.begin() + static_cast<size_t>(p) * n + r1);
+            }
+        }
+        if (has_trailing_val) blks.emplace_back(inner.begin() + hdr_bytes + planes.size(), inner.end());
+        std::vector<uint32_t> bo;
+        uint32_t tu = 0u;
+        std::vector<uint8_t> frame = BuildOuterFrame(blks, outer_codec, bo, tu);
+        m.file_offset = store.AppendAligned(frame);
+        m.compressed_bytes = static_cast<uint32_t>(frame.size());
+        m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR;
+        m.subpage_entry.aux_u32 = 1u;
+        m.subpage_entry.flags =
+            (num_planes << 8u) | (has_trailing_val ? TZDB_SP_FLAG_OUTER_VAL_BLOCK : 0u);
+        m.subpage_entry.sp_offsets[0] = bo[1u];
+    }
+    return m;
+}
+
+TenzzaGpuSchedColChunkMeta FinalizeBitpackSpMeta(TempChunkStore &store, const std::vector<uint8_t> &hdr_buf,
+                                                 const std::vector<uint8_t> &inner, uint32_t n,
+                                                 uint32_t bw, uint8_t inner_codec, uint8_t outer_codec,
+                                                 uint8_t vmode, uint8_t elem_b, uint8_t is_signed,
+                                                 uint64_t ncnt, uint32_t voff, uint32_t vbytes,
+                                                 bool has_trailing_val) {
+    const uint32_t hdr_bytes = static_cast<uint32_t>(hdr_buf.size());
+    const uint32_t nsp =
+        std::min<uint32_t>(TZDB_SUBPAGES_PER_RG, (n + TZDB_SUBPAGE_ROWS - 1u) / TZDB_SUBPAGE_ROWS);
+    TenzzaGpuSchedColChunkMeta m{};
+    m.fd = store.fd;
+    m.row_count = n;
+    m.inner_codec = inner_codec;
+    m.outer_codec = outer_codec;
+    m.validity_mode = vmode;
+    m.elem_bytes = elem_b;
+    m.is_signed = is_signed;
+    m.null_count = ncnt;
+    m.uncompressed_bytes = static_cast<uint32_t>(inner.size());
+    m.subpage_entry.num_subpages = static_cast<uint8_t>(nsp);
+    m.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS;
+    m.subpage_entry.header_bytes = hdr_bytes;
+    m.subpage_entry.valid_offset = voff;
+    m.subpage_entry.valid_bytes = vbytes;
+    if (outer_codec == TENZZA_CODEC_NONE) {
+        m.file_offset = store.AppendAligned(inner);
+        m.compressed_bytes = static_cast<uint32_t>(inner.size());
+        m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_CONTIGUOUS_INNER;
+        m.subpage_entry.aux_u32 = bw;
+        for (uint32_t s = 0u; s <= nsp; ++s) {
+            m.subpage_entry.sp_offsets[s] =
+                hdr_bytes + tzdb_bitpack_bytes_u32(std::min<uint32_t>(n, s * TZDB_SUBPAGE_ROWS), bw);
+        }
+    } else {
+        std::vector<std::vector<uint8_t>> blks;
+        blks.push_back(hdr_buf);
+        for (uint32_t s = 0u; s < nsp; ++s) {
+            const uint32_t r0 = s * TZDB_SUBPAGE_ROWS;
+            const uint32_t r1 = std::min<uint32_t>(n, r0 + TZDB_SUBPAGE_ROWS);
+            blks.emplace_back(inner.begin() + hdr_bytes + tzdb_bitpack_bytes_u32(r0, bw),
+                              inner.begin() + hdr_bytes + tzdb_bitpack_bytes_u32(r1, bw));
+        }
+        if (has_trailing_val) {
+            blks.emplace_back(inner.begin() + hdr_bytes + tzdb_bitpack_bytes_u32(n, bw), inner.end());
+            m.subpage_entry.flags = TZDB_SP_FLAG_OUTER_VAL_BLOCK;
+        }
+        std::vector<uint32_t> bo;
+        uint32_t tu = 0u;
+        std::vector<uint8_t> frame = BuildOuterFrame(blks, outer_codec, bo, tu);
+        m.file_offset = store.AppendAligned(frame);
+        m.compressed_bytes = static_cast<uint32_t>(frame.size());
+        m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS;
+        m.subpage_entry.aux_u32 = 1u;
+        for (uint32_t s = 0u; s <= nsp; ++s) m.subpage_entry.sp_offsets[s] = bo[1u + s];
+    }
+    return m;
+}
+
+TenzzaGpuSchedColChunkMeta WriteConstantChunkI64(TempChunkStore &store, int64_t val, uint32_t n,
+                                                 const std::vector<uint8_t> *valid_flags,
+                                                 uint8_t outer_codec) {
+    std::vector<uint8_t> inner(8u, 0u);
+    WriteU64Le(inner.data(), static_cast<uint64_t>(val));
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    return FinalizeWholeRgMeta(store, inner, n, TZDB_INNER_CONSTANT, outer_codec, vmode, 8u, 1u, ncnt);
+}
+
+TenzzaGpuSchedColChunkMeta WriteRleChunkI32(TempChunkStore &store, const std::vector<int32_t> &vals,
+                                            const std::vector<uint8_t> *valid_flags,
+                                            uint8_t outer_codec) {
+    const uint32_t n = static_cast<uint32_t>(vals.size());
+    std::vector<int32_t> rvals;
+    std::vector<uint32_t> rlens;
+    for (uint32_t i = 0u; i < n; ) {
+        uint32_t j = i + 1u;
+        while (j < n && vals[j] == vals[i]) ++j;
+        rvals.push_back(vals[i]);
+        rlens.push_back(j - i);
+        i = j;
+    }
+    const uint32_t nr = static_cast<uint32_t>(rvals.size());
+    const uint32_t vp = tzdb_align_up_u32(nr * 4u, 4u);
+    std::vector<uint8_t> inner(16u + vp + nr * 4u, 0u);
+    TzdbInnerRleHeader hdr{nr, 4u, n, 0u};
+    std::memcpy(inner.data(), &hdr, sizeof(hdr));
+    std::memcpy(inner.data() + 16u, rvals.data(), nr * 4u);
+    std::memcpy(inner.data() + 16u + vp, rlens.data(), nr * 4u);
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    return FinalizeWholeRgMeta(store, inner, n, TZDB_INNER_RLE, outer_codec, vmode, 4u, 1u, ncnt);
+}
+
+TenzzaGpuSchedColChunkMeta WriteDeltaForBpChunkI64(TempChunkStore &store,
+                                                   const std::vector<int64_t> &vals,
+                                                   const std::vector<uint8_t> *valid_flags) {
+    const uint32_t n = static_cast<uint32_t>(vals.size());
+    int64_t min_d = std::numeric_limits<int64_t>::max(), max_d = std::numeric_limits<int64_t>::min();
+    for (uint32_t i = 1u; i < n; ++i) {
+        min_d = std::min(min_d, vals[i] - vals[i - 1u]);
+        max_d = std::max(max_d, vals[i] - vals[i - 1u]);
+    }
+    const uint32_t bw = std::max<uint32_t>(1u, tzdb_bits_required_u64(static_cast<uint64_t>(max_d - min_d)));
+    std::vector<uint64_t> adj(n > 1u ? n - 1u : 0u, 0ULL);
+    for (uint32_t i = 1u; i < n; ++i) adj[i - 1u] = static_cast<uint64_t>((vals[i] - vals[i - 1u]) - min_d);
+    std::vector<uint8_t> inner(32u, 0u);
+    TzdbInnerDeltaForBpHeader hdr{vals[0], min_d, bw, n, 8u, 0u};
+    std::memcpy(inner.data(), &hdr, sizeof(hdr));
+    PackBitsU32(inner, adj, bw);
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    return FinalizeWholeRgMeta(store, inner, n, TZDB_INNER_DELTA_FOR_BP, 0u, vmode, 8u, 1u, ncnt);
+}
+
+TenzzaGpuSchedColChunkMeta WriteDictBpChunkI64(TempChunkStore &store, const std::vector<int64_t> &dict,
+                                               const std::vector<uint32_t> &codes,
+                                               const std::vector<uint8_t> *valid_flags, uint8_t outer_codec) {
+    const uint32_t n = static_cast<uint32_t>(codes.size()), nd = static_cast<uint32_t>(dict.size());
+    const uint32_t bw = std::max<uint32_t>(1u, tzdb_bits_required_u64(nd > 1u ? nd - 1u : 0u));
+    std::vector<uint8_t> hdr_buf(24u + tzdb_align_up_u32(nd * 8u, 4u), 0u);
+    TzdbInnerDictBpHeader hdr{nd, 8u, bw, n, 0u, 0u};
+    std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+    std::memcpy(hdr_buf.data() + 24u, dict.data(), nd * 8u);
+    std::vector<uint8_t> inner = hdr_buf;
+    PackBitsU32(inner, std::vector<uint64_t>(codes.begin(), codes.end()), bw);
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    return FinalizeBitpackSpMeta(store, hdr_buf, inner, n, bw, TZDB_INNER_DICT_BP, outer_codec,
+                                 vmode, 8u, 1u, ncnt, voff, vbytes, vmode == TZDB_VAL_BITMASK);
+}
+
+TenzzaGpuSchedColChunkMeta WriteByteSplitChunkI64(TempChunkStore &store, const std::vector<int64_t> &vals,
+                                                  const std::vector<uint8_t> *valid_flags,
+                                                  uint32_t active_bytes, uint32_t bs_flags,
+                                                  uint64_t scale_factor, uint8_t outer_codec,
+                                                  bool planar_subpages) {
+    const uint32_t n = static_cast<uint32_t>(vals.size());
+    const uint64_t scale = ((bs_flags & TZDB_BS_FLAG_SCALED) && scale_factor > 1ULL) ? scale_factor : 1ULL;
+    uint64_t base_val = static_cast<uint64_t>(vals[0]);
+    if ((bs_flags & TZDB_BS_FLAG_ZIGZAG_DELTA) == 0u) {
+        int64_t mn = std::numeric_limits<int64_t>::max();
+        for (uint32_t i = 0u; i < n; ++i) if (!valid_flags || (*valid_flags)[i]) mn = std::min(mn, vals[i]);
+        base_val = static_cast<uint64_t>(mn);
+    }
+    std::vector<uint8_t> hdr_buf(32u, 0u);
+    TzdbInnerByteSplitHeader hdr{base_val, n, 8u, active_bytes, bs_flags, scale_factor};
+    std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+    std::vector<uint8_t> planes(static_cast<size_t>(active_bytes) * n, 0u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint64_t enc = 0ULL;
+        if (bs_flags & TZDB_BS_FLAG_ZIGZAG_DELTA) {
+            if (i > 0u) {
+                const int64_t sd = (vals[i] - vals[i - 1u]) / static_cast<int64_t>(scale);
+                enc = (static_cast<uint64_t>(sd) << 1u) ^ static_cast<uint64_t>(sd >> 63u);
+            }
+        } else {
+            const int64_t v = (valid_flags && !(*valid_flags)[i]) ? static_cast<int64_t>(base_val) : vals[i];
+            enc = static_cast<uint64_t>(v - static_cast<int64_t>(base_val)) / scale;
+        }
+        for (uint32_t b = 0u; b < active_bytes; ++b) {
+            planes[static_cast<size_t>(b) * n + i] = static_cast<uint8_t>((enc >> (b * 8u)) & 0xFFu);
+        }
+    }
+    std::vector<uint8_t> inner = hdr_buf;
+    inner.insert(inner.end(), planes.begin(), planes.end());
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    if (!planar_subpages) {
+        return FinalizeWholeRgMeta(store, inner, n, TZDB_INNER_BYTE_SPLIT, outer_codec, vmode, 8u, 1u, ncnt);
+    }
+    return FinalizePlanarMeta(store, hdr_buf, planes, inner, n, active_bytes, TZDB_INNER_BYTE_SPLIT,
+                              outer_codec, vmode, 8u, 1u, ncnt, voff, vbytes, vmode == TZDB_VAL_BITMASK);
+}
+
+TenzzaGpuSchedColChunkMeta WriteDictBsChunkI64(TempChunkStore &store, const std::vector<int64_t> &dict,
+                                               const std::vector<uint32_t> &codes,
+                                               const std::vector<uint8_t> *valid_flags,
+                                               uint32_t code_bytes, uint8_t outer_codec) {
+    const uint32_t n = static_cast<uint32_t>(codes.size()), nd = static_cast<uint32_t>(dict.size());
+    std::vector<uint8_t> hdr_buf(32u + tzdb_align_up_u32(nd * 8u, 8u), 0u);
+    TzdbInnerDictBsHeader hdr{nd, 8u, code_bytes, n, 0u, {0u, 0u, 0u}};
+    std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+    std::memcpy(hdr_buf.data() + 32u, dict.data(), nd * 8u);
+    std::vector<uint8_t> planes(static_cast<size_t>(code_bytes) * n, 0u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        planes[i] = static_cast<uint8_t>(codes[i] & 0xFFu);
+        if (code_bytes == 2u) planes[n + i] = static_cast<uint8_t>((codes[i] >> 8u) & 0xFFu);
+    }
+    std::vector<uint8_t> inner = hdr_buf;
+    inner.insert(inner.end(), planes.begin(), planes.end());
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    return FinalizePlanarMeta(store, hdr_buf, planes, inner, n, code_bytes, TZDB_INNER_DICT_BYTE_SPLIT,
+                              outer_codec, vmode, 8u, 1u, ncnt, voff, vbytes, vmode == TZDB_VAL_BITMASK);
+}
+
+TenzzaGpuSchedColChunkMeta WriteVarcharConstChunk(TempChunkStore &store, const std::string &str,
+                                                  uint32_t n, const std::vector<uint8_t> *valid_flags) {
+    std::vector<uint8_t> inner(16u + str.size(), 0u);
+    TzdbInnerVarcharConstHeader hdr{n, static_cast<uint32_t>(str.size()), 0u, 0u};
+    std::memcpy(inner.data(), &hdr, sizeof(hdr));
+    if (!str.empty()) std::memcpy(inner.data() + 16u, str.data(), str.size());
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+    return FinalizeWholeRgMeta(store, inner, n, TZDB_INNER_VARCHAR_CONSTANT, 0u, vmode, 0u, 0u, ncnt);
+}
+
+TenzzaGpuSchedColChunkMeta WriteVarcharRawSplitChunk(TempChunkStore &store,
+                                                     const std::vector<std::string> &strs,
+                                                     const std::vector<uint8_t> *valid_flags,
+                                                     uint8_t outer_codec) {
+    const uint32_t n = static_cast<uint32_t>(strs.size());
+    const uint32_t nsp = std::min<uint32_t>(TZDB_SUBPAGES_PER_RG,
+                                            (n + TZDB_SUBPAGE_ROWS - 1u) / TZDB_SUBPAGE_ROWS);
+    std::vector<uint32_t> offs(n + 1u, 0u);
+    std::vector<uint8_t> sbytes;
+    for (uint32_t i = 0u; i < n; ++i) {
+        offs[i] = static_cast<uint32_t>(sbytes.size());
+        if (!valid_flags || (*valid_flags)[i]) {
+            sbytes.insert(sbytes.end(), strs[i].begin(), strs[i].end());
+        }
+    }
+    offs[n] = static_cast<uint32_t>(sbytes.size());
+    std::vector<uint8_t> hdr_buf(16u, 0u);
+    TzdbInnerVarcharRawHeader hdr{n, static_cast<uint32_t>(sbytes.size()), 0u, 0u};
+    std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+    const uint32_t bytes_off = 16u + (n + 1u) * 4u;
+    std::vector<uint8_t> inner(bytes_off + sbytes.size(), 0u);
+    std::memcpy(inner.data(), hdr_buf.data(), 16u);
+    std::memcpy(inner.data() + 16u, offs.data(), (n + 1u) * 4u);
+    if (!sbytes.empty()) std::memcpy(inner.data() + bytes_off, sbytes.data(), sbytes.size());
+    uint32_t voff = 0u, vbytes = 0u;
+    uint64_t ncnt = 0ULL;
+    uint8_t vmode = TZDB_VAL_ALL_VALID;
+    AppendBitmask(inner, valid_flags, n, voff, vbytes, ncnt, vmode);
+
+    TenzzaGpuSchedColChunkMeta m{};
+    m.fd = store.fd;
+    m.row_count = n;
+    m.inner_codec = TZDB_INNER_VARCHAR_RAW;
+    m.outer_codec = outer_codec;
+    m.validity_mode = vmode;
+    m.null_count = ncnt;
+    m.uncompressed_bytes = static_cast<uint32_t>(inner.size());
+    m.subpage_entry.layout_kind = TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT;
+    m.subpage_entry.num_subpages = static_cast<uint8_t>(nsp);
+    m.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS;
+    m.subpage_entry.header_bytes = 16u;
+    m.subpage_entry.valid_offset = voff;
+    m.subpage_entry.valid_bytes = vbytes;
+
+    if (outer_codec == TENZZA_CODEC_NONE) {
+        m.file_offset = store.AppendAligned(inner);
+        m.compressed_bytes = static_cast<uint32_t>(inner.size());
+        for (uint32_t s = 0u; s <= nsp; ++s) {
+            const uint32_t r = std::min<uint32_t>(n, s * TZDB_SUBPAGE_ROWS);
+            m.subpage_entry.sp_offsets[s] = bytes_off + offs[r];
+        }
+    } else {
+        // Non-overlapping offsets blocks (s < nsp-1 has sp_rows entries; last has sp_rows+1)!
+        std::vector<std::vector<uint8_t>> blks;
+        blks.push_back(hdr_buf);
+        for (uint32_t s = 0u; s < nsp; ++s) {
+            const uint32_t r0 = s * TZDB_SUBPAGE_ROWS;
+            const uint32_t r1 = std::min<uint32_t>(n, r0 + TZDB_SUBPAGE_ROWS);
+            const uint32_t cnt = (s + 1u == nsp) ? (r1 - r0 + 1u) : (r1 - r0);
+            const uint8_t *p = reinterpret_cast<const uint8_t *>(offs.data() + r0);
+            blks.emplace_back(p, p + cnt * 4u);
+        }
+        for (uint32_t s = 0u; s < nsp; ++s) {
+            const uint32_t r0 = s * TZDB_SUBPAGE_ROWS;
+            const uint32_t r1 = std::min<uint32_t>(n, r0 + TZDB_SUBPAGE_ROWS);
+            blks.emplace_back(sbytes.begin() + offs[r0], sbytes.begin() + offs[r1]);
+        }
+        if (vmode == TZDB_VAL_BITMASK) {
+            blks.emplace_back(inner.begin() + bytes_off + sbytes.size(), inner.end());
+            m.subpage_entry.flags = TZDB_SP_FLAG_OUTER_VAL_BLOCK;
+        }
+        std::vector<uint32_t> bo;
+        uint32_t tu = 0u;
+        std::vector<uint8_t> frame = BuildOuterFrame(blks, outer_codec, bo, tu);
+        m.file_offset = store.AppendAligned(frame);
+        m.compressed_bytes = static_cast<uint32_t>(frame.size());
+        m.subpage_entry.aux_u32 = 1u;
+        m.subpage_entry.sp_offsets[0] = bo[1u];
+    }
+    return m;
+}
+
+void EncodeFcStream(const std::vector<std::string> &dict, std::vector<uint32_t> &ro_out,
+                    std::vector<uint32_t> &roo_out, std::vector<uint8_t> &fc_out,
+                    uint32_t &total_bytes_out) {
+    const uint32_t nd = static_cast<uint32_t>(dict.size());
+    const uint32_t ng = (nd + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+    ro_out.assign(ng, 0u);
+    roo_out.assign(ng, 0u);
+    fc_out.clear();
+    uint32_t opos = 0u;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        ro_out[g] = static_cast<uint32_t>(fc_out.size());
+        roo_out[g] = opos;
+        const uint32_t eb = g * TZDB_FC_RESTART_INTERVAL;
+        const uint32_t ee = std::min<uint32_t>(eb + TZDB_FC_RESTART_INTERVAL, nd);
+        for (uint32_t e = eb; e < ee; ++e) {
+            uint32_t lcp = 0u;
+            if (e > eb) {
+                const auto &prev = dict[e - 1u];
+                const auto &cur = dict[e];
+                const uint32_t lim = std::min<uint32_t>(255u, static_cast<uint32_t>(std::min(prev.size(), cur.size())));
+                while (lcp < lim && prev[lcp] == cur[lcp]) ++lcp;
+            }
+            const uint32_t slen = static_cast<uint32_t>(dict[e].size()) - lcp;
+            fc_out.push_back(static_cast<uint8_t>(lcp));
+            if (slen < 255u) {
+                fc_out.push_back(static_cast<uint8_t>(slen));
+            } else {
+                fc_out.push_back(255u);
+                uint8_t b4[4]{};
+                WriteU32Le(b4, slen);
+                fc_out.insert(fc_out.end(), b4, b4 + 4u);
+            }
+            fc_out.insert(fc_out.end(), dict[e].begin() + lcp, dict[e].end());
+            opos += static_cast<uint32_t>(dict[e].size());
+        }
+    }
+    total_bytes_out = opos;
+}
+
+TenzzaGpuSchedColChunkMeta WriteVarcharFcDictChunk(TempChunkStore &store,
+                                                   const std::vector<std::string> &dict,
+                                                   const std::vector<uint32_t> &codes,
+                                                   uint8_t outer_codec) {
+    const uint32_t n = static_cast<uint32_t>(codes.size());
+    const uint32_t nd = static_cast<uint32_t>(dict.size());
+    const uint32_t bw = std::max<uint32_t>(1u, tzdb_bits_required_u64(nd > 1u ? nd - 1u : 0u));
+    const uint32_t cbytes = tzdb_bitpack_bytes_u32(n, bw);
+    std::vector<uint32_t> ro, roo;
+    std::vector<uint8_t> fc;
+    uint32_t total_db = 0u;
+    EncodeFcStream(dict, ro, roo, fc, total_db);
+    const uint32_t ng = static_cast<uint32_t>(ro.size());
+    const uint32_t fc_pad = tzdb_align_up_u32(static_cast<uint32_t>(fc.size()), 4u);
+    const uint32_t hdr_bytes = 32u + ng * 8u + fc_pad;
+    uint64_t ncnt = 0ULL;
+    for (uint32_t c : codes) if (c == 0u) ++ncnt;
+
+    std::vector<uint8_t> hdr_buf(hdr_bytes, 0u);
+    TzdbInnerVarcharFcDictHeader hdr{nd, ncnt > 0ULL ? 1u : 0u, TZDB_NO_EMPTY_CODE, total_db,
+                                     static_cast<uint32_t>(fc.size()), bw, cbytes,
+                                     TZDB_FC_RESTART_INTERVAL};
+    std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+    std::memcpy(hdr_buf.data() + 32u, ro.data(), ng * 4u);
+    std::memcpy(hdr_buf.data() + 32u + ng * 4u, roo.data(), ng * 4u);
+    if (!fc.empty()) std::memcpy(hdr_buf.data() + 32u + ng * 8u, fc.data(), fc.size());
+
+    std::vector<uint8_t> inner = hdr_buf;
+    PackBitsU32(inner, std::vector<uint64_t>(codes.begin(), codes.end()), bw);
+    // Realistic .tzdb metadata: nullable FC dict sets validity_mode=TZDB_VAL_BITMASK (no trailing mask).
+    const uint8_t vmode = (ncnt > 0ULL) ? TZDB_VAL_BITMASK : TZDB_VAL_ALL_VALID;
+    return FinalizeBitpackSpMeta(store, hdr_buf, inner, n, bw, TZDB_INNER_VARCHAR_SORTED_FC_DICT,
+                                 outer_codec, vmode, 0u, 0u, ncnt, 0u, 0u, false);
+}
+
+TenzzaGpuSchedColChunkMeta WriteVarcharDictSubstreamChunk(TempChunkStore &store,
+                                                          const std::vector<std::string> &dict,
+                                                          const std::vector<uint32_t> &codes,
+                                                          uint32_t code_bytes, uint8_t ends_mode,
+                                                          uint8_t bytes_backwards,
+                                                          uint8_t outer_codec) {
+    const uint32_t n = static_cast<uint32_t>(codes.size()), nd = static_cast<uint32_t>(dict.size());
+    uint64_t ncnt = 0ULL;
+    for (uint32_t c : codes) if (c == 0u) ++ncnt;
+    std::vector<uint8_t> hdr_buf;
+    TzdbInnerVarcharDictSubstreamHeader hdr{};
+    hdr.num_rows = n;
+    hdr.dict_entries = nd;
+    hdr.empty_code = TZDB_NO_EMPTY_CODE;
+    hdr.code_bytes = code_bytes;
+    hdr.has_null = ncnt > 0ULL ? 1u : 0u;
+    hdr.bytes_backwards = bytes_backwards;
+    hdr.ends_mode = ends_mode;
+    if (ends_mode == 2u) {
+        std::vector<uint32_t> ro, roo;
+        std::vector<uint8_t> fc;
+        uint32_t total_db = 0u;
+        EncodeFcStream(dict, ro, roo, fc, total_db);
+        const uint32_t ng = static_cast<uint32_t>(ro.size());
+        hdr.total_dict_bytes = total_db;
+        hdr.ends_bytes = ng * 8u;
+        hdr.fc_stream_bytes = static_cast<uint32_t>(fc.size());
+        const uint32_t ep = tzdb_align_up_u32(hdr.ends_bytes, 8u);
+        hdr_buf.assign(32u + ep + tzdb_align_up_u32(hdr.fc_stream_bytes, 8u), 0u);
+        std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+        std::memcpy(hdr_buf.data() + 32u, ro.data(), ng * 4u);
+        std::memcpy(hdr_buf.data() + 32u + ng * 4u, roo.data(), ng * 4u);
+        if (!fc.empty()) std::memcpy(hdr_buf.data() + 32u + ep, fc.data(), fc.size());
+    } else {
+        uint32_t total_db = 0u;
+        for (const auto &s : dict) total_db += static_cast<uint32_t>(s.size());
+        hdr.total_dict_bytes = total_db;
+        hdr.ends_bytes = (ends_mode == 1u) ? (nd * 2u) : (nd * 4u);
+        const uint32_t ep = tzdb_align_up_u32(hdr.ends_bytes, 8u);
+        hdr_buf.assign(32u + ep + tzdb_align_up_u32(total_db, 8u), 0u);
+        std::memcpy(hdr_buf.data(), &hdr, sizeof(hdr));
+        uint32_t acc = 0u;
+        for (uint32_t e = 0u; e < nd; ++e) {
+            const uint32_t ln = static_cast<uint32_t>(dict[e].size());
+            acc += ln;
+            if (ends_mode == 1u) WriteU16Le(hdr_buf.data() + 32u + e * 2u, static_cast<uint16_t>(ln));
+            else WriteU32Le(hdr_buf.data() + 32u + e * 4u, acc);
+            if (ln > 0u) {
+                const uint32_t off = (bytes_backwards != 0u) ? (total_db - acc) : (acc - ln);
+                std::memcpy(hdr_buf.data() + 32u + ep + off, dict[e].data(), ln);
+            }
+        }
+    }
+    std::vector<uint8_t> planes(static_cast<size_t>(code_bytes) * n, 0u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        planes[i] = static_cast<uint8_t>(codes[i] & 0xFFu);
+        if (code_bytes >= 2u) planes[n + i] = static_cast<uint8_t>((codes[i] >> 8u) & 0xFFu);
+    }
+    std::vector<uint8_t> inner = hdr_buf;
+    inner.insert(inner.end(), planes.begin(), planes.end());
+    // Realistic .tzdb metadata: nullable dict-substream sets validity_mode=TZDB_VAL_BITMASK (no trailing mask).
+    const uint8_t vmode = (ncnt > 0ULL) ? TZDB_VAL_BITMASK : TZDB_VAL_ALL_VALID;
+    return FinalizePlanarMeta(store, hdr_buf, planes, inner, n, code_bytes,
+                              TZDB_INNER_VARCHAR_DICT_SUBSTREAM, outer_codec, vmode, 0u, 0u, ncnt,
+                              0u, 0u, false);
 }
 
 uint64_t QueryLiveBytes(int32_t dev) {
@@ -1033,7 +1687,7 @@ int main() {
                   "P0-6 zero-column num_rgs>0 did not return INVALID_ARG");
         }
 
-        // P1-6: limit_k != 0 -> UNSUPPORTED
+        // P1-6: limit_k != 0 with out-of-range order_agg_slot -> INVALID_ARG
         {
             TenzzaGpuSchedScanAggDesc d{};
             d.num_rgs = 1u;
@@ -1041,12 +1695,13 @@ int main() {
             d.num_aggs = 1u;
             d.max_groups = 1u;
             d.limit_k = 10u;
+            d.order_agg_slot = 5u;
             d.filter_chunks = raw_flt.data();
             d.aggs = &agg;
             d.out_agg_lo = lo_ptrs;
             TenzzaGpuSchedScanAggResult r{};
-            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_ERR_UNSUPPORTED,
-                  "P1-6 limit_k != 0 did not return UNSUPPORTED");
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_ERR_INVALID_ARG,
+                  "P1-6 limit_k != 0 with bad order_agg_slot did not return INVALID_ARG");
         }
 
         // P1-6: out_agg_lo[0] == nullptr or dst_slot >= num_aggs -> INVALID_ARG
@@ -1108,7 +1763,519 @@ int main() {
         std::printf("[TEST] P0-6/P1-3/P1-6 Validation & WHOLE_RG Fallback Guards PASS\n");
     }
 
-    // 13. Test F: SIP Probe & Spill Agg clean UNSUPPORTED stubs + stats API
+    // 13. Test K: All Fixed Compressed Inner Codecs (CONSTANT, RLE, DELTA_FOR_BP, DICT_BP,
+    //     BYTE_SPLIT [FOR/SCALED/ZIGZAG_DELTA], DICT_BYTE_SPLIT [1B & 2B])
+    {
+        constexpr uint32_t kN = TZDB_SUBPAGES_PER_RG * TZDB_SUBPAGE_ROWS;
+        std::vector<int32_t> flt_v(kN, 0);
+        for (uint32_t r = 0u; r < kN; ++r) {
+            if ((r / TZDB_SUBPAGE_ROWS) % 4u == 1u) flt_v[r] = 7;
+        }
+        TenzzaGpuSchedColChunkMeta flt_m =
+            WriteRawFixedChunk<int32_t>(store, flt_v, nullptr, 0ULL, true, false);
+        TenzzaGpuSchedPredSpec fpred{};
+        fpred.col_slot = 0u;
+        fpred.op = TENZZA_GPUSCHED_PRED_EQ;
+        fpred.lo_i64 = 7LL;
+
+        auto verify_fixed_col = [&](const char *label, const TenzzaGpuSchedColChunkMeta &pm,
+                                    const std::vector<int64_t> &ref_vals,
+                                    const std::vector<uint8_t> *ref_ok) {
+            uint64_t exp_cnt = 0ULL;
+            __int128 exp_sum = 0;
+            int64_t exp_mn = std::numeric_limits<int64_t>::max();
+            int64_t exp_mx = std::numeric_limits<int64_t>::min();
+            for (uint32_t r = 0u; r < kN; ++r) {
+                if (flt_v[r] != 7) continue;
+                if (ref_ok && !(*ref_ok)[r]) continue;
+                ++exp_cnt;
+                exp_sum += ref_vals[r];
+                exp_mn = std::min(exp_mn, ref_vals[r]);
+                exp_mx = std::max(exp_mx, ref_vals[r]);
+            }
+            TenzzaGpuSchedAggSpec aggs[4] = {
+                {TENZZA_GPUSCHED_AGG_COUNT_COL, 0u, 0u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, 0u, 1u, 0u},
+                {TENZZA_GPUSCHED_AGG_MIN_I64, 0u, 2u, 0u}, {TENZZA_GPUSCHED_AGG_MAX_I64, 0u, 3u, 0u},
+            };
+            uint64_t olo[4]{}; int64_t ohi[4]{};
+            uint64_t *lop[4] = {&olo[0], &olo[1], &olo[2], &olo[3]};
+            int64_t *hip[4] = {&ohi[0], &ohi[1], &ohi[2], &ohi[3]};
+            TenzzaGpuSchedScanAggDesc d{};
+            d.num_rgs = 1u; d.num_filter_cols = 1u; d.num_payload_cols = 1u; d.num_preds = 1u;
+            d.num_aggs = 4u; d.max_groups = 1u; d.filter_chunks = &flt_m; d.payload_chunks = &pm;
+            d.preds = &fpred; d.aggs = aggs; d.out_agg_lo = lop; d.out_agg_hi = hip;
+            TenzzaGpuSchedScanAggResult r{};
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_OK, label);
+            const __int128 gsum = (static_cast<__int128>(ohi[1]) << 64) | static_cast<__int128>(olo[1]);
+            CHECK(olo[0] == exp_cnt && gsum == exp_sum &&
+                  static_cast<int64_t>(olo[2]) == exp_mn && static_cast<int64_t>(olo[3]) == exp_mx &&
+                  QueryLiveBytes(dev) == 0ULL, label);
+        };
+
+        std::vector<uint8_t> ok_null(kN, 1u);
+        for (uint32_t r = 0u; r < kN; r += 11u) ok_null[r] = 0u;
+        verify_fixed_col("CONSTANT", WriteConstantChunkI64(store, -987654321LL, kN, &ok_null, 0u),
+                         std::vector<int64_t>(kN, -987654321LL), &ok_null);
+        std::vector<int32_t> rle32(kN, 0); std::vector<int64_t> rle64(kN, 0LL), dfv(kN, 0LL);
+        dfv[0] = 500000LL;
+        for (uint32_t r = 0u; r < kN; ++r) {
+            rle32[r] = static_cast<int32_t>(((r / 97u) % 23u) * 100 - 1100); rle64[r] = rle32[r];
+            if (r > 0u) dfv[r] = dfv[r - 1u] + static_cast<int64_t>((r % 7u) * 13) - 35LL;
+        }
+        verify_fixed_col("RLE", WriteRleChunkI32(store, rle32, &ok_null, 0u), rle64, &ok_null);
+        verify_fixed_col("DELTA_FOR_BP", WriteDeltaForBpChunkI64(store, dfv, &ok_null), dfv, &ok_null);
+        std::vector<int64_t> db_dict = {-50000LL, -7LL, 0LL, 42LL, 123456LL, 9999999LL};
+        std::vector<uint32_t> db_codes(kN, 0u), c300(kN, 0u);
+        std::vector<int64_t> db_ref(kN, 0LL), bs_for(kN, 0LL), bs_sc(kN, 0LL), bs_zz(kN, 0LL), r300(kN, 0LL);
+        std::vector<int64_t> d300(320u, 0LL);
+        for (uint32_t i = 0u; i < 320u; ++i) d300[i] = static_cast<int64_t>(i) * 10007LL - 1500000LL;
+        bs_zz[0] = 10000LL;
+        for (uint32_t r = 0u; r < kN; ++r) {
+            db_codes[r] = (r * 5u + 1u) % static_cast<uint32_t>(db_dict.size()); db_ref[r] = db_dict[db_codes[r]];
+            bs_for[r] = -1000LL + static_cast<int64_t>((r * 37u) % 40000u);
+            bs_sc[r] = -500000LL + static_cast<int64_t>((r * 29u) % 50000u) * 100LL;
+            if (r > 0u) bs_zz[r] = bs_zz[r - 1u] + (static_cast<int64_t>((r % 19u)) - 9LL) * 5LL;
+            c300[r] = (r * 13u) % 320u; r300[r] = d300[c300[r]];
+        }
+        verify_fixed_col("DICT_BP", WriteDictBpChunkI64(store, db_dict, db_codes, &ok_null, 0u), db_ref, &ok_null);
+        verify_fixed_col("BYTE_SPLIT_FOR", WriteByteSplitChunkI64(store, bs_for, &ok_null, 2u, 0u, 0ULL, 0u, true), bs_for, &ok_null);
+        verify_fixed_col("BYTE_SPLIT_SCALED", WriteByteSplitChunkI64(store, bs_sc, &ok_null, 2u, TZDB_BS_FLAG_SCALED, 100ULL, 0u, true), bs_sc, &ok_null);
+        verify_fixed_col("BYTE_SPLIT_ZIGZAG", WriteByteSplitChunkI64(store, bs_zz, &ok_null, 2u, TZDB_BS_FLAG_ZIGZAG_DELTA, 0ULL, 0u, false), bs_zz, &ok_null);
+        verify_fixed_col("DICT_BS_1B", WriteDictBsChunkI64(store, db_dict, db_codes, &ok_null, 1u, 0u), db_ref, &ok_null);
+        verify_fixed_col("DICT_BS_2B", WriteDictBsChunkI64(store, d300, c300, &ok_null, 2u, 0u), r300, &ok_null);
+        std::printf("[TEST] K Fixed Compressed Codecs (CONSTANT/RLE/DELTA/DICT/BS/DICT_BS) PASS\n");
+    }
+
+    // 14. Test L: All 4 VARCHAR Codecs (VARCHAR_CONSTANT, VARCHAR_RAW_SPLIT NONE & LZ4_RAW,
+    //     VARCHAR_SORTED_FC_DICT >256B + ALIGNED_OUTER_BLOCKS, VARCHAR_DICT_SUBSTREAM modes 0/1/2)
+    {
+        constexpr uint32_t kN = TZDB_SUBPAGES_PER_RG * TZDB_SUBPAGE_ROWS;
+        std::vector<int32_t> flt_v(kN, 0);
+        for (uint32_t r = 0u; r < kN; ++r) {
+            if ((r / TZDB_SUBPAGE_ROWS) == 2u || (r / TZDB_SUBPAGE_ROWS) == 15u) flt_v[r] = 1;
+        }
+        TenzzaGpuSchedColChunkMeta flt_m =
+            WriteRawFixedChunk<int32_t>(store, flt_v, nullptr, 0ULL, true, false);
+        TenzzaGpuSchedPredSpec fpred{};
+        fpred.col_slot = 0u;
+        fpred.op = TENZZA_GPUSCHED_PRED_EQ;
+        fpred.lo_i64 = 1LL;
+
+        auto verify_vc_groupby = [&](const char *label, const TenzzaGpuSchedColChunkMeta &vc_m,
+                                     const std::vector<std::string> &strs,
+                                     const std::vector<uint8_t> &valid) {
+            std::map<std::pair<uint8_t, int64_t>, uint64_t> ref;
+            for (uint32_t r = 0u; r < kN; ++r) {
+                if (flt_v[r] != 1) continue;
+                if (!valid[r]) {
+                    ++ref[{0u, 0LL}];
+                } else {
+                    const int64_t h = static_cast<int64_t>(tzdb_hash_bytes64(
+                        reinterpret_cast<const uint8_t *>(strs[r].data()),
+                        static_cast<uint32_t>(strs[r].size())));
+                    ++ref[{1u, h}];
+                }
+            }
+            const uint32_t gslots[1] = {0u};
+            TenzzaGpuSchedAggSpec aggs[2] = {
+                {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u},
+                {TENZZA_GPUSCHED_AGG_COUNT_COL, 0u, 1u, 0u},
+            };
+            std::vector<int64_t> ogk(128u, 0LL); std::vector<uint8_t> ogkv(128u, 0u);
+            std::vector<uint64_t> ocs(128u, 0ULL), occ(128u, 0ULL);
+            int64_t *gkp[1] = {ogk.data()}; uint8_t *gkvp[1] = {ogkv.data()};
+            uint64_t *lop[2] = {ocs.data(), occ.data()};
+            TenzzaGpuSchedScanAggDesc d{};
+            d.num_rgs = 1u; d.num_filter_cols = 1u; d.num_payload_cols = 1u; d.num_preds = 1u;
+            d.num_group_keys = 1u; d.num_aggs = 2u; d.max_groups = 128u;
+            d.filter_chunks = &flt_m; d.payload_chunks = &vc_m; d.preds = &fpred;
+            d.group_key_payload_slots = gslots; d.aggs = aggs;
+            d.out_group_keys = gkp; d.out_group_key_valid = gkvp; d.out_agg_lo = lop;
+            TenzzaGpuSchedScanAggResult res{};
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &res) == TENZZA_PRIM_OK, label);
+            CHECK(res.stats.subpages_skipped == TZDB_SUBPAGES_PER_RG - 2u, label);
+            CHECK(res.out_group_count == ref.size(), label);
+            for (uint64_t i = 0ULL; i < res.out_group_count; ++i) {
+                auto it = ref.find({ogkv[i], ogk[i]});
+                CHECK(it != ref.end() && ocs[i] == it->second &&
+                      occ[i] == (ogkv[i] ? it->second : 0ULL), label);
+            }
+            CHECK(QueryLiveBytes(dev) == 0ULL, label);
+        };
+
+        // Sorted dict with >16 entries + long (>280B) strings sharing >256B prefix
+        std::vector<std::string> vdict;
+        vdict.push_back(""); // entry 0 = NULL sentinel
+        const std::string long_pfx(270u, 'P');
+        for (uint32_t i = 0u; i < 24u; ++i) {
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "grp_%02u_val", i);
+            vdict.push_back((i >= 20u) ? (long_pfx + tag) : std::string(tag));
+        }
+        std::sort(vdict.begin() + 1, vdict.end());
+        std::vector<uint32_t> vcodes(kN, 0u);
+        std::vector<std::string> vstrs(kN);
+        std::vector<uint8_t> vok(kN, 1u);
+        for (uint32_t r = 0u; r < kN; ++r) {
+            if ((r % 17u) == 0u) {
+                vcodes[r] = 0u;
+                vok[r] = 0u;
+            } else {
+                vcodes[r] = 1u + (r % 24u);
+                vstrs[r] = vdict[vcodes[r]];
+            }
+        }
+
+        // (a) VARCHAR_CONSTANT
+        std::vector<std::string> cstrs(kN, "const_key_xyz");
+        verify_vc_groupby("VC_CONST", WriteVarcharConstChunk(store, "const_key_xyz", kN, &vok), cstrs, vok);
+        // (b) VARCHAR_RAW_SPLIT under NONE and LZ4_RAW (non-overlapping offsets!)
+        verify_vc_groupby("VC_RAW_SPLIT_NONE", WriteVarcharRawSplitChunk(store, vstrs, &vok, TENZZA_CODEC_NONE), vstrs, vok);
+        verify_vc_groupby("VC_RAW_SPLIT_LZ4", WriteVarcharRawSplitChunk(store, vstrs, &vok, TENZZA_CODEC_LZ4_RAW), vstrs, vok);
+        // (c) VARCHAR_SORTED_FC_DICT under CONTIGUOUS_INNER and ALIGNED_OUTER_BLOCKS (LZ4_RAW)
+        verify_vc_groupby("VC_FC_INNER", WriteVarcharFcDictChunk(store, vdict, vcodes, TENZZA_CODEC_NONE), vstrs, vok);
+        verify_vc_groupby("VC_FC_OUTER", WriteVarcharFcDictChunk(store, vdict, vcodes, TENZZA_CODEC_LZ4_RAW), vstrs, vok);
+        // (d) VARCHAR_DICT_SUBSTREAM modes 0 (backwards), 1 (u16 lens, 2B PLANAR & ALIGNED_OUTER_PLANAR), 2 (FC)
+        verify_vc_groupby("VC_SUB_M0_BWD", WriteVarcharDictSubstreamChunk(store, vdict, vcodes, 1u, 0u, 1u, TENZZA_CODEC_NONE), vstrs, vok);
+        verify_vc_groupby("VC_SUB_M1_2B_PLANAR", WriteVarcharDictSubstreamChunk(store, vdict, vcodes, 2u, 1u, 0u, TENZZA_CODEC_NONE), vstrs, vok);
+        verify_vc_groupby("VC_SUB_M1_2B_OUTER", WriteVarcharDictSubstreamChunk(store, vdict, vcodes, 2u, 1u, 0u, TENZZA_CODEC_LZ4_RAW), vstrs, vok);
+        verify_vc_groupby("VC_SUB_M2_FC", WriteVarcharDictSubstreamChunk(store, vdict, vcodes, 1u, 2u, 2u, TENZZA_CODEC_NONE), vstrs, vok);
+        std::printf("[TEST] L All 4 VARCHAR Codecs & VARCHAR_RAW_SPLIT Non-Overlapping PASS\n");
+    }
+
+    // 15. Test M: Outer Codecs (LZ4_RAW, RANS_32, LZ4_RANS, ZSTD) across WHOLE_RG,
+    //     ALIGNED_OUTER_BLOCKS (sparse skipping + dense coalescing), and ALIGNED_OUTER_PLANAR
+    {
+        constexpr uint32_t kN = TZDB_SUBPAGES_PER_RG * TZDB_SUBPAGE_ROWS;
+        std::vector<int32_t> flt_sp(kN, 0), flt_dn(kN, 1);
+        for (uint32_t r = 0u; r < kN; ++r) {
+            if ((r / TZDB_SUBPAGE_ROWS) == 3u) flt_sp[r] = 1;
+        }
+        std::vector<uint8_t> ok_m(kN, 1u);
+        for (uint32_t r = 0u; r < kN; r += 19u) ok_m[r] = 0u;
+        std::vector<int64_t> dict_m = {-9000LL, -12LL, 55LL, 4321LL, 88888LL};
+        std::vector<uint32_t> codes_m(kN, 0u);
+        std::vector<int64_t> vals_m(kN, 0LL);
+        std::vector<int64_t> bs_m(kN, 0LL);
+        for (uint32_t r = 0u; r < kN; ++r) {
+            codes_m[r] = (r * 3u) % static_cast<uint32_t>(dict_m.size());
+            vals_m[r] = dict_m[codes_m[r]];
+            bs_m[r] = -500LL + static_cast<int64_t>((r * 41u) % 30000u);
+        }
+
+        const uint8_t outer_codecs[4] = {
+            TENZZA_CODEC_LZ4_RAW, TENZZA_CODEC_RANS_32, TENZZA_CODEC_LZ4_RANS, TENZZA_CODEC_ZSTD
+        };
+        for (uint8_t oc : outer_codecs) {
+            // Compressed WHOLE_RG filter + ALIGNED_OUTER_BLOCKS payload + ALIGNED_OUTER_PLANAR payload
+            TenzzaGpuSchedColChunkMeta f_sp = WriteRleChunkI32(store, flt_sp, nullptr, oc);
+            TenzzaGpuSchedColChunkMeta f_dn = WriteRleChunkI32(store, flt_dn, nullptr, oc);
+            TenzzaGpuSchedColChunkMeta p_aob = WriteDictBpChunkI64(store, dict_m, codes_m, &ok_m, oc);
+            TenzzaGpuSchedColChunkMeta p_aop =
+                WriteByteSplitChunkI64(store, bs_m, &ok_m, 2u, 0u, 0ULL, oc, true);
+
+            for (int dense = 0; dense < 2; ++dense) {
+                const auto &fv = dense ? flt_dn : flt_sp;
+                __int128 exp_aob = 0, exp_aop = 0;
+                for (uint32_t r = 0u; r < kN; ++r) {
+                    if (fv[r] != 1 || !ok_m[r]) continue;
+                    exp_aob += vals_m[r];
+                    exp_aop += bs_m[r];
+                }
+                TenzzaGpuSchedColChunkMeta pays[2] = {p_aob, p_aop};
+                TenzzaGpuSchedPredSpec pr{0u, TENZZA_GPUSCHED_PRED_EQ, 1LL, 0LL, 0.0, 0.0, nullptr, 0u, 0u, nullptr};
+                TenzzaGpuSchedAggSpec aggs[2] = {
+                    {TENZZA_GPUSCHED_AGG_SUM_I128, 0u, 0u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, 1u, 1u, 0u},
+                };
+                uint64_t olo[2]{}; int64_t ohi[2]{};
+                uint64_t *lop[2] = {&olo[0], &olo[1]}; int64_t *hip[2] = {&ohi[0], &ohi[1]};
+                TenzzaGpuSchedScanAggDesc d{};
+                d.num_rgs = 1u; d.num_filter_cols = 1u; d.num_payload_cols = 2u; d.num_preds = 1u;
+                d.num_aggs = 2u; d.max_groups = 1u; d.filter_chunks = dense ? &f_dn : &f_sp;
+                d.payload_chunks = pays; d.preds = &pr; d.aggs = aggs;
+                d.out_agg_lo = lop; d.out_agg_hi = hip;
+                TenzzaGpuSchedScanAggResult r{};
+                CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_OK, "Test M outer");
+                CHECK(dense ? (r.stats.subpages_read == TZDB_SUBPAGES_PER_RG && r.stats.coalesced_ios > 0ULL)
+                            : (r.stats.subpages_skipped == TZDB_SUBPAGES_PER_RG - 1u), "Test M stats");
+                const __int128 g0 = (static_cast<__int128>(ohi[0]) << 64) | static_cast<__int128>(olo[0]);
+                const __int128 g1 = (static_cast<__int128>(ohi[1]) << 64) | static_cast<__int128>(olo[1]);
+                CHECK(g0 == exp_aob && g1 == exp_aop && QueryLiveBytes(dev) == 0ULL, "Test M SUM/VRAM");
+            }
+        }
+        std::printf("[TEST] M Outer Codecs (LZ4_RAW/RANS_32/LZ4_RANS/ZSTD) & Outer Layouts PASS\n");
+    }
+
+    // 16. Test N: Optional E3 Bytecode Predicate Hook `(col0 + col1) * 2 > 500` over compressed columns
+    {
+        constexpr uint32_t kN = TZDB_SUBPAGES_PER_RG * TZDB_SUBPAGE_ROWS;
+        std::vector<int64_t> c0(kN, 0LL), c1(kN, 0LL), pay(kN, 0LL);
+        std::vector<uint8_t> c0_ok(kN, 1u);
+        __int128 exp_sum = 0; uint64_t exp_cnt = 0ULL;
+        for (uint32_t r = 0u; r < kN; ++r) {
+            const uint32_t sp = r / TZDB_SUBPAGE_ROWS;
+            c0[r] = (sp == 4u || sp == 10u) ? static_cast<int64_t>((r % 300u) + 100u) : 10LL;
+            c1[r] = (sp == 4u || sp == 10u) ? 100LL : 5LL;
+            if ((r % 13u) == 0u) c0_ok[r] = 0u;
+            pay[r] = static_cast<int64_t>(r % 1000u);
+            if (c0_ok[r] && ((c0[r] + c1[r]) * 2LL > 500LL)) { ++exp_cnt; exp_sum += pay[r]; }
+        }
+        TenzzaGpuSchedColChunkMeta flts[2] = {
+            WriteForBpChunkI64(store, c0, &c0_ok, 0ULL, 8u),
+            WriteByteSplitChunkI64(store, c1, nullptr, 2u, 0u, 0ULL, TENZZA_CODEC_LZ4_RAW, false),
+        };
+        TenzzaGpuSchedColChunkMeta pay_m = WriteForBpChunkI64(store, pay, nullptr, 0ULL, 8u);
+        TenzzaExprProgramDesc prog{};
+        prog.num_instructions = 7u; prog.output_reg = 6u; prog.output_dtype = TENZZA_DTYPE_BOOL;
+        prog.num_inputs = 2u; prog.max_live_regs = 7u;
+        prog.instructions[0] = {TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+        prog.instructions[1] = {TENZZA_EOP_COLUMN, 1u, 1u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+        prog.instructions[2] = {TENZZA_EOP_ADD, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+        prog.instructions[3] = {TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 2LL, 0ULL};
+        prog.instructions[4] = {TENZZA_EOP_MULTIPLY, 4u, 2u, 3u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+        prog.instructions[5] = {TENZZA_EOP_CONSTANT, 5u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 500LL, 0ULL};
+        prog.instructions[6] = {TENZZA_EOP_GREATER_THAN, 6u, 4u, 5u, 0u, TENZZA_DTYPE_BOOL, 0u, 0u, 0LL, 0ULL};
+        TenzzaGpuSchedPredSpec pr{}; pr.e3_prog_or_null = &prog;
+        TenzzaGpuSchedAggSpec aggs[2] = {
+            {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u}, {TENZZA_GPUSCHED_AGG_SUM_I128, 0u, 1u, 0u},
+        };
+        uint64_t olo[2]{}; int64_t ohi[2]{};
+        uint64_t *lop[2] = {&olo[0], &olo[1]}; int64_t *hip[2] = {&ohi[0], &ohi[1]};
+        TenzzaGpuSchedScanAggDesc d{};
+        d.num_rgs = 1u; d.num_filter_cols = 2u; d.num_payload_cols = 1u; d.num_preds = 1u;
+        d.num_aggs = 2u; d.max_groups = 1u; d.filter_chunks = flts; d.payload_chunks = &pay_m;
+        d.preds = &pr; d.aggs = aggs; d.out_agg_lo = lop; d.out_agg_hi = hip;
+        TenzzaGpuSchedScanAggResult r{};
+        CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_OK, "Test N E3 failed");
+        const __int128 gsum = (static_cast<__int128>(ohi[1]) << 64) | static_cast<__int128>(olo[1]);
+        CHECK(r.stats.subpages_skipped == TZDB_SUBPAGES_PER_RG - 2u && olo[0] == exp_cnt &&
+              gsum == exp_sum && QueryLiveBytes(dev) == 0ULL, "Test N E3 result/VRAM");
+        std::printf("[TEST] N Optional Inline E3 Bytecode Predicate Hook PASS (skipped=%llu)\n",
+                    static_cast<unsigned long long>(r.stats.subpages_skipped));
+    }
+
+    // 17. Test O: Top-N (`limit_k > 0`) Deterministic DuckDB 1.3.0 Ordering (Float NaN/NULLS LAST, UINT64)
+    {
+        auto bits_to_f64 = [](uint64_t b) -> double { double d = 0.0; std::memcpy(&d, &b, sizeof(d)); return d; };
+        constexpr uint32_t kFR = 600u;
+        std::vector<int32_t> fg(kFR, 0); std::vector<double> fv(kFR, 0.0); std::vector<uint8_t> fok(kFR, 1u);
+        for (uint32_t r = 0u; r < kFR; ++r) {
+            const uint32_t g = r % 6u; fg[r] = static_cast<int32_t>(g);
+            if (g == 0u) fok[r] = 0u;
+            else if (g == 1u) fv[r] = -std::numeric_limits<double>::infinity();
+            else if (g == 2u) fv[r] = -1.0;
+            else if (g == 3u) fv[r] = 0.0;
+            else if (g == 4u) fv[r] = std::numeric_limits<double>::infinity();
+            else fv[r] = bits_to_f64(0x7FF8000000000001ULL);
+        }
+        TenzzaGpuSchedColChunkMeta fpays[2] = {
+            WriteRawFixedChunk<int32_t>(store, fg, nullptr, 0ULL, true, false),
+            WriteRawFixedChunk<double>(store, fv, &fok, 0ULL, false, true),
+        };
+        const uint32_t gslots[1] = {0u};
+        TenzzaGpuSchedAggSpec faggs[1] = {{TENZZA_GPUSCHED_AGG_SUM_F64, 1u, 0u, 0u}};
+        std::vector<int64_t> ogk(16u, 0LL); std::vector<uint64_t> olo(16u, 0ULL); std::vector<uint8_t> ov(16u, 0u);
+        int64_t *gkp[1] = {ogk.data()}; uint64_t *lop[1] = {olo.data()}; uint8_t *ovp[1] = {ov.data()};
+        TenzzaGpuSchedScanAggDesc d{};
+        d.num_rgs = 1u; d.num_payload_cols = 2u; d.num_group_keys = 1u; d.num_aggs = 1u;
+        d.max_groups = 16u; d.limit_k = 6u; d.order_agg_slot = 0u; d.payload_chunks = fpays;
+        d.group_key_payload_slots = gslots; d.aggs = faggs;
+        d.out_group_keys = gkp; d.out_agg_lo = lop; d.out_agg_valid = ovp;
+        TenzzaGpuSchedScanAggResult r{};
+        d.order_desc = 1u;
+        CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_OK && r.out_group_count == 6ULL, "TopN f64 DESC");
+        const int64_t exp_desc[6] = {5, 4, 3, 2, 1, 0}, exp_asc[6] = {1, 2, 3, 4, 5, 0};
+        for (int i = 0; i < 6; ++i) CHECK(ogk[i] == exp_desc[i], "TopN f64 DESC order");
+        CHECK(ov[5] == 0u, "TopN f64 DESC NULLS LAST");
+        d.order_desc = 0u;
+        CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_OK, "TopN f64 ASC");
+        for (int i = 0; i < 6; ++i) CHECK(ogk[i] == exp_asc[i], "TopN f64 ASC order");
+        CHECK(ov[5] == 0u, "TopN f64 ASC NULLS LAST");
+
+        constexpr uint32_t kUR = 800u;
+        std::vector<int32_t> ug(kUR, 0); std::vector<uint64_t> uv(kUR, 0ULL);
+        for (uint32_t r = 0u; r < kUR; ++r) {
+            const uint32_t g = r % 8u; ug[r] = static_cast<int32_t>(g);
+            uv[r] = (g >= 6u) ? ((1ULL << 63) + 9000ULL) : ((1ULL << 63) + static_cast<uint64_t>(g) * 1000ULL);
+        }
+        TenzzaGpuSchedColChunkMeta upays[2] = {
+            WriteRawFixedChunk<int32_t>(store, ug, nullptr, 0ULL, true, false),
+            WriteRawFixedChunk<uint64_t>(store, uv, nullptr, 0ULL, false, false),
+        };
+        TenzzaGpuSchedAggSpec uaggs[1] = {{TENZZA_GPUSCHED_AGG_MAX_I64, 1u, 0u, 0u}};
+        d.limit_k = 3u; d.order_desc = 1u; d.payload_chunks = upays; d.aggs = uaggs;
+        CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &d, &r) == TENZZA_PRIM_OK && r.out_group_count == 3ULL, "TopN u64");
+        CHECK(ogk[0] == 6LL && ogk[1] == 7LL && ogk[2] == 5LL &&
+              olo[0] == (1ULL << 63) + 9000ULL && olo[2] == (1ULL << 63) + 5000ULL &&
+              QueryLiveBytes(dev) == 0ULL, "TopN u64 order/vals/VRAM");
+        std::printf("[TEST] O Top-N (limit_k > 0) Float NaN/NULLS LAST & UINT64 Tie-Break PASS\n");
+    }
+
+    // 18. Test P (Review P0-2, P0-3, P1-2, P2 #2/#4): WHOLE_RG 122880-row RG (nsp=1),
+    //     Corrupt/Truncated Chunk Guards, Float ZoneMap NaN GT/GE/EQ, and E3 Mixed/Fail-Closed
+    {
+        // (a) P0-2: All-WHOLE_RG 122,880-row RG with num_subpages=1, rows_per_sp=7680
+        constexpr uint32_t kFullRg = TZDB_SUBPAGES_PER_RG * TZDB_SUBPAGE_ROWS;
+        std::vector<int32_t> wf(kFullRg, 1);
+        std::vector<int64_t> wp(kFullRg, 0LL);
+        __int128 exp_wsum = 0;
+        for (uint32_t r = 0u; r < kFullRg; ++r) {
+            wp[r] = static_cast<int64_t>((r % 997u) - 400);
+            exp_wsum += wp[r];
+        }
+        TenzzaGpuSchedColChunkMeta wf_m = WriteRleChunkI32(store, wf, nullptr, 0u);
+        TenzzaGpuSchedColChunkMeta wp_m = WriteDeltaForBpChunkI64(store, wp, nullptr);
+        wf_m.subpage_entry.num_subpages = 1u;
+        wf_m.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS;
+        wp_m.subpage_entry.num_subpages = 1u;
+        wp_m.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS;
+        TenzzaGpuSchedPredSpec wpr{0u, TENZZA_GPUSCHED_PRED_EQ, 1LL, 0LL, 0.0, 0.0, nullptr, 0u, 0u, nullptr};
+        TenzzaGpuSchedAggSpec waggs[2] = {
+            {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u},
+            {TENZZA_GPUSCHED_AGG_SUM_I128, 0u, 1u, 0u},
+        };
+        uint64_t wlo[2]{};
+        int64_t whi[2]{};
+        uint64_t *wlop[2] = {&wlo[0], &wlo[1]};
+        int64_t *whip[2] = {&whi[0], &whi[1]};
+        TenzzaGpuSchedScanAggDesc wd{};
+        wd.num_rgs = 1u; wd.num_filter_cols = 1u; wd.num_payload_cols = 1u;
+        wd.num_preds = 1u; wd.num_aggs = 2u; wd.max_groups = 1u;
+        wd.filter_chunks = &wf_m; wd.payload_chunks = &wp_m; wd.preds = &wpr;
+        wd.aggs = waggs; wd.out_agg_lo = wlop; wd.out_agg_hi = whip;
+        TenzzaGpuSchedScanAggResult wr{};
+        CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &wd, &wr) == TENZZA_PRIM_OK, "P0-2 WHOLE_RG nsp=1");
+        const __int128 gwsum = (static_cast<__int128>(whi[1]) << 64) | static_cast<__int128>(wlo[1]);
+        CHECK(wlo[0] == kFullRg && gwsum == exp_wsum, "P0-2 WHOLE_RG 122880 rows/sum mismatch");
+        CHECK(QueryLiveBytes(dev) == 0ULL, "P0-2 leaked VRAM");
+
+        // (b) P1-2: Float ZoneMap {1.0, 2.0, NaN} with min_f64=1.0, max_f64=2.0 -> GT/GE/EQ NaN NOT pruned!
+        auto bits_to_f64 = [](uint64_t b) -> double {
+            double d = 0.0; std::memcpy(&d, &b, sizeof(d)); return d;
+        };
+        std::vector<double> zf(300u, 1.0);
+        for (uint32_t r = 0u; r < 300u; ++r) {
+            zf[r] = (r % 3u == 0u) ? 1.0 : ((r % 3u == 1u) ? 2.0 : bits_to_f64(0x7FF8000000000001ULL));
+        }
+        TenzzaGpuSchedColChunkMeta zf_m = WriteRawFixedChunk<double>(store, zf, nullptr, 0ULL, false, true);
+        zf_m.has_zone_map = 1u; zf_m.min_f64 = 1.0; zf_m.max_f64 = 2.0;
+        const uint32_t zops[3] = {TENZZA_GPUSCHED_PRED_GT, TENZZA_GPUSCHED_PRED_GE, TENZZA_GPUSCHED_PRED_EQ};
+        const double zlos[3] = {5.0, 5.0, bits_to_f64(0x7FF8000000000000ULL)};
+        for (int zi = 0; zi < 3; ++zi) {
+            TenzzaGpuSchedPredSpec zp{};
+            zp.col_slot = 0u; zp.op = zops[zi]; zp.lo_f64 = zlos[zi]; zp.flags = 1u;
+            uint64_t zcnt = 0ULL;
+            uint64_t *zlp[1] = {&zcnt};
+            TenzzaGpuSchedAggSpec zagg = {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u};
+            TenzzaGpuSchedScanAggDesc zd{};
+            zd.num_rgs = 1u; zd.num_filter_cols = 1u; zd.num_preds = 1u; zd.num_aggs = 1u; zd.max_groups = 1u;
+            zd.filter_chunks = &zf_m; zd.preds = &zp; zd.aggs = &zagg; zd.out_agg_lo = zlp;
+            TenzzaGpuSchedScanAggResult zr{};
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &zd, &zr) == TENZZA_PRIM_OK, "P1-2 ZM NaN exec");
+            CHECK(zcnt == 100ULL, "P1-2 Float ZoneMap falsely pruned NaN rows");
+        }
+
+        // (c) P0-3: Truncated chunk, pre-set internal RLE magic, and corrupt outer block offset -> ERR_IO
+        {
+            uint64_t dummy_cnt = 0ULL;
+            uint64_t *dlp[1] = {&dummy_cnt};
+            TenzzaGpuSchedAggSpec dagg = {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u};
+            TenzzaGpuSchedScanAggDesc cd{};
+            cd.num_rgs = 1u; cd.num_filter_cols = 1u; cd.num_aggs = 1u; cd.max_groups = 1u;
+            cd.aggs = &dagg; cd.out_agg_lo = dlp;
+            TenzzaGpuSchedScanAggResult cr{};
+
+            // (1) Truncated RAW_FIXED chunk (claims 1024 rows but only 64 bytes on disk)
+            TenzzaGpuSchedColChunkMeta trunc_m = WriteRawFixedChunk<int32_t>(store, std::vector<int32_t>(64u, 1), nullptr, 0ULL, true, false);
+            trunc_m.compressed_bytes = 40u; trunc_m.uncompressed_bytes = 40u;
+            cd.filter_chunks = &trunc_m;
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &cd, &cr) == TENZZA_PRIM_ERR_IO, "P0-3 truncated chunk");
+            CHECK(QueryLiveBytes(dev) == 0ULL, "P0-3 truncated leaked VRAM");
+
+            // (2) Pre-set internal host-only kRlePrefixSumMagic in untrusted disk RLE chunk
+            std::vector<uint8_t> bad_rle(32u, 0u);
+            TzdbInnerRleHeader rh{1u, 4u, 64u, 0x5053554Du};
+            std::memcpy(bad_rle.data(), &rh, sizeof(rh));
+            TenzzaGpuSchedColChunkMeta brle_m = FinalizeWholeRgMeta(store, bad_rle, 64u, TZDB_INNER_RLE, 0u, TZDB_VAL_ALL_VALID, 4u, 1u, 0ULL);
+            cd.filter_chunks = &brle_m;
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &cd, &cr) == TENZZA_PRIM_ERR_IO, "P0-3 preset RLE flag");
+
+            // (3) Corrupt TZMB outer block payload_offset past compressed_bytes
+            std::vector<uint8_t> bad_outer(48u, 0u);
+            TzdbOuterFrameHeader ofh{TZDB_OUTER_FRAME_MAGIC, 1u, 65536u, 16u};
+            TzdbOuterBlockDesc obd{99999u, 16u, 16u, TENZZA_CODEC_NONE, {0u, 0u, 0u}};
+            std::memcpy(bad_outer.data(), &ofh, sizeof(ofh));
+            std::memcpy(bad_outer.data() + 16u, &obd, sizeof(obd));
+            TenzzaGpuSchedColChunkMeta bout_m{};
+            bout_m.fd = store.fd; bout_m.file_offset = store.AppendAligned(bad_outer);
+            bout_m.compressed_bytes = static_cast<uint32_t>(bad_outer.size());
+            bout_m.uncompressed_bytes = 16u; bout_m.row_count = 64u;
+            bout_m.inner_codec = TZDB_INNER_CONSTANT; bout_m.outer_codec = TENZZA_CODEC_LZ4_RAW;
+            bout_m.elem_bytes = 8u; bout_m.is_signed = 1u;
+            cd.filter_chunks = &bout_m;
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &cd, &cr) == TENZZA_PRIM_ERR_IO, "P0-3 corrupt outer");
+            CHECK(QueryLiveBytes(dev) == 0ULL, "P0-3 corrupt outer leaked VRAM");
+
+            // (4) Clean recovery on same scheduler handle after corrupt IO errors
+            cd.filter_chunks = raw_flt.data();
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &cd, &cr) == TENZZA_PRIM_OK &&
+                  dummy_cnt == kRgRows && QueryLiveBytes(dev) == 0ULL, "P0-3 recovery failed");
+        }
+
+        // (d) P2 #2 & #4: Mixed INT64-E3 + VARCHAR filter, plus E3 UNSUPPORTED & OVERFLOW fail-closed
+        {
+            std::vector<int64_t> e_i64(256u, std::numeric_limits<int64_t>::max());
+            TenzzaGpuSchedColChunkMeta e_flts[2] = {
+                WriteRawFixedChunk<int64_t>(store, e_i64, nullptr, 0ULL, true, false),
+                WriteVarcharConstChunk(store, "alpha", 256u, nullptr),
+            };
+            uint64_t ecnt = 0ULL;
+            uint64_t *elp[1] = {&ecnt};
+            TenzzaGpuSchedAggSpec eagg = {TENZZA_GPUSCHED_AGG_COUNT_STAR, 0u, 0u, 0u};
+            TenzzaGpuSchedScanAggDesc ed{};
+            ed.num_rgs = 1u; ed.num_filter_cols = 2u; ed.num_preds = 2u; ed.num_aggs = 1u; ed.max_groups = 1u;
+            ed.filter_chunks = e_flts; ed.aggs = &eagg; ed.out_agg_lo = elp;
+            TenzzaGpuSchedScanAggResult er{};
+
+            // (1) Mixed E3 on col0 (INT64) + regular IS_NOT_NULL on col1 (VARCHAR)
+            TenzzaExprProgramDesc ok_p{};
+            ok_p.num_instructions = 3u; ok_p.output_reg = 2u; ok_p.output_dtype = TENZZA_DTYPE_BOOL;
+            ok_p.num_inputs = 1u; ok_p.max_live_regs = 3u;
+            ok_p.instructions[0] = {TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+            ok_p.instructions[1] = {TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+            ok_p.instructions[2] = {TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL, 0u, 0u, 0LL, 0ULL};
+            TenzzaGpuSchedPredSpec mpreds[2]{};
+            mpreds[0].e3_prog_or_null = &ok_p;
+            mpreds[1].col_slot = 1u; mpreds[1].op = TENZZA_GPUSCHED_PRED_IS_NOT_NULL;
+            ed.preds = mpreds;
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &ed, &er) == TENZZA_PRIM_OK && ecnt == 256ULL,
+                  "P2-2 mixed INT64-E3 + VARCHAR filter failed");
+
+            // (2) E3 non-binary collation -> TENZZA_PRIM_ERR_UNSUPPORTED
+            TenzzaExprProgramDesc uns_p = ok_p;
+            uns_p.collation_is_non_binary = 1u;
+            mpreds[0].e3_prog_or_null = &uns_p;
+            ed.num_preds = 1u;
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &ed, &er) == TENZZA_PRIM_ERR_UNSUPPORTED,
+                  "P2-4 E3 non-binary did not return UNSUPPORTED");
+
+            // (3) E3 checked INT64_MAX + 1 -> TENZZA_PRIM_ERR_OVERFLOW
+            TenzzaExprProgramDesc ovf_p{};
+            ovf_p.num_instructions = 4u; ovf_p.output_reg = 3u; ovf_p.output_dtype = TENZZA_DTYPE_BOOL;
+            ovf_p.num_inputs = 1u; ovf_p.max_live_regs = 4u;
+            ovf_p.instructions[0] = {TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 0LL, 0ULL};
+            ovf_p.instructions[1] = {TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_I64, 0u, 0u, 1LL, 0ULL};
+            ovf_p.instructions[2] = {TENZZA_EOP_ADD, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I64, 2u, 0u, 0LL, 0ULL};
+            ovf_p.instructions[3] = {TENZZA_EOP_GREATER_THAN, 3u, 2u, 1u, 0u, TENZZA_DTYPE_BOOL, 0u, 0u, 0LL, 0ULL};
+            mpreds[0].e3_prog_or_null = &ovf_p;
+            CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &ed, &er) == TENZZA_PRIM_ERR_OVERFLOW,
+                  "P2-4 E3 checked overflow did not return OVERFLOW");
+            CHECK(QueryLiveBytes(dev) == 0ULL, "P2-4 E3 negative leaked VRAM");
+        }
+        std::printf("[TEST] P Review Regressions (WHOLE_RG nsp=1, NaN ZM, Corrupt IO, E3 Guards) PASS\n");
+    }
+
+    // 19. Test F: SIP Probe & Spill Agg clean UNSUPPORTED stubs + stats API
     {
         TenzzaGpuSchedSipProbeDesc sip_d{};
         TenzzaGpuSchedSipProbeResult sip_r{};

@@ -34,11 +34,26 @@ TENZZA_PRIM_ERR_UNSUPPORTED = -9
 
 TZDB_SUBPAGE_ROWS = 7680
 TZDB_SUBPAGES_PER_RG = 16
+TZDB_INNER_CONSTANT = 0
+TZDB_INNER_RLE = 1
 TZDB_INNER_FOR_BP = 2
 TZDB_INNER_RAW_FIXED = 5
+TZDB_INNER_BYTE_SPLIT = 6
+TZDB_INNER_DICT_BYTE_SPLIT = 7
+TZDB_INNER_VARCHAR_RAW = 12
 TZDB_VAL_ALL_VALID = 0
 TZDB_VAL_BITMASK = 2
+TZDB_SP_LAYOUT_WHOLE_RG = 0
 TZDB_SP_LAYOUT_CONTIGUOUS_INNER = 1
+TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS = 2
+TZDB_SP_LAYOUT_PLANAR_INNER = 3
+TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR = 4
+TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT = 5
+TZDB_OUTER_FRAME_MAGIC = 0x424D5A54  # "TZMB"
+TENZZA_CODEC_NONE = 0
+TENZZA_CODEC_LZ4_RAW = 2
+TENZZA_CODEC_ZSTD = 3
+TENZZA_CODEC_FLAG_HOST_IO = 0
 
 TENZZA_GPUSCHED_TRANSPORT_NONE = 0
 TENZZA_GPUSCHED_PRED_EQ = 0
@@ -293,6 +308,17 @@ class TenzzaGpuSchedSpillAggResult(ctypes.Structure):
     ]
 
 
+class TenzzaCodecCompressPageDesc(ctypes.Structure):
+    _fields_ = [
+        ("src_offset", ctypes.c_uint64),
+        ("dst_offset", ctypes.c_uint64),
+        ("uncompressed_bytes", ctypes.c_uint32),
+        ("max_compressed_bytes", ctypes.c_uint32),
+        ("codec", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
 class TenzzaMemoryArbitratorStats(ctypes.Structure):
     _fields_ = [
         ("total_vram_bytes", ctypes.c_uint64),
@@ -372,6 +398,20 @@ def _load_engine() -> ctypes.CDLL:
     lib.tenzza_cancel_token_trigger.restype = ctypes.c_int32
     lib.tenzza_cancel_token_destroy.argtypes = [ctypes.c_uint64]
     lib.tenzza_cancel_token_destroy.restype = ctypes.c_int32
+
+    lib.tenzza_codec_compress_batch.argtypes = [
+        ctypes.POINTER(TenzzaCodecCompressPageDesc),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tenzza_codec_compress_batch.restype = ctypes.c_int32
     return lib
 
 
@@ -694,6 +734,302 @@ def test_gpu_scheduler_c_api_end_to_end() -> None:
 
         sp_d, sp_r = TenzzaGpuSchedSpillAggDesc(), TenzzaGpuSchedSpillAggResult()
         assert lib.tenzza_gpu_scheduler_exec_spill_agg(handle, ctypes.byref(sp_d), ctypes.byref(sp_r)) == TENZZA_PRIM_ERR_UNSUPPORTED
+
+        assert lib.tenzza_mem_arbitrator_stats(dev, ctypes.byref(arb)) == TENZZA_PRIM_OK
+        assert arb.query_live_bytes == live_before
+    finally:
+        lib.tenzza_gpu_scheduler_destroy(handle)
+        os.close(fd)
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def _encode_zstd_raw_frame(data: bytes) -> bytes:
+    out = bytearray(b"\x28\xb5\x2f\xfd\xa0" + struct.pack("<I", len(data)))
+    if not data:
+        out.extend(b"\x01\x00\x00")
+        return bytes(out)
+    pos = 0
+    while pos < len(data):
+        blk = min(65536, len(data) - pos)
+        bh = (blk << 3) | (1 if pos + blk == len(data) else 0)
+        out.extend(struct.pack("<I", bh)[:3])
+        out.extend(data[pos : pos + blk])
+        pos += blk
+    return bytes(out)
+
+
+def _compress_outer_block(lib: ctypes.CDLL, raw: bytes, codec: int) -> tuple[bytes, int]:
+    if not raw or codec == TENZZA_CODEC_NONE:
+        return raw, TENZZA_CODEC_NONE
+    if codec == TENZZA_CODEC_ZSTD:
+        return _encode_zstd_raw_frame(raw), TENZZA_CODEC_ZSTD
+    max_comp = len(raw) * 2 + 4096
+    src_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    dst_buf = (ctypes.c_uint8 * max_comp)()
+    pd = TenzzaCodecCompressPageDesc(0, 0, len(raw), max_comp, codec, 0)
+    out_len = ctypes.c_uint32(0)
+    out_st = ctypes.c_int32(0)
+    rc = lib.tenzza_codec_compress_batch(
+        ctypes.byref(pd),
+        1,
+        src_buf,
+        len(raw),
+        dst_buf,
+        max_comp,
+        TENZZA_CODEC_FLAG_HOST_IO,
+        None,
+        ctypes.byref(out_len),
+        ctypes.byref(out_st),
+    )
+    if rc == 0 and out_st.value == 0 and out_len.value > 0:
+        return bytes(dst_buf[: out_len.value]), codec
+    return raw, TENZZA_CODEC_NONE
+
+
+def _build_outer_frame(
+    lib: ctypes.CDLL, blocks: list[bytes], codec: int
+) -> tuple[bytes, list[int], int]:
+    descs = bytearray()
+    pay = bytearray()
+    total_uncomp = 0
+    hdr_bytes = 16 + len(blocks) * 16
+    file_offs: list[int] = []
+    for blk in blocks:
+        comp, used = _compress_outer_block(lib, blk, codec)
+        file_offs.append(hdr_bytes + len(pay))
+        descs.extend(struct.pack("<IIIBBBB", len(pay), len(comp), len(blk), used, 0, 0, 0))
+        pay.extend(comp)
+        total_uncomp += len(blk)
+    file_offs.append(hdr_bytes + len(pay))
+    fhdr = struct.pack("<IIII", TZDB_OUTER_FRAME_MAGIC, len(blocks), 65536, total_uncomp)
+    return bytes(fhdr + descs + pay), file_offs, total_uncomp
+
+
+def _pwrite_aligned(fd: int, cursor: list[int], data: bytes) -> int:
+    off = (cursor[0] + 4095) & ~4095
+    os.pwrite(fd, data, off)
+    cursor[0] = off + len(data)
+    return off
+
+
+@pytest.mark.skipif(not is_gpu_available(), reason="GPU required for GpuScheduler execution tests")
+def test_gpu_scheduler_s3a_codecs_outer_and_topn() -> None:
+    """Verifies S3a compressed inner codecs, outer-framed sub-pages, VARCHAR_RAW_SPLIT, and Top-N."""
+    lib = _load_engine()
+    dev = 0
+
+    arb = TenzzaMemoryArbitratorStats()
+    assert lib.tenzza_mem_arbitrator_stats(dev, ctypes.byref(arb)) == TENZZA_PRIM_OK
+    live_before = arb.query_live_bytes
+
+    cfg = TenzzaGpuSchedulerConfig()
+    cfg.vram_pool_budget_bytes = 64 << 20
+    cfg.host_spill_cap_bytes = 32 << 20
+    cfg.sq_ring_capacity = 1024
+    cfg.wave_budget_ms = 2
+    cfg.max_in_flight_ios = 64
+    cfg.enable_coalescing = 1
+    cfg.prefer_o_direct = 1
+
+    handle = ctypes.c_uint64(0)
+    assert lib.tenzza_gpu_scheduler_create(dev, ctypes.byref(cfg), ctypes.byref(handle)) == TENZZA_PRIM_OK
+
+    rg_rows = TZDB_SUBPAGES_PER_RG * TZDB_SUBPAGE_ROWS
+    nsp = TZDB_SUBPAGES_PER_RG
+    cursor = [0]
+
+    with tempfile.NamedTemporaryFile(prefix="tenzza_c_abi_s3a_", delete=False) as tf:
+        tmp_path = tf.name
+    fd = os.open(tmp_path, os.O_RDWR)
+    try:
+        r_idx = np.arange(rg_rows, dtype=np.int64)
+        # Filter RLE column wrapped in LZ4_RAW outer frame: active on sub-pages 2, 3, 11
+        flt_vals = np.where(
+            np.isin(r_idx // TZDB_SUBPAGE_ROWS, [2, 3, 11]), np.int32(1), np.int32(0)
+        )
+        # Encode RLE runs
+        changes = np.flatnonzero(flt_vals[1:] != flt_vals[:-1]) + 1
+        starts = np.concatenate(([0], changes))
+        ends = np.concatenate((changes, [rg_rows]))
+        rvals = flt_vals[starts].astype("<i4")
+        rlens = (ends - starts).astype("<u4")
+        rle_inner = (
+            struct.pack("<IIII", len(rvals), 4, rg_rows, 0) + rvals.tobytes() + rlens.tobytes()
+        )
+        rle_frame, _, rle_uncomp = _build_outer_frame(lib, [rle_inner], TENZZA_CODEC_LZ4_RAW)
+        flt_meta = TenzzaGpuSchedColChunkMeta()
+        flt_meta.fd = fd
+        flt_meta.file_offset = _pwrite_aligned(fd, cursor, rle_frame)
+        flt_meta.compressed_bytes = len(rle_frame)
+        flt_meta.uncompressed_bytes = rle_uncomp
+        flt_meta.row_count = rg_rows
+        flt_meta.inner_codec = TZDB_INNER_RLE
+        flt_meta.outer_codec = TENZZA_CODEC_LZ4_RAW
+        flt_meta.validity_mode = TZDB_VAL_ALL_VALID
+        flt_meta.elem_bytes = 4
+        flt_meta.is_signed = 1
+        flt_meta.subpage_entry.layout_kind = TZDB_SP_LAYOUT_WHOLE_RG
+
+        # Group key: 16 groups encoded as ALIGNED_OUTER_BLOCKS (FOR_BP 16b + LZ4_RAW)
+        grp_vals = (r_idx % 16).astype(np.int64)
+        grp_hdr = struct.pack("<qIIII", 0, 16, rg_rows, 8, 0)
+        grp_u16 = grp_vals.astype("<u2")
+        grp_blks = [grp_hdr] + [
+            grp_u16[s * TZDB_SUBPAGE_ROWS : (s + 1) * TZDB_SUBPAGE_ROWS].tobytes()
+            for s in range(nsp)
+        ]
+        grp_frame, grp_offs, grp_uncomp = _build_outer_frame(lib, grp_blks, TENZZA_CODEC_LZ4_RAW)
+        grp_meta = TenzzaGpuSchedColChunkMeta()
+        grp_meta.fd = fd
+        grp_meta.file_offset = _pwrite_aligned(fd, cursor, grp_frame)
+        grp_meta.compressed_bytes = len(grp_frame)
+        grp_meta.uncompressed_bytes = grp_uncomp
+        grp_meta.row_count = rg_rows
+        grp_meta.inner_codec = TZDB_INNER_FOR_BP
+        grp_meta.outer_codec = TENZZA_CODEC_LZ4_RAW
+        grp_meta.validity_mode = TZDB_VAL_ALL_VALID
+        grp_meta.elem_bytes = 8
+        grp_meta.is_signed = 1
+        grp_meta.subpage_entry.layout_kind = TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS
+        grp_meta.subpage_entry.num_subpages = nsp
+        grp_meta.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS
+        grp_meta.subpage_entry.header_bytes = 24
+        grp_meta.subpage_entry.aux_u32 = 1
+        for s in range(nsp + 1):
+            grp_meta.subpage_entry.sp_offsets[s] = grp_offs[1 + s]
+
+        # Payload col 1: 2-plane BYTE_SPLIT encoded as ALIGNED_OUTER_PLANAR (ZSTD)
+        bs_vals = ((r_idx % 16) * 200 + (r_idx % 97)).astype(np.int64)
+        bs_hdr = struct.pack("<QIIIIQ", 0, rg_rows, 8, 2, 0, 0)
+        p0 = (bs_vals & 0xFF).astype(np.uint8)
+        p1 = ((bs_vals >> 8) & 0xFF).astype(np.uint8)
+        bs_blks = (
+            [bs_hdr]
+            + [p0[s * TZDB_SUBPAGE_ROWS : (s + 1) * TZDB_SUBPAGE_ROWS].tobytes() for s in range(nsp)]
+            + [p1[s * TZDB_SUBPAGE_ROWS : (s + 1) * TZDB_SUBPAGE_ROWS].tobytes() for s in range(nsp)]
+        )
+        bs_frame, bs_offs, bs_uncomp = _build_outer_frame(lib, bs_blks, TENZZA_CODEC_ZSTD)
+        bs_meta = TenzzaGpuSchedColChunkMeta()
+        bs_meta.fd = fd
+        bs_meta.file_offset = _pwrite_aligned(fd, cursor, bs_frame)
+        bs_meta.compressed_bytes = len(bs_frame)
+        bs_meta.uncompressed_bytes = bs_uncomp
+        bs_meta.row_count = rg_rows
+        bs_meta.inner_codec = TZDB_INNER_BYTE_SPLIT
+        bs_meta.outer_codec = TENZZA_CODEC_ZSTD
+        bs_meta.validity_mode = TZDB_VAL_ALL_VALID
+        bs_meta.elem_bytes = 8
+        bs_meta.is_signed = 1
+        bs_meta.subpage_entry.layout_kind = TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR
+        bs_meta.subpage_entry.num_subpages = nsp
+        bs_meta.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS
+        bs_meta.subpage_entry.header_bytes = 32
+        bs_meta.subpage_entry.aux_u32 = 1
+        bs_meta.subpage_entry.flags = 2 << 8
+        bs_meta.subpage_entry.sp_offsets[0] = bs_offs[1]
+
+        # Payload col 2: VARCHAR_RAW_SPLIT under LZ4_RAW (non-overlapping offsets blocks)
+        vocab = [f"tok_{i:02d}".encode() for i in range(16)]
+        row_lens = np.array([len(vocab[i % 16]) for i in range(rg_rows)], dtype="<u4")
+        vc_offs = np.empty(rg_rows + 1, dtype="<u4")
+        vc_offs[0] = 0
+        np.cumsum(row_lens, out=vc_offs[1:])
+        vc_bytes = b"".join(vocab[i % 16] for i in range(rg_rows))
+        vc_hdr = struct.pack("<IIII", rg_rows, len(vc_bytes), 0, 0)
+        vc_blks = [vc_hdr]
+        for s in range(nsp):
+            r0 = s * TZDB_SUBPAGE_ROWS
+            r1 = min(rg_rows, r0 + TZDB_SUBPAGE_ROWS)
+            cnt = (r1 - r0 + 1) if (s + 1 == nsp) else (r1 - r0)
+            vc_blks.append(vc_offs[r0 : r0 + cnt].tobytes())
+        for s in range(nsp):
+            r0 = s * TZDB_SUBPAGE_ROWS
+            r1 = min(rg_rows, r0 + TZDB_SUBPAGE_ROWS)
+            vc_blks.append(vc_bytes[int(vc_offs[r0]) : int(vc_offs[r1])])
+        vc_frame, vc_foffs, vc_uncomp = _build_outer_frame(lib, vc_blks, TENZZA_CODEC_LZ4_RAW)
+        vc_meta = TenzzaGpuSchedColChunkMeta()
+        vc_meta.fd = fd
+        vc_meta.file_offset = _pwrite_aligned(fd, cursor, vc_frame)
+        vc_meta.compressed_bytes = len(vc_frame)
+        vc_meta.uncompressed_bytes = vc_uncomp
+        vc_meta.row_count = rg_rows
+        vc_meta.inner_codec = TZDB_INNER_VARCHAR_RAW
+        vc_meta.outer_codec = TENZZA_CODEC_LZ4_RAW
+        vc_meta.validity_mode = TZDB_VAL_ALL_VALID
+        vc_meta.subpage_entry.layout_kind = TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT
+        vc_meta.subpage_entry.num_subpages = nsp
+        vc_meta.subpage_entry.rows_per_sp = TZDB_SUBPAGE_ROWS
+        vc_meta.subpage_entry.header_bytes = 16
+        vc_meta.subpage_entry.aux_u32 = 1
+        vc_meta.subpage_entry.sp_offsets[0] = vc_foffs[1]
+
+        # Compute exact expected per-group sums over surviving sub-pages 2, 3, 11
+        mask = flt_vals == 1
+        exp_rows: list[tuple[int, int, int]] = []
+        for g in range(16):
+            gm = mask & (grp_vals == g)
+            exp_rows.append((g, int(gm.sum()), int(bs_vals[gm].sum())))
+
+        # Execute Top-5 DESC & Top-5 ASC on SUM_I128(bs_vals) + COUNT_COL(vc_meta)
+        pay_arr = (TenzzaGpuSchedColChunkMeta * 3)(grp_meta, bs_meta, vc_meta)
+        pred = TenzzaGpuSchedPredSpec(col_slot=0, op=TENZZA_GPUSCHED_PRED_EQ, lo_i64=1)
+        gslots = (ctypes.c_uint32 * 1)(0)
+        aggs = (TenzzaGpuSchedAggSpec * 2)(
+            TenzzaGpuSchedAggSpec(TENZZA_GPUSCHED_AGG_SUM_I128, 1, 0, 0),
+            TenzzaGpuSchedAggSpec(TENZZA_GPUSCHED_AGG_COUNT_COL, 2, 1, 0),
+        )
+        out_gk = np.zeros(16, dtype=np.int64)
+        out_sum_lo = np.zeros(16, dtype=np.uint64)
+        out_sum_hi = np.zeros(16, dtype=np.int64)
+        out_vc_cnt = np.zeros(16, dtype=np.uint64)
+        gk_ptrs = (ctypes.POINTER(ctypes.c_int64) * 1)(
+            out_gk.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+        )
+        lo_ptrs = (ctypes.POINTER(ctypes.c_uint64) * 2)(
+            out_sum_lo.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            out_vc_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+        )
+        hi_ptrs = (ctypes.POINTER(ctypes.c_int64) * 2)(
+            out_sum_hi.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            None,
+        )
+
+        for order_desc in (1, 0):
+            desc = TenzzaGpuSchedScanAggDesc()
+            desc.num_rgs = 1
+            desc.num_filter_cols = 1
+            desc.num_payload_cols = 3
+            desc.num_preds = 1
+            desc.num_group_keys = 1
+            desc.num_aggs = 2
+            desc.max_groups = 32
+            desc.limit_k = 5
+            desc.order_desc = order_desc
+            desc.order_agg_slot = 0
+            desc.filter_chunks = ctypes.pointer(flt_meta)
+            desc.payload_chunks = pay_arr
+            desc.preds = ctypes.pointer(pred)
+            desc.group_key_payload_slots = gslots
+            desc.aggs = aggs
+            desc.out_group_keys = gk_ptrs
+            desc.out_agg_lo = lo_ptrs
+            desc.out_agg_hi = hi_ptrs
+
+            res = TenzzaGpuSchedScanAggResult()
+            rc = lib.tenzza_gpu_scheduler_exec_scan_agg(handle, ctypes.byref(desc), ctypes.byref(res))
+            assert rc == TENZZA_PRIM_OK and res.status == TENZZA_PRIM_OK
+            assert res.out_group_count == 5
+            assert res.stats.subpages_read == 3
+            assert res.stats.subpages_skipped == nsp - 3
+            expected_sorted = sorted(
+                exp_rows, key=lambda x: (-x[2] if order_desc else x[2], x[0])
+            )[:5]
+            for i, (eg, ec, es) in enumerate(expected_sorted):
+                got_sum = (int(out_sum_hi[i]) << 64) | int(out_sum_lo[i])
+                assert int(out_gk[i]) == eg
+                assert got_sum == es
+                assert int(out_vc_cnt[i]) == ec
 
         assert lib.tenzza_mem_arbitrator_stats(dev, ctypes.byref(arb)) == TENZZA_PRIM_OK
         assert arb.query_live_bytes == live_before
