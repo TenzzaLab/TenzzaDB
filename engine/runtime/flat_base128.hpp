@@ -14,7 +14,7 @@ struct GpuFlatBase128 {
     const uint64_t *valid_bits = nullptr;
 
     ~GpuFlatBase128() {
-        if (data) (void)tenzza_device_free(data, 0);
+        if (data) (void)hipFree(data);
     }
 };
 
@@ -80,8 +80,16 @@ inline int32_t AcquireWide(const TenzzaColKey &key, uint64_t open_id, TenzzaFill
     entry->flat128 = std::make_shared<GpuFlatBase128>();
     auto &raw = *entry->flat128;
     raw.open_id = open_id;
-    const int32_t allocated = tenzza_device_alloc(bytes, &raw.data, 0);
-    if (allocated != TENZZA_PRIM_OK) return allocated;
+    if (hipMalloc(&raw.data, bytes) != hipSuccess || raw.data == nullptr) {
+        (void)hipGetLastError();
+        raw.data = nullptr;
+        DrainAllIdleScratchPools(0);
+        if (hipMalloc(&raw.data, bytes) != hipSuccess || raw.data == nullptr) {
+            (void)hipGetLastError();
+            raw.data = nullptr;
+            return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+        }
+    }
     auto *valid = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(raw.data) + values);
     uint8_t has_nulls = 0u;
     const int32_t filled = fill(context, raw.data, valid, &has_nulls);

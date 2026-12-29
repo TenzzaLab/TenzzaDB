@@ -236,7 +236,9 @@ namespace scan_source_detail {
 uint64_t ReadConfiguredMorselRows(const ClientContext &client);
 AqeScanModeDecision SelectScanMorselMode(ExecRuntimeState &state, const ExecNode &scan_node,
                                          const PhysicalNodePlan *plan_opt = nullptr,
-                                         bool record_aqe_trigger = false);
+                                         bool record_aqe_trigger = false,
+                                         const ExecNode *stacked_filter_opt = nullptr,
+                                         bool *stacked_filter_accepted_out = nullptr);
 bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &scan_node, MorselMode &mode_out,
                               uint64_t &morsel_rows_out, uint32_t &num_streams_out);
 bool UnwindLinearScanFilterProjChain(const ExecNode &start_node, std::vector<const ExecNode *> &ops_bottom_up,

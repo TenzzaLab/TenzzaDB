@@ -27,7 +27,7 @@
 
     <!-- Quiet platform caption -->
     <text x="111" y="88" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" letter-spacing="1.6">
-      NVIDIA CUDA  ·  AMD ROCm
+      Apple Metal  ·  NVIDIA CUDA  ·  AMD ROCm
     </text>
   </g>
 </svg>

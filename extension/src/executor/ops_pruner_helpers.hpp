@@ -205,6 +205,27 @@ inline bool EvalBitmaskFilterNodeRec(ExecRuntimeState &st, const DeviceTable &in
         if (!EvalFixedPredsDirectToBitmaskOnGpu(st, in, fp, site, fb, in_b, &surv, &hsurv)) return false;
         out_b = std::move(fb); return true;
     }
+    if (nd.kind == K::GENERAL_BOOL_EXPR) {
+        if (nd.fixed_expr == nullptr) return false;
+        DeviceTable mi = ShareTable(in);
+        const bool has_in_mask = (in_b != nullptr && !in_b->Empty());
+        if (has_in_mask) {
+            mi.has_filter_bitmask = true;
+            mi.filter_bitmask = in_b->Share();
+            mi.has_filter_surviving_count = false;
+            mi.filter_surviving_row_ids.Reset();
+        }
+        DeviceColumn bcol = EvaluateExprOnGpu(st, mi, *nd.fixed_expr, site);
+        if (bcol.IsStoreRef()) EnsureFlatOnGpu(bcol, st.device_id);
+        if (bcol.dtype != TENZZA_DTYPE_BOOL) bcol = CastColumnOnGpu(st, bcol, LogicalType::BOOLEAN);
+        if (has_in_mask) {
+            out_b = ops_detail::PackAndIntersectBoolWithBitmaskOnGpu(st, bcol, *in_b);
+        } else {
+            out_b = PackBoolColumnToBitmaskOnGpu(bcol, st.device_id);
+            st.RecordKernelLaunch(1ULL);
+        }
+        return true;
+    }
     if (nd.children.empty() || !EvalBitmaskFilterNodeRec(st, in, nd.children[0], site, in_b, out_b, surv, hsurv)) return false;
     if (nd.kind == K::AND_NODE) {
         for (size_t i = 1u; i < nd.children.size(); ++i) {

@@ -25,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -839,3 +840,734 @@ with tenzza.connect(db_path, mode="gpu", device=device, read_only=True, cpu_thre
     assert int(mstats["query_live_bytes"]) == 0, mstats
     assert int(mstats.get("host_spill_live_bytes", 0)) == 0, mstats
     assert int(mstats["store_pinned_bytes"]) == 0, mstats
+
+
+def test_col_fixed_128_store_does_not_leak_query_live_bytes(tmp_path: Path) -> None:
+    """Regression (Fix 1): COL_FIXED_128 (INTERVAL / DECIMAL(38,6) / HUGEINT) cached in
+    GpuColumnStore must bill only store_live_bytes, leaving query_live_bytes == 0 while
+    resident and retiring cleanly on database close across DS=0 and DS=1."""
+    db_path = tmp_path / "wide128_ref.db"
+    n_rows = 160_000
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE wide128_tbl AS
+            SELECT
+                i::BIGINT AS id,
+                (i % 16)::INTEGER AS grp,
+                CASE
+                    WHEN i % 19 = 0 THEN NULL
+                    ELSE INTERVAL ((i % 13) - 6) MONTH
+                         + INTERVAL ((i % 29) - 14) DAY
+                         + INTERVAL ((i % 997) * 1000) MICROSECOND
+                END AS iv,
+                CASE
+                    WHEN i % 23 = 0 THEN NULL
+                    ELSE CAST(
+                        ((i % 20001) - 10000)::VARCHAR || '.' ||
+                        lpad((i % 1000000)::VARCHAR, 6, '0')
+                        AS DECIMAL(38,6)
+                    )
+                END AS dec38,
+                CASE
+                    WHEN i % 17 = 0 THEN NULL
+                    ELSE (((i % 10007) - 5003)::HUGEINT * 1000000000000000::HUGEINT) + i::HUGEINT
+                END AS h128
+            FROM range({n_rows}) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "grouped_interval_dec38_h128",
+            "SELECT grp, COUNT(iv), MIN(iv), MAX(iv), SUM(dec38), AVG(dec38), SUM(h128) "
+            "FROM wide128_tbl GROUP BY grp ORDER BY grp",
+        ),
+        (
+            "filtered_interval_dec38",
+            "SELECT COUNT(*), COUNT(dec38), SUM(dec38), COUNT(h128), SUM(h128) "
+            "FROM wide128_tbl "
+            "WHERE iv IS NOT NULL AND dec38 > CAST(0 AS DECIMAL(38,6))",
+        ),
+    ]
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected = {
+            name: [[[type(v).__name__, str(v)] for v in r] for r in oracle.execute(sql).fetchall()]
+            for name, sql in queries
+        }
+    finally:
+        oracle.close()
+
+    worker = """
+import json, os, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+db_path = sys.argv[2]
+device = sys.argv[3]
+queries = json.loads(sys.argv[4])
+sys.path.insert(0, str(root / "python"))
+sys.path.insert(0, str(root))
+import tenzza
+
+def _mem_stats(c):
+    cur = c.execute("SELECT * FROM tenzza_memory_stats()")
+    return dict(zip([d[0] for d in cur.description], cur.fetchone()))
+
+out = {"runs": {}}
+with tenzza.connect(db_path, mode="gpu", device=device, read_only=True, require_native=True, cpu_threads=2) as con:
+    for ds in ("0", "1"):
+        con.execute(f"SET tenzza_disable_specializations = {'true' if ds == '1' else 'false'}")
+        run_res = {}
+        for name, sql in queries:
+            st0 = tenzza.status(con)
+            rows = con.execute(sql).fetchall()
+            st1 = tenzza.status(con)
+            assert int(st1["cpu_fallback_executions"]) == int(st0["cpu_fallback_executions"]), st1
+            assert int(st1["native_query_executions"]) > int(st0["native_query_executions"]), st1
+            run_res[name] = [[[type(v).__name__, str(v)] for v in r] for r in rows]
+        out["runs"][ds] = {
+            "results": run_res,
+            "mstats": _mem_stats(con),
+            "sstats": tenzza.storage_stats(con),
+        }
+
+# Opening a fresh read-only connection after closing the prior DB verifies tenzza_base128_retire
+# cleanly releases store_live_bytes without leaking query_live_bytes.
+with tenzza.connect(":memory:", mode="gpu", device=device, cpu_threads=2) as mem_con:
+    out["after_close_mstats"] = _mem_stats(mem_con)
+
+print(json.dumps(out))
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT / "python"), str(PROJECT_ROOT)])
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", worker, str(PROJECT_ROOT), str(db_path), _GPU_DEVICE, json.dumps(queries)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    for ds in ("0", "1"):
+        r = payload["runs"][ds]
+        for name, _sql in queries:
+            assert r["results"][name] == expected[name], f"[ds={ds}] {name}"
+        ms = r["mstats"]
+        assert int(ms["query_live_bytes"]) == 0, f"[ds={ds}] leaked query_live_bytes: {ms}"
+        assert int(ms["store_live_bytes"]) > 0, f"[ds={ds}] expected resident COL_FIXED_128: {ms}"
+        assert int(ms["store_pinned_bytes"]) == 0, ms
+
+    # Verify tenzza_base128_retire released the 3 COL_FIXED_128 columns (>= 3 * n_rows * 16 B)
+    # on database close while keeping query_live_bytes == 0.
+    open_store_bytes = int(payload["runs"]["0"]["mstats"]["store_live_bytes"])
+    after_ms = payload["after_close_mstats"]
+    assert int(after_ms["query_live_bytes"]) == 0, after_ms
+    assert int(after_ms["store_live_bytes"]) <= open_store_bytes - (3 * n_rows * 16), (
+        f"Expected tenzza_base128_retire to free >= {3 * n_rows * 16} bytes of COL_FIXED_128: "
+        f"open={open_store_bytes}, after_close={after_ms}"
+    )
+
+
+def test_bitmask_filter_tree_mixed_or_with_regex_and_throwing_guard(tmp_path: Path) -> None:
+    """Regression (Fix 2):
+      (a) Mixed OR combining masked LIKE/string leaves with non-throwing regexp_matches /
+          regexp_full_match / STRLEN preserves exact 3VL parity (NULLs, empty strings)
+          with 0 fallbacks on both DS=0 and DS=1.
+      (b) Mixed OR/AND with a guarded potentially-throwing CAST never throws on inactive
+          dead rows while active invalid rows still raise ConversionException."""
+    ref_db = tmp_path / "mixed_or_ref.db"
+    shell_db = tmp_path / "mixed_or_tzdb.db"
+    n_rows = 160_000
+    con = duckdb.connect(str(ref_db), config={"threads": "2"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE mixed_or_tbl AS
+            SELECT
+                i::BIGINT AS id,
+                (15900 + (i % 20))::INTEGER AS EventDate,
+                CASE
+                    WHEN i % 37 = 0 THEN NULL
+                    WHEN i % 29 = 0 THEN ''
+                    WHEN i % 5 = 0 THEN 'https://example.org/p/' || ((i * 13) % 4000)::VARCHAR
+                    ELSE 'http://plain.net/item/' || ((i * 17) % 4000)::VARCHAR
+                END AS URL,
+                CASE
+                    WHEN i % 41 = 0 THEN NULL
+                    WHEN i % 31 = 0 THEN ''
+                    WHEN i % 7 = 0 THEN 'http://ref.example/page_' || ((i * 19) % 3000)::VARCHAR || '.html'
+                    ELSE 'http://ref.example/api/' || ((i * 23) % 3000)::VARCHAR || '/' || repeat('r', i % 25)
+                END AS Referer,
+                CASE
+                    WHEN i % 43 = 0 THEN NULL
+                    WHEN i % 3 = 0 THEN ''
+                    WHEN i % 11 = 0 THEN 'AlphaBeta' || ((i % 97) + 1)::VARCHAR
+                    WHEN i % 13 = 0 THEN 'onlyletters_' || repeat('a', 5)
+                    ELSE '987654'
+                END AS SearchPhrase,
+                CASE
+                    WHEN i % 7 = 0 THEN 'not_an_int'
+                    WHEN i % 11 = 0 THEN NULL
+                    WHEN i % 5 = 0 THEN '-10'
+                    ELSE ((i % 100) + 1)::VARCHAR
+                END AS raw_num,
+                CASE
+                    WHEN i = 12 THEN 'bad_active_int'
+                    WHEN i % 7 = 0 THEN 'not_an_int'
+                    WHEN i % 11 = 0 THEN NULL
+                    ELSE ((i % 100) + 1)::VARCHAR
+                END AS raw_num_active_bad
+            FROM range({n_rows}) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    _export_companion_tzdb(ref_db, shell_db, "mixed_or_tbl", _GPU_DEVICE, rg_size=16384)
+
+    safe_queries = [
+        (
+            "mixed_or_with_outer_fixed_and_regex",
+            "SELECT COUNT(*), SUM(id), MIN(EventDate), MAX(EventDate) "
+            "FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (URL LIKE 'https://%' OR Referer LIKE '%.html' "
+            "       OR regexp_matches(SearchPhrase, '[A-Za-z]+[0-9]+'))",
+            False,
+        ),
+        (
+            "mixed_or_regex_first_s1_profile",
+            "SELECT COUNT(*), SUM(id) "
+            "FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (regexp_matches(SearchPhrase, '[A-Za-z]+[0-9]+') "
+            "       OR URL LIKE 'https://%' OR Referer LIKE '%.html')",
+            True,
+        ),
+        (
+            "mixed_or_regexp_full_match_s1_profile",
+            "SELECT COUNT(*), SUM(id) "
+            "FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (regexp_full_match(SearchPhrase, '[A-Za-z]+[0-9]+') "
+            "       OR URL LIKE 'https://%' OR Referer LIKE '%.html')",
+            True,
+        ),
+        (
+            "standalone_mixed_or_regex",
+            "SELECT COUNT(*), SUM(id) FROM mixed_or_tbl "
+            "WHERE URL LIKE 'https://%' OR Referer LIKE '%.html' "
+            "   OR regexp_matches(SearchPhrase, '[A-Za-z]+[0-9]+')",
+            False,
+        ),
+        (
+            "mixed_or_regex_ci_and_strlen",
+            "SELECT COUNT(*), SUM(id) FROM mixed_or_tbl "
+            "WHERE EventDate >= 15905 "
+            "  AND (URL LIKE 'https://%' "
+            "       OR regexp_matches(SearchPhrase, '^[a-z]+[0-9]+$', 'i') "
+            "       OR STRLEN(Referer) > 35)",
+            False,
+        ),
+        (
+            "mixed_and_or_not_regex_3vl",
+            "SELECT COUNT(*), SUM(id) FROM mixed_or_tbl "
+            "WHERE (URL LIKE 'https://%' AND NOT regexp_matches(SearchPhrase, '[A-Za-z]+[0-9]+')) "
+            "   OR (Referer LIKE '%.html' AND SearchPhrase <> '')",
+            False,
+        ),
+        (
+            "guarded_case_cast_in_mixed_or_dead_rows_safe",
+            "SELECT COUNT(*), SUM(id) FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (URL LIKE 'https://%' "
+            "       OR CASE WHEN raw_num = 'not_an_int' THEN FALSE "
+            "               ELSE CAST(raw_num AS INTEGER) > 0 END)",
+            False,
+        ),
+        (
+            "guarded_case_cast_inside_regexp_matches_dead_rows_safe",
+            "SELECT COUNT(*), SUM(id) FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (URL LIKE 'https://%' "
+            "       OR CASE WHEN raw_num = 'not_an_int' THEN FALSE "
+            "               ELSE regexp_matches(CAST(raw_num AS INTEGER)::VARCHAR, '^[0-9]+$') END)",
+            False,
+        ),
+        (
+            "outer_guard_kills_bad_rows_before_cast_in_mixed_and",
+            "SELECT COUNT(*), SUM(id) FROM mixed_or_tbl "
+            "WHERE raw_num <> 'not_an_int' "
+            "  AND (URL LIKE 'https://%' OR Referer LIKE '%.html') "
+            "  AND CAST(raw_num AS INTEGER) > 10",
+            False,
+        ),
+    ]
+    throwing_queries = [
+        (
+            "throwing_case_cast_active_row",
+            "SELECT COUNT(*) FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (URL LIKE 'https://%' "
+            "       OR CASE WHEN raw_num_active_bad = 'not_an_int' THEN FALSE "
+            "               ELSE CAST(raw_num_active_bad AS INTEGER) > 0 END)",
+        ),
+        (
+            "throwing_case_cast_inside_regexp_matches_active_row",
+            "SELECT COUNT(*) FROM mixed_or_tbl "
+            "WHERE EventDate >= 15910 "
+            "  AND (URL LIKE 'https://%' "
+            "       OR CASE WHEN raw_num_active_bad = 'not_an_int' THEN FALSE "
+            "               ELSE regexp_matches(CAST(raw_num_active_bad AS INTEGER)::VARCHAR, '^[0-9]+$') END)",
+        ),
+    ]
+
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        expected = {name: oracle.execute(sql).fetchall() for name, sql, _ in safe_queries}
+        for _tname, tsql in throwing_queries:
+            with pytest.raises(duckdb.ConversionException):
+                oracle.execute(tsql).fetchall()
+    finally:
+        oracle.close()
+
+    with tenzza.connect(
+        str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True, require_native=True, cpu_threads=2
+    ) as gpu:
+        gpu.execute("SET tenzza_profile = true")
+        for ds in (False, True):
+            gpu.execute(f"SET tenzza_disable_specializations = {'true' if ds else 'false'}")
+            for name, sql, expect_s1 in safe_queries:
+                st0 = tenzza.status(gpu)
+                got = gpu.execute(sql).fetchall()
+                st1 = tenzza.status(gpu)
+                assert int(st1["cpu_fallback_executions"]) == int(st0["cpu_fallback_executions"]), (
+                    f"[ds={ds}] unexpected CPU fallback on {name}: {st1}"
+                )
+                assert int(st1["native_query_executions"]) > int(st0["native_query_executions"]), st1
+                _assert_rows_equal(got, expected[name], f"[ds={ds}] {name}")
+                if not ds and expect_s1:
+                    prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+                    s1_nodes = [
+                        n
+                        for n in prof.get("nodes", [])
+                        if n.get("chosen_variant") == "str.s1_compressed"
+                    ]
+                    assert s1_nodes, (
+                        f"[ds=0] expected BitmaskFilterTree str.s1_compressed activation on {name}, "
+                        f"got nodes={prof.get('nodes')}"
+                    )
+            for _tname, tsql in throwing_queries:
+                with pytest.raises(duckdb.ConversionException):
+                    gpu.execute(tsql).fetchall()
+
+
+def test_semi_anti_complementary_nullable_range_residual_exact_parity(tmp_path: Path) -> None:
+    """Regression: SEMI + ANTI complementary partitions with nullable b.lo and duplicate
+    RHS keys must match exact Python ground truth and form exact complements across
+    DS=0 and DS=1 with 0 CPU fallbacks."""
+    db_path = tmp_path / "semi_anti_nullable_range.db"
+    lhs_rows: list[tuple[int, int | None, int | None, int]] = []
+    n_lhs = 6000
+    for i in range(n_lhs):
+        k = None if (i % 19 == 0) else (i % 250)
+        x = None if (i % 17 == 0) else ((i * 37) % 120 - 10)
+        payload = (i * 13) - 500
+        lhs_rows.append((i, k, x, payload))
+
+    rhs_rows: list[tuple[int | None, int | None, int | None]] = [
+        (None, 0, 50),
+        (None, None, None),
+    ]
+    for k in range(200):
+        # Deliberate duplicate keys with mixed NULL / non-NULL lo & hi bounds:
+        if k % 5 == 0:
+            # Key has ONLY lo IS NULL rows -> never satisfies a.x >= b.lo in 3VL.
+            rhs_rows.append((k, None, 100))
+            rhs_rows.append((k, None, 200))
+        elif k % 5 == 1:
+            # Duplicate key where first row has lo IS NULL and second row has valid range!
+            rhs_rows.append((k, None, 90))
+            rhs_rows.append((k, 20, 45))
+            rhs_rows.append((k, 70, 95))
+        elif k % 5 == 2:
+            # Duplicate overlapping ranges + one hi IS NULL row.
+            rhs_rows.append((k, 10, None))
+            rhs_rows.append((k, 30, 60))
+            rhs_rows.append((k, 50, 85))
+        elif k % 5 == 3:
+            # Single narrow range + duplicate identical row.
+            rhs_rows.append((k, 0, 15))
+            rhs_rows.append((k, 0, 15))
+        else:
+            # Negative lo bound and wider range.
+            rhs_rows.append((k, -5, 10))
+            rhs_rows.append((k, None, None))
+
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute("CREATE TABLE lhs_range (id BIGINT, k INTEGER, x INTEGER, payload BIGINT)")
+        con.execute("CREATE TABLE rhs_range (k INTEGER, lo INTEGER, hi INTEGER)")
+        con.executemany("INSERT INTO lhs_range VALUES (?, ?, ?, ?)", lhs_rows)
+        con.executemany("INSERT INTO rhs_range VALUES (?, ?, ?)", rhs_rows)
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    rhs_by_k: dict[int, list[tuple[int | None, int | None]]] = {}
+    for rk, rlo, rhi in rhs_rows:
+        if rk is not None:
+            rhs_by_k.setdefault(rk, []).append((rlo, rhi))
+
+    def _matches_band(row: tuple[int, int | None, int | None, int]) -> bool:
+        _, k, x, _ = row
+        if k is None or x is None:
+            return False
+        for lo, hi in rhs_by_k.get(k, ()):
+            if lo is not None and hi is not None and lo <= x <= hi:
+                return True
+        return False
+
+    def _matches_lo_only(row: tuple[int, int | None, int | None, int]) -> bool:
+        _, k, x, _ = row
+        if k is None or x is None:
+            return False
+        for lo, _hi in rhs_by_k.get(k, ()):
+            if lo is not None and x >= lo:
+                return True
+        return False
+
+    exp_semi_band = [r for r in lhs_rows if _matches_band(r)]
+    exp_anti_band = [r for r in lhs_rows if not _matches_band(r)]
+    exp_semi_lo = [r for r in lhs_rows if _matches_lo_only(r)]
+    exp_anti_lo = [r for r in lhs_rows if not _matches_lo_only(r)]
+    assert len(exp_semi_band) > 0 and len(exp_anti_band) > 0
+    assert len(exp_semi_lo) > 0 and len(exp_anti_lo) > 0
+
+    sql_pairs = (
+        (
+            "band",
+            "SELECT a.id, a.k, a.x, a.payload FROM lhs_range a "
+            "WHERE EXISTS (SELECT 1 FROM rhs_range b "
+            "              WHERE b.k = a.k AND a.x >= b.lo AND a.x <= b.hi) "
+            "ORDER BY a.id",
+            "SELECT a.id, a.k, a.x, a.payload FROM lhs_range a "
+            "WHERE NOT EXISTS (SELECT 1 FROM rhs_range b "
+            "                  WHERE b.k = a.k AND a.x >= b.lo AND a.x <= b.hi) "
+            "ORDER BY a.id",
+            exp_semi_band,
+            exp_anti_band,
+        ),
+        (
+            "lo_only",
+            "SELECT a.id, a.k, a.x, a.payload FROM lhs_range a "
+            "WHERE EXISTS (SELECT 1 FROM rhs_range b "
+            "              WHERE b.k = a.k AND a.x >= b.lo) "
+            "ORDER BY a.id",
+            "SELECT a.id, a.k, a.x, a.payload FROM lhs_range a "
+            "WHERE NOT EXISTS (SELECT 1 FROM rhs_range b "
+            "                  WHERE b.k = a.k AND a.x >= b.lo) "
+            "ORDER BY a.id",
+            exp_semi_lo,
+            exp_anti_lo,
+        ),
+    )
+
+    all_ids = {r[0] for r in lhs_rows}
+    with tenzza.connect(
+        str(db_path), mode="gpu", device=_GPU_DEVICE, read_only=True, require_native=True, cpu_threads=2
+    ) as gpu:
+        for ds in (False, True):
+            gpu.execute(f"SET tenzza_disable_specializations = {'true' if ds else 'false'}")
+            for label, semi_sql, anti_sql, exp_semi, exp_anti in sql_pairs:
+                st0 = tenzza.status(gpu)
+                got_semi = gpu.execute(semi_sql).fetchall()
+                got_anti = gpu.execute(anti_sql).fetchall()
+                st1 = tenzza.status(gpu)
+                assert int(st1["cpu_fallback_executions"]) == int(st0["cpu_fallback_executions"]), st1
+                assert int(st1["native_query_executions"]) >= int(st0["native_query_executions"]) + 2, st1
+                _assert_rows_equal(got_semi, exp_semi, f"[ds={ds} {label}] SEMI")
+                _assert_rows_equal(got_anti, exp_anti, f"[ds={ds} {label}] ANTI")
+                semi_ids = {r[0] for r in got_semi}
+                anti_ids = {r[0] for r in got_anti}
+                assert semi_ids.isdisjoint(anti_ids), f"[ds={ds} {label}] SEMI/ANTI overlap"
+                assert (semi_ids | anti_ids) == all_ids, f"[ds={ds} {label}] SEMI/ANTI union mismatch"
+
+
+def test_whole_filtered_compressed_scan_fuses_stacked_filter_and_rowid_predicate_safe(
+    tmp_path: Path,
+) -> None:
+    """Regression (Fix 3):
+      1. Wide table with SEQ_SCAN(table_filters) -> FILTER(mixed string OR + drop string cols)
+         -> PROJECTION -> TOP_N (both RowIdPointLookup SELECT * and projected drop-strings)
+         genuinely triggers MORSEL_SPILL -> WholeFilteredCompressedScan and fuses the stacked
+         FILTER cleanly (DS=0 & DS=1 exact parity, 0 fallbacks, 0 LiveScanDecline,
+         query_live_bytes == 0).
+      2. Direct rowid predicate in stacked FILTER above filtered SEQ_SCAN
+         (WHERE id >= 1 AND rowid % 3 = 0) genuinely triggers WholeFilteredCompressedScan and
+         cleanly declines stacked_filter_opt to leaf-only WholeFilteredCompressedScan + rem
+         without StaticPlanViolation or LiveScanDecline."""
+    ref_db = tmp_path / "wf_fused_ref.db"
+    stream_db = tmp_path / "wf_fused_stream.db"
+    n_rows = 800_000
+    con = duckdb.connect(str(ref_db), config={"threads": "1"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE wide_hits_like AS
+            SELECT
+                i::BIGINT AS id,
+                (15900 + (i % 20))::INTEGER AS event_date,
+                (1373600000 + ((i * 2654435761) % 1000000))::BIGINT AS event_time,
+                CASE
+                    WHEN i % 41 = 0 THEN NULL
+                    WHEN i % 31 = 0 THEN ''
+                    WHEN i % 7 = 0 THEN 'https://example.org/doc/' || ((i * 13) % 5000)::VARCHAR
+                    ELSE 'http://plain.net/path/' || ((i * 17) % 5000)::VARCHAR
+                END AS url,
+                CASE
+                    WHEN i % 37 = 0 THEN NULL
+                    WHEN i % 29 = 0 THEN ''
+                    WHEN i % 9 = 0 THEN 'http://ref.example/p_' || ((i * 19) % 4000)::VARCHAR || '.html'
+                    ELSE 'http://ref.example/raw/' || ((i * 23) % 4000)::VARCHAR
+                END AS referer,
+                CASE
+                    WHEN i % 43 = 0 THEN NULL
+                    WHEN i % 3 = 0 THEN ''
+                    WHEN i % 13 = 0 THEN 'TopicKey' || ((i % 89) + 1)::VARCHAR
+                    ELSE 'plainword'
+                END AS search_phrase,
+                (i * 3)::BIGINT AS p0,
+                (i * 5)::BIGINT AS p1,
+                (i % 1000)::INTEGER AS p2,
+                (i % 500)::INTEGER AS p3,
+                ((i % 200) * 0.5)::DOUBLE AS p4,
+                ((i % 300) * 0.25)::DOUBLE AS p5,
+                'tag_' || (i % 64)::VARCHAR AS p6,
+                'cat_' || (i % 32)::VARCHAR AS p7,
+                (i % 17)::SMALLINT AS p8,
+                (i % 11)::TINYINT AS p9,
+                'seg_' || (i % 48)::VARCHAR AS p10,
+                'grp_' || (i % 40)::VARCHAR AS p11,
+                'dom_' || (i % 36)::VARCHAR AS p12,
+                'cls_' || (i % 28)::VARCHAR AS p13,
+                'reg_' || (i % 24)::VARCHAR AS p14,
+                'zon_' || (i % 20)::VARCHAR AS p15
+            FROM range({n_rows}) t(i)
+            ORDER BY i;
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    # Copy populated DB + companion .tzdb (non-zero-row DB so IsZeroRowTzdbCompanionShell is false
+    # and SelectScanMorselMode genuinely evaluates WholeFilteredCompressedScan), exported in single-
+    # threaded ORDER BY id so physical rowid == id matches ref_db.
+    shutil.copyfile(ref_db, stream_db)
+    tzdb_path = stream_db.with_suffix(".tzdb")
+    writer = tenzza.connect(str(ref_db), mode="auto", device=_GPU_DEVICE, cpu_threads=1)
+    try:
+        writer.execute(
+            f"COPY (SELECT * FROM wide_hits_like ORDER BY id) TO '{tzdb_path}' "
+            f"(FORMAT tenzza, RG_SIZE 32768)"
+        )
+    finally:
+        writer.close()
+    db_st, tz_st = os.stat(stream_db), os.stat(tzdb_path)
+    if tz_st.st_mtime_ns < db_st.st_mtime_ns:
+        os.utime(tzdb_path, ns=(db_st.st_atime_ns, db_st.st_mtime_ns + 1000))
+
+    # Each entry: (name, sql, expect_fused_stacked_filter).
+    # All 4 queries have pushed `id >= 1` table filter, estimated_vram_bytes > 210 MiB (forcing
+    # MORSEL_SPILL under 210 MiB live headroom), and 2 * eval_bytes <= 210 MiB (authorizing
+    # WholeFilteredCompressedScan). Fused mixed-OR queries include 3 VARCHAR filter cols
+    # (eval_bytes >= 80 MB), while rowid % 3 = 0 queries cleanly decline stacked_filter_opt
+    # to leaf-only WholeFilteredCompressedScan (eval_bytes < 30 MB).
+    queries = [
+        (
+            "topn_select_star_rowid_lookup_mixed_or",
+            "SELECT * FROM wide_hits_like "
+            "WHERE id >= 1 "
+            "  AND (url LIKE 'https://%' OR referer LIKE '%.html' "
+            "       OR regexp_matches(search_phrase, '[A-Za-z]+[0-9]+')) "
+            "ORDER BY event_time ASC, id ASC, p6, p7, p10, p11, p12, p13, p14, p15 LIMIT 15",
+            True,
+        ),
+        (
+            "topn_drop_string_cols_mixed_or",
+            "SELECT id, event_time, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, "
+            "       p10, p11, p12, p13, p14, p15 "
+            "FROM wide_hits_like "
+            "WHERE id >= 1 "
+            "  AND (url LIKE 'https://%' OR referer LIKE '%.html' "
+            "       OR regexp_matches(search_phrase, '[A-Za-z]+[0-9]+')) "
+            "ORDER BY event_time ASC, id ASC, p6, p7, p10, p11, p12, p13, p14, p15 LIMIT 25",
+            True,
+        ),
+        (
+            "stacked_filter_rowid_predicate_projected",
+            "SELECT id, event_time, p0, p1, p6, p7, p10, p11, p12, p13, p14, p15 "
+            "FROM wide_hits_like "
+            "WHERE id >= 1 AND rowid % 3 = 0 "
+            "ORDER BY event_time ASC, id ASC LIMIT 20",
+            False,
+        ),
+        (
+            "stacked_filter_rowid_predicate_select_star",
+            "SELECT * FROM wide_hits_like "
+            "WHERE id >= 1 AND rowid % 3 = 0 "
+            "ORDER BY event_time ASC, id ASC, p6, p7, p10, p11, p12, p13, p14, p15 LIMIT 15",
+            False,
+        ),
+    ]
+
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        expected = {name: oracle.execute(sql).fetchall() for name, sql, _ in queries}
+    finally:
+        oracle.close()
+
+    worker = """
+import ctypes, json, os, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+stream_db = sys.argv[2]
+device = sys.argv[3]
+queries = json.loads(sys.argv[4])
+sys.path.insert(0, str(root / "python"))
+sys.path.insert(0, str(root))
+import tenzza
+
+def _find_loaded_engine_lib():
+    with open("/proc/self/maps", "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.strip().split(None, 5)
+            if len(parts) >= 6 and parts[-1].endswith("libtenzza_engine.so"):
+                return parts[-1]
+    raise RuntimeError("libtenzza_engine.so not found")
+
+def _mem_stats(c):
+    cur = c.execute("SELECT * FROM tenzza_memory_stats()")
+    return dict(zip([d[0] for d in cur.description], cur.fetchone()))
+
+out = {"runs": {}}
+with tenzza.connect(
+    stream_db, mode="gpu", device=device, read_only=True, require_native=True, cpu_threads=2
+) as gpu:
+    gpu.execute("SET tenzza_profile = true")
+    # Warm all base columns and steady-state scratch pools under unbounded budget first.
+    gpu.execute(
+        "SELECT COUNT(id), COUNT(event_date), COUNT(event_time), "
+        "COUNT(url), COUNT(referer), COUNT(search_phrase), "
+        "COUNT(p0), COUNT(p1), COUNT(p2), COUNT(p3), COUNT(p4), COUNT(p5), "
+        "COUNT(p6), COUNT(p7), COUNT(p8), COUNT(p9), "
+        "COUNT(p10), COUNT(p11), COUNT(p12), COUNT(p13), COUNT(p14), COUNT(p15) "
+        "FROM wide_hits_like"
+    ).fetchall()
+    gpu.execute(queries[0][1]).fetchall()
+
+    lib = ctypes.CDLL(_find_loaded_engine_lib(), mode=os.RTLD_NOLOAD | os.RTLD_LOCAL)
+    lib.tenzza_mem_set_budget.argtypes = [ctypes.c_int32, ctypes.c_uint64]
+    lib.tenzza_mem_set_budget.restype = ctypes.c_int32
+
+    try:
+        for ds in ("0", "1"):
+            gpu.execute(f"SET tenzza_disable_specializations = {'true' if ds == '1' else 'false'}")
+            run_out = {}
+            for name, sql, _expect_fused in queries:
+                # Re-anchor live headroom to 195 MiB above current resident store + idle scratch
+                # so every query hits MORSEL_SPILL while keeping 2*eval_bytes <= live_headroom.
+                ms_pre = _mem_stats(gpu)
+                api_budget = (
+                    int(ms_pre["store_live_bytes"])
+                    + int(ms_pre["scratch_live_bytes"])
+                    + (195 << 20)
+                )
+                assert lib.tenzza_mem_set_budget(0, api_budget) == 0
+                st0 = tenzza.status(gpu)
+                rows = gpu.execute(sql).fetchall()
+                st1 = tenzza.status(gpu)
+                prof = json.loads(gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+                assert int(st1["cpu_fallback_executions"]) == int(st0["cpu_fallback_executions"]), (
+                    f"[ds={ds}] fallback on {name}: {st1}"
+                )
+                assert int(st1["native_query_executions"]) > int(st0["native_query_executions"]), st1
+                run_out[name] = {
+                    "rows": [list(r) for r in rows],
+                    "triggers": prof.get("aqe_triggers", []),
+                }
+            out["runs"][ds] = {
+                "queries": run_out,
+                "mstats": _mem_stats(gpu),
+            }
+    finally:
+        assert lib.tenzza_mem_set_budget(0, 0) == 0
+
+print(json.dumps(out))
+"""
+    env = dict(os.environ)
+    env.pop("TENZZA_VRAM_BUDGET_MB", None)
+    env.pop("TENZZA_GPU_STORE_BUDGET_BYTES", None)
+    env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT / "python"), str(PROJECT_ROOT)])
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", worker, str(PROJECT_ROOT), str(stream_db), _GPU_DEVICE, json.dumps(queries)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    eval_bytes_re = re.compile(r"eval_bytes=(\d+)")
+    for ds in ("0", "1"):
+        run_data = payload["runs"][ds]
+        for name, _sql, expect_fused in queries:
+            got = [tuple(r) for r in run_data["queries"][name]["rows"]]
+            _assert_rows_equal(got, expected[name], f"[ds={ds}] {name}")
+            triggers = run_data["queries"][name]["triggers"]
+            wf_triggers = [
+                t
+                for t in triggers
+                if t.get("from_strategy") == "StreamingRowGroup"
+                and t.get("to_strategy") == "WholeFilteredCompressedScan"
+                and "filtered_compressed_store_scan" in t.get("reason", "")
+                and "[OWNER:AQE_RUNTIME]" in t.get("reason", "")
+            ]
+            assert wf_triggers, (
+                f"[ds={ds}] expected WholeFilteredCompressedScan trigger on {name}, "
+                f"got triggers={triggers}"
+            )
+            declines = [t for t in triggers if t.get("trigger_kind") == "LiveScanDecline"]
+            assert not declines, f"[ds={ds}] unexpected LiveScanDecline on {name}: {declines}"
+            m = eval_bytes_re.search(wf_triggers[0].get("reason", ""))
+            assert m is not None, f"[ds={ds}] missing eval_bytes in trigger on {name}: {wf_triggers}"
+            eval_b = int(m.group(1))
+            if expect_fused:
+                # Stacked FILTER with 3 VARCHAR filter cols contributes 3 * 32 * n_rows = 76.8 MB.
+                assert eval_b >= 80_000_000, (
+                    f"[ds={ds}] expected fused stacked-filter eval_bytes >= 80 MB on {name}, "
+                    f"got {eval_b} ({wf_triggers[0]})"
+                )
+            else:
+                # rowid % 3 = 0 must decline stacked_filter_opt cleanly to leaf-only scan (0 VARCHAR filter cols).
+                assert eval_b < 30_000_000, (
+                    f"[ds={ds}] expected leaf-only declined eval_bytes < 30 MB on {name}, "
+                    f"got {eval_b} ({wf_triggers[0]})"
+                )
+        ms = run_data["mstats"]
+        assert int(ms["query_live_bytes"]) == 0, f"[ds={ds}] query_live_bytes leak: {ms}"
+        assert int(ms["store_pinned_bytes"]) == 0, ms

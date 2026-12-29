@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tenzza"
 version = "0.1.0.dev0"
-description = "TenzzaDB: Single-GPU analytical SQL engine built as a native DuckDB extension for NVIDIA CUDA and AMD ROCm"
+description = "Make DuckDB 10x+ faster with one line of Python: GPU acceleration on Apple Silicon, NVIDIA, and AMD with identical DuckDB results"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}

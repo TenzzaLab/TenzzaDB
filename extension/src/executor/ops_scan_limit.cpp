@@ -66,7 +66,11 @@ bool ExecuteLazyFilterForTopN(ExecRuntimeState &state, const ExecNode &flt_node,
     for (size_t i = 0u; i < flt_node.expressions.size(); ++i)
         if (flt_node.expressions[i] && ExprContainsErrorFunction(*flt_node.expressions[i])) return false;
     const ExecNode &flt_child = *flt_node.children[0];
-    if (flt_child.kind != ExecNodeKind::SEQ_SCAN || !IsWarmResidentOrNonTzdbScan(state, flt_child)) return false;
+    if (flt_child.kind != ExecNodeKind::SEQ_SCAN ||
+        (flt_child.table_filters && !flt_child.table_filters->filters.empty()) ||
+        !flt_child.expressions.empty() ||
+        flt_child.scan_lowering.has_virtual_or_rowid_output ||
+        !IsWarmResidentOrNonTzdbScan(state, flt_child)) return false;
 
     DeviceTable scan_tbl;
     { window_sort_setop_detail::ScopedWssActivePlanGuard cg(state, nullptr); scan_tbl = ExecuteExecNode(state, flt_child); }
