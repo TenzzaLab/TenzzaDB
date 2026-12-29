@@ -35,6 +35,7 @@ namespace tenzza {
 struct ExecNode;
 struct PhysicalNodePlan;
 struct FragmentPlan;
+enum class GpuSchedulerRouteKind : uint8_t;
 class IRuntimeStatsSink;
 class TenzzaClientContextState;
 
@@ -60,6 +61,9 @@ struct GpuPipelineStage {
     uint64_t estimated_rows;
     uint64_t estimated_vram_bytes;
     bool supports_morsel_streaming;
+    GpuSchedulerRouteKind gpu_sched_route;
+    bool gpu_sched_supports_spill;
+    std::string gpu_sched_ineligible_reason;
     std::string description;
     std::vector<const ExecNode *> nodes;
     std::vector<const PhysicalNodePlan *> physical_nodes;
@@ -69,7 +73,9 @@ struct GpuPipelineStage {
           sink_breaker(PipelineBreakerKind::None),
           estimated_rows(0ULL),
           estimated_vram_bytes(0ULL),
-          supports_morsel_streaming(false) {}
+          supports_morsel_streaming(false),
+          gpu_sched_route(static_cast<GpuSchedulerRouteKind>(0u)),
+          gpu_sched_supports_spill(false) {}
 };
 
 struct PipelineBreaker {
@@ -97,6 +103,9 @@ struct GpuPipelineGraph {
     uint32_t root_stage_id;
     uint64_t total_estimated_vram_bytes;
     ExecutionTier execution_tier;
+    GpuSchedulerRouteKind gpu_sched_route;
+    bool gpu_sched_supports_spill;
+    std::string gpu_sched_ineligible_reason;
     // Non-owning feedback sink (implemented by optimizer::RuntimeStatsCache) so
     // executor/ can feed back breaker actuals with ZERO includes of optimizer/.
     IRuntimeStatsSink *stats_feedback_sink;
@@ -105,6 +114,8 @@ struct GpuPipelineGraph {
         : root_stage_id(0u),
           total_estimated_vram_bytes(0ULL),
           execution_tier(ExecutionTier::Tier2Spec),
+          gpu_sched_route(static_cast<GpuSchedulerRouteKind>(0u)),
+          gpu_sched_supports_spill(false),
           stats_feedback_sink(nullptr) {}
 };
 

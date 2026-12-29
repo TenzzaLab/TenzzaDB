@@ -236,6 +236,16 @@ struct BuildState {
         if (node.phys_plan.use_morsel_streaming) {
             st.supports_morsel_streaming = true;
         }
+        if (node.phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly) {
+            st.gpu_sched_route = node.phys_plan.gpu_sched_route;
+            st.gpu_sched_supports_spill =
+                st.gpu_sched_supports_spill || node.phys_plan.gpu_sched_supports_spill;
+            st.gpu_sched_ineligible_reason.clear();
+        } else if (st.gpu_sched_route == GpuSchedulerRouteKind::CpuOnly &&
+                   st.gpu_sched_ineligible_reason.empty() &&
+                   !node.phys_plan.gpu_sched_ineligible_reason.empty()) {
+            st.gpu_sched_ineligible_reason = node.phys_plan.gpu_sched_ineligible_reason;
+        }
         if (node.phys_plan.skip_gpu_over_vram) {
             any_skip_over_vram = true;
         }
@@ -772,6 +782,9 @@ bool BuildGpuPipelineGraph(const ExecNode &root,
 
     out_graph.execution_tier = (hints_opt != nullptr) ? hints_opt->execution_tier
                                                       : root.phys_plan.execution_tier;
+    out_graph.gpu_sched_route = root.phys_plan.gpu_sched_route;
+    out_graph.gpu_sched_supports_spill = root.phys_plan.gpu_sched_supports_spill;
+    out_graph.gpu_sched_ineligible_reason = root.phys_plan.gpu_sched_ineligible_reason;
 
     for (size_t i = 0u; i < out_graph.stages.size(); ++i) {
         StageScanSourceDesc scan_desc;

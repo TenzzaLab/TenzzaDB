@@ -10,6 +10,7 @@
 
 #include "optimizer/physical/physical_plan_selector.hpp"
 
+#include "optimizer/physical/gpu_scheduler_eligibility.hpp"
 #include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -121,6 +122,16 @@ void CollectStagesAndMarkSelectedRecursive(ExecNode &node,
     bucket.stage.physical_nodes.push_back(&node.phys_plan);
     bucket.stage.supports_morsel_streaming =
         bucket.stage.supports_morsel_streaming || node.phys_plan.use_morsel_streaming;
+    if (node.phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly) {
+        bucket.stage.gpu_sched_route = node.phys_plan.gpu_sched_route;
+        bucket.stage.gpu_sched_supports_spill =
+            bucket.stage.gpu_sched_supports_spill || node.phys_plan.gpu_sched_supports_spill;
+        bucket.stage.gpu_sched_ineligible_reason.clear();
+    } else if (bucket.stage.gpu_sched_route == GpuSchedulerRouteKind::CpuOnly &&
+               bucket.stage.gpu_sched_ineligible_reason.empty() &&
+               !node.phys_plan.gpu_sched_ineligible_reason.empty()) {
+        bucket.stage.gpu_sched_ineligible_reason = node.phys_plan.gpu_sched_ineligible_reason;
+    }
     if (node.phys_plan.estimated_rows > bucket.stage.estimated_rows) {
         bucket.stage.estimated_rows = node.phys_plan.estimated_rows;
     }
@@ -289,6 +300,35 @@ DataFeatureTrust CombineNonUnverifiedTrust(DataFeatureTrust a, DataFeatureTrust 
         return DataFeatureTrust::StorageMetadataExact;
     }
     return DataFeatureTrust::HardDomainBound;
+}
+
+void SuppressSkipOverVramOnGpuSchedNodesRec(ExecNode &node, int depth) {
+    if (depth > kMaxBuildDepth) {
+        return;
+    }
+    if (node.phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly) {
+        node.phys_plan.skip_gpu_over_vram = false;
+    }
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i]) {
+            SuppressSkipOverVramOnGpuSchedNodesRec(*node.children[i], depth + 1);
+        }
+    }
+}
+
+bool TreeHasAnySkipOverVramRec(const ExecNode &node, int depth) {
+    if (depth > kMaxBuildDepth) {
+        return false;
+    }
+    if (node.phys_plan.skip_gpu_over_vram) {
+        return true;
+    }
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i] && TreeHasAnySkipOverVramRec(*node.children[i], depth + 1)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -673,6 +713,37 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
             return false;
         }
 
+        // Static GPU-Based Scheduler eligibility classification ([OWNER:OPTIMIZER_ROUTE]),
+        // identical under both Tier1Base (DS=1) and Tier2Spec (DS=0).
+        (void)ClassifyGpuSchedulerEligibility(in.client_ctx, root, out.effective_vram_budget_bytes);
+
+        // Tight-VRAM Precheck Suppression: when a routed subtree is eligible for GpuScheduler
+        // and the session scheduler policy is NOT explicitly CPU, clear skip_gpu_over_vram so
+        // tight VRAM budgets (e.g. 256 MiB) do not prematurely reject GPU execution before
+        // AqeRuntimeDriver routes it to GpuScheduler's bounded slab pool.
+        if (SubtreeHasGpuSchedulerRoute(root)) {
+            const TenzzaSchedulerPolicy sched_policy =
+                (in.client_ctx != nullptr)
+                    ? ResolveTenzzaSchedulerPolicy(*in.client_ctx)
+                    : ResolveEnvTenzzaSchedulerPolicy();
+            const bool allow_vram_precheck_suppress =
+                (sched_policy != TenzzaSchedulerPolicy::CPU);
+            if (allow_vram_precheck_suppress) {
+                SuppressSkipOverVramOnGpuSchedNodesRec(root, 0);
+                if (!TreeHasAnySkipOverVramRec(root, 0)) {
+                    out.skip_gpu_over_vram = false;
+                    out.telemetry.vram_precheck_skipped = false;
+                    if (out.host_fallback_reason == "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET") {
+                        out.host_fallback_reason.clear();
+                    }
+                    if (out.telemetry.host_fallback_reason ==
+                        "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET") {
+                        out.telemetry.host_fallback_reason.clear();
+                    }
+                }
+            }
+        }
+
         // Assemble GpuPipelineGraph (with stats_feedback_sink) & stage white-box telemetry.
         std::map<uint32_t, StageBuildBucket> stages_map;
         std::vector<PipelineBreaker> breakers;
@@ -685,6 +756,10 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
             (root.phys_plan.pipeline_stage_id > 0u) ? root.phys_plan.pipeline_stage_id : 1u;
         out.pipeline_graph.total_estimated_vram_bytes = out.total_working_set_bytes;
         out.pipeline_graph.execution_tier = eff_tier;
+        out.pipeline_graph.gpu_sched_route = root.phys_plan.gpu_sched_route;
+        out.pipeline_graph.gpu_sched_supports_spill = root.phys_plan.gpu_sched_supports_spill;
+        out.pipeline_graph.gpu_sched_ineligible_reason =
+            root.phys_plan.gpu_sched_ineligible_reason;
         out.pipeline_graph.stats_feedback_sink = in.stats_feedback_sink;
 
         out.telemetry.stages.clear();
