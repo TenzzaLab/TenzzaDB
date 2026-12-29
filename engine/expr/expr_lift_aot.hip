@@ -705,7 +705,6 @@ int32_t EvalLiftRle(const TenzzaExprProgramDesc *prog, const TenzzaExprLiftSpec 
 
     ScratchSession sess;
     if (const int32_t orc = sess.Open(4096u, 256u, device_id); orc != TENZZA_EXPR_OK) return orc;
-    if (prog) eval_buf.BindStream(sess.stream);
     double *d_sum = sess.AllocZero<double>(1u);
     uint32_t *d_any_null = sess.AllocZero<uint32_t>(1u);
     if (!d_sum || !d_any_null) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
@@ -792,7 +791,6 @@ int32_t EvalLiftDictDomain(const TenzzaExprProgramDesc *prog, const TenzzaExprLi
         orc != TENZZA_EXPR_OK) {
         return orc;
     }
-    if (prog) dict_eval_buf.BindStream(sess.stream);
 
     const void *d_dict_vals = nullptr;
     const uint64_t *d_dict_valid = nullptr;

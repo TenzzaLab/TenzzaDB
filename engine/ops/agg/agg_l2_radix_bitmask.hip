@@ -645,7 +645,6 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
     std::vector<GaggFlexVarcharRef> h_flex;
     std::vector<const tenzza::storage::internal::GpuVarcharNativeCompCol *> h_vnative;
     std::vector<uint8_t> h_need_ephem;
-    DeviceBuf d_flex_buf;
 
     if (plan->num_keys == 0u) {
         hplan.key_mode = 0;
@@ -790,7 +789,7 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
         ov.out_agg_dtype[a] = static_cast<uint8_t>(result_inout->out_agg_cols[a].dtype);
     }
 
-    DeviceBuf d_inline_buf, d_plan_buf, d_meta, d_flags;
+    DeviceBuf d_flex_buf, d_inline_buf, d_plan_buf, d_meta, d_flags;
     StreamSyncGuard eval_guard;
     eval_guard.Arm(stream);
 

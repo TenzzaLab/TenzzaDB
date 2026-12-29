@@ -224,6 +224,18 @@ inline int32_t RemapReferencedScalarInputs(
         (src.num_inputs > 0u) ? static_cast<uint32_t>(src.num_inputs) : num_inputs;
     for (uint16_t pc = 0u; pc < remapped.num_instructions; ++pc) {
         TenzzaExprInstr &ins = remapped.instructions[pc];
+        if (!tenzza::expr::IsValidDType(ins.result_type) || ins.result_type > TENZZA_DTYPE_BOOL) {
+            return TENZZA_EXPR_ERR_UNSUPPORTED;
+        }
+        if (ins.opcode == TENZZA_EOP_STRING_SLICE_LIT ||
+            ins.opcode == TENZZA_EOP_STRING_PRED_REF ||
+            ins.opcode == TENZZA_EOP_STRING_SUBSTR ||
+            ins.opcode == TENZZA_EOP_DECIMAL128_ADD ||
+            ins.opcode == TENZZA_EOP_DECIMAL128_SUB ||
+            ins.opcode == TENZZA_EOP_DECIMAL128_MUL ||
+            ins.opcode == TENZZA_EOP_DECIMAL128_DIV) {
+            return TENZZA_EXPR_ERR_UNSUPPORTED;
+        }
         if (ins.opcode != TENZZA_EOP_COLUMN) continue;
         const uint32_t orig_c = ins.src0_reg;
         if (orig_c >= max_col || orig_c >= num_inputs) return TENZZA_EXPR_ERR_INVALID_ARG;
@@ -238,7 +250,8 @@ inline int32_t RemapReferencedScalarInputs(
             if (num_used >= tenzza::expr::inlined::kInlineMaxInputs) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }
-            if (inputs[orig_c].dtype > TENZZA_DTYPE_BOOL ||
+            if (inputs[orig_c].dtype < TENZZA_DTYPE_I8 ||
+                inputs[orig_c].dtype > TENZZA_DTYPE_BOOL ||
                 inputs[orig_c].d_indexed_row_ids != nullptr) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }
@@ -443,8 +456,12 @@ extern "C" int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *progra
     if (remapped.max_live_regs > tenzza::expr::kExprE3MaxRegs) {
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }
-    return tenzza_expr_eval_vm(&remapped, (num_used > 0u) ? used_views : nullptr, num_used,
-                               nullptr, 0u, dst_out, device_id);
+    TenzzaColumnView vm_dst = *dst_out;
+    vm_dst.row_count = row_count;
+    const int32_t vrc = tenzza_expr_eval_vm(&remapped, (num_used > 0u) ? used_views : nullptr,
+                                            num_used, nullptr, 0u, &vm_dst, device_id);
+    if (vrc == TENZZA_EXPR_OK) *dst_out = vm_dst;
+    return vrc;
 }
 
 // Evaluates a BOOL filter program into a packed 64-bit LSB bitmask with optional live Join SIP
