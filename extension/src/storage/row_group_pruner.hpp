@@ -125,21 +125,31 @@ struct RowGroupPruneResult {
 struct TableZoneMapSummary {
     bool valid;
     bool has_minmax;
+    bool has_valid_count;
+    bool is_unsigned;
     bool can_have_null;
     bool can_have_no_null;
     int64_t min_val;
     int64_t max_val;
+    uint64_t min_u64;
+    uint64_t max_u64;
     uint64_t total_rows;
+    uint64_t valid_count;
     uint32_t total_rgs;
 
     TableZoneMapSummary()
         : valid(false),
           has_minmax(false),
+          has_valid_count(false),
+          is_unsigned(false),
           can_have_null(false),
           can_have_no_null(false),
           min_val(0LL),
           max_val(0LL),
+          min_u64(0ULL),
+          max_u64(0ULL),
           total_rows(0ULL),
+          valid_count(0ULL),
           total_rgs(0u) {}
 };
 
@@ -1938,10 +1948,15 @@ struct RowGroupPruner {
                                      descending, nulls_first, surviving_inout);
     }
 
-    static inline bool ComputeTableZoneMapSummaryTzdb(const TzdbTableHandle &tz,
-                                                      idx_t col_primary_idx,
-                                                      const LogicalType &col_type,
-                                                      TableZoneMapSummary &out) {
+    // O(num_rgs) zero-chunk-read ZoneMap summary working on ALL default `.tzdb` files (no
+    // AGG_STATS required). Always populates exact `total_rows` & `valid_count` (`COUNT(*)` /
+    // `COUNT(col)` for every type including VARCHAR/float); populates exact `MIN`/`MAX` for
+    // signed/unsigned fixed non-float columns (`<= 8B`) and fails closed (`has_minmax = false`)
+    // on floats (NaN safety), VARCHAR, and HUGEINT. Pass `rg_ids_or_null` to restrict to a
+    // verified `ALL_MATCH` RG subset.
+    static inline bool ComputeTableZoneMapSummaryTzdb(
+        const TzdbTableHandle &tz, idx_t col_primary_idx, const LogicalType &col_type,
+        TableZoneMapSummary &out, const std::vector<uint32_t> *rg_ids_or_null = nullptr) {
         (void)col_type;
         out = TableZoneMapSummary();
         if (col_primary_idx >= tz.num_cols()) {
@@ -1949,13 +1964,22 @@ struct RowGroupPruner {
         }
         const uint32_t cidx = static_cast<uint32_t>(col_primary_idx);
         const TzdbColSchema &sc = tz.col_schema(cidx);
-        if (sc.logical_type == TZDB_TYPE_VARCHAR || sc.logical_type == TZDB_TYPE_HUGEINT ||
-            IsTzdbFixedFloating(sc.logical_type)) {
-            return false;
-        }
+        const bool minmax_eligible =
+            (sc.logical_type != TZDB_TYPE_VARCHAR && sc.logical_type != TZDB_TYPE_HUGEINT &&
+             sc.type_width > 0u && sc.type_width <= 8u && !IsTzdbFixedFloating(sc.logical_type));
+        const bool col_unsigned = minmax_eligible && !IsTzdbFixedSigned(sc.logical_type);
+        out.is_unsigned = col_unsigned;
+
         const uint32_t num_rgs = tz.rg_count();
+        const size_t n_iter = rg_ids_or_null ? rg_ids_or_null->size() : static_cast<size_t>(num_rgs);
         bool have_any_nonnull_rg = false;
-        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+        bool minmax_ok = minmax_eligible;
+        for (size_t i = 0u; i < n_iter; ++i) {
+            const uint32_t rg = rg_ids_or_null ? (*rg_ids_or_null)[i] : static_cast<uint32_t>(i);
+            if (rg >= num_rgs) {
+                out = TableZoneMapSummary();
+                return false;
+            }
             const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
             const TzdbRgZoneMap &zm = cd.zone_map;
             out.total_rgs += 1u;
@@ -1963,65 +1987,90 @@ struct RowGroupPruner {
             if (cd.row_count == 0u) {
                 continue;
             }
-            if (zm.null_count > 0ULL) {
-                out.can_have_null = true;
-            }
-            if (cd.validity_mode == TZDB_VAL_ALL_NULL || zm.null_count >= cd.row_count) {
-                continue;
-            }
-            out.can_have_no_null = true;
-            if (!zm.has_min_max || zm.is_floating) {
+            if (zm.null_count > static_cast<uint64_t>(cd.row_count)) {
                 out = TableZoneMapSummary();
                 return false;
             }
-            int64_t mn = 0LL;
-            int64_t mx = 0LL;
-            if (zm.is_unsigned) {
+            const bool all_null =
+                (cd.validity_mode == TZDB_VAL_ALL_NULL || zm.null_count >= cd.row_count);
+            const uint64_t rg_nulls =
+                all_null ? static_cast<uint64_t>(cd.row_count) : zm.null_count;
+            if (rg_nulls > 0ULL) {
+                out.can_have_null = true;
+            }
+            if (all_null) {
+                continue;
+            }
+            out.can_have_no_null = true;
+            out.valid_count += static_cast<uint64_t>(cd.row_count) - rg_nulls;
+            if (!minmax_ok) {
+                continue;
+            }
+            if (!zm.has_min_max || zm.is_floating || (zm.is_unsigned != 0u) != col_unsigned) {
+                minmax_ok = false;
+                continue;
+            }
+            if (col_unsigned) {
                 uint64_t mn_u = 0ULL;
                 uint64_t mx_u = 0ULL;
                 std::memcpy(&mn_u, &zm.min_i64, 8u);
                 std::memcpy(&mx_u, &zm.max_i64, 8u);
-                const uint64_t lim = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-                if (mn_u > lim || mx_u > lim || mn_u > mx_u) {
-                    out = TableZoneMapSummary();
-                    return false;
+                if (mn_u > mx_u) {
+                    minmax_ok = false;
+                    continue;
                 }
-                mn = static_cast<int64_t>(mn_u);
-                mx = static_cast<int64_t>(mx_u);
+                if (!have_any_nonnull_rg) {
+                    out.min_u64 = mn_u;
+                    out.max_u64 = mx_u;
+                    have_any_nonnull_rg = true;
+                } else {
+                    if (mn_u < out.min_u64) out.min_u64 = mn_u;
+                    if (mx_u > out.max_u64) out.max_u64 = mx_u;
+                }
             } else {
                 if (zm.min_i64 > zm.max_i64) {
-                    out = TableZoneMapSummary();
-                    return false;
+                    minmax_ok = false;
+                    continue;
                 }
-                mn = zm.min_i64;
-                mx = zm.max_i64;
-            }
-            if (!have_any_nonnull_rg) {
-                out.min_val = mn;
-                out.max_val = mx;
-                have_any_nonnull_rg = true;
-            } else {
-                if (mn < out.min_val) out.min_val = mn;
-                if (mx > out.max_val) out.max_val = mx;
+                if (!have_any_nonnull_rg) {
+                    out.min_val = zm.min_i64;
+                    out.max_val = zm.max_i64;
+                    have_any_nonnull_rg = true;
+                } else {
+                    if (zm.min_i64 < out.min_val) out.min_val = zm.min_i64;
+                    if (zm.max_i64 > out.max_val) out.max_val = zm.max_i64;
+                }
             }
         }
-        if (out.total_rows != tz.total_rows()) {
+        if (!rg_ids_or_null && out.total_rows != tz.total_rows()) {
             out = TableZoneMapSummary();
             return false;
         }
-        out.has_minmax = have_any_nonnull_rg;
+        out.has_valid_count = true;
+        if (minmax_ok && have_any_nonnull_rg) {
+            if (col_unsigned) {
+                const uint64_t lim = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+                if (out.min_u64 <= lim && out.max_u64 <= lim) {
+                    out.min_val = static_cast<int64_t>(out.min_u64);
+                    out.max_val = static_cast<int64_t>(out.max_u64);
+                }
+            }
+            out.has_minmax = true;
+        } else {
+            out.has_minmax = false;
+        }
         out.valid = true;
         return true;
     }
 
-    static inline bool ComputeTableZoneMapSummaryView(const RowGroupCollectionView &view,
-                                                      idx_t col_primary_idx,
-                                                      const LogicalType &col_type,
-                                                      TableZoneMapSummary &out) {
+    static inline bool ComputeTableZoneMapSummaryView(
+        const RowGroupCollectionView &view, idx_t col_primary_idx, const LogicalType &col_type,
+        TableZoneMapSummary &out, const std::vector<uint32_t> *rg_ids_or_null = nullptr) {
         if (view.IsTzdb()) {
-            return ComputeTableZoneMapSummaryTzdb(*view.Tzdb(), col_primary_idx, col_type, out);
+            return ComputeTableZoneMapSummaryTzdb(*view.Tzdb(), col_primary_idx, col_type, out,
+                                                  rg_ids_or_null);
         }
-        if (!view.Collection()) {
+        if (!view.Collection() || rg_ids_or_null != nullptr) {
             out = TableZoneMapSummary();
             return false;
         }
@@ -2031,25 +2080,35 @@ struct RowGroupPruner {
     struct TableAggSummary {
         bool valid;
         bool has_sum;
+        bool has_empty_str_count;
+        bool is_unsigned;
         uint32_t total_rgs;
         uint64_t total_rows;
         uint64_t valid_count;
         uint64_t sum_lo;
         int64_t sum_hi;
+        uint64_t empty_str_count;
 
         TableAggSummary()
             : valid(false),
               has_sum(false),
+              has_empty_str_count(false),
+              is_unsigned(false),
               total_rgs(0u),
               total_rows(0ULL),
               valid_count(0ULL),
               sum_lo(0ULL),
-              sum_hi(0LL) {}
+              sum_hi(0LL),
+              empty_str_count(0ULL) {}
     };
 
-    static inline bool ComputeTableAggSummaryTzdb(const TzdbTableHandle &tz, idx_t col_primary_idx,
-                                                  const LogicalType &col_type,
-                                                  TableAggSummary &out) {
+    // O(num_rgs) zero-chunk-read aggregate summary on opt-in `AGG_STATS` `.tzdb` files
+    // (`tz.has_agg_stats() == true`). Computes exact 128-bit SUM/AVG for fixed non-float
+    // columns (`<= 8B`) and exact `empty_str_count` for VARCHAR columns across either the full
+    // table or a verified `ALL_MATCH` RG subset.
+    static inline bool ComputeTableAggSummaryTzdb(
+        const TzdbTableHandle &tz, idx_t col_primary_idx, const LogicalType &col_type,
+        TableAggSummary &out, const std::vector<uint32_t> *rg_ids_or_null = nullptr) {
         (void)col_type;
         out = TableAggSummary();
         if (!tz.has_agg_stats() || col_primary_idx >= tz.num_cols()) {
@@ -2057,26 +2116,76 @@ struct RowGroupPruner {
         }
         const uint32_t cidx = static_cast<uint32_t>(col_primary_idx);
         const TzdbColSchema &sc = tz.col_schema(cidx);
-        if (sc.logical_type == TZDB_TYPE_VARCHAR || sc.logical_type == TZDB_TYPE_HUGEINT ||
-            sc.type_width == 0u || sc.type_width > 8u || IsTzdbFixedFloating(sc.logical_type)) {
+        const uint32_t num_rgs = tz.rg_count();
+        const size_t n_iter = rg_ids_or_null ? rg_ids_or_null->size() : static_cast<size_t>(num_rgs);
+
+        if (sc.logical_type == TZDB_TYPE_VARCHAR) {
+            uint64_t emp_cnt = 0ULL;
+            for (size_t i = 0u; i < n_iter; ++i) {
+                const uint32_t rg =
+                    rg_ids_or_null ? (*rg_ids_or_null)[i] : static_cast<uint32_t>(i);
+                if (rg >= num_rgs) {
+                    out = TableAggSummary();
+                    return false;
+                }
+                const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+                const TzdbRgAggStats &st = tz.agg_stats(cidx, rg);
+                out.total_rgs += 1u;
+                out.total_rows += static_cast<uint64_t>(cd.row_count);
+                if (cd.row_count == 0u) continue;
+                if (cd.zone_map.null_count > static_cast<uint64_t>(cd.row_count)) {
+                    out = TableAggSummary();
+                    return false;
+                }
+                const bool all_null =
+                    (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.zone_map.null_count >= cd.row_count);
+                if (all_null) continue;
+                const uint64_t vrows = static_cast<uint64_t>(cd.row_count) - cd.zone_map.null_count;
+                if ((st.flags & TZDB_RG_AGG_FLAG_HAS_EXT_CNT) == 0u || st.empty_str_count > vrows) {
+                    out = TableAggSummary();
+                    return false;
+                }
+                out.valid_count += vrows;
+                emp_cnt += st.empty_str_count;
+            }
+            if (!rg_ids_or_null && out.total_rows != tz.total_rows()) {
+                out = TableAggSummary();
+                return false;
+            }
+            out.empty_str_count = emp_cnt;
+            out.has_empty_str_count = true;
+            out.valid = true;
+            return true;
+        }
+
+        if (sc.logical_type == TZDB_TYPE_HUGEINT || sc.type_width == 0u || sc.type_width > 8u ||
+            IsTzdbFixedFloating(sc.logical_type)) {
             return false;
         }
         const bool is_unsigned = !IsTzdbFixedSigned(sc.logical_type);
-        const uint32_t num_rgs = tz.rg_count();
+        out.is_unsigned = is_unsigned;
         uint64_t acc_lo = 0ULL;
         int64_t acc_hi = 0LL;
-        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+        for (size_t i = 0u; i < n_iter; ++i) {
+            const uint32_t rg = rg_ids_or_null ? (*rg_ids_or_null)[i] : static_cast<uint32_t>(i);
+            if (rg >= num_rgs) {
+                out = TableAggSummary();
+                return false;
+            }
             const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
             const TzdbRgAggStats &st = tz.agg_stats(cidx, rg);
             out.total_rgs += 1u;
             out.total_rows += static_cast<uint64_t>(cd.row_count);
             if (cd.row_count == 0u) continue;
-            if ((st.flags & TZDB_RG_AGG_FLAG_HAS_SUM) == 0u ||
-                (st.flags & TZDB_RG_AGG_FLAG_SUM_F64) != 0u) {
+            if (cd.zone_map.null_count > static_cast<uint64_t>(cd.row_count)) {
                 out = TableAggSummary();
                 return false;
             }
-            if (cd.zone_map.null_count > cd.row_count) {
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.zone_map.null_count >= cd.row_count) {
+                continue;
+            }
+            if ((st.flags & TZDB_RG_AGG_FLAG_HAS_SUM) == 0u ||
+                (st.flags & TZDB_RG_AGG_FLAG_SUM_F64) != 0u) {
                 out = TableAggSummary();
                 return false;
             }
@@ -2095,7 +2204,6 @@ struct RowGroupPruner {
                 }
                 acc_hi = static_cast<int64_t>(uhi + rhi + static_cast<uint64_t>(carry));
             } else {
-                // Signed 64-bit hi overflow guard.
                 if (st.sum_hi > 0LL && acc_hi > std::numeric_limits<int64_t>::max() - st.sum_hi) {
                     out = TableAggSummary();
                     return false;
@@ -2104,7 +2212,7 @@ struct RowGroupPruner {
                     out = TableAggSummary();
                     return false;
                 }
-                int64_t tmp_hi = acc_hi + st.sum_hi;
+                const int64_t tmp_hi = acc_hi + st.sum_hi;
                 if (carry > 0LL && tmp_hi == std::numeric_limits<int64_t>::max()) {
                     out = TableAggSummary();
                     return false;
@@ -2112,7 +2220,7 @@ struct RowGroupPruner {
                 acc_hi = tmp_hi + carry;
             }
         }
-        if (out.total_rows != tz.total_rows()) {
+        if (!rg_ids_or_null && out.total_rows != tz.total_rows()) {
             out = TableAggSummary();
             return false;
         }
@@ -2123,15 +2231,15 @@ struct RowGroupPruner {
         return true;
     }
 
-    static inline bool ComputeTableAggSummaryView(const RowGroupCollectionView &view,
-                                                  idx_t col_primary_idx,
-                                                  const LogicalType &col_type,
-                                                  TableAggSummary &out) {
+    static inline bool ComputeTableAggSummaryView(
+        const RowGroupCollectionView &view, idx_t col_primary_idx, const LogicalType &col_type,
+        TableAggSummary &out, const std::vector<uint32_t> *rg_ids_or_null = nullptr) {
         if (!view.IsTzdb()) {
             out = TableAggSummary();
             return false;
         }
-        return ComputeTableAggSummaryTzdb(*view.Tzdb(), col_primary_idx, col_type, out);
+        return ComputeTableAggSummaryTzdb(*view.Tzdb(), col_primary_idx, col_type, out,
+                                          rg_ids_or_null);
     }
 
     // Exact O(num_rgs) filtered COUNT(*) evaluation using per-RG zone-map bounds and

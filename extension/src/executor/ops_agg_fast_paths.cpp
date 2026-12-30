@@ -11,6 +11,8 @@
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "storage/row_group_pruner.hpp"
+#include "storage/tzdb_gpu_rg_loader.hpp"
+#include "storage/tzdb_rg_tristate_prune.hpp"
 #include "storage/tzdb_store.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -286,6 +288,13 @@ uint64_t EstimateKeyExprsExactDomainUpperBound(ExecRuntimeState &state, const Ex
         state.exec_ctx.client, child_node, key_exprs, input_row_count);
 }
 
+bool ExecuteVerifiedBitmaskDistinctAgg(ExecRuntimeState &state, const DeviceTable &wt, const std::vector<TenzzaAggKeySpec> &ks, const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &okt, const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<TenzzaBitmaskDistinctHint> &hints, uint64_t ndv, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac, TenzzaAggResultDesc &res) {
+    std::vector<DeviceColumn> mh; std::vector<uint8_t> enc; std::vector<const DeviceColumn *> ec; std::vector<TenzzaColumnView> wv;
+    agg_sink_detail::PrepareWorkTableViews(state, wt, as, nullptr, true, false, false, mh, enc, ec, wv);
+    if (!DispatchBitmaskDistinctAbi(wv, wt.row_count, wt.has_filter_bitmask ? wt.filter_bitmask.As<uint64_t>() : nullptr, ks, as, okt, oat, oad, hints, ndv, state.device_id, okc, oac, res)) return false;
+    agg_sink_detail::RecordExecutedAggVariantCode(state, res.executed_variant); state.RecordKernelLaunch(1ULL); return true;
+}
+
 } // namespace ops_detail
 
 uint64_t EstimateGroupedAggNdv(ExecRuntimeState &state, const ExecNode &agg_node,
@@ -295,7 +304,16 @@ uint64_t EstimateGroupedAggNdv(ExecRuntimeState &state, const ExecNode &agg_node
     for (size_t k = 0u; k < agg_node.groups.size(); ++k) key_exprs.push_back(agg_node.groups[k].get());
     const ExecNode *child = (!agg_node.children.empty() && agg_node.children[0]) ? agg_node.children[0].get() : nullptr;
     // SC-19b: strictly domain/storage-metadata bounds + measured input_row_count (zero static cardinality).
-    return ops_detail::EstimateKeyExprsNdv(state, child, key_exprs, input_row_count, 0ULL);
+    uint64_t est = ops_detail::EstimateKeyExprsNdv(state, child, key_exprs, input_row_count, 0ULL);
+    if (agg_node.groups.size() == 1u && agg_node.groups[0]) {
+        TenzzaDType kdt = TENZZA_DTYPE_I64; int64_t kmn = 0LL, kmx = 0LL; bool ksgn = true;
+        if (TryMapLogicalTypeToBridgeDType(agg_node.groups[0]->return_type, kdt) &&
+            TryExtractVerifiedColMinMaxMetadata(state.exec_ctx.client, agg_node, *agg_node.groups[0], kdt, agg_node.groups[0]->return_type, kmn, kmx, ksgn)) {
+            const uint64_t sp = ksgn ? (kmx >= kmn ? static_cast<uint64_t>(kmx) - static_cast<uint64_t>(kmn) : UINT64_MAX) : (static_cast<uint64_t>(kmx) >= static_cast<uint64_t>(kmn) ? static_cast<uint64_t>(kmx) - static_cast<uint64_t>(kmn) : UINT64_MAX);
+            if (sp <= UINT64_MAX - 2ULL) { const uint64_t ub = std::min<uint64_t>(input_row_count, sp + 2ULL); if (ub > 0ULL && (est == 0ULL || ub < est)) est = ub; }
+        }
+    }
+    return est;
 }
 
 } // namespace tenzza

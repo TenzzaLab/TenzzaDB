@@ -2,6 +2,7 @@
 // Shape 1 ungrouped fixed and linear aggregate executor for the `.tzdb` CPU fast path.
 // Strict -std=c++11; zero GPU library loads; zero NativePlan dependencies.
 #include "storage/tzdb_cpu_exec_internal.hpp"
+#include "storage/tzdb_rg_tristate_prune.hpp"
 
 namespace duckdb {
 namespace tenzza {
@@ -9,6 +10,155 @@ namespace tenzza {
 #ifdef TENZZA_PACKED_VARCHAR_130
 
 namespace tzdb_cpu_detail {
+
+namespace {
+
+bool BuildUngroupedMetaReqs(DuckTableEntry &dt, const TzdbTableHandle &tz,
+                            const TzdbCpuPlan &plan, std::vector<TzdbMetaAggReq> &reqs_out) {
+    reqs_out.clear();
+    const TzdbCpuScanSpec &scan = *plan.scan;
+    if (plan.aggregates.empty()) return false;
+    reqs_out.reserve(plan.aggregates.size());
+    for (size_t a = 0u; a < plan.aggregates.size(); ++a) {
+        const TzdbCpuAggregateSpec &spec = plan.aggregates[a];
+        TzdbMetaAggReq req;
+        req.return_type = spec.result_type;
+        if (spec.kind == TzdbCpuAggKind::COUNT_STAR) {
+            req.agg_op = TENZZA_AGG_OP_COUNT_STAR;
+            reqs_out.push_back(std::move(req));
+            continue;
+        }
+        if (spec.input_index < 0 ||
+            static_cast<idx_t>(spec.input_index) >= scan.column_ids.size() ||
+            static_cast<idx_t>(spec.input_index) >= scan.output_types.size() ||
+            scan.column_ids[spec.input_index].IsVirtualColumn()) {
+            return false;
+        }
+        const uint32_t cidx = static_cast<uint32_t>(
+            TzdbCpuResolveStorageIndex(dt, scan.column_ids[spec.input_index]).GetPrimaryIndex());
+        if (cidx >= tz.num_cols()) return false;
+        req.cidx = cidx;
+        req.input_type = scan.output_types[spec.input_index];
+        if (req.input_type.id() == LogicalTypeId::DECIMAL) {
+            req.decimal_post_scale = DecimalType::GetScale(req.input_type);
+        }
+        switch (spec.kind) {
+        case TzdbCpuAggKind::COUNT_VALUE: req.agg_op = TENZZA_AGG_OP_COUNT; break;
+        case TzdbCpuAggKind::MIN: req.agg_op = TENZZA_AGG_OP_MIN; break;
+        case TzdbCpuAggKind::MAX: req.agg_op = TENZZA_AGG_OP_MAX; break;
+        case TzdbCpuAggKind::SUM:
+            if (!tz.has_agg_stats()) return false;
+            req.agg_op = TENZZA_AGG_OP_SUM_I128;
+            break;
+        case TzdbCpuAggKind::AVG:
+            if (!tz.has_agg_stats()) return false;
+            req.agg_op = TENZZA_AGG_OP_AVG;
+            break;
+        default:
+            return false;
+        }
+        reqs_out.push_back(std::move(req));
+    }
+    return true;
+}
+
+bool TryEmitUngroupedMetaChunk(const TzdbTableHandle &tz, const TzdbCpuPlan &plan,
+                               const vector<Value> &agg_vals, DataChunk &chunk,
+                               TzdbCpuSourceState &state) {
+    if (agg_vals.size() != plan.aggregates.size()) return false;
+    vector<Value> out_row(plan.aggregate_output_indices.size());
+    for (idx_t c = 0u; c < plan.aggregate_output_indices.size(); ++c) {
+        if (!plan.ungrouped_affine_outputs.empty() &&
+            plan.ungrouped_affine_outputs[c].base_sum_aggregate_index != DConstants::INVALID_INDEX) {
+            const auto &aff = plan.ungrouped_affine_outputs[c];
+            const Value &sum_v = agg_vals[aff.base_sum_aggregate_index];
+            const Value &cnt_v = agg_vals[aff.count_aggregate_index];
+            if (sum_v.IsNull() || cnt_v.IsNull()) {
+                out_row[c] = Value(plan.types[c]);
+                continue;
+            }
+            const int64_t cnt = BigIntValue::Get(cnt_v);
+            if (cnt == 0LL) {
+                out_row[c] = Value(plan.types[c]);
+                continue;
+            }
+            hugeint_t base_sum = HugeIntValue::Get(sum_v);
+            hugeint_t delta;
+            if (!Hugeint::TryMultiply(Hugeint::Convert(aff.constant), Hugeint::Convert(cnt),
+                                      delta) ||
+                !Hugeint::TryAddInPlace(base_sum, delta)) {
+                return false;
+            }
+            out_row[c] = Value::HUGEINT(base_sum);
+            continue;
+        }
+        out_row[c] = agg_vals[plan.aggregate_output_indices[c]];
+    }
+    chunk.SetCardinality(1);
+    for (idx_t c = 0u; c < out_row.size(); ++c) {
+        chunk.SetValue(c, 0, out_row[c]);
+    }
+    AddStorageRgPruned(static_cast<int64_t>(tz.rg_count()));
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath(
+            "fused", plan.ungrouped_affine_outputs.empty() ? "tzdb_cpu_ungrouped_agg"
+                                                           : "tzdb_cpu_linear_agg");
+    }
+    return true;
+}
+
+bool CanResolveRgAggFromMetadata(const TzdbTableHandle &tz, const TzdbCpuAggregateSpec &spec,
+                                 uint32_t cidx, uint32_t rg, UngroupedAggAccum &acc_out) {
+    acc_out = UngroupedAggAccum();
+    const uint32_t nrows = tz.row_count(rg);
+    if (spec.kind == TzdbCpuAggKind::COUNT_STAR) {
+        acc_out.count = static_cast<uint64_t>(nrows);
+        return true;
+    }
+    if (cidx >= tz.num_cols() || nrows == 0u) return true;
+    const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+    const TzdbRgZoneMap &zm = cd.zone_map;
+    if (zm.null_count > nrows) return false;
+    const bool all_null = (cd.validity_mode == TZDB_VAL_ALL_NULL || zm.null_count >= nrows);
+    const uint64_t vrows = all_null ? 0ULL : (static_cast<uint64_t>(nrows) - zm.null_count);
+    if (spec.kind == TzdbCpuAggKind::COUNT_VALUE) {
+        acc_out.count = vrows;
+        return true;
+    }
+    if (vrows == 0ULL) {
+        acc_out.count = 0ULL;
+        return true;
+    }
+    if (spec.kind == TzdbCpuAggKind::MIN || spec.kind == TzdbCpuAggKind::MAX) {
+        const TzdbColSchema &sc = tz.col_schema(cidx);
+        if (sc.logical_type == TZDB_TYPE_VARCHAR || sc.logical_type == TZDB_TYPE_HUGEINT ||
+            IsTzdbFixedFloating(sc.logical_type) || !zm.has_min_max || zm.is_floating ||
+            zm.is_unsigned || zm.min_i64 > zm.max_i64) {
+            return false;
+        }
+        acc_out.count = vrows;
+        acc_out.min_v = zm.min_i64;
+        acc_out.max_v = zm.max_i64;
+        return true;
+    }
+    if ((spec.kind == TzdbCpuAggKind::SUM || spec.kind == TzdbCpuAggKind::AVG) &&
+        tz.has_agg_stats()) {
+        std::vector<uint32_t> one_rg(1u, rg);
+        RowGroupPruner::TableAggSummary as;
+        if (!RowGroupPruner::ComputeTableAggSummaryTzdb(tz, cidx, spec.input_type, as, &one_rg) ||
+            !as.valid || !as.has_sum) {
+            return false;
+        }
+        acc_out.count = as.valid_count;
+        acc_out.sum = (static_cast<__int128>(as.sum_hi) << 64) | static_cast<__int128>(as.sum_lo);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 bool IsShape1UngroupedEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
                                       const TzdbCpuPlan &plan, bool gpu_ready,
@@ -205,6 +355,41 @@ bool IsShape1UngroupedEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
         return false;
     }
 
+    // Zero-chunk-read metadata eligibility (unfiltered or RG-ALL_MATCH via tri-state pruning).
+    {
+        std::vector<TzdbMetaAggReq> mreqs;
+        if (BuildUngroupedMetaReqs(dt, tz, plan, mreqs)) {
+            if (pset.fixed_preds.empty()) {
+                vector<Value> mvals;
+                if (EvalTzdbMetadataAggsToValues(tz, nullptr, mreqs, mvals)) {
+                    out_work_bytes = 0ULL;
+                    handoff.has_pred_set = true;
+                    handoff.pred_set = std::move(pset);
+                    handoff.has_prune = false;
+                    return true;
+                }
+            } else {
+                std::vector<uint32_t> pcids(pset.fixed_preds.size(), 0u);
+                for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+                    pcids[i] = static_cast<uint32_t>(
+                        TzdbCpuResolveStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                            .GetPrimaryIndex());
+                }
+                TzdbRgTriStateResult ts;
+                vector<Value> mvals;
+                if (ClassifyTzdbRgsTriStatePreds(tz, pset.fixed_preds, pcids, ts) &&
+                    ts.all_surviving_match() &&
+                    EvalTzdbMetadataAggsToValues(tz, &ts.all_match_rgs, mreqs, mvals)) {
+                    out_work_bytes = 0ULL;
+                    handoff.has_pred_set = true;
+                    handoff.pred_set = std::move(pset);
+                    handoff.has_prune = false;
+                    return true;
+                }
+            }
+        }
+    }
+
     const uint64_t total_col_comp = SumUniqueColCompressedBytes(tz, cols);
     if (pset.fixed_preds.empty()) {
         out_work_bytes = total_col_comp;
@@ -299,6 +484,58 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
             pred_cids = std::move(handoff->linear_pred_cids);
         } else if (!ExtractLinearPreds(plan, dt, lin_preds, pred_cids)) {
             return false;
+        }
+
+        // Opt-in AGG_STATS zero-chunk-read fast path for LINEAR_AGGREGATE_SCAN.
+        if (tz.has_agg_stats()) {
+            TzdbRgTriStateResult lts;
+            const bool meta_ok =
+                lin_preds.empty() ||
+                (ClassifyTzdbRgsTriStatePreds(tz, lin_preds, pred_cids, lts) &&
+                 lts.all_surviving_match());
+            if (meta_ok) {
+                RowGroupPruner::TableAggSummary as;
+                const std::vector<uint32_t> *rg_ptr = lin_preds.empty() ? nullptr : &lts.all_match_rgs;
+                if (RowGroupPruner::ComputeTableAggSummaryTzdb(
+                        tz, val_cidx, scan.output_types[plan.linear_input_index], as, rg_ptr) &&
+                    as.valid && as.has_sum) {
+                    hugeint_t base_sum;
+                    base_sum.lower = as.sum_lo;
+                    base_sum.upper = as.sum_hi;
+                    vector<Value> out_values;
+                    out_values.reserve(plan.linear_aggregate_specs.size());
+                    bool lin_ok = true;
+                    for (size_t i = 0u; i < plan.linear_aggregate_specs.size(); ++i) {
+                        if (as.valid_count == 0ULL) {
+                            out_values.push_back(Value(plan.types[i]));
+                            continue;
+                        }
+                        const auto &spec = plan.linear_aggregate_specs[i];
+                        hugeint_t scaled_sum, offset_term;
+                        if (!Hugeint::TryMultiply(Hugeint::Convert(spec.scale), base_sum,
+                                                  scaled_sum) ||
+                            !Hugeint::TryMultiply(Hugeint::Convert(spec.offset),
+                                                  Hugeint::Convert(static_cast<int64_t>(as.valid_count)),
+                                                  offset_term) ||
+                            !Hugeint::TryAddInPlace(scaled_sum, offset_term)) {
+                            lin_ok = false;
+                            break;
+                        }
+                        out_values.push_back(Value::HUGEINT(scaled_sum));
+                    }
+                    if (lin_ok) {
+                        chunk.SetCardinality(1);
+                        for (idx_t c = 0u; c < out_values.size(); ++c) chunk.SetValue(c, 0, out_values[c]);
+                        AddStorageRgPruned(static_cast<int64_t>(tz.rg_count()));
+                        SetStorageBackend("tzdb");
+                        SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+                        if (state.hook_state_ref) {
+                            state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_linear_agg");
+                        }
+                        return true;
+                    }
+                }
+            }
         }
 
         RowGroupPruneResult pr;
@@ -461,6 +698,32 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
     } else if (!TzdbCpuExtractAllPredicates(plan, false, 8u, pset)) {
         return false;
     }
+
+    std::vector<uint32_t> pred_cids(pset.fixed_preds.size(), 0u);
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        pred_cids[i] = static_cast<uint32_t>(
+            TzdbCpuResolveStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex());
+    }
+
+    // Tri-state ZoneMap classification + zero-chunk-read metadata summary fast path.
+    TzdbRgTriStateResult ts;
+    const bool have_ts =
+        !pset.fixed_preds.empty() && ClassifyTzdbRgsTriStatePreds(tz, pset.fixed_preds, pred_cids, ts);
+    {
+        std::vector<TzdbMetaAggReq> mreqs;
+        if ((pset.fixed_preds.empty() || (have_ts && ts.all_surviving_match())) &&
+            BuildUngroupedMetaReqs(dt, tz, plan, mreqs)) {
+            vector<Value> mvals;
+            const std::vector<uint32_t> *rg_ptr =
+                pset.fixed_preds.empty() ? nullptr : &ts.all_match_rgs;
+            if (EvalTzdbMetadataAggsToValues(tz, rg_ptr, mreqs, mvals) &&
+                TryEmitUngroupedMetaChunk(tz, plan, mvals, chunk, state)) {
+                return true;
+            }
+        }
+    }
+
     RowGroupPruneResult pr;
     if (handoff && handoff->has_prune) {
         pr = std::move(handoff->prune_result);
@@ -473,12 +736,8 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
     rg_ids.reserve(pr.surviving.size());
     for (size_t i = 0u; i < pr.surviving.size(); ++i) rg_ids.push_back(pr.surviving[i].rg_idx);
 
-    std::vector<uint32_t> pred_cids(pset.fixed_preds.size(), 0u);
     std::vector<uint32_t> uniq_cols;
     for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
-        pred_cids[i] = static_cast<uint32_t>(
-            TzdbCpuResolveStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
-                .GetPrimaryIndex());
         uniq_cols.push_back(pred_cids[i]);
     }
     const size_t num_aggs = plan.aggregates.size();
@@ -525,15 +784,44 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
         }
     }
 
+    const size_t nrg = rg_ids.size();
+    const bool use_tristate_skip =
+        have_ts && ts.has_all_match() && !pset.fixed_preds.empty() && nrg > 0u;
+    std::vector<uint8_t> rg_is_all_match(nrg, 0u);
+    std::vector<uint32_t> partial_load_rgs;
+    std::vector<int32_t> rg_to_partial_pos(nrg, -1);
+    std::vector<uint8_t> col_used_by_agg(nuniq, 0u);
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        if (agg_uniq_slot[a] >= 0) col_used_by_agg[static_cast<size_t>(agg_uniq_slot[a])] = 1u;
+    }
+    if (use_tristate_skip) {
+        partial_load_rgs.reserve(nrg);
+        for (size_t ri = 0u; ri < nrg; ++ri) {
+            const uint32_t rg = rg_ids[ri];
+            if (rg < ts.rg_states.size() && ts.rg_states[rg] == TzdbRgTriState::ALL_MATCH) {
+                rg_is_all_match[ri] = 1u;
+            } else {
+                rg_to_partial_pos[ri] = static_cast<int32_t>(partial_load_rgs.size());
+                partial_load_rgs.push_back(rg);
+            }
+        }
+    }
+
     std::vector<std::vector<std::shared_ptr<const std::vector<uint8_t>>>> col_inners(nuniq);
+    std::vector<uint8_t> col_partial_only(nuniq, 0u);
     std::string err;
     for (size_t u = 0u; u < nuniq; ++u) {
-        if (!LoadInnerChunksBatch(tz, uniq_cols[u], rg_ids, col_inners[u], err)) {
+        if (use_tristate_skip && col_used_by_agg[u] == 0u) {
+            col_partial_only[u] = 1u;
+            if (!partial_load_rgs.empty() &&
+                !LoadInnerChunksBatch(tz, uniq_cols[u], partial_load_rgs, col_inners[u], err)) {
+                return false;
+            }
+        } else if (!LoadInnerChunksBatch(tz, uniq_cols[u], rg_ids, col_inners[u], err)) {
             return false;
         }
     }
 
-    const size_t nrg = rg_ids.size();
     std::atomic<bool> failed(false);
     const bool no_filters = pset.fixed_preds.empty();
 
@@ -660,12 +948,62 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
             if (nrows == 0u) return;
             UngroupedAggAccum *row_aggs = rg_aggs.data() + ri * num_aggs;
 
+            // Tri-state ALL_MATCH RG: skip all filter evaluation and reduce unconditionally
+            // (using zero-decode ZoneMap/AggStats per RG whenever available).
+            if (use_tristate_skip && rg_is_all_match[ri] != 0u) {
+                for (size_t a = 0u; a < num_aggs; ++a) {
+                    const uint32_t ac = (agg_cids[a] >= 0) ? static_cast<uint32_t>(agg_cids[a]) : 0u;
+                    if (CanResolveRgAggFromMetadata(tz, plan.aggregates[a], ac, rg, row_aggs[a])) {
+                        continue;
+                    }
+                    const size_t au = static_cast<size_t>(agg_uniq_slot[a]);
+                    const TzdbChunkDesc &cd = tz.chunk(ac, rg);
+                    const TzdbColSchema &sc = tz.col_schema(ac);
+                    const auto &inptr = col_inners[au][ri];
+                    const bool need_mm = (col_need_minmax[au] != 0u);
+                    const bool need_sum = (col_need_sum[au] != 0u);
+                    if (TryReduceSingleColCompressed(
+                            cd, sc, inptr ? inptr->data() : nullptr,
+                            inptr ? static_cast<uint32_t>(inptr->size()) : 0u, nullptr, need_mm,
+                            row_aggs[a], need_sum)) {
+                        continue;
+                    }
+                    std::vector<int64_t> vals;
+                    std::vector<uint64_t> vbits;
+                    bool av = false, an = false;
+                    std::string lerr;
+                    if (!DecodeFixedRgInnerToI64(tz, ac, rg, inptr, vals, vbits, av, an, lerr)) {
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    if (!an) {
+                        for (uint32_t r = 0u; r < nrows; ++r) {
+                            if (!av && !BitValid(vbits.data(), r)) continue;
+                            const int64_t v = vals[r];
+                            row_aggs[a].count += 1ULL;
+                            if (need_sum) row_aggs[a].sum += v;
+                            if (need_mm) {
+                                if (v < row_aggs[a].min_v) row_aggs[a].min_v = v;
+                                if (v > row_aggs[a].max_v) row_aggs[a].max_v = v;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            auto chunk_for_col = [&](size_t u) -> const std::shared_ptr<const std::vector<uint8_t>> & {
+                const size_t pos =
+                    col_partial_only[u] ? static_cast<size_t>(rg_to_partial_pos[ri]) : ri;
+                return col_inners[u][pos];
+            };
+
             if (single_pred_all_same_or_star) {
                 const uint32_t pc = pred_cids[0];
                 const size_t pu = pred_uniq_slot[0];
                 const TzdbChunkDesc &cd = tz.chunk(pc, rg);
                 const TzdbColSchema &sc = tz.col_schema(pc);
-                const auto &inptr = col_inners[pu][ri];
+                const auto &inptr = chunk_for_col(pu);
                 UngroupedAggAccum acc;
                 if (TryReduceSingleColCompressed(cd, sc, inptr ? inptr->data() : nullptr,
                                                  inptr ? static_cast<uint32_t>(inptr->size()) : 0u,
@@ -689,7 +1027,7 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
                 if ((decoded_flag[pu] & 1u) == 0u) {
                     bool av = false, an = false;
                     std::string lerr;
-                    if (!DecodeFixedRgInnerToI64(tz, pc, rg, col_inners[pu][ri], decoded_vals[pu],
+                    if (!DecodeFixedRgInnerToI64(tz, pc, rg, chunk_for_col(pu), decoded_vals[pu],
                                                  decoded_vbits[pu], av, an, lerr)) {
                         failed.store(true, std::memory_order_release);
                         return;
@@ -726,7 +1064,7 @@ bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
                 if ((decoded_flag[au] & 1u) == 0u) {
                     bool av = false, an = false;
                     std::string lerr;
-                    if (!DecodeFixedRgInnerToI64(tz, ac, rg, col_inners[au][ri], decoded_vals[au],
+                    if (!DecodeFixedRgInnerToI64(tz, ac, rg, chunk_for_col(au), decoded_vals[au],
                                                  decoded_vbits[au], av, an, lerr)) {
                         failed.store(true, std::memory_order_release);
                         return;
