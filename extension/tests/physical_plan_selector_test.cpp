@@ -2391,6 +2391,62 @@ void TestPostOptStampAndSignatureInvalidation() {
     run_guarded(*scan, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::CPU, no_rules);
     CHECK_TRUE(scan->post_opt_invocations == 5u && scan->post_opt_telemetry.disabled_rules.empty(),
                "P0-5: resetting disabled_rules clears node telemetry cleanly");
+
+    // Multi-breaker working-set accumulation parity with Selector 6 (`JOIN -> AGG -> ORDER_BY`
+    // plus `RowIdPointLookup` join) so admission_vram_bytes & prefer_morsel never under-report.
+    auto s_fact = MakeSyntheticScan(820, 4000000ULL, {LogicalType::INTEGER, LogicalType::BIGINT});
+    auto s_dim = MakeSyntheticScan(821, 100000ULL, {LogicalType::INTEGER, LogicalType::BIGINT});
+    auto join = make_shared_ptr<ExecNode>();
+    join->kind = ExecNodeKind::COMPARISON_JOIN; join->original_type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+    join->join_type = JoinType::INNER; join->children = {s_fact, s_dim};
+    join->output_types = {LogicalType::INTEGER, LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::BIGINT};
+    join->output_bindings = {ColumnBinding(820, 0), ColumnBinding(820, 1), ColumnBinding(821, 0), ColumnBinding(821, 1)};
+    ExecJoinCondSpec jc; jc.comparison = ExpressionType::COMPARE_EQUAL;
+    jc.left = make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(820, 0));
+    jc.right = make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(821, 0));
+    join->join_conditions.push_back(std::move(jc));
+    auto agg = make_shared_ptr<ExecNode>();
+    agg->kind = ExecNodeKind::AGGREGATE; agg->original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+    agg->children = {join}; agg->group_index = 822; agg->aggregate_index = 823;
+    agg->groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(820, 0)));
+    vector<unique_ptr<Expression>> sum_args;
+    sum_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(820, 1)));
+    agg->expressions.push_back(MakeAggExpr("sum", LogicalType::HUGEINT, std::move(sum_args)));
+    agg->output_types = {LogicalType::INTEGER, LogicalType::HUGEINT};
+    agg->output_bindings = {ColumnBinding(822, 0), ColumnBinding(823, 0)};
+    auto ord = make_shared_ptr<ExecNode>();
+    ord->kind = ExecNodeKind::ORDER_BY; ord->original_type = LogicalOperatorType::LOGICAL_ORDER_BY;
+    ord->children = {agg}; ord->output_types = agg->output_types; ord->output_bindings = agg->output_bindings;
+    PhysicalSelectorInput mb_in; mb_in.hw = MakeTestDiscreteGpuHw(16ULL); mb_in.hw_explicit = true;
+    PhysicalPlanSelectionReport mb_rep;
+    CHECK_TRUE(PhysicalPlanSelector::Select(*ord, mb_in, mb_rep) && mb_rep.ok,
+               "P0-5: multi-breaker JOIN->AGG->ORDER_BY selection succeeded");
+    const uint64_t collected_mb = CollectStampedWorkingSetBytes(*ord);
+    const uint64_t single_max_mb = std::max<uint64_t>(
+        std::max<uint64_t>(s_fact->phys_plan.estimated_vram_bytes, s_dim->phys_plan.estimated_vram_bytes),
+        std::max<uint64_t>(join->phys_plan.estimated_vram_bytes,
+                           std::max<uint64_t>(agg->phys_plan.estimated_vram_bytes, ord->phys_plan.estimated_vram_bytes)));
+    CHECK_TRUE(collected_mb == mb_rep.total_working_set_bytes && collected_mb > single_max_mb,
+               "P0-5: CollectStampedWorkingSetBytes accumulates multi-breaker VRAM matching Selector 6");
+
+    // RowIdPointLookup join branch: active point fetch (build_rows <= 65536) avoids recursing
+    // into probe child and saturating-adds node_vram + probe_child.estimated_vram_bytes.
+    auto rp_probe = MakeSyntheticScan(830, 10000000ULL, {LogicalType::BIGINT, LogicalType::BIGINT});
+    auto rp_build = MakeSyntheticScan(831, 1024ULL, {LogicalType::BIGINT});
+    auto rp_join = make_shared_ptr<ExecNode>();
+    rp_join->kind = ExecNodeKind::COMPARISON_JOIN; rp_join->original_type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+    rp_join->join_type = JoinType::INNER; rp_join->children = {rp_probe, rp_build};
+    rp_join->phys_plan.join_dispatch = JoinDispatchKind::RowIdPointLookup;
+    rp_join->phys_plan.row_id_lookup.probe_side = 0u;
+    rp_build->est_stats.populated = true; rp_build->est_stats.est_rows = 1024ULL;
+    rp_build->phys_plan.estimated_vram_bytes = 8192ULL;
+    rp_probe->phys_plan.estimated_vram_bytes = 16384ULL;
+    rp_join->phys_plan.estimated_vram_bytes = 32768ULL;
+    auto rp_probe_heavy_child = MakeSyntheticScan(832, 10000000ULL, {LogicalType::BIGINT});
+    rp_probe_heavy_child->phys_plan.estimated_vram_bytes = 1ULL << 30;
+    rp_probe->children.push_back(rp_probe_heavy_child);
+    CHECK_TRUE(CollectStampedWorkingSetBytes(*rp_join) == (8192ULL + 32768ULL + 16384ULL),
+               "P0-5: CollectStampedWorkingSetBytes mirrors Selector 6 RowIdPointLookup point-fetch branch");
 }
 
 } // namespace

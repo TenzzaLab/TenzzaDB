@@ -121,6 +121,7 @@ struct TzdbFixedStreamWaveCtx {
     PreReadTzdbWaveCache *pre;
     const std::vector<bool> *active_rgs_or_null;
     uint64_t pruned_sentinel_raw_u64;
+    bool pruned_use_all_null;
 };
 
 static int TzdbFixedWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg_end,
@@ -158,19 +159,31 @@ static int TzdbFixedWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg_e
         wave_descs[k].compressed_bytes = cbytes[k];
     }
     if (wave_has_pruned) {
-        const size_t pad_off = static_cast<size_t>(tzdb_align_up_u64(written, 8u));
-        if (pad_off + 8u > dst_cap) {
-            return -1;
-        }
-        std::memcpy(dst_pinned_4k + pad_off, &wctx->pruned_sentinel_raw_u64, 8u);
-        written = pad_off + 8u;
-        for (uint32_t k = 0u; k < wn; ++k) {
-            const uint32_t rg = rg_begin + k;
-            if (rg >= wctx->active_rgs_or_null->size() || !(*wctx->active_rgs_or_null)[rg]) {
-                wave_descs[k].src_offset = pad_off;
-                wave_descs[k].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
-                wave_descs[k].compressed_bytes = 8u;
-                wave_descs[k].uncompressed_bytes = 8u;
+        if (wctx->pruned_use_all_null) {
+            for (uint32_t k = 0u; k < wn; ++k) {
+                const uint32_t rg = rg_begin + k;
+                if (rg >= wctx->active_rgs_or_null->size() || !(*wctx->active_rgs_or_null)[rg]) {
+                    wave_descs[k].src_offset = 0u;
+                    wave_descs[k].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+                    wave_descs[k].compressed_bytes = 0u;
+                    wave_descs[k].uncompressed_bytes = 0u;
+                }
+            }
+        } else {
+            const size_t pad_off = static_cast<size_t>(tzdb_align_up_u64(written, 8u));
+            if (pad_off + 8u > dst_cap) {
+                return -1;
+            }
+            std::memcpy(dst_pinned_4k + pad_off, &wctx->pruned_sentinel_raw_u64, 8u);
+            written = pad_off + 8u;
+            for (uint32_t k = 0u; k < wn; ++k) {
+                const uint32_t rg = rg_begin + k;
+                if (rg >= wctx->active_rgs_or_null->size() || !(*wctx->active_rgs_or_null)[rg]) {
+                    wave_descs[k].src_offset = pad_off;
+                    wave_descs[k].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+                    wave_descs[k].compressed_bytes = 8u;
+                    wave_descs[k].uncompressed_bytes = 8u;
+                }
             }
         }
     }
@@ -229,39 +242,49 @@ static bool UploadTzdbFixedColumnWithPreReadUnlocked(
             has_int_sentinel = true;
         }
     }
-    uint64_t pruned_sentinel_raw_u64 = 0ULL;
-    if (int_i64_safe) {
-        if (!has_int_sentinel) {
-            int_sentinel = 0;
-            has_int_sentinel = true;
-        }
-        pruned_sentinel_raw_u64 = static_cast<uint64_t>(int_sentinel);
-    }
+    const bool pruned_use_all_null = any_null;
+    const uint64_t pruned_sentinel_raw_u64 =
+        (!pruned_use_all_null && has_int_sentinel) ? static_cast<uint64_t>(int_sentinel) : 0ULL;
     if (any_pruned) {
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
             if (rg < active_rgs_or_null->size() && (*active_rgs_or_null)[rg]) continue;
-            // Pruned RGs are masked out by filter_bitmask; use a zero-VRAM non-null constant
-            // placeholder so NOT-NULL .tzdb columns preserve col->has_null == false and exact
-            // surviving-RG [min_val, max_val] bounds instead of poisoning with TZDB_VAL_ALL_NULL.
-            descs[rg].validity_mode = TZDB_VAL_ALL_VALID;
-            descs[rg].inner_codec = TZDB_INNER_CONSTANT;
-            descs[rg].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
-            descs[rg].compressed_bytes = 8u;
-            descs[rg].uncompressed_bytes = 8u;
-            if (has_int_sentinel) {
-                descs[rg].has_minmax = 1u;
-                descs[rg].min_val = int_sentinel;
-                descs[rg].max_val = int_sentinel;
-            } else {
+            if (pruned_use_all_null) {
+                // Nullable column already has any_null == true: keep pruned RGs as
+                // TZDB_VAL_ALL_NULL to avoid synthesizing phantom [0, 0] MinMax bounds or
+                // writing sentinel bytes.
+                descs[rg].validity_mode = TZDB_VAL_ALL_NULL;
+                descs[rg].inner_codec = TZDB_INNER_CONSTANT;
+                descs[rg].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+                descs[rg].compressed_bytes = 0u;
+                descs[rg].uncompressed_bytes = 0u;
                 descs[rg].has_minmax = 0u;
                 descs[rg].min_val = 0;
                 descs[rg].max_val = 0;
+            } else {
+                // Pruned RGs are masked out by filter_bitmask; use a zero-VRAM non-null constant
+                // placeholder so NOT-NULL .tzdb columns preserve col->has_null == false and exact
+                // surviving-RG [min_val, max_val] bounds instead of poisoning with TZDB_VAL_ALL_NULL.
+                descs[rg].validity_mode = TZDB_VAL_ALL_VALID;
+                descs[rg].inner_codec = TZDB_INNER_CONSTANT;
+                descs[rg].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+                descs[rg].compressed_bytes = 8u;
+                descs[rg].uncompressed_bytes = 8u;
+                if (has_int_sentinel) {
+                    descs[rg].has_minmax = 1u;
+                    descs[rg].min_val = int_sentinel;
+                    descs[rg].max_val = int_sentinel;
+                } else {
+                    descs[rg].has_minmax = 0u;
+                    descs[rg].min_val = 0;
+                    descs[rg].max_val = 0;
+                }
             }
         }
     }
     int rc = -1;
     if (store->upload_tzdb_fixed_stream) {
-        TzdbFixedStreamWaveCtx wctx{&tz, cidx, pre, active_rgs_or_null, pruned_sentinel_raw_u64};
+        TzdbFixedStreamWaveCtx wctx{&tz, cidx, pre, active_rgs_or_null, pruned_sentinel_raw_u64,
+                                    pruned_use_all_null};
         rc = store->upload_tzdb_fixed_stream(key, descs.data(), num_rgs, total_rows,
                                              any_null ? 1 : 0,
                                              static_cast<int32_t>(sc.logical_type),
@@ -278,7 +301,7 @@ static bool UploadTzdbFixedColumnWithPreReadUnlocked(
             return false;
         }
         size_t pad_off = 0u;
-        if (any_pruned) {
+        if (any_pruned && !pruned_use_all_null) {
             pad_off = static_cast<size_t>(tzdb_align_up_u64(raw_buf.size(), 8u));
             raw_buf.resize(pad_off + 8u, 0u);
             std::memcpy(raw_buf.data() + pad_off, &pruned_sentinel_raw_u64, 8u);
@@ -286,10 +309,10 @@ static bool UploadTzdbFixedColumnWithPreReadUnlocked(
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
             if (any_pruned &&
                 (rg >= active_rgs_or_null->size() || !(*active_rgs_or_null)[rg])) {
-                descs[rg].src_offset = pad_off;
+                descs[rg].src_offset = pruned_use_all_null ? 0u : pad_off;
                 descs[rg].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
-                descs[rg].compressed_bytes = 8u;
-                descs[rg].uncompressed_bytes = 8u;
+                descs[rg].compressed_bytes = pruned_use_all_null ? 0u : 8u;
+                descs[rg].uncompressed_bytes = pruned_use_all_null ? 0u : 8u;
                 continue;
             }
             descs[rg].src_offset = chunk_offs[rg];

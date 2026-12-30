@@ -65,11 +65,6 @@ uint64_t ParsePostOptVramBudgetEnvBytes() {
     const unsigned long long mb = (raw && raw[0] && raw[0] != '-') ? std::strtoull(raw, &ep, 10) : 0ULL;
     return (ep && ep != raw && mb > 0ULL && mb <= (std::numeric_limits<uint64_t>::max() >> 20)) ? (static_cast<uint64_t>(mb) << 20) : 0ULL;
 }
-uint64_t CollectStampedWorkingSetBytes(const ExecNode &n, int d = 0) {
-    uint64_t b = (d > 128) ? 0ULL : n.phys_plan.estimated_vram_bytes;
-    for (size_t i = 0u; d <= 128 && i < n.children.size(); ++i) if (n.children[i]) b = std::max<uint64_t>(b, CollectStampedWorkingSetBytes(*n.children[i], d + 1));
-    return b;
-}
 } // namespace
 
 bool IsHostBackedTable(const DeviceTable &tbl) {
