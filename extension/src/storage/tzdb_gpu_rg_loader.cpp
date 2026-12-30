@@ -14,6 +14,7 @@
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "storage/row_group_pruner.hpp"
+#include "storage/tzdb_rg_tristate_prune.hpp"
 #include "storage/tzdb_store_internal.hpp"
 #include "storage/tzdb_table_function.hpp"
 
@@ -1825,6 +1826,11 @@ void PruneTautologicalTzdbPredsStorage(const TzdbTableHandle &tz,
         if (flat[i]->IsVolatile() || flat[i]->HasSubquery() || ExprContainsErrorFnStorage(*flat[i])) return;
     }
     if (flat.empty()) return;
+    TzdbRgTriStateResult ts;
+    if (ClassifyTzdbRgsTriStateExprs(tz, col_specs, col_bindings, preds_io, ts) &&
+        ts.pruned_rgs == 0u && ts.partial_rgs.empty() && ts.all_match_rows == tz.total_rows()) {
+        preds_io.clear(); return;
+    }
 
     std::unordered_map<uint64_t, size_t> bind_to_slot;
     for (size_t i = 0u; i < col_bindings.size() && i < col_specs.size(); ++i) {
@@ -2010,7 +2016,7 @@ bool TryExtractVerifiedColMinMaxMetadata(ClientContext &client, const ExecNode &
             TableScanBindData &bind = cur->bind_data->Cast<TableScanBindData>();
             if (bind.table.IsDuckTable()) {
                 duck_tbl = &bind.table.Cast<DuckTableEntry>();
-                if (!tz) tz = TzdbRegistry::Instance().FindForDuckTable(client, *duck_tbl);
+                if (!tz && IsTableCleanForGpuResidentCache(client, *duck_tbl)) tz = TzdbRegistry::Instance().FindForDuckTable(client, *duck_tbl);
             }
         }
         if (tz && cidx < tz->num_cols() && tz->rg_count() > 0u) {
@@ -2037,7 +2043,7 @@ bool TryExtractVerifiedColMinMaxMetadata(ClientContext &client, const ExecNode &
                 if (is_signed_out && gmin_s <= gmax_s) { min_out = gmin_s; max_out = gmax_s; return true; }
                 if (!is_signed_out && gmin_u <= gmax_u) { min_out = static_cast<int64_t>(gmin_u); max_out = static_cast<int64_t>(gmax_u); return true; }
             }
-        } else if (duck_tbl != nullptr && cidx != std::numeric_limits<uint32_t>::max()) {
+        } else if (duck_tbl != nullptr && IsTableCleanForGpuResidentCache(client, *duck_tbl) && cidx != std::numeric_limits<uint32_t>::max()) {
             unique_ptr<BaseStatistics> stats = duck_tbl->GetStatistics(client, NumericCast<column_t>(cidx));
             if (stats) {
                 if (!stats->CanHaveNoNull()) { min_out = 0LL; max_out = 0LL; return true; }

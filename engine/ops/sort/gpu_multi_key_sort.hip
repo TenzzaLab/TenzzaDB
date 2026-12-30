@@ -733,6 +733,241 @@ int32_t ResolveGermanLongVarcharFullSort(
     return TENZZA_SORT_OK;
 }
 
+struct SortKeyTightBound {
+    bool valid = false;
+    uint64_t min_canon = 0ULL;
+    uint64_t span = 0ULL;
+    uint32_t tight_bits = 64u;
+};
+
+struct PackedBiasedPassPlan {
+    uint32_t num_cols = 0u;
+    uint32_t total_bits = 0u;
+    uint8_t key_idxs[kMaxPackedKeysPerPass]{};
+    uint8_t val_bits[kMaxPackedKeysPerPass]{};
+    uint8_t shifts[kMaxPackedKeysPerPass]{};
+    uint8_t is_biased[kMaxPackedKeysPerPass]{};
+    uint64_t min_canons[kMaxPackedKeysPerPass]{};
+    uint64_t spans[kMaxPackedKeysPerPass]{};
+};
+
+struct BiasedRadixPassStep {
+    RadixPassKind kind = RadixPassKind::kPackedFixed;
+    uint32_t key_idx = 0u;
+    PackedBiasedPassPlan packed{};
+};
+
+inline uint32_t BitWidthU64Host(uint64_t x) {
+    uint32_t bits = 0u;
+    while (x > 0ULL) {
+        x >>= 1u;
+        ++bits;
+    }
+    return bits;
+}
+
+bool ExtractFixedCompTightBound(const std::shared_ptr<tenzza::storage::internal::GpuColEntry> &entry,
+                                int32_t dtype, uint8_t kc_has_nulls, uint64_t n,
+                                SortKeyTightBound &out) {
+    out = SortKeyTightBound{};
+    if (!entry || n == 0ULL || kc_has_nulls != 0u) return false;
+    bool is_signed = false;
+    int64_t type_min = 0LL, type_max = 0LL;
+    switch (dtype) {
+    case TENZZA_DTYPE_I8:   is_signed = true;  type_min = -128LL; type_max = 127LL; break;
+    case TENZZA_DTYPE_I16:  is_signed = true;  type_min = -32768LL; type_max = 32767LL; break;
+    case TENZZA_DTYPE_I32:  is_signed = true;  type_min = std::numeric_limits<int32_t>::min(); type_max = std::numeric_limits<int32_t>::max(); break;
+    case TENZZA_DTYPE_I64:  is_signed = true;  type_min = std::numeric_limits<int64_t>::min(); type_max = std::numeric_limits<int64_t>::max(); break;
+    case TENZZA_DTYPE_U8:   type_max = 255LL; break;
+    case TENZZA_DTYPE_U16:  type_max = 65535LL; break;
+    case TENZZA_DTYPE_U32:  type_max = 4294967295LL; break;
+    case TENZZA_DTYPE_U64:  type_max = std::numeric_limits<int64_t>::max(); break;
+    case TENZZA_DTYPE_BOOL: type_max = 1LL; break;
+    default: return false; // Strictly reject F32/F64 (NaN), I128, VARCHAR.
+    }
+
+    int64_t gmin = std::numeric_limits<int64_t>::max(), gmax = std::numeric_limits<int64_t>::min();
+    bool have_bounds = false;
+    if (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp) {
+        const auto &fc = *entry->fixed_comp;
+        if (fc.has_null || fc.total_rows < n || fc.num_segs == 0u || fc.h_segs.size() != fc.num_segs) return false;
+        uint64_t covered = 0ULL;
+        for (const auto &seg : fc.h_segs) {
+            if (seg.row_count == 0u) continue;
+            if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL || seg.valid_kind != TENZZA_VALID_ALL_VALID ||
+                seg.seg_has_null != 0u || seg.has_minmax == 0u || seg.min_val > seg.max_val ||
+                seg.min_val < type_min || seg.max_val > type_max) return false;
+            gmin = std::min(gmin, seg.min_val);
+            gmax = std::max(gmax, seg.max_val);
+            covered += static_cast<uint64_t>(seg.row_count);
+            have_bounds = true;
+        }
+        if (!have_bounds || covered < n) return false;
+    } else if (entry->layout == TENZZA_COL_FIXED && entry->fixed) {
+        const auto &ff = *entry->fixed;
+        if (!is_signed || ff.has_null || ff.rows < n || ff.min_val > ff.max_val ||
+            ff.min_val < type_min || ff.max_val > type_max) return false;
+        gmin = ff.min_val; gmax = ff.max_val; have_bounds = true;
+    }
+    if (!have_bounds || gmin > gmax) return false;
+    const uint64_t min_c = CanonicalOrderFromScalar(static_cast<uint64_t>(gmin), gmin, dtype);
+    const uint64_t max_c = CanonicalOrderFromScalar(static_cast<uint64_t>(gmax), gmax, dtype);
+    if (min_c > max_c) return false;
+    const uint64_t span = max_c - min_c;
+    const uint32_t tb = BitWidthU64Host(span);
+    if (tb >= ExactRadixValBits(dtype, 0u)) return false;
+    out = SortKeyTightBound{true, min_c, span, tb};
+    return true;
+}
+
+template <typename KeyT>
+__global__ void ExtractTightBiasedSingleKeyKernel(SortKeyColDev col, uint64_t min_canon,
+                                                  uint64_t span,
+                                                  const uint32_t *__restrict__ d_slots_or_null,
+                                                  uint64_t n, KeyT *__restrict__ d_keys_out,
+                                                  const volatile uint32_t *d_abort_flag = nullptr) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const bool desc = (col.descending != 0u);
+    TopKKeyCursor cur{};
+    uint32_t cancel_iter = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u &&
+            tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
+        const uint32_t slot =
+            (d_slots_or_null != nullptr) ? d_slots_or_null[i] : static_cast<uint32_t>(i);
+        const uint32_t row = ResolveSlotRow(col, slot);
+        const uint64_t v = CanonicalOrderU64(col, slot, row, &cur) - min_canon;
+        d_keys_out[i] = static_cast<KeyT>(desc ? (span - v) : v);
+    }
+}
+
+template <typename KeyT>
+__global__ void ExtractPackedBiasedKeysKernel(const SortKeyColDev *__restrict__ d_keys_desc,
+                                              PackedBiasedPassPlan plan,
+                                              const uint32_t *__restrict__ d_slots_or_null,
+                                              uint64_t n, KeyT *__restrict__ d_keys_out,
+                                              const volatile uint32_t *d_abort_flag = nullptr) {
+    __shared__ SortKeyColDev s_cols[kMaxPackedKeysPerPass];
+    const uint32_t nc = plan.num_cols;
+    if (threadIdx.x < nc) s_cols[threadIdx.x] = d_keys_desc[plan.key_idxs[threadIdx.x]];
+    __syncthreads();
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t cancel_iter = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u &&
+            tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
+        const uint32_t slot =
+            (d_slots_or_null != nullptr) ? d_slots_or_null[i] : static_cast<uint32_t>(i);
+        uint64_t packed = 0ULL;
+        for (uint32_t c = 0u; c < nc; ++c) {
+            const SortKeyColDev &col = s_cols[c];
+            const uint32_t row = ResolveSlotRow(col, slot);
+            uint64_t field = 0ULL;
+            if (plan.is_biased[c] != 0u) {
+                const uint64_t v = CanonicalOrderU64(col, slot, row, nullptr) - plan.min_canons[c];
+                field = (col.descending != 0u) ? (plan.spans[c] - v) : v;
+            } else {
+                field = EncodeTightFixedKey(col, slot, row, plan.val_bits[c], nullptr);
+            }
+            packed |= (field << plan.shifts[c]);
+        }
+        d_keys_out[i] = static_cast<KeyT>(packed);
+    }
+}
+
+inline void BuildBiasedRadixPassSchedule(const SortKeyColDev *keys_host,
+                                         const SortKeyTightBound *bounds_or_null,
+                                         uint32_t num_keys,
+                                         std::vector<BiasedRadixPassStep> &out) {
+    out.clear();
+    auto eff_bits = [&](uint32_t idx) -> uint32_t {
+        return (bounds_or_null && bounds_or_null[idx].valid) ? bounds_or_null[idx].tight_bits
+                                                             : ExactRadixKeyBits(keys_host[idx]);
+    };
+    auto can_pack = [&](uint32_t idx) -> bool {
+        return (bounds_or_null && bounds_or_null[idx].valid) || CanPackFixedRadixKey(keys_host[idx]);
+    };
+    for (int32_t k = static_cast<int32_t>(num_keys) - 1; k >= 0;) {
+        const uint32_t ku = static_cast<uint32_t>(k);
+        if (bounds_or_null && bounds_or_null[ku].valid && bounds_or_null[ku].tight_bits == 0u) {
+            --k; continue; // Constant non-null key: 0 passes required.
+        }
+        if (can_pack(ku)) {
+            std::vector<uint32_t> group;
+            uint32_t sum_bits = 0u;
+            int32_t scan = k;
+            while (scan >= 0 && group.size() < kMaxPackedKeysPerPass) {
+                const uint32_t su = static_cast<uint32_t>(scan);
+                if (bounds_or_null && bounds_or_null[su].valid && bounds_or_null[su].tight_bits == 0u) { --scan; continue; }
+                if (!can_pack(su)) break;
+                const uint32_t nb = eff_bits(su);
+                if (!group.empty() && sum_bits + nb > 64u) break;
+                sum_bits += nb; group.push_back(su); --scan;
+            }
+            BiasedRadixPassStep step{RadixPassKind::kPackedFixed, group.back(), PackedBiasedPassPlan{}};
+            step.packed.num_cols = static_cast<uint32_t>(group.size());
+            step.packed.total_bits = sum_bits;
+            uint32_t shift = 0u;
+            for (size_t gi = 0u; gi < group.size(); ++gi) {
+                const uint32_t idx = group[gi], pos = static_cast<uint32_t>(group.size() - 1u - gi);
+                const bool biased = (bounds_or_null && bounds_or_null[idx].valid);
+                step.packed.key_idxs[pos] = static_cast<uint8_t>(idx);
+                step.packed.is_biased[pos] = biased ? 1u : 0u;
+                step.packed.val_bits[pos] = static_cast<uint8_t>(
+                    biased ? bounds_or_null[idx].tight_bits
+                           : ExactRadixValBits(keys_host[idx].dtype, keys_host[idx].use_exact_lex_dict));
+                step.packed.min_canons[pos] = biased ? bounds_or_null[idx].min_canon : 0ULL;
+                step.packed.spans[pos] = biased ? bounds_or_null[idx].span : 0ULL;
+                step.packed.shifts[pos] = static_cast<uint8_t>(shift);
+                shift += eff_bits(idx);
+            }
+            out.push_back(step); k = scan;
+        } else {
+            const RadixPassKind kind = (keys_host[ku].dtype == TENZZA_DTYPE_VARCHAR && keys_host[ku].use_exact_lex_dict == 0u)
+                                           ? RadixPassKind::kRawVarchar : RadixPassKind::kNullableFull64;
+            out.push_back(BiasedRadixPassStep{kind, ku, PackedBiasedPassPlan{}});
+            --k;
+        }
+    }
+}
+
+template <typename KeyT>
+bool RunPackedFixedPassTyped(const SortKeyColDev *keys_host, const SortKeyColDev *d_keys_desc,
+                             const PackedBiasedPassPlan &packed, const uint32_t *d_slots_opt,
+                             uint32_t *d_rows_a, uint32_t *d_rows_b, int &val_sel, uint64_t sort_n,
+                             uint32_t grid, void *d_rad_in_raw, void *d_rad_out_raw, void *d_temp,
+                             size_t temp_alloc, const volatile uint32_t *d_cancel_flag,
+                             hipStream_t stream) {
+    auto *d_kin = static_cast<KeyT *>(d_rad_in_raw);
+    auto *d_kout = static_cast<KeyT *>(d_rad_out_raw);
+    uint32_t *d_cur_rows = (val_sel != 0) ? d_rows_b : d_rows_a;
+    if (packed.num_cols == 1u) {
+        const SortKeyColDev &col = keys_host[packed.key_idxs[0]];
+        if (packed.is_biased[0] != 0u) {
+            ExtractTightBiasedSingleKeyKernel<KeyT><<<grid, kBlockThreads, 0, stream>>>(
+                col, packed.min_canons[0], packed.spans[0], d_slots_opt, sort_n, d_kin, d_cancel_flag);
+        } else {
+            ExtractTightSingleKeyKernel<KeyT><<<grid, kBlockThreads, 0, stream>>>(
+                col, packed.val_bits[0], d_cur_rows, sort_n, d_kin, d_cancel_flag);
+        }
+    } else {
+        ExtractPackedBiasedKeysKernel<KeyT><<<grid, kBlockThreads, 0, stream>>>(
+            d_keys_desc, packed, d_slots_opt, sort_n, d_kin, d_cancel_flag);
+    }
+    if (HipFail(hipGetLastError())) return false;
+    int key_sel = 0;
+    size_t exec_t = temp_alloc;
+    return !HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+        d_temp, exec_t, d_kin, d_kout, d_rows_a, d_rows_b, key_sel, val_sel,
+        static_cast<size_t>(sort_n), false, 0u, packed.total_bits, stream));
+}
+
 __global__ void ExtractRadixKeyFull64Kernel(SortKeyColDev col, const uint32_t *d_slots, uint64_t n,
                                             uint64_t *d_keys_out,
                                             const volatile uint32_t *d_abort_flag = nullptr) {
@@ -819,7 +1054,8 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                         int32_t device_id,
                         const uint32_t *d_external_out_map_or_null = nullptr,
                         tenzza::runtime::arena_pool::ExecSlotLease *reuse_sc_or_null = nullptr,
-                        size_t reuse_prefix_bytes = 0u) {
+                        size_t reuse_prefix_bytes = 0u,
+                        const SortKeyTightBound *tight_bounds_or_null = nullptr) {
     if (tenzza::runtime::IsActiveThreadCancelled()) {
         return TENZZA_ERR_CANCELLED;
     }
@@ -854,8 +1090,8 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
         }
     }
 
-    std::vector<RadixPassStep> radix_schedule;
-    bool need_u64_radix_buf = (num_raw_varchar > 0u);
+    std::vector<BiasedRadixPassStep> radix_schedule;
+    size_t rad_elem_sz = (num_raw_varchar > 0u) ? sizeof(uint64_t) : 0u;
     bool need_u8_null_buf = has_nullable_full64 || (num_raw_varchar > 0u);
     size_t temp_radix = 0u, temp_merge = 0u, temp_word_scan = 0u;
     if (use_filter_compact &&
@@ -867,22 +1103,33 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
     }
     if (sort_n > 1ULL) {
         if (!has_i128) {
-            BuildRadixPassSchedule(keys_host, plan->num_keys, radix_schedule);
+            BuildBiasedRadixPassSchedule(keys_host, tight_bounds_or_null, plan->num_keys,
+                                         radix_schedule);
             for (const auto &step : radix_schedule) {
                 if (step.kind == RadixPassKind::kPackedFixed) {
                     const uint32_t tb = step.packed.total_bits;
-                    const bool ok = (tb <= 32u)
-                                        ? QueryRadixPairsDoubleBufferTemp<uint32_t>(n_sz, tb, temp_radix)
-                                        : ((need_u64_radix_buf = true),
-                                           QueryRadixPairsDoubleBufferTemp<uint64_t>(n_sz, tb, temp_radix));
+                    bool ok = false;
+                    if (tb <= 8u) {
+                        rad_elem_sz = std::max(rad_elem_sz, sizeof(uint8_t));
+                        ok = QueryRadixPairsDoubleBufferTemp<uint8_t>(n_sz, tb, temp_radix);
+                    } else if (tb <= 16u) {
+                        rad_elem_sz = std::max(rad_elem_sz, sizeof(uint16_t));
+                        ok = QueryRadixPairsDoubleBufferTemp<uint16_t>(n_sz, tb, temp_radix);
+                    } else if (tb <= 32u) {
+                        rad_elem_sz = std::max(rad_elem_sz, sizeof(uint32_t));
+                        ok = QueryRadixPairsDoubleBufferTemp<uint32_t>(n_sz, tb, temp_radix);
+                    } else {
+                        rad_elem_sz = std::max(rad_elem_sz, sizeof(uint64_t));
+                        ok = QueryRadixPairsDoubleBufferTemp<uint64_t>(n_sz, tb, temp_radix);
+                    }
                     if (!ok) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                 } else if (step.kind == RadixPassKind::kNullableFull64) {
-                    need_u64_radix_buf = true;
+                    rad_elem_sz = sizeof(uint64_t);
                     if (!QueryRadixPairsDoubleBufferTemp<uint64_t>(n_sz, 64u, temp_radix)) {
                         return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                     }
                 } else {
-                    need_u64_radix_buf = true;
+                    rad_elem_sz = sizeof(uint64_t);
                     const uint32_t pb = ExactRadixKeyBits(keys_host[step.key_idx]);
                     if (!QueryRadixPairsDoubleBufferTemp<uint64_t>(n_sz, pb, temp_radix) ||
                         !QueryRadixPairsDoubleBufferTemp<uint32_t>(n_sz, 9u, temp_radix) ||
@@ -919,8 +1166,7 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
 
     const size_t temp_alloc = AlignUp(
         std::max({temp_radix, temp_merge, temp_word_scan, kScratchAlign}));
-    const bool may_use_radix = (sort_n > 1ULL) && !has_i128;
-    const size_t rad_elem_sz = need_u64_radix_buf ? sizeof(uint64_t) : sizeof(uint32_t);
+    const bool may_use_radix = (sort_n > 1ULL) && !has_i128 && (rad_elem_sz > 0u);
     const size_t keys_desc_bytes = TENZZA_SORT_MAX_KEYS * sizeof(SortKeyColDev);
 
     size_t need_dev = AlignUp(keys_desc_bytes) + kScratchAlign * 5u + temp_alloc;
@@ -1224,45 +1470,22 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                     n_sz, false, 0u, eb, stream));
             };
 
+            size_t step_idx = 0u;
             for (const auto &step : radix_schedule) {
-                if (tenzza::runtime::IsActiveThreadCancelled()) {
-                    return TENZZA_ERR_CANCELLED;
-                }
+                if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+                const uint32_t *d_slots_opt = (step_idx == 0u) ? nullptr : d_rows_bufs[val_sel];
+                ++step_idx;
                 if (step.kind == RadixPassKind::kPackedFixed) {
                     const uint32_t tb = step.packed.total_bits;
-                    if (step.packed.num_cols == 1u) {
-                        const SortKeyColDev &col = keys_host[step.packed.key_idxs[0]];
-                        const uint32_t vb = step.packed.val_bits[0];
-                        if (tb <= 32u) {
-                            ExtractTightSingleKeyKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
-                                col, vb, d_rows_bufs[val_sel], sort_n, d_rad32_in, d_cancel_flag);
-                            if (HipFail(hipGetLastError()) || !run_db_u32(tb)) {
-                                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
-                            }
-                        } else {
-                            ExtractTightSingleKeyKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
-                                col, vb, d_rows_bufs[val_sel], sort_n, d_rad_in, d_cancel_flag);
-                            if (HipFail(hipGetLastError()) || !run_db_u64(tb)) {
-                                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
-                            }
-                        }
-                    } else {
-                        if (tb <= 32u) {
-                            ExtractPackedKeysKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
-                                d_keys_desc, step.packed, d_rows_bufs[val_sel], sort_n, d_rad32_in,
-                                d_cancel_flag);
-                            if (HipFail(hipGetLastError()) || !run_db_u32(tb)) {
-                                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
-                            }
-                        } else {
-                            ExtractPackedKeysKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
-                                d_keys_desc, step.packed, d_rows_bufs[val_sel], sort_n, d_rad_in,
-                                d_cancel_flag);
-                            if (HipFail(hipGetLastError()) || !run_db_u64(tb)) {
-                                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
-                            }
-                        }
-                    }
+                    const bool ok =
+                        (tb <= 8u)
+                            ? RunPackedFixedPassTyped<uint8_t>(keys_host, d_keys_desc, step.packed, d_slots_opt, d_rows_a, d_rows_b, val_sel, sort_n, grid, d_rad_in_raw, d_rad_out_raw, d_temp, temp_alloc, d_cancel_flag, stream)
+                            : ((tb <= 16u)
+                                   ? RunPackedFixedPassTyped<uint16_t>(keys_host, d_keys_desc, step.packed, d_slots_opt, d_rows_a, d_rows_b, val_sel, sort_n, grid, d_rad_in_raw, d_rad_out_raw, d_temp, temp_alloc, d_cancel_flag, stream)
+                                   : ((tb <= 32u)
+                                          ? RunPackedFixedPassTyped<uint32_t>(keys_host, d_keys_desc, step.packed, d_slots_opt, d_rows_a, d_rows_b, val_sel, sort_n, grid, d_rad_in_raw, d_rad_out_raw, d_temp, temp_alloc, d_cancel_flag, stream)
+                                          : RunPackedFixedPassTyped<uint64_t>(keys_host, d_keys_desc, step.packed, d_slots_opt, d_rows_a, d_rows_b, val_sel, sort_n, grid, d_rad_in_raw, d_rad_out_raw, d_temp, temp_alloc, d_cancel_flag, stream)));
+                    if (!ok) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                 } else if (step.kind == RadixPassKind::kRawVarchar) {
                     const uint32_t k = step.key_idx;
                     const SortKeyColDev &col = keys_host[k];
@@ -1431,7 +1654,9 @@ int32_t ResolvePlainSortKeyCol(const TenzzaTableDesc *input_table, const TenzzaS
                                uint64_t n, int32_t device_id, bool allow_direct_fixed_comp,
                                std::vector<std::shared_ptr<void>> &pins, SortKeyColDev &kc_out,
                                uint32_t &num_raw_varchar_inout, bool &has_i128_inout,
-                               bool &has_nullable_full64_inout) {
+                               bool &has_nullable_full64_inout,
+                               SortKeyTightBound *tight_bound_out = nullptr) {
+    if (tight_bound_out) *tight_bound_out = SortKeyTightBound{};
     if (ks.collation_is_non_binary != 0u) return TENZZA_SORT_ERR_NON_BINARY_COLLATION;
     if (ks.col_idx >= input_table->num_cols) return TENZZA_SORT_ERR_INVALID_ARG;
 
@@ -1487,12 +1712,20 @@ int32_t ResolvePlainSortKeyCol(const TenzzaTableDesc *input_table, const TenzzaS
                     TryBuildFixedCompDirectView(entry->fixed_comp, v.dtype, n, device_id,
                                                 kc.fixed_comp, kc.has_nulls)) {
                     kc.is_fixed_comp = 1u;
+                    if (tight_bound_out) {
+                        (void)ExtractFixedCompTightBound(entry, v.dtype, kc.has_nulls, n,
+                                                         *tight_bound_out);
+                    }
                     pins.push_back(std::move(entry));
                 } else if (!ff) {
                     ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
                     if (!ff && TryBuildFixedCompDirectView(entry->fixed_comp, v.dtype, n,
                                                            device_id, kc.fixed_comp, kc.has_nulls)) {
                         kc.is_fixed_comp = 1u;
+                        if (tight_bound_out) {
+                            (void)ExtractFixedCompTightBound(entry, v.dtype, kc.has_nulls, n,
+                                                             *tight_bound_out);
+                        }
                         pins.push_back(std::move(entry));
                     }
                 }
@@ -1506,13 +1739,17 @@ int32_t ResolvePlainSortKeyCol(const TenzzaTableDesc *input_table, const TenzzaS
                     (v.dtype == TENZZA_DTYPE_F64 && ff->width != 8u)) {
                     return TENZZA_SORT_ERR_UNSUPPORTED;
                 }
-                pins.push_back(std::move(entry));
-                pins.push_back(ff);
                 kc.data = ff->d_data;
                 kc.valid_u8 = (ff->has_null && ff->d_valid != nullptr) ? ff->d_valid : nullptr;
                 kc.has_nulls = (kc.valid_u8 != nullptr) ? 1u : 0u;
                 kc.valid_is_u8 = (kc.valid_u8 != nullptr) ? 1u : 0u;
                 kc.fixed_width = ff->width;
+                if (tight_bound_out) {
+                    (void)ExtractFixedCompTightBound(entry, v.dtype, kc.has_nulls, n,
+                                                     *tight_bound_out);
+                }
+                pins.push_back(std::move(entry));
+                pins.push_back(ff);
             }
         }
     } else if (v.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
@@ -1832,6 +2069,7 @@ int32_t tenzza_sort_multi_key_filtered(const TenzzaTableDesc *input_table,
 
     std::vector<std::shared_ptr<void>> pins;
     SortKeyColDev keys_host[TENZZA_SORT_MAX_KEYS]{};
+    SortKeyTightBound tight_bounds[TENZZA_SORT_MAX_KEYS]{};
     uint32_t num_raw_varchar = 0u;
     bool has_i128 = false;
     bool has_nullable_full64 = false;
@@ -1839,7 +2077,7 @@ int32_t tenzza_sort_multi_key_filtered(const TenzzaTableDesc *input_table,
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
         const int32_t krc = ResolvePlainSortKeyCol(
             input_table, plan->keys[k], n, device_id, topk_window_ok, pins, keys_host[k],
-            num_raw_varchar, has_i128, has_nullable_full64);
+            num_raw_varchar, has_i128, has_nullable_full64, &tight_bounds[k]);
         if (krc != TENZZA_SORT_OK) return krc;
     }
 
@@ -1897,7 +2135,7 @@ int32_t tenzza_sort_multi_key_filtered(const TenzzaTableDesc *input_table,
             const int32_t src = RunMultiKeySort(
                 keys_host, plan, num_raw_varchar, has_i128, has_nullable_full64, tk.cand_cnt,
                 tk.d_cand_rows, nullptr, n, slice_begin, slice_count, d_out_row_ids, device_id,
-                nullptr, &topk_sc, tk.lease_used_prefix_bytes);
+                nullptr, &topk_sc, tk.lease_used_prefix_bytes, tight_bounds);
             if (src != TENZZA_SORT_OK) return src;
             *h_out_count = slice_count;
             return TENZZA_SORT_OK;
@@ -1930,7 +2168,8 @@ int32_t tenzza_sort_multi_key_filtered(const TenzzaTableDesc *input_table,
     const int32_t src = RunMultiKeySort(keys_host, plan, num_raw_varchar, has_i128,
                                         has_nullable_full64, active_cnt, nullptr,
                                         d_filter_bitmask_or_null, n, slice_begin, slice_count,
-                                        d_out_row_ids, device_id);
+                                        d_out_row_ids, device_id, nullptr, nullptr, 0u,
+                                        tight_bounds);
     if (src != TENZZA_SORT_OK) return src;
     *h_out_count = slice_count;
     return TENZZA_SORT_OK;
@@ -1983,6 +2222,7 @@ int32_t tenzza_sort_multi_key_expr_filtered(
 
     std::vector<std::shared_ptr<void>> pins;
     SortKeyColDev keys_host[TENZZA_SORT_MAX_KEYS]{};
+    SortKeyTightBound tight_bounds[TENZZA_SORT_MAX_KEYS]{};
     bool is_expr_key[TENZZA_SORT_MAX_KEYS]{};
     int32_t key_to_expr_idx[TENZZA_SORT_MAX_KEYS];
     for (uint32_t k = 0u; k < TENZZA_SORT_MAX_KEYS; ++k) key_to_expr_idx[k] = -1;
@@ -2000,7 +2240,7 @@ int32_t tenzza_sort_multi_key_expr_filtered(
             if (input_table->num_cols == 0u) return TENZZA_SORT_ERR_INVALID_ARG;
             const int32_t krc = ResolvePlainSortKeyCol(
                 input_table, ks, n, device_id, topk_window_ok, pins, keys_host[k],
-                num_raw_varchar, has_i128, has_nullable_full64);
+                num_raw_varchar, has_i128, has_nullable_full64, &tight_bounds[k]);
             if (krc != TENZZA_SORT_OK) return krc;
         } else {
             if (ks.collation_is_non_binary != 0u) return TENZZA_SORT_ERR_NON_BINARY_COLLATION;
@@ -2118,7 +2358,7 @@ int32_t tenzza_sort_multi_key_expr_filtered(
             const int32_t src = RunMultiKeySort(keys_host, plan, num_raw_varchar, has_i128,
                                                 has_nullable_full64, tk.cand_cnt, nullptr, nullptr,
                                                 n, slice_begin, slice_count, d_out_row_ids,
-                                                device_id, d_cand_rows);
+                                                device_id, d_cand_rows, nullptr, 0u, tight_bounds);
             if (src != TENZZA_SORT_OK) return src;
             *h_out_count = slice_count;
             return TENZZA_SORT_OK;
@@ -2201,7 +2441,7 @@ int32_t tenzza_sort_multi_key_expr_filtered(
     const int32_t src = RunMultiKeySort(keys_host, plan, num_raw_varchar, has_i128,
                                         has_nullable_full64, active_cnt, nullptr, nullptr, n,
                                         slice_begin, slice_count, d_out_row_ids, device_id,
-                                        d_surv_row_ids);
+                                        d_surv_row_ids, nullptr, 0u, tight_bounds);
     if (src != TENZZA_SORT_OK) return src;
     *h_out_count = slice_count;
     return TENZZA_SORT_OK;

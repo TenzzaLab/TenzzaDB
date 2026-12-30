@@ -42,6 +42,7 @@
 #include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_gpu_rg_loader.hpp"
+#include "storage/tzdb_rg_tristate_prune.hpp"
 #include "storage/tzdb_scan_helpers.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -398,8 +399,8 @@ bool BuildTzdbZoneMapSelection(ExecRuntimeState &state, const StoreScanSource &s
                                DeviceBuffer &d_ids, DeviceBuffer &d_bits, uint64_t &surv, bool &hids, bool &hbits, bool &all_pruned) {
     all_pruned = false; RowGroupPruneResult pr;
     if (!src.tz || !PruneTzdbRowGroupsFromGpuPreds(*src.tz, fspecs, fbinds, preds, pr)) return false;
+    if (pr.surviving.empty()) { for (size_t i = 0u; i < preds.size(); ++i) if (preds[i] && ops_detail::PredMayThrowAtRuntime(*preds[i])) return false; if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs)); SetTzdbStorageStatsMeta(*src.tz); all_pruned = true; return true; }
     if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
-    if (pr.surviving.empty()) { SetTzdbStorageStatsMeta(*src.tz); all_pruned = true; return true; }
     if (!pr.pruned_rgs || !pr.surviving_rows || src.total_rows < 262144ULL || src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     std::vector<std::pair<uint64_t, uint64_t>> spans;
     for (size_t i = 0u; i < pr.surviving.size(); ++i) {
@@ -463,7 +464,8 @@ bool ExecuteColdTzdbLimitEarlyStop(ExecRuntimeState &state, const ExecNode &root
     for (size_t i = 0u; i < root.output_types.size(); ++i) CheckNonBinaryCollationInTypeOrThrow(root.output_types[i]);
     for (size_t i = 0u; i < preds.size(); ++i) if (preds[i]) CheckNonBinaryCollationOrThrow(*preds[i]);
 
-    std::vector<uint32_t> surv_rgs; uint32_t pruned_rgs = 0u;
+    std::vector<uint32_t> surv_rgs; uint32_t pruned_rgs = 0u; TzdbRgTriStateResult limit_ts;
+    const bool have_limit_ts = !preds.empty() && ClassifyTzdbRgsTriStateStoreExprs(*src.tz, fspecs, fbinds, preds, limit_ts);
     if (!preds.empty()) {
         RowGroupPruneResult pr;
         if (PruneTzdbRowGroupsFromGpuPreds(*src.tz, fspecs, fbinds, preds, pr)) {
@@ -512,7 +514,7 @@ bool ExecuteColdTzdbLimitEarlyStop(ExecRuntimeState &state, const ExecNode &root
             dst = std::move(col); return true;
         };
         DeviceBuffer d_ids; uint64_t surv = static_cast<uint64_t>(rg_rc); bool filtered = false;
-        if (!preds.empty()) {
+        if (!preds.empty() && !(have_limit_ts && rg < limit_ts.rg_states.size() && limit_ts.rg_states[rg] == TzdbRgTriState::ALL_MATCH)) {
             DeviceTable ftbl; ftbl.row_count = surv; ftbl.device_id = d32; ftbl.bindings = fbinds; ftbl.columns.reserve(fspecs.size());
             for (size_t c = 0u; c < fspecs.size(); ++c) { DeviceColumn col; if (!load_spec(fspecs[c], col)) return false; ftbl.columns.push_back(std::move(col)); }
             ScopedActivePlanGuard fg(state, fflt ? &fflt->phys_plan : &leaf.phys_plan);
@@ -1783,6 +1785,27 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
         hsel = (fs < src.total_rows); surv = fs; if (bm_out) *bm_out = std::move(bits); return finish_ok(true);
     };
 
+    if (src.tz && (state.active_sip_blooms.empty() || !allow_sip) && src.total_rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        TzdbRgTriStateResult ts; DeviceBuffer mbits; uint64_t tsurv = 0ULL;
+        if (ClassifyTzdbRgsTriStateStoreExprs(*src.tz, fspecs, fbinds, preds, ts)) {
+            for (size_t i = 0u; i < preds.size(); ++i) if (preds[i]) CheckNonBinaryCollationOrThrow(*preds[i]);
+            if (ts.all_pruned()) { if (ts.pruned_rgs) AddStorageRgPruned(ts.pruned_rgs); return emit_ids(DeviceBuffer(), 0ULL); }
+            if (ts.all_surviving_match()) {
+                if (ts.pruned_rgs) AddStorageRgPruned(ts.pruned_rgs);
+                if (ts.all_match_rows == src.total_rows) return emit_ids(DeviceBuffer(), src.total_rows);
+                if (BuildTzdbMergedTriStateBitmaskOnGpu(*src.tz, ts, nullptr, 0ULL, state.device_id, mbits, tsurv)) return fin_bits(std::move(mbits), true, tsurv, false, "StoreScanTriState:all_match");
+            } else if (ts.has_all_match() && state.forced_variant.empty()) {
+                std::vector<DeviceColumn> pcols;
+                if (LoadTzdbPartialFilterRgsStorage(*src.tz, src.store, src.table_hash, src.total_rows, fspecs, fused, ts.partial_rgs, ts.partial_rows, state.device_id, pcols)) {
+                    work_started = true; DeviceTable ptbl; ptbl.row_count = ts.partial_rows; ptbl.device_id = state.device_id; ptbl.bindings = fbinds; ptbl.columns = std::move(pcols);
+                    DeviceColumn pp = EvaluateConjunctionOnGpu(state, ptbl, preds, ExprLoweringSite::WHERE_FILTER);
+                    if (pp.IsStoreRef()) EnsureFlatOnGpu(pp, state.device_id); if (pp.dtype != TENZZA_DTYPE_BOOL) pp = CastColumnOnGpu(state, pp, LogicalType::BOOLEAN);
+                    DeviceBuffer pids; const uint64_t psurv = SelectBoolPredU32OnGpu(state, pp, ts.partial_rows, ts.partial_rows, pids, "StoreScanTriState:partial");
+                    if (BuildTzdbMergedTriStateBitmaskOnGpu(*src.tz, ts, psurv ? pids.As<uint32_t>() : nullptr, psurv, state.device_id, mbits, tsurv)) { if (ts.pruned_rgs) AddStorageRgPruned(ts.pruned_rgs); return fin_bits(std::move(mbits), true, tsurv, false, "StoreScanTriState:merged"); }
+                }
+            }
+        }
+    }
     DeviceBuffer zm_ids, zm_bits; uint64_t zm_s = 0ULL; bool hzi = false, hzb = false, zall = false;
     BuildTzdbZoneMapSelection(state, src, fspecs, fbinds, preds, zm_ids, zm_bits, zm_s, hzi, hzb, zall);
     if (zall) return emit_ids(DeviceBuffer(), 0ULL);
@@ -2005,7 +2028,9 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
                 all_specs.push_back(fos[i]);
             }
         }
-        for (size_t i = 0u; !wf_pre.preds.empty() && i < wf_pre.fspecs.size(); ++i) {
+        const PhysicalNodePlan &wf_splan = (plan_opt != nullptr) ? *plan_opt : sn.phys_plan; const bool wf_allow_sip = !IsScanTier1Base(state, &wf_splan) && wf_splan.use_sip_bloom;
+        TzdbRgTriStateResult wf_ts; const bool wf_skip_fcols = src.tz && !wf_pre.preds.empty() && (state.active_sip_blooms.empty() || !wf_allow_sip) && src.total_rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && ClassifyTzdbRgsTriStateStoreExprs(*src.tz, wf_pre.fspecs, wf_pre.fbinds, wf_pre.preds, wf_ts) && wf_ts.all_surviving_match();
+        for (size_t i = 0u; !wf_pre.preds.empty() && !wf_skip_fcols && i < wf_pre.fspecs.size(); ++i) {
             if (i < wf_pre.fused.size() && !wf_pre.fused[i]) continue;
             if (wf_pre.fspecs[i].is_row_id) {
                 return fail(AqeScanDeclineReason::StaticPlanViolation,

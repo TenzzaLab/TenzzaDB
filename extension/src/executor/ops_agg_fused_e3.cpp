@@ -20,6 +20,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/row_group_pruner.hpp"
+#include "storage/tzdb_rg_tristate_prune.hpp"
 #include "storage/tzdb_cpu_plan.hpp"
 #include "storage/tzdb_store.hpp"
 
@@ -126,6 +127,8 @@ void BuildZoneMapBitmaskOnTable(const StoreScanSource &store_src, const RowGroup
 } // namespace
 
 namespace ops_detail {
+
+bool ExecuteVerifiedBitmaskDistinctAgg(ExecRuntimeState &state, const DeviceTable &wt, const std::vector<TenzzaAggKeySpec> &ks, const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &okt, const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<TenzzaBitmaskDistinctHint> &hints, uint64_t ndv, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac, TenzzaAggResultDesc &res);
 
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                                   const GroupedAggExecOptions *override_opts,
@@ -389,6 +392,22 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     }
 
     const bool has_limit = (override_opts && override_opts->has_limit);
+#ifdef TENZZA_PACKED_VARCHAR_130
+    if (use_store_scan && store_src.tz && num_keys == 0u && !synthetic_count && !any_distinct && !any_var && !any_inline_agg && !any_vt_agg &&
+        (state.forced_variant.empty() || state.forced_variant == "agg.a0_tree_rle") && (!has_limit || (override_opts->limit_k > 0ULL && override_opts->offset_m == 0ULL))) {
+        TzdbRgTriStateResult mts;
+        if (all_preds.empty() || (ClassifyTzdbRgsTriStateStoreExprs(*store_src.tz, base_store_specs, base_store_bindings, all_preds, mts) && mts.all_surviving_match())) {
+            for (size_t i = 0u; i < all_preds.size(); ++i) if (all_preds[i]) CheckNonBinaryCollationOrThrow(*all_preds[i]);
+            std::vector<TzdbMetaAggReq> mreqs(eff_num_aggs);
+            for (size_t a = 0u; a < eff_num_aggs; ++a) { mreqs[a].agg_op = static_cast<int32_t>(items[a].agg_op); mreqs[a].return_type = items[a].return_type; mreqs[a].decimal_post_scale = items[a].decimal_post_scale; if (items[a].has_value_col && plain_agg_slots[a] < base_store_specs.size()) { mreqs[a].cidx = base_store_specs[plain_agg_slots[a]].cidx; mreqs[a].input_type = base_store_specs[plain_agg_slots[a]].logical_type; } }
+            shared_ptr<ColumnDataCollection> one_row;
+            if (BuildTzdbMetadataOneRowCollection(state.exec_ctx.client, *store_src.tz, all_preds.empty() ? nullptr : &mts.all_match_rgs, mreqs, node.output_types, one_row)) {
+                AddStorageRgPruned(static_cast<int64_t>(store_src.tz->rg_count())); SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind()));
+                state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate"); if (captured_work_out) captured_work_out->valid = false; out_table = MakeHostBackedTable(state, one_row, node.output_bindings); return true;
+            }
+        }
+    }
+#endif
     const bool breaker_base = ast_analysis::IsPipelineBreakerBaseNode(base_node);
     size_t pre_sip_idx = 0u; uint32_t pre_sip_col = 0u;
     const bool has_sip_cand = !has_limit && !breaker_base && num_keys > 0u &&
@@ -399,9 +418,11 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     ungrouped_store_e5 = (num_keys == 0u) && use_store_scan && !deferred_non_e3_store_filter && !any_distinct && !any_var && !any_v_plain_agg &&
                          eff_num_aggs <= 16u && store_src.total_rows >= 250000ULL && (state.forced_variant.empty() || state.forced_variant == "agg.a0_tree_rle");
 #endif
+    std::vector<TenzzaBitmaskDistinctHint> bm_hints;
+    const bool can_bm_dist = any_distinct && !has_limit && !filter_prog.active && !any_inline_key && !any_inline_agg && !any_vt_agg && !any_v_plain_agg && !any_checked_i128 && num_keys <= 2u && state.forced_variant.empty() && BuildTzdbVerifiedBitmaskDistinctHints(state.exec_ctx.client, node, bm_hints);
     const bool pref_e5 = (((!breaker_base && node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT) || ungrouped_store_e5) && !any_distinct && !any_var && !any_v_plain_agg);
-    if (!filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key && !any_vt_agg && !any_checked_i128 && !has_sip_cand && !pref_e5) return false;
-    if (any_distinct && !has_limit && !filter_prog.active && !any_inline_key && state.forced_variant.empty()) return false;
+    if (!can_bm_dist && !filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key && !any_vt_agg && !any_checked_i128 && !has_sip_cand && !pref_e5) return false;
+    if (any_distinct && !can_bm_dist && !has_limit && !filter_prog.active && !any_inline_key && state.forced_variant.empty()) return false;
 
     const bool can_f1 = (num_keys == 0u) && !any_distinct && !any_v_plain_agg && (filter_prog.active || any_inline_agg || any_vt_agg || any_checked_i128 || pref_e5);
     const bool can_f2_shape = (num_keys >= 1u && num_keys <= 8u) && all_keys_f2_fixed64 && (num_keys <= 2u || total_f2_key_bits <= 128u) &&
@@ -437,7 +458,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                              (!override_opts || (override_opts->sec_tiebreak_flags & 0x01u) == 0u) &&
                              ((use_store_scan && pre_rows <= 2097152ULL) || (pre_ndv > 0ULL && pre_ndv <= 524288ULL)) &&
                              (filter_prog.active || any_inline_key || any_inline_agg || any_checked_i128 || pref_e5);
-    if (!can_f1 && !can_f2_direct && !can_a7_bm && !can_vt_dir && !can_f2_topk) return false;
+    if (!can_f1 && !can_f2_direct && !can_a7_bm && !can_vt_dir && !can_f2_topk && !can_bm_dist) return false;
 
     auto emit_empty = [&]() -> bool {
         RecordEmptyGroupedAggVariant(state, override_opts);
@@ -477,17 +498,19 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     DeviceTable base_table;
     if (use_store_scan && !deferred_non_e3_store_filter) {
 #ifdef TENZZA_PACKED_VARCHAR_130
-        RowGroupPruneResult zm_pr; bool have_zm = false, zm_empty_ungrouped = false;
-        if (store_src.tz && !all_preds.empty() && PruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs, base_store_bindings, all_preds, zm_pr)) {
-            have_zm = true;
-            if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
-            if (zm_pr.surviving.empty()) {
-                SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind()));
-                if (num_keys > 0u) return emit_empty();
-                zm_empty_ungrouped = true; base_table.device_id = state.device_id; base_table.columns.resize(base_store_specs.size());
-                for (size_t i = 0u; i < base_store_specs.size(); ++i) { base_table.columns[i].logical_type = base_store_specs[i].logical_type; base_table.columns[i].dtype = base_store_specs[i].dtype; base_table.columns[i].device_id = state.device_id; }
+        RowGroupPruneResult zm_pr; bool have_zm = false, zm_empty_ungrouped = false, ts_all_match_skip = false; TzdbRgTriStateResult ts_e3;
+        if (store_src.tz && !all_preds.empty()) {
+            if (ClassifyTzdbRgsTriStateStoreExprs(*store_src.tz, base_store_specs, base_store_bindings, all_preds, ts_e3) && ts_e3.all_surviving_match()) {
+                for (size_t i = 0u; i < all_preds.size(); ++i) if (all_preds[i]) CheckNonBinaryCollationOrThrow(*all_preds[i]);
+                if (ts_e3.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(ts_e3.pruned_rgs));
+                if (ts_e3.all_pruned()) { SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind())); if (num_keys > 0u) return emit_empty(); zm_empty_ungrouped = true; base_table.device_id = state.device_id; base_table.columns.resize(base_store_specs.size()); for (size_t i = 0u; i < base_store_specs.size(); ++i) { base_table.columns[i].logical_type = base_store_specs[i].logical_type; base_table.columns[i].dtype = base_store_specs[i].dtype; base_table.columns[i].device_id = state.device_id; } }
+                else { filter_prog.active = false; ts_all_match_skip = (ts_e3.pruned_rgs > 0u); }
+            } else if (PruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs, base_store_bindings, all_preds, zm_pr)) {
+                have_zm = true;
+                if (zm_pr.surviving.empty()) { for (size_t i = 0u; i < all_preds.size(); ++i) if (all_preds[i] && ops_detail::PredMayThrowAtRuntime(*all_preds[i])) return false; if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs)); SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind())); if (num_keys > 0u) return emit_empty(); zm_empty_ungrouped = true; base_table.device_id = state.device_id; base_table.columns.resize(base_store_specs.size()); for (size_t i = 0u; i < base_store_specs.size(); ++i) { base_table.columns[i].logical_type = base_store_specs[i].logical_type; base_table.columns[i].dtype = base_store_specs[i].dtype; base_table.columns[i].device_id = state.device_id; } }
+                else if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
+                if (!zm_empty_ungrouped && zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 10ULL < store_src.total_rows) return false;
             }
-            if (!zm_empty_ungrouped && zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 10ULL < store_src.total_rows) return false;
         }
         if (!zm_empty_ungrouped) {
         std::vector<uint8_t> active_slot(base_store_specs.size(), 0u);
@@ -516,7 +539,8 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             auto rit = rrefs.find(base_store_specs[i].cidx); if (rit == rrefs.end()) return false;
             DeviceColumn col = ShareColumn(rit->second); col.logical_type = base_store_specs[i].logical_type; base_table.columns[i] = std::move(col);
         }
-        if (have_zm && zm_pr.pruned_rgs > 0u && store_src.total_rows > 0ULL && zm_pr.surviving_rows * 4ULL < store_src.total_rows * 3ULL)
+        if (ts_all_match_skip) { uint64_t tsurv = 0ULL; if (!BuildTzdbMergedTriStateBitmaskOnGpu(*store_src.tz, ts_e3, nullptr, 0ULL, state.device_id, base_table.filter_bitmask, tsurv)) return false; base_table.has_filter_bitmask = true; base_table.has_filter_surviving_count = true; base_table.filter_surviving_count = tsurv; }
+        else if (have_zm && zm_pr.pruned_rgs > 0u && store_src.total_rows > 0ULL && zm_pr.surviving_rows * 4ULL < store_src.total_rows * 3ULL)
             BuildZoneMapBitmaskOnTable(store_src, zm_pr, state.device_id, base_table);
         }
 #endif
@@ -674,7 +698,8 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     const bool has_filt = filter_prog.active || base_table.has_filter_bitmask;
     bool sip_applied = false, agg_unsup = false, ran_ok = false;
     try {
-        ran_ok = RunFusedE5AggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes, out_agg_vcaps, variant_hint, &dopts,
+        if (can_bm_dist && !zero_ungrouped) ran_ok = ExecuteVerifiedBitmaskDistinctAgg(state, work_table, key_specs, agg_specs, fk_types, out_agg_types, out_agg_dtypes, bm_hints, eff_opts.estimated_ndv, okc, oac, rdesc);
+        else ran_ok = RunFusedE5AggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes, out_agg_vcaps, variant_hint, &dopts,
                                         has_fprog ? &fi : nullptr, has_fprog ? &fk_types : nullptr, has_fprog ? &fk_dtypes : nullptr, e5_opts, okc, oac, rdesc, &sip_applied, &agg_unsup);
     } catch (const OutOfRangeException &) {
         DiagnoseFusedConversions(state, base_table, filter_prog, key_progs, agg_progs);
