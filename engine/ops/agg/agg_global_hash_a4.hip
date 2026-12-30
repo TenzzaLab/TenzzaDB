@@ -180,12 +180,25 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         inline_pair32 = false;
     }
     const uint32_t inline64_extra = single_nullable_fixed64 ? 2u : 1u;
-    bool use_inline128 = !use_inline64 && CanUseInlineFixed2Key128(ctx.keys);
     bool fused_ma_has_vmm = false;
-    bool use_fused_multi_agg =
-        !use_fused_cstar && (use_inline64 || use_inline128) &&
-        CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm) &&
-        !(use_inline128 && fused_ma_has_vmm);
+    const bool can_fused_ma =
+        !use_fused_cstar && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm);
+    bool use_inline128 = !use_inline64 && CanUseInlineFixed2Key128(ctx.keys);
+    bool all_bin_keys = true;
+    if (plan != nullptr && plan->keys != nullptr) {
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (plan->keys[k].collation_is_non_binary != 0u) all_bin_keys = false;
+        }
+    }
+    const ShortStrCompositePlan short_str_plan =
+        (!use_inline64 && !use_inline128) ? BuildShortStrCompositePlan(ctx.keys, all_bin_keys)
+                                          : ShortStrCompositePlan{};
+    bool use_short_str128 =
+        !use_inline64 && !use_inline128 && CanSpeculativelyUseShortStr128(ctx.keys, short_str_plan);
+    if (use_short_str128) {
+        use_inline128 = true;
+    }
+    bool use_fused_multi_agg = can_fused_ma && (!fused_ma_has_vmm || use_inline64);
 
     DeviceBuf d_row_slots;
     DeviceBuf d_entries;
@@ -225,6 +238,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
     }
     uint32_t out_groups = 0u;
+    bool ht_grew = false;
     const volatile uint32_t *d_cancel_flag = tenzza::runtime::GetActiveThreadCancelFlag();
     for (uint32_t attempt = 0u;; ++attempt) {
         if (tenzza::runtime::IsActiveThreadCancelled()) {
@@ -272,9 +286,11 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
             if (ht_cap >= 0xFFFFFFFFULL ||
                 !CheckedMul(static_cast<size_t>(ht_cap), per_slot, need_128)) {
                 use_inline128 = false;
+                use_short_str128 = false;
             } else {
                 if (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_128 + 65536u)) {
                     use_inline128 = false;
+                    use_short_str128 = false;
                 }
                 const bool large_i128 =
                     (need_128 > std::max<uint64_t>(l2_bytes, 32ULL << 20));
@@ -287,6 +303,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                                    : (hard_cap / 4ULL);
                     if (static_cast<uint64_t>(need_128) > cap_128) {
                         use_inline128 = false;
+                        use_short_str128 = false;
                     }
                 }
             }
@@ -298,6 +315,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                     d_k0.Reset();
                     d_k1.Reset();
                     use_inline128 = false;
+                    use_short_str128 = false;
                 }
             }
         }
@@ -312,7 +330,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
         if (use_fused_multi_agg) {
             constexpr uint64_t kFusedMultiAggDynMaxCap = 1ULL << 26u; // up to 64M slots when VRAM permits
-            bool ma_ok = (use_inline64 || (use_inline128 && !fused_ma_has_vmm)) &&
+            bool ma_ok = (!fused_ma_has_vmm || use_inline64) &&
                          (ht_cap <= kFusedMultiAggDynMaxCap);
             const uint64_t slot_soa_slots = use_inline64 ? (ht_cap + inline64_extra) : ht_cap;
             const size_t slot_soa_bytes =
@@ -404,14 +422,14 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                     static_cast<size_t>(init_all_rep ? (ht_cap + inline64_extra) : inline64_extra) *
                         sizeof(uint32_t),
                     stream)) ||
-                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             if (use_fused_multi_agg) {
                 uint32_t *d_rs_ptr = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
                 const bool has_vx = HasAnyValTransform(ctx.aggs);
                 bool launched_preagg = false;
-                if (attempt == 0u && !fused_ma_has_vmm && !ctx.has_any_distinct && est_ndv > 0ULL &&
+                if (!ht_grew && !fused_ma_has_vmm && !ctx.has_any_distinct && est_ndv > 0ULL &&
                     est_ndv <= kPreAggMaxNdv) {
                     launched_preagg = TryLaunchA4SmemPreAggInline64(
                         stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, inline_pair32,
@@ -468,7 +486,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 }
             } else if (use_fused_cstar) {
                 bool launched_preagg = false;
-                if (attempt == 0u && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
+                if (!ht_grew && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
                     AggSoaSet cstar_soa{};
                     cstar_soa.ptrs[0].u64_a = d_slot_cnt.As<uint64_t>();
                     launched_preagg = TryLaunchA4SmemPreAggInline64(
@@ -516,69 +534,99 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         } else if (use_inline128) {
             if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             if (use_fused_multi_agg) {
                 const bool has_vx = HasAnyValTransform(ctx.aggs);
                 bool launched_preagg = false;
-                if (attempt == 0u && !ctx.has_any_distinct && est_ndv > 0ULL &&
+                if (!ht_grew && !ctx.has_any_distinct && est_ndv > 0ULL &&
                     est_ndv <= kPreAggMaxNdv) {
                     launched_preagg = TryLaunchA4SmemPreAggInline128(
                         stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, has_vx,
                         d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
-                        slot_soa, ht_cap, max_probe, &flags[0], d_cancel_flag);
+                        slot_soa, ht_cap, max_probe, &flags[0], d_cancel_flag,
+                        use_short_str128 ? &short_str_plan : nullptr,
+                        use_short_str128 ? &flags[2] : nullptr);
                 }
                 if (!launched_preagg) {
-                    uint32_t wps128 = 0u;
-                    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
-                        wps128 += AggCombWordsPerSlot(ctx.aggs.aggs[a], true);
-                    }
-                    const uint32_t a4_128_max_dyn_words = A4DynPoolWordCap(prof, 12288u, 4096u);
-                    auto go128 = [&](auto vx_tag, auto cs_tag) {
-                        constexpr bool kVx = decltype(vx_tag)::value;
-                        constexpr uint32_t kCS = decltype(cs_tag)::value;
-                        const uint32_t pw = (wps128 > 0u && wps128 * kCS <= a4_128_max_dyn_words)
-                                                ? (wps128 * kCS)
-                                                : 0u;
-                        const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
-                        A4InsertInline128MultiAggKernel<kVx, kCS>
-                            <<<igrid, kBlockThreads, dsm, stream>>>(
-                                ctx.keys, ctx.aggs, d_act_rows, n, d_entries.As<uint64_t>(),
-                                d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL,
-                                max_probe, pw, ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr,
-                                &flags[0], d_cancel_flag);
-                    };
-                    auto disp128 = [&](auto vx_tag) {
-                        if (wps128 > 0u && wps128 * 256u <= a4_128_max_dyn_words) {
-                            go128(vx_tag, std::integral_constant<uint32_t, 256u>{});
-                        } else if (wps128 > 0u && wps128 * 128u <= a4_128_max_dyn_words) {
-                            go128(vx_tag, std::integral_constant<uint32_t, 128u>{});
-                        } else {
-                            go128(vx_tag, std::integral_constant<uint32_t, 64u>{});
+                    if (use_short_str128) {
+                        if (!LaunchA4InsertShortStr128(
+                                stream, igrid, ctx.keys, short_str_plan, ctx.aggs,
+                                ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
+                                d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), nullptr, &slot_soa,
+                                ht_cap - 1ULL, max_probe,
+                                ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr,
+                                &flags[0], &flags[2], false, true, d_cancel_flag)) {
+                            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                         }
-                    };
-                    if (has_vx) disp128(std::true_type{});
-                    else disp128(std::false_type{});
+                    } else {
+                        uint32_t wps128 = 0u;
+                        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                            wps128 += AggCombWordsPerSlot(ctx.aggs.aggs[a], true);
+                        }
+                        const uint32_t a4_128_max_dyn_words = A4DynPoolWordCap(prof, 12288u, 4096u);
+                        auto go128 = [&](auto vx_tag, auto cs_tag) {
+                            constexpr bool kVx = decltype(vx_tag)::value;
+                            constexpr uint32_t kCS = decltype(cs_tag)::value;
+                            const uint32_t pw = (wps128 > 0u && wps128 * kCS <= a4_128_max_dyn_words)
+                                                    ? (wps128 * kCS)
+                                                    : 0u;
+                            const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
+                            A4InsertInline128MultiAggKernel<kVx, kCS, false>
+                                <<<igrid, kBlockThreads, dsm, stream>>>(
+                                    ctx.keys, ctx.aggs, d_act_rows, n, d_entries.As<uint64_t>(),
+                                    d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL,
+                                    max_probe, pw, ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr,
+                                    &flags[0], d_cancel_flag);
+                        };
+                        auto disp128 = [&](auto vx_tag) {
+                            if (wps128 > 0u && wps128 * 256u <= a4_128_max_dyn_words) {
+                                go128(vx_tag, std::integral_constant<uint32_t, 256u>{});
+                            } else if (wps128 > 0u && wps128 * 128u <= a4_128_max_dyn_words) {
+                                go128(vx_tag, std::integral_constant<uint32_t, 128u>{});
+                            } else {
+                                go128(vx_tag, std::integral_constant<uint32_t, 64u>{});
+                            }
+                        };
+                        if (has_vx) disp128(std::true_type{});
+                        else disp128(std::false_type{});
+                    }
                 }
             } else if (use_fused_cstar) {
                 bool launched_preagg = false;
-                if (attempt == 0u && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
+                if (!ht_grew && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
                     AggSoaSet cstar_soa{};
                     cstar_soa.ptrs[0].u64_a = d_slot_cnt.As<uint64_t>();
                     launched_preagg = TryLaunchA4SmemPreAggInline128(
                         stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, false,
                         d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
-                        cstar_soa, ht_cap, max_probe, &flags[0], d_cancel_flag);
+                        cstar_soa, ht_cap, max_probe, &flags[0], d_cancel_flag,
+                        use_short_str128 ? &short_str_plan : nullptr,
+                        use_short_str128 ? &flags[2] : nullptr);
                 }
                 if (!launched_preagg) {
-                    A4InsertInline128Kernel<true><<<igrid, kBlockThreads, 0, stream>>>(
-                        ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
-                        d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), d_slot_cnt.As<uint64_t>(),
-                        ht_cap - 1ULL, max_probe, nullptr, &flags[0], d_cancel_flag);
+                    if (use_short_str128) {
+                        A4InsertInline128Kernel<true, true><<<igrid, kBlockThreads, 0, stream>>>(
+                            ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
+                            d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), d_slot_cnt.As<uint64_t>(),
+                            ht_cap - 1ULL, max_probe, nullptr, &flags[0], d_cancel_flag,
+                            short_str_plan, &flags[2]);
+                    } else {
+                        A4InsertInline128Kernel<true, false><<<igrid, kBlockThreads, 0, stream>>>(
+                            ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
+                            d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), d_slot_cnt.As<uint64_t>(),
+                            ht_cap - 1ULL, max_probe, nullptr, &flags[0], d_cancel_flag);
+                    }
                 }
+            } else if (use_short_str128) {
+                A4InsertInline128Kernel<false, true><<<igrid, kBlockThreads, 0, stream>>>(
+                    ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
+                    d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), nullptr, ht_cap - 1ULL, max_probe,
+                    d_row_slots.As<uint32_t>(), &flags[0], d_cancel_flag, short_str_plan,
+                    &flags[2]);
             } else {
-                A4InsertInline128Kernel<false><<<igrid, kBlockThreads, 0, stream>>>(
+                A4InsertInline128Kernel<false, false><<<igrid, kBlockThreads, 0, stream>>>(
                     ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
                     d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), nullptr, ht_cap - 1ULL, max_probe,
                     d_row_slots.As<uint32_t>(), &flags[0], d_cancel_flag);
@@ -589,14 +637,44 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         } else {
             if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            if (use_fused_cstar) {
-                A4InsertRowsKernel<true><<<igrid, kBlockThreads, 0, stream>>>(
-                    ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
-                    d_slot_cnt.As<uint64_t>(), ht_cap - 1ULL, max_probe, nullptr, &flags[0],
-                    d_cancel_flag);
+            if (use_fused_multi_agg) {
+                uint32_t *d_rs_ptr = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
+                const bool has_vx = HasAnyValTransform(ctx.aggs);
+                bool launched_preagg = false;
+                if (!ht_grew && !fused_ma_has_vmm && !ctx.has_any_distinct && est_ndv > 0ULL &&
+                    est_ndv <= kPreAggMaxNdv) {
+                    launched_preagg = TryLaunchA4SmemPreAggGeneric(
+                        stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, has_vx,
+                        d_entries.As<uint64_t>(), slot_soa, ht_cap, max_probe, &flags[0],
+                        d_cancel_flag);
+                }
+                if (!launched_preagg) {
+                    if (!LaunchA4InsertRowsMultiAgg(
+                            stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n,
+                            d_entries.As<uint64_t>(), slot_soa, ht_cap - 1ULL, max_probe, d_rs_ptr,
+                            &flags[0], fused_ma_has_vmm, d_cancel_flag)) {
+                        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    }
+                }
+            } else if (use_fused_cstar) {
+                bool launched_preagg = false;
+                if (!ht_grew && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
+                    AggSoaSet cstar_soa{};
+                    cstar_soa.ptrs[0].u64_a = d_slot_cnt.As<uint64_t>();
+                    launched_preagg = TryLaunchA4SmemPreAggGeneric(
+                        stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, false,
+                        d_entries.As<uint64_t>(), cstar_soa, ht_cap, max_probe, &flags[0],
+                        d_cancel_flag);
+                }
+                if (!launched_preagg) {
+                    A4InsertRowsKernel<true><<<igrid, kBlockThreads, 0, stream>>>(
+                        ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
+                        d_slot_cnt.As<uint64_t>(), ht_cap - 1ULL, max_probe, nullptr, &flags[0],
+                        d_cancel_flag);
+                }
             } else {
                 A4InsertRowsKernel<false><<<igrid, kBlockThreads, 0, stream>>>(
                     ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
@@ -607,9 +685,9 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                                          kBlockThreads, 0, stream>>>(
                 d_entries.As<uint64_t>(), ht_cap, &flags[1]);
         }
-        uint32_t h_f[2] = {0u, 0u};
+        uint32_t h_f[3] = {0u, 0u, 0u};
         if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(sc.h_meta(), flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+            HipFail(hipMemcpyAsync(sc.h_meta(), flags, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost,
                                    stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
@@ -619,7 +697,32 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
         std::memcpy(h_f, sc.h_meta(), sizeof(h_f));
         ctx.pending_default_stream_work = false;
+        if (use_short_str128 && h_f[2] != 0u) {
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_slot_cnt.Reset();
+            d_slot_soa_buf.Reset();
+            use_short_str128 = false;
+            use_inline128 = false;
+            use_fused_multi_agg =
+                !use_fused_cstar && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm) &&
+                !fused_ma_has_vmm;
+            const bool need_rs = (!use_fused_cstar && !use_fused_multi_agg) ||
+                                 (use_fused_multi_agg && ctx.has_any_distinct);
+            if (need_rs && !d_row_slots.ptr) {
+                size_t rs_bytes = 0u;
+                if (!CheckedMul(static_cast<size_t>(n), sizeof(uint32_t), rs_bytes) ||
+                    (static_cast<uint64_t>(rs_bytes) > kTinyA4WorkingSetBytes &&
+                     static_cast<uint64_t>(rs_bytes) > query_live_hard_cap()) ||
+                    !d_row_slots.Alloc(rs_bytes, &tracker)) {
+                    return can_spill_to_a5 ? spill_to_a5() : TENZZA_AGG_ERR_DEVICE_ALLOC;
+                }
+            }
+            continue;
+        }
         if (h_f[0] != 0u) {
+            ht_grew = true;
             d_entries.Reset();
             d_k0.Reset();
             d_k1.Reset();
@@ -671,7 +774,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
     DeviceBuf d_compact_k1;
     InlineKeyMaterializeView inline_key_view{};
     bool decode_inline_keys = false;
-    if (result->out_key_cols != nullptr && (use_inline64 || use_inline128)) {
+    if (result->out_key_cols != nullptr && (use_inline64 || (use_inline128 && !use_short_str128))) {
         bool any_fixed_key = false;
         for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
             if (ctx.keys.cols[k].dtype != TENZZA_DTYPE_VARCHAR) any_fixed_key = true;
@@ -716,10 +819,22 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                     ? LaunchInline64VarPass2(stream, ctx.keys, ctx.aggs, ctx.aggs.global_filter,
                                              d_act_rows, n, d_inline_keys.As<uint64_t>(), ht_cap,
                                              slot_soa)
-                    : LaunchInline128VarPass2(stream, ctx.keys, ctx.aggs, ctx.aggs.global_filter,
-                                              d_act_rows, n, d_entries.As<uint64_t>(),
-                                              d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), ht_cap,
-                                              slot_soa);
+                    : (use_short_str128
+                           ? LaunchShortStr128VarPass2(stream, ctx.keys, short_str_plan, ctx.aggs,
+                                                       ctx.aggs.global_filter, d_act_rows, n,
+                                                       d_entries.As<uint64_t>(),
+                                                       d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                                                       ht_cap, slot_soa)
+                           : (use_inline128
+                                  ? LaunchInline128VarPass2(stream, ctx.keys, ctx.aggs,
+                                                            ctx.aggs.global_filter, d_act_rows, n,
+                                                            d_entries.As<uint64_t>(),
+                                                            d_k0.As<uint64_t>(),
+                                                            d_k1.As<uint64_t>(), ht_cap, slot_soa)
+                                  : LaunchGenericVarPass2(stream, ctx.keys, ctx.aggs,
+                                                          ctx.aggs.global_filter, d_act_rows, n,
+                                                          d_entries.As<uint64_t>(), ht_cap,
+                                                          slot_soa)));
             if (vrc != TENZZA_AGG_OK) return vrc;
         }
         if (ctx.has_any_distinct) {
@@ -747,8 +862,9 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                                            kBlockThreads, 0, stream>>>(
                 ctx.aggs, d_entries.As<uint64_t>(), slot_soa, ht_cap, d_sg_ptr,
                 d_rep_rows.As<uint32_t>(), soa, &flags[1],
-                use_inline128 ? d_k0.As<uint64_t>() : nullptr,
-                use_inline128 ? d_k1.As<uint64_t>() : nullptr, d_ck0_ptr, d_ck1_ptr);
+                (use_inline128 && !use_short_str128) ? d_k0.As<uint64_t>() : nullptr,
+                (use_inline128 && !use_short_str128) ? d_k1.As<uint64_t>() : nullptr, d_ck0_ptr,
+                d_ck1_ptr);
         }
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         if (eager_free) {
@@ -762,15 +878,16 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
             d_slot_soa_buf.Reset();
         }
         if (ctx.has_any_distinct) {
-            const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(n));
-            MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
-                d_row_slots.As<uint32_t>());
-            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            stream_guard.Arm(stream);
             const bool reclaim_before_distinct =
                 eager_free || (d_slot_soa_buf.bytes >= (128ULL << 20));
+            const uint32_t *d_fused_sg = nullptr;
             if (reclaim_before_distinct) {
+                const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(n));
+                MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+                    d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
+                    d_row_slots.As<uint32_t>());
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                stream_guard.Arm(stream);
                 if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 stream_guard.Disarm();
                 d_inline_keys.Reset();
@@ -780,6 +897,8 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 d_k1.Reset();
                 d_slot_soa_buf.Reset();
                 d_slot_gid.Reset();
+            } else {
+                d_fused_sg = d_slot_gid.As<uint32_t>();
             }
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                 if (tenzza::runtime::IsActiveThreadCancelled()) {
@@ -788,7 +907,8 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
                 const int32_t drc = ComputeCountDistinctForGroups(
                     stream, sc.h_meta(), ctx.aggs.aggs[a], ctx.aggs.global_filter, d_act_rows,
-                    d_row_slots.As<uint32_t>(), n, out_groups, soa.ptrs[a].u64_a, tracker);
+                    d_row_slots.As<uint32_t>(), n, out_groups, soa.ptrs[a].u64_a, tracker,
+                    d_fused_sg);
                 if (drc != TENZZA_AGG_OK) return drc;
             }
             if (eager_free) {
@@ -878,14 +998,17 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
 
         if (ctx.has_any_distinct) {
-            MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
-                d_row_slots.As<uint32_t>());
-            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            stream_guard.Arm(stream);
+            const uint32_t *d_fused_sg = nullptr;
             if (eager_free) {
+                MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+                    d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
+                    d_row_slots.As<uint32_t>());
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                stream_guard.Arm(stream);
                 if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 stream_guard.Disarm();
+            } else {
+                d_fused_sg = d_slot_gid.As<uint32_t>();
             }
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                 if (tenzza::runtime::IsActiveThreadCancelled()) {
@@ -894,7 +1017,8 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
                 const int32_t drc = ComputeCountDistinctForGroups(
                     stream, sc.h_meta(), ctx.aggs.aggs[a], ctx.aggs.global_filter, d_act_rows,
-                    d_row_slots.As<uint32_t>(), n, out_groups, soa.ptrs[a].u64_a, tracker);
+                    d_row_slots.As<uint32_t>(), n, out_groups, soa.ptrs[a].u64_a, tracker,
+                    d_fused_sg);
                 if (drc != TENZZA_AGG_OK) return drc;
             }
         }
@@ -1072,6 +1196,201 @@ bool LaunchA4InsertRows(hipStream_t stream, uint32_t grid, const GaggKeySet &key
             keys, global_filter_or_null, d_row_ids_or_null, num_rows, d_entries, nullptr, cap_mask,
             max_probe, d_row_slots_or_null, d_need_grow);
     }
+    return !HipFail(hipGetLastError());
+}
+
+bool LaunchA4InsertRowsMultiAgg(hipStream_t stream, uint32_t grid, const GaggKeySet &keys,
+                                const GaggAggSet &aggs, const uint32_t *d_row_ids_or_null,
+                                uint64_t num_rows, uint64_t *d_entries, const AggSoaSet &slot_soa,
+                                uint64_t cap_mask, uint64_t max_probe,
+                                uint32_t *d_row_slots_or_null, uint32_t *d_need_grow,
+                                bool fused_ma_has_vmm, const volatile uint32_t *d_cancel_flag) {
+    const bool has_vx = HasAnyValTransform(aggs);
+    const uint32_t comb_wps = LocalCombTotalWords(aggs, num_rows <= kLocalMultiNarrowMaxRows);
+    const auto &cur_prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+    const uint32_t max_dyn_words = A4DynPoolWordCap(cur_prof, 12288u, 4096u);
+    auto launch = [&](auto vx_tag, auto vmm_tag) {
+        constexpr bool kVx = decltype(vx_tag)::value;
+        constexpr bool kVmm = decltype(vmm_tag)::value;
+        auto go = [&](auto cs_tag) {
+            constexpr uint32_t kCS = decltype(cs_tag)::value;
+            const uint32_t pw =
+                (comb_wps > 0u && comb_wps * kCS <= max_dyn_words) ? (comb_wps * kCS) : 0u;
+            const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
+            A4InsertFusedMultiAggGenericKernel<kVx, kVmm, kCS>
+                <<<grid, kBlockThreads, dsm, stream>>>(
+                    keys, aggs, d_row_ids_or_null, num_rows, d_entries, slot_soa, cap_mask,
+                    max_probe, pw, d_row_slots_or_null, d_need_grow, d_cancel_flag);
+        };
+        if (!kVmm && comb_wps > 0u && comb_wps * 256u <= max_dyn_words) {
+            go(std::integral_constant<uint32_t, 256u>{});
+        } else if (comb_wps > 0u && comb_wps * 128u <= max_dyn_words) {
+            go(std::integral_constant<uint32_t, 128u>{});
+        } else if (comb_wps > 0u && comb_wps * 64u <= max_dyn_words) {
+            go(std::integral_constant<uint32_t, 64u>{});
+        } else {
+            go(std::integral_constant<uint32_t, 32u>{});
+        }
+    };
+    if (fused_ma_has_vmm) {
+        if (has_vx) launch(std::true_type{}, std::true_type{});
+        else launch(std::false_type{}, std::true_type{});
+    } else {
+        if (has_vx) launch(std::true_type{}, std::false_type{});
+        else launch(std::false_type{}, std::false_type{});
+    }
+    return !HipFail(hipGetLastError());
+}
+
+bool LaunchA4InsertShortStr128(hipStream_t stream, uint32_t grid, const GaggKeySet &keys,
+                               const ShortStrCompositePlan &sp, const GaggAggSet &aggs,
+                               const uint64_t *global_filter_or_null,
+                               const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                               uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1,
+                               uint64_t *d_slot_cnt_or_null, const AggSoaSet *slot_soa_or_null,
+                               uint64_t cap_mask, uint64_t max_probe, uint32_t *d_row_slots_or_null,
+                               uint32_t *d_need_grow, uint32_t *d_str_overflow,
+                               bool use_fused_cstar, bool use_fused_multi_agg,
+                               const volatile uint32_t *d_cancel_flag) {
+    if (use_fused_cstar) {
+        A4InsertInline128Kernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
+            keys, global_filter_or_null, d_row_ids_or_null, num_rows, d_entries, d_k0, d_k1,
+            d_slot_cnt_or_null, cap_mask, max_probe, nullptr, d_need_grow, d_cancel_flag, sp,
+            d_str_overflow);
+    } else if (use_fused_multi_agg && slot_soa_or_null != nullptr) {
+        uint32_t wps128 = 0u;
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+            wps128 += AggCombWordsPerSlot(aggs.aggs[a], true);
+        }
+        const auto &cur_prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+        const uint32_t a4_128_max_dyn_words = A4DynPoolWordCap(cur_prof, 12288u, 4096u);
+        auto go128 = [&](auto vx_tag, auto cs_tag) {
+            constexpr bool kVx = decltype(vx_tag)::value;
+            constexpr uint32_t kCS = decltype(cs_tag)::value;
+            const uint32_t pw = (wps128 > 0u && wps128 * kCS <= a4_128_max_dyn_words)
+                                    ? (wps128 * kCS)
+                                    : 0u;
+            const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
+            A4InsertInline128MultiAggKernel<kVx, kCS, true>
+                <<<grid, kBlockThreads, dsm, stream>>>(
+                    keys, aggs, d_row_ids_or_null, num_rows, d_entries, d_k0, d_k1,
+                    *slot_soa_or_null, cap_mask, max_probe, pw, d_row_slots_or_null, d_need_grow,
+                    d_cancel_flag, sp, d_str_overflow);
+        };
+        auto disp128 = [&](auto vx_tag) {
+            if (wps128 > 0u && wps128 * 256u <= a4_128_max_dyn_words) {
+                go128(vx_tag, std::integral_constant<uint32_t, 256u>{});
+            } else if (wps128 > 0u && wps128 * 128u <= a4_128_max_dyn_words) {
+                go128(vx_tag, std::integral_constant<uint32_t, 128u>{});
+            } else {
+                go128(vx_tag, std::integral_constant<uint32_t, 64u>{});
+            }
+        };
+        if (HasAnyValTransform(aggs)) disp128(std::true_type{});
+        else disp128(std::false_type{});
+    } else {
+        A4InsertInline128Kernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
+            keys, global_filter_or_null, d_row_ids_or_null, num_rows, d_entries, d_k0, d_k1,
+            nullptr, cap_mask, max_probe, d_row_slots_or_null, d_need_grow, d_cancel_flag, sp,
+            d_str_overflow);
+    }
+    return !HipFail(hipGetLastError());
+}
+
+int32_t LaunchGenericVarPass2(hipStream_t stream, const GaggKeySet &keys, const GaggAggSet &aggs,
+                              const uint64_t *global_filter_or_null,
+                              const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                              const uint64_t *d_entries, uint64_t ht_cap,
+                              const AggSoaSet &slot_soa) {
+    const uint32_t vgrid =
+        std::min<uint32_t>(kAggCombMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+    GenericVarPass2Kernel<<<vgrid, kBlockThreads, 0, stream>>>(
+        keys, aggs, global_filter_or_null, d_row_ids_or_null, num_rows, d_entries, ht_cap,
+        slot_soa);
+    return HipFail(hipGetLastError()) ? TENZZA_AGG_ERR_KERNEL_LAUNCH : TENZZA_AGG_OK;
+}
+
+int32_t LaunchShortStr128VarPass2(hipStream_t stream, const GaggKeySet &keys,
+                                  const ShortStrCompositePlan &sp, const GaggAggSet &aggs,
+                                  const uint64_t *global_filter_or_null,
+                                  const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                                  const uint64_t *d_entries, const uint64_t *d_k0,
+                                  const uint64_t *d_k1, uint64_t ht_cap,
+                                  const AggSoaSet &slot_soa) {
+    const uint32_t vgrid =
+        std::min<uint32_t>(kAggCombMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+    ShortStr128VarPass2Kernel<<<vgrid, kBlockThreads, 0, stream>>>(
+        keys, sp, aggs, global_filter_or_null, d_row_ids_or_null, num_rows, d_entries, d_k0, d_k1,
+        ht_cap, slot_soa);
+    return HipFail(hipGetLastError()) ? TENZZA_AGG_ERR_KERNEL_LAUNCH : TENZZA_AGG_OK;
+}
+
+bool LaunchA5BatchInsertMultiAgg(hipStream_t stream, dim3 grid, int key_mode,
+                                 const GaggKeySet &keys, const InlineKeyPackPlan &kp,
+                                 const ShortStrCompositePlan &sp, const GaggAggSet &aggs,
+                                 const uint32_t *d_batch_rows, const A5BatchPartDesc *d_parts,
+                                 uint64_t *d_main, uint32_t *d_inline_rep, uint64_t *d_k0,
+                                 uint64_t *d_k1, const AggSoaSet &slot_soa,
+                                 uint32_t *d_row_slots_or_null, uint32_t *d_part_ovf,
+                                 uint32_t *d_str_ovf_or_null, bool has_vmm, uint64_t batch_rows,
+                                 const volatile uint32_t *d_cancel_flag) {
+    const bool has_vx = HasAnyValTransform(aggs);
+    const uint32_t comb_wps = LocalCombTotalWords(aggs, batch_rows <= kLocalMultiNarrowMaxRows);
+    const auto &cur_prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+    const uint32_t max_dyn_words = A4DynPoolWordCap(cur_prof, 12288u, 3072u);
+    auto dispatch_mode = [&](auto km_tag) {
+        constexpr int kM = decltype(km_tag)::value;
+        auto go = [&](auto vx_tag, auto vmm_tag, auto cs_tag) {
+            constexpr bool kVx = decltype(vx_tag)::value;
+            constexpr bool kVmm = decltype(vmm_tag)::value;
+            constexpr uint32_t kCS = decltype(cs_tag)::value;
+            const uint32_t pw =
+                (comb_wps > 0u && comb_wps * kCS <= max_dyn_words) ? (comb_wps * kCS) : 0u;
+            const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
+            A5BatchInsertMultiAggKernel<kM, kVx, kVmm, kCS>
+                <<<grid, kBlockThreads, dsm, stream>>>(
+                    keys, kp, sp, aggs, d_batch_rows, d_parts, d_main, d_inline_rep, d_k0, d_k1,
+                    slot_soa, pw, d_row_slots_or_null, d_part_ovf, d_str_ovf_or_null, batch_rows,
+                    d_cancel_flag);
+        };
+        auto disp_cs = [&](auto vx_tag, auto vmm_tag) {
+            if (comb_wps > 0u && comb_wps * 128u <= max_dyn_words) {
+                go(vx_tag, vmm_tag, std::integral_constant<uint32_t, 128u>{});
+            } else if (comb_wps > 0u && comb_wps * 64u <= max_dyn_words) {
+                go(vx_tag, vmm_tag, std::integral_constant<uint32_t, 64u>{});
+            } else {
+                go(vx_tag, vmm_tag, std::integral_constant<uint32_t, 32u>{});
+            }
+        };
+        if (has_vmm) {
+            if (has_vx) disp_cs(std::true_type{}, std::true_type{});
+            else disp_cs(std::false_type{}, std::true_type{});
+        } else {
+            if (has_vx) disp_cs(std::true_type{}, std::false_type{});
+            else disp_cs(std::false_type{}, std::false_type{});
+        }
+    };
+    if (key_mode == 1) dispatch_mode(std::integral_constant<int, 1>{});
+    else if (key_mode == 2) dispatch_mode(std::integral_constant<int, 2>{});
+    else if (key_mode == 3) dispatch_mode(std::integral_constant<int, 3>{});
+    else dispatch_mode(std::integral_constant<int, 0>{});
+    return !HipFail(hipGetLastError());
+}
+
+bool LaunchA5BatchCompactMultiAgg(hipStream_t stream, dim3 grid, int key_mode,
+                                  const GaggAggSet &aggs, const A5BatchPartDesc *d_parts,
+                                  const uint64_t *d_main, const uint32_t *d_inline_rep,
+                                  const AggSoaSet &slot_soa, const uint32_t *d_part_ovf,
+                                  uint32_t *d_slot_gid_or_null, uint32_t *d_rep_rows,
+                                  const AggSoaSet &dst_soa, uint32_t *d_cursor) {
+    auto go = [&](auto km_tag) {
+        A5BatchCompactMultiAggKernel<decltype(km_tag)::value><<<grid, kBlockThreads, 0, stream>>>(
+            aggs, d_parts, d_main, d_inline_rep, slot_soa, d_part_ovf, d_slot_gid_or_null,
+            d_rep_rows, dst_soa, d_cursor);
+    };
+    if (key_mode == 1) go(std::integral_constant<int, 1>{});
+    else if (key_mode == 2 || key_mode == 3) go(std::integral_constant<int, 2>{});
+    else go(std::integral_constant<int, 0>{});
     return !HipFail(hipGetLastError());
 }
 

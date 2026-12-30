@@ -314,6 +314,77 @@ __host__ __device__ inline uint64_t HashInlineFixed2Key128(const GaggKeySet &key
     return (h == 0ULL) ? 1ULL : h;
 }
 
+// Generalized SSOT ShortStrKey128 (tenzza::common::keys::ShortStrKey128) composite pack plan:
+//   mode 1: 1 short binary-collation VARCHAR (<= 15B) packed directly into ShortStrKey128 (hi, lo)
+//   mode 2: 1 short binary-collation VARCHAR (<= 11B) + narrow fixed/dict keys (total <= 32b)
+//           packed into unused lo[39:8], preserving lo[7:0] = len (0..11) vs 0xFF (NULL) and
+//           exact NULL vs "" distinction.
+struct ShortStrCompositePlan {
+    uint8_t mode = 0u;          // 0 = unsupported, 1 = 1x str<=15B, 2 = 1x str<=11B + fixed<=32b
+    uint8_t str_key_idx = 0xFFu;
+    uint8_t max_str_bytes = 0u; // 15u or 11u
+    uint8_t num_keys = 0u;
+    uint8_t val_shift[TENZZA_AGG_MAX_KEYS]{};
+    uint8_t val_bits[TENZZA_AGG_MAX_KEYS]{};
+    uint8_t valid_bit[TENZZA_AGG_MAX_KEYS]{}; // 0xFFu = no validity bit
+};
+
+__host__ __device__ inline ShortStrCompositePlan BuildShortStrCompositePlan(
+    const GaggKeySet &keys, bool binary_collation_verified = true) {
+    ShortStrCompositePlan sp{};
+    if (!binary_collation_verified || keys.num_keys == 0u || keys.num_keys > TENZZA_AGG_MAX_KEYS) {
+        return sp;
+    }
+    sp.num_keys = static_cast<uint8_t>(keys.num_keys);
+    for (uint32_t k = 0u; k < TENZZA_AGG_MAX_KEYS; ++k) sp.valid_bit[k] = 0xFFu;
+
+    uint32_t str_idx = 0xFFFFFFFFu;
+    uint32_t fixed_bits = 0u;
+    for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+        const GaggDeviceCol &c = keys.cols[k];
+        if (c.dtype == TENZZA_DTYPE_VARCHAR && c.is_flex_varchar != 2u) {
+            if (str_idx != 0xFFFFFFFFu) return ShortStrCompositePlan{};
+            if (c.is_flex_varchar == 1u && c.d_flex == nullptr) return ShortStrCompositePlan{};
+            if (c.is_flex_varchar == 0u && c.offsets == nullptr) return ShortStrCompositePlan{};
+            str_idx = k;
+        } else {
+            const uint32_t vb = InlineKeyColValBits(c);
+            if (vb == 0u) return ShortStrCompositePlan{};
+            const uint32_t nv = (c.is_flex_varchar == 0u && c.has_nulls != 0u) ? 1u : 0u;
+            if (fixed_bits + vb + nv > 32u) return ShortStrCompositePlan{};
+            sp.val_shift[k] = static_cast<uint8_t>(fixed_bits);
+            sp.val_bits[k] = static_cast<uint8_t>(vb);
+            fixed_bits += vb;
+            if (nv != 0u) {
+                sp.valid_bit[k] = static_cast<uint8_t>(fixed_bits);
+                ++fixed_bits;
+            }
+        }
+    }
+    if (str_idx == 0xFFFFFFFFu) return ShortStrCompositePlan{};
+    sp.str_key_idx = static_cast<uint8_t>(str_idx);
+    if (keys.num_keys == 1u) {
+        sp.mode = 1u;
+        sp.max_str_bytes = static_cast<uint8_t>(tenzza::common::keys::kShortStrMaxBytes);
+    } else {
+        sp.mode = 2u;
+        sp.max_str_bytes = 11u;
+    }
+    return sp;
+}
+
+inline bool CanSpeculativelyUseShortStr128(const GaggKeySet &keys,
+                                           const ShortStrCompositePlan &sp) {
+    if (sp.mode == 0u || sp.str_key_idx >= keys.num_keys) return false;
+    const GaggDeviceCol &sc = keys.cols[sp.str_key_idx];
+    // Pigeonhole skip for flat columns whose total byte_count > row_count * max_str_bytes.
+    if (sc.is_flex_varchar == 0u && sc.row_count > 0ULL &&
+        sc.byte_count > sc.row_count * static_cast<uint64_t>(sp.max_str_bytes)) {
+        return false;
+    }
+    return true;
+}
+
 __host__ __device__ inline uint8_t DecodeInlineKeyColValue(const GaggDeviceCol &col,
                                                            const InlineKeyPackPlan &plan,
                                                            uint32_t key_idx, uint64_t k0,
@@ -831,6 +902,99 @@ __device__ inline bool FastKeyTuplesEqualWithCursor(const GaggKeySet &keys, uint
             }
         }
     }
+    return true;
+}
+
+// Packs a binary-collation short VARCHAR (<= 15B alone, or <= 11B + <= 32b fixed/dict keys)
+// into SSOT tenzza::common::keys::ShortStrKey128 (k0=hi, k1=lo). Returns false iff the row's
+// decoded byte length exceeds sp.max_str_bytes (caller sets overflow flag and falls back).
+__device__ inline bool TryPackShortStrComposite128Dev(const GaggKeySet &keys,
+                                                      const ShortStrCompositePlan &sp,
+                                                      uint64_t row, VNativeSegSlot *seg_slot,
+                                                      uint64_t &k0_out, uint64_t &k1_out) {
+    const GaggDeviceCol &sc = keys.cols[sp.str_key_idx];
+    const uint32_t max_len = static_cast<uint32_t>(sp.max_str_bytes);
+    tenzza::common::keys::ShortStrKey128 sk{};
+
+    if (sc.is_flex_varchar == 0u) {
+        if (!ColRowValidFixed(sc, row)) {
+            sk = tenzza::common::keys::MakeShortStrNull();
+        } else {
+            const uint8_t *ptr = nullptr;
+            uint32_t len = 0u;
+            GetVarcharSpan(sc, row, ptr, len);
+            if (len > max_len) return false;
+            if (!tenzza::common::keys::PackShortStrKey128(ptr, len, true, sk)) return false;
+        }
+    } else {
+        const auto &fref = *sc.d_flex;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        tenzza::tl::VarcharNativeRowSpan vsp{};
+        if (seg_slot != nullptr && fref.flex.kind == 1 && fref.flex.d_row_ids == nullptr) {
+            if (seg_slot->seg_idx == 0xFFFFFFFFu || row < seg_slot->row_start ||
+                row >= seg_slot->row_end) {
+                if (!ReloadVNativeSegSlotDev(fref, row, *seg_slot)) {
+                    vsp.is_null = 1u;
+                } else {
+                    const uint32_t r_in_seg = static_cast<uint32_t>(row - seg_slot->row_start);
+                    vsp = tenzza::storage::internal::ReadVNativeSegRowDev(
+                        fref.flex.vn, seg_slot->seg_idx, r_in_seg, sym, slen);
+                }
+            } else {
+                const uint32_t r_in_seg = static_cast<uint32_t>(row - seg_slot->row_start);
+                vsp = tenzza::storage::internal::ReadVNativeSegRowDev(
+                    fref.flex.vn, seg_slot->seg_idx, r_in_seg, sym, slen);
+            }
+        } else {
+            vsp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
+        }
+        if (vsp.is_null != 0u) {
+            sk = tenzza::common::keys::MakeShortStrNull();
+        } else if (vsp.is_fsst == 0u) {
+            if (vsp.len > max_len) return false;
+            if (!tenzza::common::keys::PackShortStrKey128(vsp.ptr, vsp.len, true, sk)) return false;
+        } else {
+            uint8_t buf[16];
+            uint32_t filled = 0u;
+            for (uint32_t i = 0u; i < vsp.len;) {
+                const uint8_t c = vsp.ptr[i];
+                if (c == 0xFFu) {
+                    if (i + 1u >= vsp.len) break;
+                    if (filled >= max_len) return false;
+                    buf[filled++] = vsp.ptr[i + 1u];
+                    i += 2u;
+                } else {
+                    const uint32_t L = static_cast<uint32_t>(slen[c]);
+                    if (filled + L > max_len) return false;
+                    uint64_t w = sym[c];
+                    for (uint32_t b = 0u; b < L; ++b) {
+                        buf[filled++] = static_cast<uint8_t>(w & 0xFFULL);
+                        w >>= 8u;
+                    }
+                    i += 1u;
+                }
+            }
+            if (!tenzza::common::keys::PackShortStrKey128(buf, filled, true, sk)) return false;
+        }
+    }
+
+    if (sp.mode == 2u) {
+        uint32_t fixed32 = 0u;
+        for (uint32_t k = 0u; k < sp.num_keys; ++k) {
+            if (k == sp.str_key_idx) continue;
+            bool valid = true;
+            const uint64_t raw = EncodeInlineKeyFieldRaw(keys.cols[k], row, sp.val_bits[k], valid);
+            fixed32 |= static_cast<uint32_t>(raw) << sp.val_shift[k];
+            if (sp.valid_bit[k] != 0xFFu && valid) {
+                fixed32 |= (1u << sp.valid_bit[k]);
+            }
+        }
+        sk.lo = (sk.lo & 0xFFFFFF00000000FFULL) | (static_cast<uint64_t>(fixed32) << 8u);
+    }
+
+    k0_out = sk.hi;
+    k1_out = sk.lo;
     return true;
 }
 

@@ -489,7 +489,7 @@ int32_t ReduceOnePartitionDevice(
     std::vector<std::vector<uint8_t>> *h_agg_valid_or_null,
     const std::vector<uint32_t *> &d_varchar_best_ptrs,
     std::vector<std::vector<uint32_t>> *h_varchar_best_or_null, ScratchBudgetTracker &tracker,
-    uint64_t live_ceiling, uint64_t initial_ht_cap_override = 0ULL) {
+    uint64_t live_ceiling, uint64_t initial_ht_cap_override = 0ULL, bool all_bin_keys = true) {
     if (np == 0ULL) return TENZZA_AGG_OK;
 
     bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
@@ -517,6 +517,11 @@ int32_t ReduceOnePartitionDevice(
     bool inline_pair32 = false;
     bool use_inline64 = CanUseInlineFixed64Key(ctx.keys, inline_pair32);
     bool use_inline128 = !use_inline64 && CanUseInlineFixed2Key128(ctx.keys);
+    const ShortStrCompositePlan short_plan =
+        (!use_inline64 && !use_inline128) ? BuildShortStrCompositePlan(ctx.keys, all_bin_keys)
+                                          : ShortStrCompositePlan{};
+    bool use_short_str128 =
+        !use_inline64 && !use_inline128 && CanSpeculativelyUseShortStr128(ctx.keys, short_plan);
     DeviceBuf d_entries;
     DeviceBuf d_k0;
     DeviceBuf d_k1;
@@ -556,19 +561,21 @@ int32_t ReduceOnePartitionDevice(
                 }
             }
         }
-        if (!use_inline64 && use_inline128) {
+        if (!use_inline64 && (use_inline128 || use_short_str128)) {
             const size_t per_slot = 3u * sizeof(uint64_t) +
                                     (use_fused_cstar ? sizeof(uint64_t) : sizeof(uint32_t));
             if (ht_cap >= 0xFFFFFFFFULL) {
                 use_inline128 = false;
+                use_short_str128 = false;
             } else if (tracker.budget_bytes > 0ULL) {
                 size_t need_128 = 0u;
                 if (!CheckedMul(static_cast<size_t>(ht_cap), per_slot, need_128) ||
                     !tracker.CanReserve(need_128 + 65536u)) {
                     use_inline128 = false;
+                    use_short_str128 = false;
                 }
             }
-            if (use_inline128) {
+            if (use_inline128 || use_short_str128) {
                 if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
                     !d_k0.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
                     !d_k1.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
@@ -576,16 +583,17 @@ int32_t ReduceOnePartitionDevice(
                     d_k0.Reset();
                     d_k1.Reset();
                     use_inline128 = false;
+                    use_short_str128 = false;
                 }
             }
         }
-        if (!use_inline64 && !use_inline128) {
+        if (!use_inline64 && !use_inline128 && !use_short_str128) {
             if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
                 return TENZZA_AGG_ERR_DEVICE_ALLOC;
             }
         }
         if (use_fused_multi_agg) {
-            bool ma_ok = (use_inline64 || (use_inline128 && !fused_ma_has_vmm)) &&
+            bool ma_ok = (use_inline64 || !fused_ma_has_vmm) &&
                          (ht_cap <= kFusedMultiAggMaxCap);
             const uint64_t slot_soa_slots = use_inline64 ? (ht_cap + 1ULL) : ht_cap;
             const size_t slot_soa_bytes =
@@ -672,20 +680,31 @@ int32_t ReduceOnePartitionDevice(
                                                d_inline_rep.As<uint32_t>(), ht_cap, &flags[1])) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-        } else if (use_inline128) {
+        } else if (use_inline128 || use_short_str128) {
             if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
                 HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            if (!LaunchA4InsertInline128(
-                    stream, igrid, ctx.keys, part_aggs, nullptr, d_part_rows, np,
-                    d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
-                    use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
-                    use_fused_multi_agg ? &slot_soa : nullptr, ht_cap - 1ULL, max_probe,
-                    use_fused_multi_agg ? ma_row_slots
-                                        : (use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>()),
-                    &flags[0], use_fused_cstar, use_fused_multi_agg) ||
+            const bool ins_ok =
+                use_short_str128
+                    ? LaunchA4InsertShortStr128(
+                          stream, igrid, ctx.keys, short_plan, part_aggs, nullptr, d_part_rows, np,
+                          d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                          use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
+                          use_fused_multi_agg ? &slot_soa : nullptr, ht_cap - 1ULL, max_probe,
+                          use_fused_multi_agg ? ma_row_slots
+                                              : (use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>()),
+                          &flags[0], &flags[2], use_fused_cstar, use_fused_multi_agg)
+                    : LaunchA4InsertInline128(
+                          stream, igrid, ctx.keys, part_aggs, nullptr, d_part_rows, np,
+                          d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                          use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
+                          use_fused_multi_agg ? &slot_soa : nullptr, ht_cap - 1ULL, max_probe,
+                          use_fused_multi_agg ? ma_row_slots
+                                              : (use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>()),
+                          &flags[0], use_fused_cstar, use_fused_multi_agg);
+            if (!ins_ok ||
                 !LaunchA4CountOccupiedSlots(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
                                             d_entries.As<uint64_t>(), ht_cap, &flags[1])) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
@@ -696,25 +715,49 @@ int32_t ReduceOnePartitionDevice(
                 HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            if (!LaunchA4InsertRows(stream, igrid, ctx.keys, nullptr, d_part_rows, np,
-                                    d_entries.As<uint64_t>(),
-                                    use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
-                                    ht_cap - 1ULL, max_probe,
-                                    use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>(),
-                                    &flags[0], use_fused_cstar) ||
+            const bool ins_ok =
+                use_fused_multi_agg
+                    ? LaunchA4InsertRowsMultiAgg(stream, igrid, ctx.keys, part_aggs, d_part_rows,
+                                                 np, d_entries.As<uint64_t>(), slot_soa,
+                                                 ht_cap - 1ULL, max_probe, ma_row_slots, &flags[0],
+                                                 fused_ma_has_vmm)
+                    : LaunchA4InsertRows(stream, igrid, ctx.keys, nullptr, d_part_rows, np,
+                                         d_entries.As<uint64_t>(),
+                                         use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
+                                         ht_cap - 1ULL, max_probe,
+                                         use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>(),
+                                         &flags[0], use_fused_cstar);
+            if (!ins_ok ||
                 !LaunchA4CountOccupiedSlots(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
                                             d_entries.As<uint64_t>(), ht_cap, &flags[1])) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
         }
-        uint32_t h_f[2] = {0u, 0u};
+        uint32_t h_f[3] = {0u, 0u, 0u};
         if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_meta, flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+            HipFail(hipMemcpyAsync(h_meta, flags, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost,
                                    stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         std::memcpy(h_f, h_meta, sizeof(h_f));
+        if (use_short_str128 && h_f[2] != 0u) {
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_slot_cnt.Reset();
+            d_slot_soa_buf.Reset();
+            use_short_str128 = false;
+            use_fused_multi_agg =
+                !use_fused_cstar && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm) &&
+                !fused_ma_has_vmm;
+            if (!use_fused_cstar && (!use_fused_multi_agg || ctx.has_any_distinct) &&
+                !d_row_slots.ptr &&
+                !d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+                return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            }
+            continue;
+        }
         if (h_f[0] != 0u) {
             d_entries.Reset();
             d_k0.Reset();
@@ -787,9 +830,22 @@ int32_t ReduceOnePartitionDevice(
                 use_inline64
                     ? LaunchInline64VarPass2(stream, ctx.keys, part_aggs, nullptr, d_part_rows, np,
                                              d_inline_keys.As<uint64_t>(), ht_cap, slot_soa)
-                    : LaunchInline128VarPass2(stream, ctx.keys, part_aggs, nullptr, d_part_rows, np,
-                                              d_entries.As<uint64_t>(), d_k0.As<uint64_t>(),
-                                              d_k1.As<uint64_t>(), ht_cap, slot_soa);
+                    : (use_short_str128
+                           ? LaunchShortStr128VarPass2(stream, ctx.keys, short_plan, part_aggs,
+                                                       nullptr, d_part_rows, np,
+                                                       d_entries.As<uint64_t>(),
+                                                       d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                                                       ht_cap, slot_soa)
+                           : (use_inline128
+                                  ? LaunchInline128VarPass2(stream, ctx.keys, part_aggs, nullptr,
+                                                            d_part_rows, np,
+                                                            d_entries.As<uint64_t>(),
+                                                            d_k0.As<uint64_t>(),
+                                                            d_k1.As<uint64_t>(), ht_cap, slot_soa)
+                                  : LaunchGenericVarPass2(stream, ctx.keys, part_aggs, nullptr,
+                                                          d_part_rows, np,
+                                                          d_entries.As<uint64_t>(), ht_cap,
+                                                          slot_soa)));
             if (vrc != TENZZA_AGG_OK) return vrc;
         }
         if (ctx.has_any_distinct) {
@@ -823,21 +879,26 @@ int32_t ReduceOnePartitionDevice(
             d_slot_soa_buf.Reset();
         }
         if (ctx.has_any_distinct) {
-            const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
-            if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(),
-                                      d_slot_gid.As<uint32_t>(), np, d_row_slots.As<uint32_t>())) {
-                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            }
-            part_guard.Arm(stream);
+            const uint32_t *d_fused_sg = nullptr;
             if (eager_free) {
+                const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
+                if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(),
+                                          d_slot_gid.As<uint32_t>(), np,
+                                          d_row_slots.As<uint32_t>())) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                part_guard.Arm(stream);
                 if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 part_guard.Disarm();
+            } else {
+                d_fused_sg = d_slot_gid.As<uint32_t>();
             }
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                 if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
                 const int32_t drc = ComputeCountDistinctForGroups(
                     stream, h_meta, ctx.aggs.aggs[a], nullptr, d_part_rows,
-                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker);
+                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker,
+                    d_fused_sg);
                 if (drc != TENZZA_AGG_OK) return drc;
             }
             if (eager_free) {
@@ -901,21 +962,25 @@ int32_t ReduceOnePartitionDevice(
         }
 
         if (ctx.has_any_distinct) {
-            // Reuse d_row_slots in-place to hold compact partition-local group IDs!
-            if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(),
-                                      d_slot_gid.As<uint32_t>(), np, d_row_slots.As<uint32_t>())) {
-                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            }
-            part_guard.Arm(stream);
+            const uint32_t *d_fused_sg = nullptr;
             if (eager_free) {
+                if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(),
+                                          d_slot_gid.As<uint32_t>(), np,
+                                          d_row_slots.As<uint32_t>())) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                part_guard.Arm(stream);
                 if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 part_guard.Disarm();
+            } else {
+                d_fused_sg = d_slot_gid.As<uint32_t>();
             }
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                 if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
                 const int32_t drc = ComputeCountDistinctForGroups(
                     stream, h_meta, ctx.aggs.aggs[a], nullptr, d_part_rows,
-                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker);
+                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker,
+                    d_fused_sg);
                 if (drc != TENZZA_AGG_OK) return drc;
             }
             if (eager_free) {
@@ -1042,18 +1107,14 @@ int32_t ReduceOnePartitionDevice(
 
 constexpr uint32_t kA5MaxBatchParts = 64u;
 
-struct A5BatchPartDesc {
-    uint32_t row_begin, row_end;
-    uint64_t ht_off, ht_cap, slot_off, max_probe;
-};
-
 template <int kKeyMode, bool kFusedCount>
 __global__ void A5BatchInsertKernel(
-    GaggKeySet keys, InlineKeyPackPlan kp, const uint32_t *d_batch_rows,
+    GaggKeySet keys, InlineKeyPackPlan kp, ShortStrCompositePlan sp, const uint32_t *d_batch_rows,
     const A5BatchPartDesc *d_parts, uint64_t *d_main, uint32_t *d_inline_rep,
     uint64_t *d_k0, uint64_t *d_k1, uint64_t *d_slot_cnt, uint32_t *d_row_slots,
-    uint32_t *d_part_ovf, const volatile uint32_t *d_abort_flag = nullptr) {
-    (void)kp; (void)d_inline_rep; (void)d_k0; (void)d_k1; (void)d_slot_cnt; (void)d_row_slots;
+    uint32_t *d_part_ovf, uint32_t *d_str_ovf = nullptr,
+    const volatile uint32_t *d_abort_flag = nullptr) {
+    (void)kp; (void)sp; (void)d_inline_rep; (void)d_k0; (void)d_k1; (void)d_slot_cnt; (void)d_row_slots; (void)d_str_ovf;
     __shared__ uint32_t s_comb_slot[kFusedCount ? kFusedCountCombSlots : 1u];
     __shared__ uint64_t s_comb_cnt[kFusedCount ? kFusedCountCombSlots : 1u];
     __shared__ GaggKeySet s_keys;
@@ -1068,8 +1129,8 @@ __global__ void A5BatchInsertKernel(
 
     uint64_t *d_p_main = d_main + pd.ht_off;
     uint32_t *d_p_rep = (kKeyMode == 1) ? (d_inline_rep + pd.slot_off) : nullptr;
-    uint64_t *d_p_k0 = (kKeyMode == 2) ? (d_k0 + pd.ht_off) : nullptr;
-    uint64_t *d_p_k1 = (kKeyMode == 2) ? (d_k1 + pd.ht_off) : nullptr;
+    uint64_t *d_p_k0 = (kKeyMode == 2 || kKeyMode == 3) ? (d_k0 + pd.ht_off) : nullptr;
+    uint64_t *d_p_k1 = (kKeyMode == 2 || kKeyMode == 3) ? (d_k1 + pd.ht_off) : nullptr;
     uint64_t *d_p_cnt = kFusedCount ? (d_slot_cnt + pd.slot_off) : nullptr;
     uint32_t *d_p_ovf = &d_part_ovf[b];
     const uint64_t cap = pd.ht_cap, cap_mask = cap - 1ULL, max_probe = pd.max_probe;
@@ -1083,9 +1144,12 @@ __global__ void A5BatchInsertKernel(
     uint64_t prev_k0 = 0ULL, prev_k1 = 0ULL, prev_run = 0ULL;
     uint32_t prev_row = kEmptyRowId, prev_slot = kEmptyRowId, iter = 0u;
     VNativeSegCursor seg_cur{}; (void)seg_cur; (void)prev_k1; (void)prev_row;
+    std::conditional_t<kKeyMode == 3, VNativeSegSlot, uint8_t> str_seg_slot{}; (void)str_seg_slot;
 
     for (uint64_t li = rb + threadIdx.x; li < re; li += kBlockThreads, ++iter) {
-        if (((kKeyMode == 0 || (iter & 15u) == 0u) && *reinterpret_cast<const volatile uint32_t *>(d_p_ovf) != 0u) ||
+        if (((kKeyMode == 0 || (iter & 15u) == 0u) &&
+             (*reinterpret_cast<const volatile uint32_t *>(d_p_ovf) != 0u ||
+              (kKeyMode == 3 && *reinterpret_cast<const volatile uint32_t *>(d_str_ovf) != 0u))) ||
             (iter > 0u && (iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))) {
             aborted = true; break;
         }
@@ -1123,53 +1187,28 @@ __global__ void A5BatchInsertKernel(
                 has_prev = true; prev_k0 = key; prev_slot = matched;
                 if constexpr (kFusedCount) { prev_run = 1ULL; continue; }
             }
-        } else if constexpr (kKeyMode == 2) {
+        } else if constexpr (kKeyMode == 2 || kKeyMode == 3) {
             uint64_t k0 = 0ULL, k1 = 0ULL;
-            LoadInlineFixed128KeyWithPlan(s_keys, kp, r, k0, k1);
+            if constexpr (kKeyMode == 3) {
+                if (!TryPackShortStrComposite128Dev(s_keys, sp, r, &str_seg_slot, k0, k1)) {
+                    atomicOr(d_str_ovf, 1u);
+                    atomicOr(d_p_ovf, 1u);
+                    aborted = true;
+                    break;
+                }
+            } else {
+                LoadInlineFixed128KeyWithPlan(s_keys, kp, r, k0, k1);
+            }
             if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
                 if (track_min_rep) AtomicMinEntryRowU64(&d_p_main[prev_slot], r);
                 if constexpr (kFusedCount) { ++prev_run; continue; }
                 matched = prev_slot;
             } else {
                 if constexpr (kFusedCount) if (prev_run != 0ULL) { FusedCountCombAdd(s_comb_slot, s_comb_cnt, d_p_cnt, prev_slot, prev_run); prev_run = 0ULL; }
-                uint64_t h64 = tenzza::common::hash::CombineHash64(0x243F6A8885A308D3ULL, tenzza::common::hash::SplitMix64(k0));
-                h64 = tenzza::common::hash::CombineHash64(h64, tenzza::common::hash::SplitMix64(k1));
-                if (h64 == 0ULL) h64 = 1ULL;
-                const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
-                const uint64_t desired_pending = (static_cast<uint64_t>(tag31) << 33u) | static_cast<uint64_t>(r);
-                const uint64_t desired_ready = desired_pending | (1ULL << 32u);
-                uint64_t sl = h64 & cap_mask;
-                for (uint64_t step = 0ULL; step < max_probe; ++step) {
-                    uint64_t cur = AtomicLoadAcquireU64(&d_p_main[sl]);
-                    if (cur == kEmptyEntryU64) {
-                        const uint64_t prev = AtomicCasU64(&d_p_main[sl], kEmptyEntryU64, desired_pending);
-                        if (prev == kEmptyEntryU64) {
-                            d_p_k0[sl] = k0; d_p_k1[sl] = k1;
-                            if (track_min_rep) PublishInline128ReadyPreserveMinRow(&d_p_main[sl], desired_pending);
-                            else AtomicStoreReleaseU64(&d_p_main[sl], desired_ready);
-                            matched = static_cast<uint32_t>(sl); break;
-                        }
-                        cur = (((prev >> 32u) & 1ULL) != 0ULL) ? AtomicLoadAcquireU64(&d_p_main[sl]) : prev;
-                    }
-                    if (static_cast<uint32_t>(cur >> 33u) == tag31) {
-                        if (((cur >> 32u) & 1ULL) != 0ULL) {
-                            if (*reinterpret_cast<const volatile uint64_t *>(&d_p_k0[sl]) == k0 &&
-                                *reinterpret_cast<const volatile uint64_t *>(&d_p_k1[sl]) == k1) {
-                                if (track_min_rep) AtomicMinEntryRowU64(&d_p_main[sl], r);
-                                matched = static_cast<uint32_t>(sl); break;
-                            }
-                        } else {
-                            uint64_t ck0 = 0ULL, ck1 = 0ULL;
-                            LoadInlineFixed128KeyWithPlan(s_keys, kp, static_cast<uint32_t>(cur & 0xFFFFFFFFULL), ck0, ck1);
-                            if (ck0 == k0 && ck1 == k1) {
-                                if (track_min_rep) AtomicMinEntryRowU64(&d_p_main[sl], r);
-                                matched = static_cast<uint32_t>(sl); break;
-                            }
-                        }
-                    }
-                    sl = (sl + 1ULL) & cap_mask;
-                }
-                if (matched == kEmptyRowId) { atomicOr(d_p_ovf, 1u); aborted = true; break; }
+                matched = PreAggProbeGlobalInline128<kKeyMode == 3>(
+                    s_keys, kp, d_p_main, d_p_k0, d_p_k1, cap_mask, max_probe, k0, k1, r, d_p_ovf,
+                    track_min_rep, (kKeyMode == 3) ? &sp : nullptr);
+                if (matched == kEmptyRowId) { aborted = true; break; }
                 has_prev = true; prev_k0 = k0; prev_k1 = k1; prev_slot = matched;
                 if constexpr (kFusedCount) { prev_run = 1ULL; continue; }
             }
@@ -1262,9 +1301,9 @@ __global__ void A5BatchCompactKernel(
 // (1 after batched Insert+Count, 1 after batched Compact+Aggregate+Finalize), retrying only
 // overflowed partitions individually via ReduceOnePartitionDevice with doubled ht_cap.
 int32_t ReducePartitionBatchDevice(
-    hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx, int key_mode,
-    const InlineKeyPackPlan &kp, const uint32_t *d_batch_rows, uint64_t batch_rows,
-    const std::vector<A5BatchPartDesc> &h_parts, uint64_t total_ht_slots,
+    hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx, int &key_mode,
+    const InlineKeyPackPlan &kp, const ShortStrCompositePlan &sp, const uint32_t *d_batch_rows,
+    uint64_t batch_rows, const std::vector<A5BatchPartDesc> &h_parts, uint64_t total_ht_slots,
     uint64_t total_slot_stride, uint32_t sm_cnt, uint64_t &total_out_groups,
     uint32_t &partitions_processed, TenzzaAggResultDesc *result, uint32_t *d_all_rep_rows_or_null,
     std::vector<uint32_t> *h_all_rep_rows_or_null, uint32_t *d_agg_any_null,
@@ -1275,6 +1314,9 @@ int32_t ReducePartitionBatchDevice(
     if (batch_b == 0u || batch_rows == 0ULL) return TENZZA_AGG_OK;
 
     const bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
+    bool fused_ma_has_vmm = false;
+    const bool can_fused_ma =
+        !use_fused_cstar && !ctx.has_any_var && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm);
     GaggAggSet part_aggs = ctx.aggs;
     part_aggs.global_filter = nullptr;
     const bool eager_free = (tracker.budget_bytes > 0ULL);
@@ -1286,22 +1328,45 @@ int32_t ReducePartitionBatchDevice(
     }
 
     std::vector<uint32_t> overflowed_parts;
-    {
-        DeviceBuf d_parts, d_meta, d_main, d_inline_rep, d_k0, d_k1, d_slot_cnt, d_row_slots;
-        const size_t meta_u32 = static_cast<size_t>(batch_b) * 2u + 2u;
+    for (int ss_try = 0; ss_try < 2; ++ss_try) {
+        overflowed_parts.clear();
+        DeviceBuf d_parts, d_meta, d_main, d_inline_rep, d_k0, d_k1, d_slot_cnt, d_slot_soa_buf, d_row_slots;
+        AggSoaSet slot_soa{};
+        const size_t meta_u32 = static_cast<size_t>(batch_b) * 2u + 3u;
         if (!d_parts.Alloc(static_cast<size_t>(batch_b) * sizeof(A5BatchPartDesc), &tracker) ||
             !d_meta.Alloc(meta_u32 * sizeof(uint32_t), &tracker) ||
             !d_main.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker))
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         if (key_mode == 1 && !d_inline_rep.Alloc(static_cast<size_t>(total_slot_stride) * sizeof(uint32_t), &tracker))
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        if (key_mode == 2 && (!d_k0.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker) ||
-                              !d_k1.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker)))
+        if ((key_mode == 2 || key_mode == 3) &&
+            (!d_k0.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker) ||
+             !d_k1.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker)))
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
+
+        bool use_fused_ma = false;
+        if (can_fused_ma && (key_mode == 1 || !fused_ma_has_vmm) &&
+            total_slot_stride <= kFusedMultiAggMaxCap) {
+            const size_t sbytes = EstimateAggSoaBytes(part_aggs, total_slot_stride, false, true);
+            const uint64_t rem = (live_ceiling > tracker.current_bytes)
+                                     ? (live_ceiling - tracker.current_bytes)
+                                     : 0ULL;
+            if (static_cast<uint64_t>(sbytes) <= std::min<uint64_t>(128ULL << 20, rem / 2ULL) &&
+                (tracker.budget_bytes == 0ULL || tracker.CanReserve(sbytes + 65536ULL)) &&
+                d_slot_soa_buf.Alloc(sbytes, &tracker)) {
+                BumpAlloc sba(d_slot_soa_buf.As<uint8_t>(), d_slot_soa_buf.bytes);
+                if (AllocAndInitAggSoa(part_aggs, total_slot_stride, sba, stream, slot_soa, false, true)) {
+                    use_fused_ma = true;
+                } else {
+                    d_slot_soa_buf.Reset();
+                }
+            }
+        }
         if (use_fused_cstar) {
             if (!d_slot_cnt.Alloc(static_cast<size_t>(total_slot_stride) * sizeof(uint64_t), &tracker))
                 return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        } else if (!d_row_slots.Alloc(static_cast<size_t>(batch_rows) * sizeof(uint32_t), &tracker)) {
+        } else if ((!use_fused_ma || ctx.has_any_distinct) &&
+                   !d_row_slots.Alloc(static_cast<size_t>(batch_rows) * sizeof(uint32_t), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
 
@@ -1315,33 +1380,51 @@ int32_t ReducePartitionBatchDevice(
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
         uint32_t *d_part_ovf = d_meta.As<uint32_t>(), *d_part_ng = d_part_ovf + batch_b;
-        uint32_t *d_cursor = d_part_ng + batch_b, *d_agg_ovf = d_cursor + 1u;
+        uint32_t *d_str_ovf = d_part_ng + batch_b, *d_cursor = d_str_ovf + 1u, *d_agg_ovf = d_cursor + 1u;
         const uint32_t iblocks = std::max<uint32_t>(1u, std::min<uint32_t>((sm_cnt * 2u + batch_b - 1u) / batch_b, std::max<uint32_t>(1u, GridBlocksFor(max_np))));
         const uint32_t cblocks = std::max<uint32_t>(1u, std::min<uint32_t>((sm_cnt * 4u + batch_b - 1u) / batch_b, std::max<uint32_t>(1u, GridBlocksFor(max_ht_cap))));
         const dim3 igrid(iblocks, batch_b, 1u), cgrid(cblocks, batch_b, 1u);
 
-        auto launch_insert_and_count = [&](auto km_tag) {
-            constexpr int kM = decltype(km_tag)::value;
-            uint32_t *d_rep_p = d_inline_rep.ptr ? d_inline_rep.As<uint32_t>() : nullptr;
-            uint64_t *d_k0_p = d_k0.ptr ? d_k0.As<uint64_t>() : nullptr, *d_k1_p = d_k1.ptr ? d_k1.As<uint64_t>() : nullptr;
-            if (use_fused_cstar)
-                A5BatchInsertKernel<kM, true><<<igrid, kBlockThreads, 0, stream>>>(ctx.keys, kp, d_batch_rows, d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_k0_p, d_k1_p, d_slot_cnt.As<uint64_t>(), nullptr, d_part_ovf, d_cancel_flag);
-            else
-                A5BatchInsertKernel<kM, false><<<igrid, kBlockThreads, 0, stream>>>(ctx.keys, kp, d_batch_rows, d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_k0_p, d_k1_p, nullptr, d_row_slots.As<uint32_t>(), d_part_ovf, d_cancel_flag);
-            A5BatchCountOccupiedKernel<kM><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_part_ovf, d_part_ng);
-        };
-        if (key_mode == 1) launch_insert_and_count(std::integral_constant<int, 1>{});
-        else if (key_mode == 2) launch_insert_and_count(std::integral_constant<int, 2>{});
-        else launch_insert_and_count(std::integral_constant<int, 0>{});
+        uint32_t *d_rep_p = d_inline_rep.ptr ? d_inline_rep.As<uint32_t>() : nullptr;
+        uint64_t *d_k0_p = d_k0.ptr ? d_k0.As<uint64_t>() : nullptr, *d_k1_p = d_k1.ptr ? d_k1.As<uint64_t>() : nullptr;
+        if (use_fused_ma) {
+            if (!LaunchA5BatchInsertMultiAgg(
+                    stream, igrid, key_mode, ctx.keys, kp, sp, part_aggs, d_batch_rows,
+                    d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_k0_p, d_k1_p,
+                    slot_soa, ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr,
+                    d_part_ovf, (key_mode == 3) ? d_str_ovf : nullptr, fused_ma_has_vmm, batch_rows,
+                    d_cancel_flag)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (key_mode == 1) A5BatchCountOccupiedKernel<1><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_part_ovf, d_part_ng);
+            else A5BatchCountOccupiedKernel<0><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_part_ovf, d_part_ng);
+        } else {
+            auto launch_insert_and_count = [&](auto km_tag) {
+                constexpr int kM = decltype(km_tag)::value;
+                if (use_fused_cstar)
+                    A5BatchInsertKernel<kM, true><<<igrid, kBlockThreads, 0, stream>>>(ctx.keys, kp, sp, d_batch_rows, d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_k0_p, d_k1_p, d_slot_cnt.As<uint64_t>(), nullptr, d_part_ovf, d_str_ovf, d_cancel_flag);
+                else
+                    A5BatchInsertKernel<kM, false><<<igrid, kBlockThreads, 0, stream>>>(ctx.keys, kp, sp, d_batch_rows, d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_k0_p, d_k1_p, nullptr, d_row_slots.As<uint32_t>(), d_part_ovf, d_str_ovf, d_cancel_flag);
+                A5BatchCountOccupiedKernel<kM><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_part_ovf, d_part_ng);
+            };
+            if (key_mode == 1) launch_insert_and_count(std::integral_constant<int, 1>{});
+            else if (key_mode == 2) launch_insert_and_count(std::integral_constant<int, 2>{});
+            else if (key_mode == 3) launch_insert_and_count(std::integral_constant<int, 3>{});
+            else launch_insert_and_count(std::integral_constant<int, 0>{});
+        }
 
-        const size_t poll_bytes = static_cast<size_t>(batch_b) * 2u * sizeof(uint32_t);
+        const size_t poll_bytes = (static_cast<size_t>(batch_b) * 2u + 1u) * sizeof(uint32_t);
         if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_meta, d_part_ovf, poll_bytes, hipMemcpyDeviceToHost, stream)) || !SyncStream(stream))
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         batch_guard.Disarm();
         if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
 
-        uint32_t h_poll[kA5MaxBatchParts * 2u];
+        uint32_t h_poll[kA5MaxBatchParts * 2u + 1u];
         std::memcpy(h_poll, h_meta, poll_bytes);
+        if (key_mode == 3 && h_poll[batch_b * 2u] != 0u) {
+            key_mode = 0;
+            continue;
+        }
         uint64_t batch_groups = 0ULL;
         uint32_t ok_parts = 0u;
         for (uint32_t b = 0u; b < batch_b; ++b) {
@@ -1363,30 +1446,40 @@ int32_t ReducePartitionBatchDevice(
             AggSoaSet soa{};
             if (!AllocAndInitAggSoa(ctx.aggs, batch_groups, ba, stream, soa, /*alloc_welford=*/false))
                 return TENZZA_AGG_ERR_DEVICE_ALLOC;
-            if (!use_fused_cstar && !d_slot_gid.Alloc(static_cast<size_t>(total_slot_stride) * sizeof(uint32_t), &tracker))
+            if (((!use_fused_cstar && !use_fused_ma) || (use_fused_ma && ctx.has_any_distinct)) &&
+                !d_slot_gid.Alloc(static_cast<size_t>(total_slot_stride) * sizeof(uint32_t), &tracker))
                 return TENZZA_AGG_ERR_DEVICE_ALLOC;
 
             batch_guard.Arm(stream);
-            auto launch_compact = [&](auto km_tag) {
-                constexpr int kM = decltype(km_tag)::value;
-                uint32_t *d_rep_p = d_inline_rep.ptr ? d_inline_rep.As<uint32_t>() : nullptr;
-                if (use_fused_cstar)
-                    A5BatchCompactKernel<kM, true><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_slot_cnt.As<uint64_t>(), d_part_ovf, nullptr, d_rep_rows.As<uint32_t>(), soa.ptrs[0].u64_a, d_cursor);
-                else
-                    A5BatchCompactKernel<kM, false><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, nullptr, d_part_ovf, d_slot_gid.As<uint32_t>(), d_rep_rows.As<uint32_t>(), nullptr, d_cursor);
-            };
-            if (key_mode == 1) launch_compact(std::integral_constant<int, 1>{});
-            else if (key_mode == 2) launch_compact(std::integral_constant<int, 2>{});
-            else launch_compact(std::integral_constant<int, 0>{});
+            if (use_fused_ma) {
+                if (!LaunchA5BatchCompactMultiAgg(
+                        stream, cgrid, key_mode, part_aggs, d_parts.As<A5BatchPartDesc>(),
+                        d_main.As<uint64_t>(), d_rep_p, slot_soa, d_part_ovf,
+                        ctx.has_any_distinct ? d_slot_gid.As<uint32_t>() : nullptr,
+                        d_rep_rows.As<uint32_t>(), soa, d_cursor)) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                auto launch_compact = [&](auto km_tag) {
+                    constexpr int kM = decltype(km_tag)::value;
+                    if (use_fused_cstar)
+                        A5BatchCompactKernel<kM, true><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, d_slot_cnt.As<uint64_t>(), d_part_ovf, nullptr, d_rep_rows.As<uint32_t>(), soa.ptrs[0].u64_a, d_cursor);
+                    else
+                        A5BatchCompactKernel<kM, false><<<cgrid, kBlockThreads, 0, stream>>>(d_parts.As<A5BatchPartDesc>(), d_main.As<uint64_t>(), d_rep_p, nullptr, d_part_ovf, d_slot_gid.As<uint32_t>(), d_rep_rows.As<uint32_t>(), nullptr, d_cursor);
+                };
+                if (key_mode == 1) launch_compact(std::integral_constant<int, 1>{});
+                else if (key_mode == 2 || key_mode == 3) launch_compact(std::integral_constant<int, 2>{});
+                else launch_compact(std::integral_constant<int, 0>{});
+            }
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
             if (eager_free) {
                 if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 batch_guard.Disarm();
-                d_main.Reset(); d_inline_rep.Reset(); d_k0.Reset(); d_k1.Reset(); d_slot_cnt.Reset();
+                d_main.Reset(); d_inline_rep.Reset(); d_k0.Reset(); d_k1.Reset(); d_slot_cnt.Reset(); d_slot_soa_buf.Reset();
             }
 
-            if (!use_fused_cstar) {
+            if (!use_fused_cstar && (!use_fused_ma || ctx.has_any_distinct)) {
                 batch_guard.Arm(stream);
                 for (uint32_t ob_idx : overflowed_parts) {
                     const uint32_t ob = h_parts[ob_idx].row_begin, oe = h_parts[ob_idx].row_end;
@@ -1395,24 +1488,30 @@ int32_t ReducePartitionBatchDevice(
                 }
                 const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(batch_rows));
                 const uint32_t agrid = std::min<uint32_t>(kAggCombMaxBlocks, rgrid);
-                if (HasAnyNonDistinctAgg(part_aggs)) {
+                if (!use_fused_ma && HasAnyNonDistinctAgg(part_aggs)) {
                     if (!LaunchA4AggregateRows(stream, agrid, part_aggs, d_batch_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), batch_rows, batch_groups, soa))
                         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                     batch_guard.Arm(stream);
                 }
-                if (ctx.has_any_var) {
+                if (!use_fused_ma && ctx.has_any_var) {
                     if (!LaunchA4VariancePass2(stream, agrid, part_aggs, d_batch_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), batch_rows, soa))
                         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                     batch_guard.Arm(stream);
                 }
                 if (ctx.has_any_distinct) {
-                    if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), batch_rows, d_row_slots.As<uint32_t>()))
-                        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-                    batch_guard.Arm(stream);
-                    if (eager_free) { if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH; batch_guard.Disarm(); }
+                    const uint32_t *d_fused_sg = nullptr;
+                    if (eager_free) {
+                        if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), batch_rows, d_row_slots.As<uint32_t>()))
+                            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        batch_guard.Arm(stream);
+                        if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        batch_guard.Disarm();
+                    } else {
+                        d_fused_sg = d_slot_gid.As<uint32_t>();
+                    }
                     for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                         if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
-                        const int32_t drc = ComputeCountDistinctForGroups(stream, h_meta, ctx.aggs.aggs[a], nullptr, d_batch_rows, d_row_slots.As<uint32_t>(), batch_rows, batch_groups, soa.ptrs[a].u64_a, tracker);
+                        const int32_t drc = ComputeCountDistinctForGroups(stream, h_meta, ctx.aggs.aggs[a], nullptr, d_batch_rows, d_row_slots.As<uint32_t>(), batch_rows, batch_groups, soa.ptrs[a].u64_a, tracker, d_fused_sg);
                         if (drc != TENZZA_AGG_OK) return drc;
                     }
                     if (eager_free) { if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH; batch_guard.Disarm(); d_row_slots.Reset(); }
@@ -1477,6 +1576,7 @@ int32_t ReducePartitionBatchDevice(
             total_out_groups += batch_groups;
         }
         partitions_processed += ok_parts;
+        break;
     } // Release all batch HT/SoA scratch before retrying any overflowed partitions.
 
     for (uint32_t ob_idx : overflowed_parts) {
@@ -1814,8 +1914,35 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
         }
 
         const InlineKeyPackPlan batch_kp = BuildInlineKeyPackPlan(ctx.keys);
-        const int batch_key_mode = static_cast<int>(batch_kp.mode);
+        bool all_bin_keys = true;
+        if (plan != nullptr && plan->keys != nullptr) {
+            for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+                if (plan->keys[k].collation_is_non_binary != 0u) all_bin_keys = false;
+            }
+        }
+        const ShortStrCompositePlan batch_sp =
+            (batch_kp.mode == 0u) ? BuildShortStrCompositePlan(ctx.keys, all_bin_keys)
+                                  : ShortStrCompositePlan{};
         const bool batch_fused_cstar = IsPureFusedCountStar(ctx.aggs);
+        uint64_t max_part_np = 0ULL;
+        for (uint32_t pi = 0u; pi < num_parts; ++pi) {
+            const uint64_t pnp =
+                static_cast<uint64_t>(h_part_offsets[pi + 1u] - h_part_offsets[pi]);
+            if (pnp > max_part_np) max_part_np = pnp;
+        }
+        const uint64_t max_part_ht_cap = NextPow2(std::max<uint64_t>(64ULL, max_part_np * 2ULL));
+        const uint64_t l2_target_a5 = prof.L2PartitionTargetBytes();
+        // Speculative ShortStr128 triples HT slot footprint (24B vs 8B/slot). In A5 batching,
+        // only enable it when per-partition HT fits comfortably in L2/4 (so 3x HT bytes never
+        // splits batches and doubles downstream aggregate/distinct/sync passes).
+        const bool ss128_a5_fits_batch =
+            (max_part_ht_cap * 3ULL * sizeof(uint64_t) <= l2_target_a5 / 4ULL) &&
+            (batch_fused_cstar || max_part_ht_cap <= kFusedMultiAggMaxCap);
+        int batch_key_mode = static_cast<int>(batch_kp.mode);
+        if (batch_key_mode == 0 && ss128_a5_fits_batch &&
+            CanSpeculativelyUseShortStr128(ctx.keys, batch_sp)) {
+            batch_key_mode = 3;
+        }
         const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
         std::vector<A5BatchPartDesc> h_batch_parts;
         h_batch_parts.reserve(kA5MaxBatchParts);
@@ -1879,8 +2006,9 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                 const uint64_t ht_bytes =
                     (batch_key_mode == 1)
                         ? (ht_cap * sizeof(uint64_t) + slot_stride * sizeof(uint32_t))
-                        : ((batch_key_mode == 2) ? (3ULL * ht_cap * sizeof(uint64_t))
-                                                 : (ht_cap * sizeof(uint64_t)));
+                        : ((batch_key_mode == 2 || batch_key_mode == 3)
+                               ? (3ULL * ht_cap * sizeof(uint64_t))
+                               : (ht_cap * sizeof(uint64_t)));
                 const uint64_t phase_a_bytes =
                     ht_bytes +
                     (batch_fused_cstar ? (slot_stride * sizeof(uint64_t)) : (np * sizeof(uint32_t)));
@@ -1912,7 +2040,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
 
             if (!h_batch_parts.empty()) {
                 const int32_t brc = ReducePartitionBatchDevice(
-                    stream, h_meta, ctx, batch_key_mode, batch_kp,
+                    stream, h_meta, ctx, batch_key_mode, batch_kp, batch_sp,
                     d_all_part_rows.As<uint32_t>() + batch_row_base,
                     static_cast<uint64_t>(batch_row_end - batch_row_base), h_batch_parts,
                     total_ht_slots, total_slot_stride, sm_cnt, total_out_groups,
@@ -1945,7 +2073,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                         (result->out_key_cols != nullptr && d_rep_gpu == nullptr) ? &h_all_rep_rows
                                                                                   : nullptr,
                         d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best,
-                        tracker, live_ceiling);
+                        tracker, live_ceiling, 0ULL, all_bin_keys);
                     if (rrc != TENZZA_AGG_OK) return rrc;
                     ++partitions_processed;
                 }
@@ -1959,7 +2087,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                     (result->out_key_cols != nullptr && d_rep_gpu == nullptr) ? &h_all_rep_rows
                                                                               : nullptr,
                     d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best, tracker,
-                    live_ceiling);
+                    live_ceiling, 0ULL, all_bin_keys);
                 if (rrc != TENZZA_AGG_OK) return rrc;
                 ++partitions_processed;
                 ++p;

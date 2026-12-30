@@ -302,7 +302,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                       const uint32_t *d_row_ids_or_null,
                                       const uint32_t *d_row_gids, uint64_t num_rows,
                                       uint64_t num_groups, uint64_t *d_distinct_counts_out,
-                                      ScratchBudgetTracker &tracker);
+                                      ScratchBudgetTracker &tracker,
+                                      const uint32_t *d_slot_gid_or_null = nullptr);
 
 
 // Canonicalize sign-preserving F32/F64 MIN/MAX order keys (-0.0 == +0.0) for ORDER BY tie-breaking.
@@ -525,11 +526,66 @@ bool LaunchA4InsertInline128(hipStream_t stream, uint32_t grid, const GaggKeySet
                              uint32_t *d_need_grow, bool use_fused_cstar,
                              bool use_fused_multi_agg);
 
+struct A5BatchPartDesc {
+    uint32_t row_begin, row_end;
+    uint64_t ht_off, ht_cap, slot_off, max_probe;
+};
+
 bool LaunchA4InsertRows(hipStream_t stream, uint32_t grid, const GaggKeySet &keys,
                         const uint64_t *global_filter_or_null, const uint32_t *d_row_ids_or_null,
                         uint64_t num_rows, uint64_t *d_entries, uint64_t *d_slot_cnt_or_null,
                         uint64_t cap_mask, uint64_t max_probe, uint32_t *d_row_slots_or_null,
                         uint32_t *d_need_grow, bool fused_count);
+
+bool LaunchA4InsertRowsMultiAgg(hipStream_t stream, uint32_t grid, const GaggKeySet &keys,
+                                const GaggAggSet &aggs, const uint32_t *d_row_ids_or_null,
+                                uint64_t num_rows, uint64_t *d_entries, const AggSoaSet &slot_soa,
+                                uint64_t cap_mask, uint64_t max_probe,
+                                uint32_t *d_row_slots_or_null, uint32_t *d_need_grow,
+                                bool fused_ma_has_vmm,
+                                const volatile uint32_t *d_cancel_flag = nullptr);
+
+bool LaunchA4InsertShortStr128(hipStream_t stream, uint32_t grid, const GaggKeySet &keys,
+                               const ShortStrCompositePlan &sp, const GaggAggSet &aggs,
+                               const uint64_t *global_filter_or_null,
+                               const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                               uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1,
+                               uint64_t *d_slot_cnt_or_null, const AggSoaSet *slot_soa_or_null,
+                               uint64_t cap_mask, uint64_t max_probe, uint32_t *d_row_slots_or_null,
+                               uint32_t *d_need_grow, uint32_t *d_str_overflow,
+                               bool use_fused_cstar, bool use_fused_multi_agg,
+                               const volatile uint32_t *d_cancel_flag = nullptr);
+
+int32_t LaunchGenericVarPass2(hipStream_t stream, const GaggKeySet &keys, const GaggAggSet &aggs,
+                              const uint64_t *global_filter_or_null,
+                              const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                              const uint64_t *d_entries, uint64_t ht_cap,
+                              const AggSoaSet &slot_soa);
+
+int32_t LaunchShortStr128VarPass2(hipStream_t stream, const GaggKeySet &keys,
+                                  const ShortStrCompositePlan &sp, const GaggAggSet &aggs,
+                                  const uint64_t *global_filter_or_null,
+                                  const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                                  const uint64_t *d_entries, const uint64_t *d_k0,
+                                  const uint64_t *d_k1, uint64_t ht_cap,
+                                  const AggSoaSet &slot_soa);
+
+bool LaunchA5BatchInsertMultiAgg(hipStream_t stream, dim3 grid, int key_mode,
+                                 const GaggKeySet &keys, const InlineKeyPackPlan &kp,
+                                 const ShortStrCompositePlan &sp, const GaggAggSet &aggs,
+                                 const uint32_t *d_batch_rows, const A5BatchPartDesc *d_parts,
+                                 uint64_t *d_main, uint32_t *d_inline_rep, uint64_t *d_k0,
+                                 uint64_t *d_k1, const AggSoaSet &slot_soa,
+                                 uint32_t *d_row_slots_or_null, uint32_t *d_part_ovf,
+                                 uint32_t *d_str_ovf_or_null, bool has_vmm, uint64_t batch_rows,
+                                 const volatile uint32_t *d_cancel_flag = nullptr);
+
+bool LaunchA5BatchCompactMultiAgg(hipStream_t stream, dim3 grid, int key_mode,
+                                  const GaggAggSet &aggs, const A5BatchPartDesc *d_parts,
+                                  const uint64_t *d_main, const uint32_t *d_inline_rep,
+                                  const AggSoaSet &slot_soa, const uint32_t *d_part_ovf,
+                                  uint32_t *d_slot_gid_or_null, uint32_t *d_rep_rows,
+                                  const AggSoaSet &dst_soa, uint32_t *d_cursor);
 
 bool LaunchA4CountOccupiedSlots(hipStream_t stream, uint32_t grid, const uint64_t *d_entries,
                                 uint64_t cap, uint32_t *d_num_groups);

@@ -192,24 +192,30 @@ __global__ void A4CompactSlotsWithCountKernel(const uint64_t *d_entries, const u
     }
 }
 
-// Wait-free inline 128-bit fixed-width hash table (zero KeyTuplesEqual / __noinline__,
-// zero spin-locks, zero device-wide __threadfence): bit 32 of d_entries[sl] is published
-// with AtomicStoreReleaseU64 and observed with AtomicLoadAcquireU64.
-template <bool kFusedCount>
+// Wait-free inline 128-bit fixed-width (or ShortStrKey128 composite) hash table
+// (zero KeyTuplesEqual / __noinline__, zero spin-locks, zero device-wide __threadfence):
+// bit 32 of d_entries[sl] is published with AtomicStoreReleaseU64 and observed with AtomicLoadAcquireU64.
+template <bool kFusedCount, bool kShortStr = false>
 __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_filter,
                                         const uint32_t *d_row_ids_or_null, uint64_t num_rows,
                                         uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1,
                                         uint64_t *d_slot_cnt, uint64_t cap_mask,
                                         uint64_t max_probe, uint32_t *d_row_slots,
                                         uint32_t *d_need_grow,
-                                        const volatile uint32_t *d_abort_flag = nullptr) {
+                                        const volatile uint32_t *d_abort_flag = nullptr,
+                                        ShortStrCompositePlan short_plan = {},
+                                        uint32_t *d_str_overflow = nullptr) {
     __shared__ uint32_t s_comb_slot[kFusedCount ? kFusedCountCombSlots : 1u];
     __shared__ uint64_t s_comb_cnt[kFusedCount ? kFusedCountCombSlots : 1u];
     __shared__ GaggKeySet s_keys;
     __shared__ InlineKeyPackPlan s_kp;
+    __shared__ ShortStrCompositePlan s_sp;
+    (void)short_plan;
+    (void)d_str_overflow;
     if (threadIdx.x == 0u) {
         s_keys = keys;
-        BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+        if constexpr (kShortStr) s_sp = short_plan;
+        else BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
     }
     if constexpr (kFusedCount) {
         FusedCountCombInit(s_comb_slot, s_comb_cnt);
@@ -227,12 +233,15 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
     uint64_t prev_k1 = 0ULL;
     uint32_t prev_slot = kEmptyRowId;
     uint64_t prev_run = 0ULL;
+    std::conditional_t<kShortStr, VNativeSegSlot, uint8_t> str_seg_slot{};
+    (void)str_seg_slot;
     uint32_t iter = 0u;
     bool aborted = false;
 
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads, ++iter) {
         if (((iter & 15u) == 0u &&
-             *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) ||
+             (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u ||
+              (kShortStr && *reinterpret_cast<const volatile uint32_t *>(d_str_overflow) != 0u))) ||
             (iter > 0u && (iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))) {
             aborted = true;
             break;
@@ -244,7 +253,15 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
         }
         uint64_t k0 = 0ULL;
         uint64_t k1 = 0ULL;
-        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
+        if constexpr (kShortStr) {
+            if (!TryPackShortStrComposite128Dev(s_keys, s_sp, r, &str_seg_slot, k0, k1)) {
+                atomicOr(d_str_overflow, 1u);
+                aborted = true;
+                break;
+            }
+        } else {
+            LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
+        }
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             if (track_min_rep) AtomicMinEntryRowU64(&d_entries[prev_slot], r);
@@ -297,8 +314,13 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                         const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                         uint64_t ck0 = 0ULL;
                         uint64_t ck1 = 0ULL;
-                        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
-                        if (ck0 == k0 && ck1 == k1) {
+                        bool cok = true;
+                        if constexpr (kShortStr) {
+                            cok = TryPackShortStrComposite128Dev(s_keys, s_sp, crow, nullptr, ck0, ck1);
+                        } else {
+                            LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
+                        }
+                        if (cok && ck0 == k0 && ck1 == k1) {
                             if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
@@ -877,14 +899,15 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
                              d_need_grow);
 }
 
-// Single-pass fused Insert + Multi-Agg kernel for wait-free inline 2-key 128-bit fixed keys.
-template <bool kValXform = false, uint32_t kCombSlots = 256u>
+// Single-pass fused Insert + Multi-Agg kernel for wait-free inline 128-bit (or ShortStrKey128) keys.
+template <bool kValXform = false, uint32_t kCombSlots = 256u, bool kShortStr = false>
 __launch_bounds__(256, 2)
 __global__ void A4InsertInline128MultiAggKernel(
     GaggKeySet keys, GaggAggSet aggs, const uint32_t *d_row_ids_or_null, uint64_t num_rows,
     uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1, AggSoaSet slot_soa, uint64_t cap_mask,
     uint64_t max_probe, uint32_t comb_pool_words, uint32_t *d_row_slots_or_null,
-    uint32_t *d_need_grow, const volatile uint32_t *d_abort_flag = nullptr) {
+    uint32_t *d_need_grow, const volatile uint32_t *d_abort_flag = nullptr,
+    ShortStrCompositePlan short_plan = {}, uint32_t *d_str_overflow = nullptr) {
     extern __shared__ SmemWord64 s_comb_pool[];
     __shared__ uint32_t s_comb_slot[kCombSlots];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
@@ -893,11 +916,17 @@ __global__ void A4InsertInline128MultiAggKernel(
     __shared__ GaggAggSet s_aggs;
     __shared__ AggSoaSet s_slot_soa;
     __shared__ InlineKeyPackPlan s_kp;
+    __shared__ ShortStrCompositePlan s_sp;
+    __shared__ uint32_t s_stop;
+    (void)short_plan;
+    (void)d_str_overflow;
+    (void)s_stop;
     if (threadIdx.x == 0u) {
         s_keys = keys;
         s_aggs = aggs;
         s_slot_soa = slot_soa;
-        BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+        if constexpr (kShortStr) s_sp = short_plan;
+        else BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
         s_rp = MakeRegCoalPlan(s_aggs, 1u);
     }
     __syncthreads();
@@ -918,12 +947,15 @@ __global__ void A4InsertInline128MultiAggKernel(
     uint64_t prev_cstar_run = 0ULL;
     RegCoalSlot s0{};
     uint32_t vlen_seg_hint = 0xFFFFFFFFu;
+    std::conditional_t<kShortStr, VNativeSegSlot, uint8_t> str_seg_slot{};
+    (void)str_seg_slot;
     uint32_t iter = 0u;
     bool aborted = false;
 
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads, ++iter) {
         if (((iter & 15u) == 0u &&
-             *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) ||
+             (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u ||
+              (kShortStr && *reinterpret_cast<const volatile uint32_t *>(d_str_overflow) != 0u))) ||
             (iter > 0u && (iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))) {
             aborted = true;
             break;
@@ -935,7 +967,15 @@ __global__ void A4InsertInline128MultiAggKernel(
         }
         uint64_t k0 = 0ULL;
         uint64_t k1 = 0ULL;
-        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
+        if constexpr (kShortStr) {
+            if (!TryPackShortStrComposite128Dev(s_keys, s_sp, r, &str_seg_slot, k0, k1)) {
+                atomicOr(d_str_overflow, 1u);
+                aborted = true;
+                break;
+            }
+        } else {
+            LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
+        }
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             matched = prev_slot;
@@ -983,8 +1023,13 @@ __global__ void A4InsertInline128MultiAggKernel(
                         const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                         uint64_t ck0 = 0ULL;
                         uint64_t ck1 = 0ULL;
-                        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
-                        if (ck0 == k0 && ck1 == k1) {
+                        bool cok = true;
+                        if constexpr (kShortStr) {
+                            cok = TryPackShortStrComposite128Dev(s_keys, s_sp, crow, nullptr, ck0, ck1);
+                        } else {
+                            LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
+                        }
+                        if (cok && ck0 == k0 && ck1 == k1) {
                             if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
@@ -1021,8 +1066,547 @@ __global__ void A4InsertInline128MultiAggKernel(
         FusedMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool,
                                                  s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
     }
+    if constexpr (kShortStr) {
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            s_stop = *reinterpret_cast<const volatile uint32_t *>(d_str_overflow);
+        }
+        __syncthreads();
+        if (s_stop != 0u) return;
+    }
     FusedMultiCombFlushToSoa<kCombSlots>(s_aggs, s_slot_soa, s_comb_slot, s_comb_pool, s_agg_off,
                                          comb_on, d_need_grow);
+}
+
+// Single-pass fused Insert + Multi-Agg kernel for generic/VARCHAR keys with lock-free 256-slot
+// SMEM (hash64 -> global_slot) read-through cache + narrow64/f64 SMEM accumulator combiner.
+template <bool kValXform = false, bool kHasVarcharMm = false, uint32_t kCombSlots = 128u>
+__launch_bounds__(256, 2)
+__global__ void A4InsertFusedMultiAggGenericKernel(
+    GaggKeySet keys, GaggAggSet aggs, const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+    uint64_t *d_entries, AggSoaSet slot_soa, uint64_t cap_mask, uint64_t max_probe,
+    uint32_t comb_pool_words, uint32_t *d_row_slots_or_null, uint32_t *d_need_grow,
+    const volatile uint32_t *d_abort_flag = nullptr) {
+    constexpr uint32_t kCacheSlots = 256u;
+    constexpr uint32_t kCacheMask = kCacheSlots - 1u;
+    extern __shared__ SmemWord64 s_comb_pool[];
+    __shared__ uint64_t s_cache_meta[kCacheSlots];
+    __shared__ uint32_t s_cache_gslot[kCacheSlots];
+    __shared__ uint32_t s_comb_slot[kCombSlots];
+    __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
+    __shared__ uint8_t s_agg_mode[TENZZA_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    __shared__ GaggKeySet s_keys;
+    __shared__ GaggAggSet s_aggs;
+    __shared__ AggSoaSet s_slot_soa;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_keys = keys;
+        s_aggs = aggs;
+        s_slot_soa = slot_soa;
+        s_rp = MakeRegCoalPlan(s_aggs, 1u);
+    }
+    for (uint32_t c = tid; c < kCacheSlots; c += kBlockThreads) {
+        s_cache_meta[c] = kEmptyEntryU64;
+        s_cache_gslot[c] = kEmptyRowId;
+    }
+    __syncthreads();
+    const bool narrow_rows_ok = (num_rows <= kLocalMultiNarrowMaxRows);
+    const int8_t first_cstar = LocalFindFirstUnfilteredCstar(s_aggs);
+    const bool comb_on =
+        (LocalMultiCombSetupDyn<kCombSlots>(s_aggs, narrow_rows_ok, first_cstar, s_comb_slot,
+                                            s_comb_pool, comb_pool_words, s_agg_off, s_agg_mode) !=
+         0u);
+    const RegCoalPlan &rp = s_rp;
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    const bool track_min_rep = KeysHaveFloatDType(s_keys);
+    VNativeSegCursor seg_cur{};
+    std::conditional_t<kHasVarcharMm, VNativePrefCursor, uint8_t> vn_pref_cur{};
+    (void)vn_pref_cur;
+    uint32_t prev_row = kEmptyRowId;
+    uint64_t prev_h64 = 0ULL;
+    uint32_t prev_slot = kEmptyRowId;
+    uint64_t prev_cstar_run = 0ULL;
+    RegCoalSlot s0{};
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
+    uint32_t iter = 0u;
+    bool aborted = false;
+
+    for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads, ++iter) {
+        if (((iter & 15u) == 0u &&
+             *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) ||
+            (iter > 0u && (iter & 1023u) == 0u &&
+             tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))) {
+            aborted = true;
+            break;
+        }
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (s_aggs.global_filter != nullptr && !RowIsValid(s_aggs.global_filter, r)) {
+            if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
+            continue;
+        }
+        const uint64_t h64 = FastHashKeyWithCursor(s_keys, r, seg_cur);
+        uint32_t matched = kEmptyRowId;
+        if (prev_row != kEmptyRowId && h64 == prev_h64 &&
+            FastKeyTuplesEqualWithCursor(s_keys, prev_row, r, seg_cur)) {
+            matched = prev_slot;
+            if (track_min_rep && r < prev_row) {
+                AtomicMinEntryRowU64(&d_entries[matched], r);
+                prev_row = r;
+            }
+        } else {
+            if (prev_row != kEmptyRowId) {
+                LocalMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot,
+                                                         s_comb_pool, s_agg_off, s_agg_mode,
+                                                         comb_on, prev_slot, prev_cstar_run, s0);
+            }
+            const uint32_t tag32 = static_cast<uint32_t>(h64 >> 32u);
+            const uint32_t ci = static_cast<uint32_t>(h64) & kCacheMask;
+            const uint32_t cgsl = *reinterpret_cast<const volatile uint32_t *>(&s_cache_gslot[ci]);
+            if (cgsl != kEmptyRowId) {
+                const uint64_t cm = *reinterpret_cast<const volatile uint64_t *>(&s_cache_meta[ci]);
+                if (cm != kEmptyEntryU64 && static_cast<uint32_t>(cm >> 32u) == tag32) {
+                    const uint32_t crow = static_cast<uint32_t>(cm & 0xFFFFFFFFULL);
+                    if (FastKeyTuplesEqualWithCursor(s_keys, crow, r, seg_cur)) {
+                        matched = cgsl;
+                        if (track_min_rep && r < crow) AtomicMinEntryRowU64(&d_entries[matched], r);
+                    }
+                }
+            }
+            if (matched == kEmptyRowId) {
+                matched = ProbeOrInsertKeySlot(s_keys, r, h64, d_entries, cap_mask, max_probe,
+                                               &seg_cur);
+                if (matched == kEmptyRowId) {
+                    atomicOr(d_need_grow, 1u);
+                    aborted = true;
+                    break;
+                }
+                if (cgsl == kEmptyRowId) {
+                    const uint64_t desired_meta =
+                        (static_cast<uint64_t>(tag32) << 32u) | static_cast<uint64_t>(r);
+                    if (AtomicCasU64(&s_cache_meta[ci], kEmptyEntryU64, desired_meta) ==
+                        kEmptyEntryU64) {
+                        __threadfence_block();
+                        (void)atomicExch(&s_cache_gslot[ci], matched);
+                    }
+                }
+            }
+            prev_row = r;
+            prev_h64 = h64;
+            prev_slot = matched;
+        }
+        if (d_row_slots_or_null != nullptr) {
+            d_row_slots_or_null[i] = matched;
+        }
+        if constexpr (kHasVarcharMm) {
+            if (rp.has_varchar_mm != 0u) {
+                AccumulateVarcharMmWithCursor(s_aggs, s_slot_soa, rp.first_vn_mm_agg, matched, r,
+                                              vn_pref_cur);
+            }
+        }
+        if (rp.cstar_mask != 0u) ++prev_cstar_run;
+        if (rp.num_coal >= 1u) {
+            RegCoalAccumSlot<kValXform ? 1 : 0>(s_aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+        }
+        if (rp.direct_mask != 0u) {
+            LocalMultiCombAccumDirectMask<kValXform ? 1 : 0, kCombSlots>(
+                s_aggs, s_slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                comb_on, matched, r, &vlen_seg_hint);
+        }
+    }
+
+    if (!aborted && prev_row != kEmptyRowId) {
+        LocalMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool,
+                                                 s_agg_off, s_agg_mode, comb_on, prev_slot,
+                                                 prev_cstar_run, s0);
+    }
+    LocalMultiCombFlushToSoa<kCombSlots>(s_aggs, s_slot_soa, first_cstar, s_comb_slot, s_comb_pool,
+                                         s_agg_off, s_agg_mode, comb_on, d_need_grow);
+}
+
+// Read-only probe Variance Pass-2 kernels for generic and ShortStr128 hash tables (zero d_row_slots).
+__global__ void GenericVarPass2Kernel(GaggKeySet keys, GaggAggSet aggs,
+                                      const uint64_t *global_filter,
+                                      const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                                      const uint64_t *d_entries, uint64_t ht_cap,
+                                      AggSoaSet slot_soa) {
+    __shared__ uint32_t s_gid[kAggCombMaxSlots];
+    __shared__ SmemWord64 s_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_var_off[TENZZA_AGG_MAX_AGGS];
+    const uint32_t comb_slots =
+        (ht_cap <= 4096ULL) ? SmemVar2Setup(aggs, s_gid, s_pool, s_var_off) : 0u;
+    uint64_t row_begin = 0ULL, row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    const uint64_t cap_mask = ht_cap - 1ULL;
+    VNativeSegCursor seg_cur{};
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
+        const uint64_t h64 = FastHashKeyWithCursor(keys, r, seg_cur);
+        const uint32_t sl = ProbeKeySlotReadOnly(keys, r, h64, d_entries, cap_mask);
+        if (sl == kEmptyRowId) continue;
+        if (comb_slots != 0u) {
+            SmemVar2AccumulateRow(aggs, slot_soa, s_gid, s_pool, s_var_off, comb_slots, sl, r);
+        } else {
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                const GaggAggDesc &ad = aggs.aggs[a];
+                if (!IsVarOrStdOp(ad.agg_op)) continue;
+                if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+                double xv = 0.0;
+                if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+                    uint32_t sh = 0xFFFFFFFFu;
+                    const int64_t vl = LoadVarcharTransformedLenDevWithHint(ad.val_col, r, sh);
+                    if (vl < 0LL) continue;
+                    xv = static_cast<double>(vl);
+                } else {
+                    if (!ColRowValid(ad.val_col, r)) continue;
+                    xv = LoadNumericAsDouble(ad.val_col, r);
+                }
+                const AggSoaPtrs &p = slot_soa.ptrs[a];
+                const uint64_t cnt = p.u64_b[sl];
+                if (cnt < 2ULL) continue;
+                const double mean = p.f64_a[sl] / static_cast<double>(cnt);
+                if (ObserveVarianceAnchor(p, sl, mean, xv)) continue;
+                const double d = xv - mean;
+                AtomicAddF64(&p.f64_b[sl], d * d);
+                AtomicAddF64(&p.f64_c[sl], d);
+            }
+        }
+    }
+    if (comb_slots != 0u) SmemVar2FlushToSoa(aggs, slot_soa, s_gid, s_pool, s_var_off, comb_slots);
+}
+
+__global__ void ShortStr128VarPass2Kernel(GaggKeySet keys, ShortStrCompositePlan sp,
+                                          GaggAggSet aggs, const uint64_t *global_filter,
+                                          const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                                          const uint64_t *d_entries, const uint64_t *d_k0,
+                                          const uint64_t *d_k1, uint64_t ht_cap,
+                                          AggSoaSet slot_soa) {
+    __shared__ uint32_t s_gid[kAggCombMaxSlots];
+    __shared__ SmemWord64 s_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_var_off[TENZZA_AGG_MAX_AGGS];
+    const uint32_t comb_slots =
+        (ht_cap <= 4096ULL) ? SmemVar2Setup(aggs, s_gid, s_pool, s_var_off) : 0u;
+    uint64_t row_begin = 0ULL, row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    const uint64_t cap_mask = ht_cap - 1ULL;
+    VNativeSegSlot str_seg_slot{};
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
+        uint64_t k0 = 0ULL, k1 = 0ULL;
+        if (!TryPackShortStrComposite128Dev(keys, sp, r, &str_seg_slot, k0, k1)) continue;
+        uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
+        h64 = CombineHash64(h64, SplitMix64(k1));
+        if (h64 == 0ULL) h64 = 1ULL;
+        const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
+        uint32_t sl = kEmptyRowId;
+        uint64_t pos = h64 & cap_mask;
+        for (uint64_t step = 0ULL; step < ht_cap; ++step) {
+            const uint64_t ent = ReadOnlyLoadU64(&d_entries[pos]);
+            if (ent == kEmptyEntryU64) break;
+            if (static_cast<uint32_t>(ent >> 33u) == tag31 &&
+                ReadOnlyLoadU64(&d_k0[pos]) == k0 && ReadOnlyLoadU64(&d_k1[pos]) == k1) {
+                sl = static_cast<uint32_t>(pos);
+                break;
+            }
+            pos = (pos + 1ULL) & cap_mask;
+        }
+        if (sl == kEmptyRowId) continue;
+        if (comb_slots != 0u) {
+            SmemVar2AccumulateRow(aggs, slot_soa, s_gid, s_pool, s_var_off, comb_slots, sl, r);
+        } else {
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                const GaggAggDesc &ad = aggs.aggs[a];
+                if (!IsVarOrStdOp(ad.agg_op)) continue;
+                if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+                double xv = 0.0;
+                if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+                    uint32_t sh = 0xFFFFFFFFu;
+                    const int64_t vl = LoadVarcharTransformedLenDevWithHint(ad.val_col, r, sh);
+                    if (vl < 0LL) continue;
+                    xv = static_cast<double>(vl);
+                } else {
+                    if (!ColRowValid(ad.val_col, r)) continue;
+                    xv = LoadNumericAsDouble(ad.val_col, r);
+                }
+                const AggSoaPtrs &p = slot_soa.ptrs[a];
+                const uint64_t cnt = p.u64_b[sl];
+                if (cnt < 2ULL) continue;
+                const double mean = p.f64_a[sl] / static_cast<double>(cnt);
+                if (ObserveVarianceAnchor(p, sl, mean, xv)) continue;
+                const double d = xv - mean;
+                AtomicAddF64(&p.f64_b[sl], d * d);
+                AtomicAddF64(&p.f64_c[sl], d);
+            }
+        }
+    }
+    if (comb_slots != 0u) SmemVar2FlushToSoa(aggs, slot_soa, s_gid, s_pool, s_var_off, comb_slots);
+}
+
+// Batched A5 single-pass fused Insert + Multi-Agg kernel across all 4 key modes:
+//   kKeyMode == 0: generic/VARCHAR keys (with 128-slot SMEM read-through cache)
+//   kKeyMode == 1: inline fixed64/pair32/vdict keys
+//   kKeyMode == 2: inline fixed128 keys
+//   kKeyMode == 3: ShortStrKey128 composite keys (with d_str_ovf fallback)
+template <int kKeyMode, bool kValXform = false, bool kHasVarcharMm = false, uint32_t kCombSlots = 64u>
+__launch_bounds__(256, 2)
+__global__ void A5BatchInsertMultiAggKernel(
+    GaggKeySet keys, InlineKeyPackPlan kp, ShortStrCompositePlan sp, GaggAggSet aggs,
+    const uint32_t *d_batch_rows, const A5BatchPartDesc *d_parts, uint64_t *d_main,
+    uint32_t *d_inline_rep, uint64_t *d_k0, uint64_t *d_k1, AggSoaSet slot_soa,
+    uint32_t comb_pool_words, uint32_t *d_row_slots_or_null, uint32_t *d_part_ovf,
+    uint32_t *d_str_ovf_or_null, uint64_t batch_rows,
+    const volatile uint32_t *d_abort_flag = nullptr) {
+    (void)kp; (void)sp; (void)d_inline_rep; (void)d_k0; (void)d_k1; (void)d_str_ovf_or_null;
+    constexpr uint32_t kCacheSlots = (kKeyMode == 0) ? 128u : 1u;
+    constexpr uint32_t kCacheMask = kCacheSlots - 1u;
+    extern __shared__ SmemWord64 s_comb_pool[];
+    __shared__ uint64_t s_cache_meta[kCacheSlots];
+    __shared__ uint32_t s_cache_gslot[kCacheSlots];
+    __shared__ uint32_t s_comb_slot[kCombSlots];
+    __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
+    __shared__ uint8_t s_agg_mode[TENZZA_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    __shared__ GaggKeySet s_keys;
+    __shared__ GaggAggSet s_aggs;
+    __shared__ AggSoaSet s_slot_soa;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_keys = keys;
+        s_aggs = aggs;
+        s_slot_soa = slot_soa;
+        s_rp = MakeRegCoalPlan(s_aggs, 1u);
+    }
+    if constexpr (kKeyMode == 0) {
+        for (uint32_t c = tid; c < kCacheSlots; c += kBlockThreads) {
+            s_cache_meta[c] = kEmptyEntryU64;
+            s_cache_gslot[c] = kEmptyRowId;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t b = blockIdx.y;
+    const A5BatchPartDesc pd = d_parts[b];
+    const uint64_t np = static_cast<uint64_t>(pd.row_end - pd.row_begin);
+    const bool narrow_rows_ok = (batch_rows <= kLocalMultiNarrowMaxRows);
+    const int8_t first_cstar = LocalFindFirstUnfilteredCstar(s_aggs);
+    const bool comb_on =
+        (np > 0ULL) &&
+        (LocalMultiCombSetupDyn<kCombSlots>(s_aggs, narrow_rows_ok, first_cstar, s_comb_slot,
+                                            s_comb_pool, comb_pool_words, s_agg_off, s_agg_mode) !=
+         0u);
+    if (np == 0ULL) return;
+
+    const RegCoalPlan &rp = s_rp;
+    uint64_t *d_p_main = d_main + pd.ht_off;
+    uint32_t *d_p_rep = (kKeyMode == 1) ? (d_inline_rep + pd.slot_off) : nullptr;
+    uint64_t *d_p_k0 = (kKeyMode == 2 || kKeyMode == 3) ? (d_k0 + pd.ht_off) : nullptr;
+    uint64_t *d_p_k1 = (kKeyMode == 2 || kKeyMode == 3) ? (d_k1 + pd.ht_off) : nullptr;
+    uint32_t *d_p_ovf = &d_part_ovf[b];
+    const uint64_t cap = pd.ht_cap, cap_mask = cap - 1ULL, max_probe = pd.max_probe;
+    const uint32_t slot_base = static_cast<uint32_t>(pd.slot_off);
+    const bool track_min_rep = KeysHaveFloatDType(s_keys);
+
+    uint64_t rb = 0ULL, re = 0ULL;
+    ComputeBlockRowChunk(np, rb, re);
+
+    bool has_prev = false, aborted = false;
+    uint64_t prev_k0 = 0ULL, prev_k1 = 0ULL, prev_cstar_run = 0ULL;
+    uint32_t prev_row = kEmptyRowId, prev_wslot = kEmptyRowId, iter = 0u;
+    RegCoalSlot s0{};
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
+    std::conditional_t<kKeyMode == 0, VNativeSegCursor, uint8_t> seg_cur{};
+    std::conditional_t<kKeyMode == 3, VNativeSegSlot, uint8_t> str_seg_slot{};
+    std::conditional_t<kHasVarcharMm, VNativePrefCursor, uint8_t> vn_pref_cur{};
+    (void)seg_cur; (void)str_seg_slot; (void)vn_pref_cur; (void)prev_k1; (void)prev_row;
+
+    for (uint64_t li = rb + tid; li < re; li += kBlockThreads, ++iter) {
+        if (((iter & 15u) == 0u &&
+             (*reinterpret_cast<const volatile uint32_t *>(d_p_ovf) != 0u ||
+              (kKeyMode == 3 && *reinterpret_cast<const volatile uint32_t *>(d_str_ovf_or_null) != 0u))) ||
+            (iter > 0u && (iter & 1023u) == 0u &&
+             tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))) {
+            aborted = true;
+            break;
+        }
+        const uint32_t wi = pd.row_begin + static_cast<uint32_t>(li);
+        const uint32_t r = d_batch_rows[wi];
+        uint32_t wslot = kEmptyRowId;
+
+        if constexpr (kKeyMode == 1) {
+            const uint64_t key = LoadInlineFixed64KeyWithPlan(s_keys, kp, r);
+            if (has_prev && key == prev_k0) {
+                wslot = prev_wslot;
+                if (track_min_rep) AtomicMinInlineRep(&d_p_rep[wslot - slot_base], r);
+            } else {
+                if (has_prev) {
+                    LocalMultiCombFlushRegSingle<kCombSlots>(
+                        s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                        comb_on, prev_wslot, prev_cstar_run, s0);
+                }
+                const uint32_t matched = A4ProbeInline64Slot(
+                    d_p_main, d_p_rep, cap, cap_mask, max_probe, key, false, r, track_min_rep,
+                    d_p_ovf);
+                if (matched == kEmptyRowId) { aborted = true; break; }
+                wslot = slot_base + matched;
+                has_prev = true; prev_k0 = key; prev_wslot = wslot;
+            }
+        } else if constexpr (kKeyMode == 2 || kKeyMode == 3) {
+            uint64_t k0 = 0ULL, k1 = 0ULL;
+            if constexpr (kKeyMode == 3) {
+                if (!TryPackShortStrComposite128Dev(s_keys, sp, r, &str_seg_slot, k0, k1)) {
+                    atomicOr(d_str_ovf_or_null, 1u);
+                    atomicOr(d_p_ovf, 1u);
+                    aborted = true;
+                    break;
+                }
+            } else {
+                LoadInlineFixed128KeyWithPlan(s_keys, kp, r, k0, k1);
+            }
+            if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
+                wslot = prev_wslot;
+                if (track_min_rep) AtomicMinEntryRowU64(&d_p_main[wslot - slot_base], r);
+            } else {
+                if (has_prev) {
+                    LocalMultiCombFlushRegSingle<kCombSlots>(
+                        s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                        comb_on, prev_wslot, prev_cstar_run, s0);
+                }
+                const uint32_t matched = PreAggProbeGlobalInline128<kKeyMode == 3>(
+                    s_keys, kp, d_p_main, d_p_k0, d_p_k1, cap_mask, max_probe, k0, k1, r, d_p_ovf,
+                    track_min_rep, (kKeyMode == 3) ? &sp : nullptr);
+                if (matched == kEmptyRowId) { aborted = true; break; }
+                wslot = slot_base + matched;
+                has_prev = true; prev_k0 = k0; prev_k1 = k1; prev_wslot = wslot;
+            }
+        } else {
+            const uint64_t h64 = FastHashKeyWithCursor(s_keys, r, seg_cur);
+            if (has_prev && h64 == prev_k0 &&
+                FastKeyTuplesEqualWithCursor(s_keys, prev_row, r, seg_cur)) {
+                wslot = prev_wslot;
+                if (track_min_rep && r < prev_row) {
+                    AtomicMinEntryRowU64(&d_p_main[wslot - slot_base], r);
+                    prev_row = r;
+                }
+            } else {
+                if (has_prev) {
+                    LocalMultiCombFlushRegSingle<kCombSlots>(
+                        s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                        comb_on, prev_wslot, prev_cstar_run, s0);
+                }
+                const uint32_t tag32 = static_cast<uint32_t>(h64 >> 32u);
+                const uint32_t ci = static_cast<uint32_t>(h64) & kCacheMask;
+                const uint32_t cgsl =
+                    *reinterpret_cast<const volatile uint32_t *>(&s_cache_gslot[ci]);
+                uint32_t matched = kEmptyRowId;
+                if (cgsl != kEmptyRowId) {
+                    const uint64_t cm =
+                        *reinterpret_cast<const volatile uint64_t *>(&s_cache_meta[ci]);
+                    if (cm != kEmptyEntryU64 && static_cast<uint32_t>(cm >> 32u) == tag32) {
+                        const uint32_t crow = static_cast<uint32_t>(cm & 0xFFFFFFFFULL);
+                        if (FastKeyTuplesEqualWithCursor(s_keys, crow, r, seg_cur)) {
+                            matched = cgsl;
+                            if (track_min_rep && r < crow) {
+                                AtomicMinEntryRowU64(&d_p_main[matched], r);
+                            }
+                        }
+                    }
+                }
+                if (matched == kEmptyRowId) {
+                    matched = ProbeOrInsertKeySlot(s_keys, r, h64, d_p_main, cap_mask, max_probe,
+                                                   &seg_cur);
+                    if (matched == kEmptyRowId) {
+                        atomicOr(d_p_ovf, 1u);
+                        aborted = true;
+                        break;
+                    }
+                    if (cgsl == kEmptyRowId) {
+                        const uint64_t dm =
+                            (static_cast<uint64_t>(tag32) << 32u) | static_cast<uint64_t>(r);
+                        if (AtomicCasU64(&s_cache_meta[ci], kEmptyEntryU64, dm) == kEmptyEntryU64) {
+                            __threadfence_block();
+                            (void)atomicExch(&s_cache_gslot[ci], matched);
+                        }
+                    }
+                }
+                wslot = slot_base + matched;
+                has_prev = true; prev_k0 = h64; prev_row = r; prev_wslot = wslot;
+            }
+        }
+        if (d_row_slots_or_null != nullptr) d_row_slots_or_null[wi] = wslot;
+        if constexpr (kHasVarcharMm) {
+            if (rp.has_varchar_mm != 0u) {
+                AccumulateVarcharMmWithCursor(s_aggs, s_slot_soa, rp.first_vn_mm_agg, wslot, r,
+                                              vn_pref_cur);
+            }
+        }
+        if (rp.cstar_mask != 0u) ++prev_cstar_run;
+        if (rp.num_coal >= 1u) {
+            RegCoalAccumSlot<kValXform ? 1 : 0>(s_aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+        }
+        if (rp.direct_mask != 0u) {
+            LocalMultiCombAccumDirectMask<kValXform ? 1 : 0, kCombSlots>(
+                s_aggs, s_slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                comb_on, wslot, r, &vlen_seg_hint);
+        }
+    }
+
+    if (!aborted && has_prev) {
+        LocalMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool,
+                                                 s_agg_off, s_agg_mode, comb_on, prev_wslot,
+                                                 prev_cstar_run, s0);
+    }
+    LocalMultiCombFlushToSoa<kCombSlots>(s_aggs, s_slot_soa, first_cstar, s_comb_slot, s_comb_pool,
+                                         s_agg_off, s_agg_mode, comb_on, d_p_ovf);
+}
+
+template <int kKeyMode>
+__global__ void A5BatchCompactMultiAggKernel(
+    GaggAggSet aggs, const A5BatchPartDesc *d_parts, const uint64_t *d_main,
+    const uint32_t *d_inline_rep, AggSoaSet slot_soa, const uint32_t *d_part_ovf,
+    uint32_t *d_slot_gid_or_null, uint32_t *d_rep_rows, AggSoaSet dst_soa, uint32_t *d_cursor) {
+    (void)d_inline_rep;
+    const uint32_t b = blockIdx.y;
+    if (d_part_ovf[b] != 0u) return;
+    const A5BatchPartDesc pd = d_parts[b];
+    const uint64_t cap = pd.ht_cap;
+    const uint64_t *d_p_main = d_main + pd.ht_off;
+    const uint32_t *d_p_rep = (kKeyMode == 1) ? (d_inline_rep + pd.slot_off) : nullptr;
+    const uint32_t slot_base = static_cast<uint32_t>(pd.slot_off);
+    __shared__ uint32_t s_scan[kBlockThreads], s_chunk[17], s_base;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < cap;
+         base += block_stride) {
+        const uint64_t sl = base + tid;
+        const uint64_t ent = (sl < cap) ? d_p_main[sl] : kEmptyEntryU64;
+        const bool active =
+            (sl < cap) && ((kKeyMode == 1) ? (ent != kEmptyInlineKey) : (ent != kEmptyEntryU64));
+        const uint32_t g = BlockCompactAlloc256(active ? 1u : 0u, d_cursor, s_scan, s_chunk, s_base);
+        if (active) {
+            const uint32_t wslot = slot_base + static_cast<uint32_t>(sl);
+            if (d_slot_gid_or_null != nullptr) d_slot_gid_or_null[wslot] = g;
+            d_rep_rows[g] =
+                (kKeyMode == 1) ? d_p_rep[sl] : static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+            CopySoaSlotToGroup(aggs, slot_soa, wslot, dst_soa, g);
+        }
+    }
+    if constexpr (kKeyMode == 1) {
+        if (blockIdx.x == 0u && tid == 0u && d_p_rep[cap] != kEmptyRowId) {
+            const uint32_t g = atomicAdd(d_cursor, 1u);
+            const uint32_t wslot = slot_base + static_cast<uint32_t>(cap);
+            if (d_slot_gid_or_null != nullptr) d_slot_gid_or_null[wslot] = g;
+            d_rep_rows[g] = d_p_rep[cap];
+            CopySoaSlotToGroup(aggs, slot_soa, wslot, dst_soa, g);
+        }
+    }
 }
 
 __global__ void A4CompactInline64MultiAggKernel(
@@ -1203,7 +1787,8 @@ __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids
     __shared__ SmemWord64 s_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ uint32_t s_miss_cnt;
-    const uint32_t comb_slots = SmemCombSetup(aggs, s_gid, s_pool, s_agg_off, false);
+    const uint32_t comb_slots =
+        SmemCombSetup(aggs, s_gid, s_pool, s_agg_off, false, num_groups);
     if (threadIdx.x == 0u) s_miss_cnt = 0u;
     __syncthreads();
 

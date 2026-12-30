@@ -148,7 +148,8 @@ __global__ void FastDistHistogramKernel(GaggAggDesc ad, const uint64_t *global_f
                                         uint64_t num_rows,
                                         uint32_t num_groups, uint32_t num_parts,
                                         uint32_t super_mask, uint32_t super_id,
-                                        uint32_t *d_block_hist) {
+                                        uint32_t *d_block_hist,
+                                        const uint32_t *d_slot_gid_or_null = nullptr) {
     __shared__ uint32_t s_hist[kFastDistMaxParts];
     const uint32_t tid = threadIdx.x;
     for (uint32_t p = tid; p < num_parts; p += kBlockThreads) s_hist[p] = 0u;
@@ -164,11 +165,14 @@ __global__ void FastDistHistogramKernel(GaggAggDesc ad, const uint64_t *global_f
 
     for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads) {
         const uint32_t gid =
-            kSingleGroup ? 0u : (d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u);
+            kSingleGroup ? 0u : ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if constexpr (!kSingleGroup) {
             if (gid >= num_groups) continue;
         } else if (d_row_gids_or_null != nullptr) {
-            if (StreamLoadU32(&d_row_gids_or_null[i]) == kInvalidGroupId) continue;
+            if (ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i) ==
+                kInvalidGroupId) {
+                continue;
+            }
         }
         const uint32_t r =
             d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
@@ -209,7 +213,8 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
                                       uint32_t num_groups, uint32_t num_parts, uint32_t super_mask,
                                       uint32_t super_id, const uint32_t *d_block_off,
                                       uint64_t *d_out_k0, uint64_t *d_out_k1, uint32_t *d_out_gid,
-                                      uint32_t *d_out_row) {
+                                      uint32_t *d_out_row,
+                                      const uint32_t *d_slot_gid_or_null = nullptr) {
     constexpr bool kHasK1 = (kMode == 2 || kMode == 3);
     constexpr bool kHasGid = (!kSingleGroup && kMode != 0);
     constexpr bool kHasRow = (kMode == 3);
@@ -223,6 +228,7 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
     __shared__ uint32_t s_tile_cnt[kFastDistMaxParts];
     __shared__ uint32_t s_tile_off[kFastDistMaxParts + 1u];
     __shared__ uint32_t s_gbase[kFastDistMaxParts];
+    __shared__ uint32_t s_chunk_sum[16u];
     __shared__ uint64_t s_buf_k0[kTileRows];
     __shared__ uint64_t s_buf_k1[kHasK1 ? kTileRows : 1u];
     __shared__ uint32_t s_buf_gid[kHasGid ? kTileRows : 1u];
@@ -263,12 +269,16 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
             if (idx < row_end) {
                 const uint32_t gid =
                     kSingleGroup ? 0u
-                                 : (d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[idx]) : 0u);
+                                 : ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null,
+                                                         idx);
                 bool ok = true;
                 if constexpr (!kSingleGroup) {
                     if (gid >= num_groups) ok = false;
                 } else if (d_row_gids_or_null != nullptr) {
-                    if (StreamLoadU32(&d_row_gids_or_null[idx]) == kInvalidGroupId) ok = false;
+                    if (ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, idx) ==
+                        kInvalidGroupId) {
+                        ok = false;
+                    }
                 }
                 if (ok) {
                     const uint32_t r = d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[idx])
@@ -297,16 +307,34 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
         }
         __syncthreads();
 
-        if (tid == 0u) {
-            uint32_t off = 0u;
-            for (uint32_t p = 0u; p < num_parts; ++p) {
+        // Portable 16-chunk parallel block scan over num_parts (16..512), wave32/wave64 safe.
+        const uint32_t chunk_len = (num_parts + 15u) >> 4u;
+        if (tid < 16u) {
+            const uint32_t pb = tid * chunk_len;
+            const uint32_t pe = (pb + chunk_len < num_parts) ? (pb + chunk_len) : num_parts;
+            uint32_t sum = 0u;
+            for (uint32_t p = pb; p < pe; ++p) {
                 const uint32_t c = s_tile_cnt[p];
-                s_tile_off[p] = off;
+                s_tile_off[p] = sum;
                 s_gbase[p] = s_cur[p];
                 s_cur[p] += c;
-                off += c;
+                sum += c;
+            }
+            s_chunk_sum[tid] = sum;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t off = 0u;
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                const uint32_t v = s_chunk_sum[c];
+                s_chunk_sum[c] = off;
+                off += v;
             }
             s_tile_off[num_parts] = off;
+        }
+        __syncthreads();
+        for (uint32_t p = tid; p < num_parts; p += kBlockThreads) {
+            s_tile_off[p] += s_chunk_sum[p / chunk_len];
         }
         __syncthreads();
 
@@ -347,7 +375,8 @@ template <bool kSingleGroup>
 __global__ void FastDistMode3PrehashKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                            const uint32_t *d_row_ids_or_null,
                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                           uint32_t num_groups, uint64_t *d_cache_k0) {
+                                           uint32_t num_groups, uint64_t *d_cache_k0,
+                                           const uint32_t *d_slot_gid_or_null = nullptr) {
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
@@ -358,10 +387,13 @@ __global__ void FastDistMode3PrehashKernel(GaggAggDesc ad, const uint64_t *globa
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
         bool ok = true;
         if constexpr (!kSingleGroup) {
-            const uint32_t gid = d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+            const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
             if (gid >= num_groups) ok = false;
         } else if (d_row_gids_or_null != nullptr) {
-            if (StreamLoadU32(&d_row_gids_or_null[i]) == kInvalidGroupId) ok = false;
+            if (ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i) ==
+                kInvalidGroupId) {
+                ok = false;
+            }
         }
         uint64_t k0 = 0ULL;
         if (ok) {
@@ -386,7 +418,8 @@ __global__ void FastDistHistogramCachedMode3Kernel(const uint64_t *d_cache_k0,
                                                    const uint32_t *d_row_gids_or_null,
                                                    uint64_t num_rows, uint32_t num_parts,
                                                    uint32_t super_mask, uint32_t super_id,
-                                                   uint32_t *d_block_hist) {
+                                                   uint32_t *d_block_hist,
+                                                   const uint32_t *d_slot_gid_or_null = nullptr) {
     __shared__ uint32_t s_hist[kFastDistMaxParts];
     const uint32_t tid = threadIdx.x;
     for (uint32_t p = tid; p < num_parts; p += kBlockThreads) s_hist[p] = 0u;
@@ -402,7 +435,7 @@ __global__ void FastDistHistogramCachedMode3Kernel(const uint64_t *d_cache_k0,
         if (k0 == 0ULL) continue;
         uint64_t h64 = k0;
         if constexpr (!kSingleGroup) {
-            const uint32_t gid = d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+            const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
             h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(gid)), k0);
             if (h64 == 0ULL) h64 = 1ULL;
         }
@@ -427,7 +460,8 @@ __global__ void FastDistScatterCachedMode3Kernel(const uint64_t *d_cache_k0,
                                                  uint64_t num_rows, uint32_t num_parts,
                                                  uint32_t super_mask, uint32_t super_id,
                                                  const uint32_t *d_block_off, uint64_t *d_out_k0,
-                                                 uint32_t *d_out_gid, uint32_t *d_out_row) {
+                                                 uint32_t *d_out_gid, uint32_t *d_out_row,
+                                                 const uint32_t *d_slot_gid_or_null = nullptr) {
     constexpr uint32_t kItemsPerThread = 4u;
     constexpr uint32_t kTileRows = kBlockThreads * kItemsPerThread;
     (void)d_out_gid;
@@ -436,6 +470,7 @@ __global__ void FastDistScatterCachedMode3Kernel(const uint64_t *d_cache_k0,
     __shared__ uint32_t s_tile_cnt[kFastDistMaxParts];
     __shared__ uint32_t s_tile_off[kFastDistMaxParts + 1u];
     __shared__ uint32_t s_gbase[kFastDistMaxParts];
+    __shared__ uint32_t s_chunk_sum[16u];
     __shared__ uint64_t s_buf_k0[kTileRows];
     __shared__ uint32_t s_buf_gid[kSingleGroup ? 1u : kTileRows];
     __shared__ uint32_t s_buf_row[kTileRows];
@@ -473,8 +508,8 @@ __global__ void FastDistScatterCachedMode3Kernel(const uint64_t *d_cache_k0,
                 if (k0 != 0ULL) {
                     const uint32_t gid =
                         kSingleGroup ? 0u
-                                     : (d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[idx])
-                                                           : 0u);
+                                     : ResolveDistinctRowGid(d_row_gids_or_null,
+                                                             d_slot_gid_or_null, idx);
                     uint64_t h64 = k0;
                     if constexpr (!kSingleGroup) {
                         h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(gid)), k0);
@@ -497,16 +532,34 @@ __global__ void FastDistScatterCachedMode3Kernel(const uint64_t *d_cache_k0,
         }
         __syncthreads();
 
-        if (tid == 0u) {
-            uint32_t off = 0u;
-            for (uint32_t p = 0u; p < num_parts; ++p) {
+        // Portable 16-chunk parallel block scan over num_parts (16..512), wave32/wave64 safe.
+        const uint32_t chunk_len = (num_parts + 15u) >> 4u;
+        if (tid < 16u) {
+            const uint32_t pb = tid * chunk_len;
+            const uint32_t pe = (pb + chunk_len < num_parts) ? (pb + chunk_len) : num_parts;
+            uint32_t sum = 0u;
+            for (uint32_t p = pb; p < pe; ++p) {
                 const uint32_t c = s_tile_cnt[p];
-                s_tile_off[p] = off;
+                s_tile_off[p] = sum;
                 s_gbase[p] = s_cur[p];
                 s_cur[p] += c;
-                off += c;
+                sum += c;
+            }
+            s_chunk_sum[tid] = sum;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t off = 0u;
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                const uint32_t v = s_chunk_sum[c];
+                s_chunk_sum[c] = off;
+                off += v;
             }
             s_tile_off[num_parts] = off;
+        }
+        __syncthreads();
+        for (uint32_t p = tid; p < num_parts; p += kBlockThreads) {
+            s_tile_off[p] += s_chunk_sum[p / chunk_len];
         }
         __syncthreads();
 
@@ -552,7 +605,8 @@ __global__ void SampleFixed64DistinctNdvKernel(GaggAggDesc ad, const uint64_t *g
                                                const uint32_t *d_row_ids_or_null,
                                                const uint32_t *d_row_gids_or_null,
                                                uint64_t num_rows, uint32_t num_groups,
-                                               uint64_t step, uint32_t *d_stats_out) {
+                                               uint64_t step, uint32_t *d_stats_out,
+                                               const uint32_t *d_slot_gid_or_null = nullptr) {
     constexpr uint32_t kNdvSampleRows = 16384u;
     constexpr uint32_t kNdvSmemCap = 8192u;
     constexpr uint32_t kNdvSmemMask = kNdvSmemCap - 1u;
@@ -575,11 +629,14 @@ __global__ void SampleFixed64DistinctNdvKernel(GaggAggDesc ad, const uint64_t *g
         const uint64_t i = static_cast<uint64_t>(idx) * step;
         if (i >= num_rows) break;
         const uint32_t gid =
-            single_g ? 0u : (d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u);
+            single_g ? 0u : ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (!single_g) {
             if (gid >= num_groups) continue;
         } else if (d_row_gids_or_null != nullptr) {
-            if (StreamLoadU32(&d_row_gids_or_null[i]) == kInvalidGroupId) continue;
+            if (ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i) ==
+                kInvalidGroupId) {
+                continue;
+            }
         }
         const uint32_t r =
             d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
@@ -632,6 +689,118 @@ __global__ void SampleFixed64DistinctNdvKernel(GaggAggDesc ad, const uint64_t *g
     if (tid < 4u) d_stats_out[tid] = s_stats[tid];
 }
 
+// 1-block strided partition distinct-density estimator over already-scattered partition items
+// (zero string reads; 32 KiB SMEM hash set) used to size L2-resident part_ht_cap accurately.
+template <int kMode, bool kSingleGroup>
+__global__ void SamplePartDistinctDensityKernel(const uint64_t *d_part_k0,
+                                                const uint64_t *d_part_k1,
+                                                const uint32_t *d_part_gid, uint32_t p_begin,
+                                                uint32_t np, uint32_t *d_stats_out) {
+    (void)d_part_k1;
+    (void)d_part_gid;
+    constexpr uint32_t kSampleCap = 16384u;
+    constexpr uint32_t kSmemCap = 8192u;
+    constexpr uint32_t kSmemMask = kSmemCap - 1u;
+    __shared__ uint32_t s_ht[kSmemCap];
+    __shared__ uint32_t s_stats[4];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t s = tid; s < kSmemCap; s += kBlockThreads) s_ht[s] = 0u;
+    if (tid < 4u) s_stats[tid] = 0u;
+    __syncthreads();
+
+    uint32_t step = (np > kSampleCap) ? (np / kSampleCap) : 1u;
+    if (step > 1u && (step & 1u) == 0u) --step;
+    uint32_t local_valid = 0u, local_unique = 0u, local_ge2 = 0u;
+    for (uint32_t idx = tid; idx < kSampleCap; idx += kBlockThreads) {
+        const uint64_t li = static_cast<uint64_t>(idx) * step;
+        if (li >= np) break;
+        const uint64_t gi = static_cast<uint64_t>(p_begin) + li;
+        const uint64_t k0 = StreamLoadU64(&d_part_k0[gi]);
+        uint64_t h64 = 0ULL;
+        if constexpr (kMode == 0) {
+            h64 = SplitMix64(k0);
+        } else if constexpr (kMode == 1) {
+            const uint32_t gid = StreamLoadU32(&d_part_gid[gi]);
+            h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(gid)), SplitMix64(k0));
+        } else if constexpr (kMode == 2) {
+            const uint64_t k1 = StreamLoadU64(&d_part_k1[gi]);
+            h64 = CombineHash64(SplitMix64(k0), SplitMix64(k1));
+            if constexpr (!kSingleGroup) {
+                h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(StreamLoadU32(&d_part_gid[gi]))),
+                                    h64);
+            }
+        } else {
+            h64 = k0;
+            if constexpr (!kSingleGroup) {
+                h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(StreamLoadU32(&d_part_gid[gi]))),
+                                    h64);
+            }
+        }
+        if (h64 == 0ULL) h64 = 1ULL;
+        ++local_valid;
+        uint32_t tag = (static_cast<uint32_t>(h64 >> 33u) << 1u);
+        if (tag == 0u) tag = 2u;
+        uint32_t sl = static_cast<uint32_t>(h64) & kSmemMask;
+        bool placed = false;
+        for (uint32_t probe = 0u; probe < 32u; ++probe) {
+            uint32_t cur = atomicOr(&s_ht[sl], 0u);
+            if (cur == 0u) {
+                const uint32_t prev = atomicCAS(&s_ht[sl], 0u, tag);
+                if (prev == 0u) {
+                    ++local_unique;
+                    placed = true;
+                    break;
+                }
+                cur = prev;
+            }
+            if ((cur & ~1u) == tag) {
+                if ((cur & 1u) == 0u) {
+                    const uint32_t prev = atomicOr(&s_ht[sl], 1u);
+                    if ((prev & 1u) == 0u) ++local_ge2;
+                }
+                placed = true;
+                break;
+            }
+            sl = (sl + 1u) & kSmemMask;
+        }
+        if (!placed) {
+            atomicOr(&s_stats[3], 1u);
+            break;
+        }
+    }
+    __syncthreads();
+    if (local_valid != 0u) atomicAdd(&s_stats[0], local_valid);
+    if (local_unique != 0u) atomicAdd(&s_stats[1], local_unique);
+    if (local_ge2 != 0u) atomicAdd(&s_stats[2], local_ge2);
+    __syncthreads();
+    if (tid < 4u) d_stats_out[tid] = s_stats[tid];
+}
+
+inline uint64_t EstimateDistinctNdvFromSample(uint32_t valid_cnt, uint32_t unique_cnt,
+                                              uint32_t ge2_cnt, uint32_t saturated,
+                                              uint64_t population) {
+    if (saturated != 0u) return population;
+    if (valid_cnt == 0u || unique_cnt == 0u) return 0ULL;
+    const uint64_t s_valid = valid_cnt;
+    const uint64_t s_dist = unique_cnt;
+    const uint64_t s_ge2 = ge2_cnt;
+    const uint64_t singletons = (s_dist > s_ge2) ? (s_dist - s_ge2) : 0ULL;
+    if (singletons == 0ULL) return s_dist;
+    if (s_ge2 == 0ULL) return population;
+    const uint64_t chao_add = (singletons * singletons) / (2ULL * s_ge2);
+    uint64_t est = (chao_add > population - s_dist) ? population : (s_dist + chao_add);
+    if (singletons * 4ULL > s_valid) {
+        const double gt_lin =
+            static_cast<double>(s_dist) *
+            (static_cast<double>(population) / static_cast<double>(s_valid)) *
+            (static_cast<double>(singletons) / static_cast<double>(s_dist)) * 0.5;
+        const uint64_t gt_est =
+            static_cast<uint64_t>(std::min<double>(static_cast<double>(population), gt_lin));
+        if (gt_est > est) est = gt_est;
+    }
+    return std::min<uint64_t>(population, std::max<uint64_t>(s_dist, est));
+}
+
 template <int kMode, bool kSingleGroup>
 __launch_bounds__(256, 4)
 __global__ void FastDistBatchDedupKernel(
@@ -659,18 +828,24 @@ __global__ void FastDistBatchDedupKernel(
 
     __shared__ uint64_t s_cnt[kBlockThreads];
     __shared__ uint32_t s_gid[kSingleGroup ? 1u : kBlockThreads];
+    __shared__ uint32_t s_ovf;
     const uint32_t tid = threadIdx.x;
     const bool direct_smem = !kSingleGroup && (num_groups <= kBlockThreads);
     s_cnt[tid] = 0ULL;
     if constexpr (!kSingleGroup) s_gid[tid] = kInvalidGroupId;
+    if (tid == 0u) s_ovf = 0u;
     __syncthreads();
 
     const uint8_t has_k1_val = (kMode == 2 || (kMode == 3 && d_part_k1 != nullptr)) ? 1u : 0u;
     const uint64_t base_off = static_cast<uint64_t>(b) * part_ht_cap;
-    uint64_t *d_main = d_batch_main + base_off;
-    uint64_t *d_v0 = (kMode != 0) ? (d_batch_v0 + base_off) : nullptr;
+    uint64_t *d_main = (kMode != 1) ? (d_batch_main + base_off) : nullptr;
+    DistinctSlot128 *d_m1 =
+        (kMode == 1) ? (reinterpret_cast<DistinctSlot128 *>(d_batch_main) + base_off) : nullptr;
+    uint64_t *d_v0 = (kMode > 1) ? (d_batch_v0 + base_off) : nullptr;
     uint64_t *d_v1 = (has_k1_val != 0u && d_batch_v1 != nullptr) ? (d_batch_v1 + base_off) : nullptr;
     uint32_t *d_srow = (kMode == 3 && !kSingleGroup) ? (d_batch_srow + base_off) : nullptr;
+    (void)d_main;
+    (void)d_m1;
 
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
@@ -716,6 +891,160 @@ __global__ void FastDistBatchDedupKernel(
     uint32_t iter = 0u;
     bool aborted = false;
 
+    if constexpr (kMode == 0 || kMode == 1) {
+        for (uint64_t base = row_begin; base < row_end; base += kBlockThreads, ++iter) {
+            if ((iter & 15u) == 0u) {
+                uint32_t ov = *reinterpret_cast<const volatile uint32_t *>(d_overflow);
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                ov = __any_sync(0xFFFFFFFFu, ov != 0u) ? 1u : 0u;
+#endif
+                if (ov != 0u) {
+                    aborted = true;
+                    break;
+                }
+            }
+            const uint64_t li = base + tid;
+            bool active = (li < row_end);
+            uint64_t gi = 0ULL;
+            uint64_t k0 = 0ULL;
+            uint32_t gid = 0u;
+            if (active) {
+                gi = static_cast<uint64_t>(p_begin) + li;
+                k0 = StreamLoadU64(&d_part_k0[gi]);
+                gid = kSingleGroup
+                          ? 0u
+                          : ((kMode == 0) ? static_cast<uint32_t>(k0 >> 32u)
+                                          : StreamLoadU32(&d_part_gid[gi]));
+                if (has_prev && k0 == prev_k0 && (kSingleGroup || kMode == 0 || gid == prev_gid)) {
+                    active = false;
+                } else {
+                    has_prev = true;
+                    prev_k0 = k0;
+                    prev_gid = gid;
+                }
+            }
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            {
+                const uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, active);
+                if (active) {
+                    uint32_t match_mask = __match_any_sync(active_mask, k0);
+                    if constexpr (kMode == 1) {
+                        match_mask &= __match_any_sync(active_mask, gid);
+                    }
+                    const uint32_t leader =
+                        static_cast<uint32_t>(__ffs(static_cast<int>(match_mask)) - 1);
+                    if ((tid & 31u) != leader) active = false;
+                }
+            }
+#endif
+            bool lane_ovf = false;
+            if (active) {
+                if constexpr (kMode == 0) {
+                    const uint64_t h64 = SplitMix64(k0);
+                    if (sub_mask == 0u || (static_cast<uint32_t>(h64 >> 36u) & sub_mask) == sub_id) {
+                        if (k0 == kEmptyInlineKey) {
+                            if (*reinterpret_cast<const volatile uint32_t *>(&d_batch_sent[b]) ==
+                                0u) {
+                                if (atomicCAS(&d_batch_sent[b], 0u, 1u) == 0u) emit_unique(gid);
+                            }
+                        } else {
+                            uint64_t sl = h64 & cap_mask;
+                            bool ok = false;
+                            for (uint64_t step = 0ULL; step < max_probe; ++step) {
+                                const uint64_t cur = d_main[sl];
+                                if (cur == k0) {
+                                    ok = true;
+                                    break;
+                                }
+                                if (cur == kEmptyInlineKey) {
+                                    const uint64_t prev =
+                                        AtomicCasU64(&d_main[sl], kEmptyInlineKey, k0);
+                                    if (prev == kEmptyInlineKey) {
+                                        emit_unique(gid);
+                                        ok = true;
+                                        break;
+                                    }
+                                    if (prev == k0) {
+                                        ok = true;
+                                        break;
+                                    }
+                                }
+                                sl = (sl + 1ULL) & cap_mask;
+                            }
+                            if (!ok) {
+                                atomicOr(d_overflow, 1u);
+                                lane_ovf = true;
+                            }
+                        }
+                    }
+                } else {
+                    uint64_t h64 =
+                        CombineHash64(SplitMix64(static_cast<uint64_t>(gid)), SplitMix64(k0));
+                    if (h64 == 0ULL) h64 = 1ULL;
+                    if (sub_mask == 0u || (static_cast<uint32_t>(h64 >> 36u) & sub_mask) == sub_id) {
+                        const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
+                        const uint64_t desired_pending =
+                            (static_cast<uint64_t>(tag31) << 33u) |
+                            static_cast<uint64_t>(static_cast<uint32_t>(gi));
+                        const uint64_t desired_ready =
+                            (static_cast<uint64_t>(tag31) << 33u) | (1ULL << 32u) |
+                            static_cast<uint64_t>(gid);
+                        uint64_t sl = h64 & cap_mask;
+                        bool ok = false;
+                        for (uint64_t step = 0ULL; step < max_probe; ++step) {
+                            uint64_t cur = AtomicLoadAcquireU64(&d_m1[sl].meta);
+                            if (cur == kEmptyEntryU64) {
+                                const uint64_t prev =
+                                    AtomicCasU64(&d_m1[sl].meta, kEmptyEntryU64, desired_pending);
+                                if (prev == kEmptyEntryU64) {
+                                    d_m1[sl].val = k0;
+                                    AtomicStoreReleaseU64(&d_m1[sl].meta, desired_ready);
+                                    emit_unique(gid);
+                                    ok = true;
+                                    break;
+                                }
+                                cur = (((prev >> 32u) & 1ULL) != 0ULL)
+                                          ? AtomicLoadAcquireU64(&d_m1[sl].meta)
+                                          : prev;
+                            }
+                            if (static_cast<uint32_t>(cur >> 33u) == tag31) {
+                                if (((cur >> 32u) & 1ULL) != 0ULL) {
+                                    if (static_cast<uint32_t>(cur & 0xFFFFFFFFULL) == gid &&
+                                        *reinterpret_cast<const volatile uint64_t *>(
+                                            &d_m1[sl].val) == k0) {
+                                        ok = true;
+                                        break;
+                                    }
+                                } else {
+                                    const uint32_t cgi = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+                                    if (d_part_gid[cgi] == gid && d_part_k0[cgi] == k0) {
+                                        ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            sl = (sl + 1ULL) & cap_mask;
+                        }
+                        if (!ok) {
+                            atomicOr(d_overflow, 1u);
+                            lane_ovf = true;
+                        }
+                    }
+                }
+            }
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (__any_sync(0xFFFFFFFFu, lane_ovf)) {
+                aborted = true;
+                break;
+            }
+#else
+            if (lane_ovf) {
+                aborted = true;
+                break;
+            }
+#endif
+        }
+    } else {
     for (uint64_t li = row_begin + tid; li < row_end; li += kBlockThreads, ++iter) {
         if ((iter & 15u) == 0u &&
             *reinterpret_cast<const volatile uint32_t *>(d_overflow) != 0u) {
@@ -725,15 +1054,11 @@ __global__ void FastDistBatchDedupKernel(
         const uint64_t gi = static_cast<uint64_t>(p_begin) + li;
         const uint64_t k0 = StreamLoadU64(&d_part_k0[gi]);
         const uint64_t k1 = (has_k1_val != 0u) ? StreamLoadU64(&d_part_k1[gi]) : 0ULL;
-        const uint32_t gid =
-            kSingleGroup ? 0u
-                         : ((kMode == 0) ? static_cast<uint32_t>(k0 >> 32u)
-                                         : StreamLoadU32(&d_part_gid[gi]));
+        const uint32_t gid = kSingleGroup ? 0u : StreamLoadU32(&d_part_gid[gi]);
         const uint32_t r = (kMode == 3) ? StreamLoadU32(&d_part_row[gi]) : 0u;
 
-        if (has_prev && k0 == prev_k0 && (kSingleGroup || kMode == 0 || gid == prev_gid)) {
-            if constexpr (kMode < 2) continue;
-            else if constexpr (kMode == 2) { if (k1 == prev_k1) continue; }
+        if (has_prev && k0 == prev_k0 && (kSingleGroup || gid == prev_gid)) {
+            if constexpr (kMode == 2) { if (k1 == prev_k1) continue; }
             else if (FastDistMode3Equal(col, has_ld_canon, has_k1_val, prev_k1, k1, prev_row, r)) continue;
         }
         has_prev = true;
@@ -742,49 +1067,9 @@ __global__ void FastDistBatchDedupKernel(
         prev_gid = gid;
         prev_row = r;
 
-        if constexpr (kMode == 0) {
-            const uint64_t h64 = SplitMix64(k0);
-            if (sub_mask != 0u && (static_cast<uint32_t>(h64 >> 36u) & sub_mask) != sub_id) {
-                continue;
-            }
-            if (k0 == kEmptyInlineKey) {
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_batch_sent[b]) == 0u) {
-                    if (atomicCAS(&d_batch_sent[b], 0u, 1u) == 0u) emit_unique(gid);
-                }
-                continue;
-            }
-            uint64_t sl = h64 & cap_mask;
-            bool ok = false;
-            for (uint64_t step = 0ULL; step < max_probe; ++step) {
-                const uint64_t cur = d_main[sl];
-                if (cur == k0) {
-                    ok = true;
-                    break;
-                }
-                if (cur == kEmptyInlineKey) {
-                    const uint64_t prev = AtomicCasU64(&d_main[sl], kEmptyInlineKey, k0);
-                    if (prev == kEmptyInlineKey) {
-                        emit_unique(gid);
-                        ok = true;
-                        break;
-                    }
-                    if (prev == k0) {
-                        ok = true;
-                        break;
-                    }
-                }
-                sl = (sl + 1ULL) & cap_mask;
-            }
-            if (!ok) {
-                atomicOr(d_overflow, 1u);
-                aborted = true;
-                break;
-            }
-        } else {
+        {
             uint64_t h64 = 0ULL;
-            if constexpr (kMode == 1) {
-                h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(gid)), SplitMix64(k0));
-            } else if constexpr (kMode == 2) {
+            if constexpr (kMode == 2) {
                 h64 = CombineHash64(SplitMix64(k0), SplitMix64(k1));
                 if constexpr (!kSingleGroup) {
                     h64 = CombineHash64(SplitMix64(static_cast<uint64_t>(gid)), h64);
@@ -831,13 +1116,7 @@ __global__ void FastDistBatchDedupKernel(
                     const bool is_ready = (((cur >> 32u) & 1ULL) != 0ULL);
                     if (is_ready) {
                         const uint32_t clow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                        if constexpr (kMode == 1) {
-                            if (clow == gid &&
-                                *reinterpret_cast<const volatile uint64_t *>(&d_v0[sl]) == k0) {
-                                ok = true;
-                                break;
-                            }
-                        } else if constexpr (kMode == 2) {
+                        if constexpr (kMode == 2) {
                             if ((kSingleGroup || clow == gid) &&
                                 *reinterpret_cast<const volatile uint64_t *>(&d_v0[sl]) == k0 &&
                                 *reinterpret_cast<const volatile uint64_t *>(&d_v1[sl]) == k1) {
@@ -864,12 +1143,7 @@ __global__ void FastDistBatchDedupKernel(
                         }
                     } else {
                         const uint32_t cgi = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                        if constexpr (kMode == 1) {
-                            if (d_part_gid[cgi] == gid && d_part_k0[cgi] == k0) {
-                                ok = true;
-                                break;
-                            }
-                        } else if constexpr (kMode == 2) {
+                        if constexpr (kMode == 2) {
                             if ((kSingleGroup || d_part_gid[cgi] == gid) &&
                                 d_part_k0[cgi] == k0 && d_part_k1[cgi] == k1) {
                                 ok = true;
@@ -896,6 +1170,7 @@ __global__ void FastDistBatchDedupKernel(
             }
         }
     }
+    }
 
     if constexpr (!kSingleGroup) {
         if (!aborted) flush_gid_cnt(prev_out_gid, prev_out_cnt);
@@ -903,8 +1178,9 @@ __global__ void FastDistBatchDedupKernel(
         s_cnt[tid] = aborted ? 0ULL : local_single_new;
     }
     __syncthreads();
-
-    if (*reinterpret_cast<const volatile uint32_t *>(d_overflow) != 0u) return;
+    if (tid == 0u) s_ovf = *reinterpret_cast<const volatile uint32_t *>(d_overflow);
+    __syncthreads();
+    if (s_ovf != 0u) return;
     if constexpr (kSingleGroup) {
         for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
             if (tid < s) s_cnt[tid] += s_cnt[tid + s];
@@ -936,7 +1212,7 @@ bool SampleFixed64DistinctNdv(hipStream_t stream, uint8_t *h_meta, const GaggAgg
                               const uint64_t *d_global_filter, const uint32_t *d_row_ids_or_null,
                               const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                               uint64_t num_groups, ScratchBudgetTracker &tracker,
-                              Fixed64NdvSampleResult &out) {
+                              Fixed64NdvSampleResult &out, const uint32_t *d_slot_gid_or_null) {
     out = Fixed64NdvSampleResult{};
     if (num_rows < 16384ULL || num_groups == 0ULL || num_groups > kInvalidGroupId) return false;
     DeviceBuf d_stats;
@@ -948,7 +1224,7 @@ bool SampleFixed64DistinctNdv(hipStream_t stream, uint8_t *h_meta, const GaggAgg
     if (step == 0ULL) step = 1ULL;
     SampleFixed64DistinctNdvKernel<<<1u, kBlockThreads, 0, stream>>>(
         agg, d_global_filter, d_row_ids_or_null, d_row_gids_or_null, num_rows,
-        static_cast<uint32_t>(num_groups), step, d_stats.As<uint32_t>());
+        static_cast<uint32_t>(num_groups), step, d_stats.As<uint32_t>(), d_slot_gid_or_null);
     uint32_t h_st[4] = {0u, 0u, 0u, 0u};
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_meta, d_stats.ptr, sizeof(h_st), hipMemcpyDeviceToHost, stream)) ||
@@ -961,36 +1237,8 @@ bool SampleFixed64DistinctNdv(hipStream_t stream, uint8_t *h_meta, const GaggAgg
     out.unique_count = h_st[1];
     out.ge2_count = h_st[2];
     out.saturated = h_st[3];
-    if (out.saturated != 0u) {
-        out.est_ndv = num_rows;
-        return true;
-    }
-    if (out.valid_count == 0u || out.unique_count == 0u) {
-        out.est_ndv = 0ULL;
-        return true;
-    }
-    const uint64_t s_valid = out.valid_count;
-    const uint64_t s_dist = out.unique_count;
-    const uint64_t s_ge2 = out.ge2_count;
-    const uint64_t singletons = (s_dist > s_ge2) ? (s_dist - s_ge2) : 0ULL;
-    if (singletons == 0ULL) {
-        out.est_ndv = s_dist;
-    } else if (s_ge2 == 0ULL) {
-        out.est_ndv = num_rows;
-    } else {
-        const uint64_t chao_add = (singletons * singletons) / (2ULL * s_ge2);
-        uint64_t est = (chao_add > num_rows - s_dist) ? num_rows : (s_dist + chao_add);
-        if (singletons * 4ULL > s_valid) {
-            const double gt_lin =
-                static_cast<double>(s_dist) *
-                (static_cast<double>(num_rows) / static_cast<double>(s_valid)) *
-                (static_cast<double>(singletons) / static_cast<double>(s_dist)) * 0.5;
-            const uint64_t gt_est =
-                static_cast<uint64_t>(std::min<double>(static_cast<double>(num_rows), gt_lin));
-            if (gt_est > est) est = gt_est;
-        }
-        out.est_ndv = std::min<uint64_t>(num_rows, std::max<uint64_t>(s_dist, est));
-    }
+    out.est_ndv = EstimateDistinctNdvFromSample(out.valid_count, out.unique_count, out.ge2_count,
+                                                out.saturated, num_rows);
     return true;
 }
 
@@ -1000,7 +1248,8 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
                                              const uint32_t *d_row_ids_or_null,
                                              const uint32_t *d_row_gids, uint64_t num_rows,
                                              uint64_t num_groups, uint64_t *d_counts_out,
-                                             ScratchBudgetTracker &tracker, bool &done_out) {
+                                             ScratchBudgetTracker &tracker, bool &done_out,
+                                             const uint32_t *d_slot_gid_or_null) {
     done_out = false;
     if (ad.distinct_tier_hint == TENZZA_AGG_DISTINCT_SORT_DEDUP || num_groups == 0ULL ||
         num_groups > kInvalidGroupId || num_rows < 16384ULL || num_rows >= kInvalidGroupId) {
@@ -1169,11 +1418,11 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         if (single_g) {
             FastDistMode3PrehashKernel<true><<<pre_blocks, kBlockThreads, 0, stream>>>(
                 ad, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, 1u,
-                d_cache_k0.As<uint64_t>());
+                d_cache_k0.As<uint64_t>(), d_slot_gid_or_null);
         } else {
             FastDistMode3PrehashKernel<false><<<pre_blocks, kBlockThreads, 0, stream>>>(
                 ad, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
-                static_cast<uint32_t>(num_groups), d_cache_k0.As<uint64_t>());
+                static_cast<uint32_t>(num_groups), d_cache_k0.As<uint64_t>(), d_slot_gid_or_null);
         }
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         use_k0_cache = true;
@@ -1241,12 +1490,12 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
             if (single_g) {
                 FastDistHistogramCachedMode3Kernel<true><<<hist_blocks, kBlockThreads, 0, stream>>>(
                     d_cache_k0.As<uint64_t>(), d_row_gids, num_rows, num_parts, super_mask,
-                    super_id, d_hist);
+                    super_id, d_hist, d_slot_gid_or_null);
             } else {
                 FastDistHistogramCachedMode3Kernel<false>
                     <<<hist_blocks, kBlockThreads, 0, stream>>>(
                         d_cache_k0.As<uint64_t>(), d_row_gids, num_rows, num_parts, super_mask,
-                        super_id, d_hist);
+                        super_id, d_hist, d_slot_gid_or_null);
             }
             return;
         }
@@ -1254,7 +1503,8 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
             FastDistHistogramKernel<decltype(mt)::value, decltype(st)::value>
                 <<<hist_blocks, kBlockThreads, 0, stream>>>(
                     ad, d_global_filter, d_row_ids_or_null, d_row_gids, d_ld_pfx_ptr, d_ld_can_ptr,
-                    num_rows, static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id, d_hist);
+                    num_rows, static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id,
+                    d_hist, d_slot_gid_or_null);
         });
     };
     auto dispatch_scatter = [&](uint32_t super_mask, uint32_t super_id, const uint32_t *d_boff,
@@ -1263,11 +1513,11 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
             if (single_g) {
                 FastDistScatterCachedMode3Kernel<true><<<hist_blocks, kBlockThreads, 0, stream>>>(
                     d_cache_k0.As<uint64_t>(), d_row_ids_or_null, d_row_gids, num_rows, num_parts,
-                    super_mask, super_id, d_boff, pk0, pgid, prow);
+                    super_mask, super_id, d_boff, pk0, pgid, prow, d_slot_gid_or_null);
             } else {
                 FastDistScatterCachedMode3Kernel<false><<<hist_blocks, kBlockThreads, 0, stream>>>(
                     d_cache_k0.As<uint64_t>(), d_row_ids_or_null, d_row_gids, num_rows, num_parts,
-                    super_mask, super_id, d_boff, pk0, pgid, prow);
+                    super_mask, super_id, d_boff, pk0, pgid, prow, d_slot_gid_or_null);
             }
             return;
         }
@@ -1276,7 +1526,7 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
                 <<<hist_blocks, kBlockThreads, 0, stream>>>(
                     ad, d_global_filter, d_row_ids_or_null, d_row_gids, d_ld_pfx_ptr, d_ld_can_ptr,
                     num_rows, static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id,
-                    d_boff, pk0, pk1, pgid, prow);
+                    d_boff, pk0, pk1, pgid, prow, d_slot_gid_or_null);
         });
     };
     auto dispatch_dedup = [&](dim3 bgrid, const uint64_t *pk0, const uint64_t *pk1,
@@ -1409,6 +1659,7 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         normal_parts.clear();
         skewed_parts.clear();
         uint32_t normal_max_np = 0u;
+        uint32_t normal_max_p = 0u;
         for (uint32_t p = 0u; p < num_parts; ++p) {
             const uint32_t np = h_part_off[p + 1u] - h_part_off[p];
             if (np == 0u) continue;
@@ -1416,96 +1667,189 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
                 NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(np) * 2ULL));
             if (need_cap <= normal_cap_limit) {
                 normal_parts.push_back(p);
-                if (np > normal_max_np) normal_max_np = np;
+                if (np > normal_max_np) {
+                    normal_max_np = np;
+                    normal_max_p = p;
+                }
             } else {
                 skewed_parts.push_back(p);
             }
         }
 
-        // 1. Batched L2-resident dedup for all normal partitions: part_ht_cap >= 2 * np
-        // mathematically guarantees load factor <= 0.50 and ZERO overflows on Attempt 0.
+        // 1. Batched L2-resident dedup for all normal partitions with sampled distinct density
+        // sizing (and safe 4x overflow retry up to exact_max_cap = NextPow2(2 * normal_max_np)).
         if (!normal_parts.empty()) {
-            const uint64_t part_ht_cap =
-                NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(normal_max_np) * 2ULL));
-            const uint64_t per_part_ws = part_ht_cap * slot_bytes;
-            if (per_part_ws > rem_budget) {
-                (void)hipMemsetAsync(d_counts_out, 0,
-                                     static_cast<size_t>(num_groups) * sizeof(uint64_t), stream);
-                return TENZZA_AGG_OK;
-            }
             const uint32_t num_norm = static_cast<uint32_t>(normal_parts.size());
-            uint32_t batch_cnt = 1u;
-            while ((batch_cnt << 1u) <= num_norm &&
-                   static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_target) {
-                batch_cnt <<= 1u;
+            const size_t main_elem_bytes =
+                (mode == 1) ? sizeof(DistinctSlot128) : sizeof(uint64_t);
+            const uint64_t exact_max_cap =
+                NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(normal_max_np) * 2ULL));
+            const uint64_t exact_per_part_ws = exact_max_cap * slot_bytes;
+            const uint64_t exact_total_ws =
+                static_cast<uint64_t>(num_norm) * exact_per_part_ws;
+            uint64_t part_ht_cap = exact_max_cap;
+            // Only pay the 1-block density sample + stream sync when the unsampled HT working set
+            // materially exceeds L2 capacity (>= 4 L2 waves) so avoiding memset/waves beats the
+            // sync cost, and require >= 4x HT shrink with conservative headroom to avoid retries.
+            if (normal_max_np >= 4096u && exact_total_ws >= l2_target * 4ULL) {
+                DeviceBuf d_samp_stats(stream);
+                if (d_samp_stats.Alloc(sizeof(uint32_t) * 4u, &tracker)) {
+                    dispatch_ms([&](auto mt, auto st) {
+                        SamplePartDistinctDensityKernel<decltype(mt)::value, decltype(st)::value>
+                            <<<1u, kBlockThreads, 0, stream>>>(
+                                d_part_k0.As<uint64_t>(),
+                                has_k1 ? d_part_k1.As<uint64_t>() : nullptr,
+                                has_gid ? d_part_gid.As<uint32_t>() : nullptr,
+                                h_part_off[normal_max_p], normal_max_np,
+                                d_samp_stats.As<uint32_t>());
+                    });
+                    uint32_t h_st[4] = {0u, 0u, 0u, 0u};
+                    if (!HipFail(hipGetLastError()) &&
+                        !HipFail(hipMemcpyAsync(h_meta, d_samp_stats.ptr, sizeof(h_st),
+                                                hipMemcpyDeviceToHost, stream)) &&
+                        FastDistSyncStream(stream)) {
+                        std::memcpy(h_st, h_meta, sizeof(h_st));
+                        const uint64_t est_ndv = EstimateDistinctNdvFromSample(
+                            h_st[0], h_st[1], h_st[2], h_st[3],
+                            static_cast<uint64_t>(normal_max_np));
+                        if (h_st[3] == 0u) {
+                            const uint64_t cand_cap =
+                                NextPow2(std::max<uint64_t>(1024ULL, est_ndv * 6ULL));
+                            if (cand_cap <= (exact_max_cap >> 2u)) {
+                                part_ht_cap = cand_cap;
+                            }
+                        }
+                    }
+                }
             }
-            while (batch_cnt > 1u &&
-                   (static_cast<uint64_t>(batch_cnt) * per_part_ws > rem_budget ||
-                    (tracker.budget_bytes > 0ULL &&
-                     !tracker.CanReserve(static_cast<uint64_t>(batch_cnt) * per_part_ws + 4096ULL)))) {
-                batch_cnt >>= 1u;
-            }
-            const uint64_t total_slots = static_cast<uint64_t>(batch_cnt) * part_ht_cap;
-            DeviceBuf d_bmain, d_bv0, d_bv1, d_bsrow, d_bsent;
-            StreamSyncGuard norm_guard;
-            if (!d_bmain.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker) ||
-                (mode != 0 &&
-                 !d_bv0.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker)) ||
-                (has_k1 &&
-                 !d_bv1.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker)) ||
-                (mode == 3 && !single_g &&
-                 !d_bsrow.Alloc(static_cast<size_t>(total_slots) * sizeof(uint32_t), &tracker)) ||
-                (mode == 0 &&
-                 !d_bsent.Alloc(static_cast<size_t>(batch_cnt) * sizeof(uint32_t), &tracker))) {
-                (void)hipMemsetAsync(d_counts_out, 0,
-                                     static_cast<size_t>(num_groups) * sizeof(uint64_t), stream);
-                return TENZZA_AGG_OK;
-            }
-            norm_guard.Arm(stream);
+
             if (!StageH2DAsync(d_part_ids.ptr, normal_parts.data(),
-                               static_cast<size_t>(num_norm) * sizeof(uint32_t), stream) ||
-                HipFail(hipMemsetAsync(d_overflow.ptr, 0, sizeof(uint32_t), stream))) {
+                               static_cast<size_t>(num_norm) * sizeof(uint32_t), stream)) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            const uint32_t blocks_per_part = std::max<uint32_t>(
-                1u, std::min<uint32_t>(
-                        (sm_cnt * 4u + batch_cnt - 1u) / batch_cnt,
-                        std::max<uint32_t>(1u, GridBlocksFor(std::max<uint32_t>(1u, normal_max_np)))));
-            for (uint32_t b_start = 0u; b_start < num_norm; b_start += batch_cnt) {
-                const uint32_t cur_b = std::min<uint32_t>(batch_cnt, num_norm - b_start);
-                const uint64_t cur_slots = static_cast<uint64_t>(cur_b) * part_ht_cap;
-                if (HipFail(hipMemsetAsync(d_bmain.ptr, 0xFF,
-                                           static_cast<size_t>(cur_slots) * sizeof(uint64_t),
+            bool norm_done = false;
+            for (;;) {
+                const bool exact_fit = (part_ht_cap >= exact_max_cap);
+                const uint64_t per_part_ws = part_ht_cap * slot_bytes;
+                if (per_part_ws > rem_budget) {
+                    (void)hipMemsetAsync(d_counts_out, 0,
+                                         static_cast<size_t>(num_groups) * sizeof(uint64_t), stream);
+                    return TENZZA_AGG_OK;
+                }
+                bool use_retry_buf = (!exact_fit && num_super > 1u);
+                if (use_retry_buf && !d_retry_counts.ptr) {
+                    if (!d_retry_counts.Alloc(static_cast<size_t>(num_groups) * sizeof(uint64_t),
+                                              &tracker)) {
+                        part_ht_cap = exact_max_cap;
+                        continue;
+                    }
+                }
+                uint64_t *target_counts =
+                    use_retry_buf ? d_retry_counts.As<uint64_t>() : d_counts_out;
+                if (use_retry_buf &&
+                    HipFail(hipMemsetAsync(target_counts, 0,
+                                           static_cast<size_t>(num_groups) * sizeof(uint64_t),
                                            stream))) {
                     return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }
-                if (mode == 0 &&
-                    HipFail(hipMemsetAsync(d_bsent.ptr, 0, static_cast<size_t>(cur_b) * sizeof(uint32_t),
+                uint32_t batch_cnt = 1u;
+                while ((batch_cnt << 1u) <= num_norm &&
+                       static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_target) {
+                    batch_cnt <<= 1u;
+                }
+                while (batch_cnt > 1u &&
+                       (static_cast<uint64_t>(batch_cnt) * per_part_ws > rem_budget ||
+                        (tracker.budget_bytes > 0ULL &&
+                         !tracker.CanReserve(static_cast<uint64_t>(batch_cnt) * per_part_ws +
+                                             4096ULL)))) {
+                    batch_cnt >>= 1u;
+                }
+                const uint64_t total_slots = static_cast<uint64_t>(batch_cnt) * part_ht_cap;
+                DeviceBuf d_bmain, d_bv0, d_bv1, d_bsrow, d_bsent;
+                StreamSyncGuard norm_guard;
+                if (!d_bmain.Alloc(static_cast<size_t>(total_slots) * main_elem_bytes, &tracker) ||
+                    (mode > 1 &&
+                     !d_bv0.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker)) ||
+                    (has_k1 &&
+                     !d_bv1.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker)) ||
+                    (mode == 3 && !single_g &&
+                     !d_bsrow.Alloc(static_cast<size_t>(total_slots) * sizeof(uint32_t),
+                                    &tracker)) ||
+                    (mode == 0 &&
+                     !d_bsent.Alloc(static_cast<size_t>(batch_cnt) * sizeof(uint32_t), &tracker))) {
+                    (void)hipMemsetAsync(d_counts_out, 0,
+                                         static_cast<size_t>(num_groups) * sizeof(uint64_t), stream);
+                    return TENZZA_AGG_OK;
+                }
+                norm_guard.Arm(stream);
+                if (HipFail(hipMemsetAsync(d_overflow.ptr, 0, sizeof(uint32_t), stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                const uint32_t blocks_per_part = std::max<uint32_t>(
+                    1u, std::min<uint32_t>(
+                            (sm_cnt * 4u + batch_cnt - 1u) / batch_cnt,
+                            std::max<uint32_t>(
+                                1u, GridBlocksFor(std::max<uint32_t>(1u, normal_max_np)))));
+                const uint64_t probe_lim =
+                    exact_fit ? part_ht_cap : std::min<uint64_t>(part_ht_cap, 128ULL);
+                for (uint32_t b_start = 0u; b_start < num_norm; b_start += batch_cnt) {
+                    const uint32_t cur_b = std::min<uint32_t>(batch_cnt, num_norm - b_start);
+                    const uint64_t cur_slots = static_cast<uint64_t>(cur_b) * part_ht_cap;
+                    if (HipFail(hipMemsetAsync(d_bmain.ptr, 0xFF,
+                                               static_cast<size_t>(cur_slots) * main_elem_bytes,
+                                               stream))) {
+                        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    }
+                    if (mode == 0 &&
+                        HipFail(hipMemsetAsync(d_bsent.ptr, 0,
+                                               static_cast<size_t>(cur_b) * sizeof(uint32_t),
+                                               stream))) {
+                        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    }
+                    const dim3 bgrid(blocks_per_part, cur_b, 1u);
+                    dispatch_dedup(bgrid, d_part_k0.As<uint64_t>(),
+                                   has_k1 ? d_part_k1.As<uint64_t>() : nullptr,
+                                   has_gid ? d_part_gid.As<uint32_t>() : nullptr,
+                                   has_row ? d_part_row.As<uint32_t>() : nullptr,
+                                   d_part_ids.As<uint32_t>(), b_start, 0u, 0u,
+                                   d_bmain.As<uint64_t>(),
+                                   d_bv0.ptr ? d_bv0.As<uint64_t>() : nullptr,
+                                   d_bv1.ptr ? d_bv1.As<uint64_t>() : nullptr,
+                                   d_bsrow.ptr ? d_bsrow.As<uint32_t>() : nullptr,
+                                   d_bsent.ptr ? d_bsent.As<uint32_t>() : nullptr, part_ht_cap,
+                                   probe_lim, target_counts);
+                    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                uint32_t ovf = 0u;
+                if (HipFail(hipMemcpyAsync(h_meta, d_overflow.ptr, sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream)) ||
+                    !FastDistSyncStream(stream)) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                norm_guard.Disarm();
+                std::memcpy(&ovf, h_meta, sizeof(uint32_t));
+                if (ovf == 0u) {
+                    if (use_retry_buf) {
+                        const uint32_t agrid = std::max<uint32_t>(1u, GridBlocksFor(num_groups));
+                        FastDistAddCountsU64Kernel<<<agrid, kBlockThreads, 0, stream>>>(
+                            d_retry_counts.As<uint64_t>(), num_groups, d_counts_out);
+                        if (HipFail(hipGetLastError()) || !FastDistSyncStream(stream)) {
+                            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        }
+                    }
+                    norm_done = true;
+                    break;
+                }
+                if (exact_fit) break;
+                if (!use_retry_buf &&
+                    HipFail(hipMemsetAsync(d_counts_out, 0,
+                                           static_cast<size_t>(num_groups) * sizeof(uint64_t),
                                            stream))) {
                     return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }
-                const dim3 bgrid(blocks_per_part, cur_b, 1u);
-                dispatch_dedup(bgrid, d_part_k0.As<uint64_t>(),
-                               has_k1 ? d_part_k1.As<uint64_t>() : nullptr,
-                               has_gid ? d_part_gid.As<uint32_t>() : nullptr,
-                               has_row ? d_part_row.As<uint32_t>() : nullptr,
-                               d_part_ids.As<uint32_t>(), b_start, 0u, 0u,
-                               d_bmain.As<uint64_t>(), d_bv0.ptr ? d_bv0.As<uint64_t>() : nullptr,
-                               d_bv1.ptr ? d_bv1.As<uint64_t>() : nullptr,
-                               d_bsrow.ptr ? d_bsrow.As<uint32_t>() : nullptr,
-                               d_bsent.ptr ? d_bsent.As<uint32_t>() : nullptr, part_ht_cap,
-                               part_ht_cap, d_counts_out);
-                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_ht_cap = std::min<uint64_t>(exact_max_cap, part_ht_cap << 2u);
             }
-            uint32_t ovf = 0u;
-            if (HipFail(hipMemcpyAsync(h_meta, d_overflow.ptr, sizeof(uint32_t),
-                                       hipMemcpyDeviceToHost, stream)) ||
-                !FastDistSyncStream(stream)) {
-                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            }
-            norm_guard.Disarm();
-            std::memcpy(&ovf, h_meta, sizeof(uint32_t));
-            if (ovf != 0u) {
+            if (!norm_done) {
                 (void)hipMemsetAsync(d_counts_out, 0,
                                      static_cast<size_t>(num_groups) * sizeof(uint64_t), stream);
                 return TENZZA_AGG_OK;
@@ -1514,6 +1858,8 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
 
         // 2. Oversized skewed partitions: exact single-partition HT or multi-pass sub-splitting
         // via independent hash bits into d_retry_counts (never aborts on num_super > 1!).
+        const size_t skew_main_elem_bytes =
+            (mode == 1) ? sizeof(DistinctSlot128) : sizeof(uint64_t);
         for (const uint32_t sp : skewed_parts) {
             const uint32_t np = h_part_off[sp + 1u] - h_part_off[sp];
             const uint64_t exact_cap =
@@ -1522,8 +1868,8 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
             const bool guaranteed_fit = (skew_cap >= exact_cap);
             DeviceBuf d_bmain, d_bv0, d_bv1, d_bsrow, d_bsent;
             StreamSyncGuard skew_guard;
-            if (!d_bmain.Alloc(static_cast<size_t>(skew_cap) * sizeof(uint64_t), &tracker) ||
-                (mode != 0 &&
+            if (!d_bmain.Alloc(static_cast<size_t>(skew_cap) * skew_main_elem_bytes, &tracker) ||
+                (mode > 1 &&
                  !d_bv0.Alloc(static_cast<size_t>(skew_cap) * sizeof(uint64_t), &tracker)) ||
                 (has_k1 &&
                  !d_bv1.Alloc(static_cast<size_t>(skew_cap) * sizeof(uint64_t), &tracker)) ||
@@ -1563,7 +1909,7 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
                 for (uint32_t sub_id = 0u; sub_id < sub_cnt; ++sub_id) {
                     if (HipFail(hipMemsetAsync(d_overflow.ptr, 0, sizeof(uint32_t), stream)) ||
                         HipFail(hipMemsetAsync(d_bmain.ptr, 0xFF,
-                                               static_cast<size_t>(skew_cap) * sizeof(uint64_t),
+                                               static_cast<size_t>(skew_cap) * skew_main_elem_bytes,
                                                stream)) ||
                         (mode == 0 &&
                          HipFail(hipMemsetAsync(d_bsent.ptr, 0, sizeof(uint32_t), stream)))) {

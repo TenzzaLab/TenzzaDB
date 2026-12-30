@@ -42,6 +42,11 @@ inline bool CanUsePreAggFlatAggs(const GaggAggSet &aggs) {
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = aggs.aggs[a];
         if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT || IsVarOrStdOp(ad.agg_op)) return false;
+        if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY && ad.val_xform_leaf_ok == 0u) return false;
+        if (ad.agg_op == TENZZA_AGG_OP_COUNT && ad.val_col.is_flex_varchar != 0u &&
+            ad.val_transform == TENZZA_AGG_VAL_IDENTITY) {
+            return false;
+        }
         if (IsMinMaxOp(ad.agg_op) && (IsVarcharMinMaxAgg(ad) || IsRowIdMinMaxCol(ad.val_col))) {
             return false;
         }
@@ -52,7 +57,8 @@ inline bool CanUsePreAggFlatAggs(const GaggAggSet &aggs) {
 inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *modes,
                                            const uint32_t *words, bool has_min, int8_t first_cstar,
                                            uint64_t est_ndv, uint32_t extra_slots, bool is_128,
-                                           uint32_t prog_bytes, uint32_t max_dyn_bytes) {
+                                           uint32_t prog_bytes, uint32_t max_dyn_bytes,
+                                           uint32_t generic_meta_bytes = 0u) {
     PreAggLayout lay{};
     if (num_aggs == 0u || num_aggs > kPreAggMaxAggs || est_ndv == 0ULL ||
         est_ndv > kPreAggMaxNdv || prog_bytes >= max_dyn_bytes) {
@@ -66,7 +72,7 @@ inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *mod
     }
     if (wps == 0u) return lay;
     lay.wps = wps;
-    lay.extra_slots = is_128 ? 0u : extra_slots;
+    lay.extra_slots = (is_128 || generic_meta_bytes > 0u) ? 0u : extra_slots;
     lay.first_cstar = first_cstar;
     lay.has_min = has_min;
     lay.prog_bytes = prog_bytes;
@@ -74,9 +80,12 @@ inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *mod
     auto bytes_for = [&](uint32_t reps, uint32_t cap) -> uint32_t {
         const uint32_t stride = cap + lay.extra_slots;
         const uint32_t total = reps * stride;
-        const uint64_t meta_b = is_128 ? (static_cast<uint64_t>(total) * 24ULL)
-                                       : (static_cast<uint64_t>(reps * cap) * 8ULL +
-                                          static_cast<uint64_t>(total) * 4ULL);
+        const uint64_t meta_b =
+            (generic_meta_bytes > 0u)
+                ? (static_cast<uint64_t>(total) * static_cast<uint64_t>(generic_meta_bytes))
+                : (is_128 ? (static_cast<uint64_t>(total) * 24ULL)
+                          : (static_cast<uint64_t>(reps * cap) * 8ULL +
+                             static_cast<uint64_t>(total) * 4ULL));
         const uint64_t pool_b = static_cast<uint64_t>(total) * wps * 8ULL;
         const uint64_t tot = static_cast<uint64_t>(prog_bytes) + meta_b + pool_b;
         const uint64_t aligned = (tot + 15ULL) & ~15ULL;
@@ -105,7 +114,7 @@ inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *mod
 
     // Tier 2: single block-local open-addressed SMEM hash table (up to 2048 slots).
     uint32_t want_cap = static_cast<uint32_t>(NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL)));
-    const uint32_t max_cap = is_128 ? 1024u : 2048u;
+    const uint32_t max_cap = (is_128 || generic_meta_bytes > 0u) ? 1024u : 2048u;
     if (want_cap > max_cap) want_cap = max_cap;
     for (uint32_t cap = want_cap; cap >= 64u; cap >>= 1u) {
         const uint32_t nb = bytes_for(1u, cap);
@@ -123,7 +132,8 @@ inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *mod
 }
 
 inline PreAggLayout PlanPreAggLayoutFlat(const GaggAggSet &aggs, uint64_t num_rows,
-                                         uint64_t est_ndv, uint32_t extra_slots, bool is_128) {
+                                         uint64_t est_ndv, uint32_t extra_slots, bool is_128,
+                                         uint32_t generic_meta_bytes = 0u) {
     if (!CanUsePreAggFlatAggs(aggs)) return PreAggLayout{};
     const bool narrow_ok = (num_rows <= kLocalMultiNarrowMaxRows);
     const int8_t fc = LocalFindFirstUnfilteredCstar(aggs);
@@ -136,7 +146,7 @@ inline PreAggLayout PlanPreAggLayoutFlat(const GaggAggSet &aggs, uint64_t num_ro
         if (aggs.aggs[a].agg_op == TENZZA_AGG_OP_MIN) has_min = true;
     }
     return PlanPreAggLayoutCommon(aggs.num_aggs, modes, words, has_min, fc, est_ndv, extra_slots,
-                                  is_128, 0u, kPreAggMaxDynBytesFlat);
+                                  is_128, 0u, kPreAggMaxDynBytesFlat, generic_meta_bytes);
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -240,58 +250,13 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline64(
     return kEmptyRowId;
 }
 
-__device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
-    const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *d_entries, uint64_t *d_k0,
-    uint64_t *d_k1, uint64_t cap_mask, uint64_t max_probe, uint64_t k0, uint64_t k1,
-    uint32_t rep_row, uint32_t *d_need_grow, bool track_min_rep = false) {
-    uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
-    h64 = CombineHash64(h64, SplitMix64(k1));
-    if (h64 == 0ULL) h64 = 1ULL;
-    const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
-    const uint64_t desired_pending =
-        (static_cast<uint64_t>(tag31) << 33u) | static_cast<uint64_t>(rep_row);
-    const uint64_t desired_ready = desired_pending | (1ULL << 32u);
-    uint64_t sl = h64 & cap_mask;
-    for (uint64_t step = 0ULL; step < max_probe; ++step) {
-        uint64_t cur = AtomicLoadAcquireU64(&d_entries[sl]);
-        if (cur == kEmptyEntryU64) {
-            const uint64_t prev = AtomicCasU64(&d_entries[sl], kEmptyEntryU64, desired_pending);
-            if (prev == kEmptyEntryU64) {
-                d_k0[sl] = k0;
-                d_k1[sl] = k1;
-                if (track_min_rep) PublishInline128ReadyPreserveMinRow(&d_entries[sl], desired_pending);
-                else AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
-                return static_cast<uint32_t>(sl);
-            }
-            cur = (((prev >> 32u) & 1ULL) != 0ULL) ? AtomicLoadAcquireU64(&d_entries[sl]) : prev;
-        }
-        if (static_cast<uint32_t>(cur >> 33u) == tag31) {
-            if (((cur >> 32u) & 1ULL) != 0ULL) {
-                if (*reinterpret_cast<const volatile uint64_t *>(&d_k0[sl]) == k0 &&
-                    *reinterpret_cast<const volatile uint64_t *>(&d_k1[sl]) == k1) {
-                    if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], rep_row);
-                    return static_cast<uint32_t>(sl);
-                }
-            } else {
-                const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                uint64_t ck0 = 0ULL, ck1 = 0ULL;
-                LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
-                if (ck0 == k0 && ck1 == k1) {
-                    if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], rep_row);
-                    return static_cast<uint32_t>(sl);
-                }
-            }
-        }
-        sl = (sl + 1ULL) & cap_mask;
-    }
-    atomicOr(d_need_grow, 1u);
-    return kEmptyRowId;
-}
-
+template <bool kShortStr = false>
 __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
     const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *rep_ent, uint64_t *rep_k0,
     uint64_t *rep_k1, uint32_t smem_cap, uint64_t k0, uint64_t k1, uint32_t row,
-    bool track_min_rep = false) {
+    bool track_min_rep = false, const ShortStrCompositePlan *sp_or_null = nullptr) {
+    (void)kp;
+    (void)sp_or_null;
     uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
     h64 = CombineHash64(h64, SplitMix64(k1));
     if (h64 == 0ULL) h64 = 1ULL;
@@ -327,11 +292,46 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
             } else {
                 const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                 uint64_t ck0 = 0ULL, ck1 = 0ULL;
-                LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
-                if (ck0 == k0 && ck1 == k1) {
+                bool cok = true;
+                if constexpr (kShortStr) {
+                    cok = TryPackShortStrComposite128Dev(keys, *sp_or_null, crow, nullptr, ck0, ck1);
+                } else {
+                    LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
+                }
+                if (cok && ck0 == k0 && ck1 == k1) {
                     if (track_min_rep) AtomicMinEntryRowU64(&rep_ent[s], row);
                     return s;
                 }
+            }
+        }
+        s = (s + 1u) & mask;
+    }
+    return kEmptyRowId;
+}
+
+__device__ __forceinline__ uint32_t PreAggLookupInsertGenericSmem(
+    const GaggKeySet &keys, uint64_t *rep_ent, uint64_t *rep_h64, uint32_t smem_cap, uint64_t h64,
+    uint32_t row, const VNativeSegCursor &seg_cur, bool track_min_rep = false) {
+    const uint32_t tag32 = static_cast<uint32_t>(h64 >> 32u);
+    const uint64_t desired = (static_cast<uint64_t>(tag32) << 32u) | static_cast<uint64_t>(row);
+    const uint32_t mask = smem_cap - 1u;
+    uint32_t s = static_cast<uint32_t>(h64) & mask;
+    #pragma unroll
+    for (uint32_t step = 0u; step < kPreAggProbeSteps; ++step) {
+        uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&rep_ent[s]);
+        if (cur == kEmptyEntryU64) {
+            const uint64_t prev = AtomicCasU64(&rep_ent[s], kEmptyEntryU64, desired);
+            if (prev == kEmptyEntryU64) {
+                rep_h64[s] = h64;
+                return s;
+            }
+            cur = prev;
+        }
+        if (static_cast<uint32_t>(cur >> 32u) == tag32) {
+            const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+            if (FastKeyTuplesEqualWithCursor(keys, crow, row, seg_cur)) {
+                if (track_min_rep && row < crow) AtomicMinEntryRowU64(&rep_ent[s], row);
+                return s;
             }
         }
         s = (s + 1u) & mask;
@@ -840,14 +840,15 @@ __global__ void A4SmemPreAggInline64Kernel(
 // Kernel 2: Flat Inline128 Block-Local Key-Indexed SMEM Pre-Aggregator
 // ---------------------------------------------------------------------------
 
-template <bool kValXform>
+template <bool kValXform, bool kShortStr = false>
 __launch_bounds__(256, 2)
 __global__ void A4SmemPreAggInline128Kernel(
     GaggKeySet keys, GaggAggSet aggs, const uint32_t *__restrict__ d_row_ids_or_null,
     uint64_t num_rows, uint64_t *__restrict__ d_entries, uint64_t *__restrict__ d_k0,
     uint64_t *__restrict__ d_k1, AggSoaSet slot_soa, uint64_t cap_mask, uint64_t max_probe,
     uint32_t num_reps, uint32_t smem_cap, uint32_t wps, uint32_t *__restrict__ d_need_grow,
-    const volatile uint32_t *d_abort_flag = nullptr) {
+    const volatile uint32_t *d_abort_flag = nullptr,
+    ShortStrCompositePlan short_plan = {}, uint32_t *__restrict__ d_str_overflow = nullptr) {
     extern __shared__ uint4 s_dyn_u4[];
     __shared__ uint8_t s_agg_ops[kPreAggMaxAggs];
     __shared__ uint8_t s_agg_iavg[kPreAggMaxAggs];
@@ -855,11 +856,15 @@ __global__ void A4SmemPreAggInline128Kernel(
     __shared__ uint16_t s_agg_off[kPreAggMaxAggs];
     __shared__ GaggKeySet s_keyset;
     __shared__ InlineKeyPackPlan s_kp;
+    __shared__ ShortStrCompositePlan s_sp;
+    (void)short_plan;
+    (void)d_str_overflow;
 
     const uint32_t tid = threadIdx.x;
     if (tid == 0u) {
         s_keyset = keys;
-        BuildInlineKeyPackPlanInPlace(s_keyset, s_kp);
+        if constexpr (kShortStr) s_sp = short_plan;
+        else BuildInlineKeyPackPlanInPlace(s_keyset, s_kp);
     }
     const uint32_t total_slots = num_reps * smem_cap;
     const bool narrow_ok = (num_rows <= kLocalMultiNarrowMaxRows);
@@ -918,6 +923,175 @@ __global__ void A4SmemPreAggInline128Kernel(
     uint64_t prev_k0 = 0ULL, prev_k1 = 0ULL, prev_cstar_run = 0ULL;
     uint32_t prev_slot = kEmptyRowId;
     uint32_t vlen_seg_hint = 0xFFFFFFFFu;
+    std::conditional_t<kShortStr, VNativeSegSlot, uint8_t> str_seg_slot{};
+    (void)str_seg_slot;
+    uint32_t iter = 0u;
+
+    auto flush_cstar = [&]() {
+        if (prev_cstar_run == 0ULL) return;
+        for (uint32_t m = cstar_mask; m != 0u; m &= (m - 1u)) {
+            const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+            if (prev_in_smem) {
+                AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + prev_slot].u,
+                             prev_cstar_run);
+            } else {
+                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], prev_cstar_run);
+            }
+        }
+        prev_cstar_run = 0ULL;
+    };
+
+    for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads, ++iter) {
+        if (((iter & 31u) == 0u &&
+             (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u ||
+              (kShortStr && *reinterpret_cast<const volatile uint32_t *>(d_str_overflow) != 0u))) ||
+            (iter > 0u && (iter & 1023u) == 0u &&
+             tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))) {
+            break;
+        }
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
+        uint64_t k0 = 0ULL, k1 = 0ULL;
+        if constexpr (kShortStr) {
+            if (!TryPackShortStrComposite128Dev(s_keyset, s_sp, r, &str_seg_slot, k0, k1)) {
+                atomicOr(d_str_overflow, 1u);
+                break;
+            }
+        } else {
+            LoadInlineFixed128KeyWithPlan(s_keyset, s_kp, r, k0, k1);
+        }
+
+        bool in_smem = false;
+        uint32_t slot = kEmptyRowId;
+        if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
+            in_smem = prev_in_smem;
+            slot = prev_slot;
+            if (track_min_rep) {
+                AtomicMinEntryRowU64(in_smem ? &s_ent[slot] : &d_entries[slot], r);
+            }
+        } else {
+            if (has_prev) flush_cstar();
+            const uint32_t ls = PreAggLookupInsertInline128Smem<kShortStr>(
+                s_keyset, s_kp, my_ent, my_k0, my_k1, smem_cap, k0, k1, r, track_min_rep,
+                kShortStr ? &s_sp : nullptr);
+            if (ls != kEmptyRowId) {
+                in_smem = true;
+                slot = my_base + ls;
+            } else {
+                slot = PreAggProbeGlobalInline128<kShortStr>(
+                    s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask, max_probe, k0, k1, r,
+                    d_need_grow, track_min_rep, kShortStr ? &s_sp : nullptr);
+                if (slot == kEmptyRowId) break;
+                in_smem = false;
+            }
+            has_prev = true;
+            prev_k0 = k0;
+            prev_k1 = k1;
+            prev_in_smem = in_smem;
+            prev_slot = slot;
+        }
+        if (cstar_mask != 0u) ++prev_cstar_run;
+        PreAggAccumFlatRow<kValXform>(aggs, slot_soa, s_agg_mode, s_agg_off, s_pool,
+                                      in_smem ? slot : 0u, total_slots, in_smem,
+                                      in_smem ? 0u : slot, r, cstar_mask, vlen_seg_hint);
+    }
+    if (has_prev) flush_cstar();
+    __syncthreads();
+    if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u ||
+        (kShortStr && *reinterpret_cast<const volatile uint32_t *>(d_str_overflow) != 0u)) {
+        return;
+    }
+
+    for (uint32_t idx = tid; idx < total_slots; idx += kBlockThreads) {
+        const uint64_t ent = s_ent[idx];
+        if (ent == kEmptyEntryU64) continue;
+        const uint32_t rep_row = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        const uint32_t gslot = PreAggProbeGlobalInline128<kShortStr>(
+            s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask, max_probe, s_k0[idx], s_k1[idx],
+            rep_row, d_need_grow, track_min_rep, kShortStr ? &s_sp : nullptr);
+        if (gslot == kEmptyRowId) continue;
+        PreAggMergeSlotToGlobalSoa(aggs.num_aggs, s_agg_ops, s_agg_iavg, s_agg_mode, s_agg_off,
+                                   first_cstar, s_pool, idx, total_slots, slot_soa, gslot);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3: Generic/VARCHAR Block-Local Key-Indexed SMEM Pre-Aggregator
+// ---------------------------------------------------------------------------
+
+template <bool kValXform>
+__launch_bounds__(256, 2)
+__global__ void A4SmemPreAggGenericKernel(
+    GaggKeySet keys, GaggAggSet aggs, const uint32_t *__restrict__ d_row_ids_or_null,
+    uint64_t num_rows, uint64_t *__restrict__ d_entries, AggSoaSet slot_soa, uint64_t cap_mask,
+    uint64_t max_probe, uint32_t num_reps, uint32_t smem_cap, uint32_t wps,
+    uint32_t *__restrict__ d_need_grow, const volatile uint32_t *d_abort_flag = nullptr) {
+    extern __shared__ uint4 s_dyn_u4[];
+    __shared__ uint8_t s_agg_ops[kPreAggMaxAggs];
+    __shared__ uint8_t s_agg_iavg[kPreAggMaxAggs];
+    __shared__ uint8_t s_agg_mode[kPreAggMaxAggs];
+    __shared__ uint16_t s_agg_off[kPreAggMaxAggs];
+    __shared__ GaggKeySet s_keyset;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s_keyset = keys;
+    const uint32_t total_slots = num_reps * smem_cap;
+    const bool narrow_ok = (num_rows <= kLocalMultiNarrowMaxRows);
+    const int8_t first_cstar = LocalFindFirstUnfilteredCstar(aggs);
+
+    auto *s_ent = reinterpret_cast<uint64_t *>(s_dyn_u4);
+    auto *s_h64 = s_ent + total_slots;
+    auto *s_pool = reinterpret_cast<SmemWord64 *>(s_h64 + total_slots);
+
+    uint32_t cstar_mask = 0u;
+    bool has_min = false;
+    {
+        uint32_t off = 0u;
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = aggs.aggs[a];
+            const uint8_t mode = LocalCombModeForAgg(ad, narrow_ok, first_cstar);
+            const uint32_t w = LocalCombWordsForAgg(ad, narrow_ok, first_cstar);
+            if (tid == 0u) {
+                s_agg_ops[a] = static_cast<uint8_t>(ad.agg_op);
+                s_agg_iavg[a] = ad.is_int_avg;
+                s_agg_mode[a] = mode;
+                s_agg_off[a] = static_cast<uint16_t>(off);
+            }
+            off += w;
+            if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR && ad.has_filter == 0u) {
+                cstar_mask |= (1u << a);
+            }
+            if (ad.agg_op == TENZZA_AGG_OP_MIN) has_min = true;
+        }
+    }
+    for (uint32_t i = tid; i < total_slots; i += kBlockThreads) s_ent[i] = kEmptyEntryU64;
+    for (uint32_t i = tid; i < total_slots * wps; i += kBlockThreads) s_pool[i].u = 0ULL;
+    __syncthreads();
+    if (has_min) {
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+            if (s_agg_ops[a] == TENZZA_AGG_OP_MIN) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                for (uint32_t i = tid; i < total_slots; i += kBlockThreads) s_pool[base + i].u = ~0ULL;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t my_rep = (num_reps > 1u) ? (tid >> 6u) : 0u;
+    const uint32_t my_base = my_rep * smem_cap;
+    uint64_t *my_ent = s_ent + my_base;
+    uint64_t *my_h64 = s_h64 + my_base;
+
+    uint64_t row_begin = 0ULL, row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    const bool track_min_rep = KeysHaveFloatDType(s_keyset);
+    VNativeSegCursor seg_cur{};
+    bool has_prev = false, prev_in_smem = false;
+    uint32_t prev_row = kEmptyRowId;
+    uint64_t prev_h64 = 0ULL, prev_cstar_run = 0ULL;
+    uint32_t prev_slot = kEmptyRowId;
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
     uint32_t iter = 0u;
 
     auto flush_cstar = [&]() {
@@ -943,33 +1117,37 @@ __global__ void A4SmemPreAggInline128Kernel(
         }
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
-        uint64_t k0 = 0ULL, k1 = 0ULL;
-        LoadInlineFixed128KeyWithPlan(s_keyset, s_kp, r, k0, k1);
+        const uint64_t h64 = FastHashKeyWithCursor(s_keyset, r, seg_cur);
 
         bool in_smem = false;
         uint32_t slot = kEmptyRowId;
-        if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
+        if (has_prev && h64 == prev_h64 &&
+            FastKeyTuplesEqualWithCursor(s_keyset, prev_row, r, seg_cur)) {
             in_smem = prev_in_smem;
             slot = prev_slot;
-            if (track_min_rep) {
+            if (track_min_rep && r < prev_row) {
                 AtomicMinEntryRowU64(in_smem ? &s_ent[slot] : &d_entries[slot], r);
+                prev_row = r;
             }
         } else {
             if (has_prev) flush_cstar();
-            const uint32_t ls = PreAggLookupInsertInline128Smem(
-                s_keyset, s_kp, my_ent, my_k0, my_k1, smem_cap, k0, k1, r, track_min_rep);
+            const uint32_t ls = PreAggLookupInsertGenericSmem(
+                s_keyset, my_ent, my_h64, smem_cap, h64, r, seg_cur, track_min_rep);
             if (ls != kEmptyRowId) {
                 in_smem = true;
                 slot = my_base + ls;
             } else {
-                slot = PreAggProbeGlobalInline128(s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask,
-                                                  max_probe, k0, k1, r, d_need_grow, track_min_rep);
-                if (slot == kEmptyRowId) break;
+                slot = ProbeOrInsertKeySlot(s_keyset, r, h64, d_entries, cap_mask, max_probe,
+                                            &seg_cur);
+                if (slot == kEmptyRowId) {
+                    atomicOr(d_need_grow, 1u);
+                    break;
+                }
                 in_smem = false;
             }
             has_prev = true;
-            prev_k0 = k0;
-            prev_k1 = k1;
+            prev_row = r;
+            prev_h64 = h64;
             prev_in_smem = in_smem;
             prev_slot = slot;
         }
@@ -986,10 +1164,12 @@ __global__ void A4SmemPreAggInline128Kernel(
         const uint64_t ent = s_ent[idx];
         if (ent == kEmptyEntryU64) continue;
         const uint32_t rep_row = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
-        const uint32_t gslot = PreAggProbeGlobalInline128(
-            s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask, max_probe, s_k0[idx], s_k1[idx], rep_row,
-            d_need_grow, track_min_rep);
-        if (gslot == kEmptyRowId) continue;
+        const uint32_t gslot = ProbeOrInsertKeySlot(s_keyset, rep_row, s_h64[idx], d_entries,
+                                                    cap_mask, max_probe, &seg_cur);
+        if (gslot == kEmptyRowId) {
+            atomicOr(d_need_grow, 1u);
+            continue;
+        }
         PreAggMergeSlotToGlobalSoa(aggs.num_aggs, s_agg_ops, s_agg_iavg, s_agg_mode, s_agg_off,
                                    first_cstar, s_pool, idx, total_slots, slot_soa, gslot);
     }
@@ -1030,17 +1210,57 @@ inline bool TryLaunchA4SmemPreAggInline128(
     hipStream_t stream, uint32_t igrid, const GaggKeySet &keys, const GaggAggSet &aggs,
     const uint32_t *d_act_rows, uint64_t n, uint64_t est_ndv, bool has_vx, uint64_t *d_entries,
     uint64_t *d_k0, uint64_t *d_k1, const AggSoaSet &slot_soa, uint64_t ht_cap, uint64_t max_probe,
-    uint32_t *d_need_grow, const volatile uint32_t *d_cancel_flag = nullptr) {
+    uint32_t *d_need_grow, const volatile uint32_t *d_cancel_flag = nullptr,
+    const ShortStrCompositePlan *short_plan_or_null = nullptr,
+    uint32_t *d_str_overflow = nullptr) {
     const PreAggLayout lay = PlanPreAggLayoutFlat(aggs, n, est_ndv, 0u, true);
     if (!lay.valid) return false;
-    if (has_vx) {
-        A4SmemPreAggInline128Kernel<true><<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
-            keys, aggs, d_act_rows, n, d_entries, d_k0, d_k1, slot_soa, ht_cap - 1ULL, max_probe,
-            lay.num_reps, lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag);
+    const bool use_ss = (short_plan_or_null != nullptr && short_plan_or_null->mode != 0u &&
+                         d_str_overflow != nullptr);
+    const ShortStrCompositePlan sp = use_ss ? *short_plan_or_null : ShortStrCompositePlan{};
+    if (use_ss) {
+        if (has_vx) {
+            A4SmemPreAggInline128Kernel<true, true>
+                <<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
+                    keys, aggs, d_act_rows, n, d_entries, d_k0, d_k1, slot_soa, ht_cap - 1ULL,
+                    max_probe, lay.num_reps, lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag, sp,
+                    d_str_overflow);
+        } else {
+            A4SmemPreAggInline128Kernel<false, true>
+                <<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
+                    keys, aggs, d_act_rows, n, d_entries, d_k0, d_k1, slot_soa, ht_cap - 1ULL,
+                    max_probe, lay.num_reps, lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag, sp,
+                    d_str_overflow);
+        }
+    } else if (has_vx) {
+        A4SmemPreAggInline128Kernel<true, false>
+            <<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
+                keys, aggs, d_act_rows, n, d_entries, d_k0, d_k1, slot_soa, ht_cap - 1ULL,
+                max_probe, lay.num_reps, lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag);
     } else {
-        A4SmemPreAggInline128Kernel<false><<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
-            keys, aggs, d_act_rows, n, d_entries, d_k0, d_k1, slot_soa, ht_cap - 1ULL, max_probe,
-            lay.num_reps, lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag);
+        A4SmemPreAggInline128Kernel<false, false>
+            <<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
+                keys, aggs, d_act_rows, n, d_entries, d_k0, d_k1, slot_soa, ht_cap - 1ULL,
+                max_probe, lay.num_reps, lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag);
+    }
+    return true;
+}
+
+inline bool TryLaunchA4SmemPreAggGeneric(
+    hipStream_t stream, uint32_t igrid, const GaggKeySet &keys, const GaggAggSet &aggs,
+    const uint32_t *d_act_rows, uint64_t n, uint64_t est_ndv, bool has_vx, uint64_t *d_entries,
+    const AggSoaSet &slot_soa, uint64_t ht_cap, uint64_t max_probe, uint32_t *d_need_grow,
+    const volatile uint32_t *d_cancel_flag = nullptr) {
+    const PreAggLayout lay = PlanPreAggLayoutFlat(aggs, n, est_ndv, 0u, false, 16u);
+    if (!lay.valid) return false;
+    if (has_vx) {
+        A4SmemPreAggGenericKernel<true><<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
+            keys, aggs, d_act_rows, n, d_entries, slot_soa, ht_cap - 1ULL, max_probe, lay.num_reps,
+            lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag);
+    } else {
+        A4SmemPreAggGenericKernel<false><<<igrid, kBlockThreads, lay.dyn_smem_bytes, stream>>>(
+            keys, aggs, d_act_rows, n, d_entries, slot_soa, ht_cap - 1ULL, max_probe, lay.num_reps,
+            lay.smem_cap, lay.wps, d_need_grow, d_cancel_flag);
     }
     return true;
 }

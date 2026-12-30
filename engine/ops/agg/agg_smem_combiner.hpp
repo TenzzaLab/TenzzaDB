@@ -58,9 +58,85 @@ __device__ __host__ inline uint32_t AggCombWordsPerSlot(const GaggAggDesc &ad,
     }
 }
 
+// 1-atomic fast path for 64-bit signed/unsigned values into 192-bit (lo, hi, ext) accumulators:
+// promotes carry/borrow to hi/ext ONLY when 64-bit unsigned addition wraps (exact 192-bit math).
+__device__ __forceinline__ void AtomicAddI64ToI192Fast(uint64_t *lo_ptr, uint64_t *hi_ptr,
+                                                       uint64_t *ext_ptr, int64_t v64) {
+    if (v64 == 0LL) return;
+    const uint64_t u = static_cast<uint64_t>(v64);
+    const uint64_t old_lo = AtomicAddU64(lo_ptr, u);
+    const bool wrapped = ((old_lo + u) < old_lo);
+    if (v64 > 0LL) {
+        if (wrapped) {
+            const uint64_t old_hi = AtomicAddU64(hi_ptr, 1ULL);
+            if (old_hi == 0xFFFFFFFFFFFFFFFFULL) AtomicAddU64(ext_ptr, 1ULL);
+        }
+    } else {
+        if (!wrapped) {
+            const uint64_t old_hi = AtomicAddU64(hi_ptr, 0xFFFFFFFFFFFFFFFFULL);
+            if (old_hi == 0ULL) AtomicAddU64(ext_ptr, 0xFFFFFFFFFFFFFFFFULL);
+        }
+    }
+}
+
+__device__ __forceinline__ void AtomicAddU64ToI192Fast(uint64_t *lo_ptr, uint64_t *hi_ptr,
+                                                       uint64_t *ext_ptr, uint64_t u) {
+    if (u == 0ULL) return;
+    const uint64_t old_lo = AtomicAddU64(lo_ptr, u);
+    if ((old_lo + u) < old_lo) {
+        const uint64_t old_hi = AtomicAddU64(hi_ptr, 1ULL);
+        if (old_hi == 0xFFFFFFFFFFFFFFFFULL) AtomicAddU64(ext_ptr, 1ULL);
+    }
+}
+
+__device__ __forceinline__ void AtomicAddNumericToI192Fast(const GaggDeviceCol &col, uint64_t row,
+                                                           bool has_vlen, int64_t vlen,
+                                                           uint64_t *lo_ptr, uint64_t *hi_ptr,
+                                                           uint64_t *ext_ptr) {
+    if (has_vlen) {
+        AtomicAddI64ToI192Fast(lo_ptr, hi_ptr, ext_ptr, vlen);
+        return;
+    }
+    if (col.dtype == TENZZA_DTYPE_I128) {
+        AtomicAddI128Checked(lo_ptr, hi_ptr, ext_ptr, LoadNumericAsI128(col, row));
+        return;
+    }
+    if (col.dtype == TENZZA_DTYPE_U64) {
+        const uint64_t u = (col.fixed_width != 0u)
+                               ? static_cast<uint64_t>(ReadNarrowedSignedI64(col.data, col.fixed_width, row))
+                               : static_cast<const uint64_t *>(col.data)[row];
+        AtomicAddU64ToI192Fast(lo_ptr, hi_ptr, ext_ptr, u);
+        return;
+    }
+    const auto v = LoadNumericAsI128Fixed(col, row);
+    AtomicAddI64ToI192Fast(lo_ptr, hi_ptr, ext_ptr, static_cast<int64_t>(v.lo));
+}
+
+constexpr uint32_t kSmemCombRepFlag = 0x80000000u;
+constexpr uint32_t kSmemCombMaxRepGroups = 128u;
+
+__device__ __host__ __forceinline__ bool SmemCombIsReplicated(uint32_t comb_slots) {
+    return (comb_slots & kSmemCombRepFlag) != 0u;
+}
+
+__device__ __host__ __forceinline__ uint32_t SmemCombRepCount(uint32_t comb_slots) {
+    return (comb_slots >> 16u) & 0xFFu;
+}
+
+__device__ __host__ __forceinline__ uint32_t SmemCombRepStride(uint32_t comb_slots) {
+    return comb_slots & 0xFFFFu;
+}
+
+__device__ __host__ __forceinline__ uint32_t SmemCombTotalSlots(uint32_t comb_slots) {
+    return SmemCombIsReplicated(comb_slots)
+               ? (SmemCombRepCount(comb_slots) * SmemCombRepStride(comb_slots))
+               : comb_slots;
+}
+
 __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid,
                                          SmemWord64 *s_pool, uint16_t *s_agg_off,
-                                         bool bypass_varchar_mm = false) {
+                                         bool bypass_varchar_mm = false,
+                                         uint64_t num_groups_hint = 0ULL) {
     const uint32_t tid = threadIdx.x;
     uint32_t words_per_slot = 0u;
     bool has_nonzero_init = false;
@@ -80,16 +156,40 @@ __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid
         __syncthreads();
         return 0u;
     }
-    uint32_t comb_slots = kAggCombMaxSlots;
-    while (comb_slots > 16u && (comb_slots * words_per_slot) > kAggCombPoolWords) {
-        comb_slots >>= 1u;
+
+    uint32_t handle = 0u;
+    uint32_t total_slots = 0u;
+    bool replicated = false;
+    if (num_groups_hint > 0ULL && num_groups_hint <= static_cast<uint64_t>(kSmemCombMaxRepGroups)) {
+        const uint32_t stride = static_cast<uint32_t>(num_groups_hint);
+        uint32_t reps = 0u;
+        if (8u * stride * words_per_slot <= kAggCombPoolWords) reps = 8u;
+        else if (4u * stride * words_per_slot <= kAggCombPoolWords) reps = 4u;
+        else if (2u * stride * words_per_slot <= kAggCombPoolWords) reps = 2u;
+        else if (stride * words_per_slot <= kAggCombPoolWords) reps = 1u;
+        if (reps > 0u) {
+            replicated = true;
+            total_slots = reps * stride;
+            handle = kSmemCombRepFlag | (reps << 16u) | stride;
+        }
     }
-    const uint32_t total_words = comb_slots * words_per_slot;
+    if (!replicated) {
+        uint32_t comb_slots = kAggCombMaxSlots;
+        while (comb_slots > 16u && (comb_slots * words_per_slot) > kAggCombPoolWords) {
+            comb_slots >>= 1u;
+        }
+        total_slots = comb_slots;
+        handle = comb_slots;
+    }
+
+    const uint32_t total_words = total_slots * words_per_slot;
     for (uint32_t i = tid; i < total_words; i += kBlockThreads) {
         s_pool[i].u = 0ULL;
     }
-    for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
-        s_gid[sl] = kInvalidGroupId;
+    if (!replicated) {
+        for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
+            s_gid[sl] = kInvalidGroupId;
+        }
     }
     __syncthreads();
     if (has_nonzero_init) {
@@ -99,25 +199,25 @@ __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid
                 continue;
             }
             if (ad.agg_op == TENZZA_AGG_OP_MIN && !IsRowIdMinMaxCol(ad.val_col)) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
-                for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
                     s_pool[base + sl].u = 0xFFFFFFFFFFFFFFFFULL;
                 }
             } else if (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col)) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
-                for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
                     s_pool[base + sl].u = static_cast<uint64_t>(kEmptyRowId);
                 }
                 if (IsVarcharMinMaxAgg(ad) && ad.agg_op == TENZZA_AGG_OP_MIN) {
-                    for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
-                        s_pool[base + comb_slots + sl].u = 0xFFFFFFFFFFFFFFFFULL;
+                    for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
+                        s_pool[base + total_slots + sl].u = 0xFFFFFFFFFFFFFFFFULL;
                     }
                 }
             }
         }
         __syncthreads();
     }
-    return comb_slots;
+    return handle;
 }
 
 __device__ inline void SmemCombResetNoSync(const GaggAggSet &aggs, uint32_t *s_gid,
@@ -125,6 +225,8 @@ __device__ inline void SmemCombResetNoSync(const GaggAggSet &aggs, uint32_t *s_g
                                            uint32_t comb_slots, bool bypass_varchar_mm = false) {
     if (comb_slots == 0u) return;
     const uint32_t tid = threadIdx.x;
+    const bool replicated = SmemCombIsReplicated(comb_slots);
+    const uint32_t total_slots = SmemCombTotalSlots(comb_slots);
     uint32_t words_per_slot = 0u;
     bool has_nonzero_init = false;
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
@@ -138,12 +240,14 @@ __device__ inline void SmemCombResetNoSync(const GaggAggSet &aggs, uint32_t *s_g
             has_nonzero_init = true;
         }
     }
-    const uint32_t total_words = comb_slots * words_per_slot;
+    const uint32_t total_words = total_slots * words_per_slot;
     for (uint32_t i = tid; i < total_words; i += kBlockThreads) {
         s_pool[i].u = 0ULL;
     }
-    for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
-        s_gid[sl] = kInvalidGroupId;
+    if (!replicated) {
+        for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
+            s_gid[sl] = kInvalidGroupId;
+        }
     }
     if (has_nonzero_init) {
         __syncthreads();
@@ -153,18 +257,18 @@ __device__ inline void SmemCombResetNoSync(const GaggAggSet &aggs, uint32_t *s_g
                 continue;
             }
             if (ad.agg_op == TENZZA_AGG_OP_MIN && !IsRowIdMinMaxCol(ad.val_col)) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
-                for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
                     s_pool[base + sl].u = 0xFFFFFFFFFFFFFFFFULL;
                 }
             } else if (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col)) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
-                for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
                     s_pool[base + sl].u = static_cast<uint64_t>(kEmptyRowId);
                 }
                 if (IsVarcharMinMaxAgg(ad) && ad.agg_op == TENZZA_AGG_OP_MIN) {
-                    for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) {
-                        s_pool[base + comb_slots + sl].u = 0xFFFFFFFFFFFFFFFFULL;
+                    for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
+                        s_pool[base + total_slots + sl].u = 0xFFFFFFFFFFFFFFFFULL;
                     }
                 }
             }
@@ -181,27 +285,43 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
         AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
         return false;
     }
-    const uint32_t comb_mask = comb_slots - 1u;
-    const uint32_t base_slot = (gid ^ (gid >> 8u)) & comb_mask;
-    uint32_t cslot = comb_slots;
-    for (uint32_t probe = 0u; probe < 4u; ++probe) {
-        const uint32_t cand = (base_slot + probe) & comb_mask;
-        uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cand]);
-        if (owner == gid) {
-            cslot = cand;
-            break;
+    const bool replicated = SmemCombIsReplicated(comb_slots);
+    const uint32_t total_slots = SmemCombTotalSlots(comb_slots);
+    uint32_t cslot = total_slots;
+    if (replicated) {
+        const uint32_t stride = SmemCombRepStride(comb_slots);
+        if (gid >= stride) {
+            AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
+            return false;
         }
-        if (owner == kInvalidGroupId) {
-            const uint32_t prev = atomicCAS(&s_gid[cand], kInvalidGroupId, gid);
-            if (prev == kInvalidGroupId || prev == gid) {
+        const uint32_t reps = SmemCombRepCount(comb_slots);
+        const uint32_t rep_id = (reps == 8u)
+                                    ? (threadIdx.x >> 5u)
+                                    : ((reps == 4u) ? (threadIdx.x >> 6u)
+                                                    : ((reps == 2u) ? (threadIdx.x >> 7u) : 0u));
+        cslot = rep_id * stride + gid;
+    } else {
+        const uint32_t comb_mask = total_slots - 1u;
+        const uint32_t base_slot = (gid ^ (gid >> 8u)) & comb_mask;
+        for (uint32_t probe = 0u; probe < 4u; ++probe) {
+            const uint32_t cand = (base_slot + probe) & comb_mask;
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cand]);
+            if (owner == gid) {
                 cslot = cand;
                 break;
             }
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cand], kInvalidGroupId, gid);
+                if (prev == kInvalidGroupId || prev == gid) {
+                    cslot = cand;
+                    break;
+                }
+            }
         }
-    }
-    if (cslot >= comb_slots) {
-        AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
-        return false;
+        if (cslot >= total_slots) {
+            AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
+            return false;
+        }
     }
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = aggs.aggs[a];
@@ -211,7 +331,7 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
         }
         if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
         if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-            const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
+            const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
             AtomicAddU64(&s_pool[base + cslot].u, 1ULL);
             continue;
         }
@@ -219,13 +339,13 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
             uint64_t p0 = 0ULL;
             uint64_t p1 = 0ULL;
             if (ReadVarcharBe128PrefixAndValid(ad.val_col, row, p0, p1)) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
                 const uint64_t *g_p0 = soa.ptrs[a].u64_a ? &soa.ptrs[a].u64_a[gid] : nullptr;
                 const uint64_t *g_p1 = soa.ptrs[a].u64_b ? &soa.ptrs[a].u64_b[gid] : nullptr;
                 const uint64_t *g_sp0 = soa.ptrs[a].u64_c ? &soa.ptrs[a].u64_c[gid] : nullptr;
                 const uint64_t *g_seq = soa.ptrs[a].u64_d ? &soa.ptrs[a].u64_d[gid] : nullptr;
                 AtomicMinMaxVarcharRowIdSmem(&s_pool[base + cslot].u,
-                                             &s_pool[base + comb_slots + cslot].u, g_p0, g_p1,
+                                             &s_pool[base + total_slots + cslot].u, g_p0, g_p1,
                                              g_sp0, g_seq, row, p0, p1, ad.val_col,
                                              ad.agg_op == TENZZA_AGG_OP_MIN);
             }
@@ -241,20 +361,19 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
         } else if (!ColRowValid(ad.val_col, row)) {
             continue;
         }
-        const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * comb_slots;
+        const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
         switch (ad.agg_op) {
         case TENZZA_AGG_OP_COUNT:
             AtomicAddU64(&s_pool[base + cslot].u, 1ULL);
             break;
         case TENZZA_AGG_OP_SUM_I128: {
-            const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
-                                    : LoadNumericAsI128(ad.val_col, row);
-            AtomicAddI128Checked(&s_pool[base + cslot].u,
-                                 &s_pool[base + comb_slots + cslot].u,
-                                 &s_pool[base + 2u * comb_slots + cslot].u, v);
+            AtomicAddNumericToI192Fast(ad.val_col, row, has_vlen, vlen,
+                                       &s_pool[base + cslot].u,
+                                       &s_pool[base + total_slots + cslot].u,
+                                       &s_pool[base + 2u * total_slots + cslot].u);
             if (*reinterpret_cast<const volatile uint64_t *>(
-                    &s_pool[base + 3u * comb_slots + cslot].u) == 0ULL) {
-                AtomicAddU64(&s_pool[base + 3u * comb_slots + cslot].u, 1ULL);
+                    &s_pool[base + 3u * total_slots + cslot].u) == 0ULL) {
+                AtomicAddU64(&s_pool[base + 3u * total_slots + cslot].u, 1ULL);
             }
             break;
         }
@@ -262,8 +381,8 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
             AtomicAddF64(&s_pool[base + cslot].d, has_vlen ? static_cast<double>(vlen)
                                                            : LoadNumericAsDouble(ad.val_col, row));
             if (*reinterpret_cast<const volatile uint64_t *>(
-                    &s_pool[base + comb_slots + cslot].u) == 0ULL) {
-                AtomicAddU64(&s_pool[base + comb_slots + cslot].u, 1ULL);
+                    &s_pool[base + total_slots + cslot].u) == 0ULL) {
+                AtomicAddU64(&s_pool[base + total_slots + cslot].u, 1ULL);
             }
             break;
         case TENZZA_AGG_OP_VAR_SAMP:
@@ -272,21 +391,20 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
         case TENZZA_AGG_OP_STDDEV_POP:
             AtomicAddF64(&s_pool[base + cslot].d, has_vlen ? static_cast<double>(vlen)
                                                            : LoadNumericAsDouble(ad.val_col, row));
-            AtomicAddU64(&s_pool[base + comb_slots + cslot].u, 1ULL);
+            AtomicAddU64(&s_pool[base + total_slots + cslot].u, 1ULL);
             break;
         case TENZZA_AGG_OP_AVG:
             if (ad.is_int_avg != 0u) {
-                const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
-                                        : LoadNumericAsI128(ad.val_col, row);
-                AtomicAddI128Checked(&s_pool[base + cslot].u,
-                                     &s_pool[base + comb_slots + cslot].u,
-                                     &s_pool[base + 2u * comb_slots + cslot].u, v);
-                AtomicAddU64(&s_pool[base + 3u * comb_slots + cslot].u, 1ULL);
+                AtomicAddNumericToI192Fast(ad.val_col, row, has_vlen, vlen,
+                                           &s_pool[base + cslot].u,
+                                           &s_pool[base + total_slots + cslot].u,
+                                           &s_pool[base + 2u * total_slots + cslot].u);
+                AtomicAddU64(&s_pool[base + 3u * total_slots + cslot].u, 1ULL);
             } else {
                 AtomicAddF64(&s_pool[base + cslot].d,
                              has_vlen ? static_cast<double>(vlen)
                                       : LoadNumericAsDouble(ad.val_col, row));
-                AtomicAddU64(&s_pool[base + comb_slots + cslot].u, 1ULL);
+                AtomicAddU64(&s_pool[base + total_slots + cslot].u, 1ULL);
             }
             break;
         case TENZZA_AGG_OP_MIN:
@@ -305,7 +423,7 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
                 } else {
                     if (ok > cur) AtomicMaxU64(&s_pool[base + cslot].u, ok);
                 }
-                AtomicUpdateMinMaxTag(&s_pool[base + comb_slots + cslot].u, mm_tag);
+                AtomicUpdateMinMaxTag(&s_pool[base + total_slots + cslot].u, mm_tag);
             }
             break;
         }
@@ -320,6 +438,139 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
     const GaggAggSet &aggs, const AggSoaSet &soa, const uint32_t *s_gid, const SmemWord64 *s_pool,
     const uint16_t *s_agg_off, uint32_t comb_slots, bool bypass_varchar_mm = false) {
     if (comb_slots == 0u) return;
+    if (SmemCombIsReplicated(comb_slots)) {
+        const uint32_t reps = SmemCombRepCount(comb_slots);
+        const uint32_t stride = SmemCombRepStride(comb_slots);
+        const uint32_t total_slots = reps * stride;
+        for (uint32_t gid = threadIdx.x; gid < stride; gid += kBlockThreads) {
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                const GaggAggDesc &ad = aggs.aggs[a];
+                if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) continue;
+                if (bypass_varchar_mm && IsVarcharMinMaxAgg(ad)) continue;
+                const AggSoaPtrs &p = soa.ptrs[a];
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                switch (ad.agg_op) {
+                case TENZZA_AGG_OP_COUNT_STAR:
+                case TENZZA_AGG_OP_COUNT: {
+                    uint64_t cnt = 0ULL;
+                    for (uint32_t r = 0u; r < reps; ++r) cnt += s_pool[base + r * stride + gid].u;
+                    if (cnt != 0ULL) AtomicAddU64(&p.u64_a[gid], cnt);
+                    break;
+                }
+                case TENZZA_AGG_OP_SUM_I128:
+                case TENZZA_AGG_OP_AVG:
+                    if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 || ad.is_int_avg != 0u) {
+                        uint64_t sum_lo = 0ULL, sum_hi = 0ULL, sum_ext = 0ULL, sum_cnt = 0ULL;
+                        for (uint32_t r = 0u; r < reps; ++r) {
+                            const uint32_t cslot = r * stride + gid;
+                            const uint64_t rc = s_pool[base + 3u * total_slots + cslot].u;
+                            if (rc == 0ULL) continue;
+                            const uint64_t lo = s_pool[base + cslot].u;
+                            const uint64_t hi = s_pool[base + total_slots + cslot].u;
+                            const uint64_t ext = s_pool[base + 2u * total_slots + cslot].u;
+                            const uint64_t nlo = sum_lo + lo;
+                            const uint64_t c0 = (nlo < sum_lo) ? 1ULL : 0ULL;
+                            const uint64_t nhi = sum_hi + hi;
+                            uint64_t c1 = (nhi < sum_hi) ? 1ULL : 0ULL;
+                            const uint64_t nhi2 = nhi + c0;
+                            if (nhi2 < nhi) ++c1;
+                            sum_lo = nlo;
+                            sum_hi = nhi2;
+                            sum_ext += ext + c1;
+                            sum_cnt += rc;
+                        }
+                        if (sum_cnt != 0ULL) {
+                            const tenzza::runtime::semantics::SignedI128 v{
+                                sum_lo, static_cast<int64_t>(sum_hi)};
+                            AtomicAddI128Checked(&p.u64_a[gid], &p.u64_b[gid], &p.u64_c[gid], v);
+                            const uint64_t sign_ext =
+                                (static_cast<int64_t>(sum_hi) < 0) ? ~0ULL : 0ULL;
+                            if (sum_ext != sign_ext) {
+                                AtomicAddU64(&p.u64_c[gid], sum_ext - sign_ext);
+                            }
+                            AtomicAddU64(&p.u64_d[gid], sum_cnt);
+                        }
+                        break;
+                    }
+                    [[fallthrough]];
+                case TENZZA_AGG_OP_SUM_F64:
+                case TENZZA_AGG_OP_VAR_SAMP:
+                case TENZZA_AGG_OP_VAR_POP:
+                case TENZZA_AGG_OP_STDDEV_SAMP:
+                case TENZZA_AGG_OP_STDDEV_POP: {
+                    double sum_d = 0.0;
+                    uint64_t sum_cnt = 0ULL;
+                    for (uint32_t r = 0u; r < reps; ++r) {
+                        const uint32_t cslot = r * stride + gid;
+                        const uint64_t rc = s_pool[base + total_slots + cslot].u;
+                        if (rc != 0ULL) {
+                            sum_d = (sum_cnt == 0ULL) ? s_pool[base + cslot].d
+                                                      : (sum_d + s_pool[base + cslot].d);
+                            sum_cnt += rc;
+                        }
+                    }
+                    if (sum_cnt != 0ULL) {
+                        AtomicAddF64(&p.f64_a[gid], sum_d);
+                        AtomicAddU64(&p.u64_b[gid], sum_cnt);
+                    }
+                    break;
+                }
+                case TENZZA_AGG_OP_MIN:
+                case TENZZA_AGG_OP_MAX:
+                    if (IsVarcharMinMaxAgg(ad)) {
+                        for (uint32_t r = 0u; r < reps; ++r) {
+                            const uint32_t best =
+                                static_cast<uint32_t>(s_pool[base + r * stride + gid].u);
+                            if (best != kEmptyRowId) {
+                                uint64_t best_p0 = 0ULL, best_p1 = 0ULL;
+                                (void)ReadVarcharBe128PrefixAndValid(ad.val_col, best, best_p0,
+                                                                     best_p1);
+                                AtomicMinMaxVarcharRowId(
+                                    &p.row_id[gid], p.u64_a ? &p.u64_a[gid] : nullptr,
+                                    p.u64_b ? &p.u64_b[gid] : nullptr,
+                                    p.u64_c ? &p.u64_c[gid] : nullptr,
+                                    p.u64_d ? &p.u64_d[gid] : nullptr, best, best_p0, best_p1,
+                                    ad.val_col, ad.agg_op == TENZZA_AGG_OP_MIN);
+                            }
+                        }
+                    } else if (IsRowIdMinMaxCol(ad.val_col)) {
+                        for (uint32_t r = 0u; r < reps; ++r) {
+                            const uint32_t best =
+                                static_cast<uint32_t>(s_pool[base + r * stride + gid].u);
+                            if (best != kEmptyRowId) {
+                                AtomicMinMaxRowId(&p.row_id[gid], best, ad.val_col,
+                                                  ad.agg_op == TENZZA_AGG_OP_MIN);
+                            }
+                        }
+                    } else {
+                        const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
+                        uint64_t best_ok = is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+                        uint64_t best_tag = 0ULL;
+                        for (uint32_t r = 0u; r < reps; ++r) {
+                            const uint32_t cslot = r * stride + gid;
+                            const uint64_t tag = s_pool[base + total_slots + cslot].u;
+                            if (tag != 0ULL) {
+                                const uint64_t ok = s_pool[base + cslot].u;
+                                if (best_tag == 0ULL || (is_min ? (ok < best_ok) : (ok > best_ok))) {
+                                    best_ok = ok;
+                                }
+                                if (tag > best_tag) best_tag = tag;
+                            }
+                        }
+                        if (best_tag != 0ULL) {
+                            if (is_min) AtomicMinU64(&p.u64_a[gid], best_ok);
+                            else AtomicMaxU64(&p.u64_a[gid], best_ok);
+                            AtomicUpdateMinMaxTag(&p.u64_b[gid], best_tag);
+                        }
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        return;
+    }
     for (uint32_t cslot = threadIdx.x; cslot < comb_slots; cslot += kBlockThreads) {
         const uint32_t gid = s_gid[cslot];
         if (gid == kInvalidGroupId) continue;
@@ -1231,6 +1482,67 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
         }
         }
     }
+}
+
+template <bool kShortStr = false>
+__device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
+    const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *d_entries, uint64_t *d_k0,
+    uint64_t *d_k1, uint64_t cap_mask, uint64_t max_probe, uint64_t k0, uint64_t k1,
+    uint32_t rep_row, uint32_t *d_need_grow, bool track_min_rep = false,
+    const ShortStrCompositePlan *sp_or_null = nullptr) {
+    (void)kp;
+    (void)sp_or_null;
+    uint64_t h64 = tenzza::common::hash::CombineHash64(
+        0x243F6A8885A308D3ULL, tenzza::common::hash::SplitMix64(k0));
+    h64 = tenzza::common::hash::CombineHash64(h64, tenzza::common::hash::SplitMix64(k1));
+    if (h64 == 0ULL) h64 = 1ULL;
+    const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
+    const uint64_t desired_pending =
+        (static_cast<uint64_t>(tag31) << 33u) | static_cast<uint64_t>(rep_row);
+    const uint64_t desired_ready = desired_pending | (1ULL << 32u);
+    uint64_t sl = h64 & cap_mask;
+    for (uint64_t step = 0ULL; step < max_probe; ++step) {
+        uint64_t cur = AtomicLoadAcquireU64(&d_entries[sl]);
+        if (cur == kEmptyEntryU64) {
+            const uint64_t prev = AtomicCasU64(&d_entries[sl], kEmptyEntryU64, desired_pending);
+            if (prev == kEmptyEntryU64) {
+                d_k0[sl] = k0;
+                d_k1[sl] = k1;
+                if (track_min_rep) {
+                    PublishInline128ReadyPreserveMinRow(&d_entries[sl], desired_pending);
+                } else {
+                    AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
+                }
+                return static_cast<uint32_t>(sl);
+            }
+            cur = (((prev >> 32u) & 1ULL) != 0ULL) ? AtomicLoadAcquireU64(&d_entries[sl]) : prev;
+        }
+        if (static_cast<uint32_t>(cur >> 33u) == tag31) {
+            if (((cur >> 32u) & 1ULL) != 0ULL) {
+                if (*reinterpret_cast<const volatile uint64_t *>(&d_k0[sl]) == k0 &&
+                    *reinterpret_cast<const volatile uint64_t *>(&d_k1[sl]) == k1) {
+                    if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], rep_row);
+                    return static_cast<uint32_t>(sl);
+                }
+            } else {
+                const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+                uint64_t ck0 = 0ULL, ck1 = 0ULL;
+                bool cok = true;
+                if constexpr (kShortStr) {
+                    cok = TryPackShortStrComposite128Dev(keys, *sp_or_null, crow, nullptr, ck0, ck1);
+                } else {
+                    LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
+                }
+                if (cok && ck0 == k0 && ck1 == k1) {
+                    if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], rep_row);
+                    return static_cast<uint32_t>(sl);
+                }
+            }
+        }
+        sl = (sl + 1ULL) & cap_mask;
+    }
+    atomicOr(d_need_grow, 1u);
+    return kEmptyRowId;
 }
 
 #endif // __CUDACC__ || __HIPCC__

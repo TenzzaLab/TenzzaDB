@@ -36,7 +36,8 @@ __global__ void DistinctFindIntDomainKernel(GaggAggDesc ad, const uint64_t *glob
                                             const uint32_t *d_row_ids_or_null,
                                             const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                             uint64_t *d_min_ord, uint64_t *d_max_ord,
-                                            uint32_t *d_has_any) {
+                                            uint32_t *d_has_any,
+                                            const uint32_t *d_slot_gid_or_null = nullptr) {
     __shared__ uint64_t s_min[kBlockThreads];
     __shared__ uint64_t s_max[kBlockThreads];
     __shared__ uint32_t s_any[kBlockThreads];
@@ -48,7 +49,10 @@ __global__ void DistinctFindIntDomainKernel(GaggAggDesc ad, const uint64_t *glob
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
          i += stride) {
-        if (d_row_gids_or_null != nullptr && d_row_gids_or_null[i] == kInvalidGroupId) continue;
+        if (d_row_gids_or_null != nullptr &&
+            ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i) == kInvalidGroupId) {
+            continue;
+        }
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
         if (!ColRowValid(ad.val_col, r)) continue;
@@ -81,11 +85,12 @@ __global__ void DistinctBitsetSetKernel(GaggAggDesc ad, const uint64_t *global_f
                                         const uint32_t *d_row_ids_or_null,
                                         const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                         uint64_t min_ord, uint64_t words_per_group,
-                                        uint32_t *d_bitset) {
+                                        uint32_t *d_bitset,
+                                        const uint32_t *d_slot_gid_or_null = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
          i += stride) {
-        const uint32_t gid = d_row_gids_or_null ? d_row_gids_or_null[i] : 0u;
+        const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (gid == kInvalidGroupId) continue;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
@@ -99,14 +104,15 @@ __global__ void DistinctBitsetSetKernel(GaggAggDesc ad, const uint64_t *global_f
 __global__ void DistinctDictBitsetSetKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                             const uint32_t *d_row_ids_or_null,
                                             const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                            uint64_t words_per_group, uint32_t *d_bitset) {
+                                            uint64_t words_per_group, uint32_t *d_bitset,
+                                            const uint32_t *d_slot_gid_or_null = nullptr) {
     const auto &fref = *ad.val_col.d_flex;
     const auto &fc = fref.flex;
     if (fc.d_dict_codes == nullptr) return;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
          i += stride) {
-        const uint32_t gid = d_row_gids_or_null ? d_row_gids_or_null[i] : 0u;
+        const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (gid == kInvalidGroupId) continue;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
@@ -138,7 +144,8 @@ __global__ void DistinctBitmask64SetKernel(GaggAggDesc ad, const uint64_t *globa
                                            const uint32_t *d_row_ids_or_null,
                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                            uint32_t num_groups, uint64_t min_ord,
-                                           uint64_t *d_mask) {
+                                           uint64_t *d_mask,
+                                           const uint32_t *d_slot_gid_or_null = nullptr) {
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
@@ -158,8 +165,7 @@ __global__ void DistinctBitmask64SetKernel(GaggAggDesc ad, const uint64_t *globa
     };
 
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
-        const uint32_t gid =
-            d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+        const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (gid >= num_groups) continue;
         const uint32_t r =
             d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
@@ -201,7 +207,8 @@ __global__ void DistinctBitmask256SetKernel(GaggAggDesc ad, const uint64_t *glob
                                             const uint32_t *d_row_ids_or_null,
                                             const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                             uint32_t num_groups, uint64_t min_ord,
-                                            uint64_t *d_mask) {
+                                            uint64_t *d_mask,
+                                            const uint32_t *d_slot_gid_or_null = nullptr) {
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
@@ -221,8 +228,7 @@ __global__ void DistinctBitmask256SetKernel(GaggAggDesc ad, const uint64_t *glob
     };
 
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
-        const uint32_t gid =
-            d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+        const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (gid >= num_groups) continue;
         const uint32_t r =
             d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
@@ -274,7 +280,8 @@ __global__ void DistinctInline64SingleGroupKernel(GaggAggDesc ad, const uint64_t
                                                   const uint32_t *d_row_gids_or_null,
                                                   uint64_t num_rows, uint64_t *d_keys,
                                                   uint64_t cap_mask, uint64_t max_probe,
-                                                  uint64_t *d_counts_out, uint32_t *d_ctrl) {
+                                                  uint64_t *d_counts_out, uint32_t *d_ctrl,
+                                                  const uint32_t *d_slot_gid_or_null = nullptr) {
     constexpr uint32_t kSnapSlots = 2048u;
     constexpr uint32_t kSnapMask = kSnapSlots - 1u;
     constexpr uint32_t kSnapWarmupTiles = 16u;
@@ -328,7 +335,9 @@ __global__ void DistinctInline64SingleGroupKernel(GaggAggDesc ad, const uint64_t
         bool active = (i < row_end) && !warmup_aborted;
         uint32_t r = 0u;
         if (active) {
-            if (d_row_gids_or_null != nullptr && d_row_gids_or_null[i] == kInvalidGroupId) {
+            if (d_row_gids_or_null != nullptr &&
+                ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i) ==
+                    kInvalidGroupId) {
                 active = false;
             } else {
                 r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
@@ -435,7 +444,8 @@ __global__ void DistinctInline64GroupVal32Kernel(GaggAggDesc ad, const uint64_t 
                                                  uint64_t num_rows, uint32_t num_groups,
                                                  uint64_t *d_keys, uint64_t cap_mask,
                                                  uint64_t max_probe, uint64_t *d_counts_out,
-                                                 uint32_t *d_need_grow) {
+                                                 uint32_t *d_need_grow,
+                                                 const uint32_t *d_slot_gid_or_null = nullptr) {
     __shared__ uint64_t s_cnt[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const bool use_smem_groups = (num_groups <= kBlockThreads);
@@ -456,7 +466,7 @@ __global__ void DistinctInline64GroupVal32Kernel(GaggAggDesc ad, const uint64_t 
             *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) {
             break;
         }
-        const uint32_t gid = d_row_gids_or_null ? d_row_gids_or_null[i] : 0u;
+        const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (gid >= num_groups) continue;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
@@ -556,7 +566,8 @@ __global__ void DistinctDirectFixed64HashKernel(GaggAggDesc ad, const uint64_t *
                                                 uint64_t max_probe, uint64_t *d_counts_out,
                                                 uint32_t *d_need_grow, uint32_t part_mask = 0u,
                                                 uint32_t part_id = 0u,
-                                                InlineKeyGidLookup inline_lk = {}) {
+                                                InlineKeyGidLookup inline_lk = {},
+                                                const uint32_t *d_slot_gid_or_null = nullptr) {
     constexpr uint32_t kSnapSlots = 1024u;
     constexpr uint32_t kSnapMask = kSnapSlots - 1u;
     constexpr uint32_t kSnapWarmupTiles = 16u;
@@ -697,7 +708,7 @@ __global__ void DistinctDirectFixed64HashKernel(GaggAggDesc ad, const uint64_t *
                     active = (gid < num_groups);
                 }
             } else {
-                gid = d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+                gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
                 active = (gid < num_groups);
                 if (active) {
                     r = d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i])
@@ -858,7 +869,8 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                                              const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                              uint32_t num_groups, uint64_t *d_entries,
                                              uint64_t cap_mask, uint64_t max_probe,
-                                             uint64_t *d_counts_out, uint32_t *d_need_grow) {
+                                             uint64_t *d_counts_out, uint32_t *d_need_grow,
+                                             const uint32_t *d_slot_gid_or_null = nullptr) {
     __shared__ uint64_t s_cnt[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const bool single_group = (num_groups == 1u);
@@ -897,7 +909,7 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
             *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) {
             break;
         }
-        const uint32_t gid = d_row_gids_or_null ? d_row_gids_or_null[i] : 0u;
+        const uint32_t gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
         if (gid >= num_groups) continue;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
@@ -1059,7 +1071,8 @@ __global__ void DistinctCompactValidKernel(GaggAggDesc ad, const uint64_t *globa
                                            const uint32_t *d_row_ids_or_null,
                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                            uint32_t *d_out_rows, uint32_t *d_out_gids,
-                                           uint32_t *d_out_cnt) {
+                                           uint32_t *d_out_cnt,
+                                           const uint32_t *d_slot_gid_or_null = nullptr) {
     __shared__ uint32_t s_scan[kBlockThreads];
     __shared__ uint32_t s_chunk[17];
     __shared__ uint32_t s_base;
@@ -1073,7 +1086,7 @@ __global__ void DistinctCompactValidKernel(GaggAggDesc ad, const uint64_t *globa
         uint32_t gid = kInvalidGroupId;
         bool active = false;
         if (i < num_rows) {
-            gid = d_row_gids_or_null ? d_row_gids_or_null[i] : 0u;
+            gid = ResolveDistinctRowGid(d_row_gids_or_null, d_slot_gid_or_null, i);
             if (gid != kInvalidGroupId) {
                 r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
                 active = RowPassesFilter(global_filter, lfilt, r) && ColRowValid(ad.val_col, r);

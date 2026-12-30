@@ -356,7 +356,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                       const uint32_t *d_row_ids_or_null,
                                       const uint32_t *d_row_gids, uint64_t num_rows,
                                       uint64_t num_groups, uint64_t *d_distinct_counts_out,
-                                      ScratchBudgetTracker &tracker) {
+                                      ScratchBudgetTracker &tracker,
+                                      const uint32_t *d_slot_gid_or_null) {
     if (num_groups == 0ULL) return TENZZA_AGG_OK;
     if (HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
                                static_cast<size_t>(num_groups) * sizeof(uint64_t), stream))) {
@@ -485,16 +486,37 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
          (agg.host_vnative != nullptr && tenzza::storage::IsSingleSegDictFsst(*agg.host_vnative))) &&
         agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
         agg.val_transform == TENZZA_AGG_VAL_IDENTITY && hint != TENZZA_AGG_DISTINCT_SORT_DEDUP) {
-        alignas(64) uint8_t ld_h_meta[1024];
-        bool ld_done = false;
-        const int32_t ld_rc = TryRunLocalDictBitsetDistinct(
-            stream, ld_h_meta, agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
-            num_groups, d_distinct_counts_out, tracker, ld_done);
-        if (ld_rc != TENZZA_AGG_OK) {
-            (void)hipStreamSynchronize(stream);
-            return ld_rc;
+        DeviceBuf d_ld_gids_tmp(stream);
+        const uint32_t *d_ld_gids_ptr = d_row_gids;
+        bool ld_gids_ok = true;
+        if (d_slot_gid_or_null != nullptr && d_row_gids != nullptr && num_groups > 1ULL) {
+            const size_t gbytes = static_cast<size_t>(num_rows) * sizeof(uint32_t);
+            if (tracker.CanReserve(gbytes) && d_ld_gids_tmp.Alloc(gbytes, &tracker)) {
+                const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(num_rows));
+                if (!LaunchMapSlotsToGids(stream, rgrid, d_row_gids, d_slot_gid_or_null, num_rows,
+                                          d_ld_gids_tmp.As<uint32_t>())) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                d_ld_gids_ptr = d_ld_gids_tmp.As<uint32_t>();
+            } else {
+                ld_gids_ok = false;
+            }
         }
-        if (ld_done) return TENZZA_AGG_OK;
+        if (ld_gids_ok) {
+            alignas(64) uint8_t ld_h_meta[1024];
+            bool ld_done = false;
+            const int32_t ld_rc = TryRunLocalDictBitsetDistinct(
+                stream, ld_h_meta, agg, d_global_filter, d_row_ids_or_null, d_ld_gids_ptr,
+                num_rows, num_groups, d_distinct_counts_out, tracker, ld_done);
+            if (d_ld_gids_tmp.ptr != nullptr && !SyncAndReset(stream, d_ld_gids_tmp)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (ld_rc != TENZZA_AGG_OK) {
+                (void)hipStreamSynchronize(stream);
+                return ld_rc;
+            }
+            if (ld_done) return TENZZA_AGG_OK;
+        }
     }
 
     // Tier 1: Universal Small-Domain Bitmask (64-bit / 256-bit) & General Dense Bitset.
@@ -555,7 +577,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             const uint32_t grid =
                 std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
             DistinctFindIntDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
-                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, d_min, d_max, d_any);
+                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, d_min, d_max, d_any,
+                d_slot_gid_or_null);
             if (HipFail(hipGetLastError()) ||
                 HipFail(hipMemcpyAsync(h_meta, d_min, sizeof(uint64_t) * 2u + sizeof(uint32_t),
                                        hipMemcpyDeviceToHost, stream)) ||
@@ -601,11 +624,11 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                         if (fixed_direct) {
                             DistinctBitmask64SetKernel<true><<<sgrid, kBlockThreads, 0, stream>>>(
                                 agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
-                                h_dom.min_ord, d_mask.As<uint64_t>());
+                                h_dom.min_ord, d_mask.As<uint64_t>(), d_slot_gid_or_null);
                         } else {
                             DistinctBitmask64SetKernel<false><<<sgrid, kBlockThreads, 0, stream>>>(
                                 agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
-                                h_dom.min_ord, d_mask.As<uint64_t>());
+                                h_dom.min_ord, d_mask.As<uint64_t>(), d_slot_gid_or_null);
                         }
                         DistinctBitmask64PopcountKernel<<<pgrid, kBlockThreads, 0, stream>>>(
                             d_mask.As<uint64_t>(), num_groups, d_distinct_counts_out);
@@ -630,11 +653,11 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                         if (fixed_direct) {
                             DistinctBitmask256SetKernel<true><<<sgrid, kBlockThreads, 0, stream>>>(
                                 agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
-                                h_dom.min_ord, d_mask.As<uint64_t>());
+                                h_dom.min_ord, d_mask.As<uint64_t>(), d_slot_gid_or_null);
                         } else {
                             DistinctBitmask256SetKernel<false><<<sgrid, kBlockThreads, 0, stream>>>(
                                 agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
-                                h_dom.min_ord, d_mask.As<uint64_t>());
+                                h_dom.min_ord, d_mask.As<uint64_t>(), d_slot_gid_or_null);
                         }
                         DistinctBitmask256PopcountKernel<<<pgrid, kBlockThreads, 0, stream>>>(
                             d_mask.As<uint64_t>(), num_groups, d_distinct_counts_out);
@@ -668,7 +691,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                     DistinctBitsetSetKernel<<<std::max<uint32_t>(1u, GridBlocksFor(num_rows)),
                                               kBlockThreads, 0, stream>>>(
                         agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
-                        h_dom.min_ord, wpg, d_bitset.As<uint32_t>());
+                        h_dom.min_ord, wpg, d_bitset.As<uint32_t>(), d_slot_gid_or_null);
                     DistinctBitsetPopcountKernel<<<std::max<uint32_t>(1u, GridBlocksFor(num_groups)),
                                                    kBlockThreads, 0, stream>>>(
                         d_bitset.As<uint32_t>(), num_groups, wpg, d_distinct_counts_out);
@@ -699,7 +722,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                 DistinctDictBitsetSetKernel<<<std::max<uint32_t>(1u, GridBlocksFor(num_rows)),
                                               kBlockThreads, 0, stream>>>(
                     agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, wpg,
-                    d_bitset.As<uint32_t>());
+                    d_bitset.As<uint32_t>(), d_slot_gid_or_null);
                 DistinctBitsetPopcountKernel<<<std::max<uint32_t>(1u, GridBlocksFor(num_groups)),
                                                kBlockThreads, 0, stream>>>(
                     d_bitset.As<uint32_t>(), num_groups, wpg, d_distinct_counts_out);
@@ -784,7 +807,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         if (is_fixed64_val && num_rows >= 2000000ULL) {
             Fixed64NdvSampleResult ndv_sample{};
             if (SampleFixed64DistinctNdv(stream, h_meta, agg, d_global_filter, d_row_ids_or_null,
-                                         d_row_gids, num_rows, num_groups, tracker, ndv_sample)) {
+                                         d_row_gids, num_rows, num_groups, tracker, ndv_sample,
+                                         d_slot_gid_or_null)) {
                 const uint64_t l2_direct_slots =
                     std::max<uint64_t>(262144ULL, prof.L2PartitionTargetBytes() / slot_bytes);
                 if (ndv_sample.saturated != 0u ||
@@ -858,18 +882,19 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                         DistinctInline64SingleGroupKernel<true><<<dgrid, kBlockThreads, 0, stream>>>(
                             agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
                             d_entries.As<uint64_t>(), ht_cap - 1ULL, max_probe,
-                            d_distinct_counts_out, d_ctrl.As<uint32_t>());
+                            d_distinct_counts_out, d_ctrl.As<uint32_t>(), d_slot_gid_or_null);
                     } else {
                         DistinctInline64SingleGroupKernel<false><<<dgrid, kBlockThreads, 0, stream>>>(
                             agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
                             d_entries.As<uint64_t>(), ht_cap - 1ULL, max_probe,
-                            d_distinct_counts_out, d_ctrl.As<uint32_t>());
+                            d_distinct_counts_out, d_ctrl.As<uint32_t>(), d_slot_gid_or_null);
                     }
                 } else if (use_inline_pair32) {
                     DistinctInline64GroupVal32Kernel<<<dgrid, kBlockThreads, 0, stream>>>(
                         agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
                         static_cast<uint32_t>(num_groups), d_entries.As<uint64_t>(), ht_cap - 1ULL,
-                        max_probe, d_distinct_counts_out, d_ctrl.As<uint32_t>());
+                        max_probe, d_distinct_counts_out, d_ctrl.As<uint32_t>(),
+                        d_slot_gid_or_null);
                 } else if (use_direct_fixed64) {
                     if (direct_u64) {
                         DistinctDirectFixed64HashKernel<true, false>
@@ -877,20 +902,23 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                 agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
                                 static_cast<uint32_t>(num_groups), d_entries.As<DistinctSlot128>(),
                                 ht_cap - 1ULL, max_probe, d_distinct_counts_out,
-                                d_ctrl.As<uint32_t>());
+                                d_ctrl.As<uint32_t>(), 0u, 0u, InlineKeyGidLookup{},
+                                d_slot_gid_or_null);
                     } else {
                         DistinctDirectFixed64HashKernel<false, false>
                             <<<dgrid, kBlockThreads, 0, stream>>>(
                                 agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
                                 static_cast<uint32_t>(num_groups), d_entries.As<DistinctSlot128>(),
                                 ht_cap - 1ULL, max_probe, d_distinct_counts_out,
-                                d_ctrl.As<uint32_t>());
+                                d_ctrl.As<uint32_t>(), 0u, 0u, InlineKeyGidLookup{},
+                                d_slot_gid_or_null);
                     }
                 } else {
                     DistinctDirectLowGHashKernel<<<dgrid, kBlockThreads, 0, stream>>>(
                         agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
                         static_cast<uint32_t>(num_groups), d_entries.As<uint64_t>(), ht_cap - 1ULL,
-                        max_probe, d_distinct_counts_out, d_ctrl.As<uint32_t>());
+                        max_probe, d_distinct_counts_out, d_ctrl.As<uint32_t>(),
+                        d_slot_gid_or_null);
                 }
                 uint32_t grow = 0u;
                 if (HipFail(hipGetLastError()) ||
@@ -928,7 +956,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                             d_entries.As<DistinctSlot128>(), ht_cap - 1ULL,
                                             std::min<uint64_t>(ht_cap, 512ULL),
                                             d_distinct_counts_out, d_ctrl.As<uint32_t>(),
-                                            num_parts - 1u, pid);
+                                            num_parts - 1u, pid, InlineKeyGidLookup{},
+                                            d_slot_gid_or_null);
                                 } else {
                                     DistinctDirectFixed64HashKernel<false, true>
                                         <<<dgrid, kBlockThreads, 0, stream>>>(
@@ -937,7 +966,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                             d_entries.As<DistinctSlot128>(), ht_cap - 1ULL,
                                             std::min<uint64_t>(ht_cap, 512ULL),
                                             d_distinct_counts_out, d_ctrl.As<uint32_t>(),
-                                            num_parts - 1u, pid);
+                                            num_parts - 1u, pid, InlineKeyGidLookup{},
+                                            d_slot_gid_or_null);
                                 }
                                 uint32_t pgrow = 0u;
                                 if (HipFail(hipGetLastError()) ||
@@ -976,7 +1006,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         bool done = false;
         const int32_t rc = TryRunFastPartitionedDistinct(
             stream, h_meta, agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
-            num_groups, d_distinct_counts_out, tracker, done);
+            num_groups, d_distinct_counts_out, tracker, done, d_slot_gid_or_null);
         if (rc != TENZZA_AGG_OK || done) return rc;
     }
     DeviceBuf d_val_rows;
@@ -993,7 +1023,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
     DistinctCompactValidKernel<<<std::max<uint32_t>(1u, GridBlocksFor(num_rows)), kBlockThreads, 0,
                                  stream>>>(
         agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, d_val_rows.As<uint32_t>(),
-        d_val_gids.As<uint32_t>(), d_val_cnt.As<uint32_t>());
+        d_val_gids.As<uint32_t>(), d_val_cnt.As<uint32_t>(), d_slot_gid_or_null);
     uint32_t vcnt = 0u;
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_meta, d_val_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,

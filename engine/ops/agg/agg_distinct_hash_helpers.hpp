@@ -17,6 +17,16 @@ inline bool FastDistSyncStream(hipStream_t stream) {
     return !HipFail(hipStreamSynchronize(stream));
 }
 
+// Fused d_row_slots -> d_slot_gid[sl] lookup helper (zero overhead when d_slot_gid_or_null == nullptr).
+__device__ __forceinline__ uint32_t ResolveDistinctRowGid(const uint32_t *d_row_gids_or_null,
+                                                          const uint32_t *d_slot_gid_or_null,
+                                                          uint64_t idx) {
+    if (d_row_gids_or_null == nullptr) return 0u;
+    const uint32_t raw = StreamLoadU32(&d_row_gids_or_null[idx]);
+    if (d_slot_gid_or_null == nullptr) return raw;
+    return (raw == kEmptyRowId) ? kInvalidGroupId : ReadOnlyLoadU32(&d_slot_gid_or_null[raw]);
+}
+
 // ---------------------------------------------------------------------------
 // Exact Encoding-Invariant 128-bit Streaming VARCHAR Fingerprint
 // ---------------------------------------------------------------------------
@@ -413,13 +423,15 @@ bool SampleFixed64DistinctNdv(hipStream_t stream, uint8_t *h_meta, const GaggAgg
                               const uint64_t *d_global_filter, const uint32_t *d_row_ids_or_null,
                               const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                               uint64_t num_groups, ScratchBudgetTracker &tracker,
-                              Fixed64NdvSampleResult &out);
+                              Fixed64NdvSampleResult &out,
+                              const uint32_t *d_slot_gid_or_null = nullptr);
 
 int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
                                       const uint64_t *d_global_filter,
                                       const uint32_t *d_row_ids_or_null,
                                       const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                       uint64_t num_groups, uint64_t *d_counts_out,
-                                      ScratchBudgetTracker &tracker, bool &done_out);
+                                      ScratchBudgetTracker &tracker, bool &done_out,
+                                      const uint32_t *d_slot_gid_or_null = nullptr);
 
 } // namespace tenzza::agg
