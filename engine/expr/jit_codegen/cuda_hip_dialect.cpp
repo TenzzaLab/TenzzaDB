@@ -389,7 +389,7 @@ __device__ __forceinline__ uint32_t laneRefillPush(LaneRefillSmem& lr, bool acti
 }
 __device__ __forceinline__ void laneRefillPop(LaneRefillSmem& lr, uint32_t n_take, uint32_t tid) {
     const uint32_t rem = (lr.count > n_take) ? (lr.count - n_take) : 0u;
-    if (n_take > 0u) {
+    if (n_take > 0u && rem > 0u) {
         #pragma unroll 1
         for (uint32_t base = 0u; base < rem; base += 256u) {
             const uint32_t i = base + tid;
@@ -398,6 +398,8 @@ __device__ __forceinline__ void laneRefillPop(LaneRefillSmem& lr, uint32_t n_tak
             if (i < rem) lr.row_off[i] = v;
             __syncthreads();
         }
+    } else {
+        __syncthreads();
     }
     if (tid == 0u) lr.count = rem;
     __syncthreads();

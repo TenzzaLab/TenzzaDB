@@ -171,7 +171,9 @@ void TestLaneRefillSmem() {
     assert(body.find("laneRefillPop(s_refill, 256u, tid)") != std::string::npos);
     dialect.EmitPrelude(ctx.flags, prelude);
     assert(prelude.find("struct LaneRefillSmem") != std::string::npos);
+    assert(prelude.find("if (n_take > 0u && rem > 0u)") != std::string::npos);
     assert(prelude.find("for (uint32_t base = 0u; base < rem; base += 256u)") != std::string::npos);
+    assert(prelude.find("} else {\n        __syncthreads();\n    }") != std::string::npos);
     assert(prelude.find("warpSize == 64") != std::string::npos);
     assert(prelude.find("__ballot_sync(~0u,") != std::string::npos);
     AssertPortable(prelude);
