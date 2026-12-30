@@ -9,6 +9,7 @@
 
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "abi/result_emit.hpp"
 #include "common/config_flags.hpp"
 #include "common/error_and_cancel.hpp"
 #include "executor/explain_analyze.hpp"

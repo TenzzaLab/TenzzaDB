@@ -11,13 +11,13 @@
 #pragma once
 
 #include "abi/column_bridge.hpp"
+#include "abi/gpu_morsel.hpp"
 #include "abi/primitives_loader.hpp"
 #include "common/error_and_cancel.hpp"
 #include "common/telemetry_and_profile.hpp"
 #include "executor/aqe_runtime.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
-#include "executor/gpu_morsel.hpp"
 #include "plan/exec_ir.hpp"
 #include "plan/pipeline_ir.hpp"
 #include "tenzza_execution_mode.hpp"

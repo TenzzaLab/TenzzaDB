@@ -7,12 +7,12 @@
 #pragma once
 
 #include "abi/column_bridge.hpp"
+#include "abi/gpu_morsel.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "common/error_and_cancel.hpp"
 #include "executor/aqe_runtime.hpp"
 #include "executor/expr_eval.hpp"
-#include "executor/gpu_morsel.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/pipeline_executor.hpp"
 #include "plan/exec_ir.hpp"

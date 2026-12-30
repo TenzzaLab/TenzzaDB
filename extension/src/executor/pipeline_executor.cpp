@@ -12,6 +12,7 @@
 
 #include "executor/pipeline_executor.hpp"
 
+#include "abi/result_emit.hpp"
 #include "executor/dag_cte_cache.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/gpu_scheduler_adapter.hpp"
@@ -24,7 +25,6 @@
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/operators/window_sort_setop_sink.hpp"
-#include "executor/result_emit.hpp"
 #include "plan/exec_ir.hpp"
 #include "planner/expr_ast_analysis.hpp"
 
