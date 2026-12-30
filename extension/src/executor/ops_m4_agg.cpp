@@ -14,7 +14,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/aqe_runtime.hpp"
-#include "executor/cancel_bridge.hpp"
+#include "abi/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_agg_hll_ext.hpp"

@@ -10,7 +10,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
-#include "executor/cancel_bridge.hpp"
+#include "abi/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
