@@ -814,6 +814,64 @@ GpuFusionBoundaryKind MapPlanFusionToLegacy(FusionBoundaryPlanKind k) {
     }
 }
 
+bool HasPipelineBreakerFusableAggWork(const ExecNode &node) {
+    if (node.children.empty() || !node.children[0] || node.groups.size() > 8u ||
+        (node.expressions.size() > 16u && !node.groups.empty())) {
+        return false;
+    }
+    for (size_t g = 0u; g < node.groups.size(); ++g) {
+        if (!node.groups[g]) return false;
+        const LogicalType &gt = node.groups[g]->return_type;
+        if (gt.IsNested()) return false;
+        const LogicalTypeId id = gt.id();
+        if (id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BLOB ||
+            id == LogicalTypeId::INTERVAL || id == LogicalTypeId::TIME_TZ ||
+            id == LogicalTypeId::BIT) {
+            return false;
+        }
+    }
+    const ExecNode *cur = node.children[0].get();
+    for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::FILTER) return true;
+        if (cur->kind == ExecNodeKind::PROJECTION) {
+            for (size_t i = 0u; i < cur->expressions.size(); ++i) {
+                if (!cur->expressions[i]) continue;
+                const ExpressionClass cls = cur->expressions[i]->GetExpressionClass();
+                if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+                    return true;
+                }
+            }
+            if (cur->children.size() == 1u && cur->children[0]) {
+                cur = cur->children[0].get();
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    for (size_t g = 0u; g < node.groups.size(); ++g) {
+        const ExpressionClass cls = node.groups[g]->GetExpressionClass();
+        if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+            return true;
+        }
+    }
+    for (size_t a = 0u; a < node.expressions.size(); ++a) {
+        if (!node.expressions[a] ||
+            node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            continue;
+        }
+        const BoundAggregateExpression &ba =
+            node.expressions[a]->Cast<BoundAggregateExpression>();
+        if (!ba.children.empty() && ba.children[0]) {
+            const ExpressionClass cls = ba.children[0]->GetExpressionClass();
+            if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void SyncFusionAndStageFieldsRecursive(ExecNode &node,
                                        ExecutionTier tier,
                                        const std::string &forced_variant,
@@ -865,12 +923,13 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
                 node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
             } else {
                 bool has_fp = false;
-                const bool linear_eligible = HasLinearScanFilterProjChild(node, has_fp) &&
-                                             ChildFilterOrProjEligibleForAggTinyAlu(node);
+                const bool has_linear_scan = HasLinearScanFilterProjChild(node, has_fp);
+                const bool linear_eligible =
+                    has_linear_scan && ChildFilterOrProjEligibleForAggTinyAlu(node);
                 const bool generic_fused_eligible =
-                    (!node.children.empty() && node.children[0] &&
-                     node.groups.size() <= 8u &&
-                     (node.expressions.size() <= 16u || node.groups.empty()));
+                    (has_linear_scan && node.groups.size() <= 8u &&
+                     (node.expressions.size() <= 16u || node.groups.empty())) ||
+                    (!has_linear_scan && HasPipelineBreakerFusableAggWork(node));
                 if (linear_eligible || generic_fused_eligible) {
                     if (node.phys_plan.expr_tier == ExprExecTier::E3BytecodeVM) {
                         node.phys_plan.expr_tier = ExprExecTier::AotCompiled;

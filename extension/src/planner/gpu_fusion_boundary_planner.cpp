@@ -1112,9 +1112,15 @@ void PropagateDictDemandRecursive(ExecNode &node,
     if (depth > kMaxTreeWalkDepth) {
         return;
     }
-    node.opt_dict_output_mask = demand_mask & BinaryVarcharOutputMask(node);
-    if (node.opt_dict_output_mask != 0ULL) {
-        ++stats.dict_demand_nodes_annotated;
+    if (node.kind == ExecNodeKind::COMPARISON_JOIN || node.kind == ExecNodeKind::DELIM_JOIN ||
+        node.kind == ExecNodeKind::ANY_JOIN || node.kind == ExecNodeKind::CROSS_PRODUCT ||
+        node.kind == ExecNodeKind::ASOF_JOIN) {
+        node.opt_dict_output_mask = 0ULL;
+    } else {
+        node.opt_dict_output_mask = demand_mask & BinaryVarcharOutputMask(node);
+        if (node.opt_dict_output_mask != 0ULL) {
+            ++stats.dict_demand_nodes_annotated;
+        }
     }
 
     switch (node.kind) {
@@ -1189,9 +1195,12 @@ void PropagateDictDemandRecursive(ExecNode &node,
         uint64_t r_bad = 0ULL;
 
         for (size_t i = 0u; i < node.join_conditions.size(); ++i) {
+            const bool is_equi =
+                (node.join_conditions[i].comparison == ExpressionType::COMPARE_EQUAL ||
+                 node.join_conditions[i].comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
             size_t slot = 0u;
             if (node.join_conditions[i].left) {
-                if (ResolvePureChildColSlot(*node.join_conditions[i].left, lhs, slot)) {
+                if (is_equi && ResolvePureChildColSlot(*node.join_conditions[i].left, lhs, slot)) {
                     if (slot < 64u) {
                         l_ok |= (1ULL << slot);
                     }
@@ -1200,7 +1209,7 @@ void PropagateDictDemandRecursive(ExecNode &node,
                 }
             }
             if (node.join_conditions[i].right) {
-                if (ResolvePureChildColSlot(*node.join_conditions[i].right, rhs, slot)) {
+                if (is_equi && ResolvePureChildColSlot(*node.join_conditions[i].right, rhs, slot)) {
                     if (slot < 64u) {
                         r_ok |= (1ULL << slot);
                     }
@@ -1213,40 +1222,8 @@ void PropagateDictDemandRecursive(ExecNode &node,
             CollectChildRefMask(*node.join_predicate, lhs, l_bad, 0);
             CollectChildRefMask(*node.join_predicate, rhs, r_bad, 0);
         }
-
-        const bool outputs_left =
-            (node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::RIGHT_ANTI);
-        const bool outputs_right = (node.join_type != JoinType::SEMI &&
-                                    node.join_type != JoinType::ANTI &&
-                                    node.join_type != JoinType::MARK);
-        if (outputs_left) {
-            if (node.left_projection_map.empty()) {
-                const size_t n = std::min<size_t>(64u, lhs.output_types.size());
-                for (size_t i = 0u; i < n; ++i) {
-                    l_ok |= (1ULL << i);
-                }
-            } else {
-                for (size_t i = 0u; i < node.left_projection_map.size(); ++i) {
-                    if (node.left_projection_map[i] < 64u) {
-                        l_ok |= (1ULL << node.left_projection_map[i]);
-                    }
-                }
-            }
-        }
-        if (outputs_right) {
-            if (node.right_projection_map.empty()) {
-                const size_t n = std::min<size_t>(64u, rhs.output_types.size());
-                for (size_t i = 0u; i < n; ++i) {
-                    r_ok |= (1ULL << i);
-                }
-            } else {
-                for (size_t i = 0u; i < node.right_projection_map.size(); ++i) {
-                    if (node.right_projection_map[i] < 64u) {
-                        r_ok |= (1ULL << node.right_projection_map[i]);
-                    }
-                }
-            }
-        }
+        // Do not propagate opt_dict_output_mask across COMPARISON_JOIN payload outputs that
+        // cannot preserve TransientDict (only equi-join keys may lift on shared dict codes).
         PropagateDictDemandRecursive(lhs, l_ok & (~l_bad), stats, depth + 1);
         PropagateDictDemandRecursive(rhs, r_ok & (~r_bad), stats, depth + 1);
         return;

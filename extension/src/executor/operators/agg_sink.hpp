@@ -59,7 +59,7 @@ bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
 bool ExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *mid_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, const StoreColSpec *required_col_or_null, bool allow_order_ops, SingleVarcharS1FilterInfo &out);
 bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
 #endif
-bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
+bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table, DeviceTable *fallback_child_table_out = nullptr);
 } // namespace ops_detail
 
 namespace agg_sink_detail {

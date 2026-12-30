@@ -58,6 +58,22 @@ ScopedSipBloomFilter::~ScopedSipBloomFilter() {
     }
 }
 bool NodeSubtreeContainsErrorFunc(const ExecNode &node) { return ast_analysis::NodeSubtreeContainsErrorFunc(node); }
+bool IsUnfilteredBaseScanSubtreeAst(const ExecNode *node) {
+    const ExecNode *cur = node;
+    for (int hop = 0; hop < 4 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+            const bool has_tf = (cur->table_filters != nullptr && !cur->table_filters->filters.empty()) ||
+                (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN && cur->direct_storage.table_filters != nullptr &&
+                 !cur->direct_storage.table_filters->filters.empty());
+            return !has_tf && cur->expressions.empty();
+        }
+        if (cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u && cur->children[0]) {
+            cur = cur->children[0].get(); continue;
+        }
+        return false;
+    }
+    return false;
+}
 Value SignedI64ToTypedValue(int64_t v, const LogicalType &ltype) {
     switch (ltype.id()) {
     case LogicalTypeId::TINYINT: return Value::TINYINT(static_cast<int8_t>(v));
@@ -212,13 +228,15 @@ void ResolveBuildFirstSipSides(const ExecNode &node, bool has_tz0, const SipProb
     }
     const uint32_t red0 = ast_analysis::EstimateSipReductionScore(node.children[0].get());
     const uint32_t red1 = ast_analysis::EstimateSipReductionScore(node.children[1].get());
+    const bool multi_rg_tz0 = has_tz0 && tz0.tz != nullptr && tz0.tz->rg_count() >= 2u;
+    const bool multi_rg_tz1 = has_tz1 && tz1.tz != nullptr && tz1.tz->rg_count() >= 2u;
     bool swap_to_p1 = false;
-    if (has_tz1 && !has_tz0) {
+    if (multi_rg_tz1 && !multi_rg_tz0) {
         swap_to_p1 = true;
-    } else if (has_tz0 && has_tz1) {
+    } else if (multi_rg_tz0 && multi_rg_tz1) {
         const uint64_t r0 = tz0.tz->total_rows(), r1 = tz1.tz->total_rows();
         swap_to_p1 = (r1 > r0) || (r1 == r0 && (node.phys_plan.cost_selected ? node.phys_plan.swap_join_sides : (red0 > red1)));
-    } else if (!has_tz0 && !has_tz1) {
+    } else if (!multi_rg_tz0 && !multi_rg_tz1) {
         swap_to_p1 = node.phys_plan.cost_selected ? node.phys_plan.swap_join_sides : (red0 > red1);
     }
     if (swap_to_p1) { probe_side_out = 1u; build_side_out = 0u; }
@@ -587,64 +605,74 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
     }
     if (build_table.row_count == 0ULL) return can_prune_probe_rows ? finish_empty_sip(true) : finish_unmatched_probe_all(build_table);
-    // 2. Build equi-key columns + L2-bounded Blocked Bloom + ZoneMap (strictly BuildSideMeasured).
-    std::vector<DeviceColumn> build_key_cols; std::vector<TenzzaColumnView> build_key_views; std::vector<TenzzaJoinKeySpec> bloom_keys;
-    build_key_cols.reserve(equi_cond_idxs.size()); build_key_views.reserve(equi_cond_idxs.size()); bloom_keys.reserve(equi_cond_idxs.size());
+    // 2. Build equi-key columns + L2-bounded Blocked Bloom + ZoneMap ONLY when Bloom or multi-RG ZoneMap is active.
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
     const bool base_direct_probe_mask = CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
-    for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
-        const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
-        const Expression &bexpr = (build_side == 0u) ? *cond.left : *cond.right;
-        DeviceColumn bk = EvaluateExprOnGpu(state, build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
-        if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
-        if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
-        TenzzaJoinKeySpec ks{};
-        ks.build_col_idx = static_cast<uint32_t>(e); ks.probe_col_idx = static_cast<uint32_t>(e);
-        ks.is_not_distinct_from = (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
-        ks.cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ); bloom_keys.push_back(ks);
-        build_key_views.push_back(bk.MakeViewAllowIndexed()); build_key_cols.push_back(std::move(bk));
-    }
-    TenzzaTableDesc build_key_desc{};
-    build_key_desc.num_cols = static_cast<uint32_t>(build_key_views.size());
-    build_key_desc.row_count = build_table.row_count; build_key_desc.cols = &build_key_views[0];
-    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id); ColumnBinding live_sip_scan_bind;
-    bool can_push_live_sip = false;
+    const bool want_tzdb_minmax = (active_tz != nullptr && active_tz->tz->rg_count() >= 2u);
+    ColumnBinding live_sip_scan_bind; bool can_push_live_sip = false;
     if (can_prune_probe_rows && equi_cond_idxs.size() == 1u &&
-        bloom_keys[0].is_not_distinct_from == 0u && IsScalarFixedSipKeyDType(build_key_cols[0].dtype) &&
-        build_key_cols[0].logical_type.id() != LogicalTypeId::INTERVAL &&
+        node.join_conditions[equi_cond_idxs[0]].comparison == ExpressionType::COMPARE_EQUAL &&
         !IsJoinTier1Base(state, &node.phys_plan) && state.forced_variant.empty()) {
         const ExecJoinCondSpec &scond = node.join_conditions[equi_cond_idxs[0]];
+        const Expression *sbexpr = (build_side == 0u) ? scond.left.get() : scond.right.get();
         const Expression *spexpr = (probe_side == 0u) ? scond.left.get() : scond.right.get();
-        if (spexpr != nullptr && TraceScalarProbeKeyToScanBinding(node.children[probe_side].get(), *spexpr,
-                                             live_sip_scan_bind, false, state.dag_cte_cache)) { can_push_live_sip = true; }
+        TenzzaDType skdt = TENZZA_DTYPE_VARCHAR;
+        if (sbexpr != nullptr && sbexpr->return_type.id() != LogicalTypeId::INTERVAL &&
+            TryMapLogicalTypeToBridgeDType(sbexpr->return_type, skdt) && IsScalarFixedSipKeyDType(skdt) &&
+            spexpr != nullptr && TraceScalarProbeKeyToScanBinding(node.children[probe_side].get(), *spexpr,
+                                                 live_sip_scan_bind, false, state.dag_cte_cache)) { can_push_live_sip = true; }
     }
-    const bool build_bloom_filter = (build_table.row_count > 4096ULL) || (!base_direct_probe_mask && can_prune_probe_rows) || can_push_live_sip;
+    const bool build_is_filtered = !IsUnfilteredBaseScanSubtreeAst(node.children[build_side].get());
+    const bool build_exceeds_l2 = ExceedsHardwareL2JoinBuildThreshold(
+        hw, build_table.row_count, static_cast<uint32_t>(equi_cond_idxs.size()));
+    const bool sip_bloom_eligible = (build_table.row_count > 4096ULL) &&
+        (build_exceeds_l2 || (build_is_filtered && can_push_live_sip));
+    const bool build_bloom_filter = sip_bloom_eligible && (can_prune_probe_rows || is_anti_join || can_push_live_sip);
+    std::vector<DeviceColumn> build_key_cols; std::vector<TenzzaColumnView> build_key_views; std::vector<TenzzaJoinKeySpec> bloom_keys;
     ScopedSipBloomFilter bloom;
-    if (build_bloom_filter && api.join_bloom_build(&build_key_desc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()),
-                             &bloom.handle, state.device_id) == TENZZA_JOIN_OK) { bloom.active = true; state.RecordKernelLaunch(1ULL); }
-    const bool bloom_useful = bloom.active && (bloom.handle.bloom_fp_pct <= 50u);
-    // 3. Extract build [min, max] bounds & check 0-non-null short-circuit on `=` keys.
     std::vector<SipBuildKeyBounds> key_bounds(equi_cond_idxs.size());
-    for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
-        const bool is_ndf = (bloom_keys[e].is_not_distinct_from != 0u); const DeviceColumn &bk = build_key_cols[e];
-        const bool is_signed_int = (bk.dtype == TENZZA_DTYPE_I8 || bk.dtype == TENZZA_DTYPE_I16 ||
-                                    bk.dtype == TENZZA_DTYPE_I32 || bk.dtype == TENZZA_DTYPE_I64);
-        const bool want_tzdb_minmax = (active_tz != nullptr);
-        if (bloom.active && equi_cond_idxs.size() == 1u && is_signed_int && !is_ndf) {
-            if (bloom.handle.has_i64_zonemap == 0u) {
-                return can_prune_probe_rows ? finish_no_probe_matches(build_table, true) : finish_unmatched_probe_all(build_table);
-            }
-            key_bounds[e].has_non_null = true; key_bounds[e].has_null = bk.has_nulls;
-            key_bounds[e].min_val = SignedI64ToTypedValue(bloom.handle.min_i64, bk.logical_type);
-            key_bounds[e].max_val = SignedI64ToTypedValue(bloom.handle.max_i64, bk.logical_type); key_bounds[e].has_bounds = true;
-        } else if ((!is_ndf && bk.has_nulls) || want_tzdb_minmax) {
-            if (ExtractBuildKeyMinMaxOnGpu(state, bk, want_tzdb_minmax, key_bounds[e]) && !is_ndf && !key_bounds[e].has_non_null) {
-                return can_prune_probe_rows ? finish_no_probe_matches(build_table, true) : finish_unmatched_probe_all(build_table);
+    if (build_bloom_filter || want_tzdb_minmax) {
+        build_key_cols.reserve(equi_cond_idxs.size()); build_key_views.reserve(equi_cond_idxs.size()); bloom_keys.reserve(equi_cond_idxs.size());
+        for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
+            const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
+            const Expression &bexpr = (build_side == 0u) ? *cond.left : *cond.right;
+            DeviceColumn bk = EvaluateExprOnGpu(state, build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+            if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
+            if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
+            TenzzaJoinKeySpec ks{};
+            ks.build_col_idx = static_cast<uint32_t>(e); ks.probe_col_idx = static_cast<uint32_t>(e);
+            ks.is_not_distinct_from = (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
+            ks.cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ); bloom_keys.push_back(ks);
+            build_key_views.push_back(bk.MakeViewAllowIndexed()); build_key_cols.push_back(std::move(bk));
+        }
+        TenzzaTableDesc build_key_desc{};
+        build_key_desc.num_cols = static_cast<uint32_t>(build_key_views.size());
+        build_key_desc.row_count = build_table.row_count; build_key_desc.cols = &build_key_views[0];
+        if (build_bloom_filter && api.join_bloom_build(&build_key_desc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()),
+                                 &bloom.handle, state.device_id) == TENZZA_JOIN_OK) { bloom.active = true; state.RecordKernelLaunch(1ULL); }
+        // 3. Extract build [min, max] bounds & check 0-non-null short-circuit on `=` keys.
+        for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
+            const bool is_ndf = (bloom_keys[e].is_not_distinct_from != 0u); const DeviceColumn &bk = build_key_cols[e];
+            const bool is_signed_int = (bk.dtype == TENZZA_DTYPE_I8 || bk.dtype == TENZZA_DTYPE_I16 ||
+                                        bk.dtype == TENZZA_DTYPE_I32 || bk.dtype == TENZZA_DTYPE_I64);
+            if (bloom.active && equi_cond_idxs.size() == 1u && is_signed_int && !is_ndf) {
+                if (bloom.handle.has_i64_zonemap == 0u) {
+                    return can_prune_probe_rows ? finish_no_probe_matches(build_table, true) : finish_unmatched_probe_all(build_table);
+                }
+                key_bounds[e].has_non_null = true; key_bounds[e].has_null = bk.has_nulls;
+                key_bounds[e].min_val = SignedI64ToTypedValue(bloom.handle.min_i64, bk.logical_type);
+                key_bounds[e].max_val = SignedI64ToTypedValue(bloom.handle.max_i64, bk.logical_type); key_bounds[e].has_bounds = true;
+            } else if ((!is_ndf && bk.has_nulls) || want_tzdb_minmax) {
+                if (ExtractBuildKeyMinMaxOnGpu(state, bk, want_tzdb_minmax, key_bounds[e]) && !is_ndf && !key_bounds[e].has_non_null) {
+                    return can_prune_probe_rows ? finish_no_probe_matches(build_table, true) : finish_unmatched_probe_all(build_table);
+                }
             }
         }
     }
+    const bool bloom_useful = bloom.active && (bloom.handle.bloom_fp_pct <= 50u);
     // 4. Execute probe side with `.tzdb` ZoneMap RG pruning or live Mode F0 SIP Bloom pushdown.
     DeviceTable probe_table; std::unique_ptr<ScopedStoreRefPinGuard> probe_pin; bool loaded_via_pruned_tzdb = false;
-    if (can_prune_probe_rows && active_tz != nullptr && active_tz->tz->rg_count() >= 1u) {
+    if (can_prune_probe_rows && want_tzdb_minmax && !bloom_keys.empty()) {
         std::vector<const Expression *> rg_pexprs(equi_cond_idxs.size(), nullptr); std::vector<uint8_t> rg_ndf(equi_cond_idxs.size(), 0u);
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
             const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
@@ -700,9 +728,9 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         hw, obs_build_rows, obs_probe_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool large_build_l2_miss = ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool runtime_bloom_worth = !small_branch_direct && (ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) ||
-         (bloom_useful && large_build_l2_miss && obs_probe_rows >= 16384ULL && obs_build_rows * 10ULL <= obs_probe_rows * 7ULL));
+         (bloom_useful && large_build_l2_miss && obs_build_rows > 4096ULL && obs_probe_rows >= 16384ULL && obs_build_rows * 10ULL <= obs_probe_rows * 7ULL));
     const bool anti_bloom_fast_accept = !small_branch_direct && is_anti_join && bloom_useful && bloom_keys_stable &&
-        obs_build_rows > 4096ULL && obs_probe_rows >= 16384ULL;
+        obs_build_rows > 4096ULL && large_build_l2_miss && obs_probe_rows >= 16384ULL;
     const bool sparse_masked_probe = probe_table.has_filter_bitmask && ((probe_table.has_filter_surviving_count &&
           probe_table.filter_surviving_count * 4ULL < probe_table.row_count) || large_build_l2_miss);
     const bool direct_probe_mask = base_direct_probe_mask && !sparse_masked_probe && !drop_bloom_for_runtime_swap;

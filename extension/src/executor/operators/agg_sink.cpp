@@ -1223,7 +1223,7 @@ DeviceTable GpuAggSink::ExecuteSingleShotCore(DeviceTable &&input_in, CapturedAg
 DeviceTable GpuAggSink::ExecuteStandardAggDirect(const GroupedAggExecOptions *eff_ov, CapturedAggWorkTable *cap_out, DeviceTable *precomp) {
     const bool is_tier1 = agg_sink_detail::IsAggTier1Base(state_, &phys_plan_), has_limit = (eff_ov && eff_ov->has_limit);
     SingleShotKeyHints hints;
-    if (precomp) { hints.from_precomputed_input = true; return RetDirectResult(ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, eff_ov, this, partition_depth_, std::move(*precomp), &hints, cap_out, total_rows_seen_), false, cap_out); }
+    if (precomp) { hints.from_precomputed_input = true; return RetDirectResult(ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, eff_ov, this, partition_depth_, std::move(*precomp), &hints, cap_out, total_rows_seen_, deferred_having_opt_), false, cap_out); }
     DeviceTable input, fast; bool prep_sp = false;
     {
         ScopedActivePlanGuard g(state_, nullptr);
@@ -1285,6 +1285,10 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::StoreFilteredCountStar || ast_analysis::IsAllCountStarAggNode(agg_node, false))) return AggDispatchKind::StoreFilteredCountStar;
     if (!precomp && phys_plan.agg_dispatch == AggDispatchKind::DictLiftedAgg) return AggDispatchKind::DictLiftedAgg;
     if (phys_plan.agg_dispatch == AggDispatchKind::TopNAgg) return phys_plan.agg_dispatch;
+    if (!precomp && phys_plan.cost_selected && phys_plan.agg_dispatch == AggDispatchKind::StandardAgg &&
+        phys_plan.aot_template == AotTemplateId::None && phys_plan.expr_tier != ExprExecTier::E5WholeStageJit) {
+        return AggDispatchKind::StandardAgg;
+    }
     if (!precomp) return AggDispatchKind::FusedExprAgg;
     return AggDispatchKind::StandardAgg;
 }
@@ -1303,7 +1307,8 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
     const bool has_fv = !state_.forced_variant.empty();
     const AggDispatchKind dispatch = ResolveAggDispatch(state_, agg_node_, phys_plan_, override_opts_, cap_out, precomp, is_tier1);
     const bool skip_fused_h = deferred_having_opt_ && ShouldBypassFusedForDeferredHaving(state_, agg_node_);
-    DeviceTable fast;
+    DeviceTable fast, fb; fb.device_id = -1;
+    auto fb_or = [&](DeviceTable *p) -> DeviceTable * { return (fb.device_id >= 0) ? &fb : p; };
     auto run_child = [&](const std::function<bool()> &fn) -> bool { ScopedActivePlanGuard g(state_, nullptr); return fn(); };
     auto apply_ext_topk = [&](DeviceTable &&tbl) -> DeviceTable {
         if (eff_ov && eff_ov->has_limit && !is_tier1) {
@@ -1337,8 +1342,8 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
             }
             if (agg_node_.has_extended_aggs || agg_node_.has_grouping_sets) {
                 const bool brk = !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
-                if (!is_tier1 && !ep && !brk && IsPureCheckedWideSumAvgExtAggNode(agg_node_) && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
-                if (!run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, ep); })) throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported grouped aggregate contract");
+                if (!is_tier1 && !ep && !brk && IsPureCheckedWideSumAvgExtAggNode(agg_node_) && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast, &fb)) return RetDirectResult(std::move(fast), false, cap_out);
+                if (!run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, fb_or(ep)); })) throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported grouped aggregate contract");
                 return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
             }
             if (run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, ep); })) return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
@@ -1351,18 +1356,16 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
             return RetDirectResult(std::move(fast), true, cap_out);
         }
         if (ExecuteTzdbMetadataCountStar(state_, agg_node_, fast)) return RetDirectResult(std::move(fast), false, cap_out);
-        if (ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
+        if (ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast, &fb)) return RetDirectResult(std::move(fast), false, cap_out);
 #ifdef TENZZA_PACKED_VARCHAR_130
-        if (ExecuteStoreFilteredCountStar(state_, agg_node_, fast)) return RetDirectResult(std::move(fast), false, cap_out);
+        if (fb.device_id < 0 && ExecuteStoreFilteredCountStar(state_, agg_node_, fast)) return RetDirectResult(std::move(fast), false, cap_out);
 #endif
-        return ExecuteStandardAggDirect(eff_ov, cap_out, nullptr);
+        return ExecuteStandardAggDirect(eff_ov, cap_out, fb_or(nullptr));
     case AggDispatchKind::FusedExprAgg:
-        if (!skip_fused_h && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
-        if (!deferred_having_opt_ && !has_lim && !cap_out && !has_fv && run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
-        return ExecuteStandardAggDirect(eff_ov, cap_out, nullptr);
+        if (!skip_fused_h && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast, &fb)) return RetDirectResult(std::move(fast), false, cap_out);
+        if (fb.device_id < 0 && !deferred_having_opt_ && !has_lim && !cap_out && !has_fv && run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
+        return ExecuteStandardAggDirect(eff_ov, cap_out, fb_or(nullptr));
     case AggDispatchKind::DictLiftedAgg:
-        if (!precomp && !skip_fused_h && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
-        if (!deferred_having_opt_ && !has_lim && !cap_out && !has_fv && !precomp && run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
         return ExecuteStandardAggDirect(eff_ov, cap_out, precomp);
     case AggDispatchKind::CaseEnumAgg:
     case AggDispatchKind::FdStrippedAgg:
@@ -1370,8 +1373,8 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
     case AggDispatchKind::StarJoinAgg:
     case AggDispatchKind::SubtreeMultiAgg:
     case AggDispatchKind::TopNAgg:
-        if (!is_tier1 && !precomp && !skip_fused_h && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
-        return ExecuteStandardAggDirect(eff_ov, cap_out, precomp);
+        if (!is_tier1 && !precomp && !skip_fused_h && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast, &fb)) return RetDirectResult(std::move(fast), false, cap_out);
+        return ExecuteStandardAggDirect(eff_ov, cap_out, fb_or(precomp));
     case AggDispatchKind::MorselAgg:
     case AggDispatchKind::StandardAgg:
         return ExecuteStandardAggDirect(eff_ov, cap_out, precomp);

@@ -8,7 +8,9 @@
 #include "executor/ops_internal.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_e5_sip_helper.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "executor/operators/agg_sink.hpp"
+#include "executor/operators/scan_source.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/ops_pruner_helpers.hpp"
@@ -33,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -126,7 +129,8 @@ namespace ops_detail {
 
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                                   const GroupedAggExecOptions *override_opts,
-                                  CapturedAggWorkTable *captured_work_out, DeviceTable &out_table) {
+                                  CapturedAggWorkTable *captured_work_out, DeviceTable &out_table,
+                                  DeviceTable *fallback_child_table_out) {
     if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan)) return false;
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasGroupedAggFused() || node.children.size() != 1u || !node.children[0]) return false;
@@ -327,7 +331,8 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                         e5_dict = (lay == TENZZA_COL_VARCHAR_DICT || (lay == TENZZA_COL_VARCHAR_NATIVE_COMP && GetStringExprEngineApi().HasTransientDictApi()));
                     }
 #endif
-                    if (!use_store_scan && br.index < generic_base_col_indices.size()) {
+                    if (!use_store_scan && br.index < generic_base_col_indices.size() &&
+                        !ast_analysis::IsPipelineBreakerBaseNode(base_node)) {
                         const size_t sc = generic_base_col_indices[br.index];
                         e5_dict = ((sc < 64u && (base_node->opt_dict_output_mask & (1ULL << sc)) != 0ULL) ||
                                    base_node->kind == ExecNodeKind::SEQ_SCAN || base_node->kind == ExecNodeKind::PROJECTION || base_node->kind == ExecNodeKind::FILTER);
@@ -384,8 +389,9 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     }
 
     const bool has_limit = (override_opts && override_opts->has_limit);
+    const bool breaker_base = ast_analysis::IsPipelineBreakerBaseNode(base_node);
     size_t pre_sip_idx = 0u; uint32_t pre_sip_col = 0u;
-    const bool has_sip_cand = !has_limit && num_keys > 0u &&
+    const bool has_sip_cand = !has_limit && !breaker_base && num_keys > 0u &&
         FindMatchingActiveSipBloom(state, node, base_node, use_store_scan, generic_base_col_indices,
                                    key_is_plain, plain_key_slots, base_types, nullptr, nullptr, pre_sip_idx, pre_sip_col);
     bool ungrouped_store_e5 = false;
@@ -393,7 +399,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     ungrouped_store_e5 = (num_keys == 0u) && use_store_scan && !deferred_non_e3_store_filter && !any_distinct && !any_var && !any_v_plain_agg &&
                          eff_num_aggs <= 16u && store_src.total_rows >= 250000ULL && (state.forced_variant.empty() || state.forced_variant == "agg.a0_tree_rle");
 #endif
-    const bool pref_e5 = ((node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT) || ungrouped_store_e5) && !any_distinct && !any_var && !any_v_plain_agg;
+    const bool pref_e5 = (((!breaker_base && node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT) || ungrouped_store_e5) && !any_distinct && !any_var && !any_v_plain_agg);
     if (!filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key && !any_vt_agg && !any_checked_i128 && !has_sip_cand && !pref_e5) return false;
     if (any_distinct && !has_limit && !filter_prog.active && !any_inline_key && state.forced_variant.empty()) return false;
 
@@ -438,6 +444,34 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
         if (captured_work_out) captured_work_out->valid = false;
         return true;
+    };
+
+    DeviceTable fb_base; const ExecNode *fb_base_node = nullptr;
+    std::unique_ptr<ScopedStoreRefPinGuard> fb_pin;
+    auto fail_with_fallback = [&]() -> bool {
+        if (fallback_child_table_out != nullptr && fb_base_node != nullptr) {
+            if (fb_base_node == node.children[0].get()) {
+                fb_base.device_id = state.device_id;
+                *fallback_child_table_out = std::move(fb_base);
+            } else {
+                std::vector<const ExecNode *> ops_td;
+                const ExecNode *cur = node.children[0].get();
+                while (cur != nullptr && cur != fb_base_node && ops_td.size() < 32u) {
+                    if ((cur->kind != ExecNodeKind::FILTER && cur->kind != ExecNodeKind::PROJECTION) ||
+                        cur->children.size() != 1u || !cur->children[0]) { cur = nullptr; break; }
+                    ops_td.push_back(cur); cur = cur->children[0].get();
+                }
+                if (cur == fb_base_node) {
+                    std::vector<const ExecNode *> ops_bu(ops_td.rbegin(), ops_td.rend());
+                    DeviceTable rep = scan_source_detail::ApplyLinearUnaryOpsOnMorsel(state, ops_bu, std::move(fb_base), true);
+                    if (rep.row_count == 0ULL) rep = MakeEmptyTableFromSchema(node.children[0]->output_types, node.children[0]->output_bindings, state.device_id);
+                    rep.device_id = state.device_id;
+                    *fallback_child_table_out = std::move(rep);
+                }
+            }
+            fb_base_node = nullptr;
+        }
+        return false;
     };
 
     DeviceTable base_table;
@@ -514,14 +548,16 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         }
         DeviceTable ctbl; { ScopedActivePlanGuard g(state, nullptr); ctbl = ExecuteExecNode(state, *froot); }
         EnsureHostTableUploadedToGpu(state, ctbl); if (num_keys > 0u && ctbl.row_count == 0ULL) return emit_empty();
+        if (fallback_child_table_out != nullptr) { fb_base = ShareTable(ctbl); fb_base_node = froot; fb_pin.reset(new ScopedStoreRefPinGuard(fb_base, nullptr)); }
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id; ShareFilterBitmaskMeta(ctbl, base_table); base_table.columns.resize(nslots);
-        for (size_t i = 0u; i < nslots; ++i) { if (s2f[i] < 0LL) continue; if (static_cast<size_t>(s2f[i]) >= ctbl.columns.size()) return false; base_table.columns[i] = ShareColumn(ctbl.columns[static_cast<size_t>(s2f[i])]); }
+        for (size_t i = 0u; i < nslots; ++i) { if (s2f[i] < 0LL) continue; if (static_cast<size_t>(s2f[i]) >= ctbl.columns.size()) return fail_with_fallback(); base_table.columns[i] = ShareColumn(ctbl.columns[static_cast<size_t>(s2f[i])]); }
     } else {
         DeviceTable ctbl; { ScopedActivePlanGuard g(state, nullptr); ctbl = ExecuteExecNode(state, *base_node); }
         EnsureHostTableUploadedToGpu(state, ctbl); if (num_keys > 0u && ctbl.row_count == 0ULL) return emit_empty();
+        if (fallback_child_table_out != nullptr) { fb_base = ShareTable(ctbl); fb_base_node = base_node; fb_pin.reset(new ScopedStoreRefPinGuard(fb_base, nullptr)); }
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id; ShareFilterBitmaskMeta(ctbl, base_table);
         base_table.columns.reserve(generic_base_col_indices.size());
-        for (size_t i = 0u; i < generic_base_col_indices.size(); ++i) { if (generic_base_col_indices[i] >= ctbl.columns.size()) return false; base_table.columns.push_back(ShareColumn(ctbl.columns[generic_base_col_indices[i]])); }
+        for (size_t i = 0u; i < generic_base_col_indices.size(); ++i) { if (generic_base_col_indices[i] >= ctbl.columns.size()) return fail_with_fallback(); base_table.columns.push_back(ShareColumn(ctbl.columns[generic_base_col_indices[i]])); }
     }
 
     auto bind_views = [&](InlineE3SlotProgram &sp) -> bool {
@@ -538,9 +574,9 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     };
     const bool zero_ungrouped = (num_keys == 0u && base_table.row_count == 0ULL);
     if (zero_ungrouped) filter_prog.active = false;
-    if (!bind_views(filter_prog)) return false;
-    for (size_t k = 0u; k < num_keys; ++k) if (!bind_views(key_progs[k])) return false;
-    for (size_t a = 0u; !zero_ungrouped && a < eff_num_aggs; ++a) if (!bind_views(agg_progs[a])) return false;
+    if (!bind_views(filter_prog)) return fail_with_fallback();
+    for (size_t k = 0u; k < num_keys; ++k) if (!bind_views(key_progs[k])) return fail_with_fallback();
+    for (size_t a = 0u; !zero_ungrouped && a < eff_num_aggs; ++a) if (!bind_views(agg_progs[a])) return fail_with_fallback();
 
     if (use_store_scan && !deferred_non_e3_store_filter && num_keys > 0u) {
         std::vector<idx_t> vns; std::unordered_set<idx_t> seen;
@@ -621,7 +657,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     if (eff_opts.estimated_ndv > obs_rows) eff_opts.estimated_ndv = obs_rows;
 
     const bool use_f2_topk = can_f2_topk && (base_table.row_count <= 2097152ULL || (eff_opts.estimated_ndv > 0ULL && eff_opts.estimated_ndv <= 524288ULL));
-    if (has_limit && !use_f2_topk && !can_a7_bm && !can_vt_dir) return false;
+    if (has_limit && !use_f2_topk && !can_a7_bm && !can_vt_dir) return fail_with_fallback();
     GroupedAggExecOptions dopts = eff_opts; if (use_f2_topk) agg_sink_detail::ClearAggLimitOptions(dopts);
 
     const bool has_fprog = !zero_ungrouped && (filter_prog.active || any_inline_key || any_inline_agg);
@@ -642,10 +678,10 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                                         has_fprog ? &fi : nullptr, has_fprog ? &fk_types : nullptr, has_fprog ? &fk_dtypes : nullptr, e5_opts, okc, oac, rdesc, &sip_applied, &agg_unsup);
     } catch (const OutOfRangeException &) {
         DiagnoseFusedConversions(state, base_table, filter_prog, key_progs, agg_progs);
-        if (num_keys > 0u && has_filt && (any_inline_key || any_inline_agg)) return false;
+        if (num_keys > 0u && has_filt && (any_inline_key || any_inline_agg)) return fail_with_fallback();
         throw;
     }
-    if (!ran_ok || agg_unsup) return false;
+    if (!ran_ok || agg_unsup) return fail_with_fallback();
     if (matched_sip && sip_applied) state.active_sip_blooms[msip_idx].applied = true;
 
     DeviceTable out; out.row_count = rdesc.out_num_groups; out.device_id = state.device_id; out.bindings = node.output_bindings; out.columns.reserve(num_keys + num_aggs);

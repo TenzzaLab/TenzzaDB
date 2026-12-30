@@ -583,6 +583,27 @@ bool CheckExecStarZeroMatCandidate(const GpuHardwareCostProfile &hw, const ExecN
     return EvaluateStarZeroMatBenefit(hw, zm);
 }
 
+bool IsUnfilteredBaseScanCostNode(const ExecNode *node) {
+    const ExecNode *cur = node;
+    for (int hop = 0; hop < 4 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+            const bool has_tf =
+                (cur->table_filters != nullptr && !cur->table_filters->filters.empty()) ||
+                (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN &&
+                 cur->direct_storage.table_filters != nullptr &&
+                 !cur->direct_storage.table_filters->filters.empty());
+            return !has_tf && cur->expressions.empty();
+        }
+        if (cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u &&
+            cur->children[0]) {
+            cur = cur->children[0].get();
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfile &hw, int depth) {
     ExecWalkResult res;
     if (depth > 128) {
@@ -763,20 +784,23 @@ ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfi
         uint64_t probe_rows = lhs.rows_out;
         uint32_t build_w = r_width;
         uint32_t probe_w = l_width;
+        size_t build_idx = 1u;
         if (rowid_point_fetch_only) {
             const size_t probe_idx = static_cast<size_t>(node.phys_plan.row_id_lookup.probe_side);
-            const size_t build_idx = 1u - probe_idx;
+            build_idx = 1u - probe_idx;
             build_rows = child_res[build_idx].rows_out;
             probe_rows = child_res[probe_idx].rows_out;
             build_w = (build_idx == 0u) ? l_width : r_width;
             probe_w = (probe_idx == 0u) ? l_width : r_width;
         } else if (node.join_type == JoinType::RIGHT || node.join_type == JoinType::RIGHT_SEMI ||
             node.join_type == JoinType::RIGHT_ANTI) {
+            build_idx = 0u;
             build_rows = lhs.rows_out;
             probe_rows = rhs.rows_out;
             build_w = l_width;
             probe_w = r_width;
         } else if (node.join_type == JoinType::INNER && lhs.rows_out < rhs.rows_out) {
+            build_idx = 0u;
             build_rows = lhs.rows_out;
             probe_rows = rhs.rows_out;
             build_w = l_width;
@@ -802,7 +826,11 @@ ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfi
         res.live_out = out_bytes;
         res.peak_vram = std::max<uint64_t>(peak_children, op_work);
         res.est_ms += EstimateGpuHashJoinCostMs(hw, build_rows, probe_rows, build_w, probe_w, n_keys);
-        if (IsSipEligibleJoin(node) && EvaluateSipPushdownBenefit(hw, build_rows, probe_rows)) {
+        const ExecNode *build_child =
+            (build_idx < node.children.size()) ? node.children[build_idx].get() : nullptr;
+        const bool build_is_filtered = !IsUnfilteredBaseScanCostNode(build_child);
+        if (IsSipEligibleJoin(node) &&
+            EvaluateSipPushdownBenefit(hw, build_rows, probe_rows, build_is_filtered)) {
             res.prefer_sip_pushdown = true;
         }
         return res;
@@ -1653,13 +1681,11 @@ bool IsShortStringKey128Eligible(uint64_t max_str_len, uint64_t row_count) {
 
 bool EvaluateSipPushdownBenefit(const GpuHardwareCostProfile &hw,
                                 uint64_t build_rows,
-                                uint64_t probe_rows) {
+                                uint64_t probe_rows,
+                                bool build_is_filtered) {
     const bool low_cu_or_uma = (hw.unified_memory || (hw.sm_count > 0u && hw.sm_count < 24u));
     const uint64_t min_probe = low_cu_or_uma ? 65537ULL : 16384ULL;
-    if (build_rows == 0ULL || probe_rows < min_probe) {
-        return false;
-    }
-    if (build_rows <= 4096ULL && probe_rows <= 65536ULL) {
+    if (build_rows <= 4096ULL || probe_rows < min_probe) {
         return false;
     }
     if (SaturatingMul(build_rows, 2ULL) > probe_rows) {
@@ -1675,10 +1701,17 @@ bool EvaluateSipPushdownBenefit(const GpuHardwareCostProfile &hw,
     }
 
     const bool bloom_l2_resident = (bloom_bytes <= l2);
+    // Case 2 (unfiltered build or runtime/delim Bloom): only worthwhile when build HT
+    // spills L2/2 and the Bloom filter itself fits L2 (turning HBM misses into L2 hits).
+    const uint64_t est_build_ht_bytes = SaturatingMul(ClampRows(build_rows), 36ULL);
+    if (!build_is_filtered && (est_build_ht_bytes <= (l2 / 2ULL) || !bloom_l2_resident)) {
+        return false;
+    }
+
     const double build_cost = static_cast<double>(build_rows) * 16.0;
     const double probe_cost = static_cast<double>(probe_rows) * (bloom_l2_resident ? 4.0 : 12.0);
-    const double est_sel = ClampDouble(
-        static_cast<double>(build_rows) / static_cast<double>(probe_rows), 0.01, 0.75);
+    // Conservative selectivity (never bogus build_rows / probe_rows).
+    const double est_sel = build_is_filtered ? 0.50 : 0.60;
     const double est_savings = (1.0 - est_sel) * static_cast<double>(probe_rows) * 32.0;
     return est_savings > (build_cost + probe_cost);
 }

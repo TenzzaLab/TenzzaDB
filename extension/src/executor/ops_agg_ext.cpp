@@ -267,14 +267,39 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
         tiny_fixed_domain
             ? bounded_r
             : ((exact_ndv_bound > 0ULL) ? std::min<uint64_t>(exact_ndv_bound, bounded_r) : bounded_r);
-    if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg()) {
+    uint64_t a4_bpg = 36ULL;
+    for (size_t k = 0u; k < key_specs.size(); ++k) {
+        const uint32_t ci = key_specs[k].col_idx;
+        if (ci >= eff_cols.size() || eff_cols[ci] == nullptr) continue;
+        const DeviceColumn *c = eff_cols[ci];
+        uint64_t kb = 9ULL;
+        if (c->dtype == TENZZA_DTYPE_VARCHAR) {
+            uint64_t avg_s = c->IsTransientDict() ? 4ULL : 24ULL;
+            if (!c->IsTransientDict() && !c->IsStoreRef() && c->row_count > 0ULL && c->byte_count > 0ULL) {
+                avg_s = std::max<uint64_t>(8ULL, std::min<uint64_t>(128ULL, (c->byte_count + c->row_count - 1ULL) / c->row_count));
+            }
+            kb = avg_s + 5ULL;
+        } else {
+            const uint64_t eb = DTypeElementBytes(c->dtype);
+            kb = (eb > 0ULL ? eb : 8ULL) + 1ULL;
+        }
+        a4_bpg = agg_sink_detail::SaturatingAddU64(a4_bpg, kb);
+    }
+    for (size_t a = 0u; a < eff_dts.size(); ++a) {
+        const uint64_t eb = (eff_dts[a] == TENZZA_DTYPE_VARCHAR) ? 32ULL : std::max<uint64_t>(8ULL, DTypeElementBytes(eff_dts[a]));
+        a4_bpg = agg_sink_detail::SaturatingAddU64(a4_bpg, eb + 16ULL);
+    }
+    const uint64_t aqe_bpg = (bytes_per_group > 0ULL) ? std::min<uint64_t>(bytes_per_group, a4_bpg) : a4_bpg;
+    if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys && state.forced_variant.empty() && aqe_bpg && api.HasGroupedAgg()) {
         const AqeAggModeDecision aqe_dec = AqeRuntimeDriver::SelectAqeAggMode(
-            eff_g, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
+            eff_g, aqe_bpg, QueryLiveArbitratorHeadroomBytes(state.device_id),
             false, 0ULL, state.active_node_plan ? state.active_node_plan->pipeline_stage_id : 0u,
             state.profiler);
         if (aqe_dec.use_radix_partition) {
             eff_ext = false;
             plan.variant_hint = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+        } else if (plan.num_keys >= 2u && any_varchar_key && plan.variant_hint == TENZZA_AGG_VARIANT_AUTO) {
+            plan.variant_hint = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
         }
     }
     uint64_t vboost = 1ULL; DeviceBuffer d_rep;
@@ -303,10 +328,10 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
             }
             out_key_cols.clear(); out_agg_cols.clear(); d_rep.Reset();
             if (!tiny_fixed_domain && !batch.has_ext && !has_nested_ext && plan.num_keys &&
-                state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg() &&
+                state.forced_variant.empty() && aqe_bpg && api.HasGroupedAgg() &&
                 plan.variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
                 const AqeAggModeDecision retry_aqe = AqeRuntimeDriver::SelectAqeAggMode(
-                    cap, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
+                    cap, aqe_bpg, QueryLiveArbitratorHeadroomBytes(state.device_id),
                     false, 0ULL, state.active_node_plan ? state.active_node_plan->pipeline_stage_id : 0u,
                     state.profiler);
                 if (retry_aqe.use_radix_partition) {

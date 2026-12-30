@@ -454,7 +454,8 @@ UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw
                                                 uint32_t probe_bpr,
                                                 uint32_t num_keys,
                                                 bool sip_type_ok,
-                                                bool unfiltered_l2_inner_build,
+                                                bool build_is_filtered,
+                                                bool unfiltered_l2_build,
                                                 double zm_rg_keep_ratio) {
     UnifiedJoinSipCost res;
     if (probe_rows == 0ULL || (build_rows == 0ULL && (!sip_type_ok || zm_rg_keep_ratio >= 1.0))) {
@@ -497,11 +498,16 @@ UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw
     const bool bloom_in_l2 = (bloom_bytes <= l2_bytes);
     const double bloom_overhead_ms =
         (b_rows * 16.0 + p_rows * (bloom_in_l2 ? 4.0 : 12.0)) / hbm_bytes_per_ms + 0.002;
-    // Unfiltered L2-resident INNER builds without ZoneMap RG pruning yield no static pruning
-    // selectivity, so SIP adds pure Bloom build+probe overhead over Direct Probe.
+    // Two-case SIP selectivity (never bogus build_rows / probe_rows):
+    // - Filtered build (> 4096 rows): conservative filtered selectivity (0.50).
+    // - Unfiltered build (> 4096 rows): only beneficial when build HT spills L2/2 and Bloom fits L2 (0.60).
     double est_sel = 1.0;
-    if (sip_type_ok && !unfiltered_l2_inner_build) {
-        est_sel = std::max(0.01, std::min(0.75, b_rows / p_rows));
+    if (sip_type_ok && build_rows > 4096ULL) {
+        if (build_is_filtered) {
+            est_sel = 0.50;
+        } else if (!unfiltered_l2_build && bloom_in_l2) {
+            est_sel = 0.60;
+        }
     }
     res.sip_ms = build_ms + bloom_overhead_ms +
                  (p_rows * est_sel * probe_per_row_b) / hbm_bytes_per_ms + 0.035;
@@ -515,7 +521,7 @@ UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw
                 ? 0.02
                 : (build_ms + (b_rows * 16.0) / hbm_bytes_per_ms + 0.015 +
                    (p_rows * keep * probe_per_row_b) / hbm_bytes_per_ms + 0.035);
-        res.sip_ms = unfiltered_l2_inner_build ? zm_sip_ms : std::min(res.sip_ms, zm_sip_ms);
+        res.sip_ms = unfiltered_l2_build ? zm_sip_ms : std::min(res.sip_ms, zm_sip_ms);
     }
     res.sip_cheaper = (res.sip_ms < res.direct_ms);
     return res;
@@ -937,14 +943,14 @@ void RunSelector2Recursive(ExecNode &node,
         (node.children.size() >= 2u)
             ? (build_is_left ? node.children[1].get() : node.children[0].get())
             : nullptr;
-    const bool unfiltered_l2_inner_build =
-        (node.join_type == JoinType::INNER) && IsUnfilteredBaseScanSubtree(build_child_ptr) &&
-        (build_ht_bytes <= l2);
+    const bool build_is_filtered = !IsUnfilteredBaseScanSubtree(build_child_ptr);
+    const bool unfiltered_l2_build =
+        sip_type_ok && !build_is_filtered && (build_ht_bytes <= (l2 / 2ULL));
 
     uint64_t eff_probe_rows = probe_rows;
     double zm_rg_keep_ratio = 1.0;
     if (forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
-        (unfiltered_l2_inner_build || checked_build_rows == 0ULL)) {
+        (unfiltered_l2_build || checked_build_rows == 0ULL)) {
         zm_rg_keep_ratio = EstimateMultiRgTzdbZoneMapKeepRatio(
             node, build_is_left, checked_build_rows, build_child_ptr, probe_child_ptr,
             eff_probe_rows, client_ctx);
@@ -954,16 +960,16 @@ void RunSelector2Recursive(ExecNode &node,
     // Direct Probe on the same millisecond scale (preserving conservative L2-unfiltered guards).
     const UnifiedJoinSipCost sip_cost = EvaluateUnifiedJoinSipCostMs(
         hw, checked_build_rows, eff_probe_rows, build_bpr, probe_bpr, num_keys, sip_type_ok,
-        unfiltered_l2_inner_build, zm_rg_keep_ratio);
+        build_is_filtered, unfiltered_l2_build, zm_rg_keep_ratio);
 
     const bool zm_rg_pruning_wins = (zm_rg_keep_ratio < 0.85) && sip_cost.sip_cheaper;
-    const bool suppress_unfiltered_l2_sip = unfiltered_l2_inner_build && !zm_rg_pruning_wins;
+    const bool suppress_unfiltered_l2_sip = unfiltered_l2_build && !zm_rg_pruning_wins;
 
     const bool bloom_sip_beneficial =
         scalar_fixed_equi &&
         !ShouldBypassHeavyJoinSetupForSmallBranch(hw, checked_build_rows, eff_probe_rows,
                                                   num_keys) &&
-        EvaluateSipPushdownBenefit(hw, checked_build_rows, eff_probe_rows);
+        EvaluateSipPushdownBenefit(hw, checked_build_rows, eff_probe_rows, build_is_filtered);
 
     // Law 3 Conservative Gate: static HashJoinSipPushdown is Class B (DataFeatureDependent)
     // and MUST NOT activate on UnverifiedEstimate or unverified filter-shrunk build counts.

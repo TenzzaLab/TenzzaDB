@@ -642,16 +642,38 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     } else {
         const bool mark_needs_spec = (exec_join_kind == TENZZA_JOIN_MARK) && (!ordinary_equality || has_inline_residual);
         use_spec = !wide_keys && (needs_wide_registers || num_equi == 0u || num_non_equi > 0u || mark_needs_spec);
+        const bool semi_anti_j3_hint = (exec_join_kind == TENZZA_JOIN_SEMI || exec_join_kind == TENZZA_JOIN_ANTI) &&
+            (opts.breaker_decision_opt != nullptr) &&
+            (opts.breaker_decision_opt->selected_variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED);
         const bool breaker_hint_valid = (opts.breaker_decision_opt != nullptr) && opts.breaker_decision_opt->aqe_replan_applied &&
-            (opts.breaker_decision_opt->actual_build_rows == obs_build_rows) &&
-            exec_join_kind != TENZZA_JOIN_SEMI && exec_join_kind != TENZZA_JOIN_ANTI && exec_join_kind != TENZZA_JOIN_MARK;
+            (opts.breaker_decision_opt->actual_build_rows == obs_build_rows) && exec_join_kind != TENZZA_JOIN_MARK &&
+            ((exec_join_kind != TENZZA_JOIN_SEMI && exec_join_kind != TENZZA_JOIN_ANTI) || semi_anti_j3_hint);
         if (is_tier1) {
             if (!use_spec) {
                 const uint64_t min_j3 = std::max<uint64_t>(obs_build_rows / 4ULL, 65536ULL);
                 const bool aqe_j3 = breaker_hint_valid && (opts.breaker_decision_opt->selected_variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED);
-                const bool want_j3 = (aqe_j3 || (ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, num_equi) && obs_probe_rows >= min_j3)) &&
-                    (!phys_plan_.cost_selected || IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinPartitioned));
-                variant_hint = want_j3 ? TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+                const bool j3_policy_ok = !phys_plan_.cost_selected || IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinPartitioned);
+                const bool want_j3 = (exec_join_kind != TENZZA_JOIN_MARK) && j3_policy_ok &&
+                    (aqe_j3 || (ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, num_equi) && obs_probe_rows >= min_j3));
+                auto is_fixed_dedup = [](int32_t dt) {
+                    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) ||
+                           dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
+                };
+                const bool dedup_keys_ok = (extra_build_keys.size() == num_equi && extra_probe_keys.size() == num_equi) &&
+                    ((num_equi == 1u && extra_build_keys[0].dtype == extra_probe_keys[0].dtype &&
+                      extra_build_keys[0].IsNativeNested() == extra_probe_keys[0].IsNativeNested() &&
+                      (is_fixed_dedup(extra_build_keys[0].dtype) ||
+                       extra_build_keys[0].dtype == TENZZA_DTYPE_VARCHAR ||
+                       extra_build_keys[0].IsNativeNested())) ||
+                     (num_equi == 2u && ndf_mask == 0u &&
+                      extra_build_keys[0].dtype == extra_probe_keys[0].dtype &&
+                      extra_build_keys[1].dtype == extra_probe_keys[1].dtype &&
+                      is_fixed_dedup(extra_build_keys[0].dtype) && is_fixed_dedup(extra_build_keys[1].dtype)));
+                const bool semi_dedup_auto = (exec_join_kind == TENZZA_JOIN_SEMI) && !want_j3 &&
+                    obs_build_rows > 4096ULL && !has_inline_residual && num_non_equi == 0u && !wide_keys &&
+                    dedup_keys_ok && (j3_policy_ok || build_src.row_count < 2000000ULL);
+                variant_hint = want_j3 ? TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED
+                                       : (semi_dedup_auto ? TENZZA_JOIN_VARIANT_AUTO : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE);
             } else { variant_hint = (num_equi == 0u) ? TENZZA_JOIN_VARIANT_J5_RANGE_NLJ : TENZZA_JOIN_VARIANT_J6_SKEW_COOP; }
         } else if (!use_spec && num_equi > 0u && !wide_keys) {
             int32_t cand_vh = SelectJoinVariantAtRuntimeBreaker(
@@ -709,9 +731,10 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
           (exec_join_kind == TENZZA_JOIN_SEMI || exec_join_kind == TENZZA_JOIN_ANTI || exec_join_kind == TENZZA_JOIN_MARK)));
     const bool want_opt_sip_bloom = sip_policy_ok && !has_forced_join && num_equi > 0u && !wide_keys &&
         variant_hint != TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST && obs_build_rows > 4096ULL &&
+        ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, num_equi) &&
         api.join_bloom_build != nullptr && ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) &&
         (exec_join_kind == TENZZA_JOIN_INNER || exec_join_kind == TENZZA_JOIN_SEMI ||
-         exec_join_kind == TENZZA_JOIN_ANTI || exec_join_kind == TENZZA_JOIN_LEFT);
+         exec_join_kind == TENZZA_JOIN_ANTI);
     if ((want_spec_bloom || want_opt_sip_bloom) && !sip_bloom) {
         CheckQueryCancelled(state_.exec_ctx.client);
         const int32_t brc = api.join_bloom_build(
@@ -1122,11 +1145,16 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
     }
     ScopedSipBloomFilter delim_bloom; const TenzzaJoinBloomFilterHandle *pass_bloom = nullptr;
     const bool is_tier1 = IsJoinTier1Base(state_, &phys_plan_);
+    const GpuHardwareCostProfile delim_hw = QueryGpuHardwareCostProfile(state_.device_id);
+    const uint32_t delim_num_keys = std::max<uint32_t>(1u, static_cast<uint32_t>(node_.join_conditions.size()));
+    const uint64_t obs_prod_rows = EffectiveObservedRows(producer_table);
     const bool consumer_is_build = (!node_.delim_flipped && (node_.join_type == JoinType::INNER || node_.join_type == JoinType::SEMI ||
-          node_.join_type == JoinType::ANTI || node_.join_type == JoinType::LEFT || node_.join_type == JoinType::RIGHT)) || (node_.delim_flipped &&
+          node_.join_type == JoinType::ANTI)) || (node_.delim_flipped &&
          (node_.join_type == JoinType::RIGHT_SEMI || node_.join_type == JoinType::RIGHT_ANTI));
     if (!is_tier1 && state_.forced_variant.empty() && consumer_is_build &&
-        consumer_table.row_count > 4096ULL && producer_table.row_count >= consumer_table.row_count &&
+        consumer_table.row_count > 4096ULL &&
+        ExceedsHardwareL2JoinBuildThreshold(delim_hw, consumer_table.row_count, delim_num_keys) &&
+        ShouldEnableRuntimeSipBloom(delim_hw, consumer_table.row_count, obs_prod_rows) &&
         BuildEquiSipBloomOnTable(state_, node_, consumer_table, static_cast<int>(consumer_idx),
                                  delim_bloom, state_.device_id) && delim_bloom.handle.bloom_fp_pct <= 50u) {
         pass_bloom = &delim_bloom.handle;

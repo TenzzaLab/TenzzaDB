@@ -131,9 +131,12 @@ bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
                                 uint32_t num_dimension_joins);
 
 // Evaluates whether build-side Bloom/MinMax SIP pushdown reduces probe-side I/O and compute.
+// When build_is_filtered is false (unfiltered base scan or runtime/delim Bloom), requires
+// build HT > L2/2 and L2-resident Bloom (never trusting bogus build_rows / probe_rows).
 bool EvaluateSipPushdownBenefit(const GpuHardwareCostProfile &hw,
                                 uint64_t build_rows,
-                                uint64_t probe_rows);
+                                uint64_t probe_rows,
+                                bool build_is_filtered = true);
 
 // M5 Hardware-Parameterized Routing Helpers (strictly driven by DeviceInfo & generic stats):
 // Returns true when estimated groups exceed L2 / (2 * slot_bytes), favoring L2-radix partitioning.

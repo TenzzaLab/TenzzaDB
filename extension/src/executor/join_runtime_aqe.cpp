@@ -158,25 +158,27 @@ bool ShouldSwapInnerSidesAtRuntime(const GpuHardwareCostProfile &hw, const Devic
 }
 bool ExceedsHardwareL2JoinBuildThreshold(const GpuHardwareCostProfile &hw, uint64_t build_rows, uint32_t num_keys) {
     const uint64_t l2 = (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : kDefaultL2CacheBytes;
-    return EstimateBuildHashTableBytes(build_rows, num_keys) > SaturatingMulU64(l2, 2ULL);
+    return EstimateBuildHashTableBytes(build_rows, num_keys) > (l2 / 2ULL);
 }
 int32_t SelectJoinVariantAtRuntimeBreaker(const GpuHardwareCostProfile &hw, uint64_t build_rows, uint32_t /*build_row_bytes*/,
                                           uint64_t probe_rows, uint32_t /*probe_row_bytes*/, uint32_t num_keys, bool /*is_breaker*/, TenzzaJoinKind join_type) {
-    if (join_type == TENZZA_JOIN_SEMI || join_type == TENZZA_JOIN_ANTI || join_type == TENZZA_JOIN_MARK ||
-        build_rows == 0ULL || probe_rows == 0ULL || num_keys == 0u) return TENZZA_JOIN_VARIANT_AUTO;
-    const uint64_t smem_limit = (hw.max_shared_mem_bytes > 0u) ? static_cast<uint64_t>(hw.max_shared_mem_bytes) : kDefaultSmemBytes;
-    if (build_rows <= kJ1MaxBuildRowsAqe) {
+    if (join_type == TENZZA_JOIN_MARK || build_rows == 0ULL || probe_rows == 0ULL || num_keys == 0u) return TENZZA_JOIN_VARIANT_AUTO;
+    const bool is_semi_anti = (join_type == TENZZA_JOIN_SEMI || join_type == TENZZA_JOIN_ANTI);
+    if (!is_semi_anti && build_rows <= kJ1MaxBuildRowsAqe) {
+        const uint64_t smem_limit = (hw.max_shared_mem_bytes > 0u) ? static_cast<uint64_t>(hw.max_shared_mem_bytes) : kDefaultSmemBytes;
         const uint64_t j1_slots = (build_rows > kJ1OpenAddrMaxRowsAqe) ? kJ1SmemChainedSlotsAqe : NextPow2U64(build_rows * 2ULL);
         if (j1_slots * kJoinHashSlotBytes + kJ1SmemFixedOverheadBytes <= smem_limit) return TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST;
     }
-    if (ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, probe_rows, num_keys)) return TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
-    if (ExceedsHardwareL2JoinBuildThreshold(hw, build_rows, num_keys) && probe_rows >= std::max<uint64_t>(build_rows / 4ULL, kJ3MinProbeFloorRows)) {
+    if (!ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, probe_rows, num_keys) &&
+        ExceedsHardwareL2JoinBuildThreshold(hw, build_rows, num_keys) &&
+        probe_rows >= std::max<uint64_t>(build_rows / 4ULL, kJ3MinProbeFloorRows)) {
         return TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED;
     }
-    return TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+    return is_semi_anti ? TENZZA_JOIN_VARIANT_AUTO : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
 }
 bool ShouldEnableRuntimeSipBloom(const GpuHardwareCostProfile &hw, uint64_t build_rows, uint64_t eff_probe_rows) {
-    return (build_rows > 0ULL && eff_probe_rows > 0ULL) && EvaluateSipPushdownBenefit(hw, build_rows, eff_probe_rows);
+    return (build_rows > 4096ULL && eff_probe_rows > 0ULL) &&
+           EvaluateSipPushdownBenefit(hw, build_rows, eff_probe_rows, false);
 }
 AqeJoinProbeChunkDecision SelectAqeJoinProbeChunkRows(uint64_t probe_rows, size_t base_probe_cols, size_t key_count, bool any_probe_varchar,
                                                       uint64_t live_headroom_bytes, uint32_t stage_id, GpuProfileCollector *profile_opt) {
@@ -194,9 +196,11 @@ AqeJoinProbeChunkDecision SelectAqeJoinProbeChunkRows(uint64_t probe_rows, size_
     return dec;
 }
 bool SelectAqeJoinPreProbeSip(const GpuHardwareCostProfile &hw, uint64_t measured_build_rows, uint64_t exact_probe_rows_or_zero, uint64_t live_headroom_bytes) {
-    if (measured_build_rows == 0ULL || measured_build_rows > 2000000ULL) return false;
+    if (measured_build_rows <= 4096ULL || measured_build_rows > 2000000ULL) return false;
     if (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown && SaturatingMulU64(measured_build_rows, 8ULL) > live_headroom_bytes / 8ULL) return false;
-    return (exact_probe_rows_or_zero > 0ULL) ? EvaluateSipPushdownBenefit(hw, measured_build_rows, exact_probe_rows_or_zero) : true;
+    return (exact_probe_rows_or_zero > 0ULL)
+               ? EvaluateSipPushdownBenefit(hw, measured_build_rows, exact_probe_rows_or_zero, false)
+               : ExceedsHardwareL2JoinBuildThreshold(hw, measured_build_rows, 1u);
 }
 bool IsScalarFixedSipKeyDType(TenzzaDType dt) {
     return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64 ||
