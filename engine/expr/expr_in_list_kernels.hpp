@@ -15,6 +15,7 @@
 #include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "common/text_and_format/utc_offset.hpp"
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/expr_compressed_reader.hpp"
 #include "expr/expr_interval_parse.hpp"
 #include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
@@ -31,25 +32,41 @@
 namespace tenzza::expr::ext::in_list_detail {
 
 constexpr uint32_t kBlockThreads = 256u;
+constexpr uint32_t kInListSmemKeysCap = 256u;
 constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
 
-// Wave32/wave64-safe LSB-first validity bitmask packer (256 rows -> 4 uint64_t words).
+// Wave32/wave64-safe warp-ballot LSB-first validity bitmask packer (256 rows -> 4 uint64_t words).
 // MUST be called uniformly by all threads in the block!
-__device__ inline void PackBlockValidBits(uint8_t *s_valid, uint8_t valid_flag, uint64_t block_row,
-                                          uint64_t total_rows, uint64_t *dst_valid) {
+// Barrier contract: does NOT guarantee a block barrier when dst_valid == nullptr or on ROCm
+// wave64; callers that reuse other __shared__ state across tiles MUST call __syncthreads()
+// before overwriting that shared state.
+__device__ __forceinline__ void PackBlockValidBits(uint32_t *s_warp_masks, uint8_t valid_flag,
+                                                   uint64_t block_row, uint64_t total_rows,
+                                                   uint64_t *dst_valid) {
     if (dst_valid == nullptr) return;
     const uint32_t tid = threadIdx.x;
-    s_valid[tid] = valid_flag;
+    const int pred = (valid_flag != 0u) ? 1 : 0;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) dst_valid[word_idx] = word;
+        }
+        return;
+    }
+    const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+    if ((tid & 31u) == 0u) s_warp_masks[tid >> 5u] = m;
     __syncthreads();
     if (tid < 4u) {
         const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
         if ((word_idx << 6u) < total_rows) {
-            uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_valid[base + b] != 0u) word |= (1ULL << b);
-            }
-            dst_valid[word_idx] = word;
+            const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+            dst_valid[word_idx] = lo | (hi << 32u);
         }
     }
     __syncthreads();
@@ -168,7 +185,7 @@ __device__ __forceinline__ uint64_t EncodeInKey64(uint8_t dtype, uint64_t raw) {
 
 __global__ __launch_bounds__(kBlockThreads) void FillConstBoolKernel(
     uint64_t row_count, uint8_t val, uint8_t valid_flag, uint8_t *dst_bool, uint64_t *dst_valid) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
@@ -219,46 +236,102 @@ __device__ __forceinline__ bool BinarySearchU64(const uint64_t *sorted, uint32_t
     return false;
 }
 
-__global__ __launch_bounds__(kBlockThreads) void EvalFixedInListKernel(
-    tenzza::expr::ExprDeviceCol col, uint64_t row_count, const uint64_t *d_sorted_keys,
-    uint32_t num_keys, uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool,
-    uint64_t *dst_valid, uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    uint32_t local_null = 0u;
+struct EmptyInListSegCache {
+    uint32_t unused;
+};
 
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < row_count; block_row += block_stride) {
+template <bool kHasCompressed>
+__global__ __launch_bounds__(kBlockThreads) void EvalFixedInListKernel(
+    tenzza::expr::CompressedFixedColDev col, uint64_t row_count, const uint64_t *d_sorted_keys,
+    uint32_t num_keys, uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool,
+    uint64_t *dst_valid, uint32_t *d_any_null, uint32_t *d_fallback) {
+    __shared__ uint32_t s_valid[8];
+    __shared__ uint64_t s_keys[kInListSmemKeysCap];
+    __shared__ std::conditional_t<kHasCompressed, tenzza::expr::BlockFixedSegCache,
+                                  EmptyInListSegCache>
+        s_seg_cache;
+    const uint32_t tid = threadIdx.x;
+
+    const bool use_smem_keys = (num_keys <= kInListSmemKeysCap);
+    if (use_smem_keys) {
+        if (tid < num_keys) s_keys[tid] = d_sorted_keys[tid];
+        __syncthreads();
+    }
+    const uint64_t *keys_ptr = use_smem_keys ? s_keys : d_sorted_keys;
+    const uint64_t key_min = keys_ptr[0];
+    const uint64_t key_max = keys_ptr[num_keys - 1u];
+
+    if constexpr (kHasCompressed) {
+        tenzza::expr::InitBlockFixedSegCache(s_seg_cache);
+    } else {
+        (void)s_seg_cache;
+        (void)d_fallback;
+    }
+
+    const uint64_t total_blocks = (row_count + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t chunk_blocks = (total_blocks + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk_blocks;
+    const uint64_t blk_end =
+        (blk_start + chunk_blocks < total_blocks) ? (blk_start + chunk_blocks) : total_blocks;
+    uint32_t local_null = 0u;
+    uint32_t local_fb = 0u;
+
+    for (uint64_t blk = blk_start; blk < blk_end; ++blk) {
+        const uint64_t block_row = blk * kBlockThreads;
+        const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
+        if constexpr (kHasCompressed) {
+            const uint64_t block_end =
+                (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
+            tenzza::expr::LoadBlockFixedSegCache(&col, 1u, block_row, block_end - 1ULL, s_seg_cache,
+                                                 /*allow_reuse=*/true);
+            cache_ptr = &s_seg_cache;
+        }
         const uint64_t row = block_row + tid;
         uint8_t vf = 0u;
         if (row < row_count) {
             uint64_t raw = 0ULL;
             bool in_valid = false;
-            tenzza::expr::LoadScalar64FromCol(col, row, raw, in_valid);
-            if (!in_valid) {
-                dst_bool[row] = 0u;
-                vf = 0u;
-                local_null = 1u;
-            } else {
-                const uint64_t k = EncodeInKey64(col.dtype, raw);
-                const bool found = BinarySearchU64(d_sorted_keys, num_keys, k);
-                if (found) {
-                    dst_bool[row] = (is_not_in != 0u) ? 0u : 1u;
-                    vf = 1u;
-                } else if (eff_list_has_null != 0u) {
+            bool need_fb = false;
+            tenzza::expr::LoadCompressedFixedScalar64Dev(col, 0u, row, cache_ptr, raw, in_valid,
+                                                         need_fb);
+            if constexpr (kHasCompressed) {
+                if (need_fb) {
+                    local_fb = 1u;
+                    dst_bool[row] = 0u;
+                    vf = 0u;
+                }
+            }
+            if (!need_fb) {
+                if (!in_valid) {
                     dst_bool[row] = 0u;
                     vf = 0u;
                     local_null = 1u;
                 } else {
-                    dst_bool[row] = (is_not_in != 0u) ? 1u : 0u;
-                    vf = 1u;
+                    const uint64_t k = EncodeInKey64(col.dtype, raw);
+                    const bool found = (k >= key_min && k <= key_max) &&
+                                       BinarySearchU64(keys_ptr, num_keys, k);
+                    if (found) {
+                        dst_bool[row] = (is_not_in != 0u) ? 0u : 1u;
+                        vf = 1u;
+                    } else if (eff_list_has_null != 0u) {
+                        dst_bool[row] = 0u;
+                        vf = 0u;
+                        local_null = 1u;
+                    } else {
+                        dst_bool[row] = (is_not_in != 0u) ? 1u : 0u;
+                        vf = 1u;
+                    }
                 }
             }
         }
         PackBlockValidBits(s_valid, vf, block_row, row_count, dst_valid);
     }
     if (local_null != 0u) atomicOr(d_any_null, 1u);
+    if constexpr (kHasCompressed) {
+        if (local_fb != 0u) atomicOr(d_fallback, 1u);
+    } else {
+        (void)local_fb;
+    }
 }
 
 __device__ __forceinline__ uint64_t HashI128Dev(TenzzaI128 v) {
@@ -297,7 +370,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalI128InListKernel(
     const TenzzaI128 *list_data, const uint32_t *d_ht_idx, size_t cap_mask,
     uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool, uint64_t *dst_valid,
     uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_null = 0u;
@@ -459,7 +532,7 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictInListKernel(
     const uint32_t *d_seg_entry_base, const uint8_t *d_entry_res, uint64_t row_count,
     uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool, uint64_t *dst_valid,
     uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     __shared__ uint32_t s_seg_idx;
     __shared__ uint8_t s_seg_uniform;
     __shared__ tenzza::storage::internal::VarcharNativeSegDesc s_seg;
@@ -470,6 +543,7 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictInListKernel(
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
         if (dict_kind == 0u) {
+            __syncthreads();
             if (tid == 0u) {
                 s_seg_uniform = 0u;
                 uint32_t r_in = 0u;
@@ -544,7 +618,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVarcharInListKernel(
     const uint32_t *list_lengths, const uint32_t *d_ht_idx, const uint64_t *d_ht_hash,
     size_t cap_mask, uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool,
     uint64_t *dst_valid, uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_null = 0u;
@@ -1435,7 +1509,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     int32_t dec_scale, uint8_t out_dtype, uint8_t strict_mode, uint8_t is_tstz,
     int32_t default_tz_off_sec, const uint64_t *d_filter_bits, void *dst_data,
     uint64_t *dst_valid, uint32_t *d_flags) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_null = 0u;
@@ -1927,7 +2001,7 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictTryCastKernel(
     const uint8_t *__restrict__ d_entry_state, uint64_t row_count, uint8_t out_dtype,
     const uint64_t *__restrict__ d_filter_bits, void *__restrict__ dst_data,
     uint64_t *__restrict__ dst_valid, uint32_t *__restrict__ d_flags) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     __shared__ tenzza::storage::internal::VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_seg_idx, s_seg_unif;
     const uint32_t tid = threadIdx.x;

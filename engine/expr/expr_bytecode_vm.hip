@@ -969,7 +969,11 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedKernel(
     }
 
     const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint64_t total_blocks = (row_count + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t chunk_blocks = (total_blocks + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk_blocks;
+    const uint64_t blk_end =
+        (blk_start + chunk_blocks < total_blocks) ? (blk_start + chunk_blocks) : total_blocks;
     const uint8_t out_dtype = s_prog.output_dtype;
     const uint32_t cache_cols = (num_inputs < tenzza::expr::kCompFixedMaxInputs)
                                     ? num_inputs
@@ -978,14 +982,14 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedKernel(
     uint32_t local_null = 0u;
     uint32_t local_fb = 0u;
 
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < row_count; block_row += block_stride) {
+    for (uint64_t blk = blk_start; blk < blk_end; ++blk) {
+        const uint64_t block_row = blk * kBlockThreads;
         const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
         if constexpr (kHasCompFixed) {
             const uint64_t block_end =
                 (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
             tenzza::expr::LoadBlockFixedSegCache(comp_in, cache_cols, block_row, block_end - 1ULL,
-                                                 s_seg_cache);
+                                                 s_seg_cache, /*allow_reuse=*/true);
             cache_ptr = &s_seg_cache;
         }
         const uint64_t row = block_row + tid;

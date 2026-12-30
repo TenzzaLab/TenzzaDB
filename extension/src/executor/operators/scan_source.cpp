@@ -372,7 +372,7 @@ bool RunUnifiedPredicateCascade(ExecRuntimeState &state, DeviceTable &tbl, const
             }
             bool fok = false;
             if (all_s) {
-                try { fok = pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(state, tbl, sf, ExprLoweringSite::WHERE_FILTER, out.bits); }
+                try { fok = pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(state, tbl, sf, ExprLoweringSite::WHERE_FILTER, out.bits, nullptr, &out.surviving, &out.has_surviving); }
                 catch (const OutOfRangeException &) { fok = false; } catch (const ConversionException &) { fok = false; }
             }
             if (fok) { out.kind = PC_BITMASK; out.force_popcnt = true; out.tag = "StoreScanFixedBits:select"; return true; }
@@ -1751,6 +1751,7 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
                 if (!ok) break;
                 work_started = true;
                 FinalizeLiveSipBitmaskSelection(state, src.total_rows, std::move(bits), pop, skip_snz, alvm, defer_lazy, kLazyVarcharBitmaskMinRows, hsel, d_surv, surv, pout, bm_out);
+                if (skip_snz && bm_out && pout) { bm_out->Reset(); *pout = DeviceColumn(); }
                 return true;
             }
         }
@@ -1766,7 +1767,11 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
         return finish_ok(true);
     };
     auto fin_bits = [&](DeviceBuffer &&bits, bool hs, uint64_t ks, bool tpop, const char *tag) -> bool {
-        if (skip_snz && bm_out) { hsel = true; surv = hs ? ks : src.total_rows; d_surv.Reset(); *bm_out = std::move(bits); return finish_ok(true); }
+        if (skip_snz && bm_out) {
+            hsel = true; surv = hs ? ks : src.total_rows; d_surv.Reset();
+            if (pout && hs) { bm_out->Reset(); *pout = DeviceColumn(); } else { *bm_out = std::move(bits); }
+            return finish_ok(true);
+        }
         if (skip_snz && pout && !bm_out && hs) { hsel = true; surv = ks; d_surv.Reset(); *pout = DeviceColumn(); return finish_ok(true); }
         uint64_t pop = ks; const bool hp = hs || (tpop && CountBitmaskSetBitsOnGpu(state, bits, src.total_rows, pop));
         if (hp) {

@@ -964,8 +964,10 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
 
     // --- Path A: Fixed-width 64-bit types (BOOL, I8..I64, U8..U64, F32, F64) ---
     std::vector<std::shared_ptr<void>> pins;
-    tenzza::expr::ExprDeviceCol col_dc{};
-    const int32_t rrc = tenzza::expr::ResolveDeviceCol(*col, row_count, device_id, pins, col_dc);
+    tenzza::expr::CompressedFixedColDev col_dev{};
+    bool used_comp = false;
+    const int32_t rrc = tenzza::expr::ResolveCompressedOrFlatCol(*col, row_count, device_id, pins,
+                                                                 col_dev, used_comp);
     if (rrc != TENZZA_EXPR_OK) return rrc;
     if (col->storage_kind == TENZZA_STORAGE_FLAT && !col->d_data) {
         return TENZZA_EXPR_ERR_INVALID_ARG;
@@ -1043,15 +1045,53 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
     }
     const uint64_t *d_final_keys = (key_sel == 0) ? d_raw_keys : d_sorted_keys;
 
-    EvalFixedInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
-        col_dc, row_count, d_final_keys, num_non_null, eff_null, is_not_in,
-        static_cast<uint8_t *>(dst_out->d_data), dst_out->d_valid_bits, &d_meta[2]);
+    const uint64_t raw_eval_blocks = (row_count + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t max_eval_blocks = used_comp ? 2048ULL : static_cast<uint64_t>(kMaxGridBlocks);
+    const uint32_t eval_grid = static_cast<uint32_t>(
+        raw_eval_blocks == 0ULL ? 1ULL
+                                : (raw_eval_blocks > max_eval_blocks ? max_eval_blocks
+                                                                     : raw_eval_blocks));
+    if (used_comp) {
+        EvalFixedInListKernel<true><<<eval_grid, kBlockThreads, 0, stream>>>(
+            col_dev, row_count, d_final_keys, num_non_null, eff_null, is_not_in,
+            static_cast<uint8_t *>(dst_out->d_data), dst_out->d_valid_bits, &d_meta[2], &d_meta[3]);
+    } else {
+        EvalFixedInListKernel<false><<<eval_grid, kBlockThreads, 0, stream>>>(
+            col_dev, row_count, d_final_keys, num_non_null, eff_null, is_not_in,
+            static_cast<uint8_t *>(dst_out->d_data), dst_out->d_valid_bits, &d_meta[2], &d_meta[3]);
+    }
     if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
-    if (HipFail(hipMemcpyAsync(&h_meta[2], &d_meta[2], sizeof(uint32_t), hipMemcpyDeviceToHost,
+    if (HipFail(hipMemcpyAsync(&h_meta[2], &d_meta[2], sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
                                stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    }
+    if (used_comp && h_meta[3] != 0u) {
+        tenzza::expr::ExprDeviceCol flat_dc{};
+        const int32_t frc = tenzza::expr::ResolveDeviceCol(*col, row_count, device_id, pins, flat_dc);
+        if (frc != TENZZA_EXPR_OK) return frc;
+        tenzza::expr::CompressedFixedColDev flat_dev{};
+        flat_dev.is_compressed = 0u;
+        flat_dev.dtype = flat_dc.dtype;
+        flat_dev.has_nulls = flat_dc.has_nulls;
+        flat_dev.fixed_width = flat_dc.fixed_width;
+        flat_dev.valid_is_u8 = flat_dc.valid_is_u8;
+        flat_dev.data = flat_dc.data;
+        flat_dev.valid_bits = flat_dc.valid_bits;
+        flat_dev.valid_u8 = flat_dc.valid_u8;
+        if (HipFail(hipMemsetAsync(&d_meta[2], 0, sizeof(uint32_t) * 2u, stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        EvalFixedInListKernel<false><<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
+            flat_dev, row_count, d_final_keys, num_non_null, eff_null, is_not_in,
+            static_cast<uint8_t *>(dst_out->d_data), dst_out->d_valid_bits, &d_meta[2], &d_meta[3]);
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(&h_meta[2], &d_meta[2], sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
     }
     dst_out->row_count = row_count;
     dst_out->has_nulls = (h_meta[2] != 0u) ? 1u : 0u;

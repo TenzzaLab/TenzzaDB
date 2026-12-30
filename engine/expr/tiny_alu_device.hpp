@@ -200,10 +200,10 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
     for (uint32_t pc = 0u; pc < n; ++pc) {
         const TinyAluInstrV2 ins = p.instrs[pc];
         const uint8_t um = ins.use_mask;
-        const bool v0 = ((vmask >> ins.s0) & 1u) != 0u;
-        const bool v1 = ((vmask >> ins.s1) & 1u) != 0u;
-        const bool e0 = ((emask >> ins.s0) & 1u) != 0u;
-        const bool e1 = ((emask >> ins.s1) & 1u) != 0u;
+        const bool v0 = (ins.s0 < 8u) && (((vmask >> (ins.s0 & 7u)) & 1u) != 0u);
+        const bool v1 = (ins.s1 < 8u) && (((vmask >> (ins.s1 & 7u)) & 1u) != 0u);
+        const bool e0 = (ins.s0 < 8u) && (((emask >> (ins.s0 & 7u)) & 1u) != 0u);
+        const bool e1 = (ins.s1 < 8u) && (((emask >> (ins.s1 & 7u)) & 1u) != 0u);
 
         if ((um & 0x80u) == 0u) {
             if (((um & 1u) != 0u && e0) || ((um & 2u) != 0u && e1)) {
@@ -1157,6 +1157,29 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
             if (s0 >= 8u) return false;
             ti.op = TINY2_NOT;
             ti.use_mask = 1u;
+            raw_instrs[pc] = ti;
+            if (r_in[s0].active && r_ver[r_in[s0].lhs_reg] == r_in[s0].lhs_ver) {
+                const uint64_t span = r_in[s0].max_raw - r_in[s0].min_raw;
+                if (span < 64ULL) {
+                    const bool is_u = (r_in[s0].is_unsigned != 0u);
+                    const bool zero_ok =
+                        is_u ? (r_in[s0].max_raw < 64ULL)
+                             : (static_cast<int64_t>(r_in[s0].min_raw) >= 0LL &&
+                                static_cast<int64_t>(r_in[s0].max_raw) < 64LL);
+                    ti.op = TINY2_IN_BITSET64;
+                    ti.s0 = r_in[s0].lhs_reg;
+                    ti.s1 = 0xFFu;
+                    ti.s2 = 0u;
+                    ti.aux = static_cast<uint8_t>(r_in[s0].is_not ^ 1u);
+                    ti.use_mask = 1u;
+                    ti.imm = r_in[s0].mask;
+                    bitset_base[pc] = r_in[s0].min_raw;
+                    bitset_zero_ok[pc] = zero_ok;
+                    dst_in = r_in[s0];
+                    dst_in.is_not = ti.aux;
+                    any_bitset_fused = true;
+                }
+            }
             break;
         case TENZZA_EOP_IS_NULL:
         case TENZZA_EOP_IS_NOT_NULL:

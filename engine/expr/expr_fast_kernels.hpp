@@ -26,7 +26,222 @@ namespace tenzza::expr::fast {
 
 constexpr uint32_t kFastBlockThreads = 256u;
 constexpr uint32_t kFastMaxGridBlocks = 65535u;
+constexpr uint32_t kFastCompMaxGridBlocks = 2048u;
 constexpr uint32_t kFastMaxInlineCols = tenzza::expr::kCompFixedMaxInputs;
+constexpr uint32_t kFastMaxBitsets = 4u;
+
+struct FastBitsetOp {
+    uint64_t base;
+    uint64_t mask;
+    uint8_t lhs_reg;
+    uint8_t dst_reg;
+    uint8_t is_not;
+    uint8_t _pad[5];
+};
+
+struct FastBitsetPlan {
+    uint8_t num_exec;
+    uint8_t num_bitsets;
+    uint8_t exec_pcs[TENZZA_EXPR_MAX_INSTRUCTIONS];
+    uint8_t pc_to_bs[TENZZA_EXPR_MAX_INSTRUCTIONS];
+    FastBitsetOp bitsets[kFastMaxBitsets];
+};
+
+inline bool BuildFastBitsetPlan(const TenzzaExprProgramDesc &prog,
+                                const tenzza::expr::ExprProgramMeta &meta,
+                                FastBitsetPlan &plan_out) {
+    plan_out = FastBitsetPlan{};
+    const uint16_t n_ins = prog.num_instructions;
+    if (n_ins < 3u || n_ins > TENZZA_EXPR_MAX_INSTRUCTIONS || meta.max_reg_used > 16u ||
+        prog.output_reg >= 16u) {
+        return false;
+    }
+
+    struct InTrack {
+        bool active = false;
+        uint8_t lhs_reg = 0u;
+        uint8_t is_not = 0u;
+        uint8_t is_unsigned = 0u;
+        uint16_t lhs_ver = 0u;
+        uint64_t min_raw = 0ULL;
+        uint64_t max_raw = 0ULL;
+        uint64_t mask = 0ULL;
+    };
+
+    bool r_const[16]{};
+    bool r_cvalid[16]{};
+    uint64_t r_cval[16]{};
+    uint16_t r_ver[16]{};
+    InTrack r_in[16]{};
+
+    bool cand_ok[TENZZA_EXPR_MAX_INSTRUCTIONS]{};
+    FastBitsetOp cand_op[TENZZA_EXPR_MAX_INSTRUCTIONS]{};
+    bool any_fused = false;
+
+    for (uint16_t pc = 0u; pc < n_ins; ++pc) {
+        const TenzzaExprInstr &ins = prog.instructions[pc];
+        const uint8_t dst = ins.dst_reg;
+        const uint8_t s0 = ins.src0_reg;
+        const uint8_t s1 = ins.src1_reg;
+        if (dst >= 16u) return false;
+
+        bool dst_const = false;
+        bool dst_cvalid = false;
+        uint64_t dst_cval = 0ULL;
+        InTrack dst_in{};
+
+        switch (ins.opcode) {
+        case TENZZA_EOP_CONSTANT:
+            tenzza::expr::EvalConstScalar64(ins, dst_cval, dst_cvalid);
+            dst_const = true;
+            break;
+        case TENZZA_EOP_REFERENCE:
+            if (s0 < 16u) {
+                dst_const = r_const[s0];
+                dst_cvalid = r_cvalid[s0];
+                dst_cval = r_cval[s0];
+                dst_in = r_in[s0];
+            }
+            break;
+        case TENZZA_EOP_EQUAL:
+        case TENZZA_EOP_NOT_EQUAL: {
+            const uint8_t dt0 = meta.src0_dtype[pc];
+            const uint8_t dt1 = meta.src1_dtype[pc];
+            if (s0 < 16u && s1 < 16u && dt0 == dt1 && tenzza::expr::IsIntegerDType(dt0) &&
+                dt0 != TENZZA_DTYPE_I128) {
+                const bool c0 = r_const[s0] && r_cvalid[s0];
+                const bool c1 = r_const[s1] && r_cvalid[s1];
+                if (c0 != c1) {
+                    const uint8_t lhs_r = c0 ? s1 : s0;
+                    const uint8_t c_r = c0 ? s0 : s1;
+                    dst_in.active = true;
+                    dst_in.lhs_reg = lhs_r;
+                    dst_in.is_not = (ins.opcode == TENZZA_EOP_NOT_EQUAL) ? 1u : 0u;
+                    dst_in.is_unsigned = tenzza::expr::IsUnsignedIntDType(dt0) ? 1u : 0u;
+                    dst_in.lhs_ver = r_ver[lhs_r];
+                    dst_in.min_raw = r_cval[c_r];
+                    dst_in.max_raw = r_cval[c_r];
+                    dst_in.mask = 1ULL;
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_AND:
+        case TENZZA_EOP_OR: {
+            const uint8_t want_not = (ins.opcode == TENZZA_EOP_AND) ? 1u : 0u;
+            if (s0 < 16u && s1 < 16u && r_in[s0].active && r_in[s1].active &&
+                r_in[s0].lhs_reg == r_in[s1].lhs_reg && r_in[s0].lhs_ver == r_in[s1].lhs_ver &&
+                r_ver[r_in[s0].lhs_reg] == r_in[s0].lhs_ver && r_in[s0].is_not == want_not &&
+                r_in[s1].is_not == want_not && r_in[s0].is_unsigned == r_in[s1].is_unsigned) {
+                const bool is_u = (r_in[s0].is_unsigned != 0u);
+                uint64_t new_min = 0ULL;
+                uint64_t new_max = 0ULL;
+                if (is_u) {
+                    new_min = (r_in[s0].min_raw < r_in[s1].min_raw) ? r_in[s0].min_raw
+                                                                    : r_in[s1].min_raw;
+                    new_max = (r_in[s0].max_raw > r_in[s1].max_raw) ? r_in[s0].max_raw
+                                                                    : r_in[s1].max_raw;
+                } else {
+                    const int64_t mn0 = static_cast<int64_t>(r_in[s0].min_raw);
+                    const int64_t mx0 = static_cast<int64_t>(r_in[s0].max_raw);
+                    const int64_t mn1 = static_cast<int64_t>(r_in[s1].min_raw);
+                    const int64_t mx1 = static_cast<int64_t>(r_in[s1].max_raw);
+                    new_min = static_cast<uint64_t>((mn0 < mn1) ? mn0 : mn1);
+                    new_max = static_cast<uint64_t>((mx0 > mx1) ? mx0 : mx1);
+                }
+                const uint64_t span = new_max - new_min;
+                if (span < 64ULL) {
+                    const uint32_t sh0 = static_cast<uint32_t>(r_in[s0].min_raw - new_min);
+                    const uint32_t sh1 = static_cast<uint32_t>(r_in[s1].min_raw - new_min);
+                    const uint64_t merged_mask = (r_in[s0].mask << sh0) | (r_in[s1].mask << sh1);
+                    cand_ok[pc] = true;
+                    cand_op[pc].base = new_min;
+                    cand_op[pc].mask = merged_mask;
+                    cand_op[pc].lhs_reg = r_in[s0].lhs_reg;
+                    cand_op[pc].dst_reg = dst;
+                    cand_op[pc].is_not = want_not;
+                    dst_in = r_in[s0];
+                    dst_in.min_raw = new_min;
+                    dst_in.max_raw = new_max;
+                    dst_in.mask = merged_mask;
+                    any_fused = true;
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_NOT:
+            if (s0 < 16u && r_in[s0].active && r_ver[r_in[s0].lhs_reg] == r_in[s0].lhs_ver) {
+                const uint64_t span = r_in[s0].max_raw - r_in[s0].min_raw;
+                if (span < 64ULL) {
+                    cand_ok[pc] = true;
+                    cand_op[pc].base = r_in[s0].min_raw;
+                    cand_op[pc].mask = r_in[s0].mask;
+                    cand_op[pc].lhs_reg = r_in[s0].lhs_reg;
+                    cand_op[pc].dst_reg = dst;
+                    cand_op[pc].is_not = static_cast<uint8_t>(r_in[s0].is_not ^ 1u);
+                    dst_in = r_in[s0];
+                    dst_in.is_not = cand_op[pc].is_not;
+                    any_fused = true;
+                }
+            }
+            break;
+        default:
+            break;
+        }
+
+        r_const[dst] = dst_const;
+        r_cvalid[dst] = dst_cvalid;
+        r_cval[dst] = dst_cval;
+        r_in[dst] = dst_in;
+        r_ver[dst] += 1u;
+    }
+
+    if (!any_fused) return false;
+
+    bool keep[TENZZA_EXPR_MAX_INSTRUCTIONS]{};
+    bool use_bs[TENZZA_EXPR_MAX_INSTRUCTIONS]{};
+    uint32_t live = (1u << prog.output_reg);
+    for (int32_t pc = static_cast<int32_t>(n_ins) - 1; pc >= 0; --pc) {
+        const TenzzaExprInstr &ins = prog.instructions[pc];
+        const bool pure_dce =
+            (ins.opcode == TENZZA_EOP_CONSTANT || ins.opcode == TENZZA_EOP_REFERENCE ||
+             ins.opcode == TENZZA_EOP_EQUAL || ins.opcode == TENZZA_EOP_NOT_EQUAL ||
+             ins.opcode == TENZZA_EOP_AND || ins.opcode == TENZZA_EOP_OR ||
+             ins.opcode == TENZZA_EOP_NOT);
+        if (pure_dce && ((live >> ins.dst_reg) & 1u) == 0u) {
+            keep[pc] = false;
+            continue;
+        }
+        keep[pc] = true;
+        live &= ~(1u << ins.dst_reg);
+        if (cand_ok[pc]) {
+            use_bs[pc] = true;
+            live |= (1u << cand_op[pc].lhs_reg);
+        } else {
+            const uint8_t um = tenzza::expr::RegisterOperands(ins.opcode, ins.src1_reg, ins.aux_u8);
+            if ((um & 1u) != 0u && ins.src0_reg < 16u) live |= (1u << ins.src0_reg);
+            if ((um & 2u) != 0u && ins.src1_reg < 16u) live |= (1u << ins.src1_reg);
+            if ((um & 4u) != 0u && ins.src2_reg < 16u) live |= (1u << ins.src2_reg);
+        }
+    }
+
+    std::memset(plan_out.pc_to_bs, 0xFF, sizeof(plan_out.pc_to_bs));
+    uint8_t num_exec = 0u;
+    uint8_t num_bs = 0u;
+    for (uint16_t pc = 0u; pc < n_ins; ++pc) {
+        if (!keep[pc]) continue;
+        plan_out.exec_pcs[num_exec++] = static_cast<uint8_t>(pc);
+        if (use_bs[pc]) {
+            if (num_bs >= kFastMaxBitsets) return false;
+            plan_out.pc_to_bs[pc] = num_bs;
+            plan_out.bitsets[num_bs++] = cand_op[pc];
+        }
+    }
+    if (num_bs == 0u || num_exec >= n_ins) return false;
+    plan_out.num_exec = num_exec;
+    plan_out.num_bitsets = num_bs;
+    return true;
+}
 
 struct FastOpRes64 {
     uint64_t val;
@@ -182,14 +397,14 @@ __device__ __forceinline__ void LoadSharedProgramAndCols(
     __syncthreads();
 }
 
-template <bool UseReg8>
+template <bool UseReg8, bool HasBitset = false>
 __device__ __forceinline__ void EvalVmRowFastCore(
     const TenzzaExprProgramDesc &prog, const tenzza::expr::ExprProgramMeta &meta,
     const tenzza::expr::CompressedFixedColDev *cols, uint32_t num_inputs,
     const tenzza::expr::CompressedFixedColDev *d_cols_overflow,
     const tenzza::expr::BlockFixedSegCache *seg_cache, const uint8_t *__restrict__ d_string_preds,
     uint64_t row, uint64_t total_rows, uint64_t &out_val, bool &out_valid, bool &out_overflow,
-    bool &out_comp_fallback) {
+    bool &out_comp_fallback, const FastBitsetPlan *bs_plan = nullptr) {
     uint64_t r0 = 0ULL, r1 = 0ULL, r2 = 0ULL, r3 = 0ULL;
     uint64_t r4 = 0ULL, r5 = 0ULL, r6 = 0ULL, r7 = 0ULL;
     uint64_t reg16[UseReg8 ? 1u : 16u]{};
@@ -212,8 +427,27 @@ __device__ __forceinline__ void EvalVmRowFastCore(
         else valid_mask &= ~(1u << idx);
     };
 
-    const uint16_t n_ins = prog.num_instructions;
-    for (uint16_t pc = 0u; pc < n_ins; ++pc) {
+    const uint16_t n_steps =
+        HasBitset ? static_cast<uint16_t>(bs_plan->num_exec) : prog.num_instructions;
+    for (uint16_t step = 0u; step < n_steps; ++step) {
+        const uint16_t pc = HasBitset ? static_cast<uint16_t>(bs_plan->exec_pcs[step]) : step;
+        if constexpr (HasBitset) {
+            const uint8_t bsi = bs_plan->pc_to_bs[pc];
+            if (bsi != 0xFFu) {
+                const FastBitsetOp &bo = bs_plan->bitsets[bsi];
+                const bool v0 = get_v(bo.lhs_reg);
+                const uint64_t a = get_r(bo.lhs_reg);
+                const uint64_t diff = a - bo.base;
+                const bool in_set = (diff < 64ULL) && (((bo.mask >> diff) & 1ULL) != 0ULL);
+                const uint64_t res =
+                    (bo.is_not != 0u) ? (in_set ? 0ULL : 1ULL) : (in_set ? 1ULL : 0ULL);
+                set_r(bo.dst_reg, v0 ? res : 0ULL);
+                set_v(bo.dst_reg, v0);
+                pending = (pending & ~(1u << bo.dst_reg)) |
+                          (((pending >> bo.lhs_reg) & 1u) << bo.dst_reg);
+                continue;
+            }
+        }
         const TenzzaExprInstr &ins = prog.instructions[pc];
         const uint8_t op = ins.opcode;
         const uint8_t dst = ins.dst_reg;
@@ -598,7 +832,7 @@ __device__ __forceinline__ void EvalVmRowFastCore(
     out_overflow = ((pending >> prog.output_reg) & 1u) != 0u;
 }
 
-template <bool UseReg8, bool BitmaskOut>
+template <bool UseReg8, bool BitmaskOut, bool HasBitset = false>
 __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__ d_prog,
                                        const tenzza::expr::ExprProgramMeta *__restrict__ d_meta,
                                        const tenzza::expr::CompressedFixedColDev *__restrict__ d_cols,
@@ -606,7 +840,8 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
                                        const uint8_t *__restrict__ d_string_preds,
                                        uint64_t row_count, void *__restrict__ dst_data,
                                        uint64_t *__restrict__ dst_valid,
-                                       uint32_t *__restrict__ d_flags, uint8_t has_compressed) {
+                                       uint32_t *__restrict__ d_flags, uint8_t has_compressed,
+                                       FastBitsetPlan bs_plan) {
     __shared__ TenzzaExprProgramDesc s_prog;
     __shared__ tenzza::expr::ExprProgramMeta s_meta;
     __shared__ tenzza::expr::CompressedFixedColDev s_cols[kFastMaxInlineCols];
@@ -624,19 +859,24 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
     uint32_t l_null = 0u;
     uint32_t l_fb = 0u;
 
-    // 2 rows per thread (512 rows per block iteration) for coalesced HBM + compressed throughput.
+    // 2 rows per thread (512 rows per tile), contiguous per-CTA chunks for maximal segment/BP cache reuse.
     constexpr uint64_t kTileRows = static_cast<uint64_t>(kFastBlockThreads) * 2ULL;
-    const uint64_t grid_stride = static_cast<uint64_t>(gridDim.x) * kTileRows;
+    const uint64_t total_tiles = (row_count + kTileRows - 1ULL) / kTileRows;
+    const uint64_t tiles_per_block = (total_tiles + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t tile_beg = static_cast<uint64_t>(blockIdx.x) * tiles_per_block;
+    const uint64_t tile_end_idx =
+        (tile_beg + tiles_per_block < total_tiles) ? (tile_beg + tiles_per_block) : total_tiles;
     const uint32_t cache_cols =
         (num_inputs < kFastMaxInlineCols) ? num_inputs : kFastMaxInlineCols;
+    const FastBitsetPlan *bs_ptr = HasBitset ? &bs_plan : nullptr;
 
-    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kTileRows; base < row_count;
-         base += grid_stride) {
+    for (uint64_t t = tile_beg; t < tile_end_idx; ++t) {
+        const uint64_t base = t * kTileRows;
         const uint64_t tile_end = (base + kTileRows < row_count) ? (base + kTileRows) : row_count;
         const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
         if (has_compressed != 0u) {
             tenzza::expr::LoadBlockFixedSegCache(s_cols, cache_cols, base, tile_end - 1ULL,
-                                              s_seg_cache);
+                                                 s_seg_cache, /*allow_reuse=*/true);
             cache_ptr = &s_seg_cache;
         }
 
@@ -648,8 +888,9 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
             bool valid = false;
             bool ovf = false;
             bool fb = false;
-            EvalVmRowFastCore<UseReg8>(s_prog, s_meta, s_cols, num_inputs, d_cols, cache_ptr,
-                                       d_string_preds, r0, row_count, val, valid, ovf, fb);
+            EvalVmRowFastCore<UseReg8, HasBitset>(s_prog, s_meta, s_cols, num_inputs, d_cols,
+                                                  cache_ptr, d_string_preds, r0, row_count, val,
+                                                  valid, ovf, fb, bs_ptr);
             if (fb) {
                 l_fb = 1u;
             } else {
@@ -675,8 +916,9 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
                 bool valid = false;
                 bool ovf = false;
                 bool fb = false;
-                EvalVmRowFastCore<UseReg8>(s_prog, s_meta, s_cols, num_inputs, d_cols, cache_ptr,
-                                           d_string_preds, r1, row_count, val, valid, ovf, fb);
+                EvalVmRowFastCore<UseReg8, HasBitset>(s_prog, s_meta, s_cols, num_inputs, d_cols,
+                                                      cache_ptr, d_string_preds, r1, row_count, val,
+                                                      valid, ovf, fb, bs_ptr);
                 if (fb) {
                     l_fb = 1u;
                 } else {
@@ -691,13 +933,6 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
                 }
             }
             PackFastBits256(s_warp_masks[1], b1, base1, row_count, dst_valid);
-        }
-        if (has_compressed != 0u) {
-            bool need_sync = (dst_valid == nullptr);
-#if defined(__HIP_PLATFORM_AMD__)
-            if (warpSize == 64) need_sync = true;
-#endif
-            if (need_sync) __syncthreads();
         }
     }
 
@@ -803,27 +1038,48 @@ inline int32_t DispatchFastVmFixed(const TenzzaExprProgramDesc *prog,
 
     constexpr uint64_t kTileRows = static_cast<uint64_t>(kFastBlockThreads) * 2ULL;
     const uint64_t raw_blocks = (row_count + kTileRows - 1ULL) / kTileRows;
+    const uint64_t max_blocks = any_compressed ? static_cast<uint64_t>(kFastCompMaxGridBlocks)
+                                               : static_cast<uint64_t>(kFastMaxGridBlocks);
     const uint32_t grid = static_cast<uint32_t>(
-        raw_blocks == 0ULL ? 1ULL
-                           : (raw_blocks > kFastMaxGridBlocks ? kFastMaxGridBlocks : raw_blocks));
+        raw_blocks == 0ULL ? 1ULL : (raw_blocks > max_blocks ? max_blocks : raw_blocks));
     const uint8_t comp_flag = any_compressed ? 1u : 0u;
+    FastBitsetPlan bs_plan{};
+    const bool has_bs = BuildFastBitsetPlan(*prog, meta, bs_plan);
 
-    if (use_reg8 && !bitmask_out) {
-        EvalVmFastSharedKernel<true, false><<<grid, kFastBlockThreads, 0, stream>>>(
+    if (has_bs) {
+        if (use_reg8 && !bitmask_out) {
+            EvalVmFastSharedKernel<true, false, true><<<grid, kFastBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
+                dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
+        } else if (use_reg8 && bitmask_out) {
+            EvalVmFastSharedKernel<true, true, true><<<grid, kFastBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
+                dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
+        } else if (!use_reg8 && !bitmask_out) {
+            EvalVmFastSharedKernel<false, false, true><<<grid, kFastBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
+                dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
+        } else {
+            EvalVmFastSharedKernel<false, true, true><<<grid, kFastBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
+                dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
+        }
+    } else if (use_reg8 && !bitmask_out) {
+        EvalVmFastSharedKernel<true, false, false><<<grid, kFastBlockThreads, 0, stream>>>(
             d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
-            dst_out->d_valid_bits, d_flags, comp_flag);
+            dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
     } else if (use_reg8 && bitmask_out) {
-        EvalVmFastSharedKernel<true, true><<<grid, kFastBlockThreads, 0, stream>>>(
+        EvalVmFastSharedKernel<true, true, false><<<grid, kFastBlockThreads, 0, stream>>>(
             d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
-            dst_out->d_valid_bits, d_flags, comp_flag);
+            dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
     } else if (!use_reg8 && !bitmask_out) {
-        EvalVmFastSharedKernel<false, false><<<grid, kFastBlockThreads, 0, stream>>>(
+        EvalVmFastSharedKernel<false, false, false><<<grid, kFastBlockThreads, 0, stream>>>(
             d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
-            dst_out->d_valid_bits, d_flags, comp_flag);
+            dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
     } else {
-        EvalVmFastSharedKernel<false, true><<<grid, kFastBlockThreads, 0, stream>>>(
+        EvalVmFastSharedKernel<false, true, false><<<grid, kFastBlockThreads, 0, stream>>>(
             d_prog, d_meta, d_cols, num_inputs, d_string_preds, row_count, dst_out->d_data,
-            dst_out->d_valid_bits, d_flags, comp_flag);
+            dst_out->d_valid_bits, d_flags, comp_flag, bs_plan);
     }
 
     if (hipGetLastError() != hipSuccess ||

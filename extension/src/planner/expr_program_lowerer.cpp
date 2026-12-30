@@ -1198,6 +1198,8 @@ bool ExprLoweringBuilder::LowerOperator(const BoundOperatorExpression &op_expr, 
                         is_not_in ? TENZZA_EOP_NOT_EQUAL : TENZZA_EOP_EQUAL;
                     const TenzzaExprOp fold_op = is_not_in ? TENZZA_EOP_AND : TENZZA_EOP_OR;
                     uint8_t acc_r = 0;
+                    uint8_t seen_cmps[8];
+                    size_t num_seen_cmps = 0u;
                     for (size_t i = 1; i < op_expr.children.size(); ++i) {
                         uint8_t rhs_r = 0;
                         if (op_expr.children[i]->return_type.id() == LogicalTypeId::SQLNULL) {
@@ -1209,7 +1211,13 @@ bool ExprLoweringBuilder::LowerOperator(const BoundOperatorExpression &op_expr, 
                         if (!EmitInstr(MakeExprInstr(cmp_op, TENZZA_DTYPE_BOOL, lhs_r, rhs_r), cmp_r)) {
                             return false;
                         }
-                        if (i == 1) {
+                        bool dup = false;
+                        for (size_t k = 0u; k < num_seen_cmps; ++k) {
+                            if (seen_cmps[k] == cmp_r) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        if (num_seen_cmps < 8u) seen_cmps[num_seen_cmps++] = cmp_r;
+                        if (num_seen_cmps == 1u) {
                             acc_r = cmp_r;
                         } else {
                             if (!EmitInstr(MakeExprInstr(fold_op, TENZZA_DTYPE_BOOL, acc_r, cmp_r),
@@ -1235,6 +1243,16 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
         uint8_t idx = 0;
         if (!FindOrAddInputColumn(expr, idx)) return false;
         const ExprInputColumn &info = out.inputs[idx];
+        // Column-Load CSE: reuse already-emitted TENZZA_EOP_COLUMN SSA reg for this input col.
+        for (uint16_t i = 0u; i < out.program.num_instructions; ++i) {
+            const TenzzaExprInstr &ex = out.program.instructions[i];
+            if (ex.opcode == TENZZA_EOP_COLUMN && ex.src0_reg == idx &&
+                ex.result_type == static_cast<uint8_t>(info.tenzza_dtype) &&
+                ex.aux_u8 == info.decimal_width && ex.imm_u64 == info.decimal_scale) {
+                out_reg = static_cast<uint8_t>(i);
+                return true;
+            }
+        }
         return EmitInstr(MakeExprInstr(TENZZA_EOP_COLUMN, info.tenzza_dtype, idx, 0u, 0u, 0u,
                                        info.decimal_width, 0LL, info.decimal_scale),
                          out_reg);

@@ -19,6 +19,7 @@ namespace tenzza::expr {
 constexpr uint32_t kCompFixedMaxInputs = 8u;
 constexpr uint32_t kCompFixedMaxDeltaForSlots = 2u;
 constexpr uint32_t kCompBpGroupSize = 2048u;
+constexpr uint32_t kCompBpWordsCap = 1024u;
 
 struct CompressedFixedColDev {
     uint8_t is_compressed = 0u;
@@ -28,7 +29,7 @@ struct CompressedFixedColDev {
     uint8_t valid_is_u8 = 0u;
     uint8_t src_width = 0u;
     uint8_t is_signed = 0u;
-    uint8_t _pad = 0u;
+    uint8_t has_delta_for = 0u;
     uint32_t num_segs = 0u;
     uint32_t _pad2 = 0u;
     // Flat view fields (when is_compressed == 0)
@@ -136,7 +137,8 @@ struct BlockFixedSegCache {
     uint8_t dfor_cand_num_subs[kCompFixedMaxInputs];
     uint8_t has_any_rle;
     uint8_t has_any_dfor;
-    uint8_t _pad[6];
+    uint8_t has_any_bp;
+    uint8_t _pad[5];
     uint32_t dfor_cand_group[kCompFixedMaxInputs];
     uint32_t dfor_cand_packed_off[kCompFixedMaxInputs];
     uint32_t dfor_group[kCompFixedMaxDeltaForSlots];
@@ -145,6 +147,19 @@ struct BlockFixedSegCache {
     uint64_t rle_valid_end;
     uint64_t dfor_valid_end;
     uint64_t dfor_sub_prefix[kCompFixedMaxDeltaForSlots][64u];
+    uint64_t bp_frame[kCompFixedMaxInputs];
+    uint64_t bp_param[kCompFixedMaxInputs];
+    uint32_t bp_grp[kCompFixedMaxInputs];
+    uint32_t bp_off[kCompFixedMaxInputs];
+    uint16_t bp_word_off[kCompFixedMaxInputs];
+    uint8_t bp_sub0[kCompFixedMaxInputs];
+    uint8_t bp_bw[kCompFixedMaxInputs];
+    uint8_t bp_mode[kCompFixedMaxInputs]; // 0=none, 2=CONST, 3=CONST_DELTA, 5=FOR_SMEM, 6=FOR_META
+    uint64_t bp_row0;
+    uint64_t bp_row1;
+    uint64_t bp_valid_start;
+    uint64_t bp_valid_end;
+    uint32_t bp_words[kCompBpWordsCap];
 };
 
 static_assert(std::is_trivially_default_constructible_v<BlockFixedSegCache>,
@@ -161,28 +176,50 @@ __device__ __forceinline__ void InitBlockFixedSegCache(BlockFixedSegCache &s_cac
         s_cache.rle_single_val[tid] = 0ULL;
         s_cache.dfor_cand[tid] = 0u;
         s_cache.dfor_slot[tid] = 0xFFu;
+        s_cache.bp_mode[tid] = 0u;
+        s_cache.bp_grp[tid] = 0u;
+        s_cache.bp_off[tid] = 0u;
+        s_cache.bp_word_off[tid] = 0u;
+        s_cache.bp_sub0[tid] = 0u;
+        s_cache.bp_bw[tid] = 0u;
+        s_cache.bp_frame[tid] = 0ULL;
+        s_cache.bp_param[tid] = 0ULL;
     }
     if (tid == 0u) {
         s_cache.has_any_rle = 0u;
         s_cache.has_any_dfor = 0u;
+        s_cache.has_any_bp = 0u;
         s_cache.cached_start = 1ULL;
         s_cache.cached_end = 0ULL;
         s_cache.rle_valid_end = 0ULL;
         s_cache.dfor_valid_end = 0ULL;
+        s_cache.bp_row0 = 1ULL;
+        s_cache.bp_row1 = 0ULL;
+        s_cache.bp_valid_start = 1ULL;
+        s_cache.bp_valid_end = 0ULL;
     }
     __syncthreads();
 }
 
 __device__ __forceinline__ uint16_t CompReadU16(const uint8_t *p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        return *reinterpret_cast<const uint16_t *>(p);
+    }
     return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
 }
 
 __device__ __forceinline__ uint32_t CompReadU32(const uint8_t *p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return *reinterpret_cast<const uint32_t *>(p);
+    }
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
            (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
 }
 
 __device__ __forceinline__ uint64_t CompReadU64(const uint8_t *p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
+        return *reinterpret_cast<const uint64_t *>(p);
+    }
     return static_cast<uint64_t>(CompReadU32(p)) |
            (static_cast<uint64_t>(CompReadU32(p + 4u)) << 32u);
 }
@@ -271,6 +308,24 @@ __device__ __forceinline__ uint64_t CompExtractBpU64(const uint8_t *__restrict__
     return CompExtractBpSubU64(sb_ptr, lane, bw);
 }
 
+__device__ __forceinline__ uint64_t CompExtractBpSmemU64(const uint32_t *__restrict__ pk,
+                                                         uint32_t sub_off, uint32_t lane,
+                                                         uint32_t bw) {
+    if (bw == 0u) return 0ULL;
+    const uint32_t bit_pos = lane * bw;
+    const uint32_t widx = sub_off + (bit_pos >> 5u);
+    const uint32_t shift = bit_pos & 31u;
+    uint64_t val = static_cast<uint64_t>(pk[widx]) >> shift;
+    if (shift + bw > 32u) {
+        val |= static_cast<uint64_t>(pk[widx + 1u]) << (32u - shift);
+    }
+    if (shift + bw > 64u) {
+        val |= static_cast<uint64_t>(pk[widx + 2u]) << (64u - shift);
+    }
+    if (bw < 64u) val &= (1ULL << bw) - 1ULL;
+    return val;
+}
+
 __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColDev *cols,
                                                        uint32_t num_cols, uint64_t block_row0,
                                                        uint64_t block_row_last,
@@ -280,12 +335,15 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
         allow_reuse && (block_row0 >= s_cache.cached_start && block_row_last < s_cache.cached_end);
     const bool rle_ok =
         (s_cache.has_any_rle == 0u || block_row_last < s_cache.rle_valid_end);
+    const bool bp_ok =
+        (s_cache.has_any_bp == 0u ||
+         (block_row0 >= s_cache.bp_valid_start && block_row_last < s_cache.bp_valid_end));
     const bool dfor_ok =
         (s_cache.has_any_dfor == 0u || block_row_last < s_cache.dfor_valid_end);
-    if (seg_hit && rle_ok && dfor_ok) {
+    if (seg_hit && rle_ok && bp_ok && dfor_ok) {
         return;
     }
-    if (allow_reuse) __syncthreads();
+    __syncthreads();
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lim = (num_cols < kCompFixedMaxInputs) ? num_cols : kCompFixedMaxInputs;
@@ -327,6 +385,7 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
             bool all_u = true;
             bool any_rle = false;
             bool any_bp = false;
+            bool any_dfor = false;
             for (uint32_t c = 0u; c < lim; ++c) {
                 if (cols[c].is_compressed == 0u) continue;
                 if (s_cache.uniform[c] == 0u) {
@@ -339,6 +398,7 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
                     any_rle = true;
                 } else if (sg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
                     any_bp = true;
+                    if (cols[c].has_delta_for != 0u) any_dfor = true;
                 }
                 const uint64_t rs = sg.row_start;
                 const uint64_t re = rs + static_cast<uint64_t>(sg.row_count);
@@ -346,8 +406,11 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
                 if (re < hi) hi = re;
             }
             s_cache.has_any_rle = any_rle ? 1u : 0u;
-            s_cache.has_any_dfor = any_bp ? 1u : 0u;
+            s_cache.has_any_bp = any_bp ? 1u : 0u;
+            s_cache.has_any_dfor = any_dfor ? 1u : 0u;
             s_cache.rle_valid_end = 0ULL;
+            s_cache.bp_valid_start = 1ULL;
+            s_cache.bp_valid_end = 0ULL;
             s_cache.dfor_valid_end = 0ULL;
             if (all_u && lo <= block_row0 && block_row_last < hi) {
                 s_cache.cached_start = lo;
@@ -445,6 +508,124 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
                 if (end_row < rve) rve = end_row;
             }
             s_cache.rle_valid_end = rve;
+        }
+        __syncthreads();
+    }
+
+    if (s_cache.has_any_bp != 0u &&
+        (!seg_hit || block_row0 < s_cache.bp_valid_start || block_row_last >= s_cache.bp_valid_end)) {
+        if (tid < kCompFixedMaxInputs) s_cache.bp_mode[tid] = 0u;
+        __syncthreads();
+        uint32_t bp_used = 0u;
+        uint64_t bp_end = ~0ULL;
+        for (uint32_t c = 0u; c < lim; ++c) {
+            if (s_cache.uniform[c] == 0u ||
+                s_cache.segs[c].encoding != TENZZA_FIXED_SEG_BITPACKING) {
+                continue;
+            }
+            const auto &seg = s_cache.segs[c];
+            const uint32_t lr0 = static_cast<uint32_t>(block_row0 - seg.row_start);
+            const uint32_t lr1 = static_cast<uint32_t>(block_row_last - seg.row_start);
+            const uint32_t g0 = lr0 / kCompBpGroupSize;
+            const uint32_t g1 = lr1 / kCompBpGroupSize;
+            if (g0 != g1) {
+                bp_end = 0ULL;
+                continue;
+            }
+            const uint8_t *seg_base = cols[c].d_payload + seg.payload_off;
+            const uint32_t enc = CompReadU32(seg_base + seg.aux_off - (g0 + 1u) * 4u);
+            const uint8_t m0 = static_cast<uint8_t>(enc >> 24u);
+            const uint32_t o0 = enc & 0x00FFFFFFu;
+            const uint8_t w = seg.src_width;
+            const uint8_t sgn = seg.is_signed;
+            const uint64_t ge_loc = static_cast<uint64_t>(g0 + 1u) * kCompBpGroupSize;
+            const uint64_t ge =
+                seg.row_start +
+                ((ge_loc < static_cast<uint64_t>(seg.row_count))
+                     ? ge_loc
+                     : static_cast<uint64_t>(seg.row_count));
+            if (m0 == TENZZA_BP_CONSTANT) {
+                if (tid == 0u) {
+                    s_cache.bp_mode[c] = 2u;
+                    s_cache.bp_grp[c] = g0;
+                    s_cache.bp_frame[c] = CompExtendRaw(CompReadRawU(seg_base + o0, w), w, sgn);
+                }
+                if (ge < bp_end) bp_end = ge;
+            } else if (m0 == TENZZA_BP_CONSTANT_DELTA) {
+                if (tid == 0u) {
+                    s_cache.bp_mode[c] = 3u;
+                    s_cache.bp_grp[c] = g0;
+                    s_cache.bp_frame[c] = CompReadRawU(seg_base + o0, w);
+                    s_cache.bp_param[c] = CompReadRawU(seg_base + o0 + w, w);
+                }
+                if (ge < bp_end) bp_end = ge;
+            } else if (m0 == TENZZA_BP_FOR) {
+                uint32_t bw = static_cast<uint32_t>(CompReadRawU(seg_base + o0 + w, w));
+                const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
+                if (bw > max_bits) bw = max_bits;
+                if (bw == 0u) {
+                    if (tid == 0u) {
+                        s_cache.bp_mode[c] = 2u;
+                        s_cache.bp_grp[c] = g0;
+                        s_cache.bp_frame[c] = CompExtendRaw(CompReadRawU(seg_base + o0, w), w, sgn);
+                    }
+                    if (ge < bp_end) bp_end = ge;
+                } else {
+                    const uint32_t gi0 = lr0 - g0 * kCompBpGroupSize;
+                    const uint32_t gi1 = lr1 - g0 * kCompBpGroupSize;
+                    const uint32_t sub0 = gi0 >> 5u;
+                    const uint32_t sub1 = gi1 >> 5u;
+                    const uint32_t nsubs = sub1 - sub0 + 1u;
+                    const uint32_t nwords = nsubs * bw;
+                    const uint64_t pk_off = static_cast<uint64_t>(o0 + 2u * static_cast<uint32_t>(w)) +
+                                            static_cast<uint64_t>(sub0) * 4ULL * static_cast<uint64_t>(bw);
+                    if (bp_used + nwords <= kCompBpWordsCap &&
+                        pk_off + static_cast<uint64_t>(nwords) * 4ULL <=
+                            static_cast<uint64_t>(seg.payload_bytes)) {
+                        const uint8_t *src_p = seg_base + pk_off;
+                        if ((reinterpret_cast<uintptr_t>(src_p) & 3u) == 0u) {
+                            const auto *src32 = reinterpret_cast<const uint32_t *>(src_p);
+                            for (uint32_t i = tid; i < nwords; i += blockDim.x) {
+                                s_cache.bp_words[bp_used + i] = src32[i];
+                            }
+                        } else {
+                            auto *dst8 = reinterpret_cast<uint8_t *>(&s_cache.bp_words[bp_used]);
+                            const uint32_t nbytes = nwords * 4u;
+                            for (uint32_t i = tid; i < nbytes; i += blockDim.x) {
+                                dst8[i] = src_p[i];
+                            }
+                        }
+                        if (tid == 0u) {
+                            s_cache.bp_mode[c] = 5u;
+                            s_cache.bp_grp[c] = g0;
+                            s_cache.bp_bw[c] = static_cast<uint8_t>(bw);
+                            s_cache.bp_sub0[c] = static_cast<uint8_t>(sub0);
+                            s_cache.bp_word_off[c] = static_cast<uint16_t>(bp_used);
+                            s_cache.bp_frame[c] = CompReadRawU(seg_base + o0, w);
+                        }
+                        bp_used += nwords;
+                        const uint64_t te = block_row_last + 1ULL;
+                        if (te < bp_end) bp_end = te;
+                    } else {
+                        if (tid == 0u) {
+                            s_cache.bp_mode[c] = 6u;
+                            s_cache.bp_grp[c] = g0;
+                            s_cache.bp_bw[c] = static_cast<uint8_t>(bw);
+                            s_cache.bp_off[c] = o0 + 2u * static_cast<uint32_t>(w);
+                            s_cache.bp_frame[c] = CompReadRawU(seg_base + o0, w);
+                        }
+                        if (ge < bp_end) bp_end = ge;
+                    }
+                }
+            } else {
+                if (ge < bp_end) bp_end = ge;
+            }
+        }
+        if (tid == 0u) {
+            s_cache.bp_row0 = block_row0;
+            s_cache.bp_row1 = block_row_last;
+            s_cache.bp_valid_start = block_row0;
+            s_cache.bp_valid_end = bp_end;
         }
         __syncthreads();
     }
@@ -648,6 +829,43 @@ __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
         }
         raw = CompExtendRaw(CompReadRawU(vals + static_cast<size_t>(rk) * w, w), w, sgn);
     } else if (seg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
+        bool bp_hit = false;
+        if (cache_opt != nullptr && col_idx < kCompFixedMaxInputs &&
+            cache_opt->uniform[col_idx] != 0u) {
+            const uint8_t bm = cache_opt->bp_mode[col_idx];
+            if (bm == 5u && row >= cache_opt->bp_row0 && row <= cache_opt->bp_row1) {
+                const uint32_t gi = lr - cache_opt->bp_grp[col_idx] * kCompBpGroupSize;
+                const uint32_t bw = static_cast<uint32_t>(cache_opt->bp_bw[col_idx]);
+                const uint32_t sub_off =
+                    static_cast<uint32_t>(cache_opt->bp_word_off[col_idx]) +
+                    ((gi >> 5u) - static_cast<uint32_t>(cache_opt->bp_sub0[col_idx])) * bw;
+                const uint64_t u = CompExtractBpSmemU64(cache_opt->bp_words, sub_off, gi & 31u, bw);
+                raw = CompExtendRaw(u + cache_opt->bp_frame[col_idx], w, sgn);
+                bp_hit = true;
+            } else if (bm != 0u) {
+                const uint32_t gbase = cache_opt->bp_grp[col_idx] * kCompBpGroupSize;
+                if (lr >= gbase && (lr - gbase) < kCompBpGroupSize) {
+                    const uint32_t gi = lr - gbase;
+                    if (bm == 2u) {
+                        raw = cache_opt->bp_frame[col_idx];
+                        bp_hit = true;
+                    } else if (bm == 3u) {
+                        raw = CompExtendRaw(cache_opt->bp_param[col_idx] * static_cast<uint64_t>(gi) +
+                                                cache_opt->bp_frame[col_idx],
+                                            w, sgn);
+                        bp_hit = true;
+                    } else if (bm == 6u) {
+                        const uint8_t *pk =
+                            col.d_payload + seg.payload_off + cache_opt->bp_off[col_idx];
+                        const uint64_t u = CompExtractBpU64(
+                            pk, gi, static_cast<uint32_t>(cache_opt->bp_bw[col_idx]));
+                        raw = CompExtendRaw(u + cache_opt->bp_frame[col_idx], w, sgn);
+                        bp_hit = true;
+                    }
+                }
+            }
+        }
+        if (!bp_hit) {
         const uint8_t *seg_base = col.d_payload + seg.payload_off;
         const uint32_t g = lr / kCompBpGroupSize;
         const uint32_t gi = lr - g * kCompBpGroupSize;
@@ -712,6 +930,7 @@ __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
             valid_out = false;
             val_out = 0ULL;
             return;
+        }
         }
     } else {
         need_fallback_out = true;
@@ -818,6 +1037,7 @@ inline int32_t ResolveCompressedOrFlatCol(const TenzzaColumnView &v, uint64_t ro
                     out.has_nulls = fc.has_null ? 1u : 0u;
                     out.src_width = fc.src_width;
                     out.is_signed = fc.is_signed ? 1u : 0u;
+                    out.has_delta_for = fc.has_delta_for ? 1u : 0u;
                     out.num_segs = fc.num_segs;
                     out.d_segs = fc.d_segs;
                     out.d_payload = fc.d_payload;
