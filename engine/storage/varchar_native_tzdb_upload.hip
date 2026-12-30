@@ -1107,7 +1107,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
                     bool evicted = false;
                     {
                         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-                        std::lock_guard<std::mutex> lk(Store().mu);
+                        std::unique_lock<std::shared_mutex> lk(Store().mu);
                         evicted = Store().EvictOneOldestLocked(garbage);
                     }
                     garbage.clear();
@@ -1873,7 +1873,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
                     {
                         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
                             tenzza::runtime::lock_order::kStoreMu);
-                        std::lock_guard<std::mutex> lk(Store().mu);
+                        std::unique_lock<std::shared_mutex> lk(Store().mu);
                         evicted = Store().EvictOneOldestLocked(garbage);
                     }
                     garbage.clear();

@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -328,7 +329,7 @@ struct GpuSparseRgSlice {
     uint32_t rg_count = 0;
     bool pinned = false;
     uint8_t _pad[3] = {0, 0, 0};
-    uint64_t last_use = 0;
+    std::atomic<uint64_t> last_use{0};
     size_t vram_bytes = 0;
     std::shared_ptr<GpuFixedCompCol> fixed_comp;
     std::shared_ptr<GpuVarcharNativeCompCol> vnative;
@@ -338,7 +339,7 @@ struct GpuFlatBase128;
 struct GpuColEntry {
     TenzzaColLayout layout = TENZZA_COL_ABSENT;
     bool pinned = false;
-    uint64_t last_use = 0;
+    std::atomic<uint64_t> last_use{0};
     size_t vram_bytes = 0;
     std::shared_ptr<GpuFixedCol> fixed;
     std::shared_ptr<GpuVarcharFlatCol> vflat;
@@ -367,14 +368,14 @@ enum class UploadClaim : uint8_t {
 // All evicted shared_ptr handles are moved into caller-owned `garbage` vectors and
 // destroyed strictly AFTER releasing Store().mu.
 struct GpuStoreManager {
-    std::mutex mu;
+    std::shared_mutex mu;
     std::unordered_map<TenzzaColKey, std::shared_ptr<GpuColEntry>, ColKeyHash, ColKeyEq> cols;
     std::unordered_map<SparseRgKey, std::shared_ptr<GpuSparseRgSlice>, SparseRgKeyHash, SparseRgKeyEq>
         sparse_rgs;
     std::unordered_map<TenzzaColKey, std::shared_ptr<InFlightUpload>, ColKeyHash, ColKeyEq> in_flight_;
     std::unordered_map<SparseRgKey, std::shared_ptr<InFlightUpload>, SparseRgKeyHash, SparseRgKeyEq>
         sparse_in_flight_;
-    uint64_t tick = 0;
+    std::atomic<uint64_t> tick{0};
     size_t used_bytes = 0;
     size_t budget_bytes = 0;
     size_t arbitrator_budget_override = 0;
@@ -383,15 +384,19 @@ struct GpuStoreManager {
     int32_t last_col_layout = TENZZA_COL_ABSENT;
     uint64_t compressed_segs_loaded = 0;
 
+    uint64_t NextTick() noexcept {
+        return tick.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    }
+
     uint64_t UsedBytes() {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         return static_cast<uint64_t>(used_bytes);
     }
 
     void SetArbitratorBudget(size_t store_budget_bytes) {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::unique_lock<std::shared_mutex> lk(mu);
         arbitrator_budget_override = store_budget_bytes;
         budget_bytes = 0u;
     }
@@ -484,7 +489,9 @@ struct GpuStoreManager {
                 if (it->second->pinned != want_pinned) continue;
                 if (!HasDetachableSoftCache(it->second.get())) continue;
                 if (idle_only && it->second->fixed_comp->lazy_flat.use_count() > 1) continue;
-                if (oldest == cols.end() || it->second->last_use < oldest->second->last_use) {
+                if (oldest == cols.end() ||
+                    it->second->last_use.load(std::memory_order_relaxed) <
+                        oldest->second->last_use.load(std::memory_order_relaxed)) {
                     oldest = it;
                 }
             }
@@ -509,7 +516,9 @@ struct GpuStoreManager {
                 if (!it->second || it->second.get() == protect) continue;
                 if (it->second->pinned != want_pinned) continue;
                 if (!HasDetachableVNativeWeights(it->second)) continue;
-                if (oldest_wt == cols.end() || it->second->last_use < oldest_wt->second->last_use) {
+                if (oldest_wt == cols.end() ||
+                    it->second->last_use.load(std::memory_order_relaxed) <
+                        oldest_wt->second->last_use.load(std::memory_order_relaxed)) {
                     oldest_wt = it;
                 }
             }
@@ -541,7 +550,7 @@ struct GpuStoreManager {
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
                 tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             while (freed < target_free_bytes) {
                 size_t sub_bytes = 0u;
                 if (!TrimOneSoftCacheLocked(garbage, protect, &sub_bytes,
@@ -559,7 +568,7 @@ struct GpuStoreManager {
 
     // Evicts one unpinned LRU item across cols + sparse_rgs (sheds detachable soft lazy_flat
     // caches first before evicting any resident base column).
-    // Caller MUST hold mu and MUST destroy `garbage` strictly AFTER unlocking mu.
+    // Caller MUST hold unique_lock on mu and MUST destroy `garbage` strictly AFTER unlocking mu.
     bool EvictOneOldestLocked(std::vector<std::shared_ptr<void>> &garbage,
                               const void *protect = nullptr) {
         // Shed any detachable soft sub-artifact (lazy_flat) before touching base columns.
@@ -569,7 +578,9 @@ struct GpuStoreManager {
         auto oldest_col = cols.end();
         for (auto it = cols.begin(); it != cols.end(); ++it) {
             if (it->second.get() == protect || it->second->pinned) continue;
-            if (oldest_col == cols.end() || it->second->last_use < oldest_col->second->last_use) {
+            if (oldest_col == cols.end() ||
+                it->second->last_use.load(std::memory_order_relaxed) <
+                    oldest_col->second->last_use.load(std::memory_order_relaxed)) {
                 oldest_col = it;
             }
         }
@@ -577,7 +588,8 @@ struct GpuStoreManager {
         for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
             if (it->second.get() == protect || it->second->pinned) continue;
             if (oldest_rg == sparse_rgs.end() ||
-                it->second->last_use < oldest_rg->second->last_use) {
+                it->second->last_use.load(std::memory_order_relaxed) <
+                    oldest_rg->second->last_use.load(std::memory_order_relaxed)) {
                 oldest_rg = it;
             }
         }
@@ -586,7 +598,9 @@ struct GpuStoreManager {
         }
         const bool pick_col =
             (oldest_rg == sparse_rgs.end()) ||
-            (oldest_col != cols.end() && oldest_col->second->last_use <= oldest_rg->second->last_use);
+            (oldest_col != cols.end() &&
+             oldest_col->second->last_use.load(std::memory_order_relaxed) <=
+                 oldest_rg->second->last_use.load(std::memory_order_relaxed));
         if (pick_col) {
             auto &entry = oldest_col->second;
             used_bytes = (used_bytes >= entry->vram_bytes) ? (used_bytes - entry->vram_bytes) : 0u;
@@ -623,7 +637,7 @@ struct GpuStoreManager {
             std::shared_ptr<InFlightUpload> wait_flight;
             {
                 tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-                std::lock_guard<std::mutex> lk(mu);
+                std::unique_lock<std::shared_mutex> lk(mu);
                 auto it = in_flight_.find(key);
                 if (it != in_flight_.end()) {
                     wait_flight = it->second;
@@ -653,7 +667,7 @@ struct GpuStoreManager {
         if (!flight) return;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             auto it = in_flight_.find(key);
             if (it != in_flight_.end() && it->second == flight) {
                 in_flight_.erase(it);
@@ -674,7 +688,7 @@ struct GpuStoreManager {
             std::shared_ptr<InFlightUpload> wait_flight;
             {
                 tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-                std::lock_guard<std::mutex> lk(mu);
+                std::unique_lock<std::shared_mutex> lk(mu);
                 auto it = sparse_in_flight_.find(key);
                 if (it != sparse_in_flight_.end()) {
                     wait_flight = it->second;
@@ -704,7 +718,7 @@ struct GpuStoreManager {
         if (!flight) return;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             auto it = sparse_in_flight_.find(key);
             if (it != sparse_in_flight_.end() && it->second == flight) {
                 sparse_in_flight_.erase(it);
@@ -720,10 +734,10 @@ struct GpuStoreManager {
 
     std::shared_ptr<GpuColEntry> Find(const TenzzaColKey &key) {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         auto it = cols.find(key);
         if (it == cols.end()) return nullptr;
-        it->second->last_use = ++tick;
+        it->second->last_use.store(NextTick(), std::memory_order_relaxed);
         return it->second;
     }
 
@@ -733,7 +747,7 @@ struct GpuStoreManager {
         std::vector<std::shared_ptr<void>> garbage;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             auto it = cols.find(key);
             bool preserve_pin = false;
             if (it != cols.end()) {
@@ -748,7 +762,7 @@ struct GpuStoreManager {
             if (preserve_pin && PinnedBytesLocked() + entry->vram_bytes <= PinBudgetLocked()) {
                 entry->pinned = true;
             }
-            entry->last_use = ++tick;
+            entry->last_use.store(NextTick(), std::memory_order_relaxed);
             used_bytes += entry->vram_bytes;
             last_col_layout = static_cast<int32_t>(entry->layout);
             compressed_segs_loaded += compressed_segs_delta;
@@ -760,19 +774,19 @@ struct GpuStoreManager {
 
     std::shared_ptr<GpuSparseRgSlice> FindSparseRg(const SparseRgKey &key) {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         auto it = sparse_rgs.find(key);
         if (it == sparse_rgs.end()) return nullptr;
-        it->second->last_use = ++tick;
+        it->second->last_use.store(NextTick(), std::memory_order_relaxed);
         return it->second;
     }
 
     std::shared_ptr<GpuFixedCol> GetLazyFlat(const std::shared_ptr<GpuColEntry> &entry) {
         if (!entry) return nullptr;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         if (!entry->fixed_comp || !entry->fixed_comp->lazy_flat) return nullptr;
-        entry->last_use = ++tick;
+        entry->last_use.store(NextTick(), std::memory_order_relaxed);
         return entry->fixed_comp->lazy_flat;
     }
 
@@ -785,14 +799,14 @@ struct GpuStoreManager {
         std::shared_ptr<GpuFixedCol> result;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             auto it = cols.find(key);
             if (it == cols.end() || it->second != entry) {
                 return flat_ptr; // Orphan guard: return ephemerally, zero VRAM leak.
             }
             if (entry->fixed_comp->lazy_flat) {
                 result = entry->fixed_comp->lazy_flat;
-                entry->last_use = ++tick;
+                entry->last_use.store(NextTick(), std::memory_order_relaxed);
                 garbage.push_back(std::move(flat_ptr));
             } else {
                 const size_t limit = Budget();
@@ -826,7 +840,7 @@ struct GpuStoreManager {
                 }
                 used_bytes += flat_bytes;
                 entry->vram_bytes += flat_bytes;
-                entry->last_use = ++tick;
+                entry->last_use.store(NextTick(), std::memory_order_relaxed);
                 entry->fixed_comp->lazy_flat = std::move(flat_ptr);
                 result = entry->fixed_comp->lazy_flat;
             }
@@ -844,7 +858,7 @@ struct GpuStoreManager {
         bool replaced = false;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             auto it = cols.find(key);
             if (it != cols.end() && it->second == expected) {
                 const size_t old_bytes = expected->vram_bytes;
@@ -865,7 +879,7 @@ struct GpuStoreManager {
                 }
                 if (fits_budget && (!expected->pinned || preserve_pin)) {
                     replacement->pinned = preserve_pin;
-                    replacement->last_use = ++tick;
+                    replacement->last_use.store(NextTick(), std::memory_order_relaxed);
                     used_bytes = base_used + new_bytes;
                     last_col_layout = static_cast<int32_t>(replacement->layout);
                     garbage.push_back(std::move(it->second));
@@ -881,7 +895,7 @@ struct GpuStoreManager {
     void GetStorageStats(TenzzaStorageStats *out) {
         if (!out) return;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         out->eviction_count = eviction_count;
         out->resident_bytes = static_cast<uint64_t>(used_bytes);
         out->last_col_layout = last_col_layout;
@@ -894,7 +908,7 @@ struct GpuStoreManager {
         uint64_t freed = 0ULL;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             for (auto &kv : in_flight_) {
                 if (kv.first.table_hash == table_hash) kv.second->invalidated = true;
             }
@@ -933,7 +947,7 @@ struct GpuStoreManager {
         uint64_t freed = 0ULL;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             while (freed < target_free_bytes && (!cols.empty() || !sparse_rgs.empty())) {
                 // Shed detachable soft lazy_flat caches first (base column remains 100% resident
                 // in VRAM; increments soft_cache_trim_count, NOT eviction_count).
@@ -955,8 +969,9 @@ struct GpuStoreManager {
                     for (auto it = cols.begin(); it != cols.end(); ++it) {
                         if (!it->second || it->second->pinned) continue;
                         if (idle_only && it->second.use_count() > 1) continue;
-                        if (it->second->last_use < best_tick) {
-                            best_tick = it->second->last_use;
+                        const uint64_t lu = it->second->last_use.load(std::memory_order_relaxed);
+                        if (lu < best_tick) {
+                            best_tick = lu;
                             best_col = it;
                             found_col = true;
                         }
@@ -964,8 +979,9 @@ struct GpuStoreManager {
                     for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
                         if (!it->second || it->second->pinned) continue;
                         if (idle_only && it->second.use_count() > 1) continue;
-                        if (it->second->last_use < best_tick) {
-                            best_tick = it->second->last_use;
+                        const uint64_t lu = it->second->last_use.load(std::memory_order_relaxed);
+                        if (lu < best_tick) {
+                            best_tick = lu;
                             best_rg = it;
                             found_rg = true;
                             found_col = false;
@@ -1024,7 +1040,7 @@ struct GpuStoreManager {
 
     uint64_t PinnedBytes() {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         return PinnedBytesLocked();
     }
 
@@ -1038,7 +1054,7 @@ struct GpuStoreManager {
             return false;
         };
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::unique_lock<std::shared_mutex> lk(mu);
         const uint64_t cur_pinned = PinnedBytesLocked();
         if (pin_flag) {
             const uint64_t cap = static_cast<uint64_t>(PinBudgetLocked());
@@ -1063,14 +1079,14 @@ struct GpuStoreManager {
                 if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) &&
                     kv.second) {
                     kv.second->pinned = true;
-                    kv.second->last_use = ++tick;
+                    kv.second->last_use.store(NextTick(), std::memory_order_relaxed);
                 }
             }
             for (auto &kv : sparse_rgs) {
                 if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) &&
                     kv.second) {
                     kv.second->pinned = true;
-                    kv.second->last_use = ++tick;
+                    kv.second->last_use.store(NextTick(), std::memory_order_relaxed);
                 }
             }
             if (pinned_bytes_out) *pinned_bytes_out = PinnedBytesLocked();
@@ -1094,7 +1110,7 @@ struct GpuStoreManager {
         std::vector<std::shared_ptr<void>> garbage;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::shared_mutex> lk(mu);
             for (auto &kv : in_flight_) kv.second->invalidated = true;
             garbage.reserve(cols.size() + sparse_rgs.size());
             for (auto &kv : cols) garbage.push_back(std::move(kv.second));
@@ -1197,7 +1213,7 @@ inline bool StoreAllocWithEvict(T **dst, size_t bytes, const void *protect = nul
         std::vector<std::shared_ptr<void>> garbage;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
+            std::unique_lock<std::shared_mutex> lk(Store().mu);
             if (!Store().EvictOneOldestLocked(garbage, protect)) break;
         }
         garbage.clear();

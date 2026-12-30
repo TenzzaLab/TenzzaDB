@@ -311,6 +311,19 @@ void EnsureFlatOnGpu(DeviceColumn &col, int32_t device_id);
 void EnsureTableFlatOnGpu(DeviceTable &tbl, int32_t device_id);
 
 // GPU Gather, Zero-Copy Share, Clone, Slice, and Bool-to-Bitmask conversion.
+struct GatherBridgeTelemetry {
+    uint64_t null_free_fixed_gathers;
+    uint64_t nullable_fixed_gathers;
+    uint64_t table_batched_gathers;
+    uint64_t table_batched_columns;
+    uint64_t table_batch_syncs;
+    uint64_t varchar_flat_single_pass_gathers;
+    uint64_t varchar_store_ref_gathers;
+};
+
+GatherBridgeTelemetry GetGatherBridgeTelemetry();
+void ResetGatherBridgeTelemetry();
+
 DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
                                 uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
 

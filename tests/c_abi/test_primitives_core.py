@@ -44,6 +44,27 @@ TENZZA_DTYPE_I128 = 12
 # Storage kinds
 TENZZA_STORAGE_FLAT = 0
 TENZZA_STORAGE_FIXED_COMP_REF = 1
+TENZZA_STORAGE_VARCHAR_NATIVE_REF = 2
+TENZZA_STORAGE_VARCHAR_DICT_REF = 3
+
+# Internal telemetry / batch tags carried in TenzzaColumnView::_reserved_m2
+_GATHER_STATS_QUERY_PREFIX = 0x545A475300000000
+_GATHER_BATCH_START_TAG = 0x545A474200000000
+_GATHER_BATCH_ACTIVE_PREFIX = 0x545A474100000000
+_GATHER_BATCH_FLUSH_PREFIX = 0x545A474600000000
+_GATHER_TAG_MASK = 0xFFFFFFFF00000000
+
+_STAT_NULL_FREE_FIXED_LAUNCHES = 1
+_STAT_NULL_FREE_COMP_LAUNCHES = 2
+_STAT_NULL_FREE_STORE_FIXED_LAUNCHES = 3
+_STAT_NULLABLE_FIXED_LAUNCHES = 4
+_STAT_VARCHAR_STORE_META_PASSES = 5
+_STAT_VARCHAR_STORE_MODE_B_FAST_COPIES = 6
+_STAT_VARCHAR_FLAT_META_PASSES = 7
+_STAT_VARCHAR_FLAT_MODE_B_FAST_COPIES = 8
+_STAT_BATCH_ENQUEUES = 9
+_STAT_BATCH_FLUSHES = 10
+_STAT_RESET_ALL = 0xFFFF
 
 # Order flags
 TENZZA_ORDER_ASC = 0
@@ -1178,3 +1199,460 @@ def test_invalid_args_fail_closed(prim_lib, gpu):
         assert sort_fn(ctypes.byref(v_i32), None, 0x4, ctypes.byref(v_i32), None, 0) == TENZZA_PRIM_ERR_INVALID_ARG
         assert sort_fn(ctypes.byref(v_nonflat), None, 0, ctypes.byref(v_i32), None, 0) == TENZZA_PRIM_ERR_INVALID_ARG
         assert sort_fn(ctypes.byref(v_i32), None, 0, ctypes.byref(v_i32), None, -1) == TENZZA_PRIM_ERR_INVALID_ARG
+
+
+def _query_gather_stat(prim_lib, metric_id: int) -> int:
+    src = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0)
+    dst = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0)
+    dst._reserved_m2 = _GATHER_STATS_QUERY_PREFIX | (metric_id & 0xFFFFFFFF)
+    rc = prim_lib.tenzza_prim_gather(ctypes.byref(src), None, 0, 0, ctypes.byref(dst), 0)
+    assert rc == TENZZA_PRIM_OK
+    return int(dst._reserved_m2)
+
+
+class _TenzzaColKey(ctypes.Structure):
+    _fields_ = [
+        ("table_hash", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint64),
+        ("col_idx", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+class _TenzzaVarcharNativeSegInput(ctypes.Structure):
+    _fields_ = [
+        ("row_start", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint32),
+        ("encoding", ctypes.c_int32),
+        ("bit_width", ctypes.c_uint8),
+        ("has_symtable", ctypes.c_uint8),
+        ("seg_has_null", ctypes.c_uint8),
+        ("valid_kind", ctypes.c_uint8),
+        ("num_entries", ctypes.c_uint32),
+        ("empty_code", ctypes.c_uint32),
+        ("packed_bytes", ctypes.c_uint32),
+        ("packed_ptr", ctypes.c_void_p),
+        ("idx_count", ctypes.c_uint32),
+        ("bytes_len", ctypes.c_uint32),
+        ("idx_ptr", ctypes.c_void_p),
+        ("bytes_ptr", ctypes.c_void_p),
+        ("fsst_sym_table", ctypes.c_void_p),
+        ("fsst_sym_len", ctypes.c_void_p),
+        ("fsst_sym_utf8_len", ctypes.c_void_p),
+        ("fsst_sym_has_nl", ctypes.c_void_p),
+        ("valid_bytes", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("valid_bits_ptr", ctypes.c_void_p),
+    ]
+
+
+@pytest.mark.parametrize("use_src_lengths", [False, True])
+@pytest.mark.parametrize("with_dst_lens", [True, False])
+def test_gather_varchar_flat_mode_a_b_single_pass(prim_lib, gpu, use_src_lengths, with_dst_lens):
+    vocab = [
+        "",
+        "s",
+        "short-15-bytes!",
+        None,
+        "longer-than-16-bytes-warp-cooperative-copy-path",
+        "utf8-\u00e9\u2603-\u4e2d\u6587-" + ("z" * 48),
+        "",
+        None,
+        "x" * 193,
+    ]
+    chars, offsets, lengths, src_valid = _build_varchar_buffers(vocab)
+    d_chars = gpu.upload(chars)
+    d_off = gpu.upload(offsets)
+    d_len = gpu.upload(lengths) if use_src_lengths else 0
+    d_src_vb = gpu.upload(_pack_valid_bits(src_valid))
+
+    src_v = _make_col_view(
+        dtype=TENZZA_DTYPE_VARCHAR,
+        row_count=len(vocab),
+        data=d_chars,
+        offsets=d_off,
+        lengths=d_len or None,
+        valid_bits=d_src_vb,
+        byte_count=int(chars.nbytes),
+        has_nulls=1,
+    )
+
+    rng = np.random.default_rng(314 + int(use_src_lengths) * 10 + int(with_dst_lens))
+    out_n = 4099
+    idx_arr = rng.integers(-2, len(vocab) + 1, size=out_n, dtype=np.int32)
+    idx_arr[0] = 0
+    idx_arr[1] = 3
+    idx_arr[2] = -1
+    idx_arr[3] = 4
+    idx_arr[4] = 5
+
+    exp_strs: list[str | None] = []
+    for idx in idx_arr:
+        if idx < 0 or idx >= len(vocab) or vocab[int(idx)] is None:
+            exp_strs.append(None)
+        else:
+            exp_strs.append(vocab[int(idx)])
+    exp_chars, exp_off, exp_len, exp_vb = _build_varchar_buffers(exp_strs)
+    total_exp_bytes = int(exp_chars.nbytes)
+
+    d_idx = gpu.upload(idx_arr)
+    d_dst_off = gpu.alloc((out_n + 1) * 4, fill_byte=0xEE)
+    d_dst_len = gpu.alloc(out_n * 4, fill_byte=0xEE) if with_dst_lens else 0
+    out_words = (out_n + 63) // 64
+    d_dst_vb = gpu.alloc(out_words * 8, fill_byte=0xEE)
+
+    meta_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_META_PASSES)
+    fast_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_MODE_B_FAST_COPIES)
+
+    # Mode A: probe exact byte_count & populate offsets/lengths/valid_bits
+    dst_v = _make_col_view(
+        dtype=TENZZA_DTYPE_VARCHAR,
+        row_count=0,
+        data=None,
+        offsets=d_dst_off,
+        lengths=d_dst_len or None,
+        valid_bits=d_dst_vb,
+        byte_count=0,
+    )
+    rc_a = prim_lib.tenzza_prim_gather(
+        ctypes.byref(src_v), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+    )
+    assert rc_a == TENZZA_PRIM_OK
+    assert dst_v.row_count == out_n
+    assert dst_v.byte_count == total_exp_bytes
+    assert dst_v.has_nulls == 1
+
+    # Undersized Mode B fails closed with exact required byte_count and keeps probe token alive.
+    d_small = gpu.alloc(max(1, total_exp_bytes - 1))
+    dst_v.d_data = d_small
+    dst_v.byte_count = total_exp_bytes - 1
+    rc_small = prim_lib.tenzza_prim_gather(
+        ctypes.byref(src_v), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+    )
+    assert rc_small == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS
+    assert dst_v.byte_count == total_exp_bytes
+
+    # Full Mode B consumes probe token and executes 0 duplicate meta/prefix-sum passes.
+    d_dst_chars = gpu.alloc(max(1, total_exp_bytes), fill_byte=0xAA)
+    dst_v.d_data = d_dst_chars
+    dst_v.byte_count = total_exp_bytes
+    rc_b = prim_lib.tenzza_prim_gather(
+        ctypes.byref(src_v), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+    )
+    assert rc_b == TENZZA_PRIM_OK
+    assert dst_v.row_count == out_n
+    assert dst_v.byte_count == total_exp_bytes
+    assert dst_v.has_nulls == 1
+
+    meta_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_META_PASSES)
+    fast_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_MODE_B_FAST_COPIES)
+    assert meta_after - meta_before == 1
+    assert fast_after - fast_before == 1
+
+    got_off = gpu.download(d_dst_off, out_n + 1, np.uint32)
+    got_chars = gpu.download(d_dst_chars, total_exp_bytes, np.uint8).tobytes()
+    got_words = gpu.download(d_dst_vb, out_words, np.uint64)
+    got_vb = _unpack_valid_bits(got_words, out_n)
+    np.testing.assert_array_equal(got_off, exp_off)
+    if with_dst_lens:
+        np.testing.assert_array_equal(gpu.download(d_dst_len, out_n, np.uint32), exp_len)
+    np.testing.assert_array_equal(got_vb, exp_vb)
+    assert (int(got_words[-1]) >> (out_n & 63)) == 0
+    assert got_chars == exp_chars.tobytes()
+
+
+@pytest.mark.parametrize("with_dst_lens", [True, False])
+def test_gather_varchar_store_ref_mode_b_single_pass(prim_lib, gpu, with_dst_lens):
+    prim_lib.tenzza_storage_column_store_api.argtypes = []
+    prim_lib.tenzza_storage_column_store_api.restype = ctypes.c_void_p
+    api_ptr = prim_lib.tenzza_storage_column_store_api()
+    assert api_ptr
+
+    # TenzzaColumnStoreAPI slots: 14 = upload_varchar_native_comp, 18 = invalidate_table
+    vtable = ctypes.cast(api_ptr, ctypes.POINTER(ctypes.c_void_p))
+    upload_vnative = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        _TenzzaColKey,
+        ctypes.POINTER(_TenzzaVarcharNativeSegInput),
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+    )(vtable[14])
+    invalidate_table = ctypes.CFUNCTYPE(
+        ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)
+    )(vtable[18])
+
+    # Multi-RG (3 segments): RG0 non-null, RG1 nullable w/ empty & UTF-8 & long strings, RG2 mixed.
+    seg_rows_list: list[list[str | None]] = [
+        ["" if i % 7 == 0 else f"rg0_row_{i:04d}_" + ("a" * (i % 29)) for i in range(128)],
+        [
+            None if i % 5 == 0 else ("" if i % 9 == 0 else f"rg1_\u4e2d\u6587_{i}_" + ("b" * (i % 41)))
+            for i in range(128)
+        ],
+        [
+            None if i % 11 == 0 else ("tiny" if i % 3 == 0 else "warp-coop-segment-two-" + ("c" * (24 + (i % 64))))
+            for i in range(128)
+        ],
+    ]
+    all_rows = [s for seg in seg_rows_list for s in seg]
+    total_rows = len(all_rows)
+    table_hash = 0x5040_5445_5354_0001 + int(with_dst_lens)
+
+    seg_inputs = (_TenzzaVarcharNativeSegInput * len(seg_rows_list))()
+    keepalive = []
+    row_start = 0
+    for s_idx, seg_strings in enumerate(seg_rows_list):
+        c_bytes, c_offs, _, c_valid = _build_varchar_buffers(seg_strings)
+        has_null = not bool(np.all(c_valid))
+        v_words = _pack_valid_bits(c_valid) if has_null else np.zeros(0, dtype=np.uint64)
+        keepalive.extend([c_bytes, c_offs, v_words])
+        seg_inputs[s_idx] = _TenzzaVarcharNativeSegInput(
+            row_start=row_start,
+            row_count=len(seg_strings),
+            encoding=3,  # TENZZA_VNATIVE_SEG_FALLBACK_FLAT
+            bit_width=0,
+            has_symtable=0,
+            seg_has_null=1 if has_null else 0,
+            valid_kind=2 if has_null else 0,  # BITMASK : ALL_VALID
+            num_entries=0,
+            empty_code=0xFFFFFFFF,
+            packed_bytes=0,
+            packed_ptr=None,
+            idx_count=len(seg_strings) + 1,
+            bytes_len=int(c_bytes.nbytes),
+            idx_ptr=c_offs.ctypes.data,
+            bytes_ptr=c_bytes.ctypes.data if c_bytes.nbytes > 0 else None,
+            valid_bytes=int(v_words.nbytes),
+            valid_bits_ptr=v_words.ctypes.data if has_null else None,
+        )
+        row_start += len(seg_strings)
+
+    ck = _TenzzaColKey(table_hash=table_hash, row_count=total_rows, col_idx=0, _pad=0)
+    assert upload_vnative(ck, seg_inputs, len(seg_rows_list), total_rows, 1) == 0
+
+    try:
+        src_ref = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=total_rows,
+            storage_kind=TENZZA_STORAGE_VARCHAR_NATIVE_REF,
+            has_nulls=1,
+        )
+        src_ref.store_table_hash = table_hash
+        src_ref.store_table_rows = total_rows
+        src_ref.store_col_idx = 0
+
+        # 1) Indexed gather with negative sentinels, NULLs, empty strings, across all 3 RGs.
+        rng = np.random.default_rng(9001 + int(with_dst_lens))
+        out_n = 1029
+        idx_arr = rng.integers(-4, total_rows + 2, size=out_n, dtype=np.int32)
+        idx_arr[0] = 0       # RG0 empty string
+        idx_arr[1] = 128     # RG1 NULL
+        idx_arr[2] = -1      # negative sentinel
+        idx_arr[3] = 260     # RG2 long string
+        d_idx = gpu.upload(idx_arr)
+
+        exp_strs = [
+            None if (int(i) < 0 or int(i) >= total_rows) else all_rows[int(i)] for i in idx_arr
+        ]
+        exp_chars, exp_off, exp_len, exp_vb = _build_varchar_buffers(exp_strs)
+        total_exp_bytes = int(exp_chars.nbytes)
+
+        d_dst_off = gpu.alloc((out_n + 1) * 4, fill_byte=0xDD)
+        d_dst_len = gpu.alloc(out_n * 4, fill_byte=0xDD) if with_dst_lens else 0
+        out_words = (out_n + 63) // 64
+        d_dst_vb = gpu.alloc(out_words * 8, fill_byte=0xDD)
+
+        meta_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_META_PASSES)
+        fast_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES)
+
+        dst_v = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=0,
+            data=None,
+            offsets=d_dst_off,
+            lengths=d_dst_len or None,
+            valid_bits=d_dst_vb,
+            byte_count=0,
+        )
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_v.byte_count == total_exp_bytes
+        assert dst_v.has_nulls == 1
+
+        # Undersized Mode B reports exact byte_count without dropping the probe token.
+        d_small = gpu.alloc(max(1, total_exp_bytes - 1))
+        dst_v.d_data = d_small
+        dst_v.byte_count = total_exp_bytes - 1
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+            )
+            == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS
+        )
+        assert dst_v.byte_count == total_exp_bytes
+
+        # Full Mode B reuses Mode A's precomputed offsets/lengths (0 duplicate meta passes).
+        d_dst_chars = gpu.alloc(max(1, total_exp_bytes), fill_byte=0xAA)
+        dst_v.d_data = d_dst_chars
+        dst_v.byte_count = total_exp_bytes
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_v.row_count == out_n
+        assert dst_v.byte_count == total_exp_bytes
+        assert dst_v.has_nulls == 1
+
+        meta_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_META_PASSES)
+        fast_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES)
+        assert meta_after - meta_before == 1
+        assert fast_after - fast_before == 1
+
+        got_off = gpu.download(d_dst_off, out_n + 1, np.uint32)
+        got_chars = gpu.download(d_dst_chars, total_exp_bytes, np.uint8).tobytes()
+        got_words = gpu.download(d_dst_vb, out_words, np.uint64)
+        got_vb = _unpack_valid_bits(got_words, out_n)
+        np.testing.assert_array_equal(got_off, exp_off)
+        if with_dst_lens:
+            np.testing.assert_array_equal(gpu.download(d_dst_len, out_n, np.uint32), exp_len)
+        np.testing.assert_array_equal(got_vb, exp_vb)
+        assert (int(got_words[-1]) >> (out_n & 63)) == 0
+        assert got_chars == exp_chars.tobytes()
+
+        # 2) Direct single-call Mode B (_reserved_m2 == 0) remains 100% backward-compatible.
+        d_seq_off = gpu.alloc((total_rows + 1) * 4, fill_byte=0xFF)
+        d_seq_vb = gpu.alloc(((total_rows + 63) // 64) * 8, fill_byte=0xFF)
+        exp_all_chars, exp_all_off, _, exp_all_vb = _build_varchar_buffers(all_rows)
+        d_seq_chars = gpu.alloc(max(1, int(exp_all_chars.nbytes)), fill_byte=0x77)
+        dst_direct = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=0,
+            data=d_seq_chars,
+            offsets=d_seq_off,
+            lengths=None,
+            valid_bits=d_seq_vb,
+            byte_count=int(exp_all_chars.nbytes),
+        )
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), None, total_rows, 0, ctypes.byref(dst_direct), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_direct.byte_count == int(exp_all_chars.nbytes)
+        np.testing.assert_array_equal(
+            gpu.download(d_seq_off, total_rows + 1, np.uint32), exp_all_off
+        )
+        np.testing.assert_array_equal(
+            _unpack_valid_bits(gpu.download(d_seq_vb, (total_rows + 63) // 64, np.uint64), total_rows),
+            exp_all_vb,
+        )
+        assert gpu.download(d_seq_chars, int(exp_all_chars.nbytes), np.uint8).tobytes() == exp_all_chars.tobytes()
+    finally:
+        freed = ctypes.c_uint64(0)
+        invalidate_table(table_hash, ctypes.byref(freed))
+
+
+def test_gather_fixed_null_free_and_batched_single_fence(prim_lib, gpu):
+    rng = np.random.default_rng(2026)
+    src_n = 2048
+    out_n = 4099
+    idx_valid = rng.integers(0, src_n, size=out_n, dtype=np.int32)
+    d_idx = gpu.upload(idx_valid)
+
+    # 1) Null-free fixed gather (d_dst_valid == None, d_src_valid == None, allow_null_sentinel == 0)
+    nf_before = _query_gather_stat(prim_lib, _STAT_NULL_FREE_FIXED_LAUNCHES)
+    enq_before = _query_gather_stat(prim_lib, _STAT_BATCH_ENQUEUES)
+    fl_before = _query_gather_stat(prim_lib, _STAT_BATCH_FLUSHES)
+
+    src_arrays = [rng.integers(-1_000_000, 1_000_000, size=src_n, dtype=np.int64) for _ in range(16)]
+    d_srcs = [gpu.upload(a) for a in src_arrays]
+    d_dsts = [gpu.alloc(out_n * 8, fill_byte=0xCC) for _ in range(16)]
+
+    active_token = 0
+    for c in range(16):
+        sv = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=src_n, data=d_srcs[c])
+        dv = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0, data=d_dsts[c], valid_bits=None)
+        dv._reserved_m2 = _GATHER_BATCH_START_TAG if active_token == 0 else active_token
+        rc = prim_lib.tenzza_prim_gather(
+            ctypes.byref(sv), ctypes.c_void_p(d_idx), out_n, 0, ctypes.byref(dv), 0
+        )
+        assert rc == TENZZA_PRIM_OK
+        assert (dv._reserved_m2 & _GATHER_TAG_MASK) == _GATHER_BATCH_ACTIVE_PREFIX
+        active_token = int(dv._reserved_m2)
+
+    dummy_src = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0)
+    flush_dst = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0)
+    flush_dst._reserved_m2 = _GATHER_BATCH_FLUSH_PREFIX | (active_token & 0xFFFFFFFF)
+    assert (
+        prim_lib.tenzza_prim_gather(
+            ctypes.byref(dummy_src), None, 0, 0, ctypes.byref(flush_dst), 0
+        )
+        == TENZZA_PRIM_OK
+    )
+    assert int(flush_dst._reserved_m2) == 0  # 0 columns had NULLs
+
+    assert _query_gather_stat(prim_lib, _STAT_NULL_FREE_FIXED_LAUNCHES) - nf_before == 16
+    assert _query_gather_stat(prim_lib, _STAT_BATCH_ENQUEUES) - enq_before == 16
+    assert _query_gather_stat(prim_lib, _STAT_BATCH_FLUSHES) - fl_before == 1
+
+    for c in range(16):
+        np.testing.assert_array_equal(gpu.download(d_dsts[c], out_n, np.int64), src_arrays[c][idx_valid])
+
+    # 2) Mixed batch with nullable + sentinel columns checks exact per-column has_nulls bitmask & zero tail bits
+    idx_sent = idx_valid.copy()
+    idx_sent[0] = -1
+    idx_sent[-1] = -1
+    d_idx_sent = gpu.upload(idx_sent)
+    out_words = (out_n + 63) // 64
+    d_vb0 = gpu.alloc(out_words * 8, fill_byte=0xFF)
+    d_vb1 = gpu.alloc(out_words * 8, fill_byte=0xFF)
+    d_out0 = gpu.alloc(out_n * 8, fill_byte=0x55)
+    d_out1 = gpu.alloc(out_n * 8, fill_byte=0x55)
+
+    # Col 0: non-null indices (valid_bits allocated, has_nulls == 0); Col 1: sentinel indices (has_nulls == 1)
+    sv0 = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=src_n, data=d_srcs[0])
+    dv0 = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0, data=d_out0, valid_bits=d_vb0)
+    dv0._reserved_m2 = _GATHER_BATCH_START_TAG
+    assert (
+        prim_lib.tenzza_prim_gather(
+            ctypes.byref(sv0), ctypes.c_void_p(d_idx), out_n, 0, ctypes.byref(dv0), 0
+        )
+        == TENZZA_PRIM_OK
+    )
+    tok = int(dv0._reserved_m2)
+
+    sv1 = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=src_n, data=d_srcs[1])
+    dv1 = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0, data=d_out1, valid_bits=d_vb1)
+    dv1._reserved_m2 = tok
+    assert (
+        prim_lib.tenzza_prim_gather(
+            ctypes.byref(sv1), ctypes.c_void_p(d_idx_sent), out_n, 1, ctypes.byref(dv1), 0
+        )
+        == TENZZA_PRIM_OK
+    )
+
+    flush2 = _make_col_view(dtype=TENZZA_DTYPE_I64, row_count=0)
+    flush2._reserved_m2 = _GATHER_BATCH_FLUSH_PREFIX | (tok & 0xFFFFFFFF)
+    assert (
+        prim_lib.tenzza_prim_gather(
+            ctypes.byref(dummy_src), None, 0, 0, ctypes.byref(flush2), 0
+        )
+        == TENZZA_PRIM_OK
+    )
+    assert int(flush2._reserved_m2) == 0b10  # bit 0 == 0, bit 1 == 1
+
+    w0 = gpu.download(d_vb0, out_words, np.uint64)
+    w1 = gpu.download(d_vb1, out_words, np.uint64)
+    assert (int(w0[-1]) >> (out_n & 63)) == 0
+    assert (int(w1[-1]) >> (out_n & 63)) == 0
+    assert bool(np.all(_unpack_valid_bits(w0, out_n)))
+    got_v1 = _unpack_valid_bits(w1, out_n)
+    assert not bool(got_v1[0]) and not bool(got_v1[-1])
+    assert bool(np.all(got_v1[1:-1]))

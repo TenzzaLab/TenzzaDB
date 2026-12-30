@@ -59,7 +59,7 @@ inline int32_t AcquireWide(const TenzzaColKey &key, uint64_t open_id, TenzzaFill
     WideOwner stale;
     {
         tenzza::runtime::lock_order::ScopedLockLevel order(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(store.mu);
+        std::unique_lock<std::shared_mutex> lk(store.mu);
         const auto it = store.cols.find(key);
         if (it != store.cols.end()) {
             // The storage pointer can be reused after the database was closed.
@@ -101,12 +101,12 @@ inline int32_t AcquireWide(const TenzzaColKey &key, uint64_t open_id, TenzzaFill
 
     {
         tenzza::runtime::lock_order::ScopedLockLevel order(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(store.mu);
+        std::unique_lock<std::shared_mutex> lk(store.mu);
         // Admission is atomic with concurrent column uploads. On a race the
         // completed buffer remains private to this query via its lease.
         if (!flight.flight->invalidated && FitsWideLocked(store, bytes) &&
             store.cols.emplace(key, entry).second) {
-            entry->last_use = ++store.tick;
+            entry->last_use.store(store.NextTick(), std::memory_order_relaxed);
             store.used_bytes += bytes;
             store.last_col_layout = TENZZA_COL_FIXED_128;
             flight.MarkSuccess();
@@ -125,7 +125,7 @@ extern "C" TENZZA_INTERNAL_EXPORT void tenzza_base128_retire(uint64_t open_id) {
     try {
         auto &store = Store();
         tenzza::runtime::lock_order::ScopedLockLevel order(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(store.mu);
+        std::unique_lock<std::shared_mutex> lk(store.mu);
         for (auto &flight : store.in_flight_) {
             if (flight.second->wide_open == open_id) flight.second->invalidated = true;
         }

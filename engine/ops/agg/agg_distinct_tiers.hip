@@ -300,7 +300,7 @@ bool TryLookupResidentIntDomainOrd(const GaggAggDesc &agg, uint64_t &min_ord_out
     auto &store = tenzza::storage::internal::Store();
     tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
         tenzza::runtime::lock_order::kStoreMu);
-    std::lock_guard<std::mutex> lk(store.mu);
+    std::shared_lock<std::shared_mutex> lk(store.mu);
     for (const auto &kv : store.cols) {
         const auto &entry = kv.second;
         if (!entry) continue;

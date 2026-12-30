@@ -65,5 +65,24 @@ inline void ClearFixedNulls(uint8_t *dst, uint64_t invalid) {
     }
 }
 
+// Internal zero-ABI-overhead protocol constants carried in TenzzaColumnView::_reserved_m2
+// for table-batched fixed gather (<= 1 post-table stream fence per <= 64 fixed columns).
+namespace gather_bridge_protocol {
+static const uint64_t kTagMask = 0xFFFFFFFF00000000ULL;
+static const uint64_t kBatchStartTag = 0x545A474200000000ULL;
+static const uint64_t kBatchActivePrefix = 0x545A474100000000ULL;
+static const uint64_t kBatchFlushPrefix = 0x545A474600000000ULL;
+static const uint64_t kQueryStoreHasNullsTag = 0x545A474E00000000ULL;
+static const uint32_t kMaxBatchColumns = 64u;
+
+inline bool IsBatchActiveToken(uint64_t token) {
+    return (token & kTagMask) == kBatchActivePrefix;
+}
+
+inline uint64_t MakeBatchFlushToken(uint64_t active_token) {
+    return kBatchFlushPrefix | (active_token & 0xFFFFFFFFULL);
+}
+} // namespace gather_bridge_protocol
+
 } // namespace tenzza
 } // namespace duckdb

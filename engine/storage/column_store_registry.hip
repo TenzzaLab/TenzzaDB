@@ -134,7 +134,7 @@ void TrimIdlePoolsIfStoreWouldEvict(size_t incoming_bytes) {
     bool would_evict = false;
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
         would_evict = (incoming_bytes > limit || Store().used_bytes > limit - incoming_bytes);
     }
@@ -149,7 +149,7 @@ void EvictStoreForBudgetOutsideLock(size_t incoming_bytes) {
     std::vector<std::shared_ptr<void>> garbage;
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         Store().EvictForLocked(incoming_bytes, garbage, limit);
     }
     garbage.clear();
@@ -198,13 +198,13 @@ static size_t ComputeCoordinatedStoreBudget() {
 static void EnsureCoordinatedStoreBudget() {
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::shared_lock<std::shared_mutex> lk(Store().mu);
         if (Store().budget_bytes > 0u) return;
     }
     const size_t computed = ComputeCoordinatedStoreBudget();
     if (computed > 0u) {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         if (Store().budget_bytes == 0u) {
             Store().budget_bytes = computed;
         }
@@ -248,7 +248,7 @@ size_t GpuStoreManager::BaseAdmissionLimit(size_t incoming_bytes) {
     uint64_t resident = 0;
     {
         tenzza::runtime::lock_order::ScopedLockLevel guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
+        std::shared_lock<std::shared_mutex> lk(mu);
         if (arbitrator_budget_override || (incoming_bytes <= budget_bytes &&
                                           used_bytes <= budget_bytes - incoming_bytes)) return 0u;
         resident = used_bytes;
@@ -349,7 +349,7 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
     std::vector<std::shared_ptr<void>> garbage;
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         uint64_t freed = 0ULL;
         while (freed < deficit) {
             const size_t before = Store().used_bytes;
@@ -381,7 +381,7 @@ void MaybeDrainIdleFastPoolAfterColdUpload() {
     size_t budget_now = 0u;
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         used_now = Store().used_bytes;
         budget_now = Store().Budget();
     }
@@ -429,7 +429,7 @@ static void StoreBudgetEvictForArena(size_t target_free_bytes) {
         std::vector<std::shared_ptr<void>> garbage;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
+            std::unique_lock<std::shared_mutex> lk(Store().mu);
             (void)Store().EvictOneOldestLocked(garbage);
         }
         garbage.clear();
@@ -831,7 +831,7 @@ static void StoreClearAll() {
 }
 static uint64_t StoreResidentBytes() {
     tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-    std::lock_guard<std::mutex> lk(Store().mu);
+    std::shared_lock<std::shared_mutex> lk(Store().mu);
     return static_cast<uint64_t>(Store().used_bytes);
 }
 

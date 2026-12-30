@@ -21,6 +21,347 @@
 namespace tenzza::runtime::prim_core {
 namespace {
 
+// Internal zero-ABI-overhead tags carried in TenzzaColumnView::_reserved_m2.
+// Normal callers leave _reserved_m2 == 0 and experience 100% unchanged C ABI behavior.
+constexpr uint64_t kGatherTagMask = 0xFFFFFFFF00000000ULL;
+constexpr uint64_t kGatherVarcharProbePrefix = 0x545A565000000000ULL; // "TZVP"
+constexpr uint64_t kGatherBatchStartTag = 0x545A474200000000ULL;      // "TZGB"
+constexpr uint64_t kGatherBatchActivePrefix = 0x545A474100000000ULL;  // "TZGA"
+constexpr uint64_t kGatherBatchFlushPrefix = 0x545A474600000000ULL;   // "TZGF"
+constexpr uint64_t kGatherStatsQueryPrefix = 0x545A475300000000ULL;   // "TZGS"
+constexpr uint64_t kGatherQueryStoreHasNullsTag = 0x545A474E00000000ULL; // "TZGN"
+
+enum GatherStatMetric : uint32_t {
+    kStatNullFreeFixedLaunches = 1u,
+    kStatNullFreeCompLaunches = 2u,
+    kStatNullFreeStoreFixedLaunches = 3u,
+    kStatNullableFixedLaunches = 4u,
+    kStatVarcharStoreMetaPasses = 5u,
+    kStatVarcharStoreModeBFastCopies = 6u,
+    kStatVarcharFlatMetaPasses = 7u,
+    kStatVarcharFlatModeBFastCopies = 8u,
+    kStatBatchEnqueues = 9u,
+    kStatBatchFlushes = 10u,
+    kStatResetAll = 0xFFFFu,
+};
+
+struct GatherTelemetryCounters {
+    std::atomic<uint64_t> null_free_fixed_launches{0ULL};
+    std::atomic<uint64_t> null_free_comp_launches{0ULL};
+    std::atomic<uint64_t> null_free_store_fixed_launches{0ULL};
+    std::atomic<uint64_t> nullable_fixed_launches{0ULL};
+    std::atomic<uint64_t> varchar_store_meta_passes{0ULL};
+    std::atomic<uint64_t> varchar_store_mode_b_fast_copies{0ULL};
+    std::atomic<uint64_t> varchar_flat_meta_passes{0ULL};
+    std::atomic<uint64_t> varchar_flat_mode_b_fast_copies{0ULL};
+    std::atomic<uint64_t> batch_enqueues{0ULL};
+    std::atomic<uint64_t> batch_flushes{0ULL};
+};
+
+GatherTelemetryCounters &GatherStats() noexcept {
+    static auto *inst = new GatherTelemetryCounters();
+    return *inst;
+}
+
+uint64_t HandleGatherStatsQuery(uint32_t metric) noexcept {
+    auto &st = GatherStats();
+    switch (metric) {
+    case kStatNullFreeFixedLaunches:
+        return st.null_free_fixed_launches.load(std::memory_order_relaxed);
+    case kStatNullFreeCompLaunches:
+        return st.null_free_comp_launches.load(std::memory_order_relaxed);
+    case kStatNullFreeStoreFixedLaunches:
+        return st.null_free_store_fixed_launches.load(std::memory_order_relaxed);
+    case kStatNullableFixedLaunches:
+        return st.nullable_fixed_launches.load(std::memory_order_relaxed);
+    case kStatVarcharStoreMetaPasses:
+        return st.varchar_store_meta_passes.load(std::memory_order_relaxed);
+    case kStatVarcharStoreModeBFastCopies:
+        return st.varchar_store_mode_b_fast_copies.load(std::memory_order_relaxed);
+    case kStatVarcharFlatMetaPasses:
+        return st.varchar_flat_meta_passes.load(std::memory_order_relaxed);
+    case kStatVarcharFlatModeBFastCopies:
+        return st.varchar_flat_mode_b_fast_copies.load(std::memory_order_relaxed);
+    case kStatBatchEnqueues:
+        return st.batch_enqueues.load(std::memory_order_relaxed);
+    case kStatBatchFlushes:
+        return st.batch_flushes.load(std::memory_order_relaxed);
+    case kStatResetAll:
+        st.null_free_fixed_launches.store(0ULL, std::memory_order_relaxed);
+        st.null_free_comp_launches.store(0ULL, std::memory_order_relaxed);
+        st.null_free_store_fixed_launches.store(0ULL, std::memory_order_relaxed);
+        st.nullable_fixed_launches.store(0ULL, std::memory_order_relaxed);
+        st.varchar_store_meta_passes.store(0ULL, std::memory_order_relaxed);
+        st.varchar_store_mode_b_fast_copies.store(0ULL, std::memory_order_relaxed);
+        st.varchar_flat_meta_passes.store(0ULL, std::memory_order_relaxed);
+        st.varchar_flat_mode_b_fast_copies.store(0ULL, std::memory_order_relaxed);
+        st.batch_enqueues.store(0ULL, std::memory_order_relaxed);
+        st.batch_flushes.store(0ULL, std::memory_order_relaxed);
+        return 0ULL;
+    default:
+        return 0ULL;
+    }
+}
+
+struct VarcharProbeEntry {
+    uint64_t token = 0ULL;
+    bool is_store_ref = false;
+    int32_t storage_kind = 0;
+    int32_t device_id = 0;
+    uint8_t allow_null_sentinel = 0u;
+    uint8_t has_nulls = 0u;
+    uint64_t store_table_hash = 0ULL;
+    uint64_t store_table_rows = 0ULL;
+    uint32_t store_col_idx = 0u;
+    const void *src_d_data = nullptr;
+    const uint32_t *src_d_offs = nullptr;
+    const uint32_t *src_d_lens = nullptr;
+    const uint64_t *src_d_valid_bits = nullptr;
+    uint64_t src_row_count = 0ULL;
+    uint64_t src_byte_count = 0ULL;
+    const int32_t *d_indices = nullptr;
+    uint64_t out_count = 0ULL;
+    const uint32_t *dst_d_offs = nullptr;
+    const uint32_t *dst_d_lens = nullptr;
+    const uint64_t *dst_d_valid_bits = nullptr;
+    uint64_t total_bytes = 0ULL;
+};
+
+struct VarcharProbeCache {
+    static constexpr size_t kCap = 64u;
+    std::mutex mu;
+    VarcharProbeEntry entries[kCap]{};
+    uint32_t next_slot = 0u;
+    std::atomic<uint32_t> next_seq{1u};
+
+    uint64_t Record(VarcharProbeEntry e) {
+        uint32_t seq = next_seq.fetch_add(1u, std::memory_order_relaxed);
+        if (seq == 0u) seq = next_seq.fetch_add(1u, std::memory_order_relaxed);
+        e.token = kGatherVarcharProbePrefix | static_cast<uint64_t>(seq);
+        std::lock_guard<std::mutex> lk(mu);
+        entries[next_slot] = e;
+        next_slot = (next_slot + 1u) % kCap;
+        return e.token;
+    }
+
+    bool TryConsume(uint64_t token, const TenzzaColumnView *src, bool is_store_ref,
+                    const int32_t *d_indices, uint64_t out_count, uint8_t allow_null_sentinel,
+                    const TenzzaColumnView *dst_out, int32_t device_id, uint64_t &total_bytes_out,
+                    uint8_t &has_nulls_out, bool &undersized_out) {
+        if ((token & kGatherTagMask) != kGatherVarcharProbePrefix) return false;
+        const uint64_t ref_rows =
+            (src->store_table_rows != 0u) ? src->store_table_rows : src->row_count;
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0u; i < kCap; ++i) {
+            auto &e = entries[i];
+            if (e.token != token) continue;
+            if (e.is_store_ref != is_store_ref || e.storage_kind != src->storage_kind ||
+                e.device_id != device_id || e.allow_null_sentinel != allow_null_sentinel ||
+                e.d_indices != d_indices || e.out_count != out_count ||
+                e.dst_d_offs != dst_out->d_offs || e.dst_d_lens != dst_out->d_lens ||
+                e.dst_d_valid_bits != dst_out->d_valid_bits) {
+                return false;
+            }
+            if (is_store_ref) {
+                if (e.store_table_hash != src->store_table_hash ||
+                    e.store_table_rows != ref_rows || e.store_col_idx != src->store_col_idx) {
+                    return false;
+                }
+            } else {
+                if (e.src_d_data != src->d_data || e.src_d_offs != src->d_offs ||
+                    e.src_d_lens != src->d_lens || e.src_d_valid_bits != src->d_valid_bits ||
+                    e.src_row_count != src->row_count || e.src_byte_count != src->byte_count) {
+                    return false;
+                }
+            }
+            total_bytes_out = e.total_bytes;
+            has_nulls_out = e.has_nulls;
+            const bool check_cap = is_store_ref || (dst_out->byte_count > 0u);
+            if (check_cap && e.total_bytes > dst_out->byte_count) {
+                undersized_out = true;
+                return true;
+            }
+            undersized_out = false;
+            e.token = 0ULL;
+            return true;
+        }
+        return false;
+    }
+};
+
+VarcharProbeCache &GetVarcharProbeCache() noexcept {
+    static auto *inst = new VarcharProbeCache();
+    return *inst;
+}
+
+struct GatherBatchSlot {
+    static constexpr uint32_t kMaxCols = 64u;
+    std::atomic<bool> in_use{false};
+    uint32_t generation = 1u;
+    int32_t device_id = 0;
+    uint32_t col_count = 0u;
+    hipStream_t stream = nullptr;
+    uint32_t *d_flags = nullptr; // 2 * kMaxCols uint32_t
+    uint32_t *h_flags = nullptr; // 2 * kMaxCols uint32_t pinned host
+    std::vector<std::shared_ptr<void>> keepalive;
+};
+
+struct GatherBatchPool {
+    static constexpr uint32_t kNumSlots = 16u;
+    std::mutex init_mu;
+    GatherBatchSlot slots[kNumSlots];
+
+    bool EnsureSlotReady(GatherBatchSlot &slot, int32_t device_id) {
+        if (slot.stream != nullptr && slot.d_flags != nullptr && slot.h_flags != nullptr) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(init_mu);
+        if (slot.stream != nullptr && slot.d_flags != nullptr && slot.h_flags != nullptr) {
+            return true;
+        }
+        if (ValidateDevice(device_id) != TENZZA_PRIM_OK) return false;
+        if (slot.stream == nullptr) {
+            if (HipFail(hipStreamCreateWithFlags(&slot.stream, hipStreamNonBlocking))) {
+                slot.stream = nullptr;
+                return false;
+            }
+        }
+        if (slot.d_flags == nullptr) {
+            if (HipFail(hipMalloc(&slot.d_flags,
+                                  sizeof(uint32_t) * 2u * GatherBatchSlot::kMaxCols))) {
+                slot.d_flags = nullptr;
+                return false;
+            }
+        }
+        if (slot.h_flags == nullptr) {
+            if (HipFail(hipHostMalloc(&slot.h_flags,
+                                      sizeof(uint32_t) * 2u * GatherBatchSlot::kMaxCols,
+                                      hipHostMallocDefault))) {
+                slot.h_flags = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    GatherBatchSlot *TryAcquire(int32_t device_id, uint64_t &active_token_out) {
+        if (device_id != 0) return nullptr;
+        for (uint32_t i = 0u; i < kNumSlots; ++i) {
+            bool expected = false;
+            if (slots[i].in_use.compare_exchange_strong(expected, true,
+                                                        std::memory_order_acq_rel)) {
+                if (!EnsureSlotReady(slots[i], device_id)) {
+                    slots[i].in_use.store(false, std::memory_order_release);
+                    return nullptr;
+                }
+                slots[i].device_id = device_id;
+                slots[i].col_count = 0u;
+                slots[i].keepalive.clear();
+                const uint32_t gen = slots[i].generation & 0x00FFFFFFu;
+                active_token_out =
+                    kGatherBatchActivePrefix | (static_cast<uint64_t>(gen) << 8u) | i;
+                return &slots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    GatherBatchSlot *ResolveActive(uint64_t token, uint64_t expected_prefix, int32_t device_id) {
+        if ((token & kGatherTagMask) != expected_prefix) return nullptr;
+        const uint32_t idx = static_cast<uint32_t>(token & 0xFFu);
+        const uint32_t gen = static_cast<uint32_t>((token >> 8u) & 0x00FFFFFFu);
+        if (idx >= kNumSlots) return nullptr;
+        auto &slot = slots[idx];
+        if (!slot.in_use.load(std::memory_order_acquire)) return nullptr;
+        if ((slot.generation & 0x00FFFFFFu) != gen || slot.device_id != device_id) return nullptr;
+        return &slot;
+    }
+
+    void Release(GatherBatchSlot *slot) {
+        if (!slot) return;
+        slot->col_count = 0u;
+        slot->generation = (slot->generation + 1u) & 0x00FFFFFFu;
+        if (slot->generation == 0u) slot->generation = 1u;
+        slot->in_use.store(false, std::memory_order_release);
+    }
+};
+
+GatherBatchPool &GetGatherBatchPool() noexcept {
+    static auto *inst = new GatherBatchPool();
+    return *inst;
+}
+
+int32_t QueryStoreRefHasNulls(const TenzzaColumnView *src, TenzzaColumnView *dst_out,
+                                int32_t device_id) {
+    if (device_id != 0) {
+        dst_out->has_nulls = 1u;
+        dst_out->_reserved_m2 = 1ULL;
+        return TENZZA_PRIM_OK;
+    }
+    const uint64_t ref_rows = (src->store_table_rows != 0u) ? src->store_table_rows : src->row_count;
+    TenzzaColKey ck{src->store_table_hash, ref_rows, src->store_col_idx, 0u};
+    auto entry = tenzza::storage::internal::Store().Find(ck);
+    bool has_null = true;
+    if (entry) {
+        if (entry->layout == TENZZA_COL_FIXED && entry->fixed) {
+            has_null = entry->fixed->has_null || (entry->fixed->d_valid != nullptr);
+        } else if (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp) {
+            has_null = entry->fixed_comp->has_null;
+        } else if (entry->layout == TENZZA_COL_VARCHAR_NATIVE_COMP && entry->vnative) {
+            has_null = entry->vnative->has_null;
+        } else if (entry->layout == TENZZA_COL_VARCHAR_DICT && entry->vdict) {
+            has_null = (entry->vdict->null_rows > 0ULL);
+        } else if (entry->layout == TENZZA_COL_VARCHAR_FLAT && entry->vflat) {
+            has_null = (entry->vflat->null_rows > 0ULL);
+        } else if (entry->layout == TENZZA_COL_VARCHAR_COMP && entry->vcomp) {
+            has_null = (entry->vcomp->null_rows > 0ULL);
+        }
+    }
+    dst_out->row_count = 0u;
+    dst_out->has_nulls = has_null ? 1u : 0u;
+    dst_out->_reserved_m2 = has_null ? 1ULL : 0ULL;
+    return TENZZA_PRIM_OK;
+}
+
+int32_t FlushGatherBatch(uint64_t token, TenzzaColumnView *dst_out, int32_t device_id) {
+    auto &pool = GetGatherBatchPool();
+    GatherBatchSlot *slot = pool.ResolveActive(token, kGatherBatchFlushPrefix, device_id);
+    if (!slot) return TENZZA_PRIM_ERR_INVALID_ARG;
+
+    const uint32_t ncols = slot->col_count;
+    bool sync_err = false;
+    if (ncols > 0u) {
+        if (HipFail(hipMemcpyAsync(slot->h_flags, slot->d_flags,
+                                   sizeof(uint32_t) * 2u * ncols, hipMemcpyDeviceToHost,
+                                   slot->stream)) ||
+            HipFail(hipStreamSynchronize(slot->stream))) {
+            sync_err = true;
+            (void)hipStreamSynchronize(slot->stream);
+        }
+    }
+
+    uint64_t nulls_mask = 0ULL;
+    bool any_oob = false;
+    if (!sync_err) {
+        for (uint32_t i = 0u; i < ncols && i < GatherBatchSlot::kMaxCols; ++i) {
+            if (slot->h_flags[2u * i] != 0u) any_oob = true;
+            if (slot->h_flags[2u * i + 1u] != 0u) nulls_mask |= (1ULL << i);
+        }
+    }
+
+    std::vector<std::shared_ptr<void>> keepalive = std::move(slot->keepalive);
+    pool.Release(slot);
+    keepalive.clear();
+    GatherStats().batch_flushes.fetch_add(1ULL, std::memory_order_relaxed);
+
+    dst_out->row_count = 0u;
+    dst_out->has_nulls = (nulls_mask != 0ULL) ? 1u : 0u;
+    dst_out->_reserved_m2 = nulls_mask;
+    if (sync_err) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (any_oob) return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
+    return TENZZA_PRIM_OK;
+}
+
 struct RowSpanU32 {
     uint32_t row_start;
     uint32_t out_off;
@@ -199,7 +540,7 @@ __global__ void GatherFixedKernel(const T *src_data, const uint64_t *src_valid, 
                                   const int32_t *indices, uint64_t out_count,
                                   uint8_t allow_null_sentinel, T *dst_data, uint64_t *dst_valid,
                                   uint32_t *d_flags) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_oob = 0u;
@@ -240,12 +581,12 @@ __global__ void GatherVarcharMetaKernel(const uint32_t *src_offsets, const uint3
                                         uint32_t *d_len_scratch, uint32_t *dst_lengths,
                                         uint64_t *dst_valid, uint32_t *d_flags,
                                         unsigned long long *d_total_bytes) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
 
-    if (blockIdx.x == 0u && tid == 0u) d_len_scratch[out_count] = 0u;
+    if (d_len_scratch != nullptr && blockIdx.x == 0u && tid == 0u) d_len_scratch[out_count] = 0u;
 
     uint32_t local_oob = 0u;
     uint32_t local_null = 0u;
@@ -288,7 +629,7 @@ __global__ void GatherVarcharMetaKernel(const uint32_t *src_offsets, const uint3
                     local_null = 1u;
                 }
             }
-            d_len_scratch[row] = len;
+            if (d_len_scratch != nullptr) d_len_scratch[row] = len;
             if (dst_lengths != nullptr) dst_lengths[row] = len;
         }
         PackBlockValidBits(s_valid, valid_flag, block_row, out_count, dst_valid);
@@ -349,7 +690,9 @@ __global__ void CopyVarcharGatherKernel(const uint8_t *src_chars, const uint32_t
         uint32_t flat_len = 0u;
         bool need_warp_copy = false;
         if (row < out_count) {
-            const uint32_t len = dst_lengths[row];
+            const uint32_t len = (dst_lengths != nullptr)
+                                     ? dst_lengths[row]
+                                     : (dst_offsets[row + 1ULL] - dst_offsets[row]);
             if (len > 0u) {
                 const uint8_t *sp = src_chars + src_offsets[static_cast<uint64_t>(indices[row])];
                 uint8_t *dp = dst_chars + dst_offsets[row];
@@ -369,7 +712,9 @@ __global__ void CopyVarcharGatherKernel(const uint8_t *src_chars, const uint32_t
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          row < out_count; row += stride) {
-        const uint32_t len = dst_lengths[row];
+        const uint32_t len = (dst_lengths != nullptr)
+                                 ? dst_lengths[row]
+                                 : (dst_offsets[row + 1ULL] - dst_offsets[row]);
         if (len == 0u) continue;
         const uint8_t *sp = src_chars + src_offsets[static_cast<uint64_t>(indices[row])];
         uint8_t *dp = dst_chars + dst_offsets[row];
@@ -379,10 +724,83 @@ __global__ void CopyVarcharGatherKernel(const uint8_t *src_chars, const uint32_t
 }
 
 template <typename T>
+void LaunchGatherFixedOnStream(const TenzzaColumnView *src, const int32_t *d_indices,
+                               uint64_t out_count, uint8_t allow_null_sentinel,
+                               TenzzaColumnView *dst_out, uint32_t *d_flags, hipStream_t stream) {
+    const bool null_free =
+        (src->d_valid_bits == nullptr && dst_out->d_valid_bits == nullptr &&
+         allow_null_sentinel == 0u);
+    if (null_free) {
+        const uint64_t work_items = (out_count >= 1024ULL) ? ((out_count + 3ULL) >> 2u) : out_count;
+        GatherStats().null_free_fixed_launches.fetch_add(1ULL, std::memory_order_relaxed);
+        GatherFixedNullFreeKernel<T><<<GridBlocksFor(work_items), kBlockThreads, 0, stream>>>(
+            static_cast<const T *>(src->d_data), src->row_count, d_indices, out_count,
+            static_cast<T *>(dst_out->d_data), d_flags);
+    } else {
+        GatherStats().nullable_fixed_launches.fetch_add(1ULL, std::memory_order_relaxed);
+        GatherFixedKernel<T><<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+            static_cast<const T *>(src->d_data), src->d_valid_bits, src->row_count, d_indices,
+            out_count, allow_null_sentinel, static_cast<T *>(dst_out->d_data),
+            dst_out->d_valid_bits, d_flags);
+    }
+}
+
+template <typename T>
 int32_t DispatchGatherFixed(const TenzzaColumnView *src, const int32_t *d_indices,
                             uint64_t out_count, uint8_t allow_null_sentinel,
                             TenzzaColumnView *dst_out, int32_t device_id) {
     if (!dst_out->d_data || (src->row_count > 0u && !src->d_data)) return TENZZA_PRIM_ERR_INVALID_ARG;
+
+    const uint64_t req_tag = dst_out->_reserved_m2;
+    const bool want_batch_start = (req_tag == kGatherBatchStartTag);
+    const bool want_batch_append = ((req_tag & kGatherTagMask) == kGatherBatchActivePrefix);
+    if (want_batch_start || want_batch_append) {
+        auto &bpool = GetGatherBatchPool();
+        uint64_t active_token = req_tag;
+        GatherBatchSlot *slot = nullptr;
+        bool acquired_here = false;
+        if (want_batch_start) {
+            slot = bpool.TryAcquire(device_id, active_token);
+            acquired_here = (slot != nullptr);
+        } else {
+            slot = bpool.ResolveActive(req_tag, kGatherBatchActivePrefix, device_id);
+            if (!slot || slot->col_count >= GatherBatchSlot::kMaxCols) {
+                return TENZZA_PRIM_ERR_INVALID_ARG;
+            }
+        }
+        if (slot != nullptr) {
+            if (acquired_here) {
+                DefaultStreamFence fence;
+                if (!fence.Wait(slot->stream, device_id) ||
+                    HipFail(hipMemsetAsync(slot->d_flags, 0,
+                                           sizeof(uint32_t) * 2u * GatherBatchSlot::kMaxCols,
+                                           slot->stream))) {
+                    (void)hipStreamSynchronize(slot->stream);
+                    bpool.Release(slot);
+                    dst_out->_reserved_m2 = 0ULL;
+                    return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+                }
+            }
+            const uint32_t col_slot = slot->col_count;
+            LaunchGatherFixedOnStream<T>(src, d_indices, out_count, allow_null_sentinel, dst_out,
+                                         &slot->d_flags[2u * col_slot], slot->stream);
+            if (HipFail(hipGetLastError())) {
+                if (acquired_here) {
+                    (void)hipStreamSynchronize(slot->stream);
+                    bpool.Release(slot);
+                    dst_out->_reserved_m2 = 0ULL;
+                }
+                return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+            }
+            slot->col_count = col_slot + 1u;
+            GatherStats().batch_enqueues.fetch_add(1ULL, std::memory_order_relaxed);
+            dst_out->row_count = out_count;
+            dst_out->has_nulls = 0u;
+            dst_out->_reserved_m2 = active_token;
+            return TENZZA_PRIM_OK;
+        }
+        dst_out->_reserved_m2 = 0ULL;
+    }
 
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign,
@@ -390,7 +808,7 @@ int32_t DispatchGatherFixed(const TenzzaColumnView *src, const int32_t *d_indice
     if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
 
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
     if (!d_flags) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
@@ -398,20 +816,8 @@ int32_t DispatchGatherFixed(const TenzzaColumnView *src, const int32_t *d_indice
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
 
-    const bool null_free =
-        (src->d_valid_bits == nullptr && dst_out->d_valid_bits == nullptr &&
-         allow_null_sentinel == 0u);
-    if (null_free) {
-        const uint64_t work_items = (out_count >= 1024ULL) ? ((out_count + 3ULL) >> 2u) : out_count;
-        GatherFixedNullFreeKernel<T><<<GridBlocksFor(work_items), kBlockThreads, 0, stream>>>(
-            static_cast<const T *>(src->d_data), src->row_count, d_indices, out_count,
-            static_cast<T *>(dst_out->d_data), d_flags);
-    } else {
-        GatherFixedKernel<T><<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-            static_cast<const T *>(src->d_data), src->d_valid_bits, src->row_count, d_indices,
-            out_count, allow_null_sentinel, static_cast<T *>(dst_out->d_data),
-            dst_out->d_valid_bits, d_flags);
-    }
+    LaunchGatherFixedOnStream<T>(src, d_indices, out_count, allow_null_sentinel, dst_out, d_flags,
+                                 stream);
     if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
@@ -429,27 +835,73 @@ int32_t DispatchGatherFixed(const TenzzaColumnView *src, const int32_t *d_indice
 int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indices,
                               uint64_t out_count, uint8_t allow_null_sentinel,
                               TenzzaColumnView *dst_out, int32_t device_id) {
-    if (!dst_out->d_offs || (src->row_count > 0u && !src->d_offs)) return TENZZA_PRIM_ERR_INVALID_ARG;
+    if (src->row_count > 0u && !src->d_offs) return TENZZA_PRIM_ERR_INVALID_ARG;
+    if (dst_out->d_data != nullptr && dst_out->d_offs == nullptr) return TENZZA_PRIM_ERR_INVALID_ARG;
     if (src->row_count > 0u && src->byte_count > 0u && !src->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
     if (out_count >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
 
+    // Mode B fast path: reuse precomputed d_offs/d_lens/d_valid_bits from Mode A probe
+    // (0 duplicate meta passes, 0 duplicate ExclusiveSum passes, 0 D2H metadata stalls).
+    if (dst_out->d_data != nullptr &&
+        (dst_out->_reserved_m2 & kGatherTagMask) == kGatherVarcharProbePrefix) {
+        uint64_t cached_bytes = 0ULL;
+        uint8_t cached_nulls = 0u;
+        bool undersized = false;
+        if (GetVarcharProbeCache().TryConsume(dst_out->_reserved_m2, src, /*is_store_ref=*/false,
+                                              d_indices, out_count, allow_null_sentinel, dst_out,
+                                              device_id, cached_bytes, cached_nulls, undersized)) {
+            if (undersized) {
+                dst_out->row_count = out_count;
+                dst_out->byte_count = cached_bytes;
+                dst_out->has_nulls = cached_nulls;
+                return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
+            }
+            dst_out->_reserved_m2 = 0ULL;
+            GatherStats().varchar_flat_mode_b_fast_copies.fetch_add(1ULL,
+                                                                    std::memory_order_relaxed);
+            if (cached_bytes > 0u) {
+                if (!src->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
+                DefaultStreamFence fence;
+                auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                    tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
+                if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+                hipStream_t stream = sc.stream();
+                if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+                const uint32_t grid = GridBlocksFor(out_count);
+                CopyVarcharGatherKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    static_cast<const uint8_t *>(src->d_data), src->d_offs, d_indices,
+                    dst_out->d_offs, dst_out->d_lens, out_count,
+                    static_cast<uint8_t *>(dst_out->d_data));
+                if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+            }
+            dst_out->row_count = out_count;
+            dst_out->byte_count = cached_bytes;
+            dst_out->has_nulls = cached_nulls;
+            return TENZZA_PRIM_OK;
+        }
+        dst_out->_reserved_m2 = 0ULL;
+    }
+
+    const bool need_offsets = (dst_out->d_offs != nullptr);
     const size_t scan_count = static_cast<size_t>(out_count) + 1u;
     size_t len_bytes = 0u;
-    if (MulOverflow(scan_count, sizeof(uint32_t), &len_bytes)) return TENZZA_PRIM_ERR_OVERFLOW;
+    if (need_offsets && MulOverflow(scan_count, sizeof(uint32_t), &len_bytes)) {
+        return TENZZA_PRIM_ERR_OVERFLOW;
+    }
 
     size_t temp_bytes = 0u;
-    if (HipFail(tenzza::runtime::prim::ExclusiveSum(nullptr, temp_bytes,
-                                            static_cast<const uint32_t *>(nullptr),
-                                            static_cast<uint32_t *>(nullptr), scan_count,
-                                            nullptr))) {
+    if (need_offsets && HipFail(tenzza::runtime::prim::ExclusiveSum(
+                            nullptr, temp_bytes, static_cast<const uint32_t *>(nullptr),
+                            static_cast<uint32_t *>(nullptr), scan_count, nullptr))) {
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
 
     size_t need = 0u;
-    const size_t temp_alloc = AlignUp(temp_bytes == 0u ? kScratchAlign : temp_bytes);
-    if (AddOverflow(AlignUp(len_bytes), temp_alloc, &need) ||
+    const size_t temp_alloc =
+        need_offsets ? AlignUp(temp_bytes == 0u ? kScratchAlign : temp_bytes) : 0u;
+    if (AddOverflow(need_offsets ? AlignUp(len_bytes) : 0u, temp_alloc, &need) ||
         AddOverflow(need, kScratchAlign * 2u, &need)) {
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
@@ -468,26 +920,29 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
     if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     auto *d_meta = ba.Alloc<VarcharMetaDev>(1u);
-    uint32_t *d_len = ba.Alloc<uint32_t>(scan_count);
-    void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_meta || !d_len || !d_temp) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+    uint32_t *d_len = need_offsets ? ba.Alloc<uint32_t>(scan_count) : nullptr;
+    void *d_temp = need_offsets ? ba.AllocBytes(temp_alloc) : nullptr;
+    if (!d_meta || (need_offsets && (!d_len || !d_temp))) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
 
     if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(VarcharMetaDev), stream))) {
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
 
     const uint32_t grid = GridBlocksFor(out_count);
+    GatherStats().varchar_flat_meta_passes.fetch_add(1ULL, std::memory_order_relaxed);
     GatherVarcharMetaKernel<<<grid, kBlockThreads, 0, stream>>>(
         src->d_offs, src->d_lens, src->d_valid_bits, src->row_count, src->byte_count, d_indices,
         out_count, allow_null_sentinel, d_len, dst_out->d_lens, dst_out->d_valid_bits,
         d_meta->flags, &d_meta->total_bytes);
     if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
-    // Overlap ExclusiveSum with D2H metadata readback so empty-string gathers need only 1 sync.
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tenzza::runtime::prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->d_offs, scan_count,
-                                            stream))) {
-        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    // Overlap ExclusiveSum with D2H metadata readback so Mode A probe & empty results need 1 sync.
+    if (need_offsets) {
+        size_t exec_temp = temp_alloc;
+        if (HipFail(tenzza::runtime::prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->d_offs,
+                                                        scan_count, stream))) {
+            return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        }
     }
 
     auto *h_meta = reinterpret_cast<VarcharMetaDev *>(sc.h_meta());
@@ -502,8 +957,40 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
     if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
+
+    const uint8_t has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
+    if (dst_out->d_data == nullptr) {
+        dst_out->row_count = out_count;
+        dst_out->byte_count = total_bytes;
+        dst_out->has_nulls = has_nulls;
+        if (need_offsets) {
+            VarcharProbeEntry pe{};
+            pe.is_store_ref = false;
+            pe.storage_kind = src->storage_kind;
+            pe.device_id = device_id;
+            pe.allow_null_sentinel = allow_null_sentinel;
+            pe.has_nulls = has_nulls;
+            pe.src_d_data = src->d_data;
+            pe.src_d_offs = src->d_offs;
+            pe.src_d_lens = src->d_lens;
+            pe.src_d_valid_bits = src->d_valid_bits;
+            pe.src_row_count = src->row_count;
+            pe.src_byte_count = src->byte_count;
+            pe.d_indices = d_indices;
+            pe.out_count = out_count;
+            pe.dst_d_offs = dst_out->d_offs;
+            pe.dst_d_lens = dst_out->d_lens;
+            pe.dst_d_valid_bits = dst_out->d_valid_bits;
+            pe.total_bytes = total_bytes;
+            dst_out->_reserved_m2 = GetVarcharProbeCache().Record(pe);
+        } else {
+            dst_out->_reserved_m2 = 0ULL;
+        }
+        return TENZZA_PRIM_OK;
+    }
+
     if (total_bytes > 0u) {
-        if (!dst_out->d_data || !src->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
+        if (!src->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
         CopyVarcharGatherKernel<<<grid, kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(src->d_data), src->d_offs, d_indices, dst_out->d_offs,
             d_len, out_count, static_cast<uint8_t *>(dst_out->d_data));
@@ -514,7 +1001,7 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
 
     dst_out->row_count = out_count;
     dst_out->byte_count = total_bytes;
-    dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
+    dst_out->has_nulls = has_nulls;
     return TENZZA_PRIM_OK;
 }
 
@@ -677,7 +1164,7 @@ __global__ void GatherFromStoreFixedKernel(const void *__restrict__ src_data, ui
                                            DstT *__restrict__ dst_data,
                                            uint64_t *__restrict__ dst_valid,
                                            uint32_t *__restrict__ d_flags) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_oob = 0u;
@@ -734,7 +1221,7 @@ __global__ void GatherFromFixedCompCursorKernel(
     const int32_t *__restrict__ indices_or_null, uint64_t out_count,
     uint8_t allow_null_sentinel, DstT *__restrict__ dst_data,
     uint64_t *__restrict__ dst_valid, uint32_t *__restrict__ d_flags) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_oob = 0u;
@@ -792,6 +1279,46 @@ __global__ void GatherFromFixedCompCursorKernel(
 }
 
 template <typename DstT, bool RawBitsMode>
+void LaunchGatherFixedFromStoreOnStream(
+    bool use_direct_comp, const tenzza::storage::internal::FixedCompCursorView &cursor_view,
+    const tenzza::storage::internal::GpuFixedCol *flat, const TenzzaColumnView *src,
+    const int32_t *d_indices, uint64_t out_count, uint8_t allow_null_sentinel,
+    TenzzaColumnView *dst_out, uint32_t *d_flags, hipStream_t stream) {
+    const bool null_free_dst =
+        (src->d_valid_bits == nullptr && dst_out->d_valid_bits == nullptr &&
+         allow_null_sentinel == 0u);
+    const uint64_t fast_work = (out_count >= 1024ULL) ? ((out_count + 3ULL) >> 2u) : out_count;
+    if (use_direct_comp) {
+        if (null_free_dst) {
+            GatherStats().null_free_comp_launches.fetch_add(1ULL, std::memory_order_relaxed);
+            GatherFromFixedCompCursorNullFreeKernel<DstT, RawBitsMode>
+                <<<GridBlocksFor(fast_work), kBlockThreads, 0, stream>>>(
+                    cursor_view, d_indices, out_count, static_cast<DstT *>(dst_out->d_data),
+                    d_flags);
+        } else {
+            GatherStats().nullable_fixed_launches.fetch_add(1ULL, std::memory_order_relaxed);
+            GatherFromFixedCompCursorKernel<DstT, RawBitsMode>
+                <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                    cursor_view, d_indices, out_count, allow_null_sentinel,
+                    static_cast<DstT *>(dst_out->d_data), dst_out->d_valid_bits, d_flags);
+        }
+    } else if (null_free_dst && flat->d_valid == nullptr) {
+        GatherStats().null_free_store_fixed_launches.fetch_add(1ULL, std::memory_order_relaxed);
+        GatherFromStoreFixedNullFreeKernel<DstT, RawBitsMode>
+            <<<GridBlocksFor(fast_work), kBlockThreads, 0, stream>>>(
+                flat->d_data, flat->width, flat->rows, d_indices, out_count,
+                static_cast<DstT *>(dst_out->d_data), d_flags);
+    } else {
+        GatherStats().nullable_fixed_launches.fetch_add(1ULL, std::memory_order_relaxed);
+        GatherFromStoreFixedKernel<DstT, RawBitsMode>
+            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                flat->d_data, flat->width, flat->d_valid, flat->rows, d_indices, out_count,
+                allow_null_sentinel, static_cast<DstT *>(dst_out->d_data), dst_out->d_valid_bits,
+                d_flags);
+    }
+}
+
+template <typename DstT, bool RawBitsMode>
 int32_t DispatchGatherFixedFromStore(const TenzzaColumnView *src, const int32_t *d_indices,
                                      uint64_t out_count, uint8_t allow_null_sentinel,
                                      TenzzaColumnView *dst_out, int32_t device_id) {
@@ -833,6 +1360,61 @@ int32_t DispatchGatherFixedFromStore(const TenzzaColumnView *src, const int32_t 
         if (RawBitsMode && flat->width != sizeof(DstT)) return TENZZA_PRIM_ERR_INVALID_ARG;
     }
 
+    const uint64_t req_tag = dst_out->_reserved_m2;
+    const bool want_batch_start = (req_tag == kGatherBatchStartTag);
+    const bool want_batch_append = ((req_tag & kGatherTagMask) == kGatherBatchActivePrefix);
+    if (want_batch_start || want_batch_append) {
+        auto &bpool = GetGatherBatchPool();
+        uint64_t active_token = req_tag;
+        GatherBatchSlot *slot = nullptr;
+        bool acquired_here = false;
+        if (want_batch_start) {
+            slot = bpool.TryAcquire(device_id, active_token);
+            acquired_here = (slot != nullptr);
+        } else {
+            slot = bpool.ResolveActive(req_tag, kGatherBatchActivePrefix, device_id);
+            if (!slot || slot->col_count >= GatherBatchSlot::kMaxCols) {
+                return TENZZA_PRIM_ERR_INVALID_ARG;
+            }
+        }
+        if (slot != nullptr) {
+            if (acquired_here) {
+                DefaultStreamFence fence;
+                if (!fence.Wait(slot->stream, device_id) ||
+                    HipFail(hipMemsetAsync(slot->d_flags, 0,
+                                           sizeof(uint32_t) * 2u * GatherBatchSlot::kMaxCols,
+                                           slot->stream))) {
+                    (void)hipStreamSynchronize(slot->stream);
+                    bpool.Release(slot);
+                    dst_out->_reserved_m2 = 0ULL;
+                    return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+                }
+            }
+            const uint32_t col_slot = slot->col_count;
+            LaunchGatherFixedFromStoreOnStream<DstT, RawBitsMode>(
+                use_direct_comp, cursor_view, flat.get(), src, d_indices, out_count,
+                allow_null_sentinel, dst_out, &slot->d_flags[2u * col_slot], slot->stream);
+            if (HipFail(hipGetLastError())) {
+                if (acquired_here) {
+                    (void)hipStreamSynchronize(slot->stream);
+                    bpool.Release(slot);
+                    dst_out->_reserved_m2 = 0ULL;
+                }
+                return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+            }
+            // Pin entry & any ephemeral flat unpack until FlushGatherBatch syncs slot->stream.
+            slot->keepalive.push_back(std::move(entry));
+            if (flat) slot->keepalive.push_back(std::move(flat));
+            slot->col_count = col_slot + 1u;
+            GatherStats().batch_enqueues.fetch_add(1ULL, std::memory_order_relaxed);
+            dst_out->row_count = out_count;
+            dst_out->has_nulls = 0u;
+            dst_out->_reserved_m2 = active_token;
+            return TENZZA_PRIM_OK;
+        }
+        dst_out->_reserved_m2 = 0ULL;
+    }
+
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
         tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
@@ -848,34 +1430,9 @@ int32_t DispatchGatherFixedFromStore(const TenzzaColumnView *src, const int32_t 
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
 
-    const bool null_free_dst =
-        (src->d_valid_bits == nullptr && dst_out->d_valid_bits == nullptr &&
-         allow_null_sentinel == 0u);
-    const uint64_t fast_work = (out_count >= 1024ULL) ? ((out_count + 3ULL) >> 2u) : out_count;
-    if (use_direct_comp) {
-        if (null_free_dst) {
-            GatherFromFixedCompCursorNullFreeKernel<DstT, RawBitsMode>
-                <<<GridBlocksFor(fast_work), kBlockThreads, 0, stream>>>(
-                    cursor_view, d_indices, out_count, static_cast<DstT *>(dst_out->d_data),
-                    d_flags);
-        } else {
-            GatherFromFixedCompCursorKernel<DstT, RawBitsMode>
-                <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-                    cursor_view, d_indices, out_count, allow_null_sentinel,
-                    static_cast<DstT *>(dst_out->d_data), dst_out->d_valid_bits, d_flags);
-        }
-    } else if (null_free_dst && flat->d_valid == nullptr) {
-        GatherFromStoreFixedNullFreeKernel<DstT, RawBitsMode>
-            <<<GridBlocksFor(fast_work), kBlockThreads, 0, stream>>>(
-                flat->d_data, flat->width, flat->rows, d_indices, out_count,
-                static_cast<DstT *>(dst_out->d_data), d_flags);
-    } else {
-        GatherFromStoreFixedKernel<DstT, RawBitsMode>
-            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-                flat->d_data, flat->width, flat->d_valid, flat->rows, d_indices, out_count,
-                allow_null_sentinel, static_cast<DstT *>(dst_out->d_data), dst_out->d_valid_bits,
-                d_flags);
-    }
+    LaunchGatherFixedFromStoreOnStream<DstT, RawBitsMode>(
+        use_direct_comp, cursor_view, flat.get(), src, d_indices, out_count, allow_null_sentinel,
+        dst_out, d_flags, stream);
     if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
@@ -899,7 +1456,7 @@ __global__ void GatherStoreVarcharMetaKernel(tenzza::storage::internal::FlexStrC
                                              uint64_t *__restrict__ dst_valid,
                                              uint32_t *__restrict__ d_flags,
                                              unsigned long long *__restrict__ d_total_bytes) {
-    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_valid[8];
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -981,7 +1538,9 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
         uint32_t flat_len = 0u;
         bool need_warp_copy = false;
         if (row < out_count) {
-            const uint32_t len = dst_lengths[row];
+            const uint32_t len = (dst_lengths != nullptr)
+                                     ? dst_lengths[row]
+                                     : (dst_offsets[row + 1ULL] - dst_offsets[row]);
             if (len > 0u) {
                 const uint64_t uidx = (indices_or_null != nullptr)
                                           ? static_cast<uint64_t>(indices_or_null[row])
@@ -1018,7 +1577,9 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          row < out_count; row += stride) {
-        const uint32_t len = dst_lengths[row];
+        const uint32_t len = (dst_lengths != nullptr)
+                                 ? dst_lengths[row]
+                                 : (dst_offsets[row + 1ULL] - dst_offsets[row]);
         if (len == 0u) continue;
         const uint64_t uidx =
             (indices_or_null != nullptr) ? static_cast<uint64_t>(indices_or_null[row]) : row;
@@ -1048,6 +1609,46 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     if (!entry) return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
     const auto scol = tenzza::storage::internal::MakeFlexStrColDev(entry.get());
     if (scol.kind == 0) return TENZZA_PRIM_ERR_INVALID_ARG;
+
+    // Mode B fast path: reuse Mode A's precomputed d_offs/d_lens/d_valid_bits with
+    // 0 duplicate meta passes, 0 duplicate ExclusiveSum passes, and 0 D2H metadata stalls.
+    if (dst_out->d_data != nullptr &&
+        (dst_out->_reserved_m2 & kGatherTagMask) == kGatherVarcharProbePrefix) {
+        uint64_t cached_bytes = 0ULL;
+        uint8_t cached_nulls = 0u;
+        bool undersized = false;
+        if (GetVarcharProbeCache().TryConsume(dst_out->_reserved_m2, src, /*is_store_ref=*/true,
+                                              d_indices, out_count, allow_null_sentinel, dst_out,
+                                              device_id, cached_bytes, cached_nulls, undersized)) {
+            if (undersized) {
+                dst_out->row_count = out_count;
+                dst_out->byte_count = cached_bytes;
+                dst_out->has_nulls = cached_nulls;
+                return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
+            }
+            dst_out->_reserved_m2 = 0ULL;
+            GatherStats().varchar_store_mode_b_fast_copies.fetch_add(1ULL,
+                                                                     std::memory_order_relaxed);
+            if (cached_bytes > 0u) {
+                DefaultStreamFence fence;
+                auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                    tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
+                if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+                hipStream_t stream = sc.stream();
+                if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+                const uint32_t grid = GridBlocksFor(out_count);
+                CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    scol, ref_rows, d_indices, dst_out->d_offs, dst_out->d_lens, out_count,
+                    static_cast<uint8_t *>(dst_out->d_data));
+                if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+            }
+            dst_out->row_count = out_count;
+            dst_out->byte_count = cached_bytes;
+            dst_out->has_nulls = cached_nulls;
+            return TENZZA_PRIM_OK;
+        }
+        dst_out->_reserved_m2 = 0ULL;
+    }
 
     const bool need_offsets = (dst_out->d_offs != nullptr);
     const size_t scan_count = static_cast<size_t>(out_count) + 1u;
@@ -1096,6 +1697,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     }
 
     const uint32_t grid = GridBlocksFor(out_count);
+    GatherStats().varchar_store_meta_passes.fetch_add(1ULL, std::memory_order_relaxed);
     GatherStoreVarcharMetaKernel<<<grid, kBlockThreads, 0, stream>>>(
         scol, ref_rows, d_indices, out_count, allow_null_sentinel, d_len, dst_out->d_lens,
         dst_out->d_valid_bits, d_meta->flags, &d_meta->total_bytes);
@@ -1123,11 +1725,33 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
 
-    // Mode A (probe): dst_out->data == nullptr returns exact byte_count (offsets already synced).
+    const uint8_t has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
+    // Mode A (probe): dst_out->d_data == nullptr returns exact byte_count (offsets already synced)
+    // and records a single-use token in dst_out->_reserved_m2 so Mode B skips duplicate meta work.
     if (dst_out->d_data == nullptr) {
         dst_out->row_count = out_count;
         dst_out->byte_count = total_bytes;
-        dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
+        dst_out->has_nulls = has_nulls;
+        if (need_offsets) {
+            VarcharProbeEntry pe{};
+            pe.is_store_ref = true;
+            pe.storage_kind = src->storage_kind;
+            pe.device_id = device_id;
+            pe.allow_null_sentinel = allow_null_sentinel;
+            pe.has_nulls = has_nulls;
+            pe.store_table_hash = src->store_table_hash;
+            pe.store_table_rows = ref_rows;
+            pe.store_col_idx = src->store_col_idx;
+            pe.d_indices = d_indices;
+            pe.out_count = out_count;
+            pe.dst_d_offs = dst_out->d_offs;
+            pe.dst_d_lens = dst_out->d_lens;
+            pe.dst_d_valid_bits = dst_out->d_valid_bits;
+            pe.total_bytes = total_bytes;
+            dst_out->_reserved_m2 = GetVarcharProbeCache().Record(pe);
+        } else {
+            dst_out->_reserved_m2 = 0ULL;
+        }
         return TENZZA_PRIM_OK;
     }
 
@@ -1136,7 +1760,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     if (total_bytes > dst_out->byte_count) {
         dst_out->row_count = out_count;
         dst_out->byte_count = total_bytes;
-        dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
+        dst_out->has_nulls = has_nulls;
         return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
     }
 
@@ -1151,7 +1775,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
 
     dst_out->row_count = out_count;
     dst_out->byte_count = total_bytes;
-    dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
+    dst_out->has_nulls = has_nulls;
     return TENZZA_PRIM_OK;
 }
 
@@ -1189,6 +1813,19 @@ extern "C" int32_t tenzza_prim_gather(const TenzzaColumnView *src, const int32_t
     if (dev_rc != TENZZA_PRIM_OK) return dev_rc;
 
     if (out_count == 0u) {
+        if ((dst_out->_reserved_m2 & kGatherTagMask) == kGatherStatsQueryPrefix) {
+            const uint32_t metric = static_cast<uint32_t>(dst_out->_reserved_m2 & 0xFFFFFFFFULL);
+            dst_out->_reserved_m2 = HandleGatherStatsQuery(metric);
+            dst_out->row_count = 0u;
+            dst_out->has_nulls = 0u;
+            return TENZZA_PRIM_OK;
+        }
+        if ((dst_out->_reserved_m2 & kGatherTagMask) == kGatherBatchFlushPrefix) {
+            return FlushGatherBatch(dst_out->_reserved_m2, dst_out, device_id);
+        }
+        if (dst_out->_reserved_m2 == kGatherQueryStoreHasNullsTag && src_is_store_ref) {
+            return QueryStoreRefHasNulls(src, dst_out, device_id);
+        }
         if (dtype == TENZZA_DTYPE_VARCHAR) {
             if (dst_out->d_offs != nullptr) {
                 DefaultStreamFence fence;

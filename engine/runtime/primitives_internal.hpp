@@ -122,21 +122,76 @@ struct BumpAlloc {
     }
 };
 
-// Packs 256 per-thread validity flags into 4 LSB-first uint64_t words with zero races
-// and zero warp-size assumptions (safe on both wave32 and wave64).
-__device__ inline void PackBlockValidBits(uint8_t *s_valid, uint8_t valid_flag, uint64_t block_row,
-                                          uint64_t total_rows, uint64_t *dst_valid) {
+// Wave32/wave64-safe warp-ballot LSB-first validity bitmask packer (256 rows -> 4 uint64_t words).
+// MUST be called uniformly by all 256 threads in the block.
+// Guarantees trailing bits >= total_rows are strictly zero (callers pass valid_flag == 0 OOB).
+__device__ __forceinline__ void PackBlockValidBits(uint32_t *s_warp_masks, uint8_t valid_flag,
+                                                   uint64_t block_row, uint64_t total_rows,
+                                                   uint64_t *dst_valid) {
     if (dst_valid == nullptr) return;
     const uint32_t tid = threadIdx.x;
-    s_valid[tid] = valid_flag;
+    const int pred = (valid_flag != 0u) ? 1 : 0;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) dst_valid[word_idx] = word;
+        }
+        return;
+    }
+    const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+    if ((tid & 31u) == 0u) s_warp_masks[tid >> 5u] = m;
     __syncthreads();
     if (tid < 4u) {
-        const uint64_t word_idx = (block_row >> 6u) + tid;
+        const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
         if ((word_idx << 6u) < total_rows) {
+            const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+            dst_valid[word_idx] = lo | (hi << 32u);
+        }
+    }
+    __syncthreads();
+}
+
+// Overload for byte-typed shared staging buffers (e.g., __shared__ uint8_t s_valid[256]).
+__device__ __forceinline__ void PackBlockValidBits(uint8_t *s_valid, uint8_t valid_flag,
+                                                   uint64_t block_row, uint64_t total_rows,
+                                                   uint64_t *dst_valid) {
+    if (dst_valid == nullptr) return;
+    const uint32_t tid = threadIdx.x;
+    const int pred = (valid_flag != 0u) ? 1 : 0;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) dst_valid[word_idx] = word;
+        }
+        return;
+    }
+    const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+    if ((tid & 31u) == 0u) {
+        const uint32_t base = (tid >> 5u) * 4u;
+        s_valid[base + 0u] = static_cast<uint8_t>(m & 0xFFu);
+        s_valid[base + 1u] = static_cast<uint8_t>((m >> 8u) & 0xFFu);
+        s_valid[base + 2u] = static_cast<uint8_t>((m >> 16u) & 0xFFu);
+        s_valid[base + 3u] = static_cast<uint8_t>((m >> 24u) & 0xFFu);
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
+        if ((word_idx << 6u) < total_rows) {
+            const uint32_t base = tid * 8u;
             uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_valid[base + b] != 0u) word |= (1ULL << b);
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                word |= static_cast<uint64_t>(s_valid[base + b]) << (b * 8u);
             }
             dst_valid[word_idx] = word;
         }

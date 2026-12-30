@@ -420,7 +420,7 @@ bool ShouldUseFixedCompTileStreaming(const GpuFixedCompCol &col) {
     size_t budget = 0u;
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         budget = Store().Budget();
     }
     return flat_bytes > budget / 3u;
@@ -663,7 +663,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
             Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
         const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
         const bool store_over_half = (limit > 0u && Store().used_bytes > limit / 2u);
         auto has_explicit_vram_budget = [&]() -> bool {
@@ -738,7 +738,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
                 tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
+            std::unique_lock<std::shared_mutex> lk(Store().mu);
             while (freed < static_cast<uint64_t>(need_bytes)) {
                 size_t sub_bytes = 0u;
                 if (!Store().TrimOneSoftCacheLocked(garbage, entry.get(), &sub_bytes,
@@ -1021,7 +1021,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         fc.vram_bytes * 100u >= flat_bytes * 45u) {
         const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
+        std::unique_lock<std::shared_mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
         const size_t base_used =
             (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;

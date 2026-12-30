@@ -1702,7 +1702,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         {
                             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
                                 tenzza::runtime::lock_order::kStoreMu);
-                            std::lock_guard<std::mutex> lk(Store().mu);
+                            std::unique_lock<std::shared_mutex> lk(Store().mu);
                             evicted = Store().EvictOneOldestLocked(garbage);
                         }
                         garbage.clear();
