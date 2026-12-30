@@ -1,5 +1,6 @@
 #include "rtc_loader.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <dlfcn.h>
@@ -72,6 +73,9 @@ struct Rtc {
     int (*push)(void *) = nullptr;
     int (*pop)(void **) = nullptr;
     int (*load)(void **, const void *, unsigned, int *, void **) = nullptr;
+    int (*dev_attr)(int *, int, int) = nullptr;
+    int (*func_get_attr)(int *, int, void *) = nullptr;
+    int (*func_set_attr)(void *, int, int) = nullptr;
 
     void ResolveAll() {
         compiler_ready =
@@ -96,6 +100,9 @@ struct Rtc {
             driver.Resolve(load, "cuModuleLoadDataEx") &&
             driver.Resolve(lookup, "cuModuleGetFunction") &&
             driver.Resolve(launch, "cuLaunchKernel") && driver.Resolve(unload, "cuModuleUnload");
+        (void)driver.Resolve(dev_attr, "cuDeviceGetAttribute");
+        (void)driver.Resolve(func_get_attr, "cuFuncGetAttribute");
+        (void)driver.Resolve(func_set_attr, "cuFuncSetAttribute");
     }
 #else
     Library compiler{"libhiprtc.so.6", "libhiprtc.so.5", "libhiprtc.so"};
@@ -103,6 +110,8 @@ struct Rtc {
     int (*current)(int *) = nullptr;
     int (*set)(int) = nullptr;
     int (*load)(void **, const void *) = nullptr;
+    int (*dev_attr)(int *, int, int) = nullptr;
+    int (*func_set_attr)(const void *, int, int) = nullptr;
 
     void ResolveAll() {
         compiler_ready =
@@ -120,6 +129,8 @@ struct Rtc {
             driver.Resolve(lookup, "hipModuleGetFunction") &&
             driver.Resolve(launch, "hipModuleLaunchKernel") &&
             driver.Resolve(unload, "hipModuleUnload");
+        (void)driver.Resolve(dev_attr, "hipDeviceGetAttribute");
+        (void)driver.Resolve(func_set_attr, "hipFuncSetAttribute");
     }
 #endif
 };
@@ -236,6 +247,9 @@ struct CompiledJitModule::State {
     void *module = nullptr;
     void *function = nullptr;
     int device = -1;
+    uint32_t default_dyn_smem = 49152u;
+    uint32_t max_dyn_smem = 49152u;
+    mutable std::atomic<uint32_t> configured_dyn_smem{49152u};
 #ifndef TENZZA_GPU_BACKEND_ROCM
     void *context = nullptr;
 
@@ -244,8 +258,34 @@ struct CompiledJitModule::State {
         if (api->push(context) != 0) return false;
         const bool ready = api->load(&module, data, 0, nullptr, nullptr) == 0 &&
                            api->lookup(&function, module, entry) == 0;
+        if (ready) {
+            int st_b = 0, def_b = 49152, opt_b = 49152;
+            if (api->func_get_attr) (void)api->func_get_attr(&st_b, 1, function);
+            if (api->dev_attr) {
+                if (api->dev_attr(&def_b, 8, device) != 0 || def_b <= 0) def_b = 49152;
+                if (api->dev_attr(&opt_b, 97, device) != 0 || opt_b < def_b) opt_b = def_b;
+            }
+            const uint32_t sb = (st_b > 0) ? static_cast<uint32_t>(st_b) : 0u;
+            default_dyn_smem = (static_cast<uint32_t>(def_b) > sb) ? (static_cast<uint32_t>(def_b) - sb) : 0u;
+            max_dyn_smem = (api->func_set_attr && static_cast<uint32_t>(opt_b) > sb)
+                               ? (static_cast<uint32_t>(opt_b) - sb) : default_dyn_smem;
+            configured_dyn_smem.store(default_dyn_smem, std::memory_order_relaxed);
+        }
         void *popped = nullptr;
         return api->pop(&popped) == 0 && ready;
+    }
+
+    bool ConfigureDynSmem(uint32_t bytes) const {
+        uint32_t cur = configured_dyn_smem.load(std::memory_order_acquire);
+        if (bytes <= cur) return true;
+        if (bytes > max_dyn_smem || !api->func_set_attr || !context) return false;
+        if (api->push(context) != 0) return false;
+        const int rc = api->func_set_attr(function, 8, static_cast<int>(bytes));
+        void *popped = nullptr;
+        const int pop_rc = api->pop(&popped);
+        if (rc != 0 || pop_rc != 0) return false;
+        while (cur < bytes && !configured_dyn_smem.compare_exchange_weak(cur, bytes, std::memory_order_acq_rel)) {}
+        return true;
     }
 
     ~State() {
@@ -259,7 +299,21 @@ struct CompiledJitModule::State {
     }
 #else
     bool Load(const void *data, const char *entry) {
-        return api->load(&module, data) == 0 && api->lookup(&function, module, entry) == 0;
+        if (api->load(&module, data) != 0 || api->lookup(&function, module, entry) != 0) return false;
+        int def_b = 65536;
+        if (api->dev_attr && (api->dev_attr(&def_b, 66, device) != 0 || def_b <= 0)) def_b = 65536;
+        default_dyn_smem = max_dyn_smem = static_cast<uint32_t>(def_b);
+        configured_dyn_smem.store(default_dyn_smem, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool ConfigureDynSmem(uint32_t bytes) const {
+        if (bytes <= configured_dyn_smem.load(std::memory_order_acquire)) return true;
+        if (bytes > max_dyn_smem || !api->func_set_attr) return false;
+        if (api->func_set_attr(function, 8, static_cast<int>(bytes)) != 0) return false;
+        uint32_t cur = configured_dyn_smem.load(std::memory_order_acquire);
+        while (cur < bytes && !configured_dyn_smem.compare_exchange_weak(cur, bytes, std::memory_order_acq_rel)) {}
+        return true;
     }
 
     ~State() {
@@ -275,10 +329,20 @@ struct CompiledJitModule::State {
 
 CompiledJitModule::~CompiledJitModule() = default;
 
-bool CompiledJitModule::Launch(unsigned grid, unsigned block, void *stream, void **args) const {
-    return grid && block && args &&
-           state_->api->launch(state_->function, grid, 1, 1, block, 1, 1, 0, stream, args,
-                               nullptr) == 0;
+uint32_t CompiledJitModule::MaxDynamicSharedMemoryBytes() const noexcept {
+    return state_ ? state_->max_dyn_smem : 0u;
+}
+
+bool CompiledJitModule::SetMaxDynamicSharedMemoryBytes(uint32_t bytes) const {
+    return state_ && state_->ConfigureDynSmem(bytes);
+}
+
+bool CompiledJitModule::Launch(unsigned grid, unsigned block, void *stream, void **args,
+                               unsigned shared_mem_bytes) const {
+    if (!grid || !block || !args || !state_) return false;
+    if (shared_mem_bytes > 0u && !state_->ConfigureDynSmem(shared_mem_bytes)) return false;
+    return state_->api->launch(state_->function, grid, 1, 1, block, 1, 1, shared_mem_bytes, stream,
+                               args, nullptr) == 0;
 }
 
 bool RtcAvailable() {

@@ -460,6 +460,20 @@ bool SourceBrick::EmitColumnLoadIfNeeded(BrickEmitContext &ctx,
         ctx.col_loaded[load_id] = true;
         return true;
     }
+    case StageSourceKind::VARCHAR_SHORT_STR128: {
+        ctx.flags.short_str128 = true;
+        if (col.has_nulls != 0u) {
+            ctx.flags.bit_valid = true;
+            out += indent + "const bool c" + id + "_ok = bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "u].valid), " + row + "); (void)c" + id + "_ok;\n";
+        } else {
+            out += indent + "const bool c" + id + "_ok = true; (void)c" + id + "_ok;\n";
+        }
+        out += indent + "StageShortStr128 c" + id + "_v{0ULL, 0ULL};\n" + indent +
+               "if (!packShortStrKey128(static_cast<const StageVarcharFlatDesc*>(d_cols->d_flat[" + id + "u].data), " + row + ", c" + id + "_ok, c" + id + "_v)) { local_fb = true; local_aborted = true;" +
+               (ctx.in_row_do_loop ? " active = false; break;" : "") + " }\n";
+        ctx.col_loaded[load_id] = true;
+        return true;
+    }
     case StageSourceKind::ROW_ID_ARANGE: {
         const string type = ctx.dialect.ScalarTypeName(col.dtype);
         if (type.empty()) return FailCtx(ctx, "SourceBrick: unsupported ROW_ID_ARANGE dtype");
@@ -864,7 +878,11 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         return true;
     }
 
-    const string type = is_varchar_reg ? "uint32_t" : ctx.dialect.ScalarTypeName(dt);
+    const bool is_short_str = is_varchar_reg && op == TENZZA_EOP_COLUMN &&
+                              ins.load_id < ctx.ir.col_loads.Size() &&
+                              ctx.ir.col_loads.entries[ins.load_id].source_kind == StageSourceKind::VARCHAR_SHORT_STR128;
+    const string type = is_short_str ? "StageShortStr128" : (is_varchar_reg ? "uint32_t" : ctx.dialect.ScalarTypeName(dt));
+    if (is_short_str) ctx.flags.short_str128 = true;
     if (type.empty()) {
         return FailCtx(ctx, "ComputeBrick: empty ScalarTypeName");
     }
@@ -924,7 +942,8 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
             return false;
         }
         const string cid = to_string(ins.load_id);
-        rhs = "Cell<" + type + ">{static_cast<" + type + ">(c" + cid + "_v), c" + cid + "_ok, false}";
+        rhs = is_short_str ? ("Cell<StageShortStr128>{c" + cid + "_v, c" + cid + "_ok, false}")
+                           : ("Cell<" + type + ">{static_cast<" + type + ">(c" + cid + "_v), c" + cid + "_ok, false}");
         break;
     }
     case TENZZA_EOP_CONSTANT:
@@ -956,6 +975,7 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
               "ULL * num_rows + " + ctx.row_var + "] : Byte(2))";
         break;
     case TENZZA_EOP_REFERENCE:
+        strict = false;
         rhs = first;
         break;
     case TENZZA_EOP_CASE_WHEN:

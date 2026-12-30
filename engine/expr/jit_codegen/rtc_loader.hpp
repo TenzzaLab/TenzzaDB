@@ -34,7 +34,10 @@ public:
     ~CompiledJitModule();
     CompiledJitModule(const CompiledJitModule &) = delete;
     CompiledJitModule &operator=(const CompiledJitModule &) = delete;
-    bool Launch(unsigned grid, unsigned block, void *stream, void **args) const;
+    bool Launch(unsigned grid, unsigned block, void *stream, void **args,
+                unsigned shared_mem_bytes = 0u) const;
+    uint32_t MaxDynamicSharedMemoryBytes() const noexcept;
+    bool SetMaxDynamicSharedMemoryBytes(uint32_t bytes) const;
 
 private:
     friend std::shared_ptr<CompiledJitModule> LoadFromBinaryBytes(const std::vector<uint8_t> &,

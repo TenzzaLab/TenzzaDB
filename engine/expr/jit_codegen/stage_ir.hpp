@@ -59,6 +59,7 @@ inline constexpr uint32_t kStageMaxFilters = StageComplexityBudget::kStageMaxFil
 inline constexpr uint32_t kStageMaxProbes = StageComplexityBudget::kStageMaxProbes;
 inline constexpr uint32_t kStageMaxKeys = StageComplexityBudget::kStageMaxKeys;
 inline constexpr uint32_t kStageMaxAggs = StageComplexityBudget::kStageMaxAggs;
+inline constexpr uint32_t kStageMaxGroupedAggs = StageComplexityBudget::kStageMaxAggs;
 inline constexpr uint32_t kStageMaxTopKBound = StageComplexityBudget::kStageMaxTopKBound;
 inline constexpr uint32_t kStageMaxTopKKeys = StageComplexityBudget::kStageMaxTopKKeys;
 
@@ -77,7 +78,8 @@ enum class StageSourceKind : uint8_t {
     VARCHAR_DICT_REF = 2u,
     VARCHAR_DICT_TRANSIENT = 3u,
     ROW_ID_ARANGE = 4u,
-    INDEXED_GATHER = 5u
+    INDEXED_GATHER = 5u,
+    VARCHAR_SHORT_STR128 = 6u
 };
 
 enum class StageFilterKind : uint8_t {
@@ -270,6 +272,7 @@ struct StageSinkSpec {
         kStageNoReg, kStageNoReg, kStageNoReg, kStageNoReg};
     int32_t key_dtypes[kStageMaxKeys] = {};
     uint8_t key_is_dict_u32[kStageMaxKeys] = {};
+    uint8_t key_is_short_str128[kStageMaxKeys] = {};
     StageAggItemSpec aggs[kStageMaxAggs] = {};
 
     // TopK (TOPN_BLOCK)

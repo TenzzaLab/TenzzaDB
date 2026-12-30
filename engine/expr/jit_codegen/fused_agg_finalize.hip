@@ -99,6 +99,11 @@ __device__ __forceinline__ void WriteZeroKeyDst(const FusedFinalKeyDesc &kd, uin
     case TENZZA_DTYPE_F32: static_cast<float *>(kd.dst_data)[idx] = 0.0f; break;
     case TENZZA_DTYPE_F64: static_cast<double *>(kd.dst_data)[idx] = 0.0; break;
     case TENZZA_DTYPE_I128: static_cast<TenzzaI128 *>(kd.dst_data)[idx] = TenzzaI128{0ULL, 0LL}; break;
+    case TENZZA_DTYPE_VARCHAR: {
+        auto *p = static_cast<uint64_t *>(kd.dst_data);
+        p[idx * 2ULL] = ~0ULL; p[idx * 2ULL + 1ULL] = ~0ULL;
+        break;
+    }
     default: WriteU64IntDst(kd.dst_data, kd.dtype, idx, 0ULL); break;
     }
 }
@@ -160,6 +165,7 @@ __device__ __forceinline__ uint8_t FinalizeAggValueDev(
     switch (d.agg_op) {
     case TENZZA_AGG_OP_COUNT_STAR:
     case TENZZA_AGG_OP_COUNT:
+    case TENZZA_AGG_OP_COUNT_DISTINCT:
         WriteU64IntDst(d.dst_data, d.dst_dtype, dst_i, u0);
         return 1u;
     case TENZZA_AGG_OP_SUM_I128: {
@@ -224,7 +230,8 @@ __device__ __forceinline__ uint8_t FinalizeAggValueDev(
 __device__ __forceinline__ void CombineA0PartialDev(uint8_t agg_op, uint8_t input_dtype,
                                                     uint8_t is_int_avg, StageA0Partial &dst,
                                                     const StageA0Partial &src) {
-    if (agg_op == TENZZA_AGG_OP_COUNT_STAR || agg_op == TENZZA_AGG_OP_COUNT) {
+    if (agg_op == TENZZA_AGG_OP_COUNT_STAR || agg_op == TENZZA_AGG_OP_COUNT ||
+        agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
         dst.u0 += src.u0;
         return;
     }
@@ -446,6 +453,10 @@ __global__ void FusedBFinalizeFromSlotsKernel(
                             static_cast<TenzzaI128 *>(kd.dst_data)[i] =
                                 TenzzaI128{w0, static_cast<int64_t>(w1)};
                             vf = 1u;
+                        } else if (num_keys == 1u && kd.dtype == TENZZA_DTYPE_VARCHAR && kd.is_dict_code == 0u) {
+                            auto *p = static_cast<uint64_t *>(kd.dst_data);
+                            p[i * 2ULL] = w0; p[i * 2ULL + 1ULL] = w1;
+                            vf = 1u;
                         } else {
                             const uint64_t raw =
                                 ExtractBitsFrom3Words(w0, w1, 0ULL, kd.bit_offset, kd.val_bits);
@@ -482,7 +493,8 @@ __global__ void FusedBFinalizeFromSlotsKernel(
             if (active) {
                 uint64_t u0 = 0ULL, u1 = 0ULL, u2 = 0ULL, cnt = 0ULL;
                 double fsum = 0.0;
-                if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR || ad.agg_op == TENZZA_AGG_OP_COUNT) {
+                if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR || ad.agg_op == TENZZA_AGG_OP_COUNT ||
+                    ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
                     u0 = sp.u64_a[sl];
                 } else if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 ||
                            (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {

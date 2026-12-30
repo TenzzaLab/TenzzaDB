@@ -60,6 +60,9 @@ struct StagePreludeFlags {
     bool atomic_f64 = false;         // atomicAddF64
     bool atomic_minmax = false;      // atomicMinU64, atomicMaxU64
     bool atomic_i192 = false;        // 192-bit checked SUM accumulator atomic
+    bool atomic_acqrel = false;      // Wait-free acquire/release loads & stores (0 __threadfence)
+    bool short_str128 = false;       // 15-byte inline ShortStrKey128 flat VARCHAR key codec
+    bool warp_match = false;         // Portable __match_any_sync / wave64 warp-dedup helpers
     bool block_chunk = false;        // Tile-aligned contiguous per-block row partitioning
     bool pack_bits_256 = false;      // Portable wave32/wave64 256-row bitmask packer
     bool in_bitset = false;          // InBitset64 O(1) register bitset + wide-span fallback

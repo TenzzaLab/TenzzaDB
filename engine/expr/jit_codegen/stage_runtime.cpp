@@ -923,58 +923,28 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
 
     if (canonical_ir.kind == StageKind::AGG_GROUPED) {
         if (canonical_ir.sink.num_aggs > kStageMaxGroupedAggs) {
-            return FailBuild(error_out, "AGG_GROUPED num_aggs exceeds 8");
+            return FailBuild(error_out, "AGG_GROUPED num_aggs exceeds 16");
+        }
+        bool any_distinct = false;
+        for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a) {
+            if (canonical_ir.sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) any_distinct = true;
         }
         if (canonical_ir.sink.agg_mode == StageAggMode::SMEM_HASH ||
             canonical_ir.sink.agg_mode == StageAggMode::GLOBAL_HASH) {
             StageKeyPackPlan kp{};
             if (!ComputeStageKeyPackPlan(canonical_ir.sink, kp, error_out)) return false;
             if (canonical_ir.sink.agg_mode == StageAggMode::SMEM_HASH) {
+                if (any_distinct) return FailBuild(error_out, "SMEM_HASH unsupported with COUNT_DISTINCT");
                 CudaHipDialect dummy_dialect;
                 BrickEmitContext smem_ctx(canonical_ir, dummy_dialect);
                 uint32_t fixed_smem = 4u + EstimateStageCompCacheSmemBytes(smem_ctx.flags.comp_cfg);
                 for (const auto &il : canonical_ir.in_lists) {
-                    if (il.use_bitset != 0u && !(il.negated != 0u && il.has_null_entry != 0u)) {
-                        fixed_smem += 16u;
-                    }
+                    if (il.use_bitset != 0u && !(il.negated != 0u && il.has_null_entry != 0u)) fixed_smem += 16u;
                 }
-                uint32_t smem_wps = 0u;
-                for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a) {
-                    const auto &ag = canonical_ir.sink.aggs[a];
-                    const int32_t op = (ag.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128)
-                                           ? TENZZA_AGG_OP_SUM_I128
-                                           : ((ag.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128)
-                                                  ? TENZZA_AGG_OP_AVG
-                                                  : ag.agg_op);
-                    if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-                        smem_wps += 1u;
-                    } else if (op == TENZZA_AGG_OP_SUM_I128 ||
-                               (op == TENZZA_AGG_OP_AVG &&
-                                (IsSignedInt(ag.val_dtype) || IsUnsignedInt(ag.val_dtype) ||
-                                 ag.val_dtype == TENZZA_DTYPE_BOOL ||
-                                 ag.val_dtype == TENZZA_DTYPE_I128))) {
-                        smem_wps += 4u;
-                    } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
-                        smem_wps += 2u;
-                    } else {
-                        smem_wps += (ag.val_dtype == TENZZA_DTYPE_I128) ? 4u : 2u;
-                    }
+                const uint32_t dyn_budget = (98304u > fixed_smem) ? (98304u - fixed_smem) : 0u;
+                if (PlanStageSmemHash(canonical_ir.sink, kp, 16u, dyn_budget).replicas == 0u) {
+                    return FailBuild(error_out, "SMEM_HASH budget exceeded");
                 }
-                const uint32_t smem_extra = (kp.key_words == 1u) ? static_cast<uint32_t>(kp.extra_slots) : 0u;
-                const uint32_t key_bps = (kp.key_words == 1u) ? 12u : (kp.key_words == 2u ? 24u : 28u);
-                bool fits = false;
-                for (uint32_t cand : {256u, 128u, 64u, 32u, 16u}) {
-                    const uint32_t ts = cand + smem_extra;
-                    const uint64_t kb = (kp.key_words == 1u)
-                                            ? (static_cast<uint64_t>(cand) * 8ULL + static_cast<uint64_t>(ts) * 4ULL)
-                                            : (static_cast<uint64_t>(ts) * key_bps);
-                    const uint64_t pb = static_cast<uint64_t>(ts) * static_cast<uint64_t>(smem_wps) * 8ULL;
-                    if (fixed_smem + kb + pb <= 36864u) {
-                        fits = true;
-                        break;
-                    }
-                }
-                if (!fits) return FailBuild(error_out, "SMEM_HASH budget exceeded");
             }
         }
     } else if (canonical_ir.kind == StageKind::TOPN_BLOCK) {
@@ -1283,6 +1253,7 @@ bool BuildAggStage(const StageAggBuildInput &spec,
         raw.sink.key_regs[k] = kreg;
         raw.sink.key_dtypes[k] = kdt;
         raw.sink.key_is_dict_u32[k] = spec.key_is_dict_u32[k];
+        raw.sink.key_is_short_str128[k] = spec.key_is_short_str128[k];
     }
 
     for (uint32_t a = 0u; a < spec.num_aggs; ++a) {

@@ -60,6 +60,7 @@ struct StageAggBuildInput {
     uint32_t key_resolved_idx[kStageMaxKeys]{};
     int32_t key_dtypes[kStageMaxKeys]{};
     uint8_t key_is_dict_u32[kStageMaxKeys]{};
+    uint8_t key_is_short_str128[kStageMaxKeys]{};
 
     uint32_t num_aggs = 0u;
     int32_t agg_ops[kStageMaxAggs]{};

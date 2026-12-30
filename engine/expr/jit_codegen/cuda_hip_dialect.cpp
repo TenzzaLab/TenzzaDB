@@ -235,14 +235,100 @@ __device__ __forceinline__ void atomicMaxU64(Word* p, Word v) {
 
 constexpr char kDevAtomicI192[] = R"rtc(
 __device__ __forceinline__ void atomicAddI192(Word* lo_p, Word* hi_p, Word* ext_p, Word vlo, Int vhi, Word vext) {
-    const Word old_lo = atomicAddU64(lo_p, vlo);
-    const Word c0 = ((old_lo + vlo) < old_lo) ? 1ULL : 0ULL;
-    const Word vhi_u = Word(vhi);
+    const Word old_lo = atomicAddU64(lo_p, vlo), c0 = ((old_lo + vlo) < old_lo) ? 1ULL : 0ULL, vhi_u = Word(vhi);
     Word c1 = 0ULL;
     if (vhi_u != 0ULL) { const Word oh = atomicAddU64(hi_p, vhi_u); if ((oh + vhi_u) < oh) c1 += 1ULL; }
-    if (c0 != 0ULL) { if (atomicAddU64(hi_p, 1ULL) == ~0ULL) c1 += 1ULL; }
+    if (c0 != 0ULL && atomicAddU64(hi_p, 1ULL) == ~0ULL) c1 += 1ULL;
     if (vext + c1 != 0ULL) atomicAddU64(ext_p, vext + c1);
 }
+__device__ __forceinline__ void atomicAddU64ToI192(Word* lo_p, Word* hi_p, Word* ext_p, Word val) {
+    const Word old_lo = atomicAddU64(lo_p, val);
+    if ((old_lo + val) < old_lo && atomicAddU64(hi_p, 1ULL) == ~0ULL) atomicAddU64(ext_p, 1ULL);
+}
+__device__ __forceinline__ void atomicAddNarrow64ToI192(Word* lo_p, Word* hi_p, Word* ext_p, Int val) {
+    const Word u = Word(val), old_lo = atomicAddU64(lo_p, u);
+    if (val >= 0) { if ((old_lo + u) < old_lo && atomicAddU64(hi_p, 1ULL) == ~0ULL) atomicAddU64(ext_p, 1ULL); }
+    else if ((old_lo + u) >= old_lo && atomicAddU64(hi_p, ~0ULL) == 0ULL) atomicAddU64(ext_p, ~0ULL);
+}
+)rtc";
+
+constexpr char kDevAtomicAcqRel[] = R"rtc(
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ Word loadAcquireU64(const Word* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { unsigned long long e = cmp; __hip_atomic_compare_exchange_strong(reinterpret_cast<unsigned long long*>(p), &e, val, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); return Word(e); }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+__device__ __forceinline__ Word loadAcquireU64(const Word* p) { Word v; asm volatile("ld.acquire.gpu.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { asm volatile("st.release.gpu.b64 [%0], %1;" :: "l"(p), "l"(v) : "memory"); }
+__device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { uint32_t v; asm volatile("ld.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { asm volatile("st.release.gpu.b32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+__device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { Word r; asm volatile("atom.acquire.gpu.cas.b64 %0, [%1], %2, %3;" : "=l"(r) : "l"(p), "l"(cmp), "l"(val) : "memory"); return r; }
+#else
+__device__ __forceinline__ Word loadAcquireU64(const Word* p) { return atomicAddU64(const_cast<Word*>(p), 0ULL); }
+__device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { atomicExch(reinterpret_cast<unsigned long long*>(p), (unsigned long long)v); }
+__device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { return atomicAdd(const_cast<uint32_t*>(p), 0u); }
+__device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { atomicExch(p, v); }
+__device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { return atomicCasU64(p, cmp, val); }
+#endif
+)rtc";
+
+constexpr char kDevShortStr128[] = R"rtc(
+struct StageShortStr128 { Word k0, k1; };
+struct StageVarcharFlatDesc { const Byte* d_bytes; const uint32_t* d_offs; const uint32_t* d_lens; Word byte_count; };
+__device__ __forceinline__ bool packShortStrKey128(const StageVarcharFlatDesc* desc, Word row, bool is_valid, StageShortStr128& out) {
+    if (!is_valid) { out = {~0ULL, ~0ULL}; return true; }
+    if (!desc || !desc->d_offs) return false;
+    const uint32_t off = desc->d_offs[row], len = desc->d_lens ? desc->d_lens[row] : (desc->d_offs[row + 1ULL] - off);
+    if (len > 15u || Word(off) + Word(len) > desc->byte_count) { out = {0ULL, 0ULL}; return false; }
+    Word hi = 0ULL, lo = Word(len);
+    if (len > 0u) {
+        const Byte* p = desc->d_bytes + off;
+        for (uint32_t i = 0u, nhi = (len < 8u) ? len : 8u; i < nhi; ++i) hi |= Word(p[i]) << (56u - i * 8u);
+        for (uint32_t i = 8u; i < len; ++i) lo |= Word(p[i]) << (56u - (i - 8u) * 8u);
+    }
+    out = {hi, lo}; return true;
+}
+)rtc";
+
+constexpr char kDevWarpMatch[] = R"rtc(
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ Word warpMatchAnyMask(Word am, Word val) {
+    Word eq = 0ULL;
+    #pragma unroll 1
+    for (uint32_t s = 0u, w = uint32_t(warpSize); s < w; ++s) {
+        const Word v = Word(__shfl(static_cast<unsigned long long>(val), static_cast<int>(s)));
+        if (((am >> s) & 1ULL) != 0ULL && v == val) eq |= (1ULL << s);
+    }
+    return eq & am;
+}
+__device__ __forceinline__ bool warpDedupLeader(bool a, Word v) {
+    const Word am = Word(__ballot(a ? 1 : 0)); if (!am) return false;
+    const Word pm = warpMatchAnyMask(am, v);
+    return a && ((threadIdx.x & (uint32_t(warpSize) - 1u)) == uint32_t(__ffsll(static_cast<long long>(pm)) - 1));
+}
+__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word k0, Word k1) {
+    const Word am = Word(__ballot(a ? 1 : 0)); if (!am) return false;
+    const Word pm = warpMatchAnyMask(am, k0) & warpMatchAnyMask(am, k1);
+    return a && ((threadIdx.x & (uint32_t(warpSize) - 1u)) == uint32_t(__ffsll(static_cast<long long>(pm)) - 1));
+}
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+__device__ __forceinline__ Word warpMatchAnyMask(Word am, Word val) { return Word(__match_any_sync(uint32_t(am), val)); }
+__device__ __forceinline__ bool warpDedupLeader(bool a, Word v) {
+    const uint32_t am = __ballot_sync(~0u, a ? 1 : 0); if (!a) return false;
+    return (threadIdx.x & 31u) == uint32_t(__ffs(static_cast<int>(uint32_t(warpMatchAnyMask(Word(am), v)))) - 1);
+}
+__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word k0, Word k1) {
+    const uint32_t am = __ballot_sync(~0u, a ? 1 : 0); if (!a) return false;
+    const uint32_t pm = uint32_t(warpMatchAnyMask(Word(am), k0)) & uint32_t(warpMatchAnyMask(Word(am), k1));
+    return (threadIdx.x & 31u) == uint32_t(__ffs(static_cast<int>(pm)) - 1);
+}
+#else
+__device__ __forceinline__ Word warpMatchAnyMask(Word am, Word) { (void)am; return 1ULL << (threadIdx.x & 31u); }
+__device__ __forceinline__ bool warpDedupLeader(bool a, Word) { return a; }
+__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word, Word) { return a; }
+#endif
 )rtc";
 
 constexpr char kDevBlockChunk[] = R"rtc(
@@ -1323,7 +1409,7 @@ StagePreludeFlags ResolveTransitiveFlags(const StagePreludeFlags &in) {
     if (f.order_key_f32 || f.order_key_f64) { f.float_bits = true; }
     if (f.sip_bloom) { f.hash64 = true; }
     if (f.atomic_f64) { f.float_bits = true; }
-    if (f.atomic_i192) { f.atomic_u64 = true; }
+    if (f.atomic_i192 || f.atomic_acqrel) { f.atomic_u64 = true; }
     return f;
 }
 
@@ -1554,6 +1640,9 @@ void CudaHipDialect::EmitPrelude(const StagePreludeFlags &raw_flags, std::string
     if (f.atomic_f64) out += kDevAtomicF64;
     if (f.atomic_minmax) out += kDevAtomicMinMax;
     if (f.atomic_i192) out += kDevAtomicI192;
+    if (f.atomic_acqrel) out += kDevAtomicAcqRel;
+    if (f.short_str128) out += kDevShortStr128;
+    if (f.warp_match) out += kDevWarpMatch;
     if (f.block_chunk) out += kDevBlockChunk;
     if (f.pack_bits_256) out += kDevPackBits256;
     if (f.in_bitset) out += kDevInBitset64;

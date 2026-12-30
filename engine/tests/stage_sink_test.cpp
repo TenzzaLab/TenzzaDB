@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cassert>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -45,7 +46,8 @@ static_assert(offsetof(StageAggSoaSlotPtrs, f64_a) == 32u);
 static_assert(std::is_standard_layout_v<StageAggSoaDev>);
 static_assert(std::is_trivially_copyable_v<StageAggSoaDev>);
 static_assert(sizeof(StageAggSoaDev) == kStageMaxGroupedAggs * sizeof(StageAggSoaSlotPtrs));
-static_assert(sizeof(StageAggSoaDev) == 320u);
+static_assert(kStageMaxGroupedAggs == 16u);
+static_assert(sizeof(StageAggSoaDev) == 640u);
 static_assert(alignof(StageAggSoaDev) == alignof(StageAggSoaSlotPtrs));
 static_assert(offsetof(StageAggSoaDev, ptrs) == 0u);
 
@@ -57,10 +59,14 @@ void AssertPortableSource(const std::string &src) {
     assert(src.find("cuda_runtime") == std::string::npos);
     assert(src.find("__ballot_sync(0xffffffff") == std::string::npos);
     assert(src.find("__ballot_sync(0xFFFFFFFF") == std::string::npos);
-    assert(src.find("__shfl") == std::string::npos);
+    assert(src.find("__shfl_sync") == std::string::npos);
+    assert(src.find("__shfl_down_sync") == std::string::npos);
+    assert(src.find("__shfl_xor_sync") == std::string::npos);
+    assert(src.find("__shfl_up_sync") == std::string::npos);
     assert(src.find("__syncwarp") == std::string::npos);
     assert(src.find("__any_sync") == std::string::npos);
     assert(src.find("__all_sync") == std::string::npos);
+    assert(src.find("__threadfence()") == std::string::npos);
 }
 
 void AssertNoBitOverlap(const StageKeyPackPlan &plan) {
@@ -310,7 +316,7 @@ void TestUngroupedReduceSink() {
     {
         StageIR bad = ir;
         bad.sink.num_aggs = 1u;
-        bad.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_DISTINCT, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        bad.sink.aggs[0] = {TENZZA_AGG_OP_VAR_SAMP, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
         assert(!CanonicalizeAndEmit(emitter, bad).ok);
 
         bad.sink.aggs[0] = {TENZZA_AGG_OP_COUNT, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_VARCHAR_CHAR_LEN, {}};
@@ -324,6 +330,22 @@ void TestUngroupedReduceSink() {
 
         bad.sink.aggs[0] = {TENZZA_AGG_OP_AVG_CHECKED_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_F64, 0u, 1u, 0u, 0u, 1u, TENZZA_AGG_VAL_IDENTITY, {}};
         assert(!CanonicalizeAndEmit(emitter, bad).ok);
+    }
+
+    // Ungrouped COUNT(DISTINCT) with portable warp-dedup (__match_any_sync + HIP wave64 fallback).
+    {
+        StageIR cd = ir;
+        cd.sink.num_aggs = 2u;
+        cd.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        cd.sink.aggs[1] = {TENZZA_AGG_OP_COUNT_DISTINCT, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        const auto cd_res = CanonicalizeAndEmit(emitter, cd);
+        assert(cd_res.ok);
+        AssertPortableSource(cd_res.source);
+        assert(cd_res.source.find("warpMatchAnyMask(") != std::string::npos);
+        assert(cd_res.source.find("__match_any_sync(") != std::string::npos);
+        assert(cd_res.source.find("warpDedupLeader(") != std::string::npos);
+        assert(cd_res.source.find("insertDistinctPair(") != std::string::npos);
+        assert(cd_res.source.find("d_distinct_soa") != std::string::npos);
     }
 }
 
@@ -368,12 +390,17 @@ void TestGroupedAggSinks() {
         assert(res.source.find("0xFFFFFFFFu") != std::string::npos);
         // P1-2: s_stop must capture local_ovf || local_fb even if d_flags == nullptr.
         assert(res.source.find("if (local_ovf || local_fb || local_aborted) atomicOr(&s_stop, 1u);") != std::string::npos);
-        // P2: lookupSmem128 uses volatile stores + __threadfence_block() instead of 64-bit SMEM atomicExch.
-        assert(res.source.find("*reinterpret_cast<volatile Word*>(&rk0[s]) = k0;") != std::string::npos);
-        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s])") == std::string::npos);
+        // P1-3a: dynamic replicated SMEM + 1-entry register coalescer + wait-free acquire/release global HT.
+        assert(res.source.find("extern __shared__ Word s_dyn[];") != std::string::npos);
+        assert(res.source.find("uint32_t smem_replicas") != std::string::npos);
+        assert(res.source.find("uint32_t smem_cap") != std::string::npos);
+        assert(res.source.find("tid & (smem_replicas - 1u)") != std::string::npos);
+        assert(res.source.find("coal_c0") != std::string::npos);
+        assert(res.source.find("storeReleaseU64(") != std::string::npos);
+        assert(res.source.find("loadAcquireU64(") != std::string::npos);
     }
 
-    // 2. SmemHashAggSink: 6-key 192b + 8 I128 aggs (with checked I128) stays <= 36 KiB SMEM.
+    // 2. SmemHashAggSink: 6-key 192b + 8 I128 aggs (with checked I128) stays <= 36 KiB SMEM; 16 aggs supported!
     {
         StageIR ir{};
         ir.kind = StageKind::AGG_GROUPED;
@@ -402,15 +429,24 @@ void TestGroupedAggSinks() {
         assert(res.source.find("lookupSmem192(") != std::string::npos);
         assert(res.source.find("probeGlobal192(") != std::string::npos);
         assert(res.source.find("atomicMinMaxI128(") != std::string::npos);
+        assert(res.source.find("storeReleaseU32(") != std::string::npos);
+        assert(res.source.find("loadAcquireU32(") != std::string::npos);
         assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
         assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi)") != std::string::npos);
-        assert(res.source.find("*reinterpret_cast<volatile Word*>(&rk2[s]) = k2;") != std::string::npos);
-        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk2[s])") == std::string::npos);
 
-        // Fail-closed when num_aggs > 8.
-        ir.sink.num_aggs = 9u;
-        ir.sink.aggs[8] = ir.sink.aggs[0];
-        assert(!CanonicalizeAndEmit(emitter, ir).ok);
+        // P1-3a: 16 grouped aggs succeed cleanly with ptrs[16]!
+        ir.sink.num_aggs = 16u;
+        for (uint8_t a = 8u; a < 16u; ++a) ir.sink.aggs[a] = ir.sink.aggs[a % 8u];
+        const auto res16 = CanonicalizeAndEmit(emitter, ir);
+        assert(res16.ok);
+        AssertPortableSource(res16.source);
+        assert(res16.source.find("StageAggSoaSlotPtrs ptrs[16];") != std::string::npos);
+        assert(res16.source.find("d_soa->ptrs[15u]") != std::string::npos);
+
+        // Fail-closed when num_aggs > 16.
+        ir.sink.num_aggs = 17u;
+        StageIR canon_bad; StageLiteralBindings bind_bad; StageSignature sig_bad; std::string err_bad;
+        assert(!CanonicalizeStageIR(ir, canon_bad, bind_bad, sig_bad, err_bad));
     }
 
     // 3. GlobalHashAggSink: 1-key I128 + checked I128 SUM/AVG + I128 MIN/MAX + F64 SUM/MAX, no SMEM HT.
@@ -474,11 +510,15 @@ void TestGroupedAggSinks() {
         assert(res.source.find("Word direct_min_key") != std::string::npos);
         assert(res.source.find("Word direct_range") != std::string::npos);
         assert(res.source.find("if (extra_slots < 2u || ht_cap >= 0xFFFFFFFEULL)") != std::string::npos);
-        assert(res.source.find("slot = uint32_t(ht_cap + 1ULL);") != std::string::npos);
+        assert(res.source.find("uint32_t(ht_cap + 1ULL)") != std::string::npos);
         assert(res.source.find("if (extra_slots < 1u || ht_cap >= 0xFFFFFFFFULL)") != std::string::npos);
-        assert(res.source.find("slot = uint32_t(ht_cap);") != std::string::npos);
-        assert(res.source.find("const Word _enc_k = encodeOrder64(") != std::string::npos);
-        assert(res.source.find("d_ht_k0[slot] = _enc_k;") != std::string::npos);
+        assert(res.source.find("uint32_t(ht_cap)") != std::string::npos);
+        assert(res.source.find("uint32_t smem_replicas") != std::string::npos);
+        assert(res.source.find("extern __shared__ Word s_dyn[];") != std::string::npos);
+        assert(res.source.find("tid & (smem_replicas - 1u)") != std::string::npos);
+        assert(res.source.find("last_slot") != std::string::npos);
+        assert(res.source.find("_enc_k = encodeOrder64(") != std::string::npos);
+        assert(res.source.find("d_ht_k0[") != std::string::npos);
         assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
         assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi)") != std::string::npos);
 
@@ -754,6 +794,186 @@ void TestCustomSinkOverrideStillWorks() {
     assert(res.ok && res.source.find("override_marker") != std::string::npos);
 }
 
+// Host verification of P1-3a 1-atomic narrow64->I192 & U64->I192 carry/borrow exactness.
+void TestNarrow64ToI192Arithmetic() {
+    struct Acc192 { uint64_t lo = 0ULL, hi = 0ULL, ext = 0ULL; };
+    auto add_s64 = [](Acc192 &a, int64_t val) {
+        const uint64_t u = static_cast<uint64_t>(val);
+        const uint64_t old_lo = a.lo;
+        a.lo += u;
+        if (val >= 0) {
+            if ((old_lo + u) < old_lo) { if (a.hi++ == ~0ULL) ++a.ext; }
+        } else {
+            if ((old_lo + u) >= old_lo) { if (a.hi-- == 0ULL) --a.ext; }
+        }
+    };
+    auto add_u64 = [](Acc192 &a, uint64_t val) {
+        const uint64_t old_lo = a.lo;
+        a.lo += val;
+        if ((old_lo + val) < old_lo) { if (a.hi++ == ~0ULL) ++a.ext; }
+    };
+    auto add_ref = [](Acc192 &r, uint64_t vlo, uint64_t vhi, uint64_t vext) {
+        const uint64_t nl = r.lo + vlo, c0 = (nl < r.lo) ? 1ULL : 0ULL;
+        const uint64_t nh0 = r.hi + vhi, c1a = (nh0 < r.hi) ? 1ULL : 0ULL;
+        const uint64_t nh = nh0 + c0, c1b = (nh < nh0) ? 1ULL : 0ULL;
+        r.lo = nl; r.hi = nh; r.ext += vext + c1a + c1b;
+    };
+
+    // 1. Edge transitions around 0, -1, +1, INT64_MIN, INT64_MAX, and +/- 2^64.
+    Acc192 a{}, ref{};
+    const int64_t edges[] = {
+        0LL, -1LL, -1LL, 1LL, 1LL,
+        INT64_MIN, INT64_MIN, INT64_MIN,
+        INT64_MAX, INT64_MAX, INT64_MAX,
+        1LL, -1LL, INT64_MIN, -1LL, 2LL, INT64_MAX, 1LL, INT64_MIN, INT64_MIN
+    };
+    for (int64_t v : edges) {
+        add_s64(a, v);
+        const uint64_t ext = (v < 0) ? ~0ULL : 0ULL;
+        add_ref(ref, static_cast<uint64_t>(v), ext, ext);
+        assert(a.lo == ref.lo && a.hi == ref.hi && a.ext == ref.ext);
+    }
+
+    // 2. Positive & negative 2^128 boundary crossings!
+    Acc192 pos{~0ULL, ~0ULL, 0ULL};
+    add_s64(pos, 1LL);
+    assert(pos.lo == 0ULL && pos.hi == 0ULL && pos.ext == 1ULL);
+    add_s64(pos, -1LL);
+    assert(pos.lo == ~0ULL && pos.hi == ~0ULL && pos.ext == 0ULL);
+
+    Acc192 neg{0ULL, 0ULL, ~0ULL}; // -2^128
+    add_s64(neg, -1LL);
+    assert(neg.lo == ~0ULL && neg.hi == ~0ULL && neg.ext == ~1ULL);
+    add_s64(neg, 1LL);
+    assert(neg.lo == 0ULL && neg.hi == 0ULL && neg.ext == ~0ULL);
+
+    // 3. Unsigned U64 -> I192 boundary crossing past 2^128.
+    Acc192 ua{~0ULL, ~0ULL, 0ULL}, uref = ua;
+    for (uint64_t v : {0ULL, 1ULL, ~0ULL, 0x8000000000000000ULL, ~0ULL}) {
+        add_u64(ua, v);
+        add_ref(uref, v, 0ULL, 0ULL);
+        assert(ua.lo == uref.lo && ua.hi == uref.hi && ua.ext == uref.ext);
+    }
+}
+
+void TestOp2SkewResistantParity() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+
+    // 1. PlanStageDirectSmem: 8x -> 4x -> 1x -> 0 fallback cleanly.
+    {
+        StageSinkSpec s{};
+        s.kind = StageKind::AGG_GROUPED;
+        s.agg_mode = StageAggMode::DIRECT_ARRAY;
+        s.num_keys = 1u; s.key_dtypes[0] = TENZZA_DTYPE_I32;
+        s.num_aggs = 2u;
+        s.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        s.aggs[1] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        const auto p8 = PlanStageDirectSmem(s, 64ULL, 2u, 45056u);
+        assert(p8.replicas == 8u && p8.stride_slots == 66u && p8.dyn_smem_bytes <= 45056u);
+        const auto p4 = PlanStageDirectSmem(s, 64ULL, 2u, 16384u);
+        assert(p4.replicas == 4u && p4.dyn_smem_bytes <= 16384u);
+        const auto p1 = PlanStageDirectSmem(s, 64ULL, 2u, 4096u);
+        assert(p1.replicas == 1u && p1.dyn_smem_bytes <= 4096u);
+        const auto p0 = PlanStageDirectSmem(s, 4096ULL, 2u, 98304u);
+        assert(p0.replicas == 0u && p0.dyn_smem_bytes == 0u);
+    }
+
+    // 2. PlanStageSmemHash: 8x replicated low-NDV, 2048-slot dynamic SMEM, and 0 fallback.
+    {
+        StageSinkSpec s{};
+        s.kind = StageKind::AGG_GROUPED;
+        s.agg_mode = StageAggMode::SMEM_HASH;
+        s.num_keys = 1u; s.key_dtypes[0] = TENZZA_DTYPE_I64;
+        s.num_aggs = 1u;
+        s.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        StageKeyPackPlan kp{}; std::string err;
+        assert(ComputeStageKeyPackPlan(s, kp, err));
+
+        const auto r8 = PlanStageSmemHash(s, kp, 16ULL, 45056u);
+        assert(r8.replicas == 8u && r8.smem_cap >= 16u && r8.dyn_smem_bytes <= 45056u);
+        const auto c2048 = PlanStageSmemHash(s, kp, 1000ULL, 98304u);
+        assert(c2048.replicas == 1u && c2048.smem_cap == 2048u && c2048.dyn_smem_bytes <= 98304u);
+        const auto c_small = PlanStageSmemHash(s, kp, 1000ULL, 16384u);
+        assert(c_small.replicas == 1u && c_small.smem_cap < 2048u && c_small.dyn_smem_bytes <= 16384u);
+        const auto c_zero = PlanStageSmemHash(s, kp, 1000ULL, 128u);
+        assert(c_zero.replicas == 0u);
+    }
+
+    // 3. Narrow64 -> I192 + volatile SUM count check vs exact AVG count + wait-free GLOBAL_HASH.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_GROUPED;
+        ir.columns = {
+            {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_U32, StageSourceKind::FLAT, 1u, 0u, 2u, 0u, kStageNoReg, 0u},
+        };
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64), MakeColInstr(1u, 1u, TENZZA_DTYPE_I64), MakeColInstr(2u, 2u, TENZZA_DTYPE_U32)};
+        ir.sink.kind = StageKind::AGG_GROUPED;
+        ir.sink.agg_mode = StageAggMode::GLOBAL_HASH;
+        ir.sink.num_keys = 2u;
+        ir.sink.key_regs[0] = 0u; ir.sink.key_dtypes[0] = TENZZA_DTYPE_I64;
+        ir.sink.key_regs[1] = 1u; ir.sink.key_dtypes[1] = TENZZA_DTYPE_I64;
+        ir.sink.num_aggs = 4u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[1] = {TENZZA_AGG_OP_AVG, TENZZA_DTYPE_I64, TENZZA_DTYPE_F64, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[2] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_U32, TENZZA_DTYPE_I128, 2u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[3] = {TENZZA_AGG_OP_COUNT_DISTINCT, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        const auto res = CanonicalizeAndEmit(emitter, ir);
+        assert(res.ok);
+        AssertPortableSource(res.source);
+        assert(res.source.find("atomicAddNarrow64ToI192(") != std::string::npos);
+        assert(res.source.find("atomicAddU64ToI192(") != std::string::npos);
+        assert(res.source.find("ld.acquire.gpu.b64") != std::string::npos);
+        assert(res.source.find("st.release.gpu.b64") != std::string::npos);
+        assert(res.source.find("__hip_atomic_load") != std::string::npos);
+        assert(res.source.find("__hip_atomic_store") != std::string::npos);
+        assert(res.source.find("if (*reinterpret_cast<const volatile Word*>(&d_soa->ptrs[0u].u64_d[gslot]) == 0ULL)") != std::string::npos);
+        assert(res.source.find("atomicAddU64(&d_soa->ptrs[1u].u64_d[gslot], 1ULL)") != std::string::npos);
+        assert(res.source.find("warpDedupLeaderPair(") != std::string::npos);
+        assert(res.source.find("__match_any_sync(") != std::string::npos);
+
+        // SMEM_HASH fails closed with COUNT_DISTINCT.
+        StageIR smem_cd = ir;
+        smem_cd.sink.agg_mode = StageAggMode::SMEM_HASH;
+        assert(!CanonicalizeAndEmit(emitter, smem_cd).ok);
+    }
+
+    // 4. ShortStrKey128: key plan, signature distinction, and emitted packShortStrKey128.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_GROUPED;
+        ir.columns = {
+            {TENZZA_DTYPE_VARCHAR, StageSourceKind::VARCHAR_SHORT_STR128, 1u, 0u, 0u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u},
+        };
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_VARCHAR), MakeColInstr(1u, 1u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::AGG_GROUPED;
+        ir.sink.agg_mode = StageAggMode::GLOBAL_HASH;
+        ir.sink.num_keys = 1u;
+        ir.sink.key_regs[0] = 0u;
+        ir.sink.key_dtypes[0] = TENZZA_DTYPE_VARCHAR;
+        ir.sink.key_is_short_str128[0] = 1u;
+        ir.sink.num_aggs = 1u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        StageKeyPackPlan kp{}; std::string err;
+        assert(ComputeStageKeyPackPlan(ir.sink, kp, err));
+        assert(kp.key_words == 2u && kp.key_is_128 == 1u && kp.fields[0].is_short_str128 == 1u && kp.fields[0].val_bits == 128u);
+
+        const auto res = CanonicalizeAndEmit(emitter, ir);
+        assert(res.ok);
+        AssertPortableSource(res.source);
+        assert(res.source.find("StageShortStr128") != std::string::npos);
+        assert(res.source.find("StageVarcharFlatDesc") != std::string::npos);
+        assert(res.source.find("packShortStrKey128(") != std::string::npos);
+        assert(res.source.find("probeGlobal128(") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -764,6 +984,8 @@ int main() {
     TestRadixScatterSink();
     TestNonCudaHipDialectFailsClosed();
     TestCustomSinkOverrideStillWorks();
+    TestNarrow64ToI192Arithmetic();
+    TestOp2SkewResistantParity();
     std::puts("stage_sink_test: ALL PASSED");
     return 0;
 }

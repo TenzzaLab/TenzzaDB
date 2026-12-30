@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure host C++20/C++23 Aggregation Sink Bricks for Modular StageIR JIT:
-//   - ComputeStageKeyPackPlan (1..8 keys into 64b/128b/192b, DictCodeU32, float, 1-key I128)
-//   - UngroupedReduceSink (AGG_UNGROUPED / UNGROUPED_A0)
-//   - SmemHashAggSink     (AGG_GROUPED   / SMEM_HASH)
-//   - GlobalHashAggSink   (AGG_GROUPED   / GLOBAL_HASH)
-//   - DirectArrayAggSink  (AGG_GROUPED   / DIRECT_ARRAY)
-// Zero CUDA/HIP/Metal runtime headers. All -0.0/NaN order helpers come from CudaHipDialect.
+//   - ComputeStageKeyPackPlan (1..8 keys into 64b/128b/192b, DictCodeU32, ShortStrKey128, float, 1-key I128)
+//   - PlanStageDirectSmem / PlanStageSmemHash (8x/4x/1x replicated dynamic SMEM up to 2048 slots)
+//   - UngroupedReduceSink, SmemHashAggSink, GlobalHashAggSink, DirectArrayAggSink
+// Zero CUDA/HIP/Metal runtime headers. All -0.0/NaN/acq-rel/warp-match helpers come from CudaHipDialect.
 
 #include "expr/jit_codegen/stage_bricks_agg_sink.hpp"
 
@@ -44,29 +42,31 @@ bool IsCheckedI128Item(const StageAggItemSpec &item) noexcept {
            item.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128;
 }
 
+uint32_t NextPow2U32(uint32_t v) noexcept {
+    if (v <= 1u) return 1u;
+    --v; v |= v >> 1u; v |= v >> 2u; v |= v >> 4u; v |= v >> 8u; v |= v >> 16u;
+    return v + 1u;
+}
+
 uint32_t ComputeAggMinBlocks(const StageIR &ir, uint32_t num_comp, uint32_t num_aggs) noexcept {
     bool has_wide = false;
-    for (const auto &e : ir.col_loads.entries) {
-        if (e.dtype == TENZZA_DTYPE_I128) { has_wide = true; break; }
-    }
-    for (uint32_t a = 0u; a < num_aggs && !has_wide; ++a) {
+    for (const auto &e : ir.col_loads.entries) if (e.dtype == TENZZA_DTYPE_I128) { has_wide = true; break; }
+    for (uint32_t a = 0u; a < num_aggs && !has_wide; ++a)
         if (ir.sink.aggs[a].val_dtype == TENZZA_DTYPE_I128 || ir.sink.aggs[a].out_dtype == TENZZA_DTYPE_I128) has_wide = true;
-    }
     return (ir.col_loads.Size() > 8u || num_comp > 4u || has_wide || num_aggs > 6u) ? 2u : 4u;
 }
 
 bool HasExplicitSipClause(const StageIR &ir) noexcept {
-    for (const auto &f : ir.filters) {
-        if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::SIP_BLOOM) return true;
-    }
+    for (const auto &f : ir.filters) if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::SIP_BLOOM) return true;
     return false;
 }
 
-uint8_t KeyNativeBits(int32_t dt, uint8_t is_dict) noexcept {
+uint8_t KeyNativeBits(int32_t dt, uint8_t is_dict, uint8_t is_short_str) noexcept {
+    if (is_short_str != 0u) return (dt == TENZZA_DTYPE_VARCHAR) ? 128u : 0u;
     if (is_dict != 0u) return (dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_VARCHAR) ? 32u : 0u;
     switch (dt) {
     case TENZZA_DTYPE_BOOL: return 1u;
-    case TENZZA_DTYPE_I8:  case TENZZA_DTYPE_U8:  return 8u;
+    case TENZZA_DTYPE_I8: case TENZZA_DTYPE_U8: return 8u;
     case TENZZA_DTYPE_I16: case TENZZA_DTYPE_U16: return 16u;
     case TENZZA_DTYPE_I32: case TENZZA_DTYPE_U32: case TENZZA_DTYPE_F32: return 32u;
     case TENZZA_DTYPE_I64: case TENZZA_DTYPE_U64: case TENZZA_DTYPE_F64: return 64u;
@@ -76,55 +76,34 @@ uint8_t KeyNativeBits(int32_t dt, uint8_t is_dict) noexcept {
 }
 
 bool ValidateAggItem(const StageAggItemSpec &item, uint32_t idx, string &error_out) {
-    if (item.val_transform != TENZZA_AGG_VAL_IDENTITY) {
-        error_out = "AggSink: unsupported val_transform on agg #" + to_string(idx);
-        return false;
-    }
+    if (item.val_transform != TENZZA_AGG_VAL_IDENTITY) { error_out = "AggSink: unsupported val_transform #" + to_string(idx); return false; }
     const int32_t op = item.agg_op;
-    if (IsCheckedI128Item(item)) {
-        const int32_t norm_op = NormalizeAggOp(op);
-        if (!IsNormalizedIntSumOrAvg(norm_op, item.val_dtype) || item.val_dtype != TENZZA_DTYPE_I128) {
-            error_out = "AggSink: checked I128 agg requires SUM/AVG on I128 val_dtype on agg #" + to_string(idx);
-            return false;
-        }
+    if (IsCheckedI128Item(item) && (!IsNormalizedIntSumOrAvg(NormalizeAggOp(op), item.val_dtype) || item.val_dtype != TENZZA_DTYPE_I128)) {
+        error_out = "AggSink: checked I128 requires SUM/AVG on I128 #" + to_string(idx); return false;
     }
     if (op == TENZZA_AGG_OP_COUNT_STAR) return true;
-    if (item.has_val == 0u || item.val_reg >= kStageMaxRegs) {
-        error_out = "AggSink: missing val_reg on agg #" + to_string(idx);
-        return false;
-    }
+    if (item.has_val == 0u || item.val_reg >= kStageMaxRegs) { error_out = "AggSink: missing val_reg #" + to_string(idx); return false; }
     switch (op) {
     case TENZZA_AGG_OP_COUNT:
-        if (!IsNumericOrI128DType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_VARCHAR) {
-            error_out = "AggSink: unsupported COUNT val_dtype on agg #" + to_string(idx);
-            return false;
-        }
+        if (!IsNumericOrI128DType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_VARCHAR) { error_out = "AggSink: bad COUNT dtype"; return false; }
         return true;
-    case TENZZA_AGG_OP_SUM_I128:
-    case TENZZA_AGG_OP_SUM_CHECKED_I128:
-    case TENZZA_AGG_OP_AVG_CHECKED_I128:
-        if (!IsIntLikeDType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_I128) {
-            error_out = "AggSink: integer/I128 val_dtype required on agg #" + to_string(idx);
-            return false;
-        }
+    case TENZZA_AGG_OP_COUNT_DISTINCT:
+        if (!IsIntLikeDType(item.val_dtype) && !IsFloatDType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_VARCHAR) { error_out = "AggSink: bad COUNT_DISTINCT dtype"; return false; }
         return true;
-    case TENZZA_AGG_OP_SUM_F64:
-    case TENZZA_AGG_OP_AVG:
-    case TENZZA_AGG_OP_MIN:
-    case TENZZA_AGG_OP_MAX:
-        if (!IsNumericOrI128DType(item.val_dtype)) {
-            error_out = "AggSink: unsupported val_dtype on agg #" + to_string(idx);
-            return false;
-        }
+    case TENZZA_AGG_OP_SUM_I128: case TENZZA_AGG_OP_SUM_CHECKED_I128: case TENZZA_AGG_OP_AVG_CHECKED_I128:
+        if (!IsIntLikeDType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_I128) { error_out = "AggSink: int/I128 required"; return false; }
+        return true;
+    case TENZZA_AGG_OP_SUM_F64: case TENZZA_AGG_OP_AVG: case TENZZA_AGG_OP_MIN: case TENZZA_AGG_OP_MAX:
+        if (!IsNumericOrI128DType(item.val_dtype)) { error_out = "AggSink: bad agg dtype"; return false; }
         return true;
     default:
-        error_out = "AggSink: unsupported agg_op " + to_string(op) + " on agg #" + to_string(idx);
-        return false;
+        error_out = "AggSink: unsupported agg_op " + to_string(op); return false;
     }
 }
 
 uint32_t SmemWordsForAgg(const StageAggItemSpec &item) noexcept {
     const int32_t op = NormalizeAggOp(item.agg_op);
+    if (op == TENZZA_AGG_OP_COUNT_DISTINCT) return 0u;
     if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) return 1u;
     if (IsNormalizedIntSumOrAvg(op, item.val_dtype)) return 4u;
     if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) return 2u;
@@ -132,10 +111,7 @@ uint32_t SmemWordsForAgg(const StageAggItemSpec &item) noexcept {
 }
 
 struct GroupedAggAnalysis {
-    bool need_f32_ord = false;
-    bool need_f64_ord = false;
-    bool need_mm128 = false;
-    bool any_checked_i128 = false;
+    bool need_f32_ord = false, need_f64_ord = false, need_mm128 = false, any_checked_i128 = false, any_distinct = false;
     uint32_t smem_wps = 0u;
     std::array<uint32_t, kStageMaxGroupedAggs> smem_offs{};
 };
@@ -145,19 +121,19 @@ void AnalyzeGroupedAggs(BrickEmitContext &ctx, GroupedAggAnalysis &out) {
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
         const auto &ag = sink.aggs[a];
         const int32_t op = NormalizeAggOp(ag.agg_op);
-        out.smem_offs[a] = out.smem_wps;
-        out.smem_wps += SmemWordsForAgg(ag);
+        out.smem_offs[a] = out.smem_wps; out.smem_wps += SmemWordsForAgg(ag);
         if (IsCheckedI128Item(ag)) out.any_checked_i128 = true;
         if (ag.has_filter_mask != 0u) ctx.flags.bit_valid = true;
         if (ag.val_dtype == TENZZA_DTYPE_I128) ctx.flags.wide = true;
-        if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
-            ctx.flags.atomic_i192 = true;
-        } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
-            ctx.flags.atomic_f64 = true;
-        } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
-            if (ag.val_dtype == TENZZA_DTYPE_I128) {
-                out.need_mm128 = true;
-            } else {
+        if (op == TENZZA_AGG_OP_COUNT_DISTINCT) {
+            out.any_distinct = true; ctx.flags.warp_match = ctx.flags.atomic_acqrel = ctx.flags.hash64 = true;
+            if (ag.val_dtype == TENZZA_DTYPE_F32) { ctx.flags.order_key_f32 = true; out.need_f32_ord = true; }
+            if (ag.val_dtype == TENZZA_DTYPE_F64) { ctx.flags.order_key_f64 = true; out.need_f64_ord = true; }
+        } else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) { ctx.flags.atomic_i192 = true; }
+        else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) { ctx.flags.atomic_f64 = true; }
+        else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
+            if (ag.val_dtype == TENZZA_DTYPE_I128) { out.need_mm128 = true; ctx.flags.atomic_acqrel = true; }
+            else {
                 ctx.flags.atomic_minmax = true;
                 if (ag.val_dtype == TENZZA_DTYPE_F32) { ctx.flags.order_key_f32 = true; out.need_f32_ord = true; }
                 if (ag.val_dtype == TENZZA_DTYPE_F64) { ctx.flags.order_key_f64 = true; out.need_f64_ord = true; }
@@ -166,209 +142,182 @@ void AnalyzeGroupedAggs(BrickEmitContext &ctx, GroupedAggAnalysis &out) {
     }
 }
 
+void EmitSoaStructs(string &out) {
+    out += "struct StageAggSoaSlotPtrs { Word *u64_a, *u64_b, *u64_c, *u64_d; double *f64_a; };\n"
+           "struct StageAggSoaDev { StageAggSoaSlotPtrs ptrs[16]; };\n";
+}
+
 void EmitOrderHelpers(bool need_f32, bool need_f64, string &out) {
     out += "template<class T> __device__ __forceinline__ Word encodeOrder64(T v, int dt) {\n";
     if (need_f32) out += "    if (dt == 8) return Word(floatOrderKey(float(v)));\n";
     if (need_f64) out += "    if (dt == 9) return doubleOrderKey(double(v));\n";
     out += "    if (dt == 10) return (v != 0) ? 1ULL : 0ULL;\n"
-           "    if (dt == 0) return Word(Byte(int8_t(v)) ^ 0x80u);\n"
-           "    if (dt == 1) return Word(uint16_t(int16_t(v)) ^ 0x8000u);\n"
-           "    if (dt == 2) return Word(uint32_t(int32_t(v)) ^ 0x80000000u);\n"
-           "    if (dt == 3) return Word(Int(v)) ^ 0x8000000000000000ULL;\n"
-           "    return Word(v);\n}\n"
-           "template<class T> __device__ __forceinline__ Word encodeMinMaxOrder64(T v, int dt) {\n";
+           "    if (dt == 0) return Word(Byte(int8_t(v)) ^ 0x80u); if (dt == 1) return Word(uint16_t(int16_t(v)) ^ 0x8000u);\n"
+           "    if (dt == 2) return Word(uint32_t(int32_t(v)) ^ 0x80000000u); if (dt == 3) return Word(Int(v)) ^ 0x8000000000000000ULL;\n"
+           "    return Word(v);\n}\ntemplate<class T> __device__ __forceinline__ Word encodeMinMaxOrder64(T v, int dt) {\n";
     if (need_f32) out += "    if (dt == 8) return Word(floatMinMaxOrderKey(float(v)));\n";
     if (need_f64) out += "    if (dt == 9) return doubleMinMaxOrderKey(double(v));\n";
     out += "    return encodeOrder64(v, dt);\n}\n";
 }
 
-void EmitAtomicMinMaxI128Helper(string &out) {
-    out += R"rtc(
-__device__ __noinline__ void atomicMinMaxI128(Word* p_hi, Word* p_lo, Word* p_lock, Word* p_cnt, Word vlo, Int vhi, bool is_min) {
-    const Word ord_hi = Word(vhi) ^ 0x8000000000000000ULL;
-    if (*reinterpret_cast<const volatile Word*>(p_cnt) != 0ULL) {
-        __threadfence();
-        const Word cur_hi = *reinterpret_cast<const volatile Word*>(p_hi);
-        if (is_min ? (ord_hi > cur_hi) : (ord_hi < cur_hi)) return;
+void EmitInsertDistinctHelper(string &out) {
+    out += R"rtc(__device__ __noinline__ bool insertDistinctPair(Word* d_meta, Word* d_vals, Word dcap, uint32_t gslot, Word val_ord, uint32_t* d_fb) {
+    if (!d_meta || !d_vals || !dcap || (dcap & (dcap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return false; }
+    const Word h = combineHash64(splitMix64(Word(gslot) + 1ULL), splitMix64(val_ord)), pend = (((h >> 33u) & 0x7FFFFFFFULL) << 33u) | Word(gslot), pub = pend | (1ULL << 32u), mask = dcap - 1ULL, max_p = (dcap < 256ULL) ? dcap : 256ULL;
+    Word sl = h & mask; uint32_t retries = 0u;
+    #pragma unroll 1
+    for (Word st = 0ULL; st < max_p; ) {
+        Word cur = loadAcquireU64(&d_meta[sl]);
+        if (cur == ~0ULL) { if (atomicCasU64(&d_meta[sl], ~0ULL, pend) == ~0ULL) { d_vals[sl] = val_ord; storeReleaseU64(&d_meta[sl], pub); return true; } cur = loadAcquireU64(&d_meta[sl]); }
+        if ((cur & ~(1ULL << 32u)) == pend) {
+            if (cur & (1ULL << 32u)) { if (d_vals[sl] == val_ord) return false; sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
+            else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return false; }
+        } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
     }
+    if (d_fb) atomicOr(d_fb, 1u); return false;
+}
+)rtc";
+}
+
+void EmitAtomicMinMaxI128Helper(string &out) {
+    out += R"rtc(__device__ __noinline__ void atomicMinMaxI128(Word* p_hi, Word* p_lo, Word* p_lock, Word* p_cnt, Word vlo, Int vhi, bool is_min) {
+    const Word ord_hi = Word(vhi) ^ 0x8000000000000000ULL;
+    if (loadAcquireU64(p_cnt) != 0ULL) { const Word cur_hi = loadAcquireU64(p_hi); if (is_min ? (ord_hi > cur_hi) : (ord_hi < cur_hi)) return; }
     bool pending = true;
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
     const uint32_t lane = threadIdx.x & (uint32_t(warpSize) - 1u);
-    while (unsigned long long m = __ballot(pending ? 1 : 0)) {
-        const uint32_t winner = uint32_t(__ffsll(static_cast<long long>(m)) - 1);
+    while (unsigned long long m = __ballot(pending ? 1 : 0)) { const uint32_t winner = uint32_t(__ffsll(static_cast<long long>(m)) - 1);
 #else
     const uint32_t lane = threadIdx.x & 31u;
-    while (uint32_t m = __ballot_sync(__activemask(), pending ? 1 : 0)) {
-        const uint32_t winner = uint32_t(__ffs(static_cast<int>(m)) - 1);
+    while (uint32_t m = __ballot_sync(__activemask(), pending ? 1 : 0)) { const uint32_t winner = uint32_t(__ffs(static_cast<int>(m)) - 1);
 #endif
         if (lane == winner) {
-            while (atomicCasU64(p_lock, 0ULL, 1ULL) != 0ULL) {}
-            __threadfence();
-            const Word cnt = *reinterpret_cast<const volatile Word*>(p_cnt);
-            const Word cur_hi = *reinterpret_cast<const volatile Word*>(p_hi);
-            const Word cur_lo = *reinterpret_cast<const volatile Word*>(p_lo);
-            if (cnt == 0ULL || (is_min ? (ord_hi < cur_hi || (ord_hi == cur_hi && vlo < cur_lo))
-                                       : (ord_hi > cur_hi || (ord_hi == cur_hi && vlo > cur_lo)))) {
-                *reinterpret_cast<volatile Word*>(p_hi) = ord_hi;
-                *reinterpret_cast<volatile Word*>(p_lo) = vlo;
-                if (cnt == 0ULL) { __threadfence(); *reinterpret_cast<volatile Word*>(p_cnt) = 1ULL; }
-                __threadfence();
+            while (atomicCasAcquireU64(p_lock, 0ULL, 1ULL) != 0ULL) {}
+            const Word cnt = *p_cnt, cur_hi = *p_hi, cur_lo = *p_lo;
+            if (!cnt || (is_min ? (ord_hi < cur_hi || (ord_hi == cur_hi && vlo < cur_lo)) : (ord_hi > cur_hi || (ord_hi == cur_hi && vlo > cur_lo)))) {
+                *p_hi = ord_hi; *p_lo = vlo; if (!cnt) storeReleaseU64(p_cnt, 1ULL);
             }
-            atomicExch(reinterpret_cast<unsigned long long*>(p_lock), 0ULL);
-            pending = false;
+            storeReleaseU64(p_lock, 0ULL); pending = false;
         }
     }
 }
 )rtc";
 }
 
-void EmitGroupedStructsAndProbes(uint8_t key_words, bool need_smem, uint32_t smem_max_probe, string &out) {
-    out += "struct StageAggSoaSlotPtrs { Word *u64_a, *u64_b, *u64_c, *u64_d; double *f64_a; };\n"
-           "struct StageAggSoaDev { StageAggSoaSlotPtrs ptrs[8]; };\n";
+void EmitGroupedStructsAndProbes(uint8_t key_words, bool need_smem, string &out) {
+    EmitSoaStructs(out);
     if (key_words == 1u) {
-        out += R"rtc(
-__device__ __noinline__ uint32_t probeGlobal64(Word* d_keys, uint32_t* d_rep, Word ht_cap, uint32_t extra_slots, Word key, bool is_null, uint32_t rrow, uint32_t* d_fb) {
+        out += R"rtc(__device__ __noinline__ uint32_t probeGlobal64(Word* d_keys, uint32_t* d_rep, Word ht_cap, uint32_t extra_slots, Word key, bool is_null, uint32_t rrow, uint32_t* d_fb) {
     const uint32_t safe_r = (rrow >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : rrow;
-    if (is_null) {
-        if (extra_slots < 2u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
-        const uint32_t ns = uint32_t(ht_cap + 1ULL);
-        if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ns]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ns], 0xFFFFFFFFu, safe_r);
-        return ns;
-    }
-    if (key == ~0ULL) {
-        if (extra_slots < 1u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
-        const uint32_t ss = uint32_t(ht_cap);
-        if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ss]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ss], 0xFFFFFFFFu, safe_r);
-        return ss;
-    }
-    if (ht_cap == 0ULL || (ht_cap & (ht_cap - 1ULL)) != 0ULL) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
-    const Word mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL;
-    Word sl = splitMix64(key) & mask;
+    if (is_null) { if (extra_slots < 2u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; } const uint32_t ns = uint32_t(ht_cap + 1ULL); if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ns]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ns], 0xFFFFFFFFu, safe_r); return ns; }
+    if (key == ~0ULL) { if (extra_slots < 1u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; } const uint32_t ss = uint32_t(ht_cap); if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ss]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ss], 0xFFFFFFFFu, safe_r); return ss; }
+    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+    const Word mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL; Word sl = splitMix64(key) & mask;
     #pragma unroll 1
     for (Word st = 0ULL; st < max_p; ++st) {
         const Word cur = *reinterpret_cast<const volatile Word*>(&d_keys[sl]);
         if (cur == key) return uint32_t(sl);
-        if (cur == ~0ULL) {
-            const Word prev = atomicCasU64(&d_keys[sl], ~0ULL, key);
-            if (prev == ~0ULL) { d_rep[sl] = safe_r; return uint32_t(sl); }
-            if (prev == key) return uint32_t(sl);
-        }
+        if (cur == ~0ULL) { const Word prev = atomicCasU64(&d_keys[sl], ~0ULL, key); if (prev == ~0ULL) { d_rep[sl] = safe_r; return uint32_t(sl); } if (prev == key) return uint32_t(sl); }
         sl = (sl + 1ULL) & mask;
     }
-    if (d_fb) atomicOr(d_fb, 1u);
+    if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu;
+}
+)rtc";
+        if (need_smem) out += R"rtc(__device__ __forceinline__ uint32_t lookupSmem64(Word* rk, uint32_t* rr, uint32_t scap, uint32_t extra, Word key, bool is_null, uint32_t row) {
+    const uint32_t safe_r = (row >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : row;
+    if (is_null) { if (extra < 2u) return 0xFFFFFFFFu; const uint32_t ls = scap + 1u; atomicCAS(&rr[ls], 0xFFFFFFFFu, safe_r); return ls; }
+    if (key == ~0ULL) { if (extra < 1u) return 0xFFFFFFFFu; const uint32_t ls = scap; atomicCAS(&rr[ls], 0xFFFFFFFFu, safe_r); return ls; }
+    const uint32_t mask = scap - 1u, max_p = (scap < 16u) ? scap : 16u; uint32_t s = uint32_t(splitMix64(key)) & mask;
+    #pragma unroll 1
+    for (uint32_t st = 0u; st < max_p; ++st) {
+        const Word cur = atomicAddU64(&rk[s], 0ULL);
+        if (cur == key) return s;
+        if (cur == ~0ULL) { const Word prev = atomicCasU64(&rk[s], ~0ULL, key); if (prev == ~0ULL) { rr[s] = safe_r; return s; } if (prev == key) return s; }
+        s = (s + 1u) & mask;
+    }
     return 0xFFFFFFFFu;
 }
 )rtc";
-        if (need_smem) {
-            out += "__device__ __forceinline__ uint32_t lookupSmem64(Word* rk, uint32_t* rr, uint32_t scap, uint32_t extra, Word key, bool is_null, uint32_t row) {\n"
-                   "    const uint32_t safe_r = (row >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : row;\n"
-                   "    if (is_null) { if (extra < 2u) return 0xFFFFFFFFu; const uint32_t ls = scap + 1u; if (*reinterpret_cast<const volatile uint32_t*>(&rr[ls]) == 0xFFFFFFFFu) atomicCAS(&rr[ls], 0xFFFFFFFFu, safe_r); return ls; }\n"
-                   "    if (key == ~0ULL) { if (extra < 1u) return 0xFFFFFFFFu; const uint32_t ls = scap; if (*reinterpret_cast<const volatile uint32_t*>(&rr[ls]) == 0xFFFFFFFFu) atomicCAS(&rr[ls], 0xFFFFFFFFu, safe_r); return ls; }\n"
-                   "    const uint32_t mask = scap - 1u; uint32_t s = uint32_t(splitMix64(key)) & mask;\n"
-                   "    #pragma unroll 1\n    for (uint32_t st = 0u; st < " + to_string(smem_max_probe) + "u; ++st) {\n"
-                   "        const Word cur = *reinterpret_cast<const volatile Word*>(&rk[s]);\n"
-                   "        if (cur == key) return s;\n"
-                   "        if (cur == ~0ULL) { const Word prev = atomicCasU64(&rk[s], ~0ULL, key); if (prev == ~0ULL) { rr[s] = safe_r; return s; } if (prev == key) return s; }\n"
-                   "        s = (s + 1u) & mask;\n    }\n    return 0xFFFFFFFFu;\n}\n";
-        }
     } else if (key_words == 2u) {
-        out += R"rtc(
-__device__ __forceinline__ Word hashKey128(Word k0, Word k1, uint32_t nm) {
-    const Word h = combineHash64(combineHash64(0x243F6A8885A308D3ULL ^ Word(nm), splitMix64(k0)), splitMix64(k1));
-    return h ? h : 1ULL;
-}
+        out += R"rtc(__device__ __forceinline__ Word hashKey128(Word k0, Word k1, uint32_t nm) { const Word h = combineHash64(combineHash64(0x243F6A8885A308D3ULL ^ Word(nm), splitMix64(k0)), splitMix64(k1)); return h ? h : 1ULL; }
 __device__ __noinline__ uint32_t probeGlobal128(Word* d_ent, Word* d_k0, Word* d_k1, Word ht_cap, Word k0, Word k1, uint32_t nm, uint32_t rrow, uint32_t* d_fb) {
-    if (ht_cap == 0ULL || (ht_cap & (ht_cap - 1ULL)) != 0ULL) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
-    const Word h = hashKey128(k0, k1, nm), tag_nm = (((h >> 42u) & 0x3FFFFFULL) << 8u) | Word(nm & 0xFFu), des_pend = (tag_nm << 33u) | Word(rrow);
-    const Word mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL;
+    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+    const Word h = hashKey128(k0, k1, nm), tag_nm = (((h >> 42u) & 0x3FFFFFULL) << 8u) | Word(nm & 0xFFu), des_pend = (tag_nm << 33u) | Word(rrow), mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL;
     Word sl = h & mask; uint32_t matched = 0xFFFFFFFFu, retries = 0u; bool done = false;
     #pragma unroll 1
     for (Word st = 0ULL; st < max_p && !done; ) {
-        Word cur = *reinterpret_cast<const volatile Word*>(&d_ent[sl]);
+        Word cur = loadAcquireU64(&d_ent[sl]);
         if (cur == ~0ULL) {
-            const Word prev = atomicCasU64(&d_ent[sl], ~0ULL, des_pend);
-            if (prev == ~0ULL) { *reinterpret_cast<volatile Word*>(&d_k0[sl]) = k0; *reinterpret_cast<volatile Word*>(&d_k1[sl]) = k1; __threadfence(); atomicOrU64(&d_ent[sl], 1ULL << 32u); matched = uint32_t(sl); done = true; }
-            else cur = prev;
+            if (atomicCasU64(&d_ent[sl], ~0ULL, des_pend) == ~0ULL) { d_k0[sl] = k0; d_k1[sl] = k1; storeReleaseU64(&d_ent[sl], des_pend | (1ULL << 32u)); matched = uint32_t(sl); done = true; }
+            else cur = loadAcquireU64(&d_ent[sl]);
         }
         if (!done) {
-            if ((cur >> 33u) == tag_nm && ((cur & (1ULL << 32u)) == 0ULL)) cur = atomicAddU64(&d_ent[sl], 0ULL);
-            if ((cur & (1ULL << 32u)) != 0ULL) {
-                if ((cur >> 33u) == tag_nm) { __threadfence(); if (*reinterpret_cast<const volatile Word*>(&d_k0[sl]) == k0 && *reinterpret_cast<const volatile Word*>(&d_k1[sl]) == k1) { matched = uint32_t(sl); done = true; } }
-                if (!done) { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
-            } else if ((cur >> 33u) != tag_nm) { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
-            else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+            if ((cur >> 33u) == tag_nm) {
+                if (cur & (1ULL << 32u)) { if (d_k0[sl] == k0 && d_k1[sl] == k1) { matched = uint32_t(sl); done = true; } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; } }
+                else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+            } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
         }
     }
-    if (!done && d_fb) atomicOr(d_fb, 1u);
-    return matched;
+    if (!done && d_fb) atomicOr(d_fb, 1u); return matched;
 }
 )rtc";
-        if (need_smem) {
-            out += "__device__ __forceinline__ uint32_t lookupSmem128(Word* re, Word* rk0, Word* rk1, uint32_t scap, Word k0, Word k1, uint32_t nm, uint32_t row) {\n"
-                   "    const Word h = hashKey128(k0, k1, nm), tag_nm = (((h >> 42u) & 0x3FFFFFULL) << 8u) | Word(nm & 0xFFu), des_pend = (tag_nm << 33u) | Word(row);\n"
-                   "    const uint32_t mask = scap - 1u; uint32_t s = uint32_t(h) & mask;\n"
-                   "    #pragma unroll 1\n    for (uint32_t st = 0u; st < " + to_string(smem_max_probe) + "u; ++st) {\n"
-                   "        Word cur = *reinterpret_cast<const volatile Word*>(&re[s]); bool claimed = false;\n"
-                   "        if (cur == ~0ULL) { const Word prev = atomicCasU64(&re[s], ~0ULL, des_pend); if (prev == ~0ULL) { *reinterpret_cast<volatile Word*>(&rk0[s]) = k0; *reinterpret_cast<volatile Word*>(&rk1[s]) = k1; __threadfence_block(); atomicOrU64(&re[s], 1ULL << 32u); claimed = true; } else cur = prev; }\n"
-                   "        if (claimed) return s;\n"
-                   "        if ((cur >> 33u) == tag_nm) { if ((cur & (1ULL << 32u)) == 0ULL) cur = *reinterpret_cast<const volatile Word*>(&re[s]); if ((cur & (1ULL << 32u)) != 0ULL) { __threadfence_block(); if (*reinterpret_cast<const volatile Word*>(&rk0[s]) == k0 && *reinterpret_cast<const volatile Word*>(&rk1[s]) == k1) return s; } else return 0xFFFFFFFFu; }\n"
-                   "        s = (s + 1u) & mask;\n    }\n    return 0xFFFFFFFFu;\n}\n";
-        }
-    } else {
-        out += R"rtc(
-__device__ __forceinline__ Word hashKey192(Word k0, Word k1, Word k2) {
-    const Word h = combineHash64(combineHash64(splitMix64(k0), splitMix64(k1)), splitMix64(k2));
-    return h ? h : 1ULL;
+        if (need_smem) out += R"rtc(__device__ __forceinline__ uint32_t lookupSmem128(Word* re, Word* rk0, Word* rk1, uint32_t scap, Word k0, Word k1, uint32_t nm, uint32_t row) {
+    const Word h = hashKey128(k0, k1, nm), tag_nm = (((h >> 42u) & 0x3FFFFFULL) << 8u) | Word(nm & 0xFFu), des_pend = (tag_nm << 33u) | Word(row);
+    const uint32_t mask = scap - 1u, max_p = (scap < 16u) ? scap : 16u; uint32_t s = uint32_t(h) & mask;
+    #pragma unroll 1
+    for (uint32_t st = 0u; st < max_p; ++st) {
+        Word cur = atomicAddU64(&re[s], 0ULL); bool claimed = false;
+        if (cur == ~0ULL) { const Word prev = atomicCasU64(&re[s], ~0ULL, des_pend); if (prev == ~0ULL) { atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s]), (unsigned long long)k0); atomicExch(reinterpret_cast<unsigned long long*>(&rk1[s]), (unsigned long long)k1); atomicOrU64(&re[s], 1ULL << 32u); claimed = true; } else cur = prev; }
+        if (claimed) return s;
+        if ((cur >> 33u) == tag_nm) { if (!(cur & (1ULL << 32u))) cur = atomicAddU64(&re[s], 0ULL); if (cur & (1ULL << 32u)) { if (atomicAddU64(&rk0[s], 0ULL) == k0 && atomicAddU64(&rk1[s], 0ULL) == k1) return s; } else return 0xFFFFFFFFu; }
+        s = (s + 1u) & mask;
+    }
+    return 0xFFFFFFFFu;
 }
+)rtc";
+    } else {
+        out += R"rtc(__device__ __forceinline__ Word hashKey192(Word k0, Word k1, Word k2) { const Word h = combineHash64(combineHash64(splitMix64(k0), splitMix64(k1)), splitMix64(k2)); return h ? h : 1ULL; }
 __device__ __noinline__ uint32_t probeGlobal192(Word* d_k0, Word* d_k1, Word* d_k2, uint32_t* d_rep, Word ht_cap, Word k0, Word k1, Word k2, uint32_t rrow, uint32_t* d_fb) {
-    if (ht_cap == 0ULL || (ht_cap & (ht_cap - 1ULL)) != 0ULL) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
     const uint32_t safe_r = (rrow >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : rrow;
     const Word h = hashKey192(k0, k1, k2), mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL;
     Word sl = h & mask; uint32_t matched = 0xFFFFFFFFu, retries = 0u; bool done = false;
     #pragma unroll 1
     for (Word st = 0ULL; st < max_p && !done; ) {
-        uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(&d_rep[sl]);
+        uint32_t cur = loadAcquireU32(&d_rep[sl]);
         if (cur == 0xFFFFFFFFu) {
-            const uint32_t prev = atomicCAS(&d_rep[sl], 0xFFFFFFFFu, 0xFFFFFFFEu);
-            if (prev == 0xFFFFFFFFu) { *reinterpret_cast<volatile Word*>(&d_k0[sl]) = k0; *reinterpret_cast<volatile Word*>(&d_k1[sl]) = k1; *reinterpret_cast<volatile Word*>(&d_k2[sl]) = k2; __threadfence(); atomicExch(&d_rep[sl], safe_r); matched = uint32_t(sl); done = true; }
-            else cur = prev;
+            if (atomicCAS(&d_rep[sl], 0xFFFFFFFFu, 0xFFFFFFFEu) == 0xFFFFFFFFu) { d_k0[sl] = k0; d_k1[sl] = k1; d_k2[sl] = k2; storeReleaseU32(&d_rep[sl], safe_r); matched = uint32_t(sl); done = true; }
+            else cur = loadAcquireU32(&d_rep[sl]);
         }
         if (!done) {
-            if (cur == 0xFFFFFFFEu) cur = atomicAdd(&d_rep[sl], 0u);
-            if (cur < 0xFFFFFFFEu) {
-                __threadfence();
-                if (*reinterpret_cast<const volatile Word*>(&d_k0[sl]) == k0 && *reinterpret_cast<const volatile Word*>(&d_k1[sl]) == k1 && *reinterpret_cast<const volatile Word*>(&d_k2[sl]) == k2) { matched = uint32_t(sl); done = true; }
-                else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
-            } else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+            if (cur < 0xFFFFFFFEu) { if (d_k0[sl] == k0 && d_k1[sl] == k1 && d_k2[sl] == k2) { matched = uint32_t(sl); done = true; } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; } }
+            else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
         }
     }
-    if (!done && d_fb) atomicOr(d_fb, 1u);
-    return matched;
+    if (!done && d_fb) atomicOr(d_fb, 1u); return matched;
 }
 )rtc";
-        if (need_smem) {
-            out += "__device__ __forceinline__ uint32_t lookupSmem192(uint32_t* rr, Word* rk0, Word* rk1, Word* rk2, uint32_t scap, Word k0, Word k1, Word k2, uint32_t row) {\n"
-                   "    const uint32_t safe_r = (row >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : row, mask = scap - 1u;\n"
-                   "    uint32_t s = uint32_t(hashKey192(k0, k1, k2)) & mask;\n"
-                   "    #pragma unroll 1\n    for (uint32_t st = 0u; st < " + to_string(smem_max_probe) + "u; ++st) {\n"
-                   "        uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(&rr[s]); bool claimed = false;\n"
-                   "        if (cur == 0xFFFFFFFFu) { const uint32_t prev = atomicCAS(&rr[s], 0xFFFFFFFFu, 0xFFFFFFFEu); if (prev == 0xFFFFFFFFu) { *reinterpret_cast<volatile Word*>(&rk0[s]) = k0; *reinterpret_cast<volatile Word*>(&rk1[s]) = k1; *reinterpret_cast<volatile Word*>(&rk2[s]) = k2; __threadfence_block(); atomicExch(&rr[s], safe_r); claimed = true; } else cur = prev; }\n"
-                   "        if (claimed) return s;\n"
-                   "        if (cur == 0xFFFFFFFEu) cur = *reinterpret_cast<const volatile uint32_t*>(&rr[s]);\n"
-                   "        if (cur < 0xFFFFFFFEu) { __threadfence_block(); if (*reinterpret_cast<const volatile Word*>(&rk0[s]) == k0 && *reinterpret_cast<const volatile Word*>(&rk1[s]) == k1 && *reinterpret_cast<const volatile Word*>(&rk2[s]) == k2) return s; } else return 0xFFFFFFFFu;\n"
-                   "        s = (s + 1u) & mask;\n    }\n    return 0xFFFFFFFFu;\n}\n";
-        }
+        if (need_smem) out += R"rtc(__device__ __forceinline__ uint32_t lookupSmem192(uint32_t* rr, Word* rk0, Word* rk1, Word* rk2, uint32_t scap, Word k0, Word k1, Word k2, uint32_t row) {
+    const uint32_t safe_r = (row >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : row, mask = scap - 1u, max_p = (scap < 16u) ? scap : 16u; uint32_t s = uint32_t(hashKey192(k0, k1, k2)) & mask;
+    #pragma unroll 1
+    for (uint32_t st = 0u; st < max_p; ++st) {
+        uint32_t cur = atomicAdd(&rr[s], 0u); bool claimed = false;
+        if (cur == 0xFFFFFFFFu) { const uint32_t prev = atomicCAS(&rr[s], 0xFFFFFFFFu, 0xFFFFFFFEu); if (prev == 0xFFFFFFFFu) { atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s]), (unsigned long long)k0); atomicExch(reinterpret_cast<unsigned long long*>(&rk1[s]), (unsigned long long)k1); atomicExch(reinterpret_cast<unsigned long long*>(&rk2[s]), (unsigned long long)k2); atomicExch(&rr[s], safe_r); claimed = true; } else cur = prev; }
+        if (claimed) return s;
+        if (cur == 0xFFFFFFFEu) cur = atomicAdd(&rr[s], 0u);
+        if (cur < 0xFFFFFFFEu) { if (atomicAddU64(&rk0[s], 0ULL) == k0 && atomicAddU64(&rk1[s], 0ULL) == k1 && atomicAddU64(&rk2[s], 0ULL) == k2) return s; } else return 0xFFFFFFFFu;
+        s = (s + 1u) & mask;
+    }
+    return 0xFFFFFFFFu;
+}
+)rtc";
     }
 }
 
 void EmitPlaceBitsInWords(const string &fv, uint32_t off, uint32_t bits, const string &ind, string &out) {
     const uint32_t wi = off / 64u, bo = off % 64u;
-    if (bo + bits <= 64u) {
-        out += ind + "k" + to_string(wi) + "_enc |= " + (bo == 0u ? fv : ("(" + fv + " << " + to_string(bo) + "u)")) + ";\n";
-    } else {
-        out += ind + "{ const Word _fv = " + fv + "; k" + to_string(wi) + "_enc |= (_fv << " + to_string(bo) +
-               "u); k" + to_string(wi + 1u) + "_enc |= (_fv >> " + to_string(64u - bo) + "u); }\n";
-    }
+    if (bo + bits <= 64u) out += ind + "k" + to_string(wi) + "_enc |= " + (bo == 0u ? fv : ("(" + fv + " << " + to_string(bo) + "u)")) + ";\n";
+    else out += ind + "{ const Word _fv = " + fv + "; k" + to_string(wi) + "_enc |= (_fv << " + to_string(bo) + "u); k" + to_string(wi + 1u) + "_enc |= (_fv >> " + to_string(64u - bo) + "u); }\n";
 }
 
 void EmitKeyPackCode(const StageSinkSpec &sink, const StageKeyPackPlan &plan, const string &ind, string &out) {
@@ -377,165 +326,229 @@ void EmitKeyPackCode(const StageSinkSpec &sink, const StageKeyPackPlan &plan, co
         return (plan.fields[k].is_dict_code != 0u) ? ("(" + rn + ".valid && (uint32_t(" + rn + ".value) != 0xFFFFFFFFu))") : (rn + ".valid");
     };
     auto field_raw = [&](uint32_t k) -> string {
-        const auto &f = plan.fields[k];
-        const string rv = "r" + to_string(sink.key_regs[k]) + ".value";
-        string raw = (f.is_dict_code != 0u)
-                         ? ("Word(uint32_t(" + rv + "))")
-                         : (f.has_bias != 0u
-                                ? ("(" + string(IsSignedIntDType(f.dtype) ? "Word(Int(" : "Word(") + rv + (IsSignedIntDType(f.dtype) ? "))" : ")") + " - " + to_string(f.bias_u64) + "ULL)")
+        const auto &f = plan.fields[k]; const string rv = "r" + to_string(sink.key_regs[k]) + ".value";
+        string raw = (f.is_dict_code != 0u) ? ("Word(uint32_t(" + rv + "))")
+            : (f.has_bias != 0u ? ("(" + string(IsSignedIntDType(f.dtype) ? "Word(Int(" : "Word(") + rv + (IsSignedIntDType(f.dtype) ? "))" : ")") + " - " + to_string(f.bias_u64) + "ULL)")
                                 : ("encodeOrder64(" + rv + ", " + to_string(f.dtype) + ")"));
-        if (f.val_bits < 64u) raw = "(" + raw + " & " + to_string((1ULL << f.val_bits) - 1ULL) + "ULL)";
-        return raw;
+        return (f.val_bits < 64u) ? ("(" + raw + " & " + to_string((1ULL << f.val_bits) - 1ULL) + "ULL)") : raw;
     };
-
     if (plan.key_words == 1u) {
-        if (plan.single_direct != 0u) {
-            out += ind + "const bool key_null = !" + key_ok(0u) + ";\n" +
-                   ind + "const Word key64 = key_null ? 0ULL : " + field_raw(0u) + ";\n";
-            return;
-        }
+        if (plan.single_direct != 0u) { out += ind + "const bool key_null = !" + key_ok(0u) + "; const Word key64 = key_null ? 0ULL : " + field_raw(0u) + ";\n"; return; }
         out += ind + "const bool key_null = false; Word k0_enc = 0ULL;\n";
         for (uint32_t k = 0u; k < plan.num_keys; ++k) {
             const auto &f = plan.fields[k];
             const string sh = (f.bit_offset == 0u) ? field_raw(k) : ("(" + field_raw(k) + " << " + to_string(f.bit_offset) + "u)");
-            if (f.has_null_bit != 0u) out += ind + "if (" + key_ok(k) + ") k0_enc |= " + sh + " | (1ULL << " + to_string(f.null_bit_pos) + "u);\n";
-            else out += ind + "k0_enc |= " + sh + ";\n";
+            out += ind + (f.has_null_bit ? ("if (" + key_ok(k) + ") k0_enc |= " + sh + " | (1ULL << " + to_string(f.null_bit_pos) + "u);\n") : ("k0_enc |= " + sh + ";\n"));
         }
-        out += ind + "const Word key64 = k0_enc;\n";
-        return;
+        out += ind + "const Word key64 = k0_enc;\n"; return;
     }
     if (plan.key_words == 2u) {
         out += ind + "uint32_t nmask = 0u; Word k0_enc = 0ULL, k1_enc = 0ULL;\n";
-        if (plan.num_keys == 1u && plan.fields[0].dtype == TENZZA_DTYPE_I128) {
-            const string rn = "r" + to_string(sink.key_regs[0]);
-            out += ind + "if (" + rn + ".valid) { const Bits _kb = Bits(" + rn + ".value); k0_enc = Word(_kb); k1_enc = Word(_kb >> 64u); } else { nmask = 1u; }\n";
-            return;
-        }
-        for (uint32_t k = 0u; k < plan.num_keys; ++k) {
-            out += ind + "if (" + key_ok(k) + ") {\n";
-            EmitPlaceBitsInWords(field_raw(k), plan.fields[k].bit_offset, plan.fields[k].val_bits, ind + "    ", out);
-            out += ind + "} else { nmask |= " + to_string(1u << k) + "u; }\n";
-        }
+        const string r0 = "r" + to_string(sink.key_regs[0]);
+        if (plan.num_keys == 1u && plan.fields[0].is_short_str128 != 0u) { out += ind + "if (" + r0 + ".valid) { k0_enc = " + r0 + ".value.k0; k1_enc = " + r0 + ".value.k1; } else nmask = 1u;\n"; return; }
+        if (plan.num_keys == 1u && plan.fields[0].dtype == TENZZA_DTYPE_I128) { out += ind + "if (" + r0 + ".valid) { const Bits _kb = Bits(" + r0 + ".value); k0_enc = Word(_kb); k1_enc = Word(_kb >> 64u); } else nmask = 1u;\n"; return; }
+        for (uint32_t k = 0u; k < plan.num_keys; ++k) { out += ind + "if (" + key_ok(k) + ") {\n"; EmitPlaceBitsInWords(field_raw(k), plan.fields[k].bit_offset, plan.fields[k].val_bits, ind + "    ", out); out += ind + "} else nmask |= " + to_string(1u << k) + "u;\n"; }
         return;
     }
     out += ind + "Word k0_enc = 0ULL, k1_enc = 0ULL, k2_enc = 0ULL;\n";
     for (uint32_t k = 0u; k < plan.num_keys; ++k) {
         const auto &f = plan.fields[k];
-        if (f.has_null_bit != 0u) {
-            out += ind + "if (" + key_ok(k) + ") {\n";
-            EmitPlaceBitsInWords(field_raw(k), f.bit_offset, f.val_bits, ind + "    ", out);
-            out += ind + "    k" + to_string(f.null_bit_pos / 64u) + "_enc |= (1ULL << " + to_string(f.null_bit_pos % 64u) + "u);\n" + ind + "}\n";
-        } else {
-            out += ind + "if (!" + key_ok(k) + ") { local_fb = true; local_aborted = true; active = false; break; }\n";
-            EmitPlaceBitsInWords(field_raw(k), f.bit_offset, f.val_bits, ind, out);
-        }
+        if (f.has_null_bit != 0u) { out += ind + "if (" + key_ok(k) + ") {\n"; EmitPlaceBitsInWords(field_raw(k), f.bit_offset, f.val_bits, ind + "    ", out); out += ind + "    k" + to_string(f.null_bit_pos / 64u) + "_enc |= (1ULL << " + to_string(f.null_bit_pos % 64u) + "u);\n" + ind + "}\n"; }
+        else { out += ind + "if (!" + key_ok(k) + ") { local_fb = true; local_aborted = true; active = false; break; }\n"; EmitPlaceBitsInWords(field_raw(k), f.bit_offset, f.val_bits, ind, out); }
     }
 }
 
-// Single DRY SoA aggregate update emitter shared by SmemHashAggSink, GlobalHashAggSink, DirectArrayAggSink.
-void EmitSoaAggUpdateOne(const StageAggItemSpec &item, uint32_t a, bool to_smem,
-                         uint32_t smem_word_off, uint32_t total_smem_slots,
-                         const string &slot_expr, const string &val_expr,
+string SumCntUpdExpr(const string &cp, bool exact_cnt, bool to_smem, const string &cnt_val = "1ULL") {
+    if (exact_cnt) return "atomicAddU64(" + cp + ", " + cnt_val + ");";
+    if (to_smem) return "atomicOrU64(" + cp + ", 1ULL);";
+    return "if (*reinterpret_cast<const volatile Word*>(" + cp + ") == 0ULL) atomicAddU64(" + cp + ", 1ULL);";
+}
+
+void EmitSoaAggUpdateOne(const StageAggItemSpec &item, uint32_t a, bool to_smem, uint32_t smem_word_off,
+                         const string &tot_expr, const string &slot_expr, const string &val_expr,
                          const string &ind, string &out) {
     const int32_t op = NormalizeAggOp(item.agg_op);
+    if (op == TENZZA_AGG_OP_COUNT_DISTINCT) { out += ind + "cd" + to_string(a) + "_ok = true; cd" + to_string(a) + "_val = encodeOrder64(" + val_expr + ", " + to_string(item.val_dtype) + ");\n"; return; }
     const string ptr = "d_soa->ptrs[" + to_string(a) + "u]";
     auto aw = [&](uint32_t wi, const char *gf) -> string {
-        return to_smem ? ("&s_pool[" + to_string((smem_word_off + wi) * total_smem_slots) + "u + " + slot_expr + "]")
+        return to_smem ? ("&s_pool[" + to_string(smem_word_off + wi) + "u * " + tot_expr + " + " + slot_expr + "]")
                        : ("&" + ptr + "." + gf + "[" + slot_expr + "]");
     };
-    if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-        out += ind + "atomicAddU64(" + aw(0u, "u64_a") + ", 1ULL);\n";
-        return;
-    }
+    if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) { out += ind + "atomicAddU64(" + aw(0u, "u64_a") + ", 1ULL);\n"; return; }
     if (IsNormalizedIntSumOrAvg(op, item.val_dtype)) {
-        if (item.val_dtype == TENZZA_DTYPE_I128) {
-            out += ind + "{ const Bits _vb = Bits(" + val_expr + "); const Word _lo = Word(_vb); const Int _hi = Int(Word(_vb >> 64u));\n";
-        } else {
-            const bool is_u = IsUnsignedIntDType(item.val_dtype) || item.val_dtype == TENZZA_DTYPE_BOOL;
-            out += ind + "{ const Word _lo = " + (is_u ? ("Word(" + val_expr + ")") : ("Word(Int(" + val_expr + "))")) +
-                   "; const Int _hi = " + string(is_u ? "0LL" : "(Int(_lo) < 0 ? -1LL : 0LL)") + ";\n";
-        }
-        out += ind + "  atomicAddI192(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") +
-               ", _lo, _hi, (_hi < 0) ? ~0ULL : 0ULL); atomicAddU64(" + aw(3u, "u64_d") + ", 1ULL); }\n";
+        const string cu = SumCntUpdExpr(aw(3u, "u64_d"), op == TENZZA_AGG_OP_AVG, to_smem);
+        if (item.val_dtype == TENZZA_DTYPE_I128)
+            out += ind + "{ const Bits _vb = Bits(" + val_expr + "); const Int _hi = Int(Word(_vb >> 64u)); atomicAddI192(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", Word(_vb), _hi, (_hi < 0) ? ~0ULL : 0ULL); " + cu + " }\n";
+        else if (IsUnsignedIntDType(item.val_dtype) || item.val_dtype == TENZZA_DTYPE_BOOL)
+            out += ind + "{ atomicAddU64ToI192(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", Word(" + val_expr + ")); " + cu + " }\n";
+        else
+            out += ind + "{ atomicAddNarrow64ToI192(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", Int(" + val_expr + ")); " + cu + " }\n";
         return;
     }
     if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
         const string dv = (item.val_dtype == TENZZA_DTYPE_I128) ? ("wideToDouble(" + val_expr + ")") : ("static_cast<double>(" + val_expr + ")");
-        const string fp = to_smem ? ("reinterpret_cast<double*>(&s_pool[" + to_string(smem_word_off * total_smem_slots) + "u + " + slot_expr + "])")
-                                  : ("&" + ptr + ".f64_a[" + slot_expr + "]");
-        out += ind + "atomicAddF64(" + fp + ", " + dv + "); atomicAddU64(" + aw(1u, "u64_b") + ", 1ULL);\n";
-        return;
+        const string fp = to_smem ? ("reinterpret_cast<double*>(&s_pool[" + to_string(smem_word_off) + "u * " + tot_expr + " + " + slot_expr + "])") : ("&" + ptr + ".f64_a[" + slot_expr + "]");
+        out += ind + "atomicAddF64(" + fp + ", " + dv + "); " + SumCntUpdExpr(aw(1u, "u64_b"), op == TENZZA_AGG_OP_AVG, to_smem) + "\n"; return;
     }
     const bool is_min = (op == TENZZA_AGG_OP_MIN);
-    if (item.val_dtype == TENZZA_DTYPE_I128) {
-        out += ind + "{ const Bits _vb = Bits(" + val_expr + "); atomicMinMaxI128(" + aw(0u, "u64_a") + ", " +
-               aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", " + aw(3u, "u64_d") + ", Word(_vb), Int(Word(_vb >> 64u)), " +
-               string(is_min ? "true" : "false") + "); }\n";
+    if (item.val_dtype == TENZZA_DTYPE_I128)
+        out += ind + "{ const Bits _vb = Bits(" + val_expr + "); atomicMinMaxI128(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", " + aw(3u, "u64_d") + ", Word(_vb), Int(Word(_vb >> 64u)), " + string(is_min ? "true" : "false") + "); }\n";
+    else if (to_smem)
+        out += ind + "{ " + string(is_min ? "atomicMin" : "atomicMax") + "(reinterpret_cast<unsigned long long*>(" + aw(0u, "u64_a") + "), (unsigned long long)encodeMinMaxOrder64(" + val_expr + ", " + to_string(item.val_dtype) + ")); atomicOrU64(" + aw(1u, "u64_b") + ", 1ULL); }\n";
+    else
+        out += ind + "{ " + string(is_min ? "atomicMinU64(" : "atomicMaxU64(") + aw(0u, "u64_a") + ", encodeMinMaxOrder64(" + val_expr + ", " + to_string(item.val_dtype) + ")); " + SumCntUpdExpr(aw(1u, "u64_b"), false, false) + " }\n";
+}
+
+// Unified thread-local register accumulator shared by UngroupedReduceSink and 1-entry Coalescer.
+void EmitRegAggDecls(const StageSinkSpec &sink, bool is_coal, string &out) {
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op); const string id = to_string(a);
+        const string c = is_coal ? ("coal_c" + id) : ("a" + id + "_cnt");
+        const string p = is_coal ? ("coal_") : ("a" + id + "_"), s = is_coal ? id : string();
+        out += "    Word " + c + " = 0ULL;\n";
+        if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) out += "    Word " + p + "lo" + s + " = 0ULL, " + p + "hi" + s + " = 0ULL, " + p + "ext" + s + " = 0ULL;\n";
+        else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) out += "    double " + p + "d" + s + " = 0.0;\n";
+        else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
+            out += (ag.val_dtype == TENZZA_DTYPE_I128) ? ("    Word " + p + "lo" + s + " = 0ULL, " + p + "hi" + s + " = 0ULL;\n")
+                                                       : ("    Word " + p + (is_coal ? "m" : "mm") + s + " = " + string(op == TENZZA_AGG_OP_MIN ? "~0ULL" : "0ULL") + ";\n");
+        }
+    }
+}
+
+void EmitRegAggAccumOne(const StageAggItemSpec &ag, uint32_t a, bool is_coal, bool check_i128,
+                        const string &ve, const string &ind, string &out) {
+    const int32_t op = NormalizeAggOp(ag.agg_op); const string id = to_string(a);
+    const string c = is_coal ? ("coal_c" + id) : ("a" + id + "_cnt");
+    const string p = is_coal ? ("coal_") : ("a" + id + "_"), s = is_coal ? id : string();
+    if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) { out += ind + "++" + c + ";\n"; return; }
+    if (op == TENZZA_AGG_OP_COUNT_DISTINCT) { out += ind + "cd" + id + "_ok = true; cd" + id + "_val = encodeOrder64(" + ve + ", " + to_string(ag.val_dtype) + ");\n"; return; }
+    if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
+        if (ag.val_dtype == TENZZA_DTYPE_I128) {
+            out += ind + "{ const Bits _vb = Bits(" + ve + "); const Word _vlo = Word(_vb), _vhi = Word(_vb >> 64u), _vext = (Int(_vhi) < 0) ? ~0ULL : 0ULL;\n";
+            if (check_i128 && IsCheckedI128Item(ag)) out += ind + "  if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; }\n";
+        } else {
+            const bool is_u = IsUnsignedIntDType(ag.val_dtype) || ag.val_dtype == TENZZA_DTYPE_BOOL;
+            out += ind + "{ const Word _vlo = " + (is_u ? ("Word(" + ve + ")") : ("Word(Int(" + ve + "))")) + ", _vhi = " + string(is_u ? "0ULL" : "((Int(_vlo) < 0) ? ~0ULL : 0ULL)") + ", _vext = " + string(is_u ? "0ULL" : "_vhi") + ";\n";
+        }
+        const string lo = p + "lo" + s, hi = p + "hi" + s, ex = p + "ext" + s;
+        out += ind + "  const Word _nl = " + lo + " + _vlo, _c0 = (_nl < " + lo + ") ? 1ULL : 0ULL, _nh0 = " + hi + " + _vhi, _c1a = (_nh0 < " + hi + ") ? 1ULL : 0ULL, _nh = _nh0 + _c0, _c1b = (_nh < _nh0) ? 1ULL : 0ULL;\n" +
+               ind + "  " + lo + " = _nl; " + hi + " = _nh; " + ex + " += _vext + _c1a + _c1b; ++" + c + "; }\n";
+    } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
+        const string dv = (ag.val_dtype == TENZZA_DTYPE_I128) ? ("wideToDouble(" + ve + ")") : ("static_cast<double>(" + ve + ")");
+        const string d = p + "d" + s;
+        out += ind + "{ const double _dv = " + dv + "; " + d + " = (" + c + " == 0ULL) ? _dv : (" + d + " + _dv); ++" + c + "; }\n";
+    } else if (ag.val_dtype == TENZZA_DTYPE_I128) {
+        const bool is_min = (op == TENZZA_AGG_OP_MIN); const string lo = p + "lo" + s, hi = p + "hi" + s;
+        out += ind + "{ const Bits _vb = Bits(" + ve + "); const Word _lo = Word(_vb), _hi = Word(_vb >> 64u); if (" + c + " == 0ULL || (" + string(is_min ? "Int(_hi) < Int(" : "Int(_hi) > Int(") + hi + ") || (_hi == " + hi + " && _lo " + string(is_min ? "<" : ">") + " " + lo + "))) { " + lo + " = _lo; " + hi + " = _hi; } ++" + c + "; }\n";
     } else {
-        const string cp = aw(1u, "u64_b");
-        out += ind + "{ " + string(is_min ? "atomicMinU64(" : "atomicMaxU64(") + aw(0u, "u64_a") +
-               ", encodeMinMaxOrder64(" + val_expr + ", " + to_string(item.val_dtype) +
-               ")); if (*reinterpret_cast<const volatile Word*>(" + cp + ") == 0ULL) atomicAddU64(" + cp + ", 1ULL); }\n";
+        const string m = p + (is_coal ? "m" : "mm") + s;
+        out += ind + "{ const Word _ok = encodeMinMaxOrder64(" + ve + ", " + to_string(ag.val_dtype) + "); if (" + c + " == 0ULL || (_ok " + string(op == TENZZA_AGG_OP_MIN ? "<" : ">") + " " + m + ")) " + m + " = _ok; ++" + c + "; }\n";
+    }
+}
+
+void EmitCoalescerFlushAggs(const StageSinkSpec &sink, const GroupedAggAnalysis &ga, bool to_smem,
+                            const string &slot_expr, const string &tot_expr, const string &ind, string &out) {
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op);
+        const string id = to_string(a), ptr = "d_soa->ptrs[" + id + "u]";
+        auto aw = [&](uint32_t wi, const char *gf) -> string {
+            return to_smem ? ("&s_pool[" + to_string(ga.smem_offs[a] + wi) + "u * " + tot_expr + " + " + slot_expr + "]")
+                           : ("&" + ptr + "." + gf + "[" + slot_expr + "]");
+        };
+        out += ind + "if (coal_c" + id + " != 0ULL) { ";
+        if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) out += "atomicAddU64(" + aw(0u, "u64_a") + ", coal_c" + id + "); ";
+        else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
+            out += "if (coal_hi" + id + " == ((Int(coal_lo" + id + ") < 0) ? ~0ULL : 0ULL) && coal_ext" + id + " == coal_hi" + id + ") atomicAddNarrow64ToI192(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", Int(coal_lo" + id + ")); "
+                   "else atomicAddI192(" + aw(0u, "u64_a") + ", " + aw(1u, "u64_b") + ", " + aw(2u, "u64_c") + ", coal_lo" + id + ", Int(coal_hi" + id + "), coal_ext" + id + "); " +
+                   SumCntUpdExpr(aw(3u, "u64_d"), op == TENZZA_AGG_OP_AVG, to_smem, "coal_c" + id) + " coal_lo" + id + " = coal_hi" + id + " = coal_ext" + id + " = 0ULL; ";
+        } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
+            const string fp = to_smem ? ("reinterpret_cast<double*>(&s_pool[" + to_string(ga.smem_offs[a]) + "u * " + tot_expr + " + " + slot_expr + "])") : ("&" + ptr + ".f64_a[" + slot_expr + "]");
+            out += "atomicAddF64(" + fp + ", coal_d" + id + "); " + SumCntUpdExpr(aw(1u, "u64_b"), op == TENZZA_AGG_OP_AVG, to_smem, "coal_c" + id) + " coal_d" + id + " = 0.0; ";
+        } else {
+            const bool is_min = (op == TENZZA_AGG_OP_MIN);
+            out += to_smem ? (string(is_min ? "atomicMin" : "atomicMax") + "(reinterpret_cast<unsigned long long*>(" + aw(0u, "u64_a") + "), (unsigned long long)coal_m" + id + "); atomicOrU64(" + aw(1u, "u64_b") + ", 1ULL); ")
+                           : (string(is_min ? "atomicMinU64(" : "atomicMaxU64(") + aw(0u, "u64_a") + ", coal_m" + id + "); " + SumCntUpdExpr(aw(1u, "u64_b"), false, false) + " ");
+            out += "coal_m" + id + " = " + string(is_min ? "~0ULL" : "0ULL") + "; ";
+        }
+        out += "coal_c" + id + " = 0ULL; }\n";
+    }
+}
+
+void EmitSmemStopBarrier(const BrickEmitContext &ctx, string &out) {
+    const string bar = ctx.dialect.BlockBarrier();
+    out += "        " + bar + "\n        if (local_ovf || local_fb || local_aborted) " + ctx.dialect.AtomicOrU32("&s_stop", "1u") + ";\n"
+           "        if (tid == 0u) { uint32_t st = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u; if (d_flags) st |= *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]); if (st) " + ctx.dialect.AtomicOrU32("&s_stop", "1u") + "; }\n        " + bar + "\n";
+}
+
+void EmitSmemAggFlushOne(const StageSinkSpec &sink, const GroupedAggAnalysis &ga, bool cross_rep, string &out) {
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op);
+        const string ptr = "d_soa->ptrs[" + to_string(a) + "u]"; const uint32_t off = ga.smem_offs[a];
+        auto sp = [&](uint32_t w) { return "s_pool[" + to_string(off + w) + "u * tot + " + string(cross_rep ? "rp * stride + s]" : "idx]"); };
+        if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
+            out += cross_rep ? ("                { Word _c = 0ULL; for (uint32_t rp = 0u; rp < smem_replicas; ++rp) _c += " + sp(0u) + "; if (_c) atomicAddU64(&" + ptr + ".u64_a[gslot], _c); }\n")
+                             : ("                { const Word _c = " + sp(0u) + "; if (_c) atomicAddU64(&" + ptr + ".u64_a[gslot], _c); }\n");
+        } else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
+            if (cross_rep) {
+                out += "                { Word _lo = 0ULL, _hi = 0ULL, _ex = 0ULL, _c = 0ULL; for (uint32_t rp = 0u; rp < smem_replicas; ++rp) { const Word _rc = " + sp(3u) + "; if (_rc) { const Word _nl = _lo + " + sp(0u) + ", _c0 = (_nl < _lo) ? 1ULL : 0ULL, _nh0 = _hi + " + sp(1u) + ", _c1a = (_nh0 < _hi) ? 1ULL : 0ULL, _nh = _nh0 + _c0, _c1b = (_nh < _nh0) ? 1ULL : 0ULL; _lo = _nl; _hi = _nh; _ex += " + sp(2u) + " + _c1a + _c1b; _c += _rc; } } if (_c) { if (_hi == ((Int(_lo) < 0) ? ~0ULL : 0ULL) && _ex == _hi) atomicAddNarrow64ToI192(&" + ptr + ".u64_a[gslot], &" + ptr + ".u64_b[gslot], &" + ptr + ".u64_c[gslot], Int(_lo)); else atomicAddI192(&" + ptr + ".u64_a[gslot], &" + ptr + ".u64_b[gslot], &" + ptr + ".u64_c[gslot], _lo, Int(_hi), _ex); " + SumCntUpdExpr("&" + ptr + ".u64_d[gslot]", op == TENZZA_AGG_OP_AVG, false, "_c") + " } }\n";
+            } else {
+                out += "                { const Word _c = " + sp(3u) + "; if (_c) { atomicAddI192(&" + ptr + ".u64_a[gslot], &" + ptr + ".u64_b[gslot], &" + ptr + ".u64_c[gslot], " + sp(0u) + ", Int(" + sp(1u) + "), " + sp(2u) + "); " + SumCntUpdExpr("&" + ptr + ".u64_d[gslot]", op == TENZZA_AGG_OP_AVG, false, "_c") + " } }\n";
+            }
+        } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
+            out += cross_rep ? ("                { double _d = 0.0; Word _c = 0ULL; for (uint32_t rp = 0u; rp < smem_replicas; ++rp) { const Word _rc = " + sp(1u) + "; if (_rc) { const double _rd = *reinterpret_cast<const double*>(&" + sp(0u) + "); _d = (_c == 0ULL) ? _rd : (_d + _rd); _c += _rc; } } if (_c) { atomicAddF64(&" + ptr + ".f64_a[gslot], _d); " + SumCntUpdExpr("&" + ptr + ".u64_b[gslot]", op == TENZZA_AGG_OP_AVG, false, "_c") + " } }\n")
+                             : ("                { const Word _c = " + sp(1u) + "; if (_c) { atomicAddF64(&" + ptr + ".f64_a[gslot], *reinterpret_cast<const double*>(&" + sp(0u) + ")); " + SumCntUpdExpr("&" + ptr + ".u64_b[gslot]", op == TENZZA_AGG_OP_AVG, false, "_c") + " } }\n");
+        } else if (ag.val_dtype == TENZZA_DTYPE_I128) {
+            out += "                { if (" + sp(3u) + ") atomicMinMaxI128(&" + ptr + ".u64_a[gslot], &" + ptr + ".u64_b[gslot], &" + ptr + ".u64_c[gslot], &" + ptr + ".u64_d[gslot], " + sp(1u) + ", Int(" + sp(0u) + " ^ 0x8000000000000000ULL), " + string(op == TENZZA_AGG_OP_MIN ? "true" : "false") + "); }\n";
+        } else {
+            const bool is_min = (op == TENZZA_AGG_OP_MIN);
+            out += cross_rep ? ("                { Word _m = " + string(is_min ? "~0ULL" : "0ULL") + ", _c = 0ULL; for (uint32_t rp = 0u; rp < smem_replicas; ++rp) { if (" + sp(1u) + ") { const Word _rm = " + sp(0u) + "; if (!_c || (_rm " + string(is_min ? "<" : ">") + " _m)) _m = _rm; _c = 1ULL; } } if (_c) { " + string(is_min ? "atomicMinU64(&" : "atomicMaxU64(&") + ptr + ".u64_a[gslot], _m); " + SumCntUpdExpr("&" + ptr + ".u64_b[gslot]", false, false) + " } }\n")
+                             : ("                { if (" + sp(1u) + ") { " + string(is_min ? "atomicMinU64(&" : "atomicMaxU64(&") + ptr + ".u64_a[gslot], " + sp(0u) + "); " + SumCntUpdExpr("&" + ptr + ".u64_b[gslot]", false, false) + " } }\n");
+        }
     }
 }
 
 void EmitCommonTilePrologue(const BrickEmitContext &ctx, bool has_in_filt, string &out) {
     const string bar = ctx.dialect.BlockBarrier();
-    out += "        if ((tile_iter & 15u) == 0u) {\n            " + bar + "\n"
-           "            if (tid == 0u) {\n"
-           "                uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n"
-           "                if (d_flags) ab |= *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]);\n"
-           "                if (ab != 0u) s_stop = 1u;\n            }\n            " + bar + "\n"
-           "            if (s_stop != 0u) { local_aborted = true; break; }\n        }\n"
-           "        const Word block_end = (block_row + 256ULL < row_end) ? (block_row + 256ULL) : row_end;\n";
-    if (has_in_filt) {
-        out += "        if (d_in_filter) {\n"
-               "            const Word w0 = block_row >> 6u, we = (block_end + 63ULL) >> 6u; Word any_b = 0ULL;\n"
-               "            #pragma unroll 1\n            for (Word w = w0; w < we; ++w) any_b |= d_in_filter[w];\n"
-               "            if (any_b == 0ULL) continue;\n        }\n";
-    }
-    if (ctx.use_comp_cache) {
-        out += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
-    }
+    out += "        if ((tile_iter & 15u) == 0u) { " + bar + " if (tid == 0u) { uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u; if (d_flags) ab |= *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]); if (ab) s_stop = 1u; } " + bar + " if (s_stop) { local_aborted = true; break; } }\n";
+    if (has_in_filt || ctx.use_comp_cache) out += "        const Word block_end = (block_row + 256ULL < row_end) ? (block_row + 256ULL) : row_end;\n";
+    if (has_in_filt) out += "        if (d_in_filter) { const Word w0 = block_row >> 6u, we = (block_end + 63ULL) >> 6u; Word any_b = 0ULL;\n            #pragma unroll 1\n            for (Word w = w0; w < we; ++w) any_b |= d_in_filter[w]; if (!any_b) continue; }\n";
+    if (ctx.use_comp_cache) out += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
 }
 
 bool EmitRowFilters(BrickEmitContext &ctx, bool has_in_filt, const string &ind, string &out, string &error_out) {
     if (has_in_filt) out += ind + "if (d_in_filter && !bitValid(d_in_filter, r)) { active = false; break; }\n";
-    if (ctx.ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ctx.ir)) {
-        if (!FilterBrick::EmitSipBloom(ctx, "active", ind, out)) { error_out = ctx.error; return false; }
-    }
-    for (std::size_t fi = 0u; fi < ctx.ir.filters.size(); ++fi) {
-        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", ind, out)) { error_out = ctx.error; return false; }
-    }
+    if (ctx.ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ctx.ir)) if (!FilterBrick::EmitSipBloom(ctx, "active", ind, out)) { error_out = ctx.error; return false; }
+    for (std::size_t fi = 0u; fi < ctx.ir.filters.size(); ++fi) if (!FilterBrick::EmitFilterClause(ctx, fi, "active", ind, out)) { error_out = ctx.error; return false; }
     return true;
 }
 
 void EmitAggFilterHoists(const StageSinkSpec &sink, string &out) {
-    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        if (sink.aggs[a].has_filter_mask != 0u) {
-            const string idx = to_string(sink.aggs[a].filter_mask_idx);
-            out += "    const Word* __restrict__ af" + to_string(a) +
-                   "_bits = (d_cols && d_cols->d_agg_filter && " + idx +
-                   "u < d_cols->num_agg_filters) ? d_cols->d_agg_filter[" + idx + "u] : nullptr;\n";
-        }
-    }
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a)
+        if (sink.aggs[a].has_filter_mask != 0u)
+            out += "    const Word* __restrict__ af" + to_string(a) + "_bits = (d_cols && d_cols->d_agg_filter && " + to_string(sink.aggs[a].filter_mask_idx) + "u < d_cols->num_agg_filters) ? d_cols->d_agg_filter[" + to_string(sink.aggs[a].filter_mask_idx) + "u] : nullptr;\n";
 }
 
-bool EmitGroupedAggUpdates(BrickEmitContext &ctx, bool has_smem_path,
-                           const std::array<uint32_t, kStageMaxGroupedAggs> &smem_offs,
-                           uint32_t total_smem_slots, const string &smem_slot_var,
-                           const string &global_slot_var, const string &ind,
-                           string &out, string &error_out) {
+bool EmitNonFilteredAggCones(BrickEmitContext &ctx, bool check_i128, const string &ind, string &out, string &error_out) {
     const auto &sink = ctx.ir.sink;
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
         const auto &ag = sink.aggs[a];
         if (ag.has_filter_mask != 0u || ag.agg_op == TENZZA_AGG_OP_COUNT_STAR) continue;
         if (!ComputeBrick::EmitExprCone(ctx, ag.val_reg, ind, out)) { error_out = ctx.error; return false; }
-        out += ind + "if (r" + to_string(ag.val_reg) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+        const string rn = "r" + to_string(ag.val_reg);
+        out += ind + "if (" + rn + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+        if (check_i128 && IsCheckedI128Item(ag))
+            out += ind + "if (" + rn + ".valid) { const Word _vhi = Word(Bits(" + rn + ".value) >> 64u); if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; } }\n";
     }
+    return true;
+}
+
+bool EmitGroupedAggUpdates(BrickEmitContext &ctx, bool to_smem, bool to_coal,
+                           const std::array<uint32_t, kStageMaxGroupedAggs> &smem_offs,
+                           const string &tot_expr, const string &slot_var,
+                           const string &ind, string &out, string &error_out) {
+    const auto &sink = ctx.ir.sink;
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a];
-        const bool filtered = (ag.has_filter_mask != 0u);
+        const auto &ag = sink.aggs[a]; const bool filtered = (ag.has_filter_mask != 0u);
         const string ind1 = filtered ? (ind + "    ") : ind;
         std::vector<bool> saved_cols, saved_regs;
         if (filtered) {
@@ -547,393 +560,355 @@ bool EmitGroupedAggUpdates(BrickEmitContext &ctx, bool has_smem_path,
             }
         }
         const bool has_val = (ag.agg_op != TENZZA_AGG_OP_COUNT_STAR);
-        const string rn = has_val ? ("r" + to_string(ag.val_reg)) : string();
-        const string ind2 = has_val ? (ind1 + "    ") : ind1;
+        const string rn = has_val ? ("r" + to_string(ag.val_reg)) : string(), ind2 = has_val ? (ind1 + "    ") : ind1;
         if (has_val) out += ind1 + "if (" + rn + ".valid) {\n";
         const string ve = has_val ? (rn + ".value") : string("1ULL");
-        if (IsCheckedI128Item(ag)) {
+        if (filtered && IsCheckedI128Item(ag))
             out += ind2 + "{ const Word _vhi = Word(Bits(" + ve + ") >> 64u); if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; } }\n";
-        }
-        if (has_smem_path) {
-            out += ind2 + "if (in_smem) {\n";
-            EmitSoaAggUpdateOne(ag, a, true, smem_offs[a], total_smem_slots, smem_slot_var, ve, ind2 + "    ", out);
-            out += ind2 + "} else {\n";
-            EmitSoaAggUpdateOne(ag, a, false, 0u, 0u, global_slot_var, ve, ind2 + "    ", out);
-            out += ind2 + "}\n";
-        } else {
-            EmitSoaAggUpdateOne(ag, a, false, 0u, 0u, global_slot_var, ve, ind2, out);
-        }
+        if (to_coal) EmitRegAggAccumOne(ag, a, true, false, ve, ind2, out);
+        else EmitSoaAggUpdateOne(ag, a, to_smem, smem_offs[a], tot_expr, slot_var, ve, ind2, out);
         if (has_val) out += ind1 + "}\n";
         if (filtered) { out += ind + "}\n"; ctx.col_loaded = std::move(saved_cols); ctx.reg_emitted = std::move(saved_regs); }
     }
     return true;
 }
 
-string AssembleAggKernel(const BrickEmitContext &ctx, const string &helpers,
-                         const std::vector<string> &params, const string &unused_voids,
-                         const string &decls, const string &block_setup,
-                         const string &tile_setup, const string &row_body,
-                         const string &block_finalize) {
-    const uint32_t min_blocks = ComputeAggMinBlocks(ctx.ir, ctx.num_comp_cols, ctx.ir.sink.num_aggs);
-    string k = helpers + ctx.dialect.KernelEntryHeader(ctx.entry_name, ctx.block_threads, min_blocks, params);
-    k += unused_voids + decls + block_setup;
-    k += "    uint32_t tile_iter = 0u;\n"
-         "    for (Word block_row = row_begin; block_row < row_end; block_row += 256ULL, ++tile_iter) {\n";
-    k += tile_setup + row_body + "    }\n" + block_finalize + "}\n";
+void EmitDistinctTileDecls(const StageSinkSpec &sink, bool grouped, string &out) {
+    if (grouped) out += "        uint32_t cd_slot = 0xFFFFFFFFu;\n";
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a)
+        if (sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) out += "        bool cd" + to_string(a) + "_ok = false; Word cd" + to_string(a) + "_val = 0ULL;\n";
+}
+
+void EmitDistinctTileWarpFlush(const StageSinkSpec &sink, bool grouped, string &out) {
+    const string fb_ptr = "(d_flags ? &d_flags[1] : nullptr)";
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        if (sink.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
+        const string id = to_string(a), ptr = string(grouped ? "d_soa->ptrs[" : "d_distinct_soa->ptrs[") + id + "u]";
+        if (grouped)
+            out += "        if (warpDedupLeaderPair(cd" + id + "_ok && !local_aborted, Word(cd_slot), cd" + id + "_val) && insertDistinctPair(" + ptr + ".u64_b, " + ptr + ".u64_c, " + ptr + ".u64_d[0], cd_slot, cd" + id + "_val, " + fb_ptr + ")) atomicAddU64(&" + ptr + ".u64_a[cd_slot], 1ULL);\n";
+        else
+            out += "        if (warpDedupLeader(cd" + id + "_ok && !local_aborted, cd" + id + "_val) && insertDistinctPair(" + ptr + ".u64_b, " + ptr + ".u64_c, " + ptr + ".u64_d[0], 0u, cd" + id + "_val, " + fb_ptr + ")) ++a" + id + "_cnt;\n";
+    }
+}
+
+void EmitSmemPoolInit(const StageSinkSpec &sink, const GroupedAggAnalysis &ga, const string &tot_expr, const string &ind, string &out) {
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        const auto &ag = sink.aggs[a]; const bool is_min64 = (NormalizeAggOp(ag.agg_op) == TENZZA_AGG_OP_MIN && ag.val_dtype != TENZZA_DTYPE_I128);
+        for (uint32_t w = 0u; w < SmemWordsForAgg(ag); ++w)
+            out += ind + "for (uint32_t i = tid; i < " + tot_expr + "; i += 256u) s_pool[" + to_string(ga.smem_offs[a] + w) + "u * " + tot_expr + " + i] = " + string((is_min64 && w == 0u) ? "~0ULL" : "0ULL") + ";\n";
+    }
+}
+
+string AssembleAggKernel(const BrickEmitContext &ctx, const string &helpers, const std::vector<string> &params,
+                         const string &voids, const string &decls, const string &block_setup,
+                         const string &tile_setup, const string &row_body, const string &block_finalize) {
+    string k = helpers + ctx.dialect.KernelEntryHeader(ctx.entry_name, ctx.block_threads, ComputeAggMinBlocks(ctx.ir, ctx.num_comp_cols, ctx.ir.sink.num_aggs), params);
+    k += voids + decls + block_setup + "    uint32_t tile_iter = 0u;\n    for (Word block_row = row_begin; block_row < row_end; block_row += 256ULL, ++tile_iter) {\n" + tile_setup + row_body + "    }\n" + block_finalize + "}\n";
     return k;
 }
 
 bool PackMultiKeyFieldsIntoWords(const StageSinkSpec &sink, const uint8_t vbits[kStageMaxKeys],
                                  uint32_t num_words, bool pack_null_bits, StageKeyPackPlan &plan_out) {
-    uint32_t order[kStageMaxKeys]{};
+    uint32_t order[kStageMaxKeys]{}, used[3] = {0u, 0u, 0u};
+    uint8_t placed[kStageMaxKeys]{}, placed_null[kStageMaxKeys]{};
     for (uint32_t k = 0u; k < sink.num_keys; ++k) order[k] = k;
     std::stable_sort(order, order + sink.num_keys, [&](uint32_t a, uint32_t b) { return vbits[a] > vbits[b]; });
-    uint32_t used[3] = {0u, 0u, 0u};
-    uint8_t placed[kStageMaxKeys]{}, placed_null[kStageMaxKeys]{};
     bool ffd_ok = true;
     for (uint32_t i = 0u; i < sink.num_keys && ffd_ok; ++i) {
-        const uint32_t k = order[i];
-        bool placed_k = false;
-        for (uint32_t w = 0u; w < num_words; ++w) {
-            if (used[w] + vbits[k] <= 64u) { placed[k] = static_cast<uint8_t>(w * 64u + used[w]); used[w] += vbits[k]; placed_k = true; break; }
-        }
-        if (!placed_k) ffd_ok = false;
+        const uint32_t k = order[i]; bool ok = false;
+        for (uint32_t w = 0u; w < num_words && !ok; ++w) if (used[w] + vbits[k] <= 64u) { placed[k] = static_cast<uint8_t>(w * 64u + used[w]); used[w] += vbits[k]; ok = true; }
+        ffd_ok = ok;
     }
-    if (ffd_ok && pack_null_bits) {
-        for (uint32_t k = 0u; k < sink.num_keys && ffd_ok; ++k) {
-            bool placed_n = false;
-            for (uint32_t w = 0u; w < num_words; ++w) {
-                if (used[w] < 64u) { placed_null[k] = static_cast<uint8_t>(w * 64u + used[w]); ++used[w]; placed_n = true; break; }
-            }
-            if (!placed_n) ffd_ok = false;
-        }
+    for (uint32_t k = 0u; k < sink.num_keys && ffd_ok && pack_null_bits; ++k) {
+        bool ok = false;
+        for (uint32_t w = 0u; w < num_words && !ok; ++w) if (used[w] < 64u) { placed_null[k] = static_cast<uint8_t>(w * 64u + used[w]++); ok = true; }
+        ffd_ok = ok;
     }
     if (!ffd_ok) {
         uint8_t bit = 0u;
-        for (uint32_t k = 0u; k < sink.num_keys; ++k) {
-            placed[k] = bit; bit = static_cast<uint8_t>(bit + vbits[k]);
-            if (pack_null_bits) placed_null[k] = bit++;
-        }
+        for (uint32_t k = 0u; k < sink.num_keys; ++k) { placed[k] = bit; bit = static_cast<uint8_t>(bit + vbits[k]); if (pack_null_bits) placed_null[k] = bit++; }
     }
     for (uint32_t k = 0u; k < sink.num_keys; ++k) {
         auto &f = plan_out.fields[k];
         f.dtype = sink.key_dtypes[k]; f.val_bits = vbits[k]; f.bit_offset = placed[k];
         f.has_null_bit = pack_null_bits ? 1u : 0u; f.null_bit_pos = pack_null_bits ? placed_null[k] : 0u;
-        f.is_dict_code = (sink.key_is_dict_u32[k] != 0u) ? 1u : 0u;
-        f.requires_rep_gather = IsFloatDType(f.dtype) ? 1u : 0u;
+        f.is_dict_code = (sink.key_is_dict_u32[k] != 0u) ? 1u : 0u; f.requires_rep_gather = IsFloatDType(f.dtype) ? 1u : 0u;
     }
     return true;
 }
 
 bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, string &error_out) {
-    const StageIR &ir = ctx.ir;
-    const auto &sink = ir.sink;
-    if (sink.num_keys != 1u) { error_out = "DirectArrayAggSink: requires exactly 1 grouped key"; return false; }
-    if (sink.num_aggs > kStageMaxGroupedAggs) { error_out = "DirectArrayAggSink: num_aggs exceeds 8"; return false; }
-    const int32_t kdt = sink.key_dtypes[0];
-    const bool is_dict = (sink.key_is_dict_u32[0] != 0u);
-    if (is_dict ? (kdt != TENZZA_DTYPE_U32 && kdt != TENZZA_DTYPE_VARCHAR) : !IsIntLikeDType(kdt)) {
-        error_out = "DirectArrayAggSink: requires bounded integer or DictCodeU32 key";
-        return false;
-    }
+    const StageIR &ir = ctx.ir; const auto &sink = ir.sink;
+    if (sink.num_keys != 1u) { error_out = "DirectArrayAggSink: requires 1 grouped key"; return false; }
+    if (sink.num_aggs > kStageMaxGroupedAggs) { error_out = "DirectArrayAggSink: num_aggs exceeds 16"; return false; }
+    const int32_t kdt = sink.key_dtypes[0]; const bool is_dict = (sink.key_is_dict_u32[0] != 0u);
+    if (is_dict ? (kdt != TENZZA_DTYPE_U32 && kdt != TENZZA_DTYPE_VARCHAR) : !IsIntLikeDType(kdt)) { error_out = "DirectArrayAggSink: requires int/DictCodeU32 key"; return false; }
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) if (!ValidateAggItem(sink.aggs[a], a, error_out)) return false;
 
     const bool has_in_filt = (ir.has_input_filter_bitmask != 0u || sink.has_global_filter_bitmask != 0u);
-    ctx.flags.block_chunk = true; ctx.flags.atomic_u64 = true;
-    if (has_in_filt) ctx.flags.bit_valid = true;
-    GroupedAggAnalysis ga{};
-    AnalyzeGroupedAggs(ctx, ga);
+    ctx.flags.block_chunk = ctx.flags.atomic_u64 = true; if (has_in_filt) ctx.flags.bit_valid = true;
+    GroupedAggAnalysis ga{}; AnalyzeGroupedAggs(ctx, ga);
+    const bool can_smem = (!ga.any_distinct && !ga.need_mm128), use_coal = (can_smem && sink.num_aggs > 0u && sink.num_aggs <= 4u);
 
-    uint32_t smem_bytes = 4u;
-    string in_decls, in_setup, in_reg_loads;
+    uint32_t smem_bytes = 4u; string in_decls, in_setup, in_reg_loads;
     if (!FilterBrick::EmitBlockSetup(ctx, in_decls, in_setup, in_reg_loads, &smem_bytes)) { error_out = ctx.error; return false; }
 
-    string helpers;
-    EmitOrderHelpers(ga.need_f32_ord, ga.need_f64_ord, helpers);
+    string helpers; EmitOrderHelpers(ga.need_f32_ord, ga.need_f64_ord, helpers);
     if (ga.need_mm128) EmitAtomicMinMaxI128Helper(helpers);
-    helpers += "struct StageAggSoaSlotPtrs { Word *u64_a, *u64_b, *u64_c, *u64_d; double *f64_a; };\n"
-               "struct StageAggSoaDev { StageAggSoaSlotPtrs ptrs[8]; };\n";
+    if (ga.any_distinct) EmitInsertDistinctHelper(helpers);
+    EmitSoaStructs(helpers);
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache) { decls += "    " + ctx.dialect.SharedDecl("CompCache", "s_comp") + "\n"; smem_bytes += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg); }
-    decls += "    " + ctx.dialect.SharedDecl("uint32_t", "s_stop") + "\n" + in_decls;
-
-    block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n";
-    if (ctx.use_comp_cache) block_setup += "    initCompCache(s_comp);\n";
-    block_setup += "    if (tid == 0u) s_stop = 0u;\n" + in_setup + "    " + ctx.dialect.BlockBarrier() + "\n" + in_reg_loads;
+    decls += "    " + ctx.dialect.SharedDecl("uint32_t", "s_stop") + "\n" + in_decls + (can_smem ? "    extern __shared__ Word s_dyn[];\n" : "");
+    block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n" + (ctx.use_comp_cache ? "    initCompCache(s_comp);\n" : "") + "    if (tid == 0u) s_stop = 0u;\n";
+    if (can_smem) {
+        block_setup += "    const uint32_t stride = uint32_t(direct_range) + extra_slots, tot = smem_replicas * stride, my_rep = (smem_replicas > 1u) ? (tid & (smem_replicas - 1u)) : 0u;\n"
+                       "    Word* s_k0 = s_dyn; uint32_t* s_rep = reinterpret_cast<uint32_t*>(s_dyn + stride); Word* s_pool = s_dyn + stride + ((stride + 1u) >> 1u);\n"
+                       "    (void)tot; (void)my_rep; (void)s_pool;\n    if (smem_replicas > 0u) {\n        for (uint32_t i = tid; i < stride; i += 256u) s_rep[i] = 0xFFFFFFFFu;\n";
+        EmitSmemPoolInit(sink, ga, "tot", "        ", block_setup);
+        block_setup += "    }\n";
+    }
+    block_setup += in_setup + "    " + ctx.dialect.BlockBarrier() + "\n" + in_reg_loads;
     EmitAggFilterHoists(sink, block_setup);
     block_setup += "    bool local_ovf = false, local_fb = false, local_aborted = false;\n";
-    if (ga.any_checked_i128) {
-        block_setup += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
-    }
-    block_setup += "    Word row_begin = 0ULL, row_end = 0ULL; computeBlockChunk(num_rows, 256ULL, row_begin, row_end);\n";
-    if (ctx.use_comp_cache) block_setup += "    Word cached_fast_end = 0ULL;\n";
+    if (ga.any_checked_i128) block_setup += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
+    if (use_coal) { block_setup += "    uint32_t last_slot = 0xFFFFFFFFu, last_row = 0xFFFFFFFFu; Word last_ek = 0ULL;\n"; EmitRegAggDecls(sink, true, block_setup); }
+    block_setup += "    Word row_begin = 0ULL, row_end = 0ULL; computeBlockChunk(num_rows, 256ULL, row_begin, row_end);\n" + string(ctx.use_comp_cache ? "    Word cached_fast_end = 0ULL;\n" : "");
     EmitCommonTilePrologue(ctx, has_in_filt, tile_setup);
 
+    auto emit_dir_coal_flush = [&](const string &ind, string &dst) {
+        dst += ind + "if (smem_replicas > 0u) {\n" + ind + "    if (atomicCAS(&s_rep[last_slot], 0xFFFFFFFFu, last_row) == 0xFFFFFFFFu && last_slot < uint32_t(direct_range)) s_k0[last_slot] = last_ek;\n" + ind + "    const uint32_t _rs = my_rep * stride + last_slot;\n";
+        EmitCoalescerFlushAggs(sink, ga, true, "_rs", "tot", ind + "    ", dst);
+        dst += ind + "} else {\n" + ind + "    if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[last_slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[last_slot], 0xFFFFFFFFu, last_row) == 0xFFFFFFFFu && last_slot < uint32_t(ht_cap)) d_ht_k0[last_slot] = last_ek;\n";
+        EmitCoalescerFlushAggs(sink, ga, false, "last_slot", "0u", ind + "    ", dst);
+        dst += ind + "}\n";
+    };
+
     ctx.row_var = "r"; ctx.in_row_do_loop = true;
-    row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n"
-                "        do {\n            if (!active) break;\n";
+    row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
+    if (ga.any_distinct) EmitDistinctTileDecls(sink, true, row_body);
+    row_body += "        do {\n            if (!active) break;\n";
     if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
     if (!ComputeBrick::EmitExprCone(ctx, sink.key_regs[0], "            ", row_body)) { error_out = ctx.error; return false; }
     const string kr = "r" + to_string(sink.key_regs[0]);
-    row_body += "            if (" + kr + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-    row_body += "            const bool k_ok = " + (is_dict ? (kr + ".valid && (uint32_t(" + kr + ".value) != 0xFFFFFFFFu)") : (kr + ".valid")) + ";\n";
-    row_body += "            const uint32_t safe_r = (r >= 0xFFFFFFFEULL) ? 0xFFFFFFFDu : uint32_t(r);\n"
-                "            uint32_t slot = 0u;\n"
-                "            if (!k_ok) {\n"
-                "                if (extra_slots < 2u || ht_cap >= 0xFFFFFFFEULL) { local_fb = true; local_aborted = true; active = false; break; }\n"
-                "                slot = uint32_t(ht_cap + 1ULL);\n"
-                "                if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu) atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r);\n"
-                "            } else {\n";
-    if (IsSignedIntDType(kdt) && !is_dict) {
-        row_body += "                const Int _sv = Int(" + kr + ".value), _min_s = Int(direct_min_key);\n"
-                    "                if (_sv < _min_s) { local_fb = true; local_aborted = true; active = false; break; }\n"
-                    "                const Word _off = Word(_sv) - Word(_min_s);\n";
-    } else {
-        const string uv_expr = is_dict ? ("Word(uint32_t(" + kr + ".value))")
-                                       : ((kdt == TENZZA_DTYPE_BOOL) ? ("Word(" + kr + ".value != 0)") : ("Word(" + kr + ".value)"));
-        row_body += "                const Word _uv = " + uv_expr + ";\n"
-                    "                if (_uv < direct_min_key) { local_fb = true; local_aborted = true; active = false; break; }\n"
-                    "                const Word _off = _uv - direct_min_key;\n";
-    }
-    const string enc_k = is_dict ? ("Word(uint32_t(" + kr + ".value))") : ("encodeOrder64(" + kr + ".value, " + to_string(kdt) + ")");
-    row_body += "                const Word _enc_k = " + enc_k + ";\n"
+    row_body += "            if (" + kr + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n"
+                "            const bool k_ok = " + (is_dict ? (kr + ".valid && (uint32_t(" + kr + ".value) != 0xFFFFFFFFu)") : (kr + ".valid")) + ";\n"
+                "            const uint32_t safe_r = (r >= 0xFFFFFFFEULL) ? 0xFFFFFFFDu : uint32_t(r); uint32_t slot = 0u; Word _enc_k = 0ULL;\n"
+                "            if (!k_ok) {\n                if (extra_slots < 2u || ht_cap >= 0xFFFFFFFEULL) { local_fb = true; local_aborted = true; active = false; break; }\n"
+                "                slot = " + string(can_smem ? "(smem_replicas > 0u) ? (uint32_t(direct_range) + 1u) : uint32_t(ht_cap + 1ULL)" : "uint32_t(ht_cap + 1ULL)") + ";\n            } else {\n";
+    if (IsSignedIntDType(kdt) && !is_dict)
+        row_body += "                const Int _sv = Int(" + kr + ".value), _min_s = Int(direct_min_key); if (_sv < _min_s) { local_fb = true; local_aborted = true; active = false; break; }\n                const Word _off = Word(_sv) - Word(_min_s);\n";
+    else
+        row_body += "                const Word _uv = " + (is_dict ? ("Word(uint32_t(" + kr + ".value))") : (kdt == TENZZA_DTYPE_BOOL ? ("Word(" + kr + ".value != 0)") : ("Word(" + kr + ".value)"))) + "; if (_uv < direct_min_key) { local_fb = true; local_aborted = true; active = false; break; }\n                const Word _off = _uv - direct_min_key;\n";
+    row_body += "                _enc_k = " + (is_dict ? ("Word(uint32_t(" + kr + ".value))") : ("encodeOrder64(" + kr + ".value, " + to_string(kdt) + ")")) + ";\n"
                 "                if (_off >= direct_range || _off >= ht_cap || _off > 0xFFFFFFFEULL) { local_fb = true; local_aborted = true; active = false; break; }\n"
-                "                if (_enc_k == ~0ULL) {\n"
-                "                    if (extra_slots < 1u || ht_cap >= 0xFFFFFFFFULL) { local_fb = true; local_aborted = true; active = false; break; }\n"
-                "                    slot = uint32_t(ht_cap);\n"
-                "                    if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu) atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r);\n"
-                "                } else {\n"
-                "                    slot = uint32_t(_off);\n"
-                "                    if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu) {\n"
-                "                        if (atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu) d_ht_k0[slot] = _enc_k;\n"
-                "                    }\n"
-                "                }\n            }\n";
-    if (!EmitGroupedAggUpdates(ctx, false, ga.smem_offs, 0u, "", "slot", "            ", row_body, error_out)) return false;
+                "                if (_enc_k == ~0ULL) { if (extra_slots < 1u || ht_cap >= 0xFFFFFFFFULL) { local_fb = true; local_aborted = true; active = false; break; } slot = " + string(can_smem ? "(smem_replicas > 0u) ? uint32_t(direct_range) : uint32_t(ht_cap)" : "uint32_t(ht_cap)") + "; } else slot = uint32_t(_off);\n            }\n";
+    if (!EmitNonFilteredAggCones(ctx, true, "            ", row_body, error_out)) return false;
+    if (ga.any_distinct) row_body += "            cd_slot = slot;\n";
+    if (use_coal) {
+        row_body += "            if (slot != last_slot) { if (last_slot != 0xFFFFFFFFu) {\n"; emit_dir_coal_flush("                ", row_body);
+        row_body += "            } last_slot = slot; last_row = safe_r; last_ek = _enc_k; }\n";
+        if (!EmitGroupedAggUpdates(ctx, false, true, ga.smem_offs, "tot", "slot", "            ", row_body, error_out)) return false;
+    } else if (can_smem) {
+        row_body += "            if (smem_replicas > 0u) { if (atomicCAS(&s_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(direct_range)) s_k0[slot] = _enc_k; const uint32_t rslot = my_rep * stride + slot;\n";
+        auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
+        if (!EmitGroupedAggUpdates(ctx, true, false, ga.smem_offs, "tot", "rslot", "                ", row_body, error_out)) return false;
+        ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr);
+        row_body += "            } else { if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(ht_cap)) d_ht_k0[slot] = _enc_k;\n";
+        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "slot", "                ", row_body, error_out)) return false;
+        row_body += "            }\n";
+    } else {
+        row_body += "            if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(ht_cap)) d_ht_k0[slot] = _enc_k;\n";
+        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "slot", "            ", row_body, error_out)) return false;
+    }
     row_body += "        } while (false);\n";
+    if (ga.any_distinct) EmitDistinctTileWarpFlush(sink, true, row_body);
     ctx.in_row_do_loop = false;
 
-    block_finalize = "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") +
-                     "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n";
+    if (use_coal) { block_finalize += "    if (!local_aborted && last_slot != 0xFFFFFFFFu) {\n"; emit_dir_coal_flush("        ", block_finalize); block_finalize += "    }\n"; }
+    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") + "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n";
+    if (can_smem) {
+        block_finalize += "    if (smem_replicas > 0u) {\n"; EmitSmemStopBarrier(ctx, block_finalize);
+        block_finalize += "        if (s_stop == 0u) {\n            #pragma unroll 1\n            for (uint32_t s = tid; s < stride; s += 256u) {\n"
+                          "                const uint32_t frow = s_rep[s]; if (frow == 0xFFFFFFFFu) continue;\n"
+                          "                const uint32_t gslot = (s < uint32_t(direct_range)) ? s : ((s == uint32_t(direct_range)) ? uint32_t(ht_cap) : uint32_t(ht_cap + 1ULL));\n"
+                          "                if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[gslot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[gslot], 0xFFFFFFFFu, frow) == 0xFFFFFFFFu && s < uint32_t(direct_range)) d_ht_k0[gslot] = s_k0[s];\n";
+        EmitSmemAggFlushOne(sink, ga, true, block_finalize);
+        block_finalize += "            }\n        }\n    }\n";
+    }
     std::vector<string> params = {
         ctx.dialect.ConstPtr("StageKernelCols") + " d_cols", ctx.dialect.ConstPtr("Word") + " d_consts",
-        ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows",
-        ctx.dialect.GlobalPtr("Word") + " d_ht_k0", ctx.dialect.GlobalPtr("uint32_t") + " d_ht_rep",
-        ctx.dialect.ConstPtr("StageAggSoaDev") + " d_soa", "Word ht_cap", "uint32_t extra_slots",
-        "Word direct_min_key", "Word direct_range",
+        ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows", ctx.dialect.GlobalPtr("Word") + " d_ht_k0",
+        ctx.dialect.GlobalPtr("uint32_t") + " d_ht_rep", ctx.dialect.ConstPtr("StageAggSoaDev") + " d_soa",
+        "Word ht_cap", "uint32_t extra_slots", "Word direct_min_key", "Word direct_range",
         ctx.dialect.GlobalPtr("uint32_t") + " d_flags", ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag",
-        ctx.dialect.ConstPtr("Byte") + " d_string_preds"
+        ctx.dialect.ConstPtr("Byte") + " d_string_preds", "uint32_t smem_replicas"
     };
     string voids = "    (void)d_consts;\n";
-    if (ir.col_loads.Size() == 0u) voids += "    (void)d_cols;\n";
+    if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
-    if (sink.num_aggs == 0u) voids += "    (void)d_soa;\n";
-    if (ir.num_string_preds == 0u) voids += "    (void)d_string_preds;\n";
-
+    if (!sink.num_aggs) voids += "    (void)d_soa;\n";
+    if (!ir.num_string_preds) voids += "    (void)d_string_preds;\n";
+    if (!can_smem) voids += "    (void)smem_replicas;\n";
     ctx.sections.custom_kernel_body = AssembleAggKernel(ctx, helpers, params, voids, decls, block_setup, tile_setup, row_body, block_finalize);
     approx_smem_bytes_out = smem_bytes;
     return true;
 }
 
 bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem_bytes_out, string &error_out) {
-    const StageIR &ir = ctx.ir;
-    const auto &sink = ir.sink;
-    if (sink.num_aggs > kStageMaxGroupedAggs) { error_out = "HashAggSink: num_aggs exceeds 8"; return false; }
-    StageKeyPackPlan plan{};
-    if (!ComputeStageKeyPackPlan(sink, plan, error_out)) return false;
+    const StageIR &ir = ctx.ir; const auto &sink = ir.sink;
+    if (sink.num_aggs > kStageMaxGroupedAggs) { error_out = "HashAggSink: num_aggs exceeds 16"; return false; }
+    StageKeyPackPlan plan{}; if (!ComputeStageKeyPackPlan(sink, plan, error_out)) return false;
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) if (!ValidateAggItem(sink.aggs[a], a, error_out)) return false;
 
     const bool has_in_filt = (ir.has_input_filter_bitmask != 0u || sink.has_global_filter_bitmask != 0u);
-    ctx.flags.block_chunk = true; ctx.flags.hash64 = true; ctx.flags.atomic_u64 = true;
+    ctx.flags.block_chunk = ctx.flags.hash64 = ctx.flags.atomic_u64 = true;
+    if (plan.key_words >= 2u) ctx.flags.atomic_acqrel = true;
     if (has_in_filt) ctx.flags.bit_valid = true;
 
     GroupedAggAnalysis ga{};
     for (uint32_t k = 0u; k < plan.num_keys; ++k) {
         const int32_t kdt = plan.fields[k].dtype;
         if (kdt == TENZZA_DTYPE_I128) ctx.flags.wide = true;
+        if (plan.fields[k].is_short_str128 != 0u) ctx.flags.short_str128 = true;
         if (kdt == TENZZA_DTYPE_F32) { ctx.flags.order_key_f32 = true; ga.need_f32_ord = true; }
         if (kdt == TENZZA_DTYPE_F64) { ctx.flags.order_key_f64 = true; ga.need_f64_ord = true; }
     }
     AnalyzeGroupedAggs(ctx, ga);
+    if (use_smem && ga.any_distinct) { error_out = "SmemHashAggSink: COUNT_DISTINCT requires GLOBAL_HASH"; return false; }
+    const bool use_coal = (use_smem && sink.num_aggs > 0u && sink.num_aggs <= 4u && !ga.need_mm128);
 
-    uint32_t fixed_smem = 4u;
-    string in_decls, in_setup, in_reg_loads;
+    uint32_t fixed_smem = 4u; string in_decls, in_setup, in_reg_loads;
     if (!FilterBrick::EmitBlockSetup(ctx, in_decls, in_setup, in_reg_loads, &fixed_smem)) { error_out = ctx.error; return false; }
     if (ctx.use_comp_cache) fixed_smem += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg);
 
-    uint32_t smem_cap = 0u, total_smem_slots = 0u, smem_ht_bytes = 0u;
+    uint32_t smem_ht_bytes = 0u;
     const uint32_t smem_extra = (plan.key_words == 1u) ? static_cast<uint32_t>(plan.extra_slots) : 0u;
     if (use_smem) {
-        constexpr uint32_t kBudgetBytes = 36864u;
-        const uint32_t key_bps = (plan.key_words == 1u) ? 12u : (plan.key_words == 2u ? 24u : 28u);
-        for (uint32_t cand : {256u, 128u, 64u, 32u, 16u}) {
-            const uint32_t ts = cand + smem_extra;
-            const uint64_t kb = (plan.key_words == 1u) ? (uint64_t(cand) * 8ULL + uint64_t(ts) * 4ULL) : (uint64_t(ts) * key_bps);
-            const uint64_t pb = uint64_t(ts) * uint64_t(ga.smem_wps) * 8ULL;
-            if (fixed_smem + kb + pb <= kBudgetBytes) { smem_cap = cand; total_smem_slots = ts; smem_ht_bytes = static_cast<uint32_t>(kb + pb); break; }
-        }
-        if (smem_cap == 0u) { error_out = "SmemHashAggSink: SMEM budget exceeded for requested layout"; return false; }
+        StageSmemHashPlan sp = PlanStageSmemHash(sink, plan, 16u, (36864u > fixed_smem) ? (36864u - fixed_smem) : 0u);
+        if (!sp.replicas) sp = PlanStageSmemHash(sink, plan, 16u, (98304u > fixed_smem) ? (98304u - fixed_smem) : 0u);
+        if (!sp.replicas) { error_out = "SmemHashAggSink: SMEM budget exceeded"; return false; }
+        smem_ht_bytes = sp.dyn_smem_bytes;
     }
 
-    string helpers;
-    EmitOrderHelpers(ga.need_f32_ord, ga.need_f64_ord, helpers);
+    string helpers; EmitOrderHelpers(ga.need_f32_ord, ga.need_f64_ord, helpers);
     if (ga.need_mm128) EmitAtomicMinMaxI128Helper(helpers);
-    EmitGroupedStructsAndProbes(plan.key_words, use_smem, (smem_cap < 16u) ? smem_cap : 16u, helpers);
+    if (ga.any_distinct) EmitInsertDistinctHelper(helpers);
+    EmitGroupedStructsAndProbes(plan.key_words, use_smem, helpers);
 
-    const uint32_t pool_words = total_smem_slots * ga.smem_wps;
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache) decls += "    " + ctx.dialect.SharedDecl("CompCache", "s_comp") + "\n";
-    if (use_smem) {
-        const string ts_s = "[" + to_string(total_smem_slots) + "]";
-        if (plan.key_words == 1u) {
-            decls += "    " + ctx.dialect.SharedDecl("Word", "s_keys", "[" + to_string(smem_cap) + "]") + "\n"
-                     "    " + ctx.dialect.SharedDecl("uint32_t", "s_rep", ts_s) + "\n";
-        } else if (plan.key_words == 2u) {
-            decls += "    " + ctx.dialect.SharedDecl("Word", "s_ent", ts_s) + "\n"
-                     "    " + ctx.dialect.SharedDecl("Word", "s_k0", ts_s) + "\n"
-                     "    " + ctx.dialect.SharedDecl("Word", "s_k1", ts_s) + "\n";
-        } else {
-            decls += "    " + ctx.dialect.SharedDecl("Word", "s_k0", ts_s) + "\n"
-                     "    " + ctx.dialect.SharedDecl("Word", "s_k1", ts_s) + "\n"
-                     "    " + ctx.dialect.SharedDecl("Word", "s_k2", ts_s) + "\n"
-                     "    " + ctx.dialect.SharedDecl("uint32_t", "s_rep", ts_s) + "\n";
-        }
-        if (pool_words > 0u) decls += "    " + ctx.dialect.SharedDecl("Word", "s_pool", "[" + to_string(pool_words) + "]") + "\n";
-    }
+    if (use_smem) decls += "    extern __shared__ Word s_dyn[];\n";
     decls += "    " + ctx.dialect.SharedDecl("uint32_t", "s_stop") + "\n" + in_decls;
-
-    block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n";
-    if (ctx.use_comp_cache) block_setup += "    initCompCache(s_comp);\n";
-    block_setup += "    if (tid == 0u) s_stop = 0u;\n";
+    block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n" + (ctx.use_comp_cache ? "    initCompCache(s_comp);\n" : "") + "    if (tid == 0u) s_stop = 0u;\n";
     if (use_smem) {
-        if (plan.key_words == 1u) {
-            block_setup += "    for (uint32_t i = tid; i < " + to_string(smem_cap) + "u; i += 256u) s_keys[i] = ~0ULL;\n"
-                           "    for (uint32_t i = tid; i < " + to_string(total_smem_slots) + "u; i += 256u) s_rep[i] = 0xFFFFFFFFu;\n";
-        } else if (plan.key_words == 2u) {
-            block_setup += "    for (uint32_t i = tid; i < " + to_string(total_smem_slots) + "u; i += 256u) s_ent[i] = ~0ULL;\n";
-        } else {
-            block_setup += "    for (uint32_t i = tid; i < " + to_string(total_smem_slots) + "u; i += 256u) s_rep[i] = 0xFFFFFFFFu;\n";
-        }
-        for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-            const auto &ag = sink.aggs[a];
-            const bool is_min64 = (NormalizeAggOp(ag.agg_op) == TENZZA_AGG_OP_MIN && ag.val_dtype != TENZZA_DTYPE_I128);
-            for (uint32_t w = 0u; w < SmemWordsForAgg(ag); ++w) {
-                block_setup += "    for (uint32_t i = tid; i < " + to_string(total_smem_slots) + "u; i += 256u) s_pool[" +
-                               to_string((ga.smem_offs[a] + w) * total_smem_slots) + "u + i] = " + string((is_min64 && w == 0u) ? "~0ULL" : "0ULL") + ";\n";
-            }
-        }
+        block_setup += "    const uint32_t stride = smem_cap + " + to_string(smem_extra) + "u, tot = smem_replicas * stride, my_rep = (smem_replicas > 1u) ? (tid & (smem_replicas - 1u)) : 0u;\n";
+        if (plan.key_words == 1u)
+            block_setup += "    Word* s_keys = s_dyn; uint32_t* s_rep = reinterpret_cast<uint32_t*>(s_dyn + smem_replicas * smem_cap); Word* s_pool = s_dyn + smem_replicas * smem_cap + ((tot + 1u) >> 1u);\n    if (smem_replicas > 0u) { for (uint32_t i = tid; i < smem_replicas * smem_cap; i += 256u) s_keys[i] = ~0ULL; for (uint32_t i = tid; i < tot; i += 256u) s_rep[i] = 0xFFFFFFFFu;\n";
+        else if (plan.key_words == 2u)
+            block_setup += "    Word* s_ent = s_dyn; Word* s_k0 = s_ent + tot; Word* s_k1 = s_k0 + tot; Word* s_pool = s_k1 + tot;\n    if (smem_replicas > 0u) { for (uint32_t i = tid; i < tot; i += 256u) s_ent[i] = ~0ULL;\n";
+        else
+            block_setup += "    Word* s_k0 = s_dyn; Word* s_k1 = s_k0 + tot; Word* s_k2 = s_k1 + tot; uint32_t* s_rep = reinterpret_cast<uint32_t*>(s_k2 + tot); Word* s_pool = s_k2 + tot + ((tot + 1u) >> 1u);\n    if (smem_replicas > 0u) { for (uint32_t i = tid; i < tot; i += 256u) s_rep[i] = 0xFFFFFFFFu;\n";
+        EmitSmemPoolInit(sink, ga, "tot", "        ", block_setup);
+        block_setup += "    }\n    (void)s_pool;\n";
     }
     block_setup += in_setup + "    " + ctx.dialect.BlockBarrier() + "\n" + in_reg_loads;
     EmitAggFilterHoists(sink, block_setup);
     block_setup += "    bool local_ovf = false, local_fb = false, local_aborted = false;\n";
-    if (ga.any_checked_i128) {
-        block_setup += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
+    if (ga.any_checked_i128) block_setup += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
+    if (use_coal) {
+        block_setup += "    uint32_t last_slot = 0xFFFFFFFFu;\n" +
+                       string(plan.key_words == 1u ? "    Word last_k0 = 0ULL; bool last_kn = false;\n" : (plan.key_words == 2u ? "    Word last_k0 = 0ULL, last_k1 = 0ULL; uint32_t last_nm = 0u;\n" : "    Word last_k0 = 0ULL, last_k1 = 0ULL, last_k2 = 0ULL;\n"));
+        EmitRegAggDecls(sink, true, block_setup);
     }
-    block_setup += "    Word row_begin = 0ULL, row_end = 0ULL; computeBlockChunk(num_rows, 256ULL, row_begin, row_end);\n";
-    if (ctx.use_comp_cache) block_setup += "    Word cached_fast_end = 0ULL;\n";
+    block_setup += "    Word row_begin = 0ULL, row_end = 0ULL; computeBlockChunk(num_rows, 256ULL, row_begin, row_end);\n" + string(ctx.use_comp_cache ? "    Word cached_fast_end = 0ULL;\n" : "");
     EmitCommonTilePrologue(ctx, has_in_filt, tile_setup);
 
     ctx.row_var = "r"; ctx.in_row_do_loop = true;
-    row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n"
-                "        do {\n            if (!active) break;\n";
+    row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
+    if (ga.any_distinct) EmitDistinctTileDecls(sink, true, row_body);
+    row_body += "        do {\n            if (!active) break;\n";
     if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
     for (uint32_t k = 0u; k < plan.num_keys; ++k) {
         if (!ComputeBrick::EmitExprCone(ctx, sink.key_regs[k], "            ", row_body)) { error_out = ctx.error; return false; }
         row_body += "            if (r" + to_string(sink.key_regs[k]) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
     }
     EmitKeyPackCode(sink, plan, "            ", row_body);
+    if (!EmitNonFilteredAggCones(ctx, true, "            ", row_body, error_out)) return false;
 
     const string fb_ptr = "(d_flags ? &d_flags[1] : nullptr)";
-    const string gprobe = (plan.key_words == 1u)
-                              ? ("probeGlobal64(d_ht_k0, d_ht_rep, ht_cap, extra_slots, key64, key_null, uint32_t(r), " + fb_ptr + ")")
-                              : (plan.key_words == 2u
-                                     ? ("probeGlobal128(d_ht_k0, d_ht_k1, d_ht_k2, ht_cap, k0_enc, k1_enc, nmask, uint32_t(r), " + fb_ptr + ")")
-                                     : ("probeGlobal192(d_ht_k0, d_ht_k1, d_ht_k2, d_ht_rep, ht_cap, k0_enc, k1_enc, k2_enc, uint32_t(r), " + fb_ptr + ")"));
+    const string gprobe = (plan.key_words == 1u) ? ("probeGlobal64(d_ht_k0, d_ht_rep, ht_cap, extra_slots, key64, key_null, uint32_t(r), " + fb_ptr + ")")
+        : (plan.key_words == 2u ? ("probeGlobal128(d_ht_k0, d_ht_k1, d_ht_k2, ht_cap, k0_enc, k1_enc, nmask, uint32_t(r), " + fb_ptr + ")")
+                                : ("probeGlobal192(d_ht_k0, d_ht_k1, d_ht_k2, d_ht_rep, ht_cap, k0_enc, k1_enc, k2_enc, uint32_t(r), " + fb_ptr + ")"));
     if (use_smem) {
-        const string sprobe = (plan.key_words == 1u)
-                                  ? ("lookupSmem64(s_keys, s_rep, " + to_string(smem_cap) + "u, " + to_string(smem_extra) + "u, key64, key_null, uint32_t(r))")
-                                  : (plan.key_words == 2u
-                                         ? ("lookupSmem128(s_ent, s_k0, s_k1, " + to_string(smem_cap) + "u, k0_enc, k1_enc, nmask, uint32_t(r))")
-                                         : ("lookupSmem192(s_rep, s_k0, s_k1, s_k2, " + to_string(smem_cap) + "u, k0_enc, k1_enc, k2_enc, uint32_t(r))"));
-        row_body += "            const uint32_t smem_slot = " + sprobe + ";\n"
-                    "            const bool in_smem = (smem_slot != 0xFFFFFFFFu);\n"
-                    "            uint32_t gslot = 0xFFFFFFFFu;\n"
-                    "            if (!in_smem) {\n"
-                    "                gslot = " + gprobe + ";\n"
-                    "                if (gslot == 0xFFFFFFFFu) { local_fb = true; local_aborted = true; active = false; break; }\n"
-                    "            }\n";
+        const string sprobe = (plan.key_words == 1u) ? ("lookupSmem64(s_keys + my_rep * smem_cap, s_rep + my_rep * stride, smem_cap, " + to_string(smem_extra) + "u, key64, key_null, uint32_t(r))")
+            : (plan.key_words == 2u ? ("lookupSmem128(s_ent + my_rep * stride, s_k0 + my_rep * stride, s_k1 + my_rep * stride, smem_cap, k0_enc, k1_enc, nmask, uint32_t(r))")
+                                    : ("lookupSmem192(s_rep + my_rep * stride, s_k0 + my_rep * stride, s_k1 + my_rep * stride, s_k2 + my_rep * stride, smem_cap, k0_enc, k1_enc, k2_enc, uint32_t(r))"));
+        if (use_coal) {
+            const string same_k = (plan.key_words == 1u) ? "key64 == last_k0 && key_null == last_kn" : (plan.key_words == 2u ? "k0_enc == last_k0 && k1_enc == last_k1 && nmask == last_nm" : "k0_enc == last_k0 && k1_enc == last_k1 && k2_enc == last_k2");
+            const string save_k = (plan.key_words == 1u) ? "last_k0 = key64; last_kn = key_null;" : (plan.key_words == 2u ? "last_k0 = k0_enc; last_k1 = k1_enc; last_nm = nmask;" : "last_k0 = k0_enc; last_k1 = k1_enc; last_k2 = k2_enc;");
+            row_body += "            bool in_smem = false; uint32_t gslot = 0xFFFFFFFFu;\n            if (smem_replicas > 0u) {\n"
+                        "                if (last_slot != 0xFFFFFFFFu && " + same_k + ") in_smem = true;\n"
+                        "                else { const uint32_t lslot = " + sprobe + "; if (lslot != 0xFFFFFFFFu) { if (last_slot != 0xFFFFFFFFu) { const uint32_t _rs = my_rep * stride + last_slot;\n";
+            EmitCoalescerFlushAggs(sink, ga, true, "_rs", "tot", "                    ", row_body);
+            row_body += "                } last_slot = lslot; " + save_k + " in_smem = true; } }\n            }\n            if (in_smem) {\n";
+        } else {
+            row_body += "            const uint32_t lslot = (smem_replicas > 0u) ? " + sprobe + " : 0xFFFFFFFFu;\n            if (lslot != 0xFFFFFFFFu) { const uint32_t smem_slot = my_rep * stride + lslot;\n";
+        }
+        auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
+        if (!EmitGroupedAggUpdates(ctx, true, use_coal, ga.smem_offs, "tot", use_coal ? "last_slot" : "smem_slot", "                ", row_body, error_out)) return false;
+        ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr);
+        row_body += "            } else { " + string(use_coal ? "" : "const uint32_t ") + "gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_fb = true; local_aborted = true; active = false; break; }\n";
+        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "gslot", "                ", row_body, error_out)) return false;
+        row_body += "            }\n";
     } else {
-        row_body += "            const uint32_t gslot = " + gprobe + ";\n"
-                    "            if (gslot == 0xFFFFFFFFu) { local_fb = true; local_aborted = true; active = false; break; }\n";
+        row_body += "            const uint32_t gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_fb = true; local_aborted = true; active = false; break; }\n";
+        if (ga.any_distinct) row_body += "            cd_slot = gslot;\n";
+        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "gslot", "            ", row_body, error_out)) return false;
     }
-    if (!EmitGroupedAggUpdates(ctx, use_smem, ga.smem_offs, total_smem_slots, "smem_slot", "gslot", "            ", row_body, error_out)) return false;
     row_body += "        } while (false);\n";
+    if (ga.any_distinct) EmitDistinctTileWarpFlush(sink, true, row_body);
     ctx.in_row_do_loop = false;
 
-    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") +
-                      "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n";
-    if (use_smem) {
-        const string bar = ctx.dialect.BlockBarrier();
-        block_finalize += "    " + bar + "\n"
-                          "    if (local_ovf || local_fb || local_aborted) " + ctx.dialect.AtomicOrU32("&s_stop", "1u") + ";\n"
-                          "    if (tid == 0u) {\n"
-                          "        uint32_t st = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n"
-                          "        if (d_flags) st |= *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]);\n"
-                          "        if (st != 0u) " + ctx.dialect.AtomicOrU32("&s_stop", "1u") + ";\n"
-                          "    }\n    " + bar + "\n    if (s_stop == 0u) {\n        #pragma unroll 1\n"
-                          "        for (uint32_t idx = tid; idx < " + to_string(total_smem_slots) + "u; idx += 256u) {\n";
-        if (plan.key_words == 1u) {
-            block_finalize += "            Word fkey = 0ULL; bool fnull = false; uint32_t frow = s_rep[idx];\n"
-                              "            if (idx < " + to_string(smem_cap) + "u) { fkey = s_keys[idx]; if (fkey == ~0ULL) continue; }\n"
-                              "            else { if (frow == 0xFFFFFFFFu) continue; if (idx == " + to_string(smem_cap) + "u) fkey = ~0ULL; else fnull = true; }\n"
-                              "            const uint32_t gslot = probeGlobal64(d_ht_k0, d_ht_rep, ht_cap, extra_slots, fkey, fnull, frow, " + fb_ptr + ");\n";
-        } else if (plan.key_words == 2u) {
-            block_finalize += "            const Word ent = s_ent[idx]; if (ent == ~0ULL) continue;\n"
-                              "            const uint32_t gslot = probeGlobal128(d_ht_k0, d_ht_k1, d_ht_k2, ht_cap, s_k0[idx], s_k1[idx], uint32_t((ent >> 33u) & 0xFFULL), uint32_t(ent & 0xFFFFFFFFULL), " + fb_ptr + ");\n";
-        } else {
-            block_finalize += "            const uint32_t frow = s_rep[idx]; if (frow >= 0xFFFFFFFEu) continue;\n"
-                              "            const uint32_t gslot = probeGlobal192(d_ht_k0, d_ht_k1, d_ht_k2, d_ht_rep, ht_cap, s_k0[idx], s_k1[idx], s_k2[idx], frow, " + fb_ptr + ");\n";
-        }
-        block_finalize += "            if (gslot == 0xFFFFFFFFu) continue;\n";
-        for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-            const auto &ag = sink.aggs[a];
-            const int32_t op = NormalizeAggOp(ag.agg_op);
-            const string ptr = "d_soa->ptrs[" + to_string(a) + "u]";
-            const uint32_t off = ga.smem_offs[a];
-            auto sp = [&](uint32_t w) { return "s_pool[" + to_string((off + w) * total_smem_slots) + "u + idx]"; };
-            if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-                block_finalize += "            { const Word _c = " + sp(0u) + "; if (_c != 0ULL) atomicAddU64(&" + ptr + ".u64_a[gslot], _c); }\n";
-            } else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
-                block_finalize += "            { const Word _c = " + sp(3u) + "; if (_c != 0ULL) { atomicAddI192(&" + ptr + ".u64_a[gslot], &" + ptr + ".u64_b[gslot], &" + ptr + ".u64_c[gslot], " + sp(0u) + ", Int(" + sp(1u) + "), " + sp(2u) + "); atomicAddU64(&" + ptr + ".u64_d[gslot], _c); } }\n";
-            } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
-                block_finalize += "            { const Word _c = " + sp(1u) + "; if (_c != 0ULL) { atomicAddF64(&" + ptr + ".f64_a[gslot], *reinterpret_cast<const double*>(&" + sp(0u) + ")); atomicAddU64(&" + ptr + ".u64_b[gslot], _c); } }\n";
-            } else if (ag.val_dtype == TENZZA_DTYPE_I128) {
-                block_finalize += "            { if (" + sp(3u) + " != 0ULL) atomicMinMaxI128(&" + ptr + ".u64_a[gslot], &" + ptr + ".u64_b[gslot], &" + ptr + ".u64_c[gslot], &" + ptr + ".u64_d[gslot], " + sp(1u) + ", Int(" + sp(0u) + " ^ 0x8000000000000000ULL), " + string(op == TENZZA_AGG_OP_MIN ? "true" : "false") + "); }\n";
-            } else {
-                block_finalize += "            { if (" + sp(1u) + " != 0ULL) { " + string(op == TENZZA_AGG_OP_MIN ? "atomicMinU64(&" : "atomicMaxU64(&") + ptr + ".u64_a[gslot], " + sp(0u) + "); if (*reinterpret_cast<const volatile Word*>(&" + ptr + ".u64_b[gslot]) == 0ULL) atomicAddU64(&" + ptr + ".u64_b[gslot], 1ULL); } }\n";
-            }
-        }
-        block_finalize += "        }\n    }\n";
+    if (use_coal) {
+        block_finalize += "    if (!local_aborted && smem_replicas > 0u && last_slot != 0xFFFFFFFFu) { const uint32_t _rs = my_rep * stride + last_slot;\n";
+        EmitCoalescerFlushAggs(sink, ga, true, "_rs", "tot", "        ", block_finalize);
+        block_finalize += "    }\n";
     }
-
+    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") + "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n";
+    if (use_smem) {
+        block_finalize += "    if (smem_replicas > 0u) {\n"; EmitSmemStopBarrier(ctx, block_finalize);
+        block_finalize += "        if (s_stop == 0u) {\n            #pragma unroll 1\n            for (uint32_t idx = tid; idx < tot; idx += 256u) {\n";
+        if (plan.key_words == 1u)
+            block_finalize += "                const uint32_t rp = idx / stride, ls = idx - rp * stride; Word fkey = 0ULL; bool fnull = false; uint32_t frow = s_rep[idx];\n"
+                              "                if (ls < smem_cap) { fkey = s_keys[rp * smem_cap + ls]; if (fkey == ~0ULL) continue; } else { if (frow == 0xFFFFFFFFu) continue; if (ls == smem_cap) fkey = ~0ULL; else fnull = true; }\n"
+                              "                const uint32_t gslot = probeGlobal64(d_ht_k0, d_ht_rep, ht_cap, extra_slots, fkey, fnull, frow, " + fb_ptr + ");\n";
+        else if (plan.key_words == 2u)
+            block_finalize += "                const Word ent = s_ent[idx]; if (ent == ~0ULL) continue;\n                const uint32_t gslot = probeGlobal128(d_ht_k0, d_ht_k1, d_ht_k2, ht_cap, s_k0[idx], s_k1[idx], uint32_t((ent >> 33u) & 0xFFULL), uint32_t(ent & 0xFFFFFFFFULL), " + fb_ptr + ");\n";
+        else
+            block_finalize += "                const uint32_t frow = s_rep[idx]; if (frow >= 0xFFFFFFFEu) continue;\n                const uint32_t gslot = probeGlobal192(d_ht_k0, d_ht_k1, d_ht_k2, d_ht_rep, ht_cap, s_k0[idx], s_k1[idx], s_k2[idx], frow, " + fb_ptr + ");\n";
+        block_finalize += "                if (gslot == 0xFFFFFFFFu) continue;\n";
+        EmitSmemAggFlushOne(sink, ga, false, block_finalize);
+        block_finalize += "            }\n        }\n    }\n";
+    }
     std::vector<string> params = {
         ctx.dialect.ConstPtr("StageKernelCols") + " d_cols", ctx.dialect.ConstPtr("Word") + " d_consts",
-        ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows",
-        ctx.dialect.GlobalPtr("Word") + " d_ht_k0", ctx.dialect.GlobalPtr("Word") + " d_ht_k1",
-        ctx.dialect.GlobalPtr("Word") + " d_ht_k2", ctx.dialect.GlobalPtr("uint32_t") + " d_ht_rep",
-        ctx.dialect.ConstPtr("StageAggSoaDev") + " d_soa", "Word ht_cap", "uint32_t extra_slots",
-        ctx.dialect.GlobalPtr("uint32_t") + " d_flags", ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag",
-        ctx.dialect.ConstPtr("Byte") + " d_string_preds"
+        ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows", ctx.dialect.GlobalPtr("Word") + " d_ht_k0",
+        ctx.dialect.GlobalPtr("Word") + " d_ht_k1", ctx.dialect.GlobalPtr("Word") + " d_ht_k2",
+        ctx.dialect.GlobalPtr("uint32_t") + " d_ht_rep", ctx.dialect.ConstPtr("StageAggSoaDev") + " d_soa",
+        "Word ht_cap", "uint32_t extra_slots", ctx.dialect.GlobalPtr("uint32_t") + " d_flags",
+        ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag", ctx.dialect.ConstPtr("Byte") + " d_string_preds"
     };
+    if (use_smem) { params.push_back("uint32_t smem_replicas"); params.push_back("uint32_t smem_cap"); }
     string voids = "    (void)d_consts;\n";
-    if (ir.col_loads.Size() == 0u) voids += "    (void)d_cols;\n";
+    if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
     if (plan.key_words == 1u) voids += "    (void)d_ht_k1; (void)d_ht_k2;\n";
     else if (plan.key_words == 2u) voids += "    (void)d_ht_rep; (void)extra_slots;\n";
     else voids += "    (void)extra_slots;\n";
-    if (sink.num_aggs == 0u) voids += "    (void)d_soa;\n";
-    if (ir.num_string_preds == 0u) voids += "    (void)d_string_preds;\n";
-
+    if (!sink.num_aggs) voids += "    (void)d_soa;\n";
+    if (!ir.num_string_preds) voids += "    (void)d_string_preds;\n";
     ctx.sections.custom_kernel_body = AssembleAggKernel(ctx, helpers, params, voids, decls, block_setup, tile_setup, row_body, block_finalize);
     approx_smem_bytes_out = fixed_smem + smem_ht_bytes;
     return true;
@@ -941,325 +916,228 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
 
 } // namespace
 
-bool ComputeStageKeyPackPlan(const StageSinkSpec &sink, StageKeyPackPlan &plan_out, std::string &error_out) {
-    plan_out = StageKeyPackPlan{};
-    error_out.clear();
-    if (sink.num_keys == 0u || sink.num_keys > kStageMaxKeys) {
-        error_out = "ComputeStageKeyPackPlan: num_keys must be in 1..8";
-        return false;
+uint32_t StageAggSmemWords(const StageSinkSpec &sink) noexcept {
+    uint32_t wps = 0u;
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        if (sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) return 0u;
+        wps += SmemWordsForAgg(sink.aggs[a]);
     }
-    plan_out.num_keys = sink.num_keys;
+    return wps;
+}
 
-    auto compute_finalize_compat = [&]() -> uint8_t {
-        if (plan_out.key_words > 2u) return 0u;
-        for (uint32_t k = 0u; k < plan_out.num_keys; ++k) {
-            if (plan_out.fields[k].dtype == TENZZA_DTYPE_I128 ||
-                plan_out.fields[k].requires_rep_gather != 0u) {
-                return 0u;
+StageDirectSmemPlan PlanStageDirectSmem(const StageSinkSpec &sink, uint64_t direct_range,
+                                        uint32_t extra_slots, uint32_t max_dyn_smem_bytes) noexcept {
+    if (!direct_range || direct_range > 2048ULL || max_dyn_smem_bytes < 64u) return {};
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+        const int32_t op = NormalizeAggOp(sink.aggs[a].agg_op);
+        if (op == TENZZA_AGG_OP_COUNT_DISTINCT || ((op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) && sink.aggs[a].val_dtype == TENZZA_DTYPE_I128)) return {};
+    }
+    const uint32_t wps = StageAggSmemWords(sink), stride = static_cast<uint32_t>(direct_range) + extra_slots;
+    const uint64_t hdr = static_cast<uint64_t>(stride) + static_cast<uint64_t>((stride + 1u) >> 1u);
+    for (uint32_t reps : {8u, 4u, 1u}) {
+        const uint64_t bytes = (((hdr + static_cast<uint64_t>(reps) * stride * wps) * 8ULL) + 15ULL) & ~15ULL;
+        if (bytes <= max_dyn_smem_bytes) return {reps, stride, static_cast<uint32_t>(bytes)};
+    }
+    return {};
+}
+
+StageSmemHashPlan PlanStageSmemHash(const StageSinkSpec &sink, const StageKeyPackPlan &kp,
+                                    uint64_t est_ndv, uint32_t max_dyn_smem_bytes) noexcept {
+    if (max_dyn_smem_bytes < 256u) return {};
+    for (uint32_t a = 0u; a < sink.num_aggs; ++a) if (sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) return {};
+    const uint32_t wps = StageAggSmemWords(sink), smem_extra = (kp.key_words == 1u) ? static_cast<uint32_t>(kp.extra_slots) : 0u;
+    auto bytes_for = [&](uint32_t reps, uint32_t cap) -> uint64_t {
+        const uint64_t stride = static_cast<uint64_t>(cap) + smem_extra, tot = static_cast<uint64_t>(reps) * stride;
+        const uint64_t kw = (kp.key_words == 1u) ? (static_cast<uint64_t>(reps) * cap + ((tot + 1ULL) >> 1u))
+            : (kp.key_words == 2u ? (3ULL * tot) : (3ULL * tot + ((tot + 1ULL) >> 1u)));
+        return (((kw + tot * wps) * 8ULL) + 15ULL) & ~15ULL;
+    };
+    if (est_ndv > 0ULL && est_ndv <= 64ULL) {
+        const uint32_t min_c = std::max<uint32_t>(16u, NextPow2U32(static_cast<uint32_t>(est_ndv)));
+        const uint32_t want_c = std::min<uint32_t>(128u, std::max<uint32_t>(16u, NextPow2U32(static_cast<uint32_t>(est_ndv * 2ULL))));
+        for (uint32_t reps : {8u, 4u}) {
+            for (uint32_t cap = want_c; cap >= min_c; cap >>= 1u) {
+                const uint64_t nb = bytes_for(reps, cap);
+                if (nb <= max_dyn_smem_bytes) return {reps, cap, cap + smem_extra, static_cast<uint32_t>(nb)};
+                if (cap == 16u) break;
             }
         }
+    }
+    const uint32_t want_c = (est_ndv == 0ULL) ? 256u : std::clamp<uint32_t>(NextPow2U32(static_cast<uint32_t>(std::min<uint64_t>(est_ndv * 2ULL, 2048ULL))), 64u, 2048u);
+    for (uint32_t cap = want_c; cap >= 16u; cap >>= 1u) {
+        const uint64_t nb = bytes_for(1u, cap);
+        if (nb <= max_dyn_smem_bytes) return {1u, cap, cap + smem_extra, static_cast<uint32_t>(nb)};
+        if (cap == 16u) break;
+    }
+    return {};
+}
+
+bool ComputeStageKeyPackPlan(const StageSinkSpec &sink, StageKeyPackPlan &plan_out, std::string &error_out) {
+    plan_out = StageKeyPackPlan{}; error_out.clear();
+    if (!sink.num_keys || sink.num_keys > kStageMaxKeys) { error_out = "ComputeStageKeyPackPlan: num_keys must be 1..8"; return false; }
+    plan_out.num_keys = sink.num_keys;
+    auto finalize_compat = [&]() -> uint8_t {
+        if (plan_out.key_words > 2u) return 0u;
+        for (uint32_t k = 0u; k < plan_out.num_keys; ++k)
+            if (plan_out.fields[k].dtype == TENZZA_DTYPE_I128 || plan_out.fields[k].is_short_str128 != 0u || plan_out.fields[k].requires_rep_gather != 0u) return 0u;
         return 1u;
     };
-
     if (sink.num_keys == 1u) {
-        const int32_t dt = sink.key_dtypes[0];
-        const uint8_t is_dict = (sink.key_is_dict_u32[0] != 0u) ? 1u : 0u;
-        const uint8_t nb = KeyNativeBits(dt, is_dict);
-        if (nb == 0u) { error_out = "ComputeStageKeyPackPlan: unsupported single-key dtype"; return false; }
-        auto &f0 = plan_out.fields[0];
-        f0.dtype = dt; f0.is_dict_code = is_dict; f0.bit_offset = 0u;
-        f0.requires_rep_gather = IsFloatDType(dt) ? 1u : 0u;
+        const int32_t dt = sink.key_dtypes[0]; const uint8_t id = sink.key_is_dict_u32[0] != 0u, is = sink.key_is_short_str128[0] != 0u, nb = KeyNativeBits(dt, id, is);
+        if (!nb) { error_out = "ComputeStageKeyPackPlan: unsupported single-key dtype"; return false; }
+        auto &f0 = plan_out.fields[0]; f0.dtype = dt; f0.is_dict_code = id; f0.is_short_str128 = is; f0.requires_rep_gather = IsFloatDType(dt) ? 1u : 0u;
         plan_out.key_has_nulls = 1u;
-        if (nb == 128u) {
-            plan_out.key_words = 2u; plan_out.key_is_128 = 1u; plan_out.total_bits = 128u; f0.val_bits = 128u;
-            plan_out.fused_finalize_compat = compute_finalize_compat();
-            return true;
-        }
-        plan_out.key_words = 1u; plan_out.single_direct = 1u; plan_out.extra_slots = 2u;
-        plan_out.total_bits = 64u; f0.val_bits = 64u; f0.single_direct = 1u;
-        plan_out.fused_finalize_compat = compute_finalize_compat();
-        return true;
+        if (nb == 128u) { plan_out.key_words = 2u; plan_out.key_is_128 = 1u; plan_out.total_bits = 128u; f0.val_bits = 128u; }
+        else { plan_out.key_words = 1u; plan_out.single_direct = 1u; plan_out.extra_slots = 2u; plan_out.total_bits = 64u; f0.val_bits = 64u; f0.single_direct = 1u; }
+        plan_out.fused_finalize_compat = finalize_compat(); return true;
     }
-
-    uint8_t vbits[kStageMaxKeys]{};
-    uint32_t sum_val_bits = 0u, sum_with_null = 0u;
+    uint8_t vbits[kStageMaxKeys]{}; uint32_t sum_v = 0u, sum_n = 0u;
     for (uint32_t k = 0u; k < sink.num_keys; ++k) {
-        const uint8_t nb = KeyNativeBits(sink.key_dtypes[k], (sink.key_is_dict_u32[k] != 0u) ? 1u : 0u);
-        if (nb == 0u || nb > 64u) {
-            error_out = "ComputeStageKeyPackPlan: unsupported multi-key dtype at key #" + to_string(k);
-            return false;
-        }
-        vbits[k] = nb; sum_val_bits += nb; sum_with_null += nb + 1u;
+        const uint8_t nb = KeyNativeBits(sink.key_dtypes[k], sink.key_is_dict_u32[k] != 0u, sink.key_is_short_str128[k] != 0u);
+        if (!nb || nb > 64u) { error_out = "ComputeStageKeyPackPlan: unsupported multi-key dtype #" + to_string(k); return false; }
+        vbits[k] = nb; sum_v += nb; sum_n += nb + 1u;
     }
-    if (sum_val_bits > 192u) {
-        error_out = "ComputeStageKeyPackPlan: multi-key bit width (" + to_string(sum_val_bits) + ") exceeds 192-bit limit";
-        return false;
-    }
-    if (sum_with_null <= 64u) {
-        plan_out.key_words = 1u; plan_out.key_has_nulls = 1u; plan_out.extra_slots = 1u;
-        plan_out.total_bits = static_cast<uint16_t>(sum_with_null);
+    if (sum_v > 192u) { error_out = "ComputeStageKeyPackPlan: multi-key exceeds 192b"; return false; }
+    if (sum_n <= 64u) {
+        plan_out.key_words = 1u; plan_out.key_has_nulls = 1u; plan_out.extra_slots = 1u; plan_out.total_bits = static_cast<uint16_t>(sum_n);
         uint8_t bit = 0u;
         for (uint32_t k = 0u; k < sink.num_keys; ++k) {
-            auto &f = plan_out.fields[k];
-            f.dtype = sink.key_dtypes[k]; f.val_bits = vbits[k]; f.bit_offset = bit;
-            bit = static_cast<uint8_t>(bit + vbits[k]); f.has_null_bit = 1u; f.null_bit_pos = bit++;
-            f.is_dict_code = (sink.key_is_dict_u32[k] != 0u) ? 1u : 0u;
-            f.requires_rep_gather = IsFloatDType(f.dtype) ? 1u : 0u;
+            auto &f = plan_out.fields[k]; f.dtype = sink.key_dtypes[k]; f.val_bits = vbits[k]; f.bit_offset = bit; bit = static_cast<uint8_t>(bit + vbits[k]);
+            f.has_null_bit = 1u; f.null_bit_pos = bit++; f.is_dict_code = sink.key_is_dict_u32[k] != 0u; f.requires_rep_gather = IsFloatDType(f.dtype) ? 1u : 0u;
         }
-        plan_out.fused_finalize_compat = compute_finalize_compat();
-        return true;
-    }
-    if (sum_val_bits <= 128u) {
-        plan_out.key_words = 2u; plan_out.key_is_128 = 1u; plan_out.key_has_nulls = 1u;
-        plan_out.total_bits = static_cast<uint16_t>(sum_val_bits);
+    } else if (sum_v <= 128u) {
+        plan_out.key_words = 2u; plan_out.key_is_128 = 1u; plan_out.key_has_nulls = 1u; plan_out.total_bits = static_cast<uint16_t>(sum_v);
         PackMultiKeyFieldsIntoWords(sink, vbits, 2u, false, plan_out);
-        plan_out.fused_finalize_compat = compute_finalize_compat();
-        return true;
+    } else {
+        const bool pn = (sum_n <= 192u); plan_out.key_words = 3u; plan_out.key_has_nulls = pn ? 1u : 0u; plan_out.total_bits = static_cast<uint16_t>(pn ? sum_n : sum_v);
+        PackMultiKeyFieldsIntoWords(sink, vbits, 3u, pn, plan_out);
     }
-    const bool pack_null_bits = (sum_with_null <= 192u);
-    plan_out.key_words = 3u; plan_out.key_has_nulls = pack_null_bits ? 1u : 0u;
-    plan_out.total_bits = static_cast<uint16_t>(pack_null_bits ? sum_with_null : sum_val_bits);
-    PackMultiKeyFieldsIntoWords(sink, vbits, 3u, pack_null_bits, plan_out);
-    plan_out.fused_finalize_compat = compute_finalize_compat();
-    return true;
+    plan_out.fused_finalize_compat = finalize_compat(); return true;
 }
 
 bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::string &error_out) {
-    if (ctx.dialect.Kind() != DialectKind::CUDA_HIP) {
-        error_out = "UngroupedReduceSink: requires DialectKind::CUDA_HIP";
-        return false;
-    }
-    const StageIR &ir = ctx.ir;
-    const auto &sink = ir.sink;
-    if (sink.kind != StageKind::AGG_UNGROUPED || sink.agg_mode != StageAggMode::UNGROUPED_A0 || sink.num_keys != 0u) {
-        error_out = "UngroupedReduceSink: requires AGG_UNGROUPED with UNGROUPED_A0 mode and 0 keys";
-        return false;
-    }
-    if (sink.num_aggs == 0u || sink.num_aggs > kStageMaxAggs) {
-        error_out = "UngroupedReduceSink: num_aggs must be in 1..16";
-        return false;
-    }
+    if (ctx.dialect.Kind() != DialectKind::CUDA_HIP) { error_out = "UngroupedReduceSink: requires CUDA_HIP"; return false; }
+    const StageIR &ir = ctx.ir; const auto &sink = ir.sink;
+    if (sink.kind != StageKind::AGG_UNGROUPED || sink.agg_mode != StageAggMode::UNGROUPED_A0 || sink.num_keys != 0u) { error_out = "UngroupedReduceSink: invalid mode/keys"; return false; }
+    if (!sink.num_aggs || sink.num_aggs > kStageMaxAggs) { error_out = "UngroupedReduceSink: num_aggs must be 1..16"; return false; }
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) if (!ValidateAggItem(sink.aggs[a], a, error_out)) return false;
 
     const bool has_in_filt = (ir.has_input_filter_bitmask != 0u || sink.has_global_filter_bitmask != 0u);
-    ctx.flags.block_chunk = true;
-    if (has_in_filt) ctx.flags.bit_valid = true;
-
-    bool need_cnt = false, need_i128 = false, need_f64 = false, need_mm = false, need_mm128 = false;
-    bool need_f32_ord = false, need_f64_ord = false, any_checked_i128 = false;
+    ctx.flags.block_chunk = true; if (has_in_filt) ctx.flags.bit_valid = true;
+    bool need_cnt = false, need_i128 = false, need_f64 = false, need_mm = false, need_mm128 = false, need_f32 = false, need_f64o = false, any_chk = false, any_cd = false;
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a];
-        const int32_t op = NormalizeAggOp(ag.agg_op);
-        if (IsCheckedI128Item(ag)) any_checked_i128 = true;
+        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op);
+        if (IsCheckedI128Item(ag)) any_chk = true;
         if (ag.has_filter_mask != 0u) ctx.flags.bit_valid = true;
         if (ag.val_dtype == TENZZA_DTYPE_I128) ctx.flags.wide = true;
         if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) need_cnt = true;
-        else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) need_i128 = true;
+        else if (op == TENZZA_AGG_OP_COUNT_DISTINCT) {
+            need_cnt = any_cd = true; ctx.flags.warp_match = ctx.flags.atomic_acqrel = ctx.flags.hash64 = true;
+            if (ag.val_dtype == TENZZA_DTYPE_F32) { ctx.flags.order_key_f32 = true; need_f32 = true; }
+            if (ag.val_dtype == TENZZA_DTYPE_F64) { ctx.flags.order_key_f64 = true; need_f64o = true; }
+        } else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) need_i128 = true;
         else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) { ctx.flags.float_bits = true; need_f64 = true; }
         else if (ag.val_dtype == TENZZA_DTYPE_I128) need_mm128 = true;
-        else {
-            need_mm = true;
-            if (ag.val_dtype == TENZZA_DTYPE_F32) { ctx.flags.order_key_f32 = true; need_f32_ord = true; }
-            if (ag.val_dtype == TENZZA_DTYPE_F64) { ctx.flags.order_key_f64 = true; need_f64_ord = true; }
-        }
+        else { need_mm = true; if (ag.val_dtype == TENZZA_DTYPE_F32) { ctx.flags.order_key_f32 = true; need_f32 = true; } if (ag.val_dtype == TENZZA_DTYPE_F64) { ctx.flags.order_key_f64 = true; need_f64o = true; } }
     }
 
-    uint32_t smem_bytes = 4u;
-    string in_decls, in_setup, in_reg_loads;
+    uint32_t smem_bytes = 4u; string in_decls, in_setup, in_reg_loads;
     if (!FilterBrick::EmitBlockSetup(ctx, in_decls, in_setup, in_reg_loads, &smem_bytes)) { error_out = ctx.error; return false; }
 
     string helpers = "struct StageA0Partial { Word u0, u1, u2, u3; };\n";
-    if (need_mm) EmitOrderHelpers(need_f32_ord, need_f64_ord, helpers);
-    if (need_cnt) {
-        helpers += "__device__ __noinline__ void reduceA0Count(StageA0Partial* sp, Word v, StageA0Partial* out) {\n"
-                   "    const uint32_t tid = threadIdx.x; sp[tid] = {v, 0ULL, 0ULL, 0ULL}; __syncthreads();\n"
-                   "    #pragma unroll 1\n    for (uint32_t s = 128u; s > 0u; s >>= 1u) { if (tid < s) sp[tid].u0 += sp[tid + s].u0; __syncthreads(); }\n"
-                   "    if (tid == 0u) *out = sp[0]; __syncthreads();\n}\n";
-    }
-    if (need_i128) {
-        helpers += "__device__ __noinline__ void reduceA0I128(StageA0Partial* sp, Word u0, Word u1, Word u2, Word u3, StageA0Partial* out) {\n"
-                   "    const uint32_t tid = threadIdx.x; sp[tid] = {u0, u1, u2, u3}; __syncthreads();\n"
-                   "    #pragma unroll 1\n    for (uint32_t s = 128u; s > 0u; s >>= 1u) {\n"
-                   "        if (tid < s) { StageA0Partial& d = sp[tid]; const StageA0Partial& o = sp[tid + s];\n"
-                   "            if (o.u3 != 0ULL) { const Word nl = d.u0 + o.u0, c0 = (nl < d.u0) ? 1ULL : 0ULL, nh0 = d.u1 + o.u1, c1a = (nh0 < d.u1) ? 1ULL : 0ULL, nh = nh0 + c0, c1b = (nh < nh0) ? 1ULL : 0ULL;\n"
-                   "                d.u0 = nl; d.u1 = nh; d.u2 = d.u2 + o.u2 + c1a + c1b; d.u3 += o.u3; } }\n"
-                   "        __syncthreads();\n    }\n"
-                   "    if (tid == 0u) *out = sp[0];\n"
-                   "    __syncthreads();\n}\n";
-    }
-    if (need_f64) {
-        helpers += "__device__ __noinline__ void reduceA0F64(StageA0Partial* sp, Word u0, Word u3, StageA0Partial* out) {\n"
-                   "    const uint32_t tid = threadIdx.x; sp[tid] = {u0, 0ULL, 0ULL, u3}; __syncthreads();\n"
-                   "    #pragma unroll 1\n    for (uint32_t s = 128u; s > 0u; s >>= 1u) {\n"
-                   "        if (tid < s) { StageA0Partial& d = sp[tid]; const StageA0Partial& o = sp[tid + s];\n"
-                   "            if (o.u3 != 0ULL) { d.u0 = (d.u3 == 0ULL) ? o.u0 : doubleBits(asDouble(d.u0) + asDouble(o.u0)); d.u3 += o.u3; } }\n"
-                   "        __syncthreads();\n    }\n    if (tid == 0u) *out = sp[0]; __syncthreads();\n}\n";
-    }
-    if (need_mm) {
-        helpers += "__device__ __noinline__ void reduceA0MinMax(StageA0Partial* sp, Word u0, Word u3, bool is_min, StageA0Partial* out) {\n"
-                   "    const uint32_t tid = threadIdx.x; sp[tid] = {u0, 0ULL, 0ULL, u3}; __syncthreads();\n"
-                   "    #pragma unroll 1\n    for (uint32_t s = 128u; s > 0u; s >>= 1u) {\n"
-                   "        if (tid < s) { StageA0Partial& d = sp[tid]; const StageA0Partial& o = sp[tid + s];\n"
-                   "            if (o.u3 != 0ULL) { if (d.u3 == 0ULL || (is_min ? (o.u0 < d.u0) : (o.u0 > d.u0))) d.u0 = o.u0; d.u3 += o.u3; } }\n"
-                   "        __syncthreads();\n    }\n    if (tid == 0u) *out = sp[0]; __syncthreads();\n}\n";
-    }
-    if (need_mm128) {
-        helpers += "__device__ __noinline__ void reduceA0MinMaxI128(StageA0Partial* sp, Word lo, Word hi, Word u3, bool is_min, StageA0Partial* out) {\n"
-                   "    const uint32_t tid = threadIdx.x; sp[tid] = {lo, hi, 0ULL, u3}; __syncthreads();\n"
-                   "    #pragma unroll 1\n    for (uint32_t s = 128u; s > 0u; s >>= 1u) {\n"
-                   "        if (tid < s) { StageA0Partial& d = sp[tid]; const StageA0Partial& o = sp[tid + s];\n"
-                   "            if (o.u3 != 0ULL) { const bool bet = (d.u3 == 0ULL) || (is_min ? (Int(o.u1) < Int(d.u1) || (o.u1 == d.u1 && o.u0 < d.u0)) : (Int(o.u1) > Int(d.u1) || (o.u1 == d.u1 && o.u0 > d.u0)));\n"
-                   "                if (bet) { d.u0 = o.u0; d.u1 = o.u1; } d.u3 += o.u3; } }\n"
-                   "        __syncthreads();\n    }\n    if (tid == 0u) *out = sp[0]; __syncthreads();\n}\n";
-    }
+    if (need_mm || any_cd) EmitOrderHelpers(need_f32, need_f64o, helpers);
+    if (any_cd) { EmitSoaStructs(helpers); EmitInsertDistinctHelper(helpers); }
+    auto add_red = [&](const char *sig, const char *init, const char *body) {
+        helpers += string("__device__ __noinline__ void ") + sig + " { const uint32_t tid = threadIdx.x; sp[tid] = " + init + "; __syncthreads();\n    #pragma unroll 1\n"
+                   "    for (uint32_t s = 128u; s > 0u; s >>= 1u) { if (tid < s) { StageA0Partial& d = sp[tid]; const StageA0Partial& o = sp[tid + s]; " + body + " } __syncthreads(); }\n"
+                   "    if (tid == 0u) *out = sp[0]; __syncthreads(); }\n";
+    };
+    if (need_cnt) add_red("reduceA0Count(StageA0Partial* sp, Word v, StageA0Partial* out)", "{v, 0ULL, 0ULL, 0ULL}", "d.u0 += o.u0;");
+    if (need_i128) add_red("reduceA0I128(StageA0Partial* sp, Word u0, Word u1, Word u2, Word u3, StageA0Partial* out)", "{u0, u1, u2, u3}", "if (o.u3) { const Word nl = d.u0 + o.u0, c0 = (nl < d.u0) ? 1ULL : 0ULL, nh0 = d.u1 + o.u1, c1a = (nh0 < d.u1) ? 1ULL : 0ULL, nh = nh0 + c0, c1b = (nh < nh0) ? 1ULL : 0ULL; d.u0 = nl; d.u1 = nh; d.u2 += o.u2 + c1a + c1b; d.u3 += o.u3; }");
+    if (need_f64) add_red("reduceA0F64(StageA0Partial* sp, Word u0, Word u3, StageA0Partial* out)", "{u0, 0ULL, 0ULL, u3}", "if (o.u3) { d.u0 = d.u3 ? doubleBits(asDouble(d.u0) + asDouble(o.u0)) : o.u0; d.u3 += o.u3; }");
+    if (need_mm) add_red("reduceA0MinMax(StageA0Partial* sp, Word u0, Word u3, bool is_min, StageA0Partial* out)", "{u0, 0ULL, 0ULL, u3}", "if (o.u3) { if (!d.u3 || (is_min ? (o.u0 < d.u0) : (o.u0 > d.u0))) d.u0 = o.u0; d.u3 += o.u3; }");
+    if (need_mm128) add_red("reduceA0MinMaxI128(StageA0Partial* sp, Word lo, Word hi, Word u3, bool is_min, StageA0Partial* out)", "{lo, hi, 0ULL, u3}", "if (o.u3) { if (!d.u3 || (is_min ? (Int(o.u1) < Int(d.u1) || (o.u1 == d.u1 && o.u0 < d.u0)) : (Int(o.u1) > Int(d.u1) || (o.u1 == d.u1 && o.u0 > d.u0)))) { d.u0 = o.u0; d.u1 = o.u1; } d.u3 += o.u3; }");
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache) {
-        decls += "    union SharedArena { CompCache comp; StageA0Partial part[256]; };\n"
-                 "    " + ctx.dialect.SharedDecl("SharedArena", "s_arena") + "\n"
-                 "    CompCache& s_comp = s_arena.comp; StageA0Partial* s_part = s_arena.part;\n";
-        const uint32_t cb = EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg);
-        smem_bytes += (cb > 8192u) ? cb : 8192u;
-    } else {
-        decls += "    " + ctx.dialect.SharedDecl("StageA0Partial", "s_part", "[256]") + "\n";
-        smem_bytes += 8192u;
-    }
+        decls += "    union SharedArena { CompCache comp; StageA0Partial part[256]; };\n    " + ctx.dialect.SharedDecl("SharedArena", "s_arena") + "\n    CompCache& s_comp = s_arena.comp; StageA0Partial* s_part = s_arena.part;\n";
+        const uint32_t cb = EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg); smem_bytes += (cb > 8192u) ? cb : 8192u;
+    } else { decls += "    " + ctx.dialect.SharedDecl("StageA0Partial", "s_part", "[256]") + "\n"; smem_bytes += 8192u; }
     decls += "    " + ctx.dialect.SharedDecl("uint32_t", "s_stop") + "\n" + in_decls;
 
-    block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n";
-    if (ctx.use_comp_cache) block_setup += "    initCompCache(s_comp);\n";
-    block_setup += "    if (tid == 0u) s_stop = 0u;\n" + in_setup + "    " + ctx.dialect.BlockBarrier() + "\n" + in_reg_loads;
+    block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n" + (ctx.use_comp_cache ? "    initCompCache(s_comp);\n" : "") + "    if (tid == 0u) s_stop = 0u;\n" + in_setup + "    " + ctx.dialect.BlockBarrier() + "\n" + in_reg_loads;
     EmitAggFilterHoists(sink, block_setup);
-    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a];
-        const int32_t op = NormalizeAggOp(ag.agg_op);
-        const string id = to_string(a);
-        block_setup += "    Word a" + id + "_cnt = 0ULL;\n";
-        if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) block_setup += "    Word a" + id + "_lo = 0ULL, a" + id + "_hi = 0ULL, a" + id + "_ext = 0ULL;\n";
-        else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) block_setup += "    double a" + id + "_d = 0.0;\n";
-        else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
-            block_setup += (ag.val_dtype == TENZZA_DTYPE_I128)
-                               ? ("    Word a" + id + "_lo = 0ULL, a" + id + "_hi = 0ULL;\n")
-                               : ("    Word a" + id + "_mm = " + string(op == TENZZA_AGG_OP_MIN ? "~0ULL" : "0ULL") + ";\n");
-        }
-    }
+    EmitRegAggDecls(sink, false, block_setup);
     block_setup += "    bool local_ovf = false, local_fb = false, local_aborted = false;\n";
-    if (any_checked_i128) {
-        block_setup += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
-    }
-    block_setup += "    Word row_begin = 0ULL, row_end = 0ULL; computeBlockChunk(num_rows, 256ULL, row_begin, row_end);\n";
-    if (ctx.use_comp_cache) block_setup += "    Word cached_fast_end = 0ULL;\n";
+    if (any_chk) block_setup += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
+    block_setup += "    Word row_begin = 0ULL, row_end = 0ULL; computeBlockChunk(num_rows, 256ULL, row_begin, row_end);\n" + string(ctx.use_comp_cache ? "    Word cached_fast_end = 0ULL;\n" : "");
     EmitCommonTilePrologue(ctx, has_in_filt, tile_setup);
 
     ctx.row_var = "r"; ctx.in_row_do_loop = true;
-    row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n"
-                "        do {\n            if (!active) break;\n";
+    row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
+    if (any_cd) EmitDistinctTileDecls(sink, false, row_body);
+    row_body += "        do {\n            if (!active) break;\n";
     if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
+    if (!EmitNonFilteredAggCones(ctx, false, "            ", row_body, error_out)) return false;
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a];
-        if (ag.has_filter_mask != 0u || ag.agg_op == TENZZA_AGG_OP_COUNT_STAR) continue;
-        if (!ComputeBrick::EmitExprCone(ctx, ag.val_reg, "            ", row_body)) { error_out = ctx.error; return false; }
-        row_body += "            if (r" + to_string(ag.val_reg) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-    }
-    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a];
-        const int32_t op = NormalizeAggOp(ag.agg_op);
+        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op);
         const string id = to_string(a), ind1 = (ag.has_filter_mask != 0u) ? "                " : "            ";
-        std::vector<bool> saved_cols, saved_regs;
+        std::vector<bool> sc, sr;
         if (ag.has_filter_mask != 0u) {
-            saved_cols = ctx.col_loaded; saved_regs = ctx.reg_emitted;
+            sc = ctx.col_loaded; sr = ctx.reg_emitted;
             row_body += "            if (bitValid(af" + id + "_bits, r)) {\n";
             if (op != TENZZA_AGG_OP_COUNT_STAR) {
                 if (!ComputeBrick::EmitExprCone(ctx, ag.val_reg, ind1, row_body)) { error_out = ctx.error; return false; }
                 row_body += ind1 + "if (r" + to_string(ag.val_reg) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
             }
         }
-        if (op == TENZZA_AGG_OP_COUNT_STAR) {
-            row_body += ind1 + "++a" + id + "_cnt;\n";
-        } else {
-            const string rn = "r" + to_string(ag.val_reg), ind2 = ind1 + "    ";
+        if (op == TENZZA_AGG_OP_COUNT_STAR) row_body += ind1 + "++a" + id + "_cnt;\n";
+        else {
+            const string rn = "r" + to_string(ag.val_reg);
             row_body += ind1 + "if (" + rn + ".valid) {\n";
-            if (op == TENZZA_AGG_OP_COUNT) {
-                row_body += ind2 + "++a" + id + "_cnt;\n";
-            } else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
-                if (ag.val_dtype == TENZZA_DTYPE_I128) {
-                    row_body += ind2 + "{ const Bits _vb = Bits(" + rn + ".value); const Word _vlo = Word(_vb), _vhi = Word(_vb >> 64u), _vext = (Int(_vhi) < 0) ? ~0ULL : 0ULL;\n";
-                    if (IsCheckedI128Item(ag)) {
-                        row_body += ind2 + "  if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; }\n";
-                    }
-                } else {
-                    const bool is_u = IsUnsignedIntDType(ag.val_dtype) || ag.val_dtype == TENZZA_DTYPE_BOOL;
-                    row_body += ind2 + "{ const Word _vlo = " + (is_u ? ("Word(" + rn + ".value)") : ("Word(Int(" + rn + ".value))")) +
-                                ", _vhi = " + string(is_u ? "0ULL" : "((Int(_vlo) < 0) ? ~0ULL : 0ULL)") + ", _vext = " + string(is_u ? "0ULL" : "_vhi") + ";\n";
-                }
-                row_body += ind2 + "  const Word _nl = a" + id + "_lo + _vlo, _c0 = (_nl < a" + id + "_lo) ? 1ULL : 0ULL, _nh0 = a" + id + "_hi + _vhi, _c1a = (_nh0 < a" + id + "_hi) ? 1ULL : 0ULL, _nh = _nh0 + _c0, _c1b = (_nh < _nh0) ? 1ULL : 0ULL;\n"
-                            + ind2 + "  a" + id + "_lo = _nl; a" + id + "_hi = _nh; a" + id + "_ext += _vext + _c1a + _c1b; ++a" + id + "_cnt; }\n";
-            } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
-                const string dv = (ag.val_dtype == TENZZA_DTYPE_I128) ? ("wideToDouble(" + rn + ".value)") : ("static_cast<double>(" + rn + ".value)");
-                row_body += ind2 + "{ const double _dv = " + dv + "; a" + id + "_d = (a" + id + "_cnt == 0ULL) ? _dv : (a" + id + "_d + _dv); ++a" + id + "_cnt; }\n";
-            } else if (ag.val_dtype == TENZZA_DTYPE_I128) {
-                const bool is_min = (op == TENZZA_AGG_OP_MIN);
-                row_body += ind2 + "{ const Bits _vb = Bits(" + rn + ".value); const Word _lo = Word(_vb), _hi = Word(_vb >> 64u);\n"
-                            + ind2 + "  if (a" + id + "_cnt == 0ULL || (" + string(is_min ? "Int(_hi) < Int(a" : "Int(_hi) > Int(a") + id + "_hi) || (_hi == a" + id + "_hi && _lo " + string(is_min ? "<" : ">") + " a" + id + "_lo))) { a" + id + "_lo = _lo; a" + id + "_hi = _hi; } ++a" + id + "_cnt; }\n";
-            } else {
-                row_body += ind2 + "{ const Word _ok = encodeMinMaxOrder64(" + rn + ".value, " + to_string(ag.val_dtype) + "); if (a" + id + "_cnt == 0ULL || (_ok " + string(op == TENZZA_AGG_OP_MIN ? "<" : ">") + " a" + id + "_mm)) a" + id + "_mm = _ok; ++a" + id + "_cnt; }\n";
-            }
+            EmitRegAggAccumOne(ag, a, false, true, rn + ".value", ind1 + "    ", row_body);
             row_body += ind1 + "}\n";
         }
-        if (ag.has_filter_mask != 0u) { row_body += "            }\n"; ctx.col_loaded = std::move(saved_cols); ctx.reg_emitted = std::move(saved_regs); }
+        if (ag.has_filter_mask != 0u) { row_body += "            }\n"; ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr); }
     }
     row_body += "        } while (false);\n";
+    if (any_cd) EmitDistinctTileWarpFlush(sink, false, row_body);
     ctx.in_row_do_loop = false;
 
-    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") +
-                      "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n"
-                      "    " + ctx.dialect.BlockBarrier() + "\n";
+    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") + "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n    " + ctx.dialect.BlockBarrier() + "\n";
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a];
-        const int32_t op = NormalizeAggOp(ag.agg_op);
-        const string id = to_string(a);
+        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op); const string id = to_string(a);
         const string out_p = "&d_partials[" + id + "ULL * Word(" + ctx.dialect.GridDimX() + ") + Word(" + ctx.dialect.BlockIdxX() + ")]";
-        if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-            block_finalize += "    reduceA0Count(s_part, a" + id + "_cnt, " + out_p + ");\n";
-        } else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) {
-            block_finalize += "    reduceA0I128(s_part, a" + id + "_lo, a" + id + "_hi, a" + id + "_ext, a" + id + "_cnt, " + out_p + ");\n";
-        } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
-            block_finalize += "    reduceA0F64(s_part, doubleBits(a" + id + "_d), a" + id + "_cnt, " + out_p + ");\n";
-        } else if (ag.val_dtype == TENZZA_DTYPE_I128) {
-            block_finalize += "    reduceA0MinMaxI128(s_part, a" + id + "_lo, a" + id + "_hi, a" + id + "_cnt, " + string(op == TENZZA_AGG_OP_MIN ? "true" : "false") + ", " + out_p + ");\n";
-        } else {
-            block_finalize += "    reduceA0MinMax(s_part, a" + id + "_mm, a" + id + "_cnt, " + string(op == TENZZA_AGG_OP_MIN ? "true" : "false") + ", " + out_p + ");\n";
-        }
+        if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT || op == TENZZA_AGG_OP_COUNT_DISTINCT) block_finalize += "    reduceA0Count(s_part, a" + id + "_cnt, " + out_p + ");\n";
+        else if (IsNormalizedIntSumOrAvg(op, ag.val_dtype)) block_finalize += "    reduceA0I128(s_part, a" + id + "_lo, a" + id + "_hi, a" + id + "_ext, a" + id + "_cnt, " + out_p + ");\n";
+        else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) block_finalize += "    reduceA0F64(s_part, doubleBits(a" + id + "_d), a" + id + "_cnt, " + out_p + ");\n";
+        else if (ag.val_dtype == TENZZA_DTYPE_I128) block_finalize += "    reduceA0MinMaxI128(s_part, a" + id + "_lo, a" + id + "_hi, a" + id + "_cnt, " + string(op == TENZZA_AGG_OP_MIN ? "true" : "false") + ", " + out_p + ");\n";
+        else block_finalize += "    reduceA0MinMax(s_part, a" + id + "_mm, a" + id + "_cnt, " + string(op == TENZZA_AGG_OP_MIN ? "true" : "false") + ", " + out_p + ");\n";
     }
-
     std::vector<string> params = {
         ctx.dialect.ConstPtr("StageKernelCols") + " d_cols", ctx.dialect.ConstPtr("Word") + " d_consts",
-        ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows",
-        ctx.dialect.GlobalPtr("StageA0Partial") + " d_partials",
+        ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows", ctx.dialect.GlobalPtr("StageA0Partial") + " d_partials",
         ctx.dialect.GlobalPtr("uint32_t") + " d_flags", ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag",
         ctx.dialect.ConstPtr("Byte") + " d_string_preds"
     };
+    if (any_cd) params.push_back(ctx.dialect.ConstPtr("StageAggSoaDev") + " d_distinct_soa");
     string voids = "    (void)d_consts;\n";
-    if (ir.col_loads.Size() == 0u) voids += "    (void)d_cols;\n";
+    if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
-    if (ir.num_string_preds == 0u) voids += "    (void)d_string_preds;\n";
-
+    if (!ir.num_string_preds) voids += "    (void)d_string_preds;\n";
     ctx.sections.custom_kernel_body = AssembleAggKernel(ctx, helpers, params, voids, decls, block_setup, tile_setup, row_body, block_finalize);
     approx_smem_bytes_out = smem_bytes;
     return true;
 }
 
 bool EmitGroupedAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::string &error_out) {
-    if (ctx.dialect.Kind() != DialectKind::CUDA_HIP) {
-        error_out = "GroupedAggSink: requires DialectKind::CUDA_HIP";
-        return false;
-    }
-    if (ctx.ir.sink.kind != StageKind::AGG_GROUPED) { error_out = "GroupedAggSink: requires StageKind::AGG_GROUPED"; return false; }
+    if (ctx.dialect.Kind() != DialectKind::CUDA_HIP) { error_out = "GroupedAggSink: requires CUDA_HIP"; return false; }
+    if (ctx.ir.sink.kind != StageKind::AGG_GROUPED) { error_out = "GroupedAggSink: requires AGG_GROUPED"; return false; }
     switch (ctx.ir.sink.agg_mode) {
     case StageAggMode::SMEM_HASH:    return EmitHashAggSink(ctx, true, approx_smem_bytes_out, error_out);
     case StageAggMode::GLOBAL_HASH:  return EmitHashAggSink(ctx, false, approx_smem_bytes_out, error_out);
     case StageAggMode::DIRECT_ARRAY: return EmitDirectArrayAggSink(ctx, approx_smem_bytes_out, error_out);
-    default: error_out = "GroupedAggSink: unsupported StageAggMode for AGG_GROUPED"; return false;
+    default: error_out = "GroupedAggSink: unsupported StageAggMode"; return false;
     }
 }
 

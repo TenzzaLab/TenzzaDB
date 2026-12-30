@@ -17,7 +17,6 @@
 
 namespace tenzza::jit {
 
-inline constexpr uint32_t kStageMaxGroupedAggs = 8u;
 inline constexpr uint32_t kStageEmptyRow = 0xFFFFFFFFu;
 inline constexpr uint32_t kStageClaimingRow = 0xFFFFFFFEu;
 inline constexpr uint64_t kStageEmptyKey64 = 0xFFFFFFFFFFFFFFFFULL;
@@ -41,21 +40,22 @@ struct StageAggSoaSlotPtrs {
 };
 static_assert(sizeof(StageAggSoaSlotPtrs) == 40u, "StageAggSoaSlotPtrs ABI size");
 
-// Grouped SoA device descriptor for up to 8 aggregates per kernel chunk (matches FusedAggSoaDev).
+// Grouped SoA device descriptor for up to 16 aggregates per kernel chunk (matches FusedAggSoaDev).
 struct StageAggSoaDev {
     StageAggSoaSlotPtrs ptrs[kStageMaxGroupedAggs]{};
 };
-static_assert(sizeof(StageAggSoaDev) == 320u, "StageAggSoaDev ABI size");
+static_assert(sizeof(StageAggSoaDev) == 640u, "StageAggSoaDev ABI size");
 
 // FusedFinalKeyDesc-compatible metadata for each packed grouped key field.
 struct StageKeyPackField {
     int32_t dtype = TENZZA_DTYPE_I64;
-    uint8_t val_bits = 0u;            // 1..64 (or 128 for 1-key I128)
+    uint8_t val_bits = 0u;            // 1..64 (or 128 for 1-key I128 / ShortStrKey128)
     uint8_t bit_offset = 0u;          // Bit offset in packed words (0..63 / 0..127 / 0..191)
     uint8_t has_null_bit = 0u;        // 1 iff validity bit (1=valid, 0=null) packed in key words
     uint8_t null_bit_pos = 0u;        // Bit position of validity bit in key words
     uint8_t has_bias = 0u;            // 1 iff integer stored biased by bias_u64
     uint8_t is_dict_code = 0u;        // 1 iff uint32_t DictCodeU32 (0xFFFFFFFFu = NULL)
+    uint8_t is_short_str128 = 0u;     // 1 iff 15-byte inline ShortStrKey128 VARCHAR key
     uint8_t single_direct = 0u;       // 1 iff num_keys==1 && key_words==1 (ht_cap+1 null slot)
     uint8_t requires_rep_gather = 0u; // 1 iff F32/F64 key must be gathered via d_ht_rep to preserve negative zero
     uint64_t bias_u64 = 0ULL;
@@ -86,8 +86,32 @@ struct StageKeyPackPlan {
     bool operator==(const StageKeyPackPlan &) const = default;
 };
 
+struct StageDirectSmemPlan {
+    uint32_t replicas = 0u;
+    uint32_t stride_slots = 0u;
+    uint32_t dyn_smem_bytes = 0u;
+};
+
+struct StageSmemHashPlan {
+    uint32_t replicas = 0u;
+    uint32_t smem_cap = 0u;
+    uint32_t stride_slots = 0u;
+    uint32_t dyn_smem_bytes = 0u;
+};
+
+// Returns 64-bit SMEM pool words per slot across all aggregates (0 if COUNT_DISTINCT present).
+uint32_t StageAggSmemWords(const StageSinkSpec &sink) noexcept;
+
+// Plans 8x/4x/1x replicated dynamic SMEM pre-agg for DIRECT_ARRAY (replicas=0 => global fallback).
+StageDirectSmemPlan PlanStageDirectSmem(const StageSinkSpec &sink, uint64_t direct_range,
+                                        uint32_t extra_slots, uint32_t max_dyn_smem_bytes) noexcept;
+
+// Plans 8x/4x/1x dynamic SMEM hash table (up to 2048 slots; replicas=0 => GLOBAL_HASH fallback).
+StageSmemHashPlan PlanStageSmemHash(const StageSinkSpec &sink, const StageKeyPackPlan &kp,
+                                    uint64_t est_ndv, uint32_t max_dyn_smem_bytes) noexcept;
+
 // Computes deterministic 64b/128b/192b bijective key-packing layout for 1..8 grouped keys
-// (including DictCodeU32, float/double canonicalization, and 1-key I128).
+// (including DictCodeU32, ShortStrKey128, float/double canonicalization, and 1-key I128).
 // Fails closed if keys cannot fit within 192 bits or use unsupported dtypes.
 bool ComputeStageKeyPackPlan(const StageSinkSpec &sink,
                              StageKeyPackPlan &plan_out,

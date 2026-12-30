@@ -52,7 +52,7 @@ constexpr bool IsValidStageKind(StageKind kind) noexcept {
 }
 
 constexpr bool IsValidSourceKind(StageSourceKind kind) noexcept {
-    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageSourceKind::INDEXED_GATHER);
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageSourceKind::VARCHAR_SHORT_STR128);
 }
 
 constexpr bool IsValidProbeKind(StageProbeKind kind) noexcept {
@@ -85,6 +85,9 @@ constexpr bool IsFloatDType(int32_t dtype) noexcept {
 }
 
 constexpr bool IsColumnDTypeAllowed(int32_t dtype, StageSourceKind source_kind) noexcept {
+    if (source_kind == StageSourceKind::VARCHAR_SHORT_STR128) {
+        return dtype == TENZZA_DTYPE_VARCHAR;
+    }
     if (source_kind == StageSourceKind::VARCHAR_DICT_REF ||
         source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) {
         return dtype == TENZZA_DTYPE_VARCHAR || dtype == TENZZA_DTYPE_U32;
@@ -519,10 +522,12 @@ StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
         break;
     case StageKind::AGG_UNGROUPED:
     case StageKind::AGG_GROUPED:
+        if (s.kind == StageKind::AGG_GROUPED) h.U8(0xD2u);
         h.U8(s.num_keys); h.U8(s.num_aggs); h.U8(static_cast<uint8_t>(s.agg_mode));
         for (uint8_t k = 0u; k < s.num_keys; ++k) {
             h.U8(s.key_regs[k]); h.I32(s.key_dtypes[k]);
             h.U8(s.key_is_dict_u32[k] != 0u ? 1u : 0u);
+            if (s.key_is_short_str128[k] != 0u) h.U8(2u);
         }
         for (uint8_t a = 0u; a < s.num_aggs; ++a) {
             const auto &item = s.aggs[a];
@@ -1014,7 +1019,8 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                 if (s.key_regs[k] >= kStageMaxRegs || !reg_defined[s.key_regs[k]]) {
                     return Fail(error_out, "AGG_GROUPED key register undefined");
                 }
-                if (!IsScalarDType(s.key_dtypes[k])) {
+                const bool short_str = (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] == TENZZA_DTYPE_VARCHAR);
+                if (!IsScalarDType(s.key_dtypes[k]) && !short_str) {
                     return Fail(error_out, "AGG_GROUPED key dtype must be scalar");
                 }
                 if (reg_dtype[s.key_regs[k]] != s.key_dtypes[k] &&
@@ -1379,6 +1385,7 @@ bool CanonicalizeStageIR(const StageIR &raw,
             canon.sink.key_regs[k] = reg_map[raw.sink.key_regs[k]];
             canon.sink.key_dtypes[k] = raw.sink.key_dtypes[k];
             canon.sink.key_is_dict_u32[k] = (raw.sink.key_is_dict_u32[k] != 0u) ? 1u : 0u;
+            canon.sink.key_is_short_str128[k] = (raw.sink.key_is_short_str128[k] != 0u) ? 1u : 0u;
         }
         for (uint8_t a = 0u; a < raw.sink.num_aggs; ++a) {
             StageAggItemSpec item = raw.sink.aggs[a];
