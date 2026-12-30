@@ -410,16 +410,33 @@ __device__ __forceinline__ void PackBlockValidBits(uint8_t *s_valid, uint8_t vf,
                                                    uint64_t total_rows, uint64_t *dst_valid) {
     if (!dst_valid) return;
     const uint32_t tid = threadIdx.x;
-    s_valid[tid] = vf;
+    const int pred = ((br + static_cast<uint64_t>(tid)) < total_rows && vf != 0u) ? 1 : 0;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t wi = (br >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((wi << 6u) < total_rows) {
+                dst_valid[wi] = word;
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+    const uint32_t lane = tid & 31u;
+    if (lane < 4u) {
+        s_valid[((tid >> 5u) << 2u) + lane] = static_cast<uint8_t>((m >> (lane << 3u)) & 0xFFu);
+    }
     __syncthreads();
     if (tid < 4u) {
         const uint64_t wi = (br >> 6u) + static_cast<uint64_t>(tid);
         if ((wi << 6u) < total_rows) {
             uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_valid[base + b]) word |= (1ULL << b);
-            }
+            __builtin_memcpy(&word, s_valid + (tid << 3u), 8u);
             dst_valid[wi] = word;
         }
     }
@@ -603,12 +620,115 @@ __device__ __forceinline__ uint64_t SwarEqZeroMask(uint64_t x) {
     return ~(((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | x | 0x7F7F7F7F7F7F7F7FULL);
 }
 
+__device__ __forceinline__ uint32_t ByteSwap32Dev(uint32_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    return __byte_perm(v, 0u, 0x0123u);
+#else
+    return __builtin_bswap32(v);
+#endif
+}
+
+__device__ __forceinline__ uint64_t ByteSwap64Dev(uint64_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    const uint32_t lo = __byte_perm(static_cast<uint32_t>(v), 0u, 0x0123u);
+    const uint32_t hi = __byte_perm(static_cast<uint32_t>(v >> 32u), 0u, 0x0123u);
+    return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
+
+// Carry-free 64-bit SWAR ASCII A-Z -> a-z lowercasing (preserves all non-ASCII >= 0x80 bytes).
+__device__ __forceinline__ uint64_t SwarAsciiLowerU64Safe(uint64_t w) {
+    const uint64_t lo7 = w & 0x7F7F7F7F7F7F7F7FULL;
+    const uint64_t ge_A = lo7 + 0x3F3F3F3F3F3F3F3FULL;
+    const uint64_t gt_Z = lo7 + 0x2525252525252525ULL;
+    const uint64_t is_upper = (~w) & ge_A & (~gt_Z) & 0x8080808080808080ULL;
+    return w | (is_upper >> 2u);
+}
+
+// 64-bit SWAR UTF-8 forward codepoint skipper: advances `need` codepoints from `pos`.
+__device__ __forceinline__ uint32_t AdvanceUtf8CpForwardSwar(const uint8_t *p, uint32_t len,
+                                                             uint32_t pos, uint32_t need) {
+    while (need > 0u && pos + 8u <= len) {
+        const uint64_t w = LoadU64Unaligned(p + pos);
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            if (need >= 8u) {
+                need -= 8u;
+                pos += 8u;
+            } else {
+                pos += need;
+                need = 0u;
+                break;
+            }
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            const uint32_t cps =
+                8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+            if (need >= cps) {
+                need -= cps;
+                pos += 8u;
+            } else {
+                break;
+            }
+        }
+    }
+    while (pos < len) {
+        if ((p[pos] & 0xC0u) != 0x80u) {
+            if (need == 0u) return pos;
+            --need;
+        }
+        ++pos;
+    }
+    return len;
+}
+
+// 64-bit SWAR UTF-8 reverse codepoint skipper: moves `need` codepoints backward from `pos`.
+__device__ __forceinline__ uint32_t AdvanceUtf8CpBackwardSwar(const uint8_t *p, uint32_t pos,
+                                                              uint32_t need, uint32_t &rem_out) {
+    while (need > 0u && pos >= 8u) {
+        const uint64_t w = LoadU64Unaligned(p + (pos - 8u));
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            if (need >= 8u) {
+                need -= 8u;
+                pos -= 8u;
+            } else {
+                pos -= need;
+                need = 0u;
+                break;
+            }
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            const uint32_t cps =
+                8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+            if (need > cps) {
+                need -= cps;
+                pos -= 8u;
+            } else {
+                break;
+            }
+        }
+    }
+    while (need > 0u && pos > 0u) {
+        --pos;
+        if ((p[pos] & 0xC0u) != 0x80u) {
+            --need;
+        }
+    }
+    rem_out = need;
+    return pos;
+}
+
 __device__ __forceinline__ bool BytesEqFast(const uint8_t *a, const uint8_t *b, uint32_t len) {
     if (len == 0u) return true;
     if (a[0] != b[0]) return false;
     uint32_t k = 0u;
-    for (; k + 4u <= len; k += 4u) {
+    for (; k + 8u <= len; k += 8u) {
+        if (LoadU64Unaligned(a + k) != LoadU64Unaligned(b + k)) return false;
+    }
+    if (k + 4u <= len) {
         if (LoadU32Unaligned(a + k) != LoadU32Unaligned(b + k)) return false;
+        k += 4u;
     }
     for (; k < len; ++k) {
         if (a[k] != b[k]) return false;
@@ -803,8 +923,54 @@ __device__ __forceinline__ void FlatTransformSlice(int32_t op_kind, const uint8_
         return;
     }
     if (op_kind == TENZZA_STR_OP_LEFT_UTF8 || op_kind == TENZZA_STR_OP_RIGHT_UTF8) {
-        tenzza::string::utf8_case::ComputeLeftRightSpanUtf8(
-            bytes, byte_len, sp.slice_len, op_kind == TENZZA_STR_OP_RIGHT_UTF8, rel_off, out_len);
+        const int64_t cnt = sp.slice_len;
+        if (cnt == 0) return;
+        const bool is_right = (op_kind == TENZZA_STR_OP_RIGHT_UTF8);
+        if (!is_right) {
+            if (cnt > 0) {
+                const uint64_t keep = static_cast<uint64_t>(cnt);
+                if (keep >= static_cast<uint64_t>(byte_len)) {
+                    rel_off = 0u;
+                    out_len = byte_len;
+                    return;
+                }
+                rel_off = 0u;
+                out_len = AdvanceUtf8CpForwardSwar(bytes, byte_len, 0u, static_cast<uint32_t>(keep));
+                return;
+            }
+            const uint64_t drop = static_cast<uint64_t>(-(cnt + 1)) + 1ULL;
+            if (drop >= static_cast<uint64_t>(byte_len)) return;
+            uint32_t rem = 0u;
+            const uint32_t end_b =
+                AdvanceUtf8CpBackwardSwar(bytes, byte_len, static_cast<uint32_t>(drop), rem);
+            if (rem == 0u && end_b > 0u) {
+                rel_off = 0u;
+                out_len = end_b;
+            }
+            return;
+        }
+        if (cnt > 0) {
+            const uint64_t keep = static_cast<uint64_t>(cnt);
+            if (keep >= static_cast<uint64_t>(byte_len)) {
+                rel_off = 0u;
+                out_len = byte_len;
+                return;
+            }
+            uint32_t rem = 0u;
+            const uint32_t start_b =
+                AdvanceUtf8CpBackwardSwar(bytes, byte_len, static_cast<uint32_t>(keep), rem);
+            rel_off = start_b;
+            out_len = byte_len - start_b;
+            return;
+        }
+        const uint64_t drop = static_cast<uint64_t>(-(cnt + 1)) + 1ULL;
+        if (drop >= static_cast<uint64_t>(byte_len)) return;
+        const uint32_t start_b =
+            AdvanceUtf8CpForwardSwar(bytes, byte_len, 0u, static_cast<uint32_t>(drop));
+        if (start_b < byte_len) {
+            rel_off = start_b;
+            out_len = byte_len - start_b;
+        }
         return;
     }
     if (op_kind == TENZZA_STR_OP_LOWER_ASCII || op_kind == TENZZA_STR_OP_UPPER_ASCII ||
@@ -821,58 +987,65 @@ __device__ __forceinline__ void FlatTransformSlice(int32_t op_kind, const uint8_
         out_len = be - bs;
         return;
     }
-    // Single-pass early-exit UTF-8 slice for positive 1-based start_pos (avoids full CountUtf8Swar).
-    if (sp.start_pos > 0) {
-        const uint64_t target_cs = static_cast<uint64_t>(sp.start_pos - 1);
-        if (target_cs >= static_cast<uint64_t>(byte_len)) return;
-        const uint32_t cs = static_cast<uint32_t>(target_cs);
-        if (sp.slice_len < 0) {
-            uint32_t cp = 0u;
-            for (uint32_t i = 0u; i < byte_len; ++i) {
-                if ((bytes[i] & 0xC0u) != 0x80u) {
-                    if (cp == cs) {
-                        rel_off = i;
-                        out_len = byte_len - i;
-                        return;
-                    }
-                    ++cp;
-                }
+    // Single-pass 64-bit SWAR UTF-8 slice for non-negative start_pos (0 or > 0).
+    if (sp.start_pos >= 0) {
+        uint32_t cs = 0u;
+        uint64_t take = 0ULL;
+        bool to_end = (sp.slice_len < 0);
+        if (sp.start_pos == 0) {
+            if (!to_end) {
+                if (sp.slice_len <= 1) return;
+                take = static_cast<uint64_t>(sp.slice_len - 1);
             }
+        } else {
+            const uint64_t target_cs = static_cast<uint64_t>(sp.start_pos - 1);
+            if (target_cs >= static_cast<uint64_t>(byte_len)) return;
+            cs = static_cast<uint32_t>(target_cs);
+            if (!to_end) take = static_cast<uint64_t>(sp.slice_len);
+        }
+        const uint32_t bstart = (cs == 0u) ? 0u : AdvanceUtf8CpForwardSwar(bytes, byte_len, 0u, cs);
+        if (bstart >= byte_len) return;
+        if (to_end || take >= static_cast<uint64_t>(byte_len - bstart)) {
+            rel_off = bstart;
+            out_len = byte_len - bstart;
             return;
         }
-        const uint64_t ulen = static_cast<uint64_t>(sp.slice_len);
-        const uint32_t ce = (ulen >= static_cast<uint64_t>(byte_len - cs))
-                                ? byte_len
-                                : (cs + static_cast<uint32_t>(ulen));
-        uint32_t cp = 0u, bstart = 0u, bend = byte_len;
-        bool got_start = false;
-        for (uint32_t i = 0u; i < byte_len; ++i) {
-            if ((bytes[i] & 0xC0u) != 0x80u) {
-                if (!got_start && cp == cs) { bstart = i; got_start = true; }
-                if (cp == ce) { bend = i; break; }
-                ++cp;
-            }
-        }
-        if (got_start && bend >= bstart) {
+        const uint32_t bend =
+            AdvanceUtf8CpForwardSwar(bytes, byte_len, bstart, static_cast<uint32_t>(take));
+        if (bend > bstart) {
             rel_off = bstart;
             out_len = bend - bstart;
         }
         return;
     }
-    const uint32_t cp_total = CountUtf8Swar(bytes, byte_len);
-    uint32_t cs = 0u, ce = 0u;
-    ComputeDuckDbSliceRange(cp_total, sp.start_pos, sp.slice_len, cs, ce);
-    if (cs >= ce) return;
-    uint32_t cp = 0u, bstart = 0u, bend = byte_len;
-    bool got_start = false;
-    for (uint32_t i = 0u; i < byte_len; ++i) {
-        if ((bytes[i] & 0xC0u) != 0x80u) {
-            if (!got_start && cp == cs) { bstart = i; got_start = true; }
-            if (cp == ce) { bend = i; break; }
-            ++cp;
+    // Single-pass 64-bit SWAR reverse scan for negative start_pos (avoids full CountUtf8Swar).
+    const uint64_t neg_off = static_cast<uint64_t>(-(sp.start_pos + 1)) + 1ULL;
+    if (sp.slice_len < 0 || static_cast<uint64_t>(sp.slice_len) >= neg_off) {
+        if (neg_off >= static_cast<uint64_t>(byte_len)) {
+            rel_off = 0u;
+            out_len = byte_len;
+            return;
         }
+        uint32_t rem = 0u;
+        const uint32_t bstart =
+            AdvanceUtf8CpBackwardSwar(bytes, byte_len, static_cast<uint32_t>(neg_off), rem);
+        rel_off = bstart;
+        out_len = byte_len - bstart;
+        return;
     }
-    if (got_start && bend >= bstart) {
+    const uint64_t ulen = static_cast<uint64_t>(sp.slice_len);
+    const uint64_t end_from_right = neg_off - ulen;
+    if (end_from_right >= static_cast<uint64_t>(byte_len)) return;
+    uint32_t rem_end = 0u;
+    const uint32_t bend =
+        AdvanceUtf8CpBackwardSwar(bytes, byte_len, static_cast<uint32_t>(end_from_right), rem_end);
+    if (rem_end > 0u || bend == 0u) return;
+    uint32_t bstart = 0u;
+    if (ulen < static_cast<uint64_t>(bend)) {
+        uint32_t rem_start = 0u;
+        bstart = AdvanceUtf8CpBackwardSwar(bytes, bend, static_cast<uint32_t>(ulen), rem_start);
+    }
+    if (bend > bstart) {
         rel_off = bstart;
         out_len = bend - bstart;
     }
@@ -910,8 +1083,22 @@ __device__ __forceinline__ bool EvalMultiLikeGeneric(const CompiledPatternDev &c
 
 __device__ __forceinline__ bool MatchFlatAt(const uint8_t *str, uint32_t pos, const uint8_t *pat,
                                             const uint8_t *wmask, uint32_t len, uint8_t ci) {
+    if (wmask == nullptr) {
+        if (ci == 0u) return BytesEqFast(str + pos, pat, len);
+        uint32_t i = 0u;
+        for (; i + 8u <= len; i += 8u) {
+            if (SwarAsciiLowerU64Safe(LoadU64Unaligned(str + pos + i)) !=
+                LoadU64Unaligned(pat + i)) {
+                return false;
+            }
+        }
+        for (; i < len; ++i) {
+            if (AsciiToLower(str[pos + i]) != pat[i]) return false;
+        }
+        return true;
+    }
     for (uint32_t i = 0u; i < len; ++i) {
-        if (!wmask || wmask[i] == 0u) {
+        if (wmask[i] == 0u) {
             const uint8_t sb = ci ? AsciiToLower(str[pos + i]) : str[pos + i];
             if (sb != pat[i]) return false;
         }
@@ -1093,10 +1280,30 @@ __device__ __forceinline__ bool FlatEvalPredicate(int32_t op_kind, const uint8_t
     if (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE) {
         const uint32_t plen = cp.total_len, common = slen < plen ? slen : plen;
         int cmp = 0;
-        for (uint32_t i = 0u; i < common; ++i) {
-            if (str[i] != cp.d_pat[i]) {
-                cmp = static_cast<int>(str[i]) - static_cast<int>(cp.d_pat[i]);
+        uint32_t i = 0u;
+        for (; i + 8u <= common; i += 8u) {
+            const uint64_t wa = LoadU64Unaligned(str + i);
+            const uint64_t wb = LoadU64Unaligned(cp.d_pat + i);
+            if (wa != wb) {
+                cmp = (ByteSwap64Dev(wa) < ByteSwap64Dev(wb)) ? -1 : 1;
                 break;
+            }
+        }
+        if (cmp == 0 && i + 4u <= common) {
+            const uint32_t wa = LoadU32Unaligned(str + i);
+            const uint32_t wb = LoadU32Unaligned(cp.d_pat + i);
+            if (wa != wb) {
+                cmp = (ByteSwap32Dev(wa) < ByteSwap32Dev(wb)) ? -1 : 1;
+            } else {
+                i += 4u;
+            }
+        }
+        if (cmp == 0) {
+            for (; i < common; ++i) {
+                if (str[i] != cp.d_pat[i]) {
+                    cmp = (str[i] < cp.d_pat[i]) ? -1 : 1;
+                    break;
+                }
             }
         }
         if (cmp == 0) cmp = (slen > plen) - (slen < plen);

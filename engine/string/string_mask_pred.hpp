@@ -96,29 +96,58 @@ __device__ __forceinline__ bool EvalFsstMultiPred(const MaskPredOpsDev &ops,
     return !kDisjunctive;
 }
 
+__device__ __forceinline__ uint64_t MaskWordTailMask(uint64_t w, uint64_t n) {
+    const uint64_t nw = (n + 63ULL) >> 6u;
+    if (w + 1ULL < nw) return ~0ULL;
+    const uint64_t rem = n & 63ULL;
+    return (rem == 0ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);
+}
+
 template <int kOutMode>
-__device__ __forceinline__ void PackAndWriteMaskBits256(uint8_t *__restrict__ s_bits,
+__device__ __forceinline__ void WriteMaskedWord(uint64_t *__restrict__ d_out_mask, uint64_t w,
+                                                uint64_t word, uint64_t n) {
+    const uint64_t tmask = MaskWordTailMask(w, n);
+    if constexpr (kOutMode == kMaskOutIntersect) {
+        d_out_mask[w] = (d_out_mask[w] & word) & tmask;
+    } else if constexpr (kOutMode == kMaskOutUnion) {
+        d_out_mask[w] = (d_out_mask[w] | word) & tmask;
+    } else {
+        d_out_mask[w] = word & tmask;
+    }
+}
+
+template <int kOutMode>
+__device__ __forceinline__ void PackAndWriteMaskBits256(uint32_t *__restrict__ s_warp_masks,
                                                         uint8_t match_bit, uint64_t w_base,
                                                         uint64_t n,
                                                         uint64_t *__restrict__ d_out_mask) {
     const uint32_t tid = threadIdx.x;
-    s_bits[tid] = match_bit;
+    const uint64_t row = (w_base << 6u) + static_cast<uint64_t>(tid);
+    const int pred = (row < n && match_bit != 0u) ? 1 : 0;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t w = w_base + static_cast<uint64_t>(tid >> 6u);
+            if ((w << 6u) < n) WriteMaskedWord<kOutMode>(d_out_mask, w, word, n);
+        }
+        __syncthreads();
+        return;
+    }
+    const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+    if ((tid & 31u) == 0u) {
+        s_warp_masks[tid >> 5u] = m;
+    }
     __syncthreads();
     if (tid < 4u) {
         const uint64_t w = w_base + static_cast<uint64_t>(tid);
         if ((w << 6u) < n) {
-            uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_bits[base + b] != 0u) word |= (1ULL << b);
-            }
-            if constexpr (kOutMode == kMaskOutIntersect) {
-                d_out_mask[w] &= word;
-            } else if constexpr (kOutMode == kMaskOutUnion) {
-                d_out_mask[w] |= word;
-            } else {
-                d_out_mask[w] = word;
-            }
+            const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+            WriteMaskedWord<kOutMode>(d_out_mask, w, lo | (hi << 32u), n);
         }
     }
     __syncthreads();
@@ -264,7 +293,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
     __shared__ ::tenzza::storage::BlockFsstSymCache s_fsst;
-    __shared__ uint8_t s_bits[kBlockThreads];
+    __shared__ uint32_t s_warp_masks[8];
     __shared__ uint64_t s_in_w[4];
     if constexpr (!kHasInMask) {
         (void)s_in_w;
@@ -486,7 +515,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             }
         }
 
-        PackAndWriteMaskBits256<kOutMode>(s_bits, match_bit, w_base, n, d_out_mask);
+        PackAndWriteMaskBits256<kOutMode>(s_warp_masks, match_bit, w_base, n, d_out_mask);
     }
 }
 
@@ -533,7 +562,7 @@ __global__ __launch_bounds__(kBlockThreads) void GlobalDictMaskPredBitmaskKernel
     uint64_t *__restrict__ d_out_mask) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
-    __shared__ uint8_t s_bits[kBlockThreads];
+    __shared__ uint32_t s_warp_masks[8];
     __shared__ uint64_t s_in_w[4];
     if constexpr (!kHasInMask) {
         (void)s_in_w;
@@ -589,7 +618,7 @@ __global__ __launch_bounds__(kBlockThreads) void GlobalDictMaskPredBitmaskKernel
                 }
             }
         }
-        PackAndWriteMaskBits256<kOutMode>(s_bits, match_bit, w_base, n, d_out_mask);
+        PackAndWriteMaskBits256<kOutMode>(s_warp_masks, match_bit, w_base, n, d_out_mask);
     }
 }
 
@@ -603,7 +632,7 @@ __global__ __launch_bounds__(kBlockThreads) void FlatMaskPredBitmaskKernel(
     uint32_t *__restrict__ d_err) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
-    __shared__ uint8_t s_bits[kBlockThreads];
+    __shared__ uint32_t s_warp_masks[8];
     __shared__ uint64_t s_in_w[4];
     if constexpr (!kHasInMask) {
         (void)s_in_w;
@@ -657,9 +686,469 @@ __global__ __launch_bounds__(kBlockThreads) void FlatMaskPredBitmaskKernel(
                 }
             }
         }
-        PackAndWriteMaskBits256<kOutMode>(s_bits, match_bit, w_base, n, d_out_mask);
+        PackAndWriteMaskBits256<kOutMode>(s_warp_masks, match_bit, w_base, n, d_out_mask);
     }
     if (l_err != 0u && d_err != nullptr) atomicOr(d_err, 1u);
+}
+
+// O(1) length-only empty-string direct-to-bitmask kernel for FLAT VARCHAR (zero char_arr reads).
+// empty_mode: 0=always_false, 1=always_true, 2=(len==0), 3=(len!=0).
+template <bool kHasInMask, int kOutMode>
+__global__ __launch_bounds__(kBlockThreads) void FlatEmptyPredBitmaskKernel(
+    const uint32_t *__restrict__ offsets, const uint32_t *__restrict__ lengths,
+    const uint64_t *__restrict__ valid_bits, uint64_t n, uint8_t empty_mode,
+    const uint64_t *__restrict__ d_in_mask, uint64_t *__restrict__ d_out_mask) {
+    __shared__ uint32_t s_warp_masks[8];
+    __shared__ uint64_t s_in_w[4];
+    if constexpr (!kHasInMask) {
+        (void)s_in_w;
+        (void)d_in_mask;
+    }
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < n;
+         base += block_stride) {
+        const uint64_t w_base = base >> 6u;
+        if constexpr (kHasInMask) {
+            if (tid < 4u) {
+                const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                s_in_w[tid] = ((w << 6u) < n) ? d_in_mask[w] : 0ULL;
+            }
+            __syncthreads();
+            if ((s_in_w[0] | s_in_w[1] | s_in_w[2] | s_in_w[3]) == 0ULL) {
+                if constexpr (kOutMode != kMaskOutUnion) {
+                    if (tid < 4u && d_out_mask != d_in_mask) {
+                        const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                        if ((w << 6u) < n) d_out_mask[w] = 0ULL;
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
+        }
+        const uint64_t row = base + static_cast<uint64_t>(tid);
+        uint8_t match_bit = 0u;
+        bool active = (row < n);
+        if constexpr (kHasInMask) {
+            active = active && (((s_in_w[tid >> 6u] >> (tid & 63u)) & 1ULL) != 0ULL);
+        }
+        if (active && empty_mode != 0u) {
+            const bool valid =
+                (valid_bits == nullptr) || (((valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL);
+            if (valid) {
+                if (empty_mode == 1u) {
+                    match_bit = 1u;
+                } else {
+                    const uint32_t len =
+                        (lengths != nullptr) ? lengths[row] : (offsets[row + 1ULL] - offsets[row]);
+                    match_bit = ((empty_mode == 2u) ? (len == 0u) : (len != 0u)) ? 1u : 0u;
+                }
+            }
+        }
+        PackAndWriteMaskBits256<kOutMode>(s_warp_masks, match_bit, w_base, n, d_out_mask);
+    }
+}
+
+struct FlatSwarMaskCtx {
+    const uint8_t *chars;
+    const uint32_t *offsets;
+    const uint32_t *lengths;
+    const uint64_t *valid_bits;
+    const uint64_t *in_mask;
+    uint64_t *out_mask;
+    uint64_t row_count;
+    uint64_t row_lo;
+    uint64_t row_hi;
+};
+
+__device__ __forceinline__ uint64_t FlatMaskBucketizeInRange(const uint32_t *offsets,
+                                                             uint64_t lo_row, uint64_t hi_row,
+                                                             uint32_t byte_pos) {
+    if (offsets[lo_row] > byte_pos) return ~0ULL;
+    if (lo_row == hi_row) return lo_row;
+    uint64_t lo = lo_row;
+    uint64_t hi = hi_row + 1ULL;
+    while (lo < hi) {
+        const uint64_t mid = lo + ((hi - lo) >> 1u);
+        if (offsets[mid] <= byte_pos) lo = mid + 1ULL;
+        else hi = mid;
+    }
+    return lo - 1ULL;
+}
+
+template <bool CaseInsensitive>
+static __device__ __noinline__ void FlatMaskSwarVerifyAndMarkHit(
+    const FlatSwarMaskCtx *s_ctx, const uint8_t *s_pat, uint64_t pos, uint32_t m, uint8_t bL,
+    uint64_t &cached_row, uint32_t &cached_beg, uint32_t &cached_len, uint64_t &last_marked_row) {
+    const uint8_t *chars = s_ctx->chars;
+    if (m > 1u) {
+        const uint8_t last_ch =
+            CaseInsensitive ? AsciiToLower(chars[pos + m - 1u]) : chars[pos + m - 1u];
+        if (last_ch != bL) return;
+        for (uint32_t j = 1u; j + 1u < m; ++j) {
+            const uint8_t ch = CaseInsensitive ? AsciiToLower(chars[pos + j]) : chars[pos + j];
+            if (ch != s_pat[j]) return;
+        }
+    }
+    uint64_t row_id = cached_row;
+    uint32_t row_beg = cached_beg;
+    uint32_t row_len = cached_len;
+    if (row_id == ~0ULL || pos < static_cast<uint64_t>(row_beg) ||
+        pos >= static_cast<uint64_t>(row_beg) + static_cast<uint64_t>(row_len)) {
+        row_id = FlatMaskBucketizeInRange(s_ctx->offsets, s_ctx->row_lo, s_ctx->row_hi,
+                                          static_cast<uint32_t>(pos));
+        if (row_id >= s_ctx->row_count) return;
+        row_beg = s_ctx->offsets[row_id];
+        row_len = (s_ctx->lengths != nullptr) ? s_ctx->lengths[row_id]
+                                              : (s_ctx->offsets[row_id + 1ULL] - row_beg);
+        cached_row = row_id;
+        cached_beg = row_beg;
+        cached_len = row_len;
+    }
+    const uint64_t row_end = static_cast<uint64_t>(row_beg) + static_cast<uint64_t>(row_len);
+    if (pos < static_cast<uint64_t>(row_beg) || pos + static_cast<uint64_t>(m) > row_end) return;
+    if (row_id == last_marked_row) return;
+    if (s_ctx->in_mask != nullptr &&
+        (((s_ctx->in_mask[row_id >> 6u] >> (row_id & 63u)) & 1ULL) == 0ULL)) {
+        return;
+    }
+    if (s_ctx->valid_bits != nullptr &&
+        (((s_ctx->valid_bits[row_id >> 6u] >> (row_id & 63u)) & 1ULL) == 0ULL)) {
+        return;
+    }
+    last_marked_row = row_id;
+    const unsigned long long bit = 1ULL << (row_id & 63u);
+    atomicOr(reinterpret_cast<unsigned long long *>(&s_ctx->out_mask[row_id >> 6u]), bit);
+}
+
+template <bool CaseInsensitive>
+__device__ __forceinline__ void FlatMaskSwarScanVec16(
+    uint4 vec, uint32_t next_x, bool has_next, uint64_t vec_byte, uint64_t tile_b0,
+    uint64_t tile_b1, const FlatSwarMaskCtx *s_ctx, const uint8_t *s_pat, uint32_t m, uint8_t bL,
+    uint64_t splat0, uint64_t splat1, uint64_t splat2, uint64_t splat3, uint32_t alpha_mask,
+    uint64_t &cached_row, uint32_t &cached_beg, uint32_t &cached_len, uint64_t &last_marked_row) {
+    const uint64_t wa = (static_cast<uint64_t>(vec.y) << 32u) | static_cast<uint64_t>(vec.x);
+    const uint64_t wb = (static_cast<uint64_t>(vec.w) << 32u) | static_cast<uint64_t>(vec.z);
+
+    uint64_t ha = SwarByteEqMask64<CaseInsensitive>(wa, splat0, alpha_mask, 0u);
+    uint64_t hb = SwarByteEqMask64<CaseInsensitive>(wb, splat0, alpha_mask, 0u);
+
+    if (m >= 2u) {
+        const uint64_t wa1 = (wa >> 8u) | (wb << 56u);
+        ha &= SwarByteEqMask64<CaseInsensitive>(wa1, splat1, alpha_mask, 1u);
+
+        const uint64_t wb1 =
+            has_next ? ((wb >> 8u) | (static_cast<uint64_t>(next_x) << 56u)) : (wb >> 8u);
+        uint64_t mb1 = SwarByteEqMask64<CaseInsensitive>(wb1, splat1, alpha_mask, 1u);
+        if (!has_next) mb1 |= 0x8000000000000000ULL;
+        hb &= mb1;
+    }
+
+    if (ha != 0ULL) {
+        if (m >= 3u) {
+            const uint64_t wa2 = (wa >> 16u) | (wb << 48u);
+            ha &= SwarByteEqMask64<CaseInsensitive>(wa2, splat2, alpha_mask, 2u);
+        }
+        if (ha != 0ULL && m >= 4u) {
+            const uint64_t wa3 = (wa >> 24u) | (wb << 40u);
+            ha &= SwarByteEqMask64<CaseInsensitive>(wa3, splat3, alpha_mask, 3u);
+        }
+        while (ha != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(ha)) - 1);
+            ha &= (ha - 1ULL);
+            const uint64_t pos = vec_byte + static_cast<uint64_t>(bit >> 3u);
+            if (pos < tile_b0 || pos >= tile_b1) continue;
+            FlatMaskSwarVerifyAndMarkHit<CaseInsensitive>(s_ctx, s_pat, pos, m, bL, cached_row,
+                                                          cached_beg, cached_len, last_marked_row);
+        }
+    }
+
+    if (hb != 0ULL) {
+        if (m >= 3u) {
+            const uint64_t wb2 =
+                has_next ? ((wb >> 16u) | (static_cast<uint64_t>(next_x) << 48u)) : (wb >> 16u);
+            uint64_t mb2 = SwarByteEqMask64<CaseInsensitive>(wb2, splat2, alpha_mask, 2u);
+            if (!has_next) mb2 |= 0x8080000000000000ULL;
+            hb &= mb2;
+        }
+        if (hb != 0ULL && m >= 4u) {
+            const uint64_t wb3 =
+                has_next ? ((wb >> 24u) | (static_cast<uint64_t>(next_x) << 40u)) : (wb >> 24u);
+            uint64_t mb3 = SwarByteEqMask64<CaseInsensitive>(wb3, splat3, alpha_mask, 3u);
+            if (!has_next) mb3 |= 0x8080800000000000ULL;
+            hb &= mb3;
+        }
+        while (hb != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(hb)) - 1);
+            hb &= (hb - 1ULL);
+            const uint64_t pos = vec_byte + 8ULL + static_cast<uint64_t>(bit >> 3u);
+            if (pos < tile_b0 || pos >= tile_b1) continue;
+            FlatMaskSwarVerifyAndMarkHit<CaseInsensitive>(s_ctx, s_pat, pos, m, bL, cached_row,
+                                                          cached_beg, cached_len, last_marked_row);
+        }
+    }
+}
+
+template <bool CaseInsensitive>
+__launch_bounds__(256, 6)
+__global__ void FlatSwarContainsBitmaskKernel(
+    const uint8_t *__restrict__ chars, const uint32_t *__restrict__ offsets,
+    const uint32_t *__restrict__ lengths, const uint64_t *__restrict__ valid_bits,
+    const uint64_t *__restrict__ d_in_mask, uint64_t total_bytes, uint64_t n,
+    const uint8_t *__restrict__ d_needle, uint32_t needle_len, uint64_t *__restrict__ d_out_mask) {
+    __shared__ uint8_t s_pat[kSwarMaxNeedle];
+    __shared__ FlatSwarMaskCtx s_ctx;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t m = needle_len;
+    if (m == 0u || m > kSwarMaxNeedle || n == 0ULL || total_bytes < static_cast<uint64_t>(m)) {
+        return;
+    }
+    if (tid < m) s_pat[tid] = d_needle[tid];
+    if (tid == 0u) {
+        s_ctx.chars = chars;
+        s_ctx.offsets = offsets;
+        s_ctx.lengths = lengths;
+        s_ctx.valid_bits = valid_bits;
+        s_ctx.in_mask = d_in_mask;
+        s_ctx.out_mask = d_out_mask;
+        s_ctx.row_count = n;
+    }
+    __syncthreads();
+
+    const uint64_t scan_limit = total_bytes - static_cast<uint64_t>(m) + 1ULL;
+    const uint8_t b0 = s_pat[0];
+    const uint8_t b1 = (m >= 2u) ? s_pat[1] : 0u;
+    const uint8_t b2 = (m >= 3u) ? s_pat[2] : 0u;
+    const uint8_t b3 = (m >= 4u) ? s_pat[3] : 0u;
+    const uint8_t bL = s_pat[m - 1u];
+    const uint64_t splat0 = static_cast<uint64_t>(b0) * 0x0101010101010101ULL;
+    const uint64_t splat1 = static_cast<uint64_t>(b1) * 0x0101010101010101ULL;
+    const uint64_t splat2 = static_cast<uint64_t>(b2) * 0x0101010101010101ULL;
+    const uint64_t splat3 = static_cast<uint64_t>(b3) * 0x0101010101010101ULL;
+    uint32_t alpha_mask = 0u;
+    if constexpr (CaseInsensitive) {
+        if (b0 >= static_cast<uint8_t>('a') && b0 <= static_cast<uint8_t>('z')) alpha_mask |= 1u;
+        if (m >= 2u && b1 >= static_cast<uint8_t>('a') && b1 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 2u;
+        }
+        if (m >= 3u && b2 >= static_cast<uint8_t>('a') && b2 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 4u;
+        }
+        if (m >= 4u && b3 >= static_cast<uint8_t>('a') && b3 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 8u;
+        }
+    }
+
+    const uint64_t tile_bytes = (total_bytes > (64ULL << 20u)) ? 65536ULL : 32768ULL;
+    const uint64_t num_tiles = (scan_limit + tile_bytes - 1ULL) / tile_bytes;
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(chars);
+    const uint64_t align_off = static_cast<uint64_t>((16u - (base_addr & 15u)) & 15u);
+    const uint64_t vec_safe_end =
+        (total_bytes >= align_off + 16ULL)
+            ? (align_off + ((total_bytes - align_off) & ~15ULL))
+            : align_off;
+
+    uint64_t cached_row = ~0ULL;
+    uint32_t cached_beg = 0u;
+    uint32_t cached_len = 0u;
+    uint64_t last_marked_row = ~0ULL;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * tile_bytes;
+        const uint64_t tile_b1 =
+            (tile_bytes < scan_limit - tile_b0) ? (tile_b0 + tile_bytes) : scan_limit;
+
+        __syncthreads();
+        if (tid == 0u) {
+            const uint64_t lo =
+                FlatMaskBucketizeInRange(offsets, 0ULL, n - 1ULL, static_cast<uint32_t>(tile_b0));
+            s_ctx.row_lo = (lo == ~0ULL) ? 0ULL : lo;
+        } else if (tid == 1u) {
+            s_ctx.row_hi = FlatMaskBucketizeInRange(offsets, 0ULL, n - 1ULL,
+                                                    static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+        if (s_ctx.row_hi == ~0ULL || s_ctx.row_lo > s_ctx.row_hi) continue;
+
+        const uint64_t vec_start = tile_b0 + align_off;
+        const uint64_t head_end = (tile_b1 < vec_start) ? tile_b1 : vec_start;
+        for (uint64_t pos = tile_b0 + tid; pos < head_end; pos += kBlockThreads) {
+            const uint8_t ch0 = CaseInsensitive ? AsciiToLower(chars[pos]) : chars[pos];
+            if (ch0 == b0) {
+                FlatMaskSwarVerifyAndMarkHit<CaseInsensitive>(&s_ctx, s_pat, pos, m, bL, cached_row,
+                                                              cached_beg, cached_len,
+                                                              last_marked_row);
+            }
+        }
+
+        const uint64_t vec_need_end =
+            (tile_b1 > align_off)
+                ? (align_off + (((tile_b1 - align_off) + 15ULL) & ~15ULL))
+                : align_off;
+        const uint64_t vec_stop = (vec_need_end < vec_safe_end) ? vec_need_end : vec_safe_end;
+        uint64_t tail_start = head_end;
+
+        if (vec_stop > vec_start) {
+            const uint32_t n_vecs = static_cast<uint32_t>((vec_stop - vec_start) >> 4u);
+            const uint4 *__restrict__ src_v = reinterpret_cast<const uint4 *>(chars + vec_start);
+            const uint32_t n_iters = (n_vecs + kBlockThreads - 1u) / kBlockThreads;
+            uint32_t it = 0u;
+#pragma unroll 1
+            for (; it + 1u < n_iters; it += 2u) {
+                const uint32_t vi0 = it * kBlockThreads + tid;
+                const uint32_t vi1 = vi0 + kBlockThreads;
+                const bool in0 = (vi0 < n_vecs);
+                const bool in1 = (vi1 < n_vecs);
+                const uint4 v0 = in0 ? StreamLoadU4(&src_v[vi0]) : uint4{0u, 0u, 0u, 0u};
+                const uint4 v1 = in1 ? StreamLoadU4(&src_v[vi1]) : uint4{0u, 0u, 0u, 0u};
+                uint32_t next_x0 = 0u;
+                uint32_t next_x1 = 0u;
+                bool has_next0 = false;
+                bool has_next1 = false;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+                const uint32_t lane_id = tid & static_cast<uint32_t>(warpSize - 1);
+                next_x0 = __shfl_down(v0.x, 1);
+                next_x1 = __shfl_down(v1.x, 1);
+                has_next0 = (lane_id + 1u < static_cast<uint32_t>(warpSize)) && (vi0 + 1u < n_vecs);
+                has_next1 = (lane_id + 1u < static_cast<uint32_t>(warpSize)) && (vi1 + 1u < n_vecs);
+#else
+                next_x0 = __shfl_down_sync(0xFFFFFFFFu, v0.x, 1);
+                next_x1 = __shfl_down_sync(0xFFFFFFFFu, v1.x, 1);
+                has_next0 = ((tid & 31u) != 31u) && (vi0 + 1u < n_vecs);
+                has_next1 = ((tid & 31u) != 31u) && (vi1 + 1u < n_vecs);
+#endif
+                if (in0) {
+                    FlatMaskSwarScanVec16<CaseInsensitive>(
+                        v0, next_x0, has_next0, vec_start + (static_cast<uint64_t>(vi0) << 4u),
+                        tile_b0, tile_b1, &s_ctx, s_pat, m, bL, splat0, splat1, splat2, splat3,
+                        alpha_mask, cached_row, cached_beg, cached_len, last_marked_row);
+                }
+                if (in1) {
+                    FlatMaskSwarScanVec16<CaseInsensitive>(
+                        v1, next_x1, has_next1, vec_start + (static_cast<uint64_t>(vi1) << 4u),
+                        tile_b0, tile_b1, &s_ctx, s_pat, m, bL, splat0, splat1, splat2, splat3,
+                        alpha_mask, cached_row, cached_beg, cached_len, last_marked_row);
+                }
+            }
+            if (it < n_iters) {
+                const uint32_t vi0 = it * kBlockThreads + tid;
+                const bool in0 = (vi0 < n_vecs);
+                const uint4 v0 = in0 ? StreamLoadU4(&src_v[vi0]) : uint4{0u, 0u, 0u, 0u};
+                uint32_t next_x0 = 0u;
+                bool has_next0 = false;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+                const uint32_t lane_id = tid & static_cast<uint32_t>(warpSize - 1);
+                next_x0 = __shfl_down(v0.x, 1);
+                has_next0 = (lane_id + 1u < static_cast<uint32_t>(warpSize)) && (vi0 + 1u < n_vecs);
+#else
+                next_x0 = __shfl_down_sync(0xFFFFFFFFu, v0.x, 1);
+                has_next0 = ((tid & 31u) != 31u) && (vi0 + 1u < n_vecs);
+#endif
+                if (in0) {
+                    FlatMaskSwarScanVec16<CaseInsensitive>(
+                        v0, next_x0, has_next0, vec_start + (static_cast<uint64_t>(vi0) << 4u),
+                        tile_b0, tile_b1, &s_ctx, s_pat, m, bL, splat0, splat1, splat2, splat3,
+                        alpha_mask, cached_row, cached_beg, cached_len, last_marked_row);
+                }
+            }
+            tail_start = (vec_stop > head_end) ? vec_stop : head_end;
+        }
+
+        for (uint64_t pos = tail_start + tid; pos < tile_b1; pos += kBlockThreads) {
+            const uint8_t ch0 = CaseInsensitive ? AsciiToLower(chars[pos]) : chars[pos];
+            if (ch0 == b0) {
+                FlatMaskSwarVerifyAndMarkHit<CaseInsensitive>(&s_ctx, s_pat, pos, m, bL, cached_row,
+                                                              cached_beg, cached_len,
+                                                              last_marked_row);
+            }
+        }
+    }
+}
+
+template <int kOutMode>
+__global__ __launch_bounds__(kBlockThreads) void FinalizeFlatSwarMaskKernel(
+    const uint64_t *__restrict__ d_hit_mask, const uint64_t *__restrict__ valid_bits,
+    const uint64_t *__restrict__ d_in_mask, uint64_t n, uint8_t negated,
+    uint64_t *__restrict__ d_out_mask) {
+    const uint64_t nw = (n + 63ULL) >> 6u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; w < nw;
+         w += stride) {
+        const uint64_t hit = (d_hit_mask != nullptr) ? d_hit_mask[w] : 0ULL;
+        const uint64_t vw = (valid_bits != nullptr) ? valid_bits[w] : ~0ULL;
+        const uint64_t iw = (d_in_mask != nullptr) ? d_in_mask[w] : ~0ULL;
+        const uint64_t res = ((negated != 0u) ? (~hit) : hit) & vw & iw;
+        WriteMaskedWord<kOutMode>(d_out_mask, w, res, n);
+    }
+}
+
+template <bool kHasInMask>
+inline void LaunchFlatEmptyMaskBitmask(uint32_t grid, hipStream_t stream, int out_mode,
+                                       const uint32_t *offsets, const uint32_t *lengths,
+                                       const uint64_t *vbits, uint64_t n, uint8_t empty_mode,
+                                       const uint64_t *d_in_mask, uint64_t *d_out_mask) {
+    if (out_mode == kMaskOutIntersect) {
+        FlatEmptyPredBitmaskKernel<kHasInMask, kMaskOutIntersect>
+            <<<grid, kBlockThreads, 0, stream>>>(offsets, lengths, vbits, n, empty_mode, d_in_mask,
+                                                 d_out_mask);
+    } else if (out_mode == kMaskOutUnion) {
+        FlatEmptyPredBitmaskKernel<kHasInMask, kMaskOutUnion>
+            <<<grid, kBlockThreads, 0, stream>>>(offsets, lengths, vbits, n, empty_mode, d_in_mask,
+                                                 d_out_mask);
+    } else {
+        FlatEmptyPredBitmaskKernel<kHasInMask, kMaskOutOverwrite>
+            <<<grid, kBlockThreads, 0, stream>>>(offsets, lengths, vbits, n, empty_mode, d_in_mask,
+                                                 d_out_mask);
+    }
+}
+
+inline void LaunchFinalizeFlatSwarMask(uint32_t grid, hipStream_t stream, int out_mode,
+                                       const uint64_t *d_hit_mask, const uint64_t *vbits,
+                                       const uint64_t *d_in_mask, uint64_t n, uint8_t negated,
+                                       uint64_t *d_out_mask) {
+    if (out_mode == kMaskOutIntersect) {
+        FinalizeFlatSwarMaskKernel<kMaskOutIntersect><<<grid, kBlockThreads, 0, stream>>>(
+            d_hit_mask, vbits, d_in_mask, n, negated, d_out_mask);
+    } else if (out_mode == kMaskOutUnion) {
+        FinalizeFlatSwarMaskKernel<kMaskOutUnion><<<grid, kBlockThreads, 0, stream>>>(
+            d_hit_mask, vbits, d_in_mask, n, negated, d_out_mask);
+    } else {
+        FinalizeFlatSwarMaskKernel<kMaskOutOverwrite><<<grid, kBlockThreads, 0, stream>>>(
+            d_hit_mask, vbits, d_in_mask, n, negated, d_out_mask);
+    }
+}
+
+inline bool TryClassifyEmptyFlatPred(int32_t op_kind, const CompiledPatternDev &cp,
+                                     uint8_t &empty_mode_out) {
+    if (cp.has_wildcard != 0u) return false;
+    const bool neg = (cp.negated != 0u);
+    if (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE) {
+        if (cp.total_len != 0u) return false;
+        if (op_kind == TENZZA_STR_OP_EQ || op_kind == TENZZA_STR_OP_LE) empty_mode_out = 2u;
+        else if (op_kind == TENZZA_STR_OP_NEQ || op_kind == TENZZA_STR_OP_GT) empty_mode_out = 3u;
+        else if (op_kind == TENZZA_STR_OP_LT) empty_mode_out = 0u;
+        else empty_mode_out = 1u;
+        return true;
+    }
+    if (op_kind == TENZZA_STR_OP_PREFIX || op_kind == TENZZA_STR_OP_SUFFIX ||
+        op_kind == TENZZA_STR_OP_CONTAINS) {
+        if (cp.seg_lengths[0] != 0u) return false;
+        empty_mode_out = neg ? 0u : 1u;
+        return true;
+    }
+    if (op_kind == TENZZA_STR_OP_LIKE_MULTI_PERCENT) {
+        uint64_t sum_len = 0ULL;
+        for (uint32_t s = 0u; s < cp.num_segments; ++s) sum_len += cp.seg_lengths[s];
+        if (sum_len != 0ULL) return false;
+        if (cp.num_segments <= 1u && cp.anchored_start != 0u && cp.anchored_end != 0u) {
+            empty_mode_out = neg ? 3u : 2u;
+        } else {
+            empty_mode_out = neg ? 0u : 1u;
+        }
+        return true;
+    }
+    return false;
 }
 
 template <bool kHasInMask, bool kDisjunctive>
@@ -1159,6 +1648,141 @@ inline int32_t EvalPredBitmaskFlat(const TenzzaColumnView *str_col,
         return TENZZA_STRING_ERR_INVALID_ARG;
     }
 
+    const auto *chars = static_cast<const uint8_t *>(str_col->d_data);
+    const uint64_t *vbits = (str_col->has_nulls != 0u) ? str_col->d_valid_bits : nullptr;
+    const uint64_t nw = (n + 63ULL) >> 6u;
+    const bool has_in = (d_in_mask != nullptr);
+
+    // O(1) length-only direct-to-bitmask fast path for empty-string predicates (never reads chars).
+    uint8_t empty_mode = 0u;
+    if (num_ops == 1u && TryClassifyEmptyFlatPred(op_kinds[0], hps[0].dev, empty_mode)) {
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+        if (!sc) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        guard.dirty = true;
+        const uint32_t grid = GridBlocksFor(n);
+        if (has_in) {
+            LaunchFlatEmptyMaskBitmask<true>(grid, stream, out_mode, str_col->d_offs,
+                                             str_col->d_lens, vbits, n, empty_mode, d_in_mask,
+                                             d_out_mask);
+        } else {
+            LaunchFlatEmptyMaskBitmask<false>(grid, stream, out_mode, str_col->d_offs,
+                                              str_col->d_lens, vbits, n, empty_mode, nullptr,
+                                              d_out_mask);
+        }
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+        return TENZZA_STRING_OK;
+    }
+
+    // Streaming uint4 (__ldcs) + 4-byte SWAR flat byte-stream fast path for single-literal
+    // CONTAINS / LIKE '%lit%' (with CTA-tiled row offset window and direct bitmask output).
+    const bool single_swar_eligible =
+        (num_ops == 1u) && (hps[0].dev.has_wildcard == 0u) && (hps[0].dev.num_segments == 1u) &&
+        (hps[0].dev.seg_lengths[0] >= 1u) && (hps[0].dev.seg_lengths[0] <= kSwarMaxNeedle) &&
+        ((op_kinds[0] == TENZZA_STR_OP_CONTAINS) ||
+         (op_kinds[0] == TENZZA_STR_OP_LIKE_MULTI_PERCENT && hps[0].dev.anchored_start == 0u &&
+          hps[0].dev.anchored_end == 0u)) &&
+        (str_col->byte_count > 0ULL || str_col->d_lens == nullptr);
+
+    if (single_swar_eligible) {
+        const bool need_tmp_mask = (hps[0].dev.negated != 0u) || (out_mode == kMaskOutIntersect) ||
+                                   (d_in_mask != nullptr && d_in_mask == d_out_mask);
+        size_t need = kScratchAlign * 2u;
+        if (!AddPatternScratch(need, hps[0]) ||
+            (need_tmp_mask && !AddAligned(need, static_cast<size_t>(nw), sizeof(uint64_t)))) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need,
+                                                                   device_id);
+        if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+        uint64_t total_bytes = str_col->byte_count;
+        if (total_bytes == 0ULL && str_col->d_lens == nullptr) {
+            auto *h_last = reinterpret_cast<uint32_t *>(sc.h_meta());
+            if (HipFail(hipMemcpyAsync(h_last, str_col->d_offs + n, sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            total_bytes = static_cast<uint64_t>(*h_last);
+            if (total_bytes > 0ULL && !chars) return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        uint64_t *d_tmp_mask =
+            need_tmp_mask ? ba.Alloc<uint64_t>(static_cast<size_t>(nw)) : nullptr;
+        if (need_tmp_mask && !d_tmp_mask) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+
+        guard.dirty = true;
+        const uint32_t needle_len = hps[0].dev.seg_lengths[0];
+        if (total_bytes < static_cast<uint64_t>(needle_len)) {
+            LaunchFinalizeFlatSwarMask(GridBlocksFor(nw), stream, out_mode, nullptr, vbits,
+                                       d_in_mask, n, hps[0].dev.negated, d_out_mask);
+            if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            guard.dirty = false;
+            return TENZZA_STRING_OK;
+        }
+
+        const int32_t prc = UploadPattern(hps[0], ba, stream);
+        if (prc != TENZZA_STRING_OK) return prc;
+
+        uint64_t *d_scan_target = need_tmp_mask ? d_tmp_mask : d_out_mask;
+        if (need_tmp_mask || out_mode == kMaskOutOverwrite) {
+            if (HipFail(hipMemsetAsync(d_scan_target, 0, static_cast<size_t>(nw) * sizeof(uint64_t),
+                                       stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+        }
+        const uint64_t scan_positions = total_bytes - static_cast<uint64_t>(needle_len) + 1ULL;
+        const uint64_t tile_b = (total_bytes > (64ULL << 20u)) ? 65536ULL : 32768ULL;
+        const uint64_t num_tiles = (scan_positions + tile_b - 1ULL) / tile_b;
+        const uint32_t swar_grid = static_cast<uint32_t>(
+            num_tiles > 2048ULL ? 2048ULL : (num_tiles == 0ULL ? 1ULL : num_tiles));
+        const uint8_t *d_needle = hps[0].dev.d_pat + hps[0].dev.seg_offsets[0];
+        const uint64_t *scan_in_mask =
+            (out_mode == kMaskOutIntersect && d_in_mask == nullptr) ? d_out_mask : d_in_mask;
+
+        if (hps[0].dev.case_insensitive != 0u) {
+            FlatSwarContainsBitmaskKernel<true><<<swar_grid, kBlockThreads, 0, stream>>>(
+                chars, str_col->d_offs, str_col->d_lens, vbits, scan_in_mask, total_bytes, n,
+                d_needle, needle_len, d_scan_target);
+        } else {
+            FlatSwarContainsBitmaskKernel<false><<<swar_grid, kBlockThreads, 0, stream>>>(
+                chars, str_col->d_offs, str_col->d_lens, vbits, scan_in_mask, total_bytes, n,
+                d_needle, needle_len, d_scan_target);
+        }
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+        if (need_tmp_mask) {
+            LaunchFinalizeFlatSwarMask(GridBlocksFor(nw), stream, out_mode, d_tmp_mask, vbits,
+                                       d_in_mask, n, hps[0].dev.negated, d_out_mask);
+            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        } else if (out_mode == kMaskOutUnion && (n & 63ULL) != 0ULL) {
+            // Ensure trailing unused bits in final word remain zeroed on union output.
+            LaunchFinalizeFlatSwarMask(GridBlocksFor(nw), stream, kMaskOutOverwrite, d_out_mask,
+                                       nullptr, nullptr, n, 0u, d_out_mask);
+            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        guard.dirty = false;
+        return TENZZA_STRING_OK;
+    }
+
     size_t need = kScratchAlign * 2u;
     if (!AddAligned(need, 1u, sizeof(MaskPredOpsDev))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     for (uint32_t k = 0u; k < num_ops; ++k) {
@@ -1194,10 +1818,7 @@ inline int32_t EvalPredBitmaskFlat(const TenzzaColumnView *str_col,
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    const auto *chars = static_cast<const uint8_t *>(str_col->d_data);
-    const uint64_t *vbits = (str_col->has_nulls != 0u) ? str_col->d_valid_bits : nullptr;
     const uint32_t grid = GridBlocksFor(n);
-    const bool has_in = (d_in_mask != nullptr);
     if (has_in && disjunctive) {
         LaunchFlatMaskBitmask<true, true>(grid, stream, out_mode, chars, str_col->d_offs,
                                           str_col->d_lens, vbits, str_col->byte_count, n, d_ops,

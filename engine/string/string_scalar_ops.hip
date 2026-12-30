@@ -292,24 +292,55 @@ __device__ __forceinline__ bool IsUnicodeZsCpDev(uint32_t cp) {
 // 1. Dynamic LIKE / NOT LIKE / ILIKE / NOT ILIKE (+ optional ESCAPE column)
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ bool HasNonAsciiLikeSwar(const uint8_t *p, uint32_t len) {
+    uint32_t i = 0u;
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t w = 0ULL;
+        __builtin_memcpy(&w, p + i, 8u);
+        if ((w & 0x8080808080808080ULL) != 0ULL) return true;
+    }
+    for (; i < len; ++i) {
+        if (p[i] >= 0x80u) return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ uint32_t FindNextLikeLitSwar(const uint8_t *s, uint32_t pos,
+                                                        uint32_t slen, uint8_t lit, bool ci) {
+    const bool fold = ci && (lit >= static_cast<uint8_t>('a') && lit <= static_cast<uint8_t>('z'));
+    const uint64_t splat = static_cast<uint64_t>(lit) * 0x0101010101010101ULL;
+    while (pos + 8u <= slen) {
+        uint64_t w = 0ULL;
+        __builtin_memcpy(&w, s + pos, 8u);
+        const uint64_t x = (fold ? (w | 0x2020202020202020ULL) : w) ^ splat;
+        const uint64_t m =
+            ~(((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | x | 0x7F7F7F7F7F7F7F7FULL);
+        if (m != 0ULL) {
+            return pos + (static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1) >> 3u);
+        }
+        pos += 8u;
+    }
+    while (pos < slen) {
+        const uint8_t sc = ci ? AsciiToLowerByteDev(s[pos]) : s[pos];
+        if (sc == lit) return pos;
+        ++pos;
+    }
+    return slen;
+}
+
 // Returns: 0 = no match, 1 = match, -1 = syntax error (trailing escape), -2 = non-ASCII ILIKE
 __device__ __forceinline__ int MatchSqlLikeDev(const uint8_t *s, uint32_t slen, const uint8_t *p,
                                                uint32_t plen, bool has_escape, uint8_t esc,
                                                bool case_insensitive) {
     if (case_insensitive) {
-        if (has_escape && esc >= 0x80u) return -2;
-        for (uint32_t i = 0u; i < slen; ++i) {
-            if (s[i] >= 0x80u) return -2;
-        }
-        for (uint32_t i = 0u; i < plen; ++i) {
-            if (p[i] >= 0x80u) return -2;
+        if ((has_escape && esc >= 0x80u) || HasNonAsciiLikeSwar(s, slen) ||
+            HasNonAsciiLikeSwar(p, plen)) {
+            return -2;
         }
     }
-
-    uint32_t si = 0u;
-    uint32_t pi = 0u;
-    uint32_t star_p = 0xFFFFFFFFu;
-    uint32_t star_s = 0u;
+    uint32_t si = 0u, pi = 0u, star_p = 0xFFFFFFFFu, star_s = 0u;
+    uint8_t star_lit = 0u;
+    bool star_has_lit = false;
 
     while (si < slen) {
         if (pi < plen) {
@@ -319,35 +350,36 @@ __device__ __forceinline__ int MatchSqlLikeDev(const uint8_t *s, uint32_t slen, 
                 if (pi == plen) return -1;
                 const uint8_t lit = case_insensitive ? AsciiToLowerByteDev(p[pi]) : p[pi];
                 const uint8_t sc = case_insensitive ? AsciiToLowerByteDev(s[si]) : s[si];
-                if (sc == lit) {
-                    ++pi;
-                    ++si;
-                    continue;
-                }
+                if (sc == lit) { ++pi; ++si; continue; }
             } else if (pc == static_cast<uint8_t>('%')) {
                 while (pi < plen && p[pi] == static_cast<uint8_t>('%')) ++pi;
                 if (pi == plen) return 1;
                 star_p = pi;
                 star_s = si;
+                const uint8_t np = case_insensitive ? AsciiToLowerByteDev(p[pi]) : p[pi];
+                star_has_lit = (np != static_cast<uint8_t>('_') && (!has_escape || np != esc));
+                star_lit = np;
+                if (star_has_lit) {
+                    star_s = FindNextLikeLitSwar(s, si, slen, star_lit, case_insensitive);
+                    si = star_s;
+                }
                 continue;
             } else if (pc == static_cast<uint8_t>('_')) {
-                ++pi;
-                ++si;
+                ++pi; ++si;
                 if (!case_insensitive) {
                     while (si < slen && (s[si] & 0xC0u) == 0x80u) ++si;
                 }
                 continue;
             } else {
                 const uint8_t sc = case_insensitive ? AsciiToLowerByteDev(s[si]) : s[si];
-                if (sc == pc) {
-                    ++pi;
-                    ++si;
-                    continue;
-                }
+                if (sc == pc) { ++pi; ++si; continue; }
             }
         }
         if (star_p != 0xFFFFFFFFu) {
             ++star_s;
+            if (star_has_lit) {
+                star_s = FindNextLikeLitSwar(s, star_s, slen, star_lit, case_insensitive);
+            }
             si = star_s;
             pi = star_p;
             continue;

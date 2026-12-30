@@ -244,7 +244,7 @@ DeviceColumn EvalReverseWithPerRowFallbackOnGpu(ExecRuntimeState &state, const D
         };
         DeviceBuffer uids(n * sizeof(uint32_t), state.device_id); uint64_t ucnt = 0ULL;
         if (probe(eff, uids, ucnt)) {
-            if (ucnt > 65536ULL && (eff.IsStoreRef() || eff.IsTransientDict())) {
+            if (ucnt > 65536ULL && eff.IsStoreRef()) {
                 eff = MaterializeStoreRefToFlatOnGpu(eff, state.device_id);
                 if (ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_REVERSE), {&eff}, nullptr, 0u,
                                    fn.return_type, TENZZA_DTYPE_VARCHAR, "str.reverse", res, false)) { res.logical_type = fn.return_type; return res; }
@@ -530,7 +530,11 @@ bool EvalSimilarToOnGpu(ExecRuntimeState &state, const DeviceTable &input, const
     if (in_cls) return false;
     DeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
     if (hay.row_count == 0ULL) { out_col = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, 0ULL, 0ULL, true, state.device_id); return true; }
+#ifdef __APPLE__
     if (hay.IsIndexedStoreRef() || hay.IsTransientDict()) EnsureFlatOnGpu(hay, state.device_id);
+#else
+    if (hay.IsIndexedStoreRef()) EnsureFlatOnGpu(hay, state.device_id);
+#endif
     TenzzaRegexNfaSpec spec; std::memset(&spec, 0, sizeof(spec));
     spec.op_mode = TENZZA_REGEX_NFA_FULL_MATCH; spec.h_pattern = re2.empty() ? nullptr : re2.data(); spec.pattern_len = static_cast<uint32_t>(re2.size());
     const TenzzaColumnView sv = hay.MakeView(); ScopedRawViewGuard rg(state.device_id);
@@ -552,7 +556,11 @@ bool EvalUnicodeCase2PassMaskedOnGpu(ExecRuntimeState &state, const DeviceTable 
     if (!fn || src_col.dtype != TENZZA_DTYPE_VARCHAR) return false;
     if (src_col.row_count == 0ULL) { out_col = AllocateDeviceColumn(out_ltype, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, state.device_id); return true; }
     const DeviceColumn *eff = &src_col; DeviceColumn flat_h;
+#ifdef __APPLE__
     if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict()) { flat_h = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id); eff = &flat_h; }
+#else
+    if (src_col.IsIndexedStoreRef()) { flat_h = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id); eff = &flat_h; }
+#endif
     for (int pass = 0; pass < 2; ++pass) {
         TenzzaColumnView sv = eff->MakeView();
         if (input.has_filter_bitmask && !input.filter_bitmask.Empty() && input.row_count == eff->row_count)
@@ -563,7 +571,7 @@ bool EvalUnicodeCase2PassMaskedOnGpu(ExecRuntimeState &state, const DeviceTable 
             out_col = fused_stage_op::AdoptRawViewToOwnedColumnOnGpu(rg, out_ltype, TENZZA_DTYPE_VARCHAR, state.device_id);
             state.RecordVariant("str.unicode_case_2pass", "string_unicode_case"); state.RecordKernelLaunch(2ULL); return true;
         }
-        if (pass == 0 && rc == TENZZA_STRING_ERR_UNSUPPORTED_OP && eff->IsStoreRef()) { flat_h = MaterializeStoreRefToFlatOnGpu(*eff, state.device_id); eff = &flat_h; continue; }
+        if (pass == 0 && rc == TENZZA_STRING_ERR_UNSUPPORTED_OP && (eff->IsStoreRef() || eff->IsTransientDict())) { flat_h = MaterializeStoreRefToFlatOnGpu(*eff, state.device_id); eff = &flat_h; continue; }
         if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return false;
         if (rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL)
             throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: unicode_case_2pass output exceeds 32-bit offset limit");

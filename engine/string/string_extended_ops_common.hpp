@@ -349,16 +349,33 @@ __device__ __forceinline__ void PackBlockValidBits(uint8_t *s_valid, uint8_t vf,
                                                    uint64_t total_rows, uint64_t *dst_valid) {
     if (!dst_valid) return;
     const uint32_t tid = threadIdx.x;
-    s_valid[tid] = vf;
+    const int pred = ((block_row + static_cast<uint64_t>(tid)) < total_rows && vf != 0u) ? 1 : 0;
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) {
+                dst_valid[word_idx] = word;
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+    const uint32_t lane = tid & 31u;
+    if (lane < 4u) {
+        s_valid[((tid >> 5u) << 2u) + lane] = static_cast<uint8_t>((m >> (lane << 3u)) & 0xFFu);
+    }
     __syncthreads();
     if (tid < 4u) {
         const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
         if ((word_idx << 6u) < total_rows) {
             uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_valid[base + b] != 0u) word |= (1ULL << b);
-            }
+            __builtin_memcpy(&word, s_valid + (tid << 3u), 8u);
             dst_valid[word_idx] = word;
         }
     }
@@ -391,11 +408,18 @@ __device__ __forceinline__ void CopyBytesSimple(uint8_t *dp, const uint8_t *sp, 
 
 __device__ __forceinline__ bool BytesEqDev(const uint8_t *a, const uint8_t *b, uint32_t len) {
     uint32_t i = 0u;
-    for (; i + 4u <= len; i += 4u) {
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t wa = 0ULL, wb = 0ULL;
+        __builtin_memcpy(&wa, a + i, 8u);
+        __builtin_memcpy(&wb, b + i, 8u);
+        if (wa != wb) return false;
+    }
+    if (i + 4u <= len) {
         uint32_t wa = 0u, wb = 0u;
         __builtin_memcpy(&wa, a + i, 4u);
         __builtin_memcpy(&wb, b + i, 4u);
         if (wa != wb) return false;
+        i += 4u;
     }
     for (; i < len; ++i) {
         if (a[i] != b[i]) return false;

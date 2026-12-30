@@ -14,6 +14,7 @@
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
+#include "planner/bitmask_filter_tree.hpp"
 #include "tenzza_string_api.h"
 
 #include "duckdb/common/types/value.hpp"
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -224,12 +226,77 @@ inline bool EvalChunkedVarcharFilterToBitmask(ExecRuntimeState &state, const Dev
         if (input.has_filter_bitmask) out_bits = IntersectBitmasksOnGpu(input.filter_bitmask, out_bits, input.row_count, state.device_id);
         return true;
     }
+    const TenzzaStringEvalPredBitmaskFn mask_fn = GetStringEvalPredBitmaskFn();
+    bool use_direct_flat_mask = (mask_fn != nullptr) && !preds.empty() &&
+                                preds.size() <= TENZZA_STRING_MASK_PRED_MAX_OPS &&
+                                (state.forced_variant.empty() || state.forced_variant == "str.s2_flat");
+    size_t direct_slot = 0u;
+    std::vector<LoweredStringOp> direct_ops;
+    TenzzaLikePatternDesc direct_pats[TENZZA_STRING_MASK_PRED_MAX_OPS];
+    TenzzaStringOpDesc direct_descs[TENZZA_STRING_MASK_PRED_MAX_OPS];
+    if (use_direct_flat_mask) {
+        std::unordered_map<uint64_t, size_t> b2s;
+        std::vector<LogicalType> ts;
+        std::vector<uint8_t> el;
+        ts.reserve(input.columns.size());
+        el.reserve(input.columns.size());
+        for (size_t c = 0u; c < input.columns.size(); ++c) {
+            if (c < input.bindings.size()) b2s[ast_analysis::PackBindingKey(input.bindings[c])] = c;
+            ts.push_back(input.columns[c].logical_type);
+            el.push_back((!input.columns[c].host_source && !input.columns[c].IsIndexedStoreRef() &&
+                          input.columns[c].dtype == TENZZA_DTYPE_VARCHAR) ? 1u : 0u);
+        }
+        direct_ops.reserve(preds.size());
+        for (size_t i = 0u; i < preds.size(); ++i) {
+            size_t slot_i = 0u;
+            LoweredStringOp op_i;
+            if (!preds[i] ||
+                !bitmask_filter::ExtractDirectStringPredOpAst(*preds[i], ts, b2s, el, slot_i, op_i) ||
+                op_i.has_wildcard ||
+                (op_i.has_like_desc && op_i.like_desc.case_insensitive != 0u &&
+                 bitmask_filter::PatternHasNonAsciiBytesAst(op_i.pattern_storage))) {
+                use_direct_flat_mask = false;
+                break;
+            }
+            if (i == 0u) direct_slot = slot_i;
+            else if (slot_i != direct_slot) { use_direct_flat_mask = false; break; }
+            direct_ops.push_back(std::move(op_i));
+        }
+        if (use_direct_flat_mask) {
+            CheckNonBinaryCollationInTypeOrThrow(input.columns[direct_slot].logical_type);
+            for (size_t k = 0u; k < direct_ops.size(); ++k) {
+                direct_pats[k] = direct_ops[k].BuildLikeDesc();
+                direct_pats[k].collation_is_non_binary = 0u;
+                direct_descs[k].op_kind = static_cast<int32_t>(direct_ops[k].op_kind);
+                direct_descs[k]._pad = 0u;
+                direct_descs[k].pattern = &direct_pats[k];
+            }
+        }
+    }
     DeviceBuffer combined_bits(BitmaskWordCount(input.row_count) * sizeof(uint64_t), state.device_id);
     stage_op.ExecuteChunked(
         input.row_count, init_chunk, plan::MemoryBoundedPolicy::kMinChunkRows, 64ULL,
         "chunked_varchar_filter_bitmask", [&](uint64_t pos, uint64_t cur_n) {
             DeviceBuffer d_arange = MakeArangeI32OnGpu(static_cast<int64_t>(pos), cur_n, state.device_id);
             DeviceTable chunk = fused_stage_op::GatherCompactTableSubset(input, used, d_arange.As<int32_t>(), cur_n, true, state.device_id);
+            if (use_direct_flat_mask && direct_slot < chunk.columns.size() &&
+                chunk.columns[direct_slot].IsFlat()) {
+                const TenzzaColumnView sv = chunk.columns[direct_slot].MakeView();
+                const uint64_t *in_m = (input.has_filter_bitmask && !input.filter_bitmask.Empty())
+                                           ? (input.filter_bitmask.As<uint64_t>() + (pos >> 6u))
+                                           : nullptr;
+                const int32_t rc = mask_fn(&sv, direct_descs, static_cast<uint32_t>(direct_ops.size()),
+                                           in_m, combined_bits.As<uint64_t>() + (pos >> 6u), 0u,
+                                           state.device_id);
+                if (rc == TENZZA_STRING_ERR_NON_BINARY_COLLATION)
+                    throw NotImplementedException("NON_BINARY_COLLATION: string_eval_pred_bitmask_flat");
+                if (rc == TENZZA_STRING_OK) {
+                    chunk = DeviceTable();
+                    state.RecordVariant("str.s2_flat", "streaming_text_min");
+                    state.RecordKernelLaunch(1ULL);
+                    return;
+                }
+            }
             DeviceColumn pred_c;
             if (!(preds.size() == 1u && preds[0] && EvalUtf8WildcardLikeOnGpu(state, chunk, *preds[0], ExprLoweringSite::WHERE_FILTER, pred_c)))
                 pred_c = EvaluateConjunctionOnGpu(state, chunk, preds, ExprLoweringSite::WHERE_FILTER);

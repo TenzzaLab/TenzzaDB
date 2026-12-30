@@ -136,21 +136,56 @@ __device__ __forceinline__ bool DecodeRawOrFsstToBufDev(const ExtStrRowRawOrFsst
     return true;
 }
 
+__device__ __forceinline__ uint64_t DynReadU64(const uint8_t *p) {
+    uint64_t w = 0ULL;
+    __builtin_memcpy(&w, p, 8u);
+    return w;
+}
+
+__device__ __forceinline__ uint64_t DynSwarEqZeroMask(uint64_t x) {
+    return ~(((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | x | 0x7F7F7F7F7F7F7F7FULL);
+}
+
 __device__ __forceinline__ int64_t FindNeedleBytePosDev(const uint8_t *hptr, uint32_t hlen,
                                                         const uint8_t *nptr, uint32_t nlen) {
     if (nlen == 0u) return 0LL;
     if (nlen > hlen) return -1LL;
     const uint8_t n0 = nptr[0];
     const uint32_t limit = hlen - nlen;
+    const uint64_t splat0 = static_cast<uint64_t>(n0) * 0x0101010101010101ULL;
+    const uint32_t scan_end = limit + 1u;
     if (nlen == 1u) {
-        for (uint32_t pos = 0u; pos <= limit; ++pos) {
+        uint32_t pos = 0u;
+        while (pos + 8u <= scan_end) {
+            const uint64_t m = DynSwarEqZeroMask(DynReadU64(hptr + pos) ^ splat0);
+            if (m != 0ULL) {
+                return static_cast<int64_t>(
+                    pos + (static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1) >> 3u));
+            }
+            pos += 8u;
+        }
+        for (; pos <= limit; ++pos) {
             if (hptr[pos] == n0) return static_cast<int64_t>(pos);
         }
         return -1LL;
     }
     const uint8_t nlast = nptr[nlen - 1u];
     const uint32_t mid_len = nlen - 2u;
-    for (uint32_t pos = 0u; pos <= limit; ++pos) {
+    uint32_t pos = 0u;
+    while (pos + 8u <= scan_end) {
+        uint64_t m = DynSwarEqZeroMask(DynReadU64(hptr + pos) ^ splat0);
+        while (m != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+            m &= (m - 1ULL);
+            const uint32_t cand = pos + (bit >> 3u);
+            if (hptr[cand + nlen - 1u] == nlast &&
+                (mid_len == 0u || BytesEqDev(hptr + cand + 1u, nptr + 1u, mid_len))) {
+                return static_cast<int64_t>(cand);
+            }
+        }
+        pos += 8u;
+    }
+    for (; pos <= limit; ++pos) {
         if (hptr[pos] == n0 && hptr[pos + nlen - 1u] == nlast &&
             (mid_len == 0u || BytesEqDev(hptr + pos + 1u, nptr + 1u, mid_len))) {
             return static_cast<int64_t>(pos);
@@ -160,11 +195,92 @@ __device__ __forceinline__ int64_t FindNeedleBytePosDev(const uint8_t *hptr, uin
 }
 
 __device__ __forceinline__ int64_t CountUtf8CodepointsDev(const uint8_t *p, uint32_t len) {
-    int64_t cp = 0LL;
-    for (uint32_t i = 0u; i < len; ++i) {
+    uint32_t cp = 0u;
+    uint32_t i = 0u;
+    while (i + 8u <= len) {
+        const uint64_t w = DynReadU64(p + i);
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            cp += 8u;
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            cp += 8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+        }
+        i += 8u;
+    }
+    for (; i < len; ++i) {
         if ((p[i] & 0xC0u) != 0x80u) ++cp;
     }
-    return cp;
+    return static_cast<int64_t>(cp);
+}
+
+__device__ __forceinline__ uint32_t DynAdvanceUtf8ForwardSwar(const uint8_t *p, uint32_t len,
+                                                              uint32_t pos, uint32_t need) {
+    while (need > 0u && pos + 8u <= len) {
+        const uint64_t w = DynReadU64(p + pos);
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            if (need >= 8u) {
+                need -= 8u;
+                pos += 8u;
+            } else {
+                pos += need;
+                need = 0u;
+                break;
+            }
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            const uint32_t cps =
+                8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+            if (need >= cps) {
+                need -= cps;
+                pos += 8u;
+            } else {
+                break;
+            }
+        }
+    }
+    while (pos < len) {
+        if ((p[pos] & 0xC0u) != 0x80u) {
+            if (need == 0u) return pos;
+            --need;
+        }
+        ++pos;
+    }
+    return len;
+}
+
+__device__ __forceinline__ uint32_t DynAdvanceUtf8BackwardSwar(const uint8_t *p, uint32_t pos,
+                                                               uint32_t need, uint32_t &rem_out) {
+    while (need > 0u && pos >= 8u) {
+        const uint64_t w = DynReadU64(p + (pos - 8u));
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            if (need >= 8u) {
+                need -= 8u;
+                pos -= 8u;
+            } else {
+                pos -= need;
+                need = 0u;
+                break;
+            }
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            const uint32_t cps =
+                8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+            if (need > cps) {
+                need -= cps;
+                pos -= 8u;
+            } else {
+                break;
+            }
+        }
+    }
+    while (need > 0u && pos > 0u) {
+        --pos;
+        if ((p[pos] & 0xC0u) != 0x80u) {
+            --need;
+        }
+    }
+    rem_out = need;
+    return pos;
 }
 
 __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *p, uint32_t len,
@@ -182,42 +298,39 @@ __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *p, uint32
     if (eff_len == 0LL || len == 0u) return;
 
     if (offset < 0LL) {
-        uint32_t start_pos = 0u;
-        uint32_t end_pos = 0xFFFFFFFFu;
-        const int64_t off_m1 = offset - 1LL;
-        int64_t start_cp = 0LL;
-        int64_t end_cp = 0LL;
+        const int64_t neg_off = -offset;
+        int64_t start_from_right = 0LL;
+        int64_t end_from_right = 0LL;
         if (eff_len < 0LL) {
-            start_cp = -off_m1 - eff_len;
-            end_cp = -off_m1;
+            start_from_right = neg_off - eff_len;
+            end_from_right = neg_off;
         } else {
-            start_cp = -off_m1;
-            end_cp = -off_m1 - eff_len;
+            start_from_right = neg_off;
+            end_from_right = neg_off - eff_len;
         }
-        if (end_cp <= 0LL) end_pos = len;
-        int64_t cur_cp = 0LL;
-        for (uint32_t i = len; i > 0u; --i) {
-            if ((p[i - 1u] & 0xC0u) != 0x80u) {
-                ++cur_cp;
-                if (cur_cp == start_cp) {
-                    start_pos = i;
-                    break;
-                } else if (cur_cp == end_cp) {
-                    end_pos = i;
-                }
-            }
+        uint32_t end_pos = len;
+        if (end_from_right > 0LL) {
+            if (static_cast<uint64_t>(end_from_right) >= static_cast<uint64_t>(len)) return;
+            uint32_t rem_e = 0u;
+            end_pos = DynAdvanceUtf8BackwardSwar(p, len, static_cast<uint32_t>(end_from_right),
+                                                 rem_e);
+            if (rem_e > 0u || end_pos == 0u) return;
         }
-        while (start_pos < len && (p[start_pos] & 0xC0u) == 0x80u) ++start_pos;
-        if (end_pos == 0xFFFFFFFFu) return;
-        while (end_pos < len && (p[end_pos] & 0xC0u) == 0x80u) ++end_pos;
+        const int64_t span_cps =
+            (end_from_right > 0LL) ? (start_from_right - end_from_right) : start_from_right;
+        if (span_cps <= 0LL) return;
+        uint32_t start_pos = 0u;
+        if (static_cast<uint64_t>(span_cps) < static_cast<uint64_t>(end_pos)) {
+            uint32_t rem_s = 0u;
+            start_pos =
+                DynAdvanceUtf8BackwardSwar(p, end_pos, static_cast<uint32_t>(span_cps), rem_s);
+        }
         if (end_pos <= start_pos) return;
         rel_off = start_pos;
         out_len = end_pos - start_pos;
         return;
     }
 
-    uint32_t start_pos = 0xFFFFFFFFu;
-    uint32_t end_pos = len;
     const int64_t off_m1 = offset - 1LL;
     int64_t start_cp = 0LL;
     int64_t end_cp = 0LL;
@@ -230,19 +343,16 @@ __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *p, uint32
         end_cp = off_m1 + eff_len;
     }
     if (end_cp <= 0LL || end_cp <= start_cp) return;
-    int64_t cur_cp = 0LL;
-    for (uint32_t i = 0u; i < len; ++i) {
-        if ((p[i] & 0xC0u) != 0x80u) {
-            if (cur_cp == start_cp) {
-                start_pos = i;
-            } else if (cur_cp == end_cp) {
-                end_pos = i;
-                break;
-            }
-            ++cur_cp;
-        }
-    }
-    if (start_pos == 0xFFFFFFFFu || end_pos <= start_pos) return;
+    if (static_cast<uint64_t>(start_cp) >= static_cast<uint64_t>(len)) return;
+    const uint32_t start_pos =
+        (start_cp == 0LL) ? 0u : DynAdvanceUtf8ForwardSwar(p, len, 0u, static_cast<uint32_t>(start_cp));
+    if (start_pos >= len) return;
+    const uint64_t take = static_cast<uint64_t>(end_cp - start_cp);
+    const uint32_t end_pos =
+        (take >= static_cast<uint64_t>(len - start_pos))
+            ? len
+            : DynAdvanceUtf8ForwardSwar(p, len, start_pos, static_cast<uint32_t>(take));
+    if (end_pos <= start_pos) return;
     rel_off = start_pos;
     out_len = end_pos - start_pos;
 }
@@ -254,32 +364,47 @@ __device__ __forceinline__ void ComputeLeftRightSpanDev(const uint8_t *p, uint32
     rel_off = 0u;
     out_len = 0u;
     if (!is_right) {
-        if (u64_hi) {
+        if (u64_hi || pos > kSubstrMaxBound) {
             range_err = true;
             return;
         }
-        if (pos >= 0LL) {
-            ComputeSubstringSpanDev(p, len, 1LL, pos, true, rel_off, out_len, range_err);
+        if (len == 0u || pos == 0LL) return;
+        if (pos > 0LL) {
+            const uint64_t keep = static_cast<uint64_t>(pos);
+            out_len = (keep >= static_cast<uint64_t>(len))
+                          ? len
+                          : DynAdvanceUtf8ForwardSwar(p, len, 0u, static_cast<uint32_t>(keep));
             return;
         }
-        const int64_t num_cp = CountUtf8CodepointsDev(p, len);
-        const int64_t eff = num_cp + pos;
-        if (eff <= 0LL) return;
-        ComputeSubstringSpanDev(p, len, 1LL, eff, true, rel_off, out_len, range_err);
+        const uint64_t drop = static_cast<uint64_t>(-(pos + 1LL)) + 1ULL;
+        if (drop >= static_cast<uint64_t>(len)) return;
+        uint32_t rem = 0u;
+        const uint32_t end_b =
+            DynAdvanceUtf8BackwardSwar(p, len, static_cast<uint32_t>(drop), rem);
+        if (rem == 0u && end_b > 0u) out_len = end_b;
         return;
     }
 
-    const int64_t num_cp = CountUtf8CodepointsDev(p, len);
-    int64_t take = 0LL;
-    if (u64_hi || pos >= 0LL) {
-        take = (u64_hi || pos >= num_cp) ? num_cp : pos;
-    } else if (pos != kDynI64Min) {
-        const int64_t neg = -pos;
-        const int64_t drop = (neg < num_cp) ? neg : num_cp;
-        take = num_cp - drop;
+    if (len == 0u || (!u64_hi && pos == 0LL)) return;
+    if (u64_hi || pos > 0LL) {
+        if (u64_hi || static_cast<uint64_t>(pos) >= static_cast<uint64_t>(len)) {
+            out_len = len;
+            return;
+        }
+        uint32_t rem = 0u;
+        const uint32_t beg = DynAdvanceUtf8BackwardSwar(p, len, static_cast<uint32_t>(pos), rem);
+        rel_off = beg;
+        out_len = len - beg;
+        return;
     }
-    if (take <= 0LL) return;
-    ComputeSubstringSpanDev(p, len, num_cp - take + 1LL, take, true, rel_off, out_len, range_err);
+    if (pos == kDynI64Min) return;
+    const uint64_t drop = static_cast<uint64_t>(-pos);
+    if (drop >= static_cast<uint64_t>(len)) return;
+    const uint32_t beg = DynAdvanceUtf8ForwardSwar(p, len, 0u, static_cast<uint32_t>(drop));
+    if (beg < len) {
+        rel_off = beg;
+        out_len = len - beg;
+    }
 }
 
 // Full-Unicode grapheme reversal & R7 extended dynamic GPU kernels are included

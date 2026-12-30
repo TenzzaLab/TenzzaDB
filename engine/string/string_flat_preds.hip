@@ -143,6 +143,94 @@ __host__ __device__ __forceinline__ uint8_t AsciiToLower(uint8_t c) {
                : c;
 }
 
+__device__ __forceinline__ uint32_t LoadU32Unaligned(const uint8_t *p) {
+    uint32_t w = 0u;
+    __builtin_memcpy(&w, p, 4u);
+    return w;
+}
+
+__device__ __forceinline__ uint64_t LoadU64Unaligned(const uint8_t *p) {
+    uint64_t w = 0ULL;
+    __builtin_memcpy(&w, p, 8u);
+    return w;
+}
+
+__device__ __forceinline__ uint4 StreamLoadU4(const uint4 *ptr) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ByteSwap32Dev(uint32_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    return __byte_perm(v, 0u, 0x0123u);
+#else
+    return __builtin_bswap32(v);
+#endif
+}
+
+__device__ __forceinline__ uint64_t ByteSwap64Dev(uint64_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    const uint32_t lo = __byte_perm(static_cast<uint32_t>(v), 0u, 0x0123u);
+    const uint32_t hi = __byte_perm(static_cast<uint32_t>(v >> 32u), 0u, 0x0123u);
+    return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
+
+__device__ __forceinline__ uint64_t SwarEqZeroMask(uint64_t x) {
+    return ~(((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | x | 0x7F7F7F7F7F7F7F7FULL);
+}
+
+__device__ __forceinline__ uint64_t SwarAsciiLowerU64Safe(uint64_t w) {
+    const uint64_t lo7 = w & 0x7F7F7F7F7F7F7F7FULL;
+    const uint64_t ge_A = lo7 + 0x3F3F3F3F3F3F3F3FULL;
+    const uint64_t gt_Z = lo7 + 0x2525252525252525ULL;
+    const uint64_t is_upper = (~w) & ge_A & (~gt_Z) & 0x8080808080808080ULL;
+    return w | (is_upper >> 2u);
+}
+
+__device__ __forceinline__ uint32_t WaveSizeDev() {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint32_t>(warpSize);
+#else
+    return 32u;
+#endif
+}
+
+__device__ __forceinline__ uint64_t WaveBallot64(int pred) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint64_t>(__ballot(pred));
+#else
+    return static_cast<uint64_t>(__ballot_sync(0xFFFFFFFFu, pred));
+#endif
+}
+
+__device__ __forceinline__ uint32_t WaveShflU32(uint32_t v, int src_lane) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return __shfl(v, src_lane);
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+#endif
+}
+
+__device__ __forceinline__ uint32_t WaveShflDownU32(uint32_t v, int delta) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return __shfl_down(v, delta);
+#else
+    return __shfl_down_sync(0xFFFFFFFFu, v, delta);
+#endif
+}
+
+__device__ __forceinline__ uint64_t WaveShflU64(uint64_t v, int src_lane) {
+    const uint32_t lo = WaveShflU32(static_cast<uint32_t>(v), src_lane);
+    const uint32_t hi = WaveShflU32(static_cast<uint32_t>(v >> 32u), src_lane);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+}
+
 // ---------------------------------------------------------------------------
 // Portable Device Inline Primitives (wave32/wave64 safe)
 // ---------------------------------------------------------------------------
@@ -154,47 +242,65 @@ __device__ __forceinline__ void LoadRowSpan(const uint32_t *offsets, const uint3
     len_out = (lengths != nullptr) ? lengths[row] : (offsets[row + 1ULL] - b);
 }
 
-// Parallel upper_bound (bucketize) on offsets[0..row_count] returning owning row_id.
-// Finds smallest row_id in [0, row_count) such that offsets[row_id + 1] > byte_pos.
-__device__ __forceinline__ uint64_t BucketizeRowByBytePos(const uint32_t *offsets,
-                                                          uint64_t row_count, uint32_t byte_pos) {
-    uint64_t lo = 0ULL;
-    uint64_t hi = row_count;
+// Parallel upper_bound (bucketize) on offsets[lo_row..hi_row] (never reads offsets[row_count]).
+// Returns largest row_id in [lo_row, hi_row] with offsets[row_id] <= byte_pos, or ~0ULL if none.
+__device__ __forceinline__ uint64_t BucketizeRowInRange(const uint32_t *offsets,
+                                                        uint64_t lo_row, uint64_t hi_row,
+                                                        uint32_t byte_pos) {
+    if (offsets[lo_row] > byte_pos) return ~0ULL;
+    if (lo_row == hi_row) return lo_row;
+    uint64_t lo = lo_row;
+    uint64_t hi = hi_row + 1ULL;
     while (lo < hi) {
         const uint64_t mid = lo + ((hi - lo) >> 1u);
-        if (offsets[mid + 1ULL] <= byte_pos) {
+        if (offsets[mid] <= byte_pos) {
             lo = mid + 1ULL;
         } else {
             hi = mid;
         }
     }
-    return lo;
+    return lo - 1ULL;
 }
 
 __device__ __forceinline__ bool MatchAtDev(const uint8_t *str, uint32_t pos, const uint8_t *pat,
                                            const uint8_t *wc, uint32_t seg_off, uint32_t seg_len,
                                            uint8_t ci = 0u) {
-    if (ci == 0u) {
-        if (wc == nullptr) {
-            for (uint32_t j = 0u; j < seg_len; ++j) {
-                if (str[pos + j] != pat[seg_off + j]) return false;
+    const uint8_t *sp = str + pos;
+    const uint8_t *pp = pat + seg_off;
+    if (wc == nullptr) {
+        uint32_t j = 0u;
+        if (ci == 0u) {
+            for (; j + 8u <= seg_len; j += 8u) {
+                if (LoadU64Unaligned(sp + j) != LoadU64Unaligned(pp + j)) return false;
+            }
+            if (j + 4u <= seg_len) {
+                if (LoadU32Unaligned(sp + j) != LoadU32Unaligned(pp + j)) return false;
+                j += 4u;
+            }
+            for (; j < seg_len; ++j) {
+                if (sp[j] != pp[j]) return false;
             }
             return true;
         }
-        for (uint32_t j = 0u; j < seg_len; ++j) {
-            if (wc[seg_off + j] == 0u && str[pos + j] != pat[seg_off + j]) return false;
+        for (; j + 8u <= seg_len; j += 8u) {
+            if (SwarAsciiLowerU64Safe(LoadU64Unaligned(sp + j)) !=
+                SwarAsciiLowerU64Safe(LoadU64Unaligned(pp + j))) {
+                return false;
+            }
+        }
+        for (; j < seg_len; ++j) {
+            if (AsciiToLower(sp[j]) != AsciiToLower(pp[j])) return false;
         }
         return true;
     }
-    if (wc == nullptr) {
+    if (ci == 0u) {
         for (uint32_t j = 0u; j < seg_len; ++j) {
-            if (AsciiToLower(str[pos + j]) != AsciiToLower(pat[seg_off + j])) return false;
+            if (wc[seg_off + j] == 0u && sp[j] != pp[j]) return false;
         }
         return true;
     }
     for (uint32_t j = 0u; j < seg_len; ++j) {
-        if (wc[seg_off + j] == 0u &&
-            AsciiToLower(str[pos + j]) != AsciiToLower(pat[seg_off + j])) {
+        if (wc[seg_off + j] == 0u && AsciiToLower(sp[j]) != AsciiToLower(pp[j])) {
             return false;
         }
     }
@@ -204,7 +310,23 @@ __device__ __forceinline__ bool MatchAtDev(const uint8_t *str, uint32_t pos, con
 __device__ __forceinline__ int CompareBytesLexDev(const uint8_t *a, uint32_t la, const uint8_t *b,
                                                   uint32_t lb) {
     const uint32_t common = (la < lb) ? la : lb;
-    for (uint32_t i = 0u; i < common; ++i) {
+    uint32_t i = 0u;
+    for (; i + 8u <= common; i += 8u) {
+        const uint64_t wa = LoadU64Unaligned(a + i);
+        const uint64_t wb = LoadU64Unaligned(b + i);
+        if (wa != wb) {
+            return (ByteSwap64Dev(wa) < ByteSwap64Dev(wb)) ? -1 : 1;
+        }
+    }
+    if (i + 4u <= common) {
+        const uint32_t wa4 = LoadU32Unaligned(a + i);
+        const uint32_t wb4 = LoadU32Unaligned(b + i);
+        if (wa4 != wb4) {
+            return (ByteSwap32Dev(wa4) < ByteSwap32Dev(wb4)) ? -1 : 1;
+        }
+        i += 4u;
+    }
+    for (; i < common; ++i) {
         const uint8_t ca = a[i];
         const uint8_t cb = b[i];
         if (ca != cb) return (ca < cb) ? -1 : 1;
@@ -212,6 +334,104 @@ __device__ __forceinline__ int CompareBytesLexDev(const uint8_t *a, uint32_t la,
     if (la < lb) return -1;
     if (la > lb) return 1;
     return 0;
+}
+
+// Warp-cooperative multi-segment LIKE matcher (wildcard-free) for long strings (>= 256 bytes).
+// All lanes in the wave participate uniformly in lockstep to eliminate warp divergence.
+__device__ __forceinline__ bool WarpCoopMatchMultiSegLikeDev(const uint8_t *str, uint32_t str_len,
+                                                             const uint8_t *pat,
+                                                             const DeviceLikeMeta &meta,
+                                                             uint32_t lane, uint32_t wave_size) {
+    if (str_len < meta.min_total_len) return false;
+    const uint32_t k = meta.num_segments;
+    if (k == 0u) {
+        return (meta.anchored_start != 0u && meta.anchored_end != 0u) ? (str_len == 0u) : true;
+    }
+    const uint8_t ci = meta.case_insensitive;
+    auto coop_match_at = [&](uint32_t pos, uint32_t soff, uint32_t slen) -> bool {
+        bool lane_ok = true;
+        for (uint32_t j = lane; j < slen; j += wave_size) {
+            const uint8_t sb = ci ? AsciiToLower(str[pos + j]) : str[pos + j];
+            const uint8_t pb = ci ? AsciiToLower(pat[soff + j]) : pat[soff + j];
+            if (sb != pb) {
+                lane_ok = false;
+                break;
+            }
+        }
+        return WaveBallot64(!lane_ok) == 0ULL;
+    };
+
+    if (k == 1u && meta.anchored_start != 0u && meta.anchored_end != 0u) {
+        if (str_len != meta.seg_lengths[0]) return false;
+        return coop_match_at(0u, meta.seg_offsets[0], meta.seg_lengths[0]);
+    }
+
+    uint32_t cursor = 0u;
+    uint32_t limit = str_len;
+    uint32_t seg_lo = 0u;
+    uint32_t seg_hi = k;
+    uint32_t rem_len = meta.min_total_len;
+
+    if (meta.anchored_start != 0u) {
+        const uint32_t slen = meta.seg_lengths[0];
+        if (!coop_match_at(0u, meta.seg_offsets[0], slen)) return false;
+        cursor = slen;
+        seg_lo = 1u;
+        rem_len -= slen;
+    }
+    if (meta.anchored_end != 0u && seg_lo < seg_hi) {
+        const uint32_t last = seg_hi - 1u;
+        const uint32_t slen = meta.seg_lengths[last];
+        if (limit < cursor + slen) return false;
+        const uint32_t suffix_pos = limit - slen;
+        if (!coop_match_at(suffix_pos, meta.seg_offsets[last], slen)) return false;
+        limit = suffix_pos;
+        seg_hi = last;
+        rem_len -= slen;
+    }
+
+    for (uint32_t s = seg_lo; s < seg_hi; ++s) {
+        const uint32_t slen = meta.seg_lengths[s];
+        const uint32_t soff = meta.seg_offsets[s];
+        if (cursor + rem_len > limit) return false;
+        const uint32_t max_pos = limit - rem_len;
+        const uint32_t h_idx = meta.seg_head_idx[s];
+        if (h_idx == kNoLiteralSentinel) {
+            cursor += slen;
+            rem_len -= slen;
+            continue;
+        }
+        const uint32_t t_idx = meta.seg_tail_idx[s];
+        const uint8_t h_byte = meta.seg_head_byte[s];
+        const uint8_t t_byte = meta.seg_tail_byte[s];
+        bool matched = false;
+        for (uint32_t base = cursor; base <= max_pos; base += wave_size) {
+            const uint32_t p = base + lane;
+            bool lane_hit = false;
+            if (p <= max_pos) {
+                const uint8_t hb = ci ? AsciiToLower(str[p + h_idx]) : str[p + h_idx];
+                if (hb == h_byte) {
+                    const bool tail_ok =
+                        (h_idx == t_idx) ||
+                        ((ci ? AsciiToLower(str[p + t_idx]) : str[p + t_idx]) == t_byte);
+                    if (tail_ok && MatchAtDev(str, p, pat, nullptr, soff, slen, ci)) {
+                        lane_hit = true;
+                    }
+                }
+            }
+            const uint64_t hit_mask = WaveBallot64(lane_hit ? 1 : 0);
+            if (hit_mask != 0ULL) {
+                const uint32_t first_lane =
+                    static_cast<uint32_t>(__ffsll(static_cast<long long>(hit_mask)) - 1);
+                cursor = base + first_lane + slen;
+                rem_len -= slen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
 }
 
 // Exact greedy earliest-end ordered multi-% Step-Like matcher with optional '_' wildcards.
@@ -414,10 +634,310 @@ __global__ void CompareScalarOpKernel(const uint8_t *char_arr, const uint32_t *o
     }
 }
 
-// Coalesced byte-parallel Head+Tail prefilter + bucketize cross-row boundary rejection.
-// Scans contiguous char_arr (1 byte/thread) checking head/tail bytes, verifies interior bytes,
-// identifies owning row_id via upper_bound on offsets[0..row_count], and strictly rejects any
-// candidate with pos + seg_len > row_end so adjacent strings can never create false matches.
+constexpr uint32_t kFlatSwarMaxNeedle = 64u;
+constexpr uint32_t kFlatSwarLongRowThresh = 256u;
+
+struct FlatSwarTileCtx {
+    const uint8_t *char_arr;
+    const uint32_t *offsets;
+    const uint32_t *lengths;
+    const uint64_t *valid_bits;
+    uint8_t *dst_match;
+    uint64_t row_count;
+    uint64_t row_lo;
+    uint64_t row_hi;
+    uint32_t min_row_len;
+    uint32_t _pad;
+};
+
+template <bool CaseInsensitive>
+__device__ __forceinline__ uint64_t FlatSwarByteEqMask64(uint64_t w, uint64_t splat,
+                                                         uint32_t alpha_mask, uint32_t bit_idx) {
+    if constexpr (CaseInsensitive) {
+        const uint64_t folded =
+            ((alpha_mask & (1u << bit_idx)) != 0u) ? (w | 0x2020202020202020ULL) : w;
+        return SwarEqZeroMask(folded ^ splat);
+    } else {
+        (void)alpha_mask;
+        (void)bit_idx;
+        return SwarEqZeroMask(w ^ splat);
+    }
+}
+
+template <bool CaseInsensitive>
+static __device__ __noinline__ void FlatSwarVerifyAndMarkHit(
+    const FlatSwarTileCtx *s_ctx, const uint8_t *s_pat, uint64_t pos, uint32_t m, uint8_t bL,
+    uint64_t &cached_row, uint32_t &cached_beg, uint32_t &cached_len) {
+    const uint8_t *char_arr = s_ctx->char_arr;
+    if (m > 1u) {
+        const uint8_t last_ch =
+            CaseInsensitive ? AsciiToLower(char_arr[pos + m - 1u]) : char_arr[pos + m - 1u];
+        if (last_ch != bL) return;
+        for (uint32_t j = 1u; j + 1u < m; ++j) {
+            const uint8_t ch =
+                CaseInsensitive ? AsciiToLower(char_arr[pos + j]) : char_arr[pos + j];
+            if (ch != s_pat[j]) return;
+        }
+    }
+    uint64_t row_id = cached_row;
+    uint32_t row_beg = cached_beg;
+    uint32_t row_len = cached_len;
+    if (row_id == ~0ULL || pos < static_cast<uint64_t>(row_beg) ||
+        pos >= static_cast<uint64_t>(row_beg) + static_cast<uint64_t>(row_len)) {
+        row_id = BucketizeRowInRange(s_ctx->offsets, s_ctx->row_lo, s_ctx->row_hi,
+                                     static_cast<uint32_t>(pos));
+        if (row_id >= s_ctx->row_count) return;
+        LoadRowSpan(s_ctx->offsets, s_ctx->lengths, row_id, row_beg, row_len);
+        cached_row = row_id;
+        cached_beg = row_beg;
+        cached_len = row_len;
+    }
+    const uint64_t row_end = static_cast<uint64_t>(row_beg) + static_cast<uint64_t>(row_len);
+    if (pos < static_cast<uint64_t>(row_beg) || pos + static_cast<uint64_t>(m) > row_end) return;
+    if (row_len < s_ctx->min_row_len) return;
+    if (!tenzza::runtime::prim::BitmaskRowValid(s_ctx->valid_bits, row_id)) return;
+    if (s_ctx->dst_match[row_id] == 0u) s_ctx->dst_match[row_id] = 1u;
+}
+
+template <bool CaseInsensitive>
+__device__ __forceinline__ void FlatSwarScanVec16(
+    uint4 vec, uint32_t next_x, bool has_next, uint64_t vec_byte, uint64_t tile_b0,
+    uint64_t tile_b1, const FlatSwarTileCtx *s_ctx, const uint8_t *s_pat, uint32_t m, uint8_t bL,
+    uint64_t splat0, uint64_t splat1, uint64_t splat2, uint64_t splat3, uint32_t alpha_mask,
+    uint64_t &cached_row, uint32_t &cached_beg, uint32_t &cached_len) {
+    const uint64_t wa = (static_cast<uint64_t>(vec.y) << 32u) | static_cast<uint64_t>(vec.x);
+    const uint64_t wb = (static_cast<uint64_t>(vec.w) << 32u) | static_cast<uint64_t>(vec.z);
+
+    uint64_t ha = FlatSwarByteEqMask64<CaseInsensitive>(wa, splat0, alpha_mask, 0u);
+    uint64_t hb = FlatSwarByteEqMask64<CaseInsensitive>(wb, splat0, alpha_mask, 0u);
+
+    if (m >= 2u) {
+        const uint64_t wa1 = (wa >> 8u) | (wb << 56u);
+        ha &= FlatSwarByteEqMask64<CaseInsensitive>(wa1, splat1, alpha_mask, 1u);
+
+        const uint64_t wb1 =
+            has_next ? ((wb >> 8u) | (static_cast<uint64_t>(next_x) << 56u)) : (wb >> 8u);
+        uint64_t mb1 = FlatSwarByteEqMask64<CaseInsensitive>(wb1, splat1, alpha_mask, 1u);
+        if (!has_next) mb1 |= 0x8000000000000000ULL;
+        hb &= mb1;
+    }
+
+    if (ha != 0ULL) {
+        if (m >= 3u) {
+            const uint64_t wa2 = (wa >> 16u) | (wb << 48u);
+            ha &= FlatSwarByteEqMask64<CaseInsensitive>(wa2, splat2, alpha_mask, 2u);
+        }
+        if (ha != 0ULL && m >= 4u) {
+            const uint64_t wa3 = (wa >> 24u) | (wb << 40u);
+            ha &= FlatSwarByteEqMask64<CaseInsensitive>(wa3, splat3, alpha_mask, 3u);
+        }
+        while (ha != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(ha)) - 1);
+            ha &= (ha - 1ULL);
+            const uint64_t pos = vec_byte + static_cast<uint64_t>(bit >> 3u);
+            if (pos < tile_b0 || pos >= tile_b1) continue;
+            FlatSwarVerifyAndMarkHit<CaseInsensitive>(s_ctx, s_pat, pos, m, bL, cached_row,
+                                                      cached_beg, cached_len);
+        }
+    }
+
+    if (hb != 0ULL) {
+        if (m >= 3u) {
+            const uint64_t wb2 =
+                has_next ? ((wb >> 16u) | (static_cast<uint64_t>(next_x) << 48u)) : (wb >> 16u);
+            uint64_t mb2 = FlatSwarByteEqMask64<CaseInsensitive>(wb2, splat2, alpha_mask, 2u);
+            if (!has_next) mb2 |= 0x8080000000000000ULL;
+            hb &= mb2;
+        }
+        if (hb != 0ULL && m >= 4u) {
+            const uint64_t wb3 =
+                has_next ? ((wb >> 24u) | (static_cast<uint64_t>(next_x) << 40u)) : (wb >> 24u);
+            uint64_t mb3 = FlatSwarByteEqMask64<CaseInsensitive>(wb3, splat3, alpha_mask, 3u);
+            if (!has_next) mb3 |= 0x8080800000000000ULL;
+            hb &= mb3;
+        }
+        while (hb != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(hb)) - 1);
+            hb &= (hb - 1ULL);
+            const uint64_t pos = vec_byte + 8ULL + static_cast<uint64_t>(bit >> 3u);
+            if (pos < tile_b0 || pos >= tile_b1) continue;
+            FlatSwarVerifyAndMarkHit<CaseInsensitive>(s_ctx, s_pat, pos, m, bL, cached_row,
+                                                      cached_beg, cached_len);
+        }
+    }
+}
+
+// High-bandwidth streaming uint4 (__ldcs) + 4-byte 64-bit SWAR flat byte-stream scanner with
+// CTA-tiled row offset window [row_lo, row_hi] (2 binary searches per 32-64 KB CTA tile instead
+// of a 27-step global binary search per hit). Strictly guards unaligned bases & tails for memcheck.
+template <bool CaseInsensitive>
+__launch_bounds__(256, 6)
+__global__ void FlatSwarContainsKernel(
+    const uint8_t *__restrict__ char_arr, const uint32_t *__restrict__ offsets,
+    const uint32_t *__restrict__ lengths, const uint64_t *__restrict__ valid_bits,
+    uint64_t row_count, uint64_t byte_cap, const uint8_t *__restrict__ pat, uint32_t seg_off,
+    uint32_t seg_len, uint32_t min_row_len, uint8_t *__restrict__ dst_match) {
+    __shared__ uint8_t s_pat[kFlatSwarMaxNeedle];
+    __shared__ FlatSwarTileCtx s_ctx;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t m = seg_len;
+    if (m == 0u || m > kFlatSwarMaxNeedle || row_count == 0ULL) return;
+
+    if (tid < m) {
+        const uint8_t pb = pat[seg_off + tid];
+        s_pat[tid] = CaseInsensitive ? AsciiToLower(pb) : pb;
+    }
+    if (tid == 0u) {
+        s_ctx.char_arr = char_arr;
+        s_ctx.offsets = offsets;
+        s_ctx.lengths = lengths;
+        s_ctx.valid_bits = valid_bits;
+        s_ctx.dst_match = dst_match;
+        s_ctx.row_count = row_count;
+        s_ctx.min_row_len = min_row_len;
+    }
+    __syncthreads();
+
+    const uint64_t logical_bytes = (lengths == nullptr) ? static_cast<uint64_t>(offsets[row_count])
+                                                        : byte_cap;
+    const uint64_t total_bytes =
+        (byte_cap > 0ULL && (lengths != nullptr || byte_cap < logical_bytes)) ? byte_cap
+                                                                              : logical_bytes;
+    if (total_bytes < static_cast<uint64_t>(m)) return;
+
+    const uint64_t scan_limit = total_bytes - static_cast<uint64_t>(m) + 1ULL;
+    const uint8_t b0 = s_pat[0];
+    const uint8_t b1 = (m >= 2u) ? s_pat[1] : 0u;
+    const uint8_t b2 = (m >= 3u) ? s_pat[2] : 0u;
+    const uint8_t b3 = (m >= 4u) ? s_pat[3] : 0u;
+    const uint8_t bL = s_pat[m - 1u];
+    const uint64_t splat0 = static_cast<uint64_t>(b0) * 0x0101010101010101ULL;
+    const uint64_t splat1 = static_cast<uint64_t>(b1) * 0x0101010101010101ULL;
+    const uint64_t splat2 = static_cast<uint64_t>(b2) * 0x0101010101010101ULL;
+    const uint64_t splat3 = static_cast<uint64_t>(b3) * 0x0101010101010101ULL;
+    uint32_t alpha_mask = 0u;
+    if constexpr (CaseInsensitive) {
+        if (b0 >= static_cast<uint8_t>('a') && b0 <= static_cast<uint8_t>('z')) alpha_mask |= 1u;
+        if (m >= 2u && b1 >= static_cast<uint8_t>('a') && b1 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 2u;
+        }
+        if (m >= 3u && b2 >= static_cast<uint8_t>('a') && b2 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 4u;
+        }
+        if (m >= 4u && b3 >= static_cast<uint8_t>('a') && b3 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 8u;
+        }
+    }
+
+    const uint64_t tile_bytes = (total_bytes > (64ULL << 20u)) ? 65536ULL : 32768ULL;
+    const uint64_t num_tiles = (scan_limit + tile_bytes - 1ULL) / tile_bytes;
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(char_arr);
+    const uint64_t align_off = static_cast<uint64_t>((16u - (base_addr & 15u)) & 15u);
+    const uint64_t vec_safe_end =
+        (total_bytes >= align_off + 16ULL)
+            ? (align_off + ((total_bytes - align_off) & ~15ULL))
+            : align_off;
+    const uint32_t wave_size = WaveSizeDev();
+    const uint32_t lane_id = tid & (wave_size - 1u);
+
+    uint64_t cached_row = ~0ULL;
+    uint32_t cached_beg = 0u;
+    uint32_t cached_len = 0u;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * tile_bytes;
+        const uint64_t tile_b1 =
+            (tile_bytes < scan_limit - tile_b0) ? (tile_b0 + tile_bytes) : scan_limit;
+
+        __syncthreads();
+        if (tid == 0u) {
+            const uint64_t lo =
+                BucketizeRowInRange(offsets, 0ULL, row_count - 1ULL, static_cast<uint32_t>(tile_b0));
+            s_ctx.row_lo = (lo == ~0ULL) ? 0ULL : lo;
+        } else if (tid == 1u) {
+            s_ctx.row_hi = BucketizeRowInRange(offsets, 0ULL, row_count - 1ULL,
+                                               static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+        if (s_ctx.row_hi == ~0ULL || s_ctx.row_lo > s_ctx.row_hi) continue;
+
+        const uint64_t vec_start = tile_b0 + align_off;
+        const uint64_t head_end = (tile_b1 < vec_start) ? tile_b1 : vec_start;
+        for (uint64_t pos = tile_b0 + tid; pos < head_end; pos += kBlockThreads) {
+            const uint8_t ch0 = CaseInsensitive ? AsciiToLower(char_arr[pos]) : char_arr[pos];
+            if (ch0 == b0) {
+                FlatSwarVerifyAndMarkHit<CaseInsensitive>(&s_ctx, s_pat, pos, m, bL, cached_row,
+                                                          cached_beg, cached_len);
+            }
+        }
+
+        const uint64_t vec_need_end =
+            (tile_b1 > align_off)
+                ? (align_off + (((tile_b1 - align_off) + 15ULL) & ~15ULL))
+                : align_off;
+        const uint64_t vec_stop = (vec_need_end < vec_safe_end) ? vec_need_end : vec_safe_end;
+        uint64_t tail_start = head_end;
+
+        if (vec_stop > vec_start) {
+            const uint32_t n_vecs = static_cast<uint32_t>((vec_stop - vec_start) >> 4u);
+            const uint4 *__restrict__ src_v =
+                reinterpret_cast<const uint4 *>(char_arr + vec_start);
+            const uint32_t n_iters = (n_vecs + kBlockThreads - 1u) / kBlockThreads;
+            uint32_t it = 0u;
+#pragma unroll 1
+            for (; it + 1u < n_iters; it += 2u) {
+                const uint32_t vi0 = it * kBlockThreads + tid;
+                const uint32_t vi1 = vi0 + kBlockThreads;
+                const bool in0 = (vi0 < n_vecs);
+                const bool in1 = (vi1 < n_vecs);
+                const uint4 v0 = in0 ? StreamLoadU4(&src_v[vi0]) : uint4{0u, 0u, 0u, 0u};
+                const uint4 v1 = in1 ? StreamLoadU4(&src_v[vi1]) : uint4{0u, 0u, 0u, 0u};
+                const uint32_t next_x0 = WaveShflDownU32(v0.x, 1);
+                const uint32_t next_x1 = WaveShflDownU32(v1.x, 1);
+                const bool has_next0 = (lane_id + 1u < wave_size) && (vi0 + 1u < n_vecs);
+                const bool has_next1 = (lane_id + 1u < wave_size) && (vi1 + 1u < n_vecs);
+                if (in0) {
+                    FlatSwarScanVec16<CaseInsensitive>(
+                        v0, next_x0, has_next0, vec_start + (static_cast<uint64_t>(vi0) << 4u),
+                        tile_b0, tile_b1, &s_ctx, s_pat, m, bL, splat0, splat1, splat2, splat3,
+                        alpha_mask, cached_row, cached_beg, cached_len);
+                }
+                if (in1) {
+                    FlatSwarScanVec16<CaseInsensitive>(
+                        v1, next_x1, has_next1, vec_start + (static_cast<uint64_t>(vi1) << 4u),
+                        tile_b0, tile_b1, &s_ctx, s_pat, m, bL, splat0, splat1, splat2, splat3,
+                        alpha_mask, cached_row, cached_beg, cached_len);
+                }
+            }
+            if (it < n_iters) {
+                const uint32_t vi0 = it * kBlockThreads + tid;
+                const bool in0 = (vi0 < n_vecs);
+                const uint4 v0 = in0 ? StreamLoadU4(&src_v[vi0]) : uint4{0u, 0u, 0u, 0u};
+                const uint32_t next_x0 = WaveShflDownU32(v0.x, 1);
+                const bool has_next0 = (lane_id + 1u < wave_size) && (vi0 + 1u < n_vecs);
+                if (in0) {
+                    FlatSwarScanVec16<CaseInsensitive>(
+                        v0, next_x0, has_next0, vec_start + (static_cast<uint64_t>(vi0) << 4u),
+                        tile_b0, tile_b1, &s_ctx, s_pat, m, bL, splat0, splat1, splat2, splat3,
+                        alpha_mask, cached_row, cached_beg, cached_len);
+                }
+            }
+            tail_start = (vec_stop > head_end) ? vec_stop : head_end;
+        }
+
+        for (uint64_t pos = tail_start + tid; pos < tile_b1; pos += kBlockThreads) {
+            const uint8_t ch0 = CaseInsensitive ? AsciiToLower(char_arr[pos]) : char_arr[pos];
+            if (ch0 == b0) {
+                FlatSwarVerifyAndMarkHit<CaseInsensitive>(&s_ctx, s_pat, pos, m, bL, cached_row,
+                                                          cached_beg, cached_len);
+            }
+        }
+    }
+}
+
+// Coalesced byte-parallel Head+Tail prefilter + CTA-tiled row offset window fallback
+// (used when seg_len > 64 bytes or when wildcard mask is present).
 __global__ void ByteParallelHeadTailBucketizeKernel(
     const uint8_t *__restrict__ char_arr, const uint32_t *__restrict__ offsets,
     const uint32_t *__restrict__ lengths, const uint64_t *__restrict__ valid_bits,
@@ -427,83 +947,107 @@ __global__ void ByteParallelHeadTailBucketizeKernel(
     uint8_t case_insensitive, uint8_t *__restrict__ dst_match) {
     __shared__ uint8_t s_pat[kSharedPatMaxBytes];
     __shared__ uint8_t s_wc[kSharedPatMaxBytes];
+    __shared__ uint64_t s_row_lo;
+    __shared__ uint64_t s_row_hi;
 
+    const uint32_t tid = threadIdx.x;
     const bool use_smem = (seg_len <= kSharedPatMaxBytes);
     if (use_smem) {
-        if (threadIdx.x < seg_len) {
-            const uint8_t pb = pat[seg_off + threadIdx.x];
-            s_pat[threadIdx.x] = case_insensitive ? AsciiToLower(pb) : pb;
-            s_wc[threadIdx.x] = (wc != nullptr) ? wc[seg_off + threadIdx.x] : 0u;
+        if (tid < seg_len) {
+            const uint8_t pb = pat[seg_off + tid];
+            s_pat[tid] = case_insensitive ? AsciiToLower(pb) : pb;
+            s_wc[tid] = (wc != nullptr) ? wc[seg_off + tid] : 0u;
         }
         __syncthreads();
     }
 
-    const uint64_t logical_bytes = static_cast<uint64_t>(offsets[row_count]);
-    const uint64_t total_bytes = (byte_cap > 0ULL && byte_cap < logical_bytes) ? byte_cap : logical_bytes;
+    if (row_count == 0ULL) return;
+    const uint64_t logical_bytes = (lengths == nullptr) ? static_cast<uint64_t>(offsets[row_count])
+                                                        : byte_cap;
+    const uint64_t total_bytes =
+        (byte_cap > 0ULL && (lengths != nullptr || byte_cap < logical_bytes)) ? byte_cap
+                                                                              : logical_bytes;
     if (total_bytes < static_cast<uint64_t>(seg_len)) return;
 
     const uint64_t scan_limit = total_bytes - static_cast<uint64_t>(seg_len) + 1ULL;
     const bool has_wc = (wc != nullptr);
+    const uint64_t tile_bytes = 32768ULL;
+    const uint64_t num_tiles = (scan_limit + tile_bytes - 1ULL) / tile_bytes;
 
-    TENZZA_S2_GRID_STRIDE(pos, scan_limit) {
-        // Stage 1: Coalesced Head+Tail prefilter (zero warp divergence on misses).
-        const uint8_t hb = case_insensitive ? AsciiToLower(char_arr[pos + head_idx])
-                                            : char_arr[pos + head_idx];
-        if (hb != head_byte) continue;
-        if (head_idx != tail_idx) {
-            const uint8_t tb = case_insensitive ? AsciiToLower(char_arr[pos + tail_idx])
-                                                : char_arr[pos + tail_idx];
-            if (tb != tail_byte) continue;
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * tile_bytes;
+        const uint64_t tile_b1 =
+            (tile_bytes < scan_limit - tile_b0) ? (tile_b0 + tile_bytes) : scan_limit;
+
+        __syncthreads();
+        if (tid == 0u) {
+            const uint64_t lo =
+                BucketizeRowInRange(offsets, 0ULL, row_count - 1ULL, static_cast<uint32_t>(tile_b0));
+            s_row_lo = (lo == ~0ULL) ? 0ULL : lo;
+        } else if (tid == 1u) {
+            s_row_hi = BucketizeRowInRange(offsets, 0ULL, row_count - 1ULL,
+                                           static_cast<uint32_t>(tile_b1 - 1ULL));
         }
+        __syncthreads();
+        if (s_row_hi == ~0ULL || s_row_lo > s_row_hi) continue;
 
-        // Stage 2: Verify interior bytes (skipping already-verified head/tail positions).
-        bool ok = true;
-        if (use_smem) {
-            for (uint32_t j = 0u; j < seg_len; ++j) {
-                if (j == head_idx || j == tail_idx) continue;
-                if (!has_wc || s_wc[j] == 0u) {
-                    const uint8_t cb = case_insensitive ? AsciiToLower(char_arr[pos + j])
-                                                        : char_arr[pos + j];
-                    if (cb != s_pat[j]) {
-                        ok = false;
-                        break;
+        for (uint64_t pos = tile_b0 + tid; pos < tile_b1; pos += kBlockThreads) {
+            const uint8_t hb = case_insensitive ? AsciiToLower(char_arr[pos + head_idx])
+                                                : char_arr[pos + head_idx];
+            if (hb != head_byte) continue;
+            if (head_idx != tail_idx) {
+                const uint8_t tb = case_insensitive ? AsciiToLower(char_arr[pos + tail_idx])
+                                                    : char_arr[pos + tail_idx];
+                if (tb != tail_byte) continue;
+            }
+
+            bool ok = true;
+            if (use_smem) {
+                for (uint32_t j = 0u; j < seg_len; ++j) {
+                    if (j == head_idx || j == tail_idx) continue;
+                    if (!has_wc || s_wc[j] == 0u) {
+                        const uint8_t cb = case_insensitive ? AsciiToLower(char_arr[pos + j])
+                                                            : char_arr[pos + j];
+                        if (cb != s_pat[j]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t j = 0u; j < seg_len; ++j) {
+                    if (j == head_idx || j == tail_idx) continue;
+                    if (!has_wc || wc[seg_off + j] == 0u) {
+                        const uint8_t cb = case_insensitive ? AsciiToLower(char_arr[pos + j])
+                                                            : char_arr[pos + j];
+                        const uint8_t pb = case_insensitive ? AsciiToLower(pat[seg_off + j])
+                                                            : pat[seg_off + j];
+                        if (cb != pb) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
-        } else {
-            for (uint32_t j = 0u; j < seg_len; ++j) {
-                if (j == head_idx || j == tail_idx) continue;
-                if (!has_wc || wc[seg_off + j] == 0u) {
-                    const uint8_t cb = case_insensitive ? AsciiToLower(char_arr[pos + j])
-                                                        : char_arr[pos + j];
-                    const uint8_t pb = case_insensitive ? AsciiToLower(pat[seg_off + j])
-                                                        : pat[seg_off + j];
-                    if (cb != pb) {
-                        ok = false;
-                        break;
-                    }
-                }
+            if (!ok) continue;
+
+            const uint64_t row_id =
+                BucketizeRowInRange(offsets, s_row_lo, s_row_hi, static_cast<uint32_t>(pos));
+            if (row_id >= row_count) continue;
+
+            uint32_t row_beg = 0u;
+            uint32_t row_len = 0u;
+            LoadRowSpan(offsets, lengths, row_id, row_beg, row_len);
+            const uint64_t row_end = static_cast<uint64_t>(row_beg) + static_cast<uint64_t>(row_len);
+            if (pos < static_cast<uint64_t>(row_beg) ||
+                pos + static_cast<uint64_t>(seg_len) > row_end) {
+                continue;
             }
+            if (row_len < min_row_len) continue;
+            if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, row_id)) continue;
+
+            dst_match[row_id] = 1u;
         }
-        if (!ok) continue;
-
-        // Stage 3: Parallel upper_bound (bucketize) + cross-row boundary rejection.
-        const uint64_t row_id =
-            BucketizeRowByBytePos(offsets, row_count, static_cast<uint32_t>(pos));
-        if (row_id >= row_count) continue;
-
-        uint32_t row_beg = 0u;
-        uint32_t row_len = 0u;
-        LoadRowSpan(offsets, lengths, row_id, row_beg, row_len);
-        const uint64_t row_end = static_cast<uint64_t>(row_beg) + static_cast<uint64_t>(row_len);
-        if (pos < static_cast<uint64_t>(row_beg) ||
-            pos + static_cast<uint64_t>(seg_len) > row_end) {
-            continue;
-        }
-        if (row_len < min_row_len) continue;
-        if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, row_id)) continue;
-
-        dst_match[row_id] = 1u;
     }
 }
 
@@ -511,18 +1055,47 @@ __global__ void StepLikeAllRowsKernel(const uint8_t *char_arr, const uint32_t *o
                                       const uint32_t *lengths, const uint64_t *valid_bits,
                                       uint64_t row_count, const uint8_t *pat, const uint8_t *wc,
                                       DeviceLikeMeta meta, uint8_t *dst_bool) {
-    TENZZA_S2_GRID_STRIDE(r, row_count) {
-        if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) {
-            dst_bool[r] = 0u;
-            continue;
-        }
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_size = WaveSizeDev();
+    const uint32_t lane = tid & (wave_size - 1u);
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const bool allow_coop = (meta.has_wildcard == 0u);
+
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        const uint64_t r = br + tid;
         uint32_t beg = 0u;
         uint32_t len = 0u;
-        LoadRowSpan(offsets, lengths, r, beg, len);
-        const uint8_t *row_ptr = (len > 0u) ? (char_arr + beg) : nullptr;
-        bool ok = MatchMultiSegmentLikeDev(row_ptr, len, pat, wc, meta);
-        if (meta.negated != 0u) ok = !ok;
-        dst_bool[r] = ok ? 1u : 0u;
+        bool is_long = false;
+        if (r < row_count) {
+            if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) {
+                dst_bool[r] = 0u;
+            } else {
+                LoadRowSpan(offsets, lengths, r, beg, len);
+                if (allow_coop && len >= kFlatSwarLongRowThresh) {
+                    is_long = true;
+                } else {
+                    const uint8_t *row_ptr = (len > 0u) ? (char_arr + beg) : nullptr;
+                    bool ok = MatchMultiSegmentLikeDev(row_ptr, len, pat, wc, meta);
+                    if (meta.negated != 0u) ok = !ok;
+                    dst_bool[r] = ok ? 1u : 0u;
+                }
+            }
+        }
+        uint64_t long_mask = WaveBallot64(is_long ? 1 : 0);
+        while (long_mask != 0ULL) {
+            const int owner = __ffsll(static_cast<long long>(long_mask)) - 1;
+            long_mask &= (long_mask - 1ULL);
+            const uint32_t o_beg = WaveShflU32(beg, owner);
+            const uint32_t o_len = WaveShflU32(len, owner);
+            const uint64_t o_row = WaveShflU64(r, owner);
+            bool ok = WarpCoopMatchMultiSegLikeDev(char_arr + o_beg, o_len, pat, meta, lane,
+                                                   wave_size);
+            if (static_cast<int>(lane) == owner) {
+                if (meta.negated != 0u) ok = !ok;
+                dst_bool[o_row] = ok ? 1u : 0u;
+            }
+        }
     }
 }
 
@@ -531,14 +1104,43 @@ __global__ void StepLikeCandidateRowsKernel(const uint8_t *char_arr, const uint3
                                             uint64_t num_cands, const uint8_t *pat,
                                             const uint8_t *wc, DeviceLikeMeta meta,
                                             uint8_t *dst_bool) {
-    TENZZA_S2_GRID_STRIDE(i, num_cands) {
-        const uint64_t r = static_cast<uint64_t>(cand_rows[i]);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_size = WaveSizeDev();
+    const uint32_t lane = tid & (wave_size - 1u);
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const bool allow_coop = (meta.has_wildcard == 0u);
+
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < num_cands;
+         br += block_stride) {
+        const uint64_t i = br + tid;
+        uint64_t r = 0ULL;
         uint32_t beg = 0u;
         uint32_t len = 0u;
-        LoadRowSpan(offsets, lengths, r, beg, len);
-        const uint8_t *row_ptr = (len > 0u) ? (char_arr + beg) : nullptr;
-        if (MatchMultiSegmentLikeDev(row_ptr, len, pat, wc, meta)) {
-            dst_bool[r] = 1u;
+        bool is_long = false;
+        if (i < num_cands) {
+            r = static_cast<uint64_t>(cand_rows[i]);
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            if (allow_coop && len >= kFlatSwarLongRowThresh) {
+                is_long = true;
+            } else {
+                const uint8_t *row_ptr = (len > 0u) ? (char_arr + beg) : nullptr;
+                if (MatchMultiSegmentLikeDev(row_ptr, len, pat, wc, meta)) {
+                    dst_bool[r] = 1u;
+                }
+            }
+        }
+        uint64_t long_mask = WaveBallot64(is_long ? 1 : 0);
+        while (long_mask != 0ULL) {
+            const int owner = __ffsll(static_cast<long long>(long_mask)) - 1;
+            long_mask &= (long_mask - 1ULL);
+            const uint32_t o_beg = WaveShflU32(beg, owner);
+            const uint32_t o_len = WaveShflU32(len, owner);
+            const uint64_t o_row = WaveShflU64(r, owner);
+            const bool ok = WarpCoopMatchMultiSegLikeDev(char_arr + o_beg, o_len, pat, meta, lane,
+                                                         wave_size);
+            if (static_cast<int>(lane) == owner && ok) {
+                dst_bool[o_row] = 1u;
+            }
         }
     }
 }
@@ -808,6 +1410,47 @@ int32_t DispatchCompareScalar(const TenzzaColumnView *str_col, int32_t op_kind,
     }
     if (!dst_out->d_data) return TENZZA_STRING_ERR_INVALID_ARG;
 
+    // O(1) length-only fast path for empty-string predicates (never touches char_arr).
+    if (pat_len == 0u) {
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+        if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        uint32_t *d_any_null = ba.Alloc<uint32_t>(1u);
+        if (!d_any_null) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+
+        const uint8_t neg_flag = (pat->negated != 0u) ? 1u : 0u;
+        uint8_t exact_mode = 0u;
+        uint8_t eff_neg = neg_flag;
+        if (op_kind == TENZZA_STR_OP_EQ || op_kind == TENZZA_STR_OP_LE) {
+            exact_mode = 1u;
+        } else if (op_kind == TENZZA_STR_OP_NEQ || op_kind == TENZZA_STR_OP_GT) {
+            exact_mode = 1u;
+            eff_neg = neg_flag ^ 1u;
+        } else if (op_kind == TENZZA_STR_OP_LT) {
+            exact_mode = 0u;
+            eff_neg = neg_flag ^ 1u;
+        } else {
+            exact_mode = 0u;
+        }
+        EvalLengthBoundBoolKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            str_col->d_offs, str_col->d_lens, str_col->d_valid_bits, rows, 0u, exact_mode, eff_neg,
+            static_cast<uint8_t *>(dst_out->d_data));
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+        const int32_t vrc =
+            FinalizeValidBitsAndSync(str_col, dst_out, d_any_null, sc.h_meta(), stream);
+        if (vrc != TENZZA_STRING_OK) return vrc;
+        dst_out->row_count = rows;
+        dst_out->byte_count = rows;
+        return TENZZA_STRING_OK;
+    }
+
     bool use_wc = false;
     if ((op_kind == TENZZA_STR_OP_PREFIX || op_kind == TENZZA_STR_OP_SUFFIX) && pat->wildcard_mask != nullptr) {
         for (uint32_t j = 0u; j < pat_len; ++j) if (pat->wildcard_mask[pat_off + j] != 0u) { use_wc = true; break; }
@@ -938,11 +1581,31 @@ int32_t DispatchContainsSegment(const TenzzaColumnView *str_col, const TenzzaLik
             if (urc != TENZZA_STRING_OK) return urc;
 
             const uint64_t scan_positions = scan_bytes - static_cast<uint64_t>(seg_len) + 1ULL;
-            ByteParallelHeadTailBucketizeKernel<<<GridBlocksFor(scan_positions), kBlockThreads, 0,
-                                                  stream>>>(
-                static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
-                str_col->d_valid_bits, rows, scan_bytes, d_pat, d_wc, seg_off, seg_len, head_idx,
-                tail_idx, head_byte, tail_byte, seg_len, ci, dst_bool);
+            if (seg_len <= kFlatSwarMaxNeedle && d_wc == nullptr) {
+                const uint64_t tile_b = (scan_bytes > (64ULL << 20u)) ? 65536ULL : 32768ULL;
+                const uint64_t num_tiles = (scan_positions + tile_b - 1ULL) / tile_b;
+                const uint32_t swar_grid = static_cast<uint32_t>(
+                    num_tiles > 2048ULL ? 2048ULL : (num_tiles == 0ULL ? 1ULL : num_tiles));
+                if (ci != 0u) {
+                    FlatSwarContainsKernel<true><<<swar_grid, kBlockThreads, 0, stream>>>(
+                        static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs,
+                        str_col->d_lens, str_col->d_valid_bits, rows, scan_bytes, d_pat, seg_off,
+                        seg_len, seg_len, dst_bool);
+                } else {
+                    FlatSwarContainsKernel<false><<<swar_grid, kBlockThreads, 0, stream>>>(
+                        static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs,
+                        str_col->d_lens, str_col->d_valid_bits, rows, scan_bytes, d_pat, seg_off,
+                        seg_len, seg_len, dst_bool);
+                }
+            } else {
+                const uint64_t num_tiles = (scan_positions + 32767ULL) / 32768ULL;
+                const uint32_t ht_grid = static_cast<uint32_t>(
+                    num_tiles > 2048ULL ? 2048ULL : (num_tiles == 0ULL ? 1ULL : num_tiles));
+                ByteParallelHeadTailBucketizeKernel<<<ht_grid, kBlockThreads, 0, stream>>>(
+                    static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
+                    str_col->d_valid_bits, rows, scan_bytes, d_pat, d_wc, seg_off, seg_len,
+                    head_idx, tail_idx, head_byte, tail_byte, seg_len, ci, dst_bool);
+            }
             if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         if (negated != 0u) {
@@ -1088,13 +1751,34 @@ int32_t DispatchLikeMultiPercent(const TenzzaColumnView *str_col, const TenzzaLi
         if (scan_bytes >= static_cast<uint64_t>(meta.min_total_len) &&
             scan_bytes >= static_cast<uint64_t>(seg_len)) {
             const uint64_t scan_positions = scan_bytes - static_cast<uint64_t>(seg_len) + 1ULL;
-            ByteParallelHeadTailBucketizeKernel<<<GridBlocksFor(scan_positions), kBlockThreads, 0,
-                                                  stream>>>(
-                static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
-                str_col->d_valid_bits, rows, scan_bytes, d_pat, d_wc, meta.seg_offsets[best_seg],
-                seg_len, meta.seg_head_idx[best_seg], meta.seg_tail_idx[best_seg],
-                meta.seg_head_byte[best_seg], meta.seg_tail_byte[best_seg], meta.min_total_len,
-                meta.case_insensitive, d_cand_flags);
+            if (seg_len <= kFlatSwarMaxNeedle && d_wc == nullptr) {
+                const uint64_t tile_b = (scan_bytes > (64ULL << 20u)) ? 65536ULL : 32768ULL;
+                const uint64_t num_tiles = (scan_positions + tile_b - 1ULL) / tile_b;
+                const uint32_t swar_grid = static_cast<uint32_t>(
+                    num_tiles > 2048ULL ? 2048ULL : (num_tiles == 0ULL ? 1ULL : num_tiles));
+                if (meta.case_insensitive != 0u) {
+                    FlatSwarContainsKernel<true><<<swar_grid, kBlockThreads, 0, stream>>>(
+                        static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs,
+                        str_col->d_lens, str_col->d_valid_bits, rows, scan_bytes, d_pat,
+                        meta.seg_offsets[best_seg], seg_len, meta.min_total_len, d_cand_flags);
+                } else {
+                    FlatSwarContainsKernel<false><<<swar_grid, kBlockThreads, 0, stream>>>(
+                        static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs,
+                        str_col->d_lens, str_col->d_valid_bits, rows, scan_bytes, d_pat,
+                        meta.seg_offsets[best_seg], seg_len, meta.min_total_len, d_cand_flags);
+                }
+            } else {
+                const uint64_t num_tiles = (scan_positions + 32767ULL) / 32768ULL;
+                const uint32_t ht_grid = static_cast<uint32_t>(
+                    num_tiles > 2048ULL ? 2048ULL : (num_tiles == 0ULL ? 1ULL : num_tiles));
+                ByteParallelHeadTailBucketizeKernel<<<ht_grid, kBlockThreads, 0, stream>>>(
+                    static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
+                    str_col->d_valid_bits, rows, scan_bytes, d_pat, d_wc,
+                    meta.seg_offsets[best_seg], seg_len, meta.seg_head_idx[best_seg],
+                    meta.seg_tail_idx[best_seg], meta.seg_head_byte[best_seg],
+                    meta.seg_tail_byte[best_seg], meta.min_total_len, meta.case_insensitive,
+                    d_cand_flags);
+            }
             if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
             size_t exec_temp = temp_alloc;

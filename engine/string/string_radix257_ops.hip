@@ -87,18 +87,47 @@ __device__ __forceinline__ uint64_t EncodeRadix257(const uint8_t *bytes, uint32_
     return key;
 }
 
+__device__ __forceinline__ uint32_t ByteSwap32Dev(uint32_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    return __byte_perm(v, 0u, 0x0123u);
+#else
+    return __builtin_bswap32(v);
+#endif
+}
+
+__device__ __forceinline__ uint64_t ByteSwap64Dev(uint64_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    const uint32_t lo = __byte_perm(static_cast<uint32_t>(v), 0u, 0x0123u);
+    const uint32_t hi = __byte_perm(static_cast<uint32_t>(v >> 32u), 0u, 0x0123u);
+    return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
+
 // Big-endian 8-byte 0-padded prefix: (b0 << 56) | (b1 << 48) | ... | b7.
 // Monotonic under binary collation: Prefix64(a) < Prefix64(b) implies a < b.
 __device__ __forceinline__ uint64_t EncodePrefix64(const uint8_t *bytes, uint32_t len) {
+    if (len >= 8u) {
+        uint64_t w = 0ULL;
+        __builtin_memcpy(&w, bytes, 8u);
+        return ByteSwap64Dev(w);
+    }
     uint64_t pfx = 0ULL;
-    const uint32_t n = (len < 8u) ? len : 8u;
-    for (uint32_t k = 0u; k < n; ++k) {
+    uint32_t k = 0u;
+    if (len >= 4u) {
+        uint32_t w4 = 0u;
+        __builtin_memcpy(&w4, bytes, 4u);
+        pfx = static_cast<uint64_t>(ByteSwap32Dev(w4)) << 32u;
+        k = 4u;
+    }
+    for (; k < len; ++k) {
         pfx |= static_cast<uint64_t>(bytes[k]) << (56u - (k << 3u));
     }
     return pfx;
 }
 
-// Exact unsigned-byte lexicographical compare using Prefix64 fast path + tail verification.
+// Exact unsigned-byte lexicographical compare using Prefix64 fast path + 64-bit tail verification.
 __device__ __forceinline__ int8_t CompareStringsExact(const uint8_t *bytes,
                                                       uint32_t off_a,
                                                       uint32_t len_a,
@@ -121,7 +150,27 @@ __device__ __forceinline__ int8_t CompareStringsExact(const uint8_t *bytes,
     // Both lengths >= 8 and bytes [0..7] are guaranteed identical; compare from byte 8 onward.
     if (off_a == off_b && len_a == len_b) return int8_t{0};
     const uint32_t min_len = (len_a < len_b) ? len_a : len_b;
-    for (uint32_t k = 8u; k < min_len; ++k) {
+    uint32_t k = 8u;
+    for (; k + 8u <= min_len; k += 8u) {
+        uint64_t wa = 0ULL;
+        uint64_t wb = 0ULL;
+        __builtin_memcpy(&wa, pa + k, 8u);
+        __builtin_memcpy(&wb, pb + k, 8u);
+        if (wa != wb) {
+            return (ByteSwap64Dev(wa) < ByteSwap64Dev(wb)) ? int8_t{-1} : int8_t{1};
+        }
+    }
+    if (k + 4u <= min_len) {
+        uint32_t wa4 = 0u;
+        uint32_t wb4 = 0u;
+        __builtin_memcpy(&wa4, pa + k, 4u);
+        __builtin_memcpy(&wb4, pb + k, 4u);
+        if (wa4 != wb4) {
+            return (ByteSwap32Dev(wa4) < ByteSwap32Dev(wb4)) ? int8_t{-1} : int8_t{1};
+        }
+        k += 4u;
+    }
+    for (; k < min_len; ++k) {
         const uint8_t ca = pa[k];
         const uint8_t cb = pb[k];
         if (ca != cb) return (ca < cb) ? int8_t{-1} : int8_t{1};

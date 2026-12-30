@@ -176,6 +176,84 @@ __device__ __forceinline__ void ComputeDuckDbSliceBounds(uint32_t n, int64_t sta
     }
 }
 
+__device__ __forceinline__ uint64_t ReadU64Le(const uint8_t *p) {
+    uint64_t w = 0ULL;
+    __builtin_memcpy(&w, p, sizeof(uint64_t));
+    return w;
+}
+
+// 64-bit SWAR UTF-8 forward codepoint skipper: advances `need` codepoints from `pos`.
+__device__ __forceinline__ uint32_t AdvanceUtf8CpForwardSwar(const uint8_t *p, uint32_t len,
+                                                             uint32_t pos, uint32_t need) {
+    while (need > 0u && pos + 8u <= len) {
+        const uint64_t w = ReadU64Le(p + pos);
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            if (need >= 8u) {
+                need -= 8u;
+                pos += 8u;
+            } else {
+                pos += need;
+                need = 0u;
+                break;
+            }
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            const uint32_t cps =
+                8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+            if (need >= cps) {
+                need -= cps;
+                pos += 8u;
+            } else {
+                break;
+            }
+        }
+    }
+    while (pos < len) {
+        if ((p[pos] & 0xC0u) != 0x80u) {
+            if (need == 0u) return pos;
+            --need;
+        }
+        ++pos;
+    }
+    return len;
+}
+
+// 64-bit SWAR UTF-8 reverse codepoint skipper: moves `need` codepoints backward from `pos`.
+__device__ __forceinline__ uint32_t AdvanceUtf8CpBackwardSwar(const uint8_t *p, uint32_t pos,
+                                                              uint32_t need, uint32_t &rem_out) {
+    while (need > 0u && pos >= 8u) {
+        const uint64_t w = ReadU64Le(p + (pos - 8u));
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            if (need >= 8u) {
+                need -= 8u;
+                pos -= 8u;
+            } else {
+                pos -= need;
+                need = 0u;
+                break;
+            }
+        } else {
+            const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+            const uint32_t cps =
+                8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+            if (need > cps) {
+                need -= cps;
+                pos -= 8u;
+            } else {
+                break;
+            }
+        }
+    }
+    while (need > 0u && pos > 0u) {
+        --pos;
+        if ((p[pos] & 0xC0u) != 0x80u) {
+            --need;
+        }
+    }
+    rem_out = need;
+    return pos;
+}
+
 __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *chars, uint32_t row_beg,
                                                         uint32_t row_len, int64_t start_pos,
                                                         int64_t slice_len, uint8_t is_utf8,
@@ -195,89 +273,139 @@ __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *chars, ui
     }
 
     const uint8_t *p = chars + row_beg;
-    uint32_t cp_start = 0u;
-    uint32_t cp_end = 0u;
-    bool to_end = false;
-
     if (start_pos >= 0) {
-        const int64_t start0 = start_pos - 1;
-        if (start0 >= static_cast<int64_t>(row_len)) {
-            out_beg = row_beg;
-            out_len = 0u;
-            return;
-        }
-        if (start0 < 0) {
-            // start_pos == 0 -> start0 == -1
-            cp_start = 0u;
-            if (slice_len < 0) {
-                to_end = true;
-            } else if (slice_len <= 1) {
+        uint32_t cp_start = 0u;
+        uint64_t take = 0ULL;
+        const bool to_end = (slice_len < 0);
+        if (start_pos == 0) {
+            if (!to_end) {
+                if (slice_len <= 1) {
+                    out_beg = row_beg;
+                    out_len = 0u;
+                    return;
+                }
+                take = static_cast<uint64_t>(slice_len - 1);
+            }
+        } else {
+            const uint64_t target_cs = static_cast<uint64_t>(start_pos - 1);
+            if (target_cs >= static_cast<uint64_t>(row_len)) {
                 out_beg = row_beg;
                 out_len = 0u;
                 return;
-            } else {
-                const uint64_t e64 = static_cast<uint64_t>(slice_len) - 1ULL;
-                if (e64 >= static_cast<uint64_t>(row_len)) {
-                    to_end = true;
-                } else {
-                    cp_end = static_cast<uint32_t>(e64);
-                }
             }
-        } else {
-            cp_start = static_cast<uint32_t>(start0);
-            if (slice_len < 0) {
-                to_end = true;
-            } else {
-                const uint64_t e64 =
-                    static_cast<uint64_t>(cp_start) + static_cast<uint64_t>(slice_len);
-                if (e64 >= static_cast<uint64_t>(row_len)) {
-                    to_end = true;
-                } else {
-                    cp_end = static_cast<uint32_t>(e64);
-                }
-            }
+            cp_start = static_cast<uint32_t>(target_cs);
+            if (!to_end) take = static_cast<uint64_t>(slice_len);
         }
-    } else {
-        const uint32_t total_cp = CountUtf8CodepointsDev(p, row_len);
-        ComputeDuckDbSliceBounds(total_cp, start_pos, slice_len, cp_start, cp_end);
-        if (cp_end <= cp_start) {
+        const uint32_t byte_start =
+            (cp_start == 0u) ? 0u : AdvanceUtf8CpForwardSwar(p, row_len, 0u, cp_start);
+        if (byte_start >= row_len) {
             out_beg = row_beg;
             out_len = 0u;
             return;
         }
-        if (cp_end >= total_cp) {
-            to_end = true;
+        if (to_end || take >= static_cast<uint64_t>(row_len - byte_start)) {
+            out_beg = row_beg + byte_start;
+            out_len = row_len - byte_start;
+            return;
         }
-    }
-
-    if (cp_start == 0u && to_end) {
-        out_beg = row_beg;
-        out_len = row_len;
+        const uint32_t byte_end =
+            AdvanceUtf8CpForwardSwar(p, row_len, byte_start, static_cast<uint32_t>(take));
+        if (byte_end <= byte_start) {
+            out_beg = row_beg;
+            out_len = 0u;
+        } else {
+            out_beg = row_beg + byte_start;
+            out_len = byte_end - byte_start;
+        }
         return;
     }
 
-    uint32_t cp_idx = 0u;
-    uint32_t byte_start = row_len;
-    uint32_t byte_end = row_len;
-    for (uint32_t k = 0u; k < row_len; ++k) {
-        if ((p[k] & 0xC0u) != 0x80u) {
-            if (cp_idx == cp_start) {
-                byte_start = k;
-                if (to_end) break;
-            }
-            if (!to_end && cp_idx == cp_end) {
-                byte_end = k;
-                break;
-            }
-            ++cp_idx;
+    // Single-pass 64-bit SWAR reverse scan for negative start_pos (avoids full CountUtf8).
+    const uint64_t neg_off = static_cast<uint64_t>(-(start_pos + 1)) + 1ULL;
+    if (slice_len < 0 || static_cast<uint64_t>(slice_len) >= neg_off) {
+        if (neg_off >= static_cast<uint64_t>(row_len)) {
+            out_beg = row_beg;
+            out_len = row_len;
+            return;
         }
+        uint32_t rem = 0u;
+        const uint32_t byte_start =
+            AdvanceUtf8CpBackwardSwar(p, row_len, static_cast<uint32_t>(neg_off), rem);
+        out_beg = row_beg + byte_start;
+        out_len = row_len - byte_start;
+        return;
     }
-    if (byte_start >= byte_end) {
+    const uint64_t ulen = static_cast<uint64_t>(slice_len);
+    const uint64_t end_from_right = neg_off - ulen;
+    if (end_from_right >= static_cast<uint64_t>(row_len)) {
+        out_beg = row_beg;
+        out_len = 0u;
+        return;
+    }
+    uint32_t rem_end = 0u;
+    const uint32_t byte_end =
+        AdvanceUtf8CpBackwardSwar(p, row_len, static_cast<uint32_t>(end_from_right), rem_end);
+    if (rem_end > 0u || byte_end == 0u) {
+        out_beg = row_beg;
+        out_len = 0u;
+        return;
+    }
+    uint32_t byte_start = 0u;
+    if (ulen < static_cast<uint64_t>(byte_end)) {
+        uint32_t rem_start = 0u;
+        byte_start = AdvanceUtf8CpBackwardSwar(p, byte_end, static_cast<uint32_t>(ulen), rem_start);
+    }
+    if (byte_end <= byte_start) {
         out_beg = row_beg;
         out_len = 0u;
     } else {
         out_beg = row_beg + byte_start;
         out_len = byte_end - byte_start;
+    }
+}
+
+__device__ __forceinline__ void ComputeLeftRightSpanSwarDev(const uint8_t *p, uint32_t len,
+                                                            int64_t n, bool is_right,
+                                                            uint32_t &rel_off, uint32_t &out_len) {
+    rel_off = 0u;
+    out_len = 0u;
+    if (len == 0u || n == 0) return;
+    if (!is_right) {
+        if (n > 0) {
+            const uint64_t keep = static_cast<uint64_t>(n);
+            if (keep >= static_cast<uint64_t>(len)) {
+                out_len = len;
+                return;
+            }
+            out_len = AdvanceUtf8CpForwardSwar(p, len, 0u, static_cast<uint32_t>(keep));
+            return;
+        }
+        const uint64_t drop = static_cast<uint64_t>(-(n + 1)) + 1ULL;
+        if (drop >= static_cast<uint64_t>(len)) return;
+        uint32_t rem = 0u;
+        const uint32_t end_b =
+            AdvanceUtf8CpBackwardSwar(p, len, static_cast<uint32_t>(drop), rem);
+        if (rem == 0u && end_b > 0u) out_len = end_b;
+        return;
+    }
+    if (n > 0) {
+        const uint64_t keep = static_cast<uint64_t>(n);
+        if (keep >= static_cast<uint64_t>(len)) {
+            out_len = len;
+            return;
+        }
+        uint32_t rem = 0u;
+        const uint32_t beg = AdvanceUtf8CpBackwardSwar(p, len, static_cast<uint32_t>(keep), rem);
+        rel_off = beg;
+        out_len = len - beg;
+        return;
+    }
+    const uint64_t drop = static_cast<uint64_t>(-(n + 1)) + 1ULL;
+    if (drop >= static_cast<uint64_t>(len)) return;
+    const uint32_t beg = AdvanceUtf8CpForwardSwar(p, len, 0u, static_cast<uint32_t>(drop));
+    if (beg < len) {
+        rel_off = beg;
+        out_len = len - beg;
     }
 }
 
@@ -300,15 +428,7 @@ __device__ __forceinline__ uint64_t HashBytes64Dev(const uint8_t *bytes, uint32_
     uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(len) * 0xBF58476D1CE4E5B9ULL);
     uint32_t pos = begin;
     while (pos + 8u <= end) {
-        const uint64_t w =
-            static_cast<uint64_t>(bytes[pos]) |
-            (static_cast<uint64_t>(bytes[pos + 1u]) << 8u) |
-            (static_cast<uint64_t>(bytes[pos + 2u]) << 16u) |
-            (static_cast<uint64_t>(bytes[pos + 3u]) << 24u) |
-            (static_cast<uint64_t>(bytes[pos + 4u]) << 32u) |
-            (static_cast<uint64_t>(bytes[pos + 5u]) << 40u) |
-            (static_cast<uint64_t>(bytes[pos + 6u]) << 48u) |
-            (static_cast<uint64_t>(bytes[pos + 7u]) << 56u);
+        const uint64_t w = ReadU64Le(bytes + pos);
         h ^= w;
         h *= 0x9E3779B185EBCA87ULL;
         h ^= h >> 31u;
@@ -438,18 +558,165 @@ __global__ void HostExtractSpanPassKernel(const uint8_t *char_arr, const uint32_
     }
 }
 
-// Coalesced byte-parallel copy kernel: 1 thread per output byte, mapped via bucketize.
+constexpr uint32_t kCopyTileBytes = 8192u;
+constexpr uint32_t kCopySmemRows = 512u;
+
+__device__ __forceinline__ void CopyBytesBulkAligned(uint8_t *__restrict__ dp,
+                                                     const uint8_t *__restrict__ sp,
+                                                     uint32_t len) {
+    uint32_t j = 0u;
+    if (len >= 16u) {
+        const uint32_t mis = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dp) & 7u);
+        if (mis != 0u) {
+            const uint32_t head = 8u - mis;
+            for (; j < head; ++j) dp[j] = sp[j];
+        }
+        for (; j + 8u <= len; j += 8u) {
+            uint64_t w8 = 0ULL;
+            __builtin_memcpy(&w8, sp + j, 8u);
+            *reinterpret_cast<uint64_t *>(dp + j) = w8;
+        }
+    }
+    if (j + 4u <= len && (reinterpret_cast<uintptr_t>(dp + j) & 3u) == 0u) {
+        for (; j + 4u <= len; j += 4u) {
+            uint32_t w4 = 0u;
+            __builtin_memcpy(&w4, sp + j, 4u);
+            *reinterpret_cast<uint32_t *>(dp + j) = w4;
+        }
+    }
+    for (; j < len; ++j) dp[j] = sp[j];
+}
+
+__device__ __forceinline__ void CoopCopySpanBulk(uint8_t *__restrict__ dst,
+                                                 const uint8_t *__restrict__ src, uint32_t len,
+                                                 uint32_t tid) {
+    if (len < 32u) {
+        for (uint32_t i = tid; i < len; i += kBlockThreads) dst[i] = src[i];
+        return;
+    }
+    const uint32_t head =
+        static_cast<uint32_t>((8u - (reinterpret_cast<uintptr_t>(dst) & 7u)) & 7u);
+    if (tid < head) dst[tid] = src[tid];
+    const uint32_t rem = len - head;
+    const uint32_t body_bytes = rem & ~7u;
+    for (uint32_t off = tid * 8u; off < body_bytes; off += kBlockThreads * 8u) {
+        uint64_t w8 = 0ULL;
+        __builtin_memcpy(&w8, src + head + off, 8u);
+        *reinterpret_cast<uint64_t *>(dst + head + off) = w8;
+    }
+    const uint32_t tail_off = head + body_bytes;
+    const uint32_t tail_len = len - tail_off;
+    if (tid < tail_len) dst[tail_off + tid] = src[tail_off + tid];
+}
+
+// CTA-tiled merge-path bulk copy kernel: binary-searches dst_offsets twice per 8 KB output tile,
+// caches tile row offsets & source spans in SMEM, and copies via aligned 64-bit/32-bit bulk stores.
 __global__ void CopySpansByteCoalescedKernel(const uint8_t *__restrict__ src_chars,
                                              const uint32_t *__restrict__ src_span_beg,
                                              const uint32_t *__restrict__ dst_offsets,
                                              uint64_t row_count, uint64_t total_out_bytes,
                                              uint8_t *__restrict__ dst_chars) {
-    TENZZA_S2_GRID_STRIDE(out_pos, total_out_bytes) {
-        const uint64_t row_id =
-            BucketizeRowByBytePos(dst_offsets, row_count, static_cast<uint32_t>(out_pos));
-        if (row_id < row_count) {
-            const uint32_t rel = static_cast<uint32_t>(out_pos) - dst_offsets[row_id];
-            dst_chars[out_pos] = src_chars[src_span_beg[row_id] + rel];
+    __shared__ uint64_t s_row_lo;
+    __shared__ uint64_t s_row_hi;
+    __shared__ uint32_t s_dst_off[kCopySmemRows + 1u];
+    __shared__ uint32_t s_src_beg[kCopySmemRows];
+    __shared__ uint32_t s_has_long;
+
+    if (row_count == 0ULL || total_out_bytes == 0ULL) return;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_out_bytes + static_cast<uint64_t>(kCopyTileBytes) - 1ULL) / kCopyTileBytes;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kCopyTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kCopyTileBytes) < total_out_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kCopyTileBytes))
+                : total_out_bytes;
+
+        __syncthreads();
+        if (tid == 0u) {
+            s_row_lo =
+                BucketizeRowByBytePos(dst_offsets, row_count, static_cast<uint32_t>(tile_b0));
+        } else if (tid == 1u) {
+            s_row_hi =
+                BucketizeRowByBytePos(dst_offsets, row_count, static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+
+        const uint64_t r_lo = s_row_lo;
+        const uint64_t r_hi = s_row_hi;
+        if (r_lo >= row_count || r_hi >= row_count || r_lo > r_hi) continue;
+
+        const uint64_t tile_rows = r_hi - r_lo + 1ULL;
+        if (tile_rows == 1ULL) {
+            const uint32_t d0 = dst_offsets[r_lo];
+            const uint32_t sb = src_span_beg[r_lo];
+            const uint32_t copy_len = static_cast<uint32_t>(tile_b1 - tile_b0);
+            const uint32_t src_off = sb + static_cast<uint32_t>(tile_b0 - static_cast<uint64_t>(d0));
+            CoopCopySpanBulk(dst_chars + tile_b0, src_chars + src_off, copy_len, tid);
+            continue;
+        }
+
+        const uint32_t tb0_u32 = static_cast<uint32_t>(tile_b0);
+        const uint32_t tb1_u32 = static_cast<uint32_t>(tile_b1);
+        for (uint64_t rb = r_lo; rb <= r_hi; rb += kCopySmemRows) {
+            const uint32_t batch_rows = static_cast<uint32_t>(
+                (static_cast<uint64_t>(kCopySmemRows) < (r_hi - rb + 1ULL))
+                    ? static_cast<uint64_t>(kCopySmemRows)
+                    : (r_hi - rb + 1ULL));
+            for (uint32_t i = tid; i <= batch_rows; i += kBlockThreads) {
+                s_dst_off[i] = dst_offsets[rb + static_cast<uint64_t>(i)];
+            }
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                s_src_beg[i] = src_span_beg[rb + static_cast<uint64_t>(i)];
+            }
+            if (tid == 0u) s_has_long = 0u;
+            __syncthreads();
+
+            if (batch_rows < 64u) {
+                for (uint32_t i = 0u; i < batch_rows; ++i) {
+                    const uint32_t d0 = s_dst_off[i];
+                    const uint32_t d1 = s_dst_off[i + 1u];
+                    const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                    const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                    if (out_lo >= out_hi) continue;
+                    const uint32_t len = out_hi - out_lo;
+                    const uint32_t src_lo = s_src_beg[i] + (out_lo - d0);
+                    CoopCopySpanBulk(dst_chars + out_lo, src_chars + src_lo, len, tid);
+                }
+            } else {
+                for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                    const uint32_t d0 = s_dst_off[i];
+                    const uint32_t d1 = s_dst_off[i + 1u];
+                    const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                    const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                    if (out_lo >= out_hi) continue;
+                    const uint32_t len = out_hi - out_lo;
+                    if (len >= 256u) {
+                        atomicOr(&s_has_long, 1u);
+                    } else {
+                        const uint32_t src_lo = s_src_beg[i] + (out_lo - d0);
+                        CopyBytesBulkAligned(dst_chars + out_lo, src_chars + src_lo, len);
+                    }
+                }
+                __syncthreads();
+                if (s_has_long != 0u) {
+                    for (uint32_t i = 0u; i < batch_rows; ++i) {
+                        const uint32_t d0 = s_dst_off[i];
+                        const uint32_t d1 = s_dst_off[i + 1u];
+                        const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                        const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                        if (out_lo >= out_hi) continue;
+                        const uint32_t len = out_hi - out_lo;
+                        if (len >= 256u) {
+                            const uint32_t src_lo = s_src_beg[i] + (out_lo - d0);
+                            CoopCopySpanBulk(dst_chars + out_lo, src_chars + src_lo, len, tid);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
         }
     }
 }
@@ -553,7 +820,7 @@ __global__ void LeftRightSpanPassKernel(const uint8_t *char_arr, const uint32_t 
             uint32_t len = 0u;
             LoadRowSpan(offsets, lengths, r, beg, len);
             uint32_t rel = 0u;
-            tenzza::string::utf8_case::ComputeLeftRightSpanUtf8(
+            ComputeLeftRightSpanSwarDev(
                 (len > 0u) ? (char_arr + beg) : nullptr, len, count_n, is_right != 0u, rel,
                 out_len);
             out_beg = beg + rel;
@@ -924,7 +1191,11 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
                 static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
                 d_span_len, rows, static_cast<uint8_t *>(dst_out->d_data));
         } else {
-            CopySpansByteCoalescedKernel<<<GridBlocksFor(total_out_bytes), kBlockThreads, 0, stream>>>(
+            const uint64_t copy_tiles =
+                (total_out_bytes + static_cast<uint64_t>(kCopyTileBytes) - 1ULL) / kCopyTileBytes;
+            const uint32_t copy_grid = static_cast<uint32_t>(
+                copy_tiles > 4096ULL ? 4096ULL : (copy_tiles == 0ULL ? 1ULL : copy_tiles));
+            CopySpansByteCoalescedKernel<<<copy_grid, kBlockThreads, 0, stream>>>(
                 static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs, rows,
                 total_out_bytes, static_cast<uint8_t *>(dst_out->d_data));
         }

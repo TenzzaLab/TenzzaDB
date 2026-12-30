@@ -75,6 +75,21 @@ TENZZA_GSTR_HD inline uint32_t GermanStrByteSwap32(uint32_t v) {
 #endif
 }
 
+TENZZA_GSTR_HD inline uint64_t GermanStrByteSwap64(uint64_t v) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__)
+    const uint32_t lo = __byte_perm(static_cast<uint32_t>(v), 0u, 0x0123u);
+    const uint32_t hi = __byte_perm(static_cast<uint32_t>(v >> 32u), 0u, 0x0123u);
+    return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+#elif defined(__HIP_DEVICE_COMPILE__) || defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(v);
+#else
+    return ((v & 0x00000000000000FFULL) << 56u) | ((v & 0x000000000000FF00ULL) << 40u) |
+           ((v & 0x0000000000FF0000ULL) << 24u) | ((v & 0x00000000FF000000ULL) << 8u) |
+           ((v & 0x000000FF00000000ULL) >> 8u) | ((v & 0x0000FF0000000000ULL) >> 24u) |
+           ((v & 0x00FF000000000000ULL) >> 40u) | ((v & 0xFF00000000000000ULL) >> 56u);
+#endif
+}
+
 TENZZA_GSTR_HD inline uint64_t GermanStrSplitMix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -240,14 +255,15 @@ TENZZA_GSTR_HD inline int GermanStrCompare(const TenzzaGermanStr16 &a,
     const uint32_t la = a.len;
     const uint32_t lb = b.len;
     if (la <= kGermanStrInlineMax && lb <= kGermanStrInlineMax) {
-        const GermanStrWords4 wa = UnpackGermanStrWords(a);
-        const GermanStrWords4 wb = UnpackGermanStrWords(b);
-        const uint32_t az_be = GermanStrByteSwap32(wa.z);
-        const uint32_t bz_be = GermanStrByteSwap32(wb.z);
-        if (az_be != bz_be) return (az_be < bz_be) ? -1 : 1;
-        const uint32_t aw_be = GermanStrByteSwap32(wa.w);
-        const uint32_t bw_be = GermanStrByteSwap32(wb.w);
-        if (aw_be != bw_be) return (aw_be < bw_be) ? -1 : 1;
+        uint64_t ta = 0ULL;
+        uint64_t tb = 0ULL;
+        memcpy(&ta, a.u.inl_tail, 8u);
+        memcpy(&tb, b.u.inl_tail, 8u);
+        if (ta != tb) {
+            const uint64_t ta_be = GermanStrByteSwap64(ta);
+            const uint64_t tb_be = GermanStrByteSwap64(tb);
+            return (ta_be < tb_be) ? -1 : 1;
+        }
         return (la < lb) ? -1 : ((la > lb) ? 1 : 0);
     }
     // At least one string has len > 12 and bytes [0..3] (zero-padded) matched.
@@ -256,22 +272,28 @@ TENZZA_GSTR_HD inline int GermanStrCompare(const TenzzaGermanStr16 &a,
     if (la <= kGermanStrInlineMax) {
         const uint8_t *pb = b.u.ptr;
         if (pb != nullptr) {
-            for (uint32_t i = 4u; i < la; ++i) {
-                const uint8_t ca = a.u.inl_tail[i - 4u];
-                const uint8_t cb = pb[i];
-                if (ca != cb) return (ca < cb) ? -1 : 1;
-            }
+            uint64_t ta = 0ULL;
+            uint64_t tb = 0ULL;
+            memcpy(&ta, a.u.inl_tail, 8u);
+            memcpy(&tb, pb + 4u, 8u); // safe: lb > 12 guarantees >= 9 bytes at pb + 4
+            const uint64_t mask = (~0ULL) << ((kGermanStrInlineMax - la) * 8u);
+            const uint64_t ta_be = GermanStrByteSwap64(ta) & mask;
+            const uint64_t tb_be = GermanStrByteSwap64(tb) & mask;
+            if (ta_be != tb_be) return (ta_be < tb_be) ? -1 : 1;
         }
         return -1; // la <= 12 < lb and bytes [0..la-1] matched
     }
     if (lb <= kGermanStrInlineMax) {
         const uint8_t *pa = a.u.ptr;
         if (pa != nullptr) {
-            for (uint32_t i = 4u; i < lb; ++i) {
-                const uint8_t ca = pa[i];
-                const uint8_t cb = b.u.inl_tail[i - 4u];
-                if (ca != cb) return (ca < cb) ? -1 : 1;
-            }
+            uint64_t ta = 0ULL;
+            uint64_t tb = 0ULL;
+            memcpy(&ta, pa + 4u, 8u); // safe: la > 12 guarantees >= 9 bytes at pa + 4
+            memcpy(&tb, b.u.inl_tail, 8u);
+            const uint64_t mask = (~0ULL) << ((kGermanStrInlineMax - lb) * 8u);
+            const uint64_t ta_be = GermanStrByteSwap64(ta) & mask;
+            const uint64_t tb_be = GermanStrByteSwap64(tb) & mask;
+            if (ta_be != tb_be) return (ta_be < tb_be) ? -1 : 1;
         }
         return 1; // lb <= 12 < la and bytes [0..lb-1] matched
     }
@@ -292,12 +314,22 @@ TENZZA_GSTR_HD inline int GermanStrCompare(const TenzzaGermanStr16 &a,
         memcpy(&va, pa + i, 8u);
         memcpy(&vb, pb + i, 8u);
         if (va != vb) {
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                const uint8_t ca = pa[i + k];
-                const uint8_t cb = pb[i + k];
-                if (ca != cb) return (ca < cb) ? -1 : 1;
-            }
+            const uint64_t ba = GermanStrByteSwap64(va);
+            const uint64_t bb = GermanStrByteSwap64(vb);
+            return (ba < bb) ? -1 : 1;
         }
+    }
+    if (i + 4u <= min_len) {
+        uint32_t va4 = 0u;
+        uint32_t vb4 = 0u;
+        memcpy(&va4, pa + i, 4u);
+        memcpy(&vb4, pb + i, 4u);
+        if (va4 != vb4) {
+            const uint32_t ba4 = GermanStrByteSwap32(va4);
+            const uint32_t bb4 = GermanStrByteSwap32(vb4);
+            return (ba4 < bb4) ? -1 : 1;
+        }
+        i += 4u;
     }
     for (; i < min_len; ++i) {
         if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
@@ -348,7 +380,17 @@ TENZZA_GSTR_HD inline uint64_t GermanStrHash64(const TenzzaGermanStr16 &s) {
             w0 >>= 8u;
         }
         const uint8_t *p = s.u.ptr;
-        for (uint32_t i = 4u; i < len; ++i) {
+        uint32_t i = 4u;
+        for (; i + 8u <= len; i += 8u) {
+            uint64_t chunk = 0ULL;
+            memcpy(&chunk, p + i, 8u);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                h ^= (chunk & 0xFFULL);
+                h *= 0x100000001B3ULL;
+                chunk >>= 8u;
+            }
+        }
+        for (; i < len; ++i) {
             h ^= static_cast<uint64_t>(p[i]);
             h *= 0x100000001B3ULL;
         }
