@@ -7,6 +7,7 @@
 #pragma once
 
 #include "common/config_flags.hpp"
+#include "common/telemetry_and_profile.hpp"
 #include "plan/expr_exec_plan.hpp"
 #include "storage/compressed_storage_source.hpp"
 #include "tenzza_agg_api.h"
@@ -1060,6 +1061,10 @@ struct ExecNode {
     // Phase-2 cost-model statistics & physical plan selection payload
     EstimatedNodeStats est_stats;
     PhysicalNodePlan phys_plan;
+    bool post_opt_completed = false;
+    uint64_t post_opt_signature = 0ULL;
+    uint32_t post_opt_invocations = 0u;
+    PlanningTelemetry post_opt_telemetry;
 
     ExecNode()
         : kind(ExecNodeKind::EMPTY_RESULT),
@@ -1525,5 +1530,14 @@ inline std::string AugmentProfileJsonWithAttribution(std::string json,
 // aot_gate_class, data_feature_trust, and [OWNER:*] attribution fields.
 std::string SerializeExecNodePlanJson(const ExecNode &root);
 
+inline uint64_t ComputeExecPostOptSignature(int32_t dev, ExecutionTier tier, TenzzaSchedulerPolicy sched, uint64_t morsel_rows,
+                                            uint64_t vram_budget, uint32_t flags, const std::string &forced, const std::vector<std::string> &rules) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    mix(static_cast<uint32_t>(dev)); mix(static_cast<uint64_t>(tier)); mix(static_cast<uint64_t>(sched)); mix(morsel_rows); mix(vram_budget); mix(flags);
+    for (size_t i = 0u; i < forced.size(); ++i) mix(static_cast<unsigned char>(forced[i]));
+    mix(0xFFULL); for (size_t i = 0u; i < rules.size(); ++i) { for (size_t j = 0u; j < rules[i].size(); ++j) mix(static_cast<unsigned char>(rules[i][j])); mix(0xFEULL); }
+    return h ? h : 1ULL;
+}
 } // namespace tenzza
 } // namespace duckdb

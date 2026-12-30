@@ -2324,6 +2324,75 @@ void TestZt09DispatchEnumsAndConservativeGateInvariants() {
                "ZT-09: selector stamps Window/TopN/Distinct/SetOp dispatch & refuses Class-B on UnverifiedEstimate");
 }
 
+void TestPostOptStampAndSignatureInvalidation() {
+    vector<LogicalType> t2 = {LogicalType::INTEGER, LogicalType::BIGINT};
+    auto scan = MakeSyntheticScan(810, 50000ULL, t2);
+    CHECK_TRUE(!scan->post_opt_completed && scan->post_opt_signature == 0ULL && scan->post_opt_invocations == 0u,
+               "P0-5: fresh ExecNode starts unstamped with 0 post_opt_invocations");
+    std::vector<std::string> no_rules;
+    std::vector<std::string> dis_dict = {"DictPropagation"};
+    const uint64_t base_sig = ComputeExecPostOptSignature(
+        0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 0u, "", no_rules);
+    CHECK_TRUE(base_sig != 0ULL && base_sig == ComputeExecPostOptSignature(
+                   0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 0u, "", no_rules),
+               "P0-5: ComputeExecPostOptSignature is non-zero and deterministic");
+    CHECK_TRUE(base_sig != ComputeExecPostOptSignature(1, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 0u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 0u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::CPU, 0ULL, 0ULL, 0u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::GPU, 0ULL, 0ULL, 0u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 65536ULL, 0ULL, 0u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 512ULL << 20, 0u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 1u, "", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 0u, "expr.e3_bytecode_vm", no_rules) &&
+               base_sig != ComputeExecPostOptSignature(0, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, 0ULL, 0ULL, 0u, "", dis_dict),
+               "P0-5: post_opt_signature changes on every dynamic policy/setting input");
+
+    // Simulate hook -> executor skip when unchanged, and re-run when tier or policy changes.
+    auto run_guarded = [&](ExecNode &n, ExecutionTier tier, TenzzaSchedulerPolicy sched,
+                           const std::vector<std::string> &rules) {
+        const uint64_t sig = ComputeExecPostOptSignature(0, tier, sched, 0ULL, 0ULL, 0u, "", rules);
+        if (n.post_opt_completed && n.post_opt_signature == sig) return;
+        PhysicalSelectorInput in; in.hw = MakeTestDiscreteGpuHw(8ULL); in.hw_explicit = true;
+        in.execution_tier = tier; in.disabled_rules = rules;
+        PhysicalPlanSelectionReport rep;
+        const bool ok = PhysicalPlanSelector::Select(n, in, rep) && rep.ok;
+        n.post_opt_invocations++;
+        n.post_opt_completed = ok;
+        n.post_opt_signature = ok ? sig : 0ULL;
+        if (ok) {
+            n.post_opt_telemetry = rep.telemetry;
+            n.post_opt_telemetry.execution_tier = tier;
+            n.post_opt_telemetry.disabled_rules = FormatCanonicalDisabledRules(rules);
+        }
+    };
+    run_guarded(*scan, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, no_rules);
+    CHECK_TRUE(scan->post_opt_completed && scan->post_opt_invocations == 1u &&
+                   scan->phys_plan.execution_tier == ExecutionTier::Tier2Spec &&
+                   scan->post_opt_telemetry.disabled_rules.empty(),
+               "P0-5: initial guarded post-opt stamps node with 1 invocation and clean telemetry");
+    run_guarded(*scan, ExecutionTier::Tier2Spec, TenzzaSchedulerPolicy::AUTO, no_rules);
+    CHECK_TRUE(scan->post_opt_invocations == 1u && scan->post_opt_telemetry.disabled_rules.empty(),
+               "P0-5: matching signature skips redundant 2nd post-opt pass and preserves node telemetry");
+    run_guarded(*scan, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::AUTO, no_rules);
+    CHECK_TRUE(scan->post_opt_invocations == 2u &&
+                   scan->phys_plan.execution_tier == ExecutionTier::Tier1Base,
+               "P0-5: tier change invalidates signature and re-runs post-opt");
+    run_guarded(*scan, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::CPU, no_rules);
+    CHECK_TRUE(scan->post_opt_invocations == 3u,
+               "P0-5: scheduler policy change invalidates signature and re-runs post-opt");
+    run_guarded(*scan, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::CPU, dis_dict);
+    CHECK_TRUE(scan->post_opt_invocations == 4u &&
+                   scan->post_opt_telemetry.disabled_rules == "DictPropagation",
+               "P0-5: disabled_rules change invalidates signature and re-runs post-opt");
+    run_guarded(*scan, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::CPU, dis_dict);
+    CHECK_TRUE(scan->post_opt_invocations == 4u &&
+                   scan->post_opt_telemetry.disabled_rules == "DictPropagation",
+               "P0-5: re-execution under unchanged updated policy skips duplicate post-opt");
+    run_guarded(*scan, ExecutionTier::Tier1Base, TenzzaSchedulerPolicy::CPU, no_rules);
+    CHECK_TRUE(scan->post_opt_invocations == 5u && scan->post_opt_telemetry.disabled_rules.empty(),
+               "P0-5: resetting disabled_rules clears node telemetry cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -2333,8 +2402,9 @@ int main() {
     TestPlannerSelectedAotAndFailClosedForcedVariant(); TestPlanningLatencyAndVramPrecheckAndMorselSizing();
     TestAqePolicyOptimizerPipelineAndWhiteBoxJson(); TestReviewRegressionsP1AndP2();
     TestZt01ConservativeAotGateAndAttribution(); TestZt09DispatchEnumsAndConservativeGateInvariants();
+    TestPostOptStampAndSignatureInvalidation();
     if (g_failures == 0) {
-        std::cout << "[PASS] tenzza_physical_plan_selector_test (Part 1 + Part 2 + ZT-01 + ZT-09: all 12 suites passed)" << std::endl;
+        std::cout << "[PASS] tenzza_physical_plan_selector_test (Part 1 + Part 2 + ZT-01 + ZT-09 + P0-5: all 13 suites passed)" << std::endl;
         return 0;
     }
     std::cerr << "[FAIL] tenzza_physical_plan_selector_test: " << g_failures << " failure(s)" << std::endl;

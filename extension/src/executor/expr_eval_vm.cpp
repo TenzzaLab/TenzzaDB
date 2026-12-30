@@ -824,6 +824,27 @@ void CollectReferencedInputCols(const Expression &expr, const DeviceTable &input
     fused_stage_op::CollectExprColRefs(input, expr, col_needed, &all_resolved);
 }
 
+bool ProgramProvenNonNull(const TenzzaExprProgramDesc &eff, const std::vector<const DeviceColumn *> &cins, TenzzaDType out_dt) {
+    if (out_dt == TENZZA_DTYPE_VARCHAR || (eff.flags & (TENZZA_EXPR_FLAG_PRODUCES_VARCHAR | ::tenzza::try_evaluation::kExprNullOnError)) != 0u || !eff.num_instructions) return false;
+    for (size_t i = 0u; i < cins.size(); ++i) if (!cins[i] || cins[i]->has_nulls || cins[i]->ValidBitsPtr() != nullptr) return false;
+    for (uint16_t pc = 0u; pc < eff.num_instructions; ++pc) {
+        const TenzzaExprInstr &ins = eff.instructions[pc];
+        switch (ins.opcode) {
+        case TENZZA_EOP_COLUMN: case TENZZA_EOP_REFERENCE: case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY: case TENZZA_EOP_NEG: case TENZZA_EOP_ABS:
+        case TENZZA_EOP_DECIMAL_ADD: case TENZZA_EOP_DECIMAL_SUBTRACT: case TENZZA_EOP_DECIMAL_MULTIPLY: case TENZZA_EOP_DECIMAL128_ADD: case TENZZA_EOP_DECIMAL128_SUB: case TENZZA_EOP_DECIMAL128_MUL:
+        case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL: case TENZZA_EOP_LESS_THAN: case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
+        case TENZZA_EOP_AND: case TENZZA_EOP_OR: case TENZZA_EOP_NOT: case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL: case TENZZA_EOP_IS_DISTINCT_FROM: case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
+        case TENZZA_EOP_IS_TRUE: case TENZZA_EOP_IS_FALSE: case TENZZA_EOP_IS_NOT_TRUE: case TENZZA_EOP_IS_NOT_FALSE:
+        case TENZZA_EOP_GREATEST: case TENZZA_EOP_LEAST: case TENZZA_EOP_BIT_AND: case TENZZA_EOP_BIT_OR: case TENZZA_EOP_BIT_XOR: case TENZZA_EOP_BIT_NOT: break;
+        case TENZZA_EOP_CONSTANT: if ((ins.flags & 1u) != 0u) return false; break;
+        case TENZZA_EOP_CAST: if ((ins.flags & expr_cast::kLogicalCast) != 0u || ins.aux_u8 > TENZZA_DTYPE_BOOL || ins.result_type > TENZZA_DTYPE_BOOL) return false; break;
+        case TENZZA_EOP_CASE_WHEN: if (ins.src2_reg == 0xFFu) return false; break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 } // namespace expr_eval_detail
 
 using namespace expr_eval_detail;
@@ -885,7 +906,8 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state, const TenzzaExprPr
                       out_dt == TENZZA_DTYPE_VARCHAR || any_i128;
     const bool allow_e5 = out_dt != TENZZA_DTYPE_VARCHAR && !(eff.flags & TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR) &&
                           (state.forced_variant == "expr.e5_jit" || !any_fx_ref);
-    DeviceColumn dst = AllocateDeviceColumn(out_logical_type, out_dt, n, max_vc, true, state.device_id);
+    const bool alloc_valid_bits = !ProgramProvenNonNull(eff, cins, out_dt);
+    DeviceColumn dst = AllocateDeviceColumn(out_logical_type, out_dt, n, max_vc, alloc_valid_bits, state.device_id);
     TenzzaColumnView dv = dst.MakeMutableView();
     const fused_stage_op::FusedStageExecContext sc(state);
     auto dp = fused_stage_op::ResolveRuntimeExprDispatchPlan(
@@ -950,7 +972,7 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state, const TenzzaExprPr
     }
     if (sr.rc != TENZZA_EXPR_OK) MapExprEngineStatusToDuckDBException(sr.rc, sr.variant_id);
     state.RecordVariant(sr.variant_id, sr.operator_family); state.RecordKernelLaunch(1ULL);
-    dst.row_count = dv.row_count; dst.byte_count = dv.byte_count; dst.has_nulls = (dv.has_nulls != 0u);
+    dst.row_count = dv.row_count; dst.byte_count = dv.byte_count; dst.has_nulls = alloc_valid_bits && (dv.has_nulls != 0u);
     if (dst.dtype == TENZZA_DTYPE_VARCHAR) EnsureVarcharLengthsOnGpu(dst, state.device_id);
     return dst;
 }
