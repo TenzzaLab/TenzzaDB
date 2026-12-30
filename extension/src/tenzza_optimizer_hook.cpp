@@ -4,6 +4,7 @@
 
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "abi/primitives_loader.hpp"
 #include "common/config_flags.hpp"
 #include "optimizer/logical/logical_pass_manager.hpp"
 #include "plan/exec_ir.hpp"
@@ -621,6 +622,46 @@ bool ShouldRethrowInvariantViolation(const ClientContext &ctx, const InternalExc
     return what.find("[VerifyLogicalPlanInvariants]") != std::string::npos;
 }
 
+uint64_t ComputeHookPostOptSignature(const ClientContext &ctx, int32_t dev_id, ExecutionTier tier,
+                                     const std::string &forced_variant,
+                                     const std::vector<std::string> &disabled_rules) {
+    const ExecutionTier eff_tier =
+        (tier == ExecutionTier::Tier1Base || IsNativeTier1BaseThreadActive())
+            ? ExecutionTier::Tier1Base
+            : ExecutionTier::Tier2Spec;
+    uint64_t morsel_rows = 0ULL;
+    Value sv;
+    if (ctx.TryGetCurrentSetting("tenzza_morsel_rows", sv) && !sv.IsNull()) {
+        const int64_t v = sv.GetValue<int64_t>();
+        if (v > 0LL) morsel_rows = static_cast<uint64_t>(v);
+    }
+    if (morsel_rows == 0ULL) {
+        if (const char *ev = std::getenv("TENZZA_MORSEL_ROWS")) {
+            if (ev[0]) {
+                char *ep = nullptr;
+                const unsigned long long p = std::strtoull(ev, &ep, 10);
+                if (ep && ep != ev && !*ep && p > 0ULL) morsel_rows = static_cast<uint64_t>(p);
+            }
+        }
+    }
+    uint64_t vram_budget = 0ULL;
+    if (const char *raw = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+        if (raw[0] != '\0' && raw[0] != '-') {
+            char *ep = nullptr;
+            const unsigned long long mb = std::strtoull(raw, &ep, 10);
+            if (ep && ep != raw && mb > 0ULL && mb <= (std::numeric_limits<uint64_t>::max() >> 20)) {
+                vram_budget = static_cast<uint64_t>(mb) * (1ULL << 20);
+            }
+        }
+    }
+    const char *dis_po = std::getenv("TENZZA_DISABLE_POST_OPT");
+    const uint32_t flags = (IsVerifyPlanInvariantsEnabled(ctx) ? 1u : 0u) |
+                           ((dis_po && dis_po[0] == '1' && dis_po[1] == '\0') ? 2u : 0u);
+    return ComputeExecPostOptSignature(dev_id, eff_tier, ResolveTenzzaSchedulerPolicy(ctx),
+                                       morsel_rows, vram_budget, flags, forced_variant,
+                                       disabled_rules);
+}
+
 void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     if (plan && PlanContainsDml(*plan)) {
         HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
@@ -916,9 +957,18 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             }
             try {
                 std::string phys_err;
-                (void)RunExecTreePostOptimizerWithTelemetry(
+                const bool post_opt_ok = RunExecTreePostOptimizerWithTelemetry(
                     &input.context, *frag_res.plan->exec_root, gpu_dev_id, active_tier,
                     forced_variant, disabled_rules_vec, nullptr, &planning_telemetry, &phys_err);
+                frag_res.plan->exec_root->post_opt_invocations++;
+                if (post_opt_ok) {
+                    frag_res.plan->exec_root->post_opt_signature = ComputeHookPostOptSignature(
+                        input.context, gpu_dev_id, active_tier, forced_variant, disabled_rules_vec);
+                    frag_res.plan->exec_root->post_opt_telemetry = planning_telemetry;
+                    frag_res.plan->exec_root->post_opt_completed = true;
+                } else {
+                    frag_res.plan->exec_root->post_opt_completed = false;
+                }
             } catch (const InternalException &ex) {
                 if (ShouldRethrowInvariantViolation(input.context, ex)) {
                     throw;

@@ -274,27 +274,36 @@ inline DeviceBuffer BuildCompactSpanBitmaskOnGpu(const std::vector<std::pair<uin
     const uint64_t words = BitmaskWordCount(total_rows);
     DeviceBuffer bits(words * sizeof(uint64_t), device_id);
     if (total_rows == 0ULL || words == 0ULL) return bits;
-    bits.Memset(0, words * sizeof(uint64_t));
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (!papi.HasDeviceMemoryApi()) return bits;
-    uint64_t *d_words = bits.As<uint64_t>();
-    std::unordered_map<uint64_t, uint64_t> bwords;
+    static constexpr uint64_t kMaxReuseWords = 2097152ULL; // 16 MiB (~134M rows)
+    static thread_local std::vector<uint64_t> tl_words;
+    std::vector<uint64_t> local_words;
+    uint64_t *h_words = nullptr;
+    if (words <= kMaxReuseWords) {
+        if (tl_words.size() < static_cast<size_t>(words)) tl_words.resize(static_cast<size_t>(words), 0ULL);
+        h_words = tl_words.data();
+        std::memset(h_words, 0, static_cast<size_t>(words) * sizeof(uint64_t));
+    } else {
+        local_words.assign(static_cast<size_t>(words), 0ULL);
+        h_words = local_words.data();
+    }
+    bool any_set = false;
     for (size_t s = 0u; s < spans.size(); ++s) {
         const uint64_t lo = spans[s].first, len = spans[s].second;
         if (len == 0ULL || lo >= total_rows) continue;
-        const uint64_t hi = std::min<uint64_t>(total_rows, lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
+        const uint64_t hi = (len > total_rows - lo) ? total_rows : (lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
         const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL), b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
-        if (w_lo == w_hi) { const uint32_t w = b_hi - b_lo + 1u; bwords[w_lo] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo); }
+        any_set = true;
+        if (w_lo == w_hi) { const uint32_t w = b_hi - b_lo + 1u; h_words[static_cast<size_t>(w_lo)] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo); }
         else {
-            bwords[w_lo] |= (~0ULL) << b_lo; bwords[w_hi] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
-            if (w_hi > w_lo + 1ULL)
-                CheckPrimStatus(papi.device_memset(d_words + (w_lo + 1ULL), 0xFF, (w_hi - w_lo - 1ULL) * sizeof(uint64_t), device_id), "BuildCompactSpanBitmaskOnGpu:memset");
+            h_words[static_cast<size_t>(w_lo)] |= (~0ULL) << b_lo;
+            if (w_hi > w_lo + 1ULL) std::memset(&h_words[static_cast<size_t>(w_lo + 1ULL)], 0xFF, static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t));
+            h_words[static_cast<size_t>(w_hi)] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
         }
     }
-    for (auto it = bwords.begin(); it != bwords.end(); ++it) {
-        const uint64_t wv = it->second;
-        CheckPrimStatus(papi.memcpy_h2d(d_words + it->first, &wv, sizeof(uint64_t), device_id), "BuildCompactSpanBitmaskOnGpu:h2d");
-    }
+    if (!any_set) { bits.Memset(0, words * sizeof(uint64_t)); return bits; }
+    CheckPrimStatus(papi.memcpy_h2d(bits.As<uint64_t>(), h_words, words * sizeof(uint64_t), device_id), "BuildCompactSpanBitmaskOnGpu:h2d");
     return bits;
 }
 

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "common/config_flags.hpp"
+#include "common/telemetry_and_profile.hpp"
 #include "plan/expr_exec_plan.hpp"
 #include "storage/compressed_storage_source.hpp"
 #include "tenzza_agg_api.h"
@@ -1060,6 +1061,10 @@ struct ExecNode {
     // Phase-2 cost-model statistics & physical plan selection payload
     EstimatedNodeStats est_stats;
     PhysicalNodePlan phys_plan;
+    bool post_opt_completed = false;
+    uint64_t post_opt_signature = 0ULL;
+    uint32_t post_opt_invocations = 0u;
+    PlanningTelemetry post_opt_telemetry;
 
     ExecNode()
         : kind(ExecNodeKind::EMPTY_RESULT),
@@ -1525,5 +1530,82 @@ inline std::string AugmentProfileJsonWithAttribution(std::string json,
 // aot_gate_class, data_feature_trust, and [OWNER:*] attribution fields.
 std::string SerializeExecNodePlanJson(const ExecNode &root);
 
+inline uint64_t ComputeExecPostOptSignature(int32_t dev, ExecutionTier tier, TenzzaSchedulerPolicy sched, uint64_t morsel_rows,
+                                            uint64_t vram_budget, uint32_t flags, const std::string &forced, const std::vector<std::string> &rules) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    mix(static_cast<uint32_t>(dev)); mix(static_cast<uint64_t>(tier)); mix(static_cast<uint64_t>(sched)); mix(morsel_rows); mix(vram_budget); mix(flags);
+    for (size_t i = 0u; i < forced.size(); ++i) mix(static_cast<unsigned char>(forced[i]));
+    mix(0xFFULL); for (size_t i = 0u; i < rules.size(); ++i) { for (size_t j = 0u; j < rules[i].size(); ++j) mix(static_cast<unsigned char>(rules[i][j])); mix(0xFEULL); }
+    return h ? h : 1ULL;
+}
+
+inline bool IsStampedExecPipelineBreaker(ExecNodeKind kind) {
+    switch (kind) {
+    case ExecNodeKind::AGGREGATE:
+    case ExecNodeKind::COMPARISON_JOIN:
+    case ExecNodeKind::ANY_JOIN:
+    case ExecNodeKind::CROSS_PRODUCT:
+    case ExecNodeKind::DELIM_JOIN:
+    case ExecNodeKind::ASOF_JOIN:
+    case ExecNodeKind::DISTINCT:
+    case ExecNodeKind::ORDER_BY:
+    case ExecNodeKind::TOP_N:
+    case ExecNodeKind::WINDOW:
+    case ExecNodeKind::MATERIALIZED_CTE:
+    case ExecNodeKind::SET_OP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline void CollectStampedWorkingSetBytesRec(const ExecNode &n, uint64_t &acc, int d) {
+    if (d > 128) return;
+    auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (a > std::numeric_limits<uint64_t>::max() - b) ? std::numeric_limits<uint64_t>::max() : (a + b);
+    };
+    bool rowid_point_fetch_only = false;
+    uint64_t point_fetch_vram = 0ULL;
+    const bool is_rowid_lookup =
+        n.kind == ExecNodeKind::COMPARISON_JOIN &&
+        n.phys_plan.join_dispatch == JoinDispatchKind::RowIdPointLookup &&
+        n.children.size() == 2u && n.children[0] && n.children[1] &&
+        n.phys_plan.row_id_lookup.probe_side <= 1u;
+    if (is_rowid_lookup) {
+        const size_t probe_idx = static_cast<size_t>(n.phys_plan.row_id_lookup.probe_side);
+        const size_t build_idx = 1u - probe_idx;
+        const ExecNode &build_child = *n.children[build_idx];
+        CollectStampedWorkingSetBytesRec(build_child, acc, d + 1);
+        const uint64_t build_rows = build_child.est_stats.populated
+            ? build_child.est_stats.est_rows
+            : (build_child.has_estimated_cardinality
+                   ? build_child.estimated_cardinality
+                   : (build_child.kind == ExecNodeKind::EMPTY_RESULT ? 0ULL
+                      : (build_child.kind == ExecNodeKind::DUMMY_SCAN ? 1ULL : 65536ULL)));
+        if (build_rows <= 65536ULL) {
+            rowid_point_fetch_only = true;
+            point_fetch_vram = n.children[probe_idx]->phys_plan.estimated_vram_bytes;
+        } else {
+            CollectStampedWorkingSetBytesRec(*n.children[probe_idx], acc, d + 1);
+        }
+    } else {
+        for (size_t i = 0u; i < n.children.size(); ++i) {
+            if (n.children[i]) CollectStampedWorkingSetBytesRec(*n.children[i], acc, d + 1);
+        }
+    }
+    const uint64_t node_vram = n.phys_plan.estimated_vram_bytes;
+    if (IsStampedExecPipelineBreaker(n.kind)) {
+        acc = sat_add(acc, rowid_point_fetch_only ? sat_add(node_vram, point_fetch_vram) : node_vram);
+    } else {
+        acc = std::max<uint64_t>(acc, node_vram);
+    }
+}
+
+inline uint64_t CollectStampedWorkingSetBytes(const ExecNode &n) {
+    uint64_t acc = 0ULL;
+    CollectStampedWorkingSetBytesRec(n, acc, 0);
+    return acc;
+}
 } // namespace tenzza
 } // namespace duckdb

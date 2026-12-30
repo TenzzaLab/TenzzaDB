@@ -6,10 +6,14 @@
 #include "executor/direct_storage_gpu_scan.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/lakehouse_gpu_loader.hpp"
+#include "abi/native_backend.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/ops_pruner_helpers.hpp"
+#include "storage/gpu_column_store_loader_internal.hpp"
 #include "storage/storage_source_factory.hpp"
+#include "storage/tzdb_store.hpp"
 #include "storage/vortex_table_function.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_optimizer_hook.hpp"
@@ -38,6 +42,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -950,6 +955,304 @@ void TestZeroBounceGpuResidentScanAndMultiFile(const std::string &tmp_dir) {
               << std::endl;
 }
 
+void TestTzdbFilteredNotNullAndSpanBitmask(const std::string &tmp_dir) {
+    using namespace duckdb;
+    using namespace duckdb::tenzza;
+
+    // 1. Direct GPU verification of BuildCompactSpanBitmaskOnGpu across all boundary shapes
+    //    plus sequential calls verifying bounded thread_local buffer reuse leaves 0 stale bits.
+    {
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        CHECK_TRUE(papi.HasDeviceMemoryApi(), "P0-5 bitmask test requires GPU device memory API");
+        if (papi.HasDeviceMemoryApi()) {
+            auto check_bitmask = [&](const std::string &label,
+                                     const std::vector<std::pair<uint64_t, uint64_t>> &spans,
+                                     uint64_t total_rows) {
+                DeviceBuffer d_bits =
+                    pruner_helpers::BuildCompactSpanBitmaskOnGpu(spans, total_rows, 0);
+                const uint64_t words = BitmaskWordCount(total_rows);
+                if (total_rows == 0ULL || words == 0ULL) {
+                    CHECK_TRUE(d_bits.Empty(), label + ": empty bitmask for 0 rows");
+                    return;
+                }
+                std::vector<uint64_t> expected(static_cast<size_t>(words), 0ULL);
+                for (size_t s = 0u; s < spans.size(); ++s) {
+                    const uint64_t lo = spans[s].first;
+                    const uint64_t len = spans[s].second;
+                    if (len == 0ULL || lo >= total_rows) continue;
+                    const uint64_t hi = (len > total_rows - lo) ? total_rows : (lo + len);
+                    for (uint64_t r = lo; r < hi; ++r) {
+                        expected[static_cast<size_t>(r >> 6u)] |= (1ULL << (r & 63ULL));
+                    }
+                }
+                std::vector<uint64_t> actual(static_cast<size_t>(words), 0xAAAAAAAAAAAAAAAAULL);
+                CheckPrimStatus(
+                    papi.memcpy_d2h(actual.data(), d_bits.Data(), words * sizeof(uint64_t), 0),
+                    "TestSpanBitmask:d2h");
+                bool match = (actual == expected);
+                if (!match) {
+                    for (size_t w = 0u; w < expected.size(); ++w) {
+                        if (actual[w] != expected[w]) {
+                            std::ostringstream oss;
+                            oss << label << ": word[" << w << "] mismatch actual=0x" << std::hex
+                                << actual[w] << " expected=0x" << expected[w];
+                            CHECK_TRUE(false, oss.str());
+                            break;
+                        }
+                    }
+                } else {
+                    CHECK_TRUE(true, label);
+                }
+            };
+
+            const uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+            check_bitmask("zero_rows_empty", {}, 0ULL);
+            check_bitmask("zero_rows_nonempty_span", {{0ULL, 10ULL}}, 0ULL);
+            check_bitmask("empty_spans_130", {}, 130ULL);
+            check_bitmask("zero_len_and_oob_spans", {{0ULL, 0ULL}, {130ULL, 10ULL}, {999ULL, 5ULL}}, 130ULL);
+            check_bitmask("w64_exact_single_word", {{0ULL, 64ULL}}, 64ULL);
+            check_bitmask("w64_inside_100", {{0ULL, 64ULL}}, 100ULL);
+            check_bitmask("b_hi_63_partial_and_second_word", {{5ULL, 59ULL}, {64ULL, 64ULL}}, 130ULL);
+            check_bitmask("overflow_u64_max_clamp", {{60ULL, kMaxU64}}, 130ULL);
+            check_bitmask("cross_word_63_65", {{63ULL, 2ULL}}, 130ULL);
+            check_bitmask("multi_word_63_193", {{63ULL, 130ULL}}, 250ULL);
+            check_bitmask("overlapping_unsorted_tail_zero",
+                          {{190ULL, 20ULL}, {10ULL, 100ULL}, {50ULL, 90ULL}, {0ULL, 1ULL},
+                           {195ULL, 500ULL}, {10ULL, 0ULL}},
+                          205ULL);
+            // Hammer sequential thread_local buffer reuse: all-ones large -> sparse -> smaller.
+            check_bitmask("tl_reuse_dense_4099", {{0ULL, 4099ULL}}, 4099ULL);
+            check_bitmask("tl_reuse_sparse_after_dense", {{2048ULL, 1ULL}}, 4099ULL);
+            check_bitmask("tl_reuse_smaller_after_large", {{3ULL, 2ULL}}, 70ULL);
+        }
+    }
+
+    // 2. Direct GPU verification of EnsureGpuTzdbFixedCompColumnFiltered across NOT-NULL
+    //    (INT32, INT64, UINT64, FLOAT, DOUBLE) and nullable (mixed-NULL RG + all-NULL RG)
+    //    .tzdb fixed columns, plus full-column cache isolation.
+    {
+        const TenzzaColumnStoreAPI *store = NativeEngineBackend::FastGpuColumnStoreAPI();
+        CHECK_TRUE(store != nullptr, "P0-5 filtered loader test requires GpuColumnStore API");
+        if (!store) return;
+
+        DBConfig cfg;
+        cfg.options.maximum_threads = 1;
+        DuckDB db(nullptr, &cfg);
+        Connection con(db);
+
+        const std::string tzdb_path = tmp_dir + "/p05_filtered_fixed.tzdb";
+        const uint32_t kRgRows = 4096u;
+        const uint64_t kTotalRows = 4ULL * kRgRows;
+
+        std::ostringstream copy_sql;
+        copy_sql << "COPY (SELECT "
+                 << "CAST(1000 + (i // 4096) * 500 + ((i % 4096) % 97) AS INTEGER) AS nn_i32, "
+                 << "CAST(500000 + i AS BIGINT) AS nn_i64, "
+                 << "CAST(9000000000000000000 + i AS UBIGINT) AS nn_u64, "
+                 << "CAST(((i % 4096) % 127) * 0.5 + (i // 4096) + 0.25 AS FLOAT) AS nn_f32, "
+                 << "CAST(((i % 4096) % 251) * 0.125 + (i // 4096) + 0.5 AS DOUBLE) AS nn_f64, "
+                 << "CASE WHEN (i // 4096) = 2 THEN CAST(NULL AS INTEGER) "
+                 << "     WHEN (i // 4096) = 1 AND (i % 4096) % 5 = 0 THEN CAST(NULL AS INTEGER) "
+                 << "     WHEN (i // 4096) = 1 THEN CAST(200 + ((i % 4096) % 73) AS INTEGER) "
+                 << "     ELSE CAST(100 + (i // 4096) * 100 + ((i % 4096) % 31) AS INTEGER) "
+                 << "END AS nullable_i32 "
+                 << "FROM range(" << kTotalRows << ") t(i)) TO '" << tzdb_path
+                 << "' (FORMAT TENZZA, CODEC 'zstd', RG_SIZE " << kRgRows << ")";
+        auto wr = con.Query(copy_sql.str());
+        CHECK_TRUE(wr && !wr->HasError(),
+                   "COPY FORMAT TENZZA 4-RG fixture failed: " + (wr ? wr->GetError() : "null"));
+
+        std::string err;
+        std::shared_ptr<TzdbTableHandle> tz = TzdbRegistry::Instance().OpenOrGet(tzdb_path, err);
+        CHECK_TRUE(tz && tz->rg_count() == 4u && tz->total_rows() == kTotalRows,
+                   "Opened 4-RG .tzdb fixture (rg_count=" +
+                       std::to_string(tz ? tz->rg_count() : 0u) + ", total_rows=" +
+                       std::to_string(tz ? tz->total_rows() : 0ULL) + "): " + err);
+        if (!tz || tz->rg_count() != 4u) return;
+
+        struct ColInfo {
+            uint32_t cidx;
+            LogicalType lt;
+            TenzzaDType dt;
+            bool is_nullable;
+            const char *name;
+        };
+        const ColInfo cols[] = {
+            {0u, LogicalType::INTEGER, TENZZA_DTYPE_I32, false, "nn_i32"},
+            {1u, LogicalType::BIGINT, TENZZA_DTYPE_I64, false, "nn_i64"},
+            {2u, LogicalType::UBIGINT, TENZZA_DTYPE_U64, false, "nn_u64"},
+            {3u, LogicalType::FLOAT, TENZZA_DTYPE_F32, false, "nn_f32"},
+            {4u, LogicalType::DOUBLE, TENZZA_DTYPE_F64, false, "nn_f64"},
+            {5u, LogicalType::INTEGER, TENZZA_DTYPE_I32, true, "nullable_i32"},
+        };
+
+        auto expected_val_valid = [&](uint32_t cidx, uint32_t rg, uint32_t i, uint64_t &raw_out,
+                                      bool &valid_out) {
+            const uint64_t base = static_cast<uint64_t>(rg) * kRgRows;
+            valid_out = true;
+            raw_out = 0ULL;
+            if (cidx == 0u) {
+                int32_t v = static_cast<int32_t>(1000u + rg * 500u + (i % 97u));
+                std::memcpy(&raw_out, &v, sizeof(v));
+            } else if (cidx == 1u) {
+                int64_t v = static_cast<int64_t>(500000ULL + base + i);
+                std::memcpy(&raw_out, &v, sizeof(v));
+            } else if (cidx == 2u) {
+                uint64_t v = 9000000000000000000ULL + base + i;
+                std::memcpy(&raw_out, &v, sizeof(v));
+            } else if (cidx == 3u) {
+                float v = static_cast<float>((i % 127u) * 0.5 + static_cast<double>(rg) + 0.25);
+                std::memcpy(&raw_out, &v, sizeof(v));
+            } else if (cidx == 4u) {
+                double v = static_cast<double>(i % 251u) * 0.125 + static_cast<double>(rg) + 0.5;
+                std::memcpy(&raw_out, &v, sizeof(v));
+            } else {
+                if (rg == 2u || (rg == 1u && (i % 5u) == 0u)) {
+                    valid_out = false;
+                } else {
+                    int32_t v = (rg == 1u)
+                                    ? static_cast<int32_t>(200u + (i % 73u))
+                                    : static_cast<int32_t>(100u + rg * 100u + (i % 31u));
+                    std::memcpy(&raw_out, &v, sizeof(v));
+                }
+            }
+        };
+
+        const uint64_t kFilteredHash = 0x5050F11700000001ULL;
+        const uint64_t kAllNullSurvHash = 0x5050F11700000002ULL;
+        const uint64_t kFullHash = 0x5050F01100000003ULL;
+        const std::vector<bool> active_rgs = {false, true, false, true};
+
+        // 2a. Filtered upload (RG0 & RG2 pruned, RG1 & RG3 active): NOT-NULL cols keep
+        //     has_nulls == false; nullable col keeps has_nulls == true & pruned RGs remain NULL.
+        for (size_t ci = 0u; ci < sizeof(cols) / sizeof(cols[0]); ++ci) {
+            const ColInfo &c = cols[ci];
+            const TenzzaColKey fk{kFilteredHash, kTotalRows, c.cidx, 0u};
+            CHECK_TRUE(EnsureGpuTzdbFixedCompColumnFiltered(*tz, fk, c.cidx, &active_rgs, store),
+                       std::string("EnsureGpuTzdbFixedCompColumnFiltered failed for ") + c.name);
+            DeviceColumn ref = MakeStoreRefColumn(c.lt, c.dt, TENZZA_STORAGE_FIXED_COMP_REF,
+                                                  kFilteredHash, kTotalRows, c.cidx, true, 0);
+            DeviceColumn flat = MaterializeStoreRefToFlatOnGpu(ref, 0);
+            if (!c.is_nullable) {
+                CHECK_TRUE(!flat.has_nulls,
+                           std::string("NOT-NULL filtered column poisoned has_nulls=true: ") + c.name);
+            } else {
+                CHECK_TRUE(flat.has_nulls,
+                           std::string("Nullable filtered column must report has_nulls=true: ") + c.name);
+            }
+            HostColumnSlab slab;
+            DownloadColumnSlabToHost(flat, 0ULL, kTotalRows, 0, slab);
+            const uint64_t elem_b = DTypeElementBytes(c.dt);
+            bool all_ok = true;
+            for (uint32_t rg = 0u; rg < 4u && all_ok; ++rg) {
+                for (uint32_t i = 0u; i < kRgRows; ++i) {
+                    const uint64_t row = static_cast<uint64_t>(rg) * kRgRows + i;
+                    const bool is_valid =
+                        !slab.check_valid ||
+                        ((slab.valid_bits[static_cast<size_t>(row >> 6u)] >> (row & 63ULL)) & 1ULL) != 0ULL;
+                    if (!active_rgs[rg]) {
+                        if (c.is_nullable && is_valid) {
+                            CHECK_TRUE(false, std::string("P2 nullable pruned RG must stay NULL: ") + c.name);
+                            all_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    uint64_t exp_raw = 0ULL;
+                    bool exp_valid = true;
+                    expected_val_valid(c.cidx, rg, i, exp_raw, exp_valid);
+                    if (is_valid != exp_valid) {
+                        CHECK_TRUE(false, std::string("Filtered validity mismatch on ") + c.name);
+                        all_ok = false;
+                        break;
+                    }
+                    if (exp_valid) {
+                        uint64_t got_raw = 0ULL;
+                        std::memcpy(&got_raw, slab.raw_bytes.data() + row * elem_b,
+                                    static_cast<size_t>(elem_b));
+                        if (got_raw != exp_raw) {
+                            CHECK_TRUE(false, std::string("Filtered value mismatch on ") + c.name);
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            CHECK_TRUE(all_ok, std::string("Filtered surviving-RG bit-exact parity for ") + c.name);
+        }
+
+        // 2b. P2 polish: nullable column with ONLY an all-NULL surviving RG (RG2) keeps pruned
+        //     RGs as TZDB_VAL_ALL_NULL (all 16,384 rows NULL, zero synthesized valid 0s).
+        {
+            const std::vector<bool> only_allnull_rg = {false, false, true, false};
+            const TenzzaColKey fk2{kAllNullSurvHash, kTotalRows, 5u, 0u};
+            CHECK_TRUE(EnsureGpuTzdbFixedCompColumnFiltered(*tz, fk2, 5u, &only_allnull_rg, store),
+                       "EnsureGpuTzdbFixedCompColumnFiltered all-NULL surviving RG failed");
+            DeviceColumn ref = MakeStoreRefColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32,
+                                                  TENZZA_STORAGE_FIXED_COMP_REF, kAllNullSurvHash,
+                                                  kTotalRows, 5u, true, 0);
+            DeviceColumn flat = MaterializeStoreRefToFlatOnGpu(ref, 0);
+            CHECK_TRUE(flat.has_nulls, "All-NULL surviving RG column must have has_nulls=true");
+            HostColumnSlab slab;
+            DownloadColumnSlabToHost(flat, 0ULL, kTotalRows, 0, slab);
+            CHECK_TRUE(slab.check_valid, "All-NULL surviving RG slab must carry validity bits");
+            uint64_t any_valid_bits = 0ULL;
+            for (size_t w = 0u; w < slab.valid_bits.size(); ++w) any_valid_bits |= slab.valid_bits[w];
+            CHECK_TRUE(any_valid_bits == 0ULL,
+                       "P2: all-NULL surviving RG keeps pruned RGs TZDB_VAL_ALL_NULL (0 valid bits)");
+        }
+
+        // 2c. Full-column EnsureGpuTzdbFixedCompColumn on distinct table_hash returns complete
+        //     unpruned 4-RG data with zero cache aliasing from filtered loads.
+        for (size_t ci = 0u; ci < sizeof(cols) / sizeof(cols[0]); ++ci) {
+            const ColInfo &c = cols[ci];
+            CHECK_TRUE(EnsureGpuTzdbFixedCompColumn(*tz, kFullHash, c.cidx, store),
+                       std::string("EnsureGpuTzdbFixedCompColumn failed for ") + c.name);
+            DeviceColumn ref = MakeStoreRefColumn(c.lt, c.dt, TENZZA_STORAGE_FIXED_COMP_REF,
+                                                  kFullHash, kTotalRows, c.cidx, true, 0);
+            DeviceColumn flat = MaterializeStoreRefToFlatOnGpu(ref, 0);
+            CHECK_TRUE(flat.has_nulls == c.is_nullable,
+                       std::string("Full-column has_nulls mismatch for ") + c.name);
+            HostColumnSlab slab;
+            DownloadColumnSlabToHost(flat, 0ULL, kTotalRows, 0, slab);
+            const uint64_t elem_b = DTypeElementBytes(c.dt);
+            bool all_ok = true;
+            for (uint32_t rg = 0u; rg < 4u && all_ok; ++rg) {
+                for (uint32_t i = 0u; i < kRgRows; ++i) {
+                    const uint64_t row = static_cast<uint64_t>(rg) * kRgRows + i;
+                    const bool is_valid =
+                        !slab.check_valid ||
+                        ((slab.valid_bits[static_cast<size_t>(row >> 6u)] >> (row & 63ULL)) & 1ULL) != 0ULL;
+                    uint64_t exp_raw = 0ULL;
+                    bool exp_valid = true;
+                    expected_val_valid(c.cidx, rg, i, exp_raw, exp_valid);
+                    if (is_valid != exp_valid) {
+                        CHECK_TRUE(false, std::string("Full-column validity mismatch on ") + c.name);
+                        all_ok = false;
+                        break;
+                    }
+                    if (exp_valid) {
+                        uint64_t got_raw = 0ULL;
+                        std::memcpy(&got_raw, slab.raw_bytes.data() + row * elem_b,
+                                    static_cast<size_t>(elem_b));
+                        if (got_raw != exp_raw) {
+                            CHECK_TRUE(false, std::string("Full-column value mismatch on ") + c.name);
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            CHECK_TRUE(all_ok, std::string("Full-column 4-RG unpruned bit-exact parity for ") + c.name);
+        }
+        TzdbRegistry::Instance().Invalidate(tzdb_path);
+    }
+
+    std::cout << "[PASS] P0-5 EnsureGpuTzdbFixedCompColumnFiltered (NOT-NULL & nullable/all-NULL) "
+                 "& BuildCompactSpanBitmaskOnGpu boundary/reuse tests"
+              << std::endl;
+}
+
 int main() {
     const std::string tmp_dir = MakeTempDir();
     CHECK_TRUE(!tmp_dir.empty(), "created temp directory");
@@ -960,6 +1263,7 @@ int main() {
     TestParquetCodecsAndZoneMapPruning(tmp_dir);
     TestVortexDirectScanParity();
     TestZeroBounceGpuResidentScanAndMultiFile(tmp_dir);
+    TestTzdbFilteredNotNullAndSpanBitmask(tmp_dir);
     TestFailClosedGuards(tmp_dir);
     TestEngineLoadedProcessMaps();
 

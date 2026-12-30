@@ -60,6 +60,11 @@ int VariantPriorityRank(const std::string &vid) {
 
 static const uint64_t kMaxHostBackedTableRows = 4096ULL;
 
+uint64_t ParsePostOptVramBudgetEnvBytes() {
+    const char *raw = std::getenv("TENZZA_VRAM_BUDGET_MB"); char *ep = nullptr;
+    const unsigned long long mb = (raw && raw[0] && raw[0] != '-') ? std::strtoull(raw, &ep, 10) : 0ULL;
+    return (ep && ep != raw && mb > 0ULL && mb <= (std::numeric_limits<uint64_t>::max() >> 20)) ? (static_cast<uint64_t>(mb) << 20) : 0ULL;
+}
 } // namespace
 
 bool IsHostBackedTable(const DeviceTable &tbl) {
@@ -271,30 +276,41 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     }
 
     const std::vector<std::string> disabled_rules = GetCanonicalDisabledRules(exec_ctx.client);
-    std::unique_ptr<GpuProfileCollector> profiler_owner;
-    if (ShouldProfileQueryExecution(exec_ctx.client)) {
-        profiler_owner.reset(new GpuProfileCollector(device_id));
-    }
+    const uint64_t configured_morsel_rows = GetConfiguredMorselRows(exec_ctx.client);
+    const TenzzaSchedulerPolicy sched_policy = ResolveTenzzaSchedulerPolicy(exec_ctx.client);
+    const char *dis_po = std::getenv("TENZZA_DISABLE_POST_OPT");
+    const uint32_t po_flags = (IsVerifyPlanInvariantsEnabled(exec_ctx.client) ? 1u : 0u) | ((dis_po && dis_po[0] == '1' && !dis_po[1]) ? 2u : 0u);
+    const uint64_t current_po_sig = ComputeExecPostOptSignature(device_id, effective_tier, sched_policy, configured_morsel_rows, ParsePostOptVramBudgetEnvBytes(), po_flags, forced_variant, disabled_rules);
+    std::unique_ptr<GpuProfileCollector> profiler_owner(ShouldProfileQueryExecution(exec_ctx.client) ? new GpuProfileCollector(device_id) : nullptr);
     PlanningTelemetry plan_tel;
-    std::string sel_err;
-    if (!RunExecTreePostOptimizerWithTelemetry(&exec_ctx.client, const_cast<ExecNode &>(root),
-                                               device_id, effective_tier, forced_variant,
-                                               disabled_rules, nullptr,
-                                               profiler_owner ? &plan_tel : nullptr, &sel_err) &&
-        !sel_err.empty()) {
-        throw NotImplementedException(sel_err);
+    if (root.post_opt_completed && root.post_opt_signature == current_po_sig) {
+        if (profiler_owner) plan_tel = root.post_opt_telemetry;
+    } else {
+        plan_tel.execution_tier = effective_tier;
+        plan_tel.disabled_rules = FormatCanonicalDisabledRules(disabled_rules);
+        std::string sel_err; ExecNode &mut_root = const_cast<ExecNode &>(root);
+        const bool ok = RunExecTreePostOptimizerWithTelemetry(&exec_ctx.client, mut_root, device_id, effective_tier, forced_variant, disabled_rules, nullptr, &plan_tel, &sel_err);
+        mut_root.post_opt_invocations++; mut_root.post_opt_completed = ok; mut_root.post_opt_signature = ok ? current_po_sig : 0ULL;
+        if (ok) mut_root.post_opt_telemetry = plan_tel;
+        if (!ok && !sel_err.empty()) throw NotImplementedException(sel_err);
     }
     if (profiler_owner) {
         profiler_owner->AttachPlanTelemetry(plan_tel);
-        if (const ExecNode *pri = SelectPrimaryExecNodeInTree(root)) {
-            profiler_owner->RecordNodeAttribution(*pri);
-        }
+        if (const ExecNode *pri = SelectPrimaryExecNodeInTree(root)) profiler_owner->RecordNodeAttribution(*pri);
     }
-
-    const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
-    uint64_t admission_vram_bytes = cost_est.estimated_vram_bytes;
+    uint64_t est_vram_bytes = 0ULL, rec_morsel_rows = 0ULL; bool prefer_morsel = false;
+    if (root.phys_plan.cost_selected) {
+        if (root.kind != ExecNodeKind::EMPTY_RESULT) est_vram_bytes = std::max<uint64_t>(CollectStampedWorkingSetBytes(root), 4ULL << 20);
+        const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);
+        prefer_morsel = (est_vram_bytes > (((hw.total_vram_bytes ? hw.total_vram_bytes : (8ULL << 30)) * 75ULL) / 100ULL));
+        rec_morsel_rows = (root.phys_plan.use_morsel_streaming && root.phys_plan.initial_morsel_rows > 0ULL) ? root.phys_plan.initial_morsel_rows : 1966080ULL;
+    } else {
+        const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
+        est_vram_bytes = cost_est.estimated_vram_bytes; prefer_morsel = cost_est.prefer_morsel_pipeline; rec_morsel_rows = cost_est.recommended_morsel_rows;
+    }
+    uint64_t admission_vram_bytes = est_vram_bytes;
     if (root.phys_plan.gpu_sched_route != GpuSchedulerRouteKind::CpuOnly &&
-        ResolveTenzzaSchedulerPolicy(exec_ctx.client) != TenzzaSchedulerPolicy::CPU) {
+        sched_policy != TenzzaSchedulerPolicy::CPU) {
         uint64_t live_budget = 0ULL;
         if (prim_api.mem_arbitrator_stats != nullptr) {
             TenzzaMemoryArbitratorStats mst{};
@@ -310,7 +326,6 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     ScopedGpuAdmission admission(exec_ctx.client, device_id, mem_query.QueryId(),
                                  admission_vram_bytes, cancel_bridge.TokenHandle(), true);
 
-    const uint64_t configured_morsel_rows = GetConfiguredMorselRows(exec_ctx.client);
     bool use_morsel = false;
     uint64_t effective_morsel_rows = 0ULL;
     if (configured_morsel_rows > 0ULL) {
@@ -320,16 +335,15 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
         use_morsel = true;
         effective_morsel_rows = (admission.RecommendedMorselRows() > 0ULL)
                                     ? admission.RecommendedMorselRows() : 1966080ULL;
-    } else if (cost_est.prefer_morsel_pipeline) {
+    } else if (prefer_morsel) {
         use_morsel = true;
-        effective_morsel_rows = (cost_est.recommended_morsel_rows > 0ULL)
-                                    ? cost_est.recommended_morsel_rows : 1966080ULL;
+        effective_morsel_rows = (rec_morsel_rows > 0ULL) ? rec_morsel_rows : 1966080ULL;
     }
 
     PipelineBuildSelectionHints hints;
     hints.execution_tier = effective_tier;
     hints.vram_precheck_skipped = root.phys_plan.skip_gpu_over_vram;
-    hints.total_working_set_bytes = cost_est.estimated_vram_bytes;
+    hints.total_working_set_bytes = est_vram_bytes;
     hints.recommended_initial_morsel_rows = effective_morsel_rows;
     hints.use_morsel_streaming = use_morsel;
     hints.device_id = device_id;
@@ -420,6 +434,9 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     stats_out.executed_on_gpu = true;
     if (profiler_owner) {
         GpuProfileSnapshot snap = profiler_owner->Finalize();
+        const size_t cpos = snap.json.rfind('}');
+        if (cpos != std::string::npos && snap.json.find("\"post_opt_invocations\"") == std::string::npos)
+            snap.json.insert(cpos, ",\"post_opt_invocations\":" + std::to_string(root.post_opt_invocations));
         stats_out.peak_scratch_bytes = snap.peak_scratch_bytes;
         stats_out.spill_bytes = snap.spill_bytes;
         stats_out.profile_json = snap.json;
