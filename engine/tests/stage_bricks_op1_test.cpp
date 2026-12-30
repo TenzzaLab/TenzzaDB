@@ -109,8 +109,10 @@ void TestCompCacheZeroPhantomRleBpAndDeltaFor() {
     assert(bp_res.source.find("__device__ __forceinline__ Word compReadRaw(") != std::string::npos);
     assert(bp_res.source.find("blockScanU64") == std::string::npos);
     assert(bp_res.source.find("1024ULL") != std::string::npos);
-    // Deliverable 5: cached_all_const CTA short-circuit wired on FILTER_BITMASK!
-    assert(bp_res.source.find("cached_all_const") != std::string::npos);
+    // Deliverable 5 + P0-1: block-uniform cached_all_const CTA short-circuit (never predicated on local_aborted)!
+    assert(bp_res.source.find("if (cached_all_const) {") != std::string::npos);
+    assert(bp_res.source.find("if (cached_all_const &&") == std::string::npos);
+    assert(bp_res.source.find("bool active = !local_aborted;") != std::string::npos);
     assert(bp_res.source.find("0x8000000000000000ULL") != std::string::npos);
     assert(CountSubstr(bp_res.source, "loadCompScalar(d_cols->d_comp[0u]") == 1u);
 
@@ -122,7 +124,7 @@ void TestCompCacheZeroPhantomRleBpAndDeltaFor() {
     assert(rle_res.source.find("bp_words") == std::string::npos);
     assert(bp_res.approx_smem_bytes < rle_res.approx_smem_bytes);
 
-    // (c) DELTA_FOR: parallel O(log 256) SMEM prefix scan, kBpWordsCap=512, 256-row tiles, 0 phantom RLE!
+    // (c) DELTA_FOR: parallel O(log 256) SMEM prefix scan, kBpWordsCap=512, per-256-row sub-tile refresh, 0 phantom RLE!
     const auto [df_res, df_sig] = build_comp_filter(static_cast<uint8_t>(kStageCompEncBp | kStageCompEncDeltaFor));
     assert(df_sig != bp_sig);
     assert(df_res.source.find("rle_val") == std::string::npos);
@@ -133,7 +135,14 @@ void TestCompCacheZeroPhantomRleBpAndDeltaFor() {
     assert(df_res.source.find("df_bp_carry") != std::string::npos);
     assert(df_res.source.find("df_tag = (c << 24u)") != std::string::npos);
     assert(df_res.source.find("df_bp_next_gi") != std::string::npos);
-    assert(df_res.source.find("computeBlockChunk(num_rows, 256ULL") != std::string::npos);
+    assert(df_res.source.find("refreshCompCache(d_cols->d_comp, sub_row, sub_end - 1ULL, s_comp)") != std::string::npos);
+
+    // (d) Generic seed (comp_enc_mask == 0): also enables parallel O(log 256) SMEM DELTA_FOR inside 1024ULL outer tiles!
+    const auto [gen_res, gen_sig] = build_comp_filter(0u);
+    assert(gen_sig != bp_sig && gen_sig != df_sig);
+    assert(gen_res.source.find("blockScanU64(s.df_scan_tmp, tid)") != std::string::npos);
+    assert(gen_res.source.find("1024ULL") != std::string::npos);
+    assert(gen_res.source.find("refreshCompCache(d_cols->d_comp, sub_row, sub_end - 1ULL, s_comp)") != std::string::npos);
 }
 
 // 6. LaneRefillSmem reusable wave32/wave64-portable compaction helper.
@@ -162,6 +171,7 @@ void TestLaneRefillSmem() {
     assert(body.find("laneRefillPop(s_refill, 256u, tid)") != std::string::npos);
     dialect.EmitPrelude(ctx.flags, prelude);
     assert(prelude.find("struct LaneRefillSmem") != std::string::npos);
+    assert(prelude.find("for (uint32_t base = 0u; base < rem; base += 256u)") != std::string::npos);
     assert(prelude.find("warpSize == 64") != std::string::npos);
     assert(prelude.find("__ballot_sync(~0u,") != std::string::npos);
     AssertPortable(prelude);
@@ -282,6 +292,8 @@ void TestSsaInBitsetHoistingAndNonAdjacentNotEqual() {
         assert(loop_pos != std::string::npos);
         assert(bs10_pos != std::string::npos && bs10_pos < loop_pos); // Hoisted outside tile loop!
         assert(bs22_pos != std::string::npos && bs22_pos < loop_pos); // Hoisted outside tile loop!
+        assert(res.source.find("constexpr uint16_t sbs10_slots[") != std::string::npos);
+        assert(res.source.find("static constexpr uint16_t sbs") == std::string::npos); // P2-4 hipRTC portability!
         assert(res.source.find("evalInSet64(sbs10, r2.value") != std::string::npos);
         assert(res.source.find("evalInSet64(sbs22, r1.value") != std::string::npos);
         // 3VL NULL on NOT(IN(..., NULL)): hit -> FALSE (0), miss -> NULL (missing<Byte>())!
@@ -604,6 +616,100 @@ void TestFloatCompGatherProvenNonNullAndSignature() {
         assert(CanonicalizeStageIR(t1, ca, ba, st1, err));
         assert(CanonicalizeStageIR(t2, cb, bb, st2, err));
         assert(st1 != st2);
+    }
+
+    // (e) P0-2, P1-3, P1-4, P2-1, P2-2, P2-4 review regressions!
+    {
+        // P0-2: INDEXED_GATHER with proven_non_null=1 && has_nulls=0 MUST keep downstream .valid checks!
+        StageIR g{};
+        g.kind = StageKind::FILTER_BITMASK; g.sink.kind = StageKind::FILTER_BITMASK;
+        g.columns.push_back({TENZZA_DTYPE_I32, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u, 1u, 0u});
+        g.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 1u, 0u, 0u, 0u, 1u, static_cast<uint8_t>(StageSourceKind::FLAT)});
+        g.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I32, 0u, 0u));
+        g.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        g.instrs.push_back(MakeIns(TENZZA_EOP_CONSTANT, 2u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, kStageInvalidLoadId, 10LL));
+        g.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 3u, 1u, 2u, kStageNoReg, TENZZA_DTYPE_BOOL));
+        g.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 3u, kStageNoSlot, 0u, 4u});
+        StageIR gc; StageLiteralBindings gb; StageSignature gs;
+        assert(CanonicalizeStageIR(g, gc, gb, gs, err));
+        BrickEmitContext gctx(gc, dialect);
+        assert(gctx.reg_non_null[0] && !gctx.reg_non_null[1] && !gctx.reg_non_null[3]);
+        const auto gres = emitter.Emit(gc, gs);
+        assert(gres.ok);
+        const std::size_t gbody = gres.source.find(gres.entry_name);
+        assert(gres.source.find("if (!r3.valid || !r3.value)", gbody) != std::string::npos);
+
+        // P1-3: INDEXED_GATHER whose index_reg comes from a throwing division MUST be marked may_throw and NOT reordered!
+        StageIR gt{};
+        gt.kind = StageKind::FILTER_BITMASK; gt.sink.kind = StageKind::FILTER_BITMASK;
+        gt.columns.push_back({TENZZA_DTYPE_I32, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u});
+        gt.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 1u, 0u, 2u, 0u, 0u, static_cast<uint8_t>(StageSourceKind::FLAT)});
+        gt.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 2u, 0u, kStageNoReg, kStageCompEncRle, 0u, 0u});
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I32, 0u, 0u));
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_CONSTANT, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I32, 0u, kStageInvalidLoadId, 0LL));
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_INT_DIV, 2u, 0u, 1u, kStageNoReg, TENZZA_DTYPE_I32)); // may throw!
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_NOT_EQUAL, 3u, 0u, 1u, kStageNoReg, TENZZA_DTYPE_BOOL)); // guard: c0 != 0
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 4u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_CONSTANT, 5u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, kStageInvalidLoadId, 5LL));
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 6u, 4u, 5u, kStageNoReg, TENZZA_DTYPE_BOOL)); // gather > 5 (via throwing div!)
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 7u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 2u));
+        gt.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 8u, 7u, 5u, kStageNoReg, TENZZA_DTYPE_BOOL)); // cheap RLE clause after barrier
+        gt.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 3u, kStageNoSlot, 0u, 0u});
+        gt.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 6u, kStageNoSlot, 0u, 0u});
+        gt.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 8u, kStageNoSlot, 0u, 0u});
+        StageIR gtc;
+        assert(CanonicalizeStageIR(gt, gtc, gb, gs, err));
+        assert(gtc.filters.size() == 3u);
+        assert(gtc.filters[0].may_throw == 0u && gtc.filters[1].may_throw == 1u && gtc.filters[2].may_throw == 0u);
+        assert(gtc.filters[0].pred_reg == 3u && gtc.filters[1].pred_reg == 6u && gtc.filters[2].pred_reg == 8u);
+
+        // P1-4: IS_TRUE / IS_DISTINCT_FROM mark output non-null even on nullable inputs!
+        StageIR nn{};
+        nn.kind = StageKind::EXPR_PROJECT; nn.sink.kind = StageKind::EXPR_PROJECT;
+        nn.columns.push_back({TENZZA_DTYPE_BOOL, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u});
+        nn.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u, 0u, 0u});
+        nn.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u));
+        nn.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        nn.instrs.push_back(MakeIns(TENZZA_EOP_IS_TRUE, 2u, 0u, kStageNoReg, kStageNoReg, TENZZA_DTYPE_BOOL));
+        nn.instrs.push_back(MakeIns(TENZZA_EOP_IS_DISTINCT_FROM, 3u, 1u, 1u, kStageNoReg, TENZZA_DTYPE_BOOL));
+        nn.sink.num_project_cols = 2u;
+        nn.sink.project_regs[0] = 2u; nn.sink.project_dtypes[0] = TENZZA_DTYPE_BOOL;
+        nn.sink.project_regs[1] = 3u; nn.sink.project_dtypes[1] = TENZZA_DTYPE_BOOL;
+        StageIR nnc;
+        assert(CanonicalizeStageIR(nn, nnc, gb, gs, err));
+        BrickEmitContext nnctx(nnc, dialect);
+        assert(!nnctx.reg_non_null[0] && !nnctx.reg_non_null[1] && nnctx.reg_non_null[2] && nnctx.reg_non_null[3]);
+
+        // P2-1: COUNT(*) normalizes stale val_dtype to TENZZA_DTYPE_I64 in CanonicalizeStageIR.
+        StageIR ag{};
+        ag.kind = StageKind::AGG_UNGROUPED; ag.sink.kind = StageKind::AGG_UNGROUPED;
+        ag.sink.agg_mode = StageAggMode::UNGROUPED_A0; ag.sink.num_aggs = 1u;
+        ag.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_F64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY};
+        StageIR agc;
+        assert(CanonicalizeStageIR(ag, agc, gb, gs, err));
+        assert(agc.sink.aggs[0].val_dtype == TENZZA_DTYPE_I64);
+
+        // P2-2: Reject non-integer INDEXED_GATHER index_reg; allow gathered VARCHAR_DICT_REF in in_lists!
+        StageIR bad_idx{};
+        bad_idx.kind = StageKind::EXPR_PROJECT; bad_idx.sink.kind = StageKind::EXPR_PROJECT;
+        bad_idx.columns.push_back({TENZZA_DTYPE_F64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u});
+        bad_idx.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 1u, 0u, 0u, 0u, 0u, static_cast<uint8_t>(StageSourceKind::FLAT)});
+        bad_idx.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u));
+        bad_idx.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        bad_idx.sink.num_project_cols = 1u; bad_idx.sink.project_regs[0] = 1u; bad_idx.sink.project_dtypes[0] = TENZZA_DTYPE_I64;
+        assert(!ValidateStageIR(bad_idx, err));
+
+        StageIR gd_in{};
+        gd_in.kind = StageKind::FILTER_BITMASK; gd_in.sink.kind = StageKind::FILTER_BITMASK;
+        gd_in.columns.push_back({TENZZA_DTYPE_I32, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u});
+        gd_in.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::INDEXED_GATHER, 0u, 1u, 1u, 0u, 0u, 0u, 0u, static_cast<uint8_t>(StageSourceKind::VARCHAR_DICT_REF)});
+        gd_in.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I32, 0u, 0u));
+        StageInListSpec gd_spec{};
+        gd_spec.load_id = 1u; gd_spec.dtype = TENZZA_DTYPE_U32; gd_spec.use_bitset = 1u;
+        gd_spec.num_values = 2u; gd_spec.raw_values = {1ULL, 2ULL};
+        gd_in.in_lists.push_back(std::move(gd_spec));
+        gd_in.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, 0u, 0u, 0u});
+        assert(ValidateStageIR(gd_in, err));
     }
 }
 

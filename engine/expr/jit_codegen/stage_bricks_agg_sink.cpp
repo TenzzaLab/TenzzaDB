@@ -44,13 +44,6 @@ bool IsCheckedI128Item(const StageAggItemSpec &item) noexcept {
            item.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128;
 }
 
-uint32_t EstimateCompCacheSmemBytes(const StageCompEmitConfig &cfg) noexcept {
-    if (cfg.smem_comp == 0u) return 0u;
-    uint32_t bytes = cfg.smem_comp * 96u + 32u;
-    if (cfg.need_rle) bytes += ((cfg.smem_comp < 3u) ? cfg.smem_comp : 3u) * 512u * 10u + cfg.smem_comp * 24u + 32u;
-    return bytes;
-}
-
 uint32_t ComputeAggMinBlocks(const StageIR &ir, uint32_t num_comp, uint32_t num_aggs) noexcept {
     bool has_wide = false;
     for (const auto &e : ir.col_loads.entries) {
@@ -662,7 +655,7 @@ bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_o
                "struct StageAggSoaDev { StageAggSoaSlotPtrs ptrs[8]; };\n";
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
-    if (ctx.use_comp_cache) { decls += "    " + ctx.dialect.SharedDecl("CompCache", "s_comp") + "\n"; smem_bytes += EstimateCompCacheSmemBytes(ctx.flags.comp_cfg); }
+    if (ctx.use_comp_cache) { decls += "    " + ctx.dialect.SharedDecl("CompCache", "s_comp") + "\n"; smem_bytes += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg); }
     decls += "    " + ctx.dialect.SharedDecl("uint32_t", "s_stop") + "\n" + in_decls;
 
     block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n";
@@ -766,7 +759,7 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
     uint32_t fixed_smem = 4u;
     string in_decls, in_setup, in_reg_loads;
     if (!FilterBrick::EmitBlockSetup(ctx, in_decls, in_setup, in_reg_loads, &fixed_smem)) { error_out = ctx.error; return false; }
-    if (ctx.use_comp_cache) fixed_smem += EstimateCompCacheSmemBytes(ctx.flags.comp_cfg);
+    if (ctx.use_comp_cache) fixed_smem += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg);
 
     uint32_t smem_cap = 0u, total_smem_slots = 0u, smem_ht_bytes = 0u;
     const uint32_t smem_extra = (plan.key_words == 1u) ? static_cast<uint32_t>(plan.extra_slots) : 0u;
@@ -1125,7 +1118,7 @@ bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_
         decls += "    union SharedArena { CompCache comp; StageA0Partial part[256]; };\n"
                  "    " + ctx.dialect.SharedDecl("SharedArena", "s_arena") + "\n"
                  "    CompCache& s_comp = s_arena.comp; StageA0Partial* s_part = s_arena.part;\n";
-        const uint32_t cb = EstimateCompCacheSmemBytes(ctx.flags.comp_cfg);
+        const uint32_t cb = EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg);
         smem_bytes += (cb > 8192u) ? cb : 8192u;
     } else {
         decls += "    " + ctx.dialect.SharedDecl("StageA0Partial", "s_part", "[256]") + "\n";

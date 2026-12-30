@@ -106,6 +106,7 @@ struct StageCacheAux {
     mutable std::mutex snap_mu;
     StageCacheStats snap_stats{};
     uint32_t snap_current_gen_pending = 0u;
+    std::function<bool(const StageCacheKey &, StageModuleHandle &)> try_lookup_mem;
 };
 
 struct StageCacheAuxRegistry {
@@ -228,6 +229,22 @@ void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache,
     }
 }
 
+// Fast cross-TU RAM-only lookup used by stage_runtime.cpp::AcquireStageModule() to avoid
+// redundant disk I/O on hot in-memory hits without modifying stage_cache.hpp.
+bool TryStageCacheMemLookup(StageModuleCache &cache,
+                            const StageCacheKey &key,
+                            StageModuleHandle &module_out) noexcept {
+    module_out.reset();
+    auto aux = FindAux(&cache);
+    if (!aux || !aux->try_lookup_mem) return false;
+    try {
+        return aux->try_lookup_mem(key, module_out);
+    } catch (...) {
+        module_out.reset();
+        return false;
+    }
+}
+
 void PopulateDefaultDiskCallbacks(StageCompileCallbacks &callbacks) {
     callbacks.load_disk_or_seed = [](const StageCacheKey &key,
                                      bool allow_seed,
@@ -257,6 +274,22 @@ StageModuleCache::StageModuleCache(std::size_t capacity,
       callbacks_(std::move(callbacks)),
       completed_(capacity) {
     auto aux = GetOrCreateAux(this);
+    aux->try_lookup_mem = [this, aux_ptr = aux.get()](const StageCacheKey &key,
+                                                      StageModuleHandle &mod_out) -> bool {
+        mod_out.reset();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return false;
+        if (auto cached = completed_.Get(key)) {
+            if (cached->state == EntryState::Ready && cached->module) {
+                ++stats_.hits;
+                UpdateAuxSnapshotLocked(*aux_ptr, stats_, pending_.size(), worker_active_,
+                                        generation_, stop_);
+                mod_out = cached->module;
+                return true;
+            }
+        }
+        return false;
+    };
     UpdateAuxSnapshotLocked(*aux, stats_, 0u, false, generation_, stop_);
 }
 

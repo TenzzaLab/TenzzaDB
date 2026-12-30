@@ -355,10 +355,11 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     if (ir.has_input_filter_bitmask != 0u) ctx.flags.bit_valid = true;
 
     const bool has_comp_smem = ctx.use_comp_cache;
-    const bool use_1024 = (ctx.flags.comp_cfg.num_dfor == 0u);
-    const uint32_t kSubTiles = use_1024 ? 4u : 1u;
-    const uint64_t kTileRows = use_1024 ? 1024ULL : 256ULL;
-    bool can_const_tile = has_comp_smem && (ctx.num_comp_cols == ctx.smem_comp_cols) &&
+    const bool sub_tile_comp_refresh = has_comp_smem && (ctx.flags.comp_cfg.num_dfor > 0u);
+    const uint32_t kSubTiles = 4u;
+    const uint64_t kTileRows = 1024ULL;
+    bool can_const_tile = has_comp_smem && !sub_tile_comp_refresh &&
+                          (ctx.num_comp_cols == ctx.smem_comp_cols) &&
                           (ir.num_string_preds == 0u) && !ir.col_loads.entries.empty();
     for (const auto &e : ir.col_loads.entries) {
         if (e.source_kind != StageSourceKind::FIXED_COMP_REF) { can_const_tile = false; break; }
@@ -429,7 +430,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
         sec.tile_setup += "            if (any_b == 0ULL) { if (tid < uint32_t(we - w0)) d_dst_bits[w0 + tid] = 0ULL; continue; }\n";
         sec.tile_setup += "        }\n";
     }
-    if (has_comp_smem) {
+    if (has_comp_smem && !sub_tile_comp_refresh) {
         if (can_const_tile) {
             sec.tile_setup += "        if (block_end > cached_fast_end) { const Word _cr = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp); cached_all_const = ((_cr & 0x8000000000000000ULL) != 0ULL); cached_fast_end = _cr & 0x7FFFFFFFFFFFFFFFULL; }\n";
             BrickEmitContext cctx(ir, dialect_);
@@ -439,7 +440,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
             string cbody;
             if (ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ir) && !FilterBrick::EmitSipBloom(cctx, "active", "                ", cbody)) { error_out = cctx.error; return false; }
             for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) if (!FilterBrick::EmitFilterClause(cctx, fi, "active", "                ", cbody)) { error_out = cctx.error; return false; }
-            sec.tile_setup += "        if (cached_all_const && !local_aborted) {\n            bool active = true;\n            do {\n" + cbody + "            } while (false);\n"
+            sec.tile_setup += "        if (cached_all_const) {\n            bool active = !local_aborted;\n            do {\n                if (!active) break;\n" + cbody + "            } while (false);\n"
                               "            if (tid < uint32_t(we - w0)) {\n                const Word wi = w0 + tid, rem = block_end - (wi << 6u), tm = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);\n"
                               "                const Word mw = " + string(ir.has_input_filter_bitmask != 0u ? "active ? (d_in_filter[wi] & tm) : 0ULL" : "active ? tm : 0ULL") + ";\n"
                               "                d_dst_bits[wi] = mw; if (mw != 0ULL) local_pop += Word(__popcll(mw));\n            }\n            continue;\n        }\n";
@@ -448,15 +449,17 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
         }
     }
 
-    // 4 x 256-row sub-tiles with zero inner barriers and portable wave32/wave64 ballot packing
+    // 4 x 256-row sub-tiles with zero inner barriers (or per-256-row DELTA_FOR SMEM refresh) and wave32/wave64 ballot packing
     ctx.row_var = "r";
     ctx.in_row_do_loop = true;
     sec.row_body += "        #pragma unroll 1\n";
     sec.row_body += "        for (uint32_t u = 0u; u < " + to_string(kSubTiles) + "u; ++u) {\n";
     sec.row_body += "            const Word sub_row = block_row + Word(u) * 256ULL;\n";
     sec.row_body += "            if (sub_row >= row_end) break;\n";
-    if (ir.has_input_filter_bitmask != 0u) {
+    if (ir.has_input_filter_bitmask != 0u || sub_tile_comp_refresh) {
         sec.row_body += "            const Word sub_end = (sub_row + 256ULL < row_end) ? (sub_row + 256ULL) : row_end;\n";
+    }
+    if (ir.has_input_filter_bitmask != 0u) {
         sec.row_body += "            const Word sw0 = sub_row >> 6u, swe = (sub_end + 63ULL) >> 6u;\n";
         sec.row_body += "            Word s_any = 0ULL;\n";
         sec.row_body += "            for (Word w = sw0; w < swe; ++w) s_any |= d_in_filter[w];\n";
@@ -464,6 +467,9 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
         dialect_.EmitFilterSubTileZeroSkip("u", "sw0", "swe", "tid", "                ", sec.row_body);
         sec.row_body += "                continue;\n";
         sec.row_body += "            }\n";
+    }
+    if (sub_tile_comp_refresh) {
+        sec.row_body += "            if (sub_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, sub_row, sub_end - 1ULL, s_comp);\n";
     }
     sec.row_body += "            const Word r = sub_row + tid;\n";
     sec.row_body += "            bool active = (r < row_end) && !local_aborted;\n";

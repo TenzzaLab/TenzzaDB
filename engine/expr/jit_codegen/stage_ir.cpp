@@ -244,7 +244,8 @@ uint64_t MaskUnsignedValue(int32_t dtype, uint64_t raw) noexcept {
 template <class Fn>
 void WalkSsaBackwardCone(const std::vector<StageExprInstr> &instrs,
                          uint16_t root_reg,
-                         Fn &&fn) noexcept {
+                         Fn &&fn,
+                         const StageColLoadTable *col_loads = nullptr) noexcept {
     if (root_reg >= kStageMaxRegs) return;
     std::array<bool, kStageMaxRegs> live{};
     live[root_reg] = true;
@@ -256,6 +257,11 @@ void WalkSsaBackwardCone(const std::vector<StageExprInstr> &instrs,
         if ((mask & 1u) != 0u && ins.src0_reg < kStageMaxRegs) live[ins.src0_reg] = true;
         if ((mask & 2u) != 0u && ins.src1_reg < kStageMaxRegs) live[ins.src1_reg] = true;
         if ((mask & 4u) != 0u && ins.src2_reg < kStageMaxRegs) live[ins.src2_reg] = true;
+        if (col_loads != nullptr && ins.opcode == TENZZA_EOP_COLUMN && ins.load_id < col_loads->Size()) {
+            const auto &ce = col_loads->entries[ins.load_id];
+            if (ce.source_kind == StageSourceKind::INDEXED_GATHER && ce.index_reg < kStageMaxRegs)
+                live[ce.index_reg] = true;
+        }
     }
 }
 
@@ -278,32 +284,41 @@ uint32_t ColumnEncodingCost(const StageColLoadEntry &e) noexcept {
 
 uint32_t ComputeFilterClauseCost(const StageIR &ir, const StageFilterClause &f) noexcept {
     auto col_cost = [&](uint16_t lid) { return (lid < ir.col_loads.Size()) ? ColumnEncodingCost(ir.col_loads.entries[lid]) : 3u; };
+    auto cone_cost = [&](uint16_t root_reg, uint32_t base_cost) {
+        std::array<bool, kStageMaxActiveCols> seen_col{};
+        uint32_t cost = base_cost;
+        WalkSsaBackwardCone(ir.instrs, root_reg, [&](const StageExprInstr &ins) {
+            const uint8_t op = ins.opcode;
+            if (op == TENZZA_EOP_COLUMN) {
+                if (ins.load_id < ir.col_loads.Size() && !seen_col[ins.load_id]) { seen_col[ins.load_id] = true; cost += col_cost(ins.load_id); }
+            } else if (op == TENZZA_EOP_STRING_PRED_REF) { cost += 8u; }
+            else if (op != TENZZA_EOP_CONSTANT && op != TENZZA_EOP_REFERENCE) {
+                const bool heavy = (op == TENZZA_EOP_DIVIDE || op == TENZZA_EOP_INT_DIV || op == TENZZA_EOP_MOD ||
+                                    op >= TENZZA_EOP_DECIMAL_ADD || (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_TIMESTAMP_TO_DATE) ||
+                                    (op >= TENZZA_EOP_SQRT && op <= TENZZA_EOP_EXP));
+                const bool med = (op == TENZZA_EOP_MULTIPLY || op == TENZZA_EOP_CAST || op == TENZZA_EOP_TRY_CAST ||
+                                  op == TENZZA_EOP_CASE_WHEN || op == TENZZA_EOP_COALESCE);
+                const bool add = (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_NEG || op == TENZZA_EOP_ABS);
+                cost += heavy ? 12u : med ? 5u : add ? 3u : 2u;
+            }
+        }, &ir.col_loads);
+        return cost;
+    };
+    auto load_with_idx_cost = [&](uint16_t lid) {
+        uint32_t c = col_cost(lid);
+        if (lid < ir.col_loads.Size() && ir.col_loads.entries[lid].source_kind == StageSourceKind::INDEXED_GATHER)
+            c += cone_cost(ir.col_loads.entries[lid].index_reg, 0u);
+        return c;
+    };
     if (f.kind == static_cast<uint8_t>(StageFilterKind::SIP_BLOOM)) {
-        return 2u + (ir.sip_bloom.enabled != 0u ? col_cost(ir.sip_bloom.key_load_id) : 3u);
+        return 2u + (ir.sip_bloom.enabled != 0u ? load_with_idx_cost(ir.sip_bloom.key_load_id) : 3u);
     }
     if (f.kind == static_cast<uint8_t>(StageFilterKind::IN_LIST)) {
         if (f.in_list_idx >= ir.in_lists.size()) return 100u;
         const auto &il = ir.in_lists[f.in_list_idx];
-        return (il.use_bitset != 0u ? 6u : (8u + std::min<uint32_t>(il.num_values, 16u))) + col_cost(il.load_id);
+        return (il.use_bitset != 0u ? 6u : (8u + std::min<uint32_t>(il.num_values, 16u))) + load_with_idx_cost(il.load_id);
     }
-    std::array<bool, kStageMaxActiveCols> seen_col{};
-    uint32_t cost = 10u;
-    WalkSsaBackwardCone(ir.instrs, f.pred_reg, [&](const StageExprInstr &ins) {
-        const uint8_t op = ins.opcode;
-        if (op == TENZZA_EOP_COLUMN) {
-            if (ins.load_id < ir.col_loads.Size() && !seen_col[ins.load_id]) { seen_col[ins.load_id] = true; cost += col_cost(ins.load_id); }
-        } else if (op == TENZZA_EOP_STRING_PRED_REF) { cost += 8u; }
-        else if (op != TENZZA_EOP_CONSTANT && op != TENZZA_EOP_REFERENCE) {
-            const bool heavy = (op == TENZZA_EOP_DIVIDE || op == TENZZA_EOP_INT_DIV || op == TENZZA_EOP_MOD ||
-                                op >= TENZZA_EOP_DECIMAL_ADD || (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_TIMESTAMP_TO_DATE) ||
-                                (op >= TENZZA_EOP_SQRT && op <= TENZZA_EOP_EXP));
-            const bool med = (op == TENZZA_EOP_MULTIPLY || op == TENZZA_EOP_CAST || op == TENZZA_EOP_TRY_CAST ||
-                              op == TENZZA_EOP_CASE_WHEN || op == TENZZA_EOP_COALESCE);
-            const bool add = (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_NEG || op == TENZZA_EOP_ABS);
-            cost += heavy ? 12u : med ? 5u : add ? 3u : 2u;
-        }
-    });
-    return cost;
+    return cone_cost(f.pred_reg, 10u);
 }
 
 bool Fail(std::string &error_out, const char *msg) {
@@ -692,14 +707,15 @@ bool CanUseInListBitset(int32_t dtype, const std::vector<uint64_t> &values) noex
 bool ExprPredMayThrow(const std::vector<StageExprInstr> &instrs,
                       uint16_t pred_reg,
                       uint16_t instr_begin,
-                      uint16_t instr_end) noexcept {
+                      uint16_t instr_end,
+                      const StageColLoadTable *col_loads = nullptr) noexcept {
     for (uint16_t pc = instr_begin; pc < instr_end; ++pc) {
         if (StageInstrMayThrow(instrs[pc])) return true;
     }
     bool throws = false;
     WalkSsaBackwardCone(instrs, pred_reg, [&](const StageExprInstr &ins) {
         if (StageInstrMayThrow(ins)) throws = true;
-    });
+    }, col_loads);
     return throws;
 }
 
@@ -745,9 +761,13 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
     for (const auto &in_list : ir.in_lists) {
         if (in_list.load_id >= col_count) return Fail(error_out, "in_list.load_id out of range");
         const StageColumnInput col = GetActiveColInput(ir, in_list.load_id);
+        const StageSourceKind eff_kind =
+            (col.source_kind == StageSourceKind::INDEXED_GATHER)
+                ? static_cast<StageSourceKind>(col.gather_target_kind)
+                : col.source_kind;
         const bool dict_code_match =
-            (col.source_kind == StageSourceKind::VARCHAR_DICT_REF ||
-             col.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) &&
+            (eff_kind == StageSourceKind::VARCHAR_DICT_REF ||
+             eff_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) &&
             in_list.dtype == TENZZA_DTYPE_U32;
         if (in_list.dtype != col.dtype && !dict_code_match)
             return Fail(error_out, "in_list.dtype does not match column dtype");
@@ -863,8 +883,9 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
             if (col.dtype != static_cast<int32_t>(ins.result_dtype) && !dict_as_u32)
                 return Fail(error_out, "COLUMN instruction result_dtype mismatches column dtype");
             if (col.source_kind == StageSourceKind::INDEXED_GATHER &&
-                (col.index_reg >= kStageMaxRegs || !reg_defined[col.index_reg])) {
-                return Fail(error_out, "INDEXED_GATHER index_reg used before definition");
+                (col.index_reg >= kStageMaxRegs || !reg_defined[col.index_reg] ||
+                 !IsInt64OrNarrowerDType(reg_dtype[col.index_reg]))) {
+                return Fail(error_out, "INDEXED_GATHER index_reg undefined or non-integer");
             }
         } else if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) {
             if (ir.num_string_preds == 0u || ins.src0_reg >= ir.num_string_preds)
@@ -897,19 +918,21 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
         if (!fired) return Fail(error_out, "probe step has undefined or cyclic key register dependency");
     }
 
-    // Validate INDEXED_GATHER index_reg definitions for sip_bloom and in_lists.
+    // Validate INDEXED_GATHER index_reg definitions & integer dtypes for sip_bloom and in_lists.
     if (ir.sip_bloom.enabled != 0u) {
         const StageColumnInput sb_col = GetActiveColInput(ir, ir.sip_bloom.key_load_id);
         if (sb_col.source_kind == StageSourceKind::INDEXED_GATHER &&
-            (sb_col.index_reg >= kStageMaxRegs || !reg_defined[sb_col.index_reg])) {
-            return Fail(error_out, "sip_bloom INDEXED_GATHER index_reg undefined");
+            (sb_col.index_reg >= kStageMaxRegs || !reg_defined[sb_col.index_reg] ||
+             !IsInt64OrNarrowerDType(reg_dtype[sb_col.index_reg]))) {
+            return Fail(error_out, "sip_bloom INDEXED_GATHER index_reg undefined or non-integer");
         }
     }
     for (const auto &in_list : ir.in_lists) {
         const StageColumnInput il_col = GetActiveColInput(ir, in_list.load_id);
         if (il_col.source_kind == StageSourceKind::INDEXED_GATHER &&
-            (il_col.index_reg >= kStageMaxRegs || !reg_defined[il_col.index_reg])) {
-            return Fail(error_out, "in_list INDEXED_GATHER index_reg undefined");
+            (il_col.index_reg >= kStageMaxRegs || !reg_defined[il_col.index_reg] ||
+             !IsInt64OrNarrowerDType(reg_dtype[il_col.index_reg]))) {
+            return Fail(error_out, "in_list INDEXED_GATHER index_reg undefined or non-integer");
         }
     }
 
@@ -1269,6 +1292,12 @@ bool CanonicalizeStageIR(const StageIR &raw,
     }
 
     // Canonicalize filter clauses while strictly respecting may_throw reordering barriers.
+    auto gather_load_may_throw = [&](uint16_t lid) noexcept {
+        if (lid >= canon.col_loads.Size()) return false;
+        const auto &ce = canon.col_loads.entries[lid];
+        return ce.source_kind == StageSourceKind::INDEXED_GATHER && ce.index_reg < kStageMaxRegs &&
+               ExprPredMayThrow(canon.instrs, ce.index_reg, 0u, 0u, &canon.col_loads);
+    };
     canon.filters.reserve(raw.filters.size());
     for (const auto &rf : raw.filters) {
         StageFilterClause cf{};
@@ -1280,15 +1309,23 @@ bool CanonicalizeStageIR(const StageIR &raw,
             cf.instr_begin = rf.instr_begin;
             cf.instr_end = rf.instr_end;
             if (cf.may_throw == 0u &&
-                ExprPredMayThrow(canon.instrs, cf.pred_reg, cf.instr_begin, cf.instr_end)) {
+                ExprPredMayThrow(canon.instrs, cf.pred_reg, cf.instr_begin, cf.instr_end, &canon.col_loads)) {
                 cf.may_throw = 1u;
             }
         } else if (rf.kind == static_cast<uint8_t>(StageFilterKind::IN_LIST)) {
             cf.pred_reg = kStageNoReg;
             cf.in_list_idx = rf.in_list_idx;
+            if (cf.may_throw == 0u && cf.in_list_idx < canon.in_lists.size() &&
+                gather_load_may_throw(canon.in_lists[cf.in_list_idx].load_id)) {
+                cf.may_throw = 1u;
+            }
         } else {
             cf.pred_reg = kStageNoReg;
             cf.in_list_idx = kStageNoSlot;
+            if (cf.may_throw == 0u && canon.sip_bloom.enabled != 0u &&
+                gather_load_may_throw(canon.sip_bloom.key_load_id)) {
+                cf.may_throw = 1u;
+            }
         }
         canon.filters.push_back(cf);
     }
@@ -1349,6 +1386,7 @@ bool CanonicalizeStageIR(const StageIR &raw,
             item.has_filter_mask = (item.has_filter_mask != 0u) ? 1u : 0u;
             if (item.has_filter_mask == 0u) item.filter_mask_idx = 0u;
             item.checked_i128 = (item.checked_i128 != 0u) ? 1u : 0u;
+            if (item.has_val == 0u) item.val_dtype = TENZZA_DTYPE_I64;
             item.val_reg = (item.has_val != 0u) ? reg_map[item.val_reg] : kStageNoReg;
             canon.sink.aggs[a] = item;
         }

@@ -48,16 +48,6 @@ uint32_t NextPow2U32(uint32_t v) noexcept {
     return v + 1u;
 }
 
-uint32_t EstimateCompCacheSmemBytes(const StageCompEmitConfig &cfg) noexcept {
-    if (cfg.smem_comp == 0u) return 0u;
-    uint32_t bytes = cfg.smem_comp * 96u + 32u;
-    if (cfg.need_rle) {
-        const uint32_t slots = (cfg.smem_comp < 3u) ? cfg.smem_comp : 3u;
-        bytes += slots * 512u * 10u + cfg.smem_comp * 24u + 32u;
-    }
-    return bytes;
-}
-
 bool HasExplicitSipClause(const StageIR &ir) noexcept {
     for (const auto &f : ir.filters) {
         if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::SIP_BLOOM) return true;
@@ -254,7 +244,7 @@ bool EmitBlockTopKSink(BrickEmitContext &ctx,
         return false;
     }
     if (ctx.use_comp_cache) {
-        smem_bytes += EstimateCompCacheSmemBytes(ctx.flags.comp_cfg);
+        smem_bytes += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg);
     }
     const uint32_t per_slot_b = 8u + 8u * num_keys + 1u;
     smem_bytes += (cap_m + batch_b) * per_slot_b + 32u;
@@ -525,7 +515,7 @@ bool EmitRadixScatterSink(BrickEmitContext &ctx,
         return false;
     }
     if (ctx.use_comp_cache) {
-        smem_bytes += EstimateCompCacheSmemBytes(ctx.flags.comp_cfg);
+        smem_bytes += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg);
     }
 
     const string bar = ctx.dialect.BlockBarrier();

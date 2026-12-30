@@ -58,7 +58,7 @@ void EmitSsaBitsetInit(const DialectOps &dialect, const StageSsaBitsetPlan &plan
     const string id = to_string(pc), n = to_string(plan.const_slots.size());
     string arr = "{";
     for (std::size_t i = 0u; i < plan.const_slots.size(); ++i) { if (i) arr += ", "; arr += to_string(plan.const_slots[i]) + "u"; }
-    out += indent + "static constexpr uint16_t sbs" + id + "_slots[" + n + "] = " + arr + "};\n";
+    out += indent + "constexpr uint16_t sbs" + id + "_slots[" + n + "] = " + arr + "};\n";
     out += indent + "const InBitset64 sbs" + id + " = buildInBitset<" + dialect.ScalarTypeName(plan.lhs_dtype) +
            ">(d_consts, sbs" + id + "_slots, " + n + "u);\n";
 }
@@ -101,9 +101,7 @@ bool ColIsProvenNonNull(const BrickEmitContext &ctx, uint16_t lid) noexcept {
     if (lid >= ctx.ir.col_loads.Size()) return false;
     const auto &c = ctx.ir.col_loads.entries[lid];
     if (c.source_kind == StageSourceKind::ROW_ID_ARANGE) return true;
-    if (c.source_kind == StageSourceKind::INDEXED_GATHER) {
-        return c.proven_non_null != 0u && c.has_nulls == 0u && c.index_reg < kStageMaxRegs && ctx.reg_non_null[c.index_reg];
-    }
+    if (c.source_kind == StageSourceKind::INDEXED_GATHER) return false;
     return c.has_nulls == 0u || c.proven_non_null != 0u;
 }
 
@@ -214,14 +212,16 @@ BrickEmitContext::BrickEmitContext(const StageIR &stage_ir, const DialectOps &di
     if (num_comp_cols > 0u) {
         flags.comp_cache = true;
         uint8_t agg_mask = 0u; bool any_unknown = false, any_null = false; uint32_t num_dfor = 0u, dfor_mask = 0u;
-        const uint32_t max_dfor = (ir.kind == StageKind::AGG_GROUPED && ir.sink.agg_mode == StageAggMode::SMEM_HASH) ? 2u : 4u;
+        const uint32_t max_dfor =
+            ((ir.kind == StageKind::AGG_GROUPED && ir.sink.agg_mode == StageAggMode::SMEM_HASH) ||
+             ir.kind == StageKind::TOPN_BLOCK) ? 2u : 4u;
         for (std::size_t i = 0u; i < ir.col_loads.Size(); ++i) {
             if (comp_slots[i] == kStageInvalidLoadId) continue;
             const auto &e = ir.col_loads.entries[i];
             any_null |= (e.has_nulls != 0u);
             if (e.comp_enc_mask == 0u) { any_unknown = true; agg_mask |= 0x1Fu; } else agg_mask |= e.comp_enc_mask;
             if (e.source_kind == StageSourceKind::FIXED_COMP_REF && comp_slots[i] < smem_comp_cols &&
-                (e.comp_enc_mask & kStageCompEncDeltaFor) != 0u && num_dfor < max_dfor) { dfor_mask |= (1u << comp_slots[i]); ++num_dfor; }
+                (e.comp_enc_mask == 0u || (e.comp_enc_mask & kStageCompEncDeltaFor) != 0u) && num_dfor < max_dfor) { dfor_mask |= (1u << comp_slots[i]); ++num_dfor; }
         }
         flags.comp_cfg = {num_comp_cols, smem_comp_cols, num_dfor, dfor_mask,
                           (agg_mask & kStageCompEncConst) != 0u, (agg_mask & kStageCompEncRle) != 0u,
@@ -371,7 +371,9 @@ BrickEmitContext::BrickEmitContext(const StageIR &stage_ir, const DialectOps &di
         const bool op_throws = StageInstrMayThrow(ins);
         reg_can_fail[d] = op_throws || any_fail;
         if (op == TENZZA_EOP_REFERENCE) { reg_non_null[d] = reg_non_null[ins.src0_reg]; reg_explicit_non_null[d] = reg_explicit_non_null[ins.src0_reg]; }
-        else if (op == TENZZA_EOP_IS_NULL || op == TENZZA_EOP_IS_NOT_NULL || (op >= TENZZA_EOP_IS_TRUE && op <= TENZZA_EOP_IS_NOT_DISTINCT_FROM)) {
+        else if (op == TENZZA_EOP_IS_NULL || op == TENZZA_EOP_IS_NOT_NULL ||
+                 op == TENZZA_EOP_IS_DISTINCT_FROM || op == TENZZA_EOP_IS_NOT_DISTINCT_FROM ||
+                 (op >= TENZZA_EOP_IS_TRUE && op <= TENZZA_EOP_IS_NOT_FALSE)) {
             reg_non_null[d] = true; reg_explicit_non_null[d] = all_enn;
         } else if (op == TENZZA_EOP_COALESCE) {
             reg_non_null[d] = reg_non_null[ins.src0_reg] || reg_non_null[ins.src1_reg];

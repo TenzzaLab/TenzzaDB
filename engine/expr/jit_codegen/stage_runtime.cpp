@@ -559,17 +559,22 @@ bool TryEmitInListFromConjunct(const std::vector<StageExprInstr> &instrs,
     return true;
 }
 
-bool SsaConeMayThrow(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut, uint8_t root_reg) noexcept {
+bool SsaConeMayThrow(const StageIR &raw_ir, const SsaDefLookup &lut, uint8_t root_reg) noexcept {
     std::array<bool, kStageMaxRegs> seen{};
     std::vector<uint8_t> wl;
-    if (root_reg < kStageMaxRegs) { wl.push_back(root_reg); seen[root_reg] = true; }
+    auto push = [&](uint8_t r) { if (r < kStageMaxRegs && !seen[r]) { seen[r] = true; wl.push_back(r); } };
+    push(root_reg);
     while (!wl.empty()) {
-        const StageExprInstr *ins = lut.Get(instrs, wl.back()); wl.pop_back();
+        const StageExprInstr *ins = lut.Get(raw_ir.instrs, wl.back()); wl.pop_back();
         if (!ins) continue;
         if (StageInstrMayThrow(*ins)) return true;
         const uint8_t m = StageInstrRegOperandMask(ins->opcode, ins->src1_reg, ins->aux_u8);
         const uint8_t s[3] = {ins->src0_reg, ins->src1_reg, ins->src2_reg};
-        for (unsigned k = 0u; k < 3u; ++k) if ((m & (1u << k)) != 0u && s[k] < kStageMaxRegs && !seen[s[k]]) { seen[s[k]] = true; wl.push_back(s[k]); }
+        for (unsigned k = 0u; k < 3u; ++k) if ((m & (1u << k)) != 0u) push(s[k]);
+        if (ins->opcode == TENZZA_EOP_COLUMN && ins->load_id < raw_ir.columns.size()) {
+            const auto &col = raw_ir.columns[ins->load_id];
+            if (col.source_kind == StageSourceKind::INDEXED_GATHER) push(col.index_reg);
+        }
     }
     return false;
 }
@@ -599,7 +604,7 @@ bool ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg, std::stri
     std::vector<uint8_t> conjuncts;
     bool exceeded = !SplitTopLevelAnd(raw_ir.instrs, lut, root_pred_reg, conjuncts);
     std::vector<uint8_t> throws(conjuncts.size(), 0u);
-    for (std::size_t i = 0u; i < conjuncts.size(); ++i) throws[i] = SsaConeMayThrow(raw_ir.instrs, lut, conjuncts[i]) ? 1u : 0u;
+    for (std::size_t i = 0u; i < conjuncts.size(); ++i) throws[i] = SsaConeMayThrow(raw_ir, lut, conjuncts[i]) ? 1u : 0u;
 
     for (std::size_t seg = 0u; !exceeded && seg < conjuncts.size();) {
         if (throws[seg]) {
@@ -655,6 +660,12 @@ void PruneDeadStageInstrs(StageIR &raw_ir) {
     if (raw_ir.instrs.empty()) return;
     std::array<bool, kStageMaxRegs> live{};
     auto mark = [&](uint8_t r) { if (r < kStageMaxRegs) live[r] = true; };
+    auto mark_col_idx = [&](uint16_t lid) {
+        if (lid < raw_ir.columns.size() && raw_ir.columns[lid].source_kind == StageSourceKind::INDEXED_GATHER)
+            mark(raw_ir.columns[lid].index_reg);
+    };
+    if (raw_ir.sip_bloom.enabled != 0u) mark_col_idx(raw_ir.sip_bloom.key_load_id);
+    for (const auto &il : raw_ir.in_lists) mark_col_idx(il.load_id);
     for (const auto &f : raw_ir.filters)
         if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) mark(static_cast<uint8_t>(f.pred_reg));
     const auto &s = raw_ir.sink;
@@ -677,6 +688,7 @@ void PruneDeadStageInstrs(StageIR &raw_ir) {
         if ((mask & 1u) != 0u) mark(ins.src0_reg);
         if ((mask & 2u) != 0u) mark(ins.src1_reg);
         if ((mask & 4u) != 0u) mark(ins.src2_reg);
+        if (ins.opcode == TENZZA_EOP_COLUMN) mark_col_idx(ins.load_id);
     }
     std::vector<StageExprInstr> pruned;
     pruned.reserve(raw_ir.instrs.size());
@@ -976,10 +988,13 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
     return true;
 }
 
-// Defined in stage_cache.cpp to read an atomic telemetry snapshot without altering stage_cache.hpp.
+// Defined in stage_cache.cpp without altering stage_cache.hpp.
 void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache,
                                      StageCacheStats &stats_out,
                                      uint32_t &current_gen_pending_out) noexcept;
+bool TryStageCacheMemLookup(StageModuleCache &cache,
+                            const StageCacheKey &key,
+                            StageModuleHandle &module_out) noexcept;
 
 StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                     const StageSignature &sig,
@@ -1000,48 +1015,54 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
     const string arch_tag = RtcTargetArchTag(device_id, arch_hint);
 
     StageCompileRequest req{};
-    req.key.gpu_arch = arch_tag;
-    req.key.abi_ver = kStageJitDiskCacheAbiVer;
-    req.key.ir_hash = string(StageCachePrefix(canonical_ir.kind)) + hex;
-    req.key.kernel_name = "tenzza_stage_k_" + hex;
-    req.key.device_id = device_id;
-    req.payload = std::make_shared<StageCompilePayload>(StageCompilePayload{canonical_ir, sig});
-
+    req.key = {arch_tag, kStageJitDiskCacheAbiVer,
+               string(StageCachePrefix(canonical_ir.kind)) + hex,
+               "tenzza_stage_k_" + hex, device_id};
     StageModuleHandle raw_handle;
     auto &cache = GlobalStageCache(device_id);
-    // Cold seed compatibility: prewarmed FIXED_COMP_REF skeletons use generic comp_enc_mask == 0
-    // (which includes parallel O(log 256) SMEM DELTA_FOR + FOR_BP). Serve a validated read-only
-    // generic seed when no specialized user disk binary exists yet (strictly respecting B5 Clear()).
-    if (allow_seed && !g_clear_bypass_disk.load(std::memory_order_acquire) &&
-        !cache.IsSeedBypassed() && IsJitSeedCacheEnabled() && !GetJitSeedCacheRootDir().empty()) {
+    // 1. Hot-path RAM-only probe: zero disk I/O and zero StageIR copies on resident hits.
+    if (TryStageCacheMemLookup(cache, req.key, raw_handle) && raw_handle) {
+        module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
+        return StageCacheStatus::HIT_MEM;
+    }
+    req.payload = std::make_shared<StageCompilePayload>(StageCompilePayload{canonical_ir, sig});
+
+    // 2. Cold seed compatibility: prewarmed FIXED_COMP_REF skeletons use generic comp_enc_mask == 0
+    //    (which enables parallel O(log 256) SMEM DELTA_FOR + FOR_BP). Probe RAM first (0 disk I/O),
+    //    then serve a validated read-only generic seed when no specialized user-disk binary exists yet.
+    const bool bypass_disk = g_clear_bypass_disk.load(std::memory_order_acquire) || cache.IsSeedBypassed();
+    if (allow_seed && !bypass_disk && IsJitSeedCacheEnabled() && !GetJitSeedCacheRootDir().empty()) {
         bool has_spec = false, has_dfor = false;
         for (const auto &e : canonical_ir.col_loads.entries)
             if (e.source_kind == StageSourceKind::FIXED_COMP_REF && e.comp_enc_mask != 0u) {
                 has_spec = true; has_dfor |= ((e.comp_enc_mask & kStageCompEncDeltaFor) != 0u);
             }
-        std::vector<uint8_t> tmp;
-        if (has_spec && (!has_dfor || !block) &&
-            !LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, tmp)) {
+        if (has_spec && (!has_dfor || !block)) {
             StageIR gen = canonical_ir;
             for (auto &e : gen.col_loads.entries) if (e.source_kind == StageSourceKind::FIXED_COMP_REF) e.comp_enc_mask = 0u;
             for (auto &c : gen.columns) if (c.source_kind == StageSourceKind::FIXED_COMP_REF) c.comp_enc_mask = 0u;
             const StageSignature gsig = ComputeStageIRSignature(gen);
             const string ghex = gsig.FormatHex(), ghash = string(StageCachePrefix(gen.kind)) + ghex, gk = "tenzza_stage_k_" + ghex;
-            bool from_seed = false;
-            if (LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, ghash, gk, tmp, &from_seed) && from_seed) {
-                req.key.ir_hash = ghash; req.key.kernel_name = gk;
+            StageCacheKey gkey{arch_tag, kStageJitDiskCacheAbiVer, ghash, gk, device_id};
+            if (TryStageCacheMemLookup(cache, gkey, raw_handle) && raw_handle) {
+                module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
+                return StageCacheStatus::HIT_MEM;
+            }
+            std::vector<uint8_t> tmp; bool from_seed = false;
+            if (!LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, tmp) &&
+                LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, ghash, gk, tmp, &from_seed) && from_seed) {
+                req.key = std::move(gkey);
                 req.payload = std::make_shared<StageCompilePayload>(StageCompilePayload{std::move(gen), gsig});
             }
         }
     }
-    // Warm libnvrtc/libhiprtc once on the caller thread before first real compile miss so
-    // StopStageCacheWorkerAtExit() is always armed above lazy RTC __cxa_atexit destructors (0 ms on seed/disk hits).
+    // 3. On RAM miss, warm libnvrtc/libhiprtc once before first genuine compile miss so
+    //    StopStageCacheWorkerAtExit() sits above lazy RTC __cxa_atexit destructors (0 ms on seed/disk hits).
     static std::atomic<bool> g_rtc_prewarmed{false};
     if (!g_rtc_prewarmed.load(std::memory_order_acquire)) {
         std::vector<uint8_t> pb; bool ps = false;
-        const bool byp = g_clear_bypass_disk.load(std::memory_order_acquire) || cache.IsSeedBypassed();
-        const bool hit = !byp && (allow_seed ? LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb, &ps)
-                                             : LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb));
+        const bool hit = !bypass_disk && (allow_seed ? LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb, &ps)
+                                                     : LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb));
         if (!hit) { WarmRtcOnceAndArmAtExit(device_id, arch_tag); g_rtc_prewarmed.store(true, std::memory_order_release); }
     }
     const StageCacheStatus st =
