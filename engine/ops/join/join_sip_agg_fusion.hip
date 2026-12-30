@@ -446,7 +446,8 @@ int32_t ResolveSipProbeKeyCol(const TenzzaColumnView &v, uint64_t probe_rows, ui
         auto entry = tenzza::storage::internal::Store().Find(ck);
         if (!entry) return TENZZA_JOIN_ERR_INVALID_ARG;
         auto ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
-        if (!ff || !ff->d_data || ff->rows < probe_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
+        if (!ff) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        if (!ff->d_data || ff->rows < probe_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
         if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
             return TENZZA_JOIN_ERR_UNSUPPORTED;
         }

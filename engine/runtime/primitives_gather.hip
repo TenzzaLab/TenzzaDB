@@ -80,8 +80,119 @@ __global__ void ComposeRowIdsKernel(const int32_t *__restrict__ base_ids, uint64
 }
 
 // ---------------------------------------------------------------------------
-// Primitive 1: Gather (Fixed types + gather_or_null + VARCHAR)
+// Primitive 1: Gather (Fixed types + null-free fast path + gather_or_null + VARCHAR)
 // ---------------------------------------------------------------------------
+
+template <typename T>
+__device__ __forceinline__ T LdgScalar(const T *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+template <>
+__device__ __forceinline__ TenzzaI128 LdgScalar<TenzzaI128>(const TenzzaI128 *p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(p);
+        TenzzaI128 out{};
+        out.lo = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32u);
+        out.hi = static_cast<int64_t>(static_cast<uint64_t>(v.z) | (static_cast<uint64_t>(v.w) << 32u));
+        return out;
+    }
+    return *p;
+}
+
+template <typename T>
+__device__ __forceinline__ void Store4Coalesced(T *dst, uint64_t base_row, T v0, T v1, T v2, T v3) {
+    if constexpr (sizeof(T) == 4u) {
+        uint32_t b0, b1, b2, b3;
+        std::memcpy(&b0, &v0, 4u);
+        std::memcpy(&b1, &v1, 4u);
+        std::memcpy(&b2, &v2, 4u);
+        std::memcpy(&b3, &v3, 4u);
+        *reinterpret_cast<uint4 *>(dst + base_row) = make_uint4(b0, b1, b2, b3);
+    } else if constexpr (sizeof(T) == 8u) {
+        uint64_t a0, a1, a2, a3;
+        std::memcpy(&a0, &v0, 8u);
+        std::memcpy(&a1, &v1, 8u);
+        std::memcpy(&a2, &v2, 8u);
+        std::memcpy(&a3, &v3, 8u);
+        auto *p = reinterpret_cast<uint4 *>(dst + base_row);
+        p[0] = make_uint4(static_cast<uint32_t>(a0), static_cast<uint32_t>(a0 >> 32u),
+                          static_cast<uint32_t>(a1), static_cast<uint32_t>(a1 >> 32u));
+        p[1] = make_uint4(static_cast<uint32_t>(a2), static_cast<uint32_t>(a2 >> 32u),
+                          static_cast<uint32_t>(a3), static_cast<uint32_t>(a3 >> 32u));
+    } else if constexpr (sizeof(T) == 2u) {
+        uint16_t a0, a1, a2, a3;
+        std::memcpy(&a0, &v0, 2u);
+        std::memcpy(&a1, &v1, 2u);
+        std::memcpy(&a2, &v2, 2u);
+        std::memcpy(&a3, &v3, 2u);
+        *reinterpret_cast<uint2 *>(dst + base_row) = make_uint2(
+            static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16u),
+            static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16u));
+    } else if constexpr (sizeof(T) == 1u) {
+        uint8_t a0, a1, a2, a3;
+        std::memcpy(&a0, &v0, 1u);
+        std::memcpy(&a1, &v1, 1u);
+        std::memcpy(&a2, &v2, 1u);
+        std::memcpy(&a3, &v3, 1u);
+        *reinterpret_cast<uint32_t *>(dst + base_row) =
+            static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 8u) |
+            (static_cast<uint32_t>(a2) << 16u) | (static_cast<uint32_t>(a3) << 24u);
+    } else {
+        dst[base_row] = v0;
+        dst[base_row + 1ULL] = v1;
+        dst[base_row + 2ULL] = v2;
+        dst[base_row + 3ULL] = v3;
+    }
+}
+
+// Null-free fast gather for flat fixed-width columns (0 SMEM, 0 barriers, 0 dst_valid writes,
+// vectorized int4 index loads & coalesced stores when 16B-aligned).
+template <typename T>
+__launch_bounds__(256)
+__global__ void GatherFixedNullFreeKernel(const T *__restrict__ src_data, uint64_t src_rows,
+                                          const int32_t *__restrict__ indices, uint64_t out_count,
+                                          T *__restrict__ dst_data, uint32_t *__restrict__ d_oob) {
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_oob = 0u;
+
+    const bool aligned_vec =
+        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_data) & 15u) == 0u);
+    const uint64_t vec_quads = aligned_vec ? (out_count >> 2u) : 0ULL;
+    const uint64_t vec_end = vec_quads << 2u;
+
+    for (uint64_t q = tid; q < vec_quads; q += stride) {
+        const int4 iv = reinterpret_cast<const int4 *>(indices)[q];
+        auto fetch = [&](int32_t idx) -> T {
+            if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+                local_oob = 1u;
+                return T{};
+            }
+            return LdgScalar(src_data + static_cast<uint64_t>(idx));
+        };
+        const T v0 = fetch(iv.x);
+        const T v1 = fetch(iv.y);
+        const T v2 = fetch(iv.z);
+        const T v3 = fetch(iv.w);
+        Store4Coalesced(dst_data, q << 2u, v0, v1, v2, v3);
+    }
+    for (uint64_t row = vec_end + tid; row < out_count; row += stride) {
+        const int32_t idx = indices[row];
+        if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+            dst_data[row] = T{};
+            local_oob = 1u;
+        } else {
+            dst_data[row] = LdgScalar(src_data + static_cast<uint64_t>(idx));
+        }
+    }
+    if (local_oob != 0u) atomicOr(d_oob, 1u);
+}
 
 template <typename T>
 __global__ void GatherFixedKernel(const T *src_data, const uint64_t *src_valid, uint64_t src_rows,
@@ -287,9 +398,20 @@ int32_t DispatchGatherFixed(const TenzzaColumnView *src, const int32_t *d_indice
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
 
-    GatherFixedKernel<T><<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-        static_cast<const T *>(src->d_data), src->d_valid_bits, src->row_count, d_indices, out_count,
-        allow_null_sentinel, static_cast<T *>(dst_out->d_data), dst_out->d_valid_bits, d_flags);
+    const bool null_free =
+        (src->d_valid_bits == nullptr && dst_out->d_valid_bits == nullptr &&
+         allow_null_sentinel == 0u);
+    if (null_free) {
+        const uint64_t work_items = (out_count >= 1024ULL) ? ((out_count + 3ULL) >> 2u) : out_count;
+        GatherFixedNullFreeKernel<T><<<GridBlocksFor(work_items), kBlockThreads, 0, stream>>>(
+            static_cast<const T *>(src->d_data), src->row_count, d_indices, out_count,
+            static_cast<T *>(dst_out->d_data), d_flags);
+    } else {
+        GatherFixedKernel<T><<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+            static_cast<const T *>(src->d_data), src->d_valid_bits, src->row_count, d_indices,
+            out_count, allow_null_sentinel, static_cast<T *>(dst_out->d_data),
+            dst_out->d_valid_bits, d_flags);
+    }
     if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
@@ -399,6 +521,152 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
 // ---------------------------------------------------------------------------
 // Resident GpuColumnStore Zero-Copy Unpack & Late-Materialization Gather
 // ---------------------------------------------------------------------------
+
+// Null-free fast gather from resident flat GpuFixedCol (0 SMEM, 0 barriers, vectorized).
+template <typename DstT, bool RawBitsMode>
+__launch_bounds__(256)
+__global__ void GatherFromStoreFixedNullFreeKernel(const void *__restrict__ src_data,
+                                                   uint8_t src_width, uint64_t src_rows,
+                                                   const int32_t *__restrict__ indices_or_null,
+                                                   uint64_t out_count, DstT *__restrict__ dst_data,
+                                                   uint32_t *__restrict__ d_oob) {
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_oob = 0u;
+
+    auto read_one = [&](uint64_t uidx) -> DstT {
+        if constexpr (RawBitsMode) {
+            return LdgScalar(static_cast<const DstT *>(src_data) + uidx);
+        } else {
+            return static_cast<DstT>(
+                tenzza::storage::internal::ReadFixedValDev(src_data, src_width, uidx));
+        }
+    };
+
+    const bool dst_aligned = ((reinterpret_cast<uintptr_t>(dst_data) & 15u) == 0u);
+    if (indices_or_null == nullptr) {
+        const uint64_t vec_quads = (dst_aligned && out_count <= src_rows) ? (out_count >> 2u) : 0ULL;
+        const uint64_t vec_end = vec_quads << 2u;
+        for (uint64_t q = tid; q < vec_quads; q += stride) {
+            const uint64_t b = q << 2u;
+            Store4Coalesced(dst_data, b, read_one(b), read_one(b + 1ULL), read_one(b + 2ULL),
+                            read_one(b + 3ULL));
+        }
+        for (uint64_t row = vec_end + tid; row < out_count; row += stride) {
+            if (row >= src_rows) {
+                dst_data[row] = DstT{};
+                local_oob = 1u;
+            } else {
+                dst_data[row] = read_one(row);
+            }
+        }
+    } else {
+        const bool idx_aligned = ((reinterpret_cast<uintptr_t>(indices_or_null) & 15u) == 0u);
+        const uint64_t vec_quads = (dst_aligned && idx_aligned) ? (out_count >> 2u) : 0ULL;
+        const uint64_t vec_end = vec_quads << 2u;
+        for (uint64_t q = tid; q < vec_quads; q += stride) {
+            const int4 iv = reinterpret_cast<const int4 *>(indices_or_null)[q];
+            auto fetch = [&](int32_t idx) -> DstT {
+                if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+                    local_oob = 1u;
+                    return DstT{};
+                }
+                return read_one(static_cast<uint64_t>(idx));
+            };
+            Store4Coalesced(dst_data, q << 2u, fetch(iv.x), fetch(iv.y), fetch(iv.z), fetch(iv.w));
+        }
+        for (uint64_t row = vec_end + tid; row < out_count; row += stride) {
+            const int32_t idx = indices_or_null[row];
+            if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+                dst_data[row] = DstT{};
+                local_oob = 1u;
+            } else {
+                dst_data[row] = read_one(static_cast<uint64_t>(idx));
+            }
+        }
+    }
+    if (local_oob != 0u) atomicOr(d_oob, 1u);
+}
+
+// Null-free fast gather directly from GpuFixedCompCol using FixedCompSegmentCursor
+// (0 SMEM, 0 PackBlockValidBits, 0 __syncthreads(), vectorized 4-wide index loads & stores).
+template <typename DstT, bool RawBitsMode>
+__launch_bounds__(256)
+__global__ void GatherFromFixedCompCursorNullFreeKernel(
+    tenzza::storage::internal::FixedCompCursorView fc,
+    const int32_t *__restrict__ indices_or_null, uint64_t out_count,
+    DstT *__restrict__ dst_data, uint32_t *__restrict__ d_flags) {
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_oob = 0u;
+    uint32_t local_null = 0u;
+    tenzza::storage::internal::FixedCompSegmentCursor cursor{};
+
+    auto decode_one = [&](uint64_t uidx) -> DstT {
+        if constexpr (RawBitsMode) {
+            uint64_t raw = 0ULL;
+            if (tenzza::storage::internal::ReadFixedCompRawWithCursor(fc, uidx, &cursor, raw)) {
+                return static_cast<DstT>(raw);
+            }
+            local_null = 1u;
+            return DstT{};
+        } else {
+            int64_t val = 0LL;
+            if (tenzza::storage::internal::ReadFixedCompI64WithCursor(fc, uidx, &cursor, val)) {
+                return static_cast<DstT>(val);
+            }
+            local_null = 1u;
+            return DstT{};
+        }
+    };
+
+    const bool dst_aligned = ((reinterpret_cast<uintptr_t>(dst_data) & 15u) == 0u);
+    if (indices_or_null == nullptr) {
+        const uint64_t vec_quads =
+            (dst_aligned && out_count <= fc.total_rows) ? (out_count >> 2u) : 0ULL;
+        const uint64_t vec_end = vec_quads << 2u;
+        for (uint64_t q = tid; q < vec_quads; q += stride) {
+            const uint64_t b = q << 2u;
+            Store4Coalesced(dst_data, b, decode_one(b), decode_one(b + 1ULL), decode_one(b + 2ULL),
+                            decode_one(b + 3ULL));
+        }
+        for (uint64_t row = vec_end + tid; row < out_count; row += stride) {
+            if (row >= fc.total_rows) {
+                dst_data[row] = DstT{};
+                local_oob = 1u;
+            } else {
+                dst_data[row] = decode_one(row);
+            }
+        }
+    } else {
+        const bool idx_aligned = ((reinterpret_cast<uintptr_t>(indices_or_null) & 15u) == 0u);
+        const uint64_t vec_quads = (dst_aligned && idx_aligned) ? (out_count >> 2u) : 0ULL;
+        const uint64_t vec_end = vec_quads << 2u;
+        for (uint64_t q = tid; q < vec_quads; q += stride) {
+            const int4 iv = reinterpret_cast<const int4 *>(indices_or_null)[q];
+            auto fetch = [&](int32_t idx) -> DstT {
+                if (idx < 0 || static_cast<uint64_t>(idx) >= fc.total_rows) {
+                    local_oob = 1u;
+                    return DstT{};
+                }
+                return decode_one(static_cast<uint64_t>(idx));
+            };
+            Store4Coalesced(dst_data, q << 2u, fetch(iv.x), fetch(iv.y), fetch(iv.z), fetch(iv.w));
+        }
+        for (uint64_t row = vec_end + tid; row < out_count; row += stride) {
+            const int32_t idx = indices_or_null[row];
+            if (idx < 0 || static_cast<uint64_t>(idx) >= fc.total_rows) {
+                dst_data[row] = DstT{};
+                local_oob = 1u;
+            } else {
+                dst_data[row] = decode_one(static_cast<uint64_t>(idx));
+            }
+        }
+    }
+
+    if (local_oob != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+}
 
 template <typename DstT, bool RawBitsMode>
 __global__ void GatherFromStoreFixedKernel(const void *__restrict__ src_data, uint8_t src_width,
@@ -580,11 +848,27 @@ int32_t DispatchGatherFixedFromStore(const TenzzaColumnView *src, const int32_t 
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
 
+    const bool null_free_dst =
+        (src->d_valid_bits == nullptr && dst_out->d_valid_bits == nullptr &&
+         allow_null_sentinel == 0u);
+    const uint64_t fast_work = (out_count >= 1024ULL) ? ((out_count + 3ULL) >> 2u) : out_count;
     if (use_direct_comp) {
-        GatherFromFixedCompCursorKernel<DstT, RawBitsMode>
-            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-                cursor_view, d_indices, out_count, allow_null_sentinel,
-                static_cast<DstT *>(dst_out->d_data), dst_out->d_valid_bits, d_flags);
+        if (null_free_dst) {
+            GatherFromFixedCompCursorNullFreeKernel<DstT, RawBitsMode>
+                <<<GridBlocksFor(fast_work), kBlockThreads, 0, stream>>>(
+                    cursor_view, d_indices, out_count, static_cast<DstT *>(dst_out->d_data),
+                    d_flags);
+        } else {
+            GatherFromFixedCompCursorKernel<DstT, RawBitsMode>
+                <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                    cursor_view, d_indices, out_count, allow_null_sentinel,
+                    static_cast<DstT *>(dst_out->d_data), dst_out->d_valid_bits, d_flags);
+        }
+    } else if (null_free_dst && flat->d_valid == nullptr) {
+        GatherFromStoreFixedNullFreeKernel<DstT, RawBitsMode>
+            <<<GridBlocksFor(fast_work), kBlockThreads, 0, stream>>>(
+                flat->d_data, flat->width, flat->rows, d_indices, out_count,
+                static_cast<DstT *>(dst_out->d_data), d_flags);
     } else {
         GatherFromStoreFixedKernel<DstT, RawBitsMode>
             <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(

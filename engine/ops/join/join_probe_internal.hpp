@@ -34,7 +34,168 @@ struct CoreProbeParams {
     const uint64_t *probe_fmask;
     uint64_t *bitmask_out;
     const volatile uint32_t *d_abort_flag;
+    uint8_t inline_key_mode; // 0=hash64, 1=<=32b tagged inline key, 2=64b inline key + side-slot sl[cap]
+    uint8_t _inline_pad[7];
 };
+
+__host__ __device__ __forceinline__ bool IsInline32JoinKeyDType(int32_t dt) {
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
+           dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32 ||
+           dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_F32;
+}
+
+__host__ __device__ __forceinline__ uint8_t SelectInlineKeyMode(int32_t dt) {
+    if (!IsFixed64JoinKeyDType(dt)) return 0u;
+    return IsInline32JoinKeyDType(dt) ? 1u : 2u;
+}
+
+__device__ __forceinline__ uint64_t EncodeInlineKeyTag(uint8_t inline_mode, uint64_t canon_k0) {
+    return (inline_mode == 1u) ? (0x100000000ULL | (canon_k0 & 0xFFFFFFFFULL)) : canon_k0;
+}
+
+__device__ __forceinline__ uint32_t LookupInlineOpenAddr(const JoinHashSlot16 *ht,
+                                                         uint64_t mask, uint8_t inline_mode,
+                                                         uint64_t pk0, uint64_t ph,
+                                                         uint32_t &snext) {
+    if (inline_mode == 2u && pk0 == 0ULL) {
+        const JoinHashSlot16 z = ht[mask + 1ULL];
+        snext = z.next_dup;
+        return z.build_row_id;
+    }
+    const uint64_t tag = (inline_mode == 0u) ? ph : EncodeInlineKeyTag(inline_mode, pk0);
+    for (uint64_t pos = ph & mask;; pos = (pos + 1ULL) & mask) {
+        const JoinHashSlot16 s = ht[pos];
+        if (s.hash64 == 0ULL) { snext = kNoNextDup; return kEmptyRowId; }
+        if (s.hash64 == tag) { snext = s.next_dup; return s.build_row_id; }
+    }
+}
+
+// ROCm wave32/wave64 & CUDA warp-shuffle / wave-ballot primitives.
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+using JoinWaveMask = unsigned long long;
+__device__ __forceinline__ uint32_t JoinWarpSize() { return static_cast<uint32_t>(warpSize); }
+__device__ __forceinline__ JoinWaveMask JoinWarpBallot(bool pred) {
+    return static_cast<JoinWaveMask>(__ballot(pred));
+}
+__device__ __forceinline__ uint32_t JoinWarpInclScanU32(uint32_t v, uint32_t lane, uint32_t ws) {
+    for (uint32_t off = 1u; off < ws; off <<= 1u) {
+        const uint32_t up =
+            static_cast<uint32_t>(__shfl_up(static_cast<int>(v), static_cast<int>(off)));
+        if (lane >= off) v += up;
+    }
+    return v;
+}
+__device__ __forceinline__ uint32_t JoinWarpOrU32(uint32_t v, uint32_t ws) {
+    for (uint32_t off = ws >> 1u; off > 0u; off >>= 1u) {
+        v |= static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), static_cast<int>(off)));
+    }
+    return v;
+}
+#else
+using JoinWaveMask = unsigned int;
+__device__ __forceinline__ uint32_t JoinWarpSize() { return 32u; }
+__device__ __forceinline__ JoinWaveMask JoinWarpBallot(bool pred) {
+    return __ballot_sync(0xFFFFFFFFu, pred);
+}
+__device__ __forceinline__ uint32_t JoinWarpInclScanU32(uint32_t v, uint32_t lane,
+                                                        uint32_t /*ws*/) {
+    #pragma unroll
+    for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+        const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += up;
+    }
+    return v;
+}
+__device__ __forceinline__ uint32_t JoinWarpOrU32(uint32_t v, uint32_t /*ws*/) {
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        v |= __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+#endif
+
+// Double-buffered SMEM layout for 2-barrier warp-shuffle block exclusive scan + flag OR + reserve.
+struct JoinBlockScanSmem {
+    uint32_t wsum[2][8];
+    uint32_t wflags[2][8];
+    uint64_t base[2];
+    uint32_t total[2];
+    uint32_t or_flags[2];
+};
+
+__device__ __forceinline__ uint32_t BlockExclScan256Reserve(
+    uint32_t my_sum, uint32_t my_flags, uint32_t buf_idx, JoinBlockScanSmem &s,
+    U64 *write_pos, uint32_t &bt_out, uint32_t &or_flags_out, uint64_t &base_out) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t ws = JoinWarpSize();
+    const uint32_t lane = tid & (ws - 1u);
+    const uint32_t wid = tid / ws;
+    const uint32_t nwarps = kBlockThreads / ws;
+    const uint32_t inc = JoinWarpInclScanU32(my_sum, lane, ws);
+    const uint32_t w_or = JoinWarpOrU32(my_flags, ws);
+    if (lane == ws - 1u) {
+        s.wsum[buf_idx][wid] = inc;
+        s.wflags[buf_idx][wid] = w_or;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t running = 0u;
+        uint32_t acc_flags = 0u;
+        for (uint32_t w = 0u; w < nwarps; ++w) {
+            const uint32_t x = s.wsum[buf_idx][w];
+            s.wsum[buf_idx][w] = running;
+            running += x;
+            acc_flags |= s.wflags[buf_idx][w];
+        }
+        s.total[buf_idx] = running;
+        s.or_flags[buf_idx] = acc_flags;
+        s.base[buf_idx] =
+            running ? static_cast<uint64_t>(atomicAdd(write_pos, static_cast<U64>(running))) : 0ULL;
+    }
+    __syncthreads();
+    bt_out = s.total[buf_idx];
+    or_flags_out = s.or_flags[buf_idx];
+    base_out = s.base[buf_idx];
+    return (inc - my_sum) + s.wsum[buf_idx][wid];
+}
+
+__device__ __forceinline__ uint64_t PackBlockMaskBits256(bool keep, uint64_t block_base_row,
+                                                         uint64_t total_rows, uint32_t *s_w32,
+                                                         uint64_t *bitmask_out) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t ws = JoinWarpSize();
+    const uint32_t lane = tid & (ws - 1u);
+    const uint32_t wid = tid / ws;
+    const JoinWaveMask bm = JoinWarpBallot(keep);
+    if (ws == 64u) {
+        uint64_t cnt = 0ULL;
+        if (lane == 0u) {
+            const uint64_t w_idx = (block_base_row >> 6u) + static_cast<uint64_t>(wid);
+            if (w_idx < BitWords(total_rows)) {
+                const uint64_t word = static_cast<uint64_t>(bm);
+                bitmask_out[w_idx] = word;
+                cnt = static_cast<uint64_t>(__popcll(static_cast<U64>(word)));
+            }
+        }
+        return cnt;
+    }
+    if (lane == 0u) s_w32[wid] = static_cast<uint32_t>(bm);
+    __syncthreads();
+    uint64_t cnt = 0ULL;
+    if (tid < 4u) {
+        const uint64_t w_idx = (block_base_row >> 6u) + static_cast<uint64_t>(tid);
+        if (w_idx < BitWords(total_rows)) {
+            const uint64_t lo = static_cast<uint64_t>(s_w32[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_w32[tid * 2u + 1u]);
+            const uint64_t word = lo | (hi << 32u);
+            bitmask_out[w_idx] = word;
+            cnt = static_cast<uint64_t>(__popcll(static_cast<U64>(word)));
+        }
+    }
+    __syncthreads();
+    return cnt;
+}
 
 __device__ inline uint32_t LookupOpenAddr(const JoinHashSlot16 *sl, uint64_t mask, uint64_t h,
                                           uint32_t &snext) {
@@ -60,12 +221,20 @@ __device__ inline int CheckCandidate(const CoreProbeParams &pm, uint32_t cur, ui
                                      uint64_t prow, bool single_fixed,
                                      const JoinFixedKeyView &bkey0, uint64_t probe_k0,
                                      uint64_t &bo) {
-    if constexpr (kDirBkt) if (pm.dir_hashes[cur] != ph) return 0;
+    if constexpr (kDirBkt) {
+        if (pm.inline_key_mode != 0u) {
+            if (pm.dir_hashes[cur] != probe_k0) return 0;
+        } else if (pm.dir_hashes[cur] != ph) {
+            return 0;
+        }
+    }
     bo = pm.brow_map ? static_cast<uint64_t>(pm.brow_map[cur]) : static_cast<uint64_t>(cur);
-    if (single_fixed) {
-        if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0) return 0;
-    } else if (!VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) {
-        return 0;
+    if (pm.inline_key_mode == 0u) {
+        if (single_fixed) {
+            if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0) return 0;
+        } else if (!VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) {
+            return 0;
+        }
     }
     if (pm.tail_count && !MatchJoinKeyTail(pm, bo, prow)) return 0;
     const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
@@ -103,6 +272,24 @@ struct J3WavePartDesc {
 __device__ __forceinline__ uint32_t J3Hash32FromHash64(uint64_t h) {
     const uint32_t h32 = static_cast<uint32_t>(h);
     return (h32 == 0u) ? 1u : h32;
+}
+
+__device__ __forceinline__ uint32_t J3HashKey32(uint32_t k) {
+    uint32_t x = k + 0x9E3779B9u;
+    x = (x ^ (x >> 16u)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13u)) * 0xC2B2AE35u;
+    return x ^ (x >> 16u);
+}
+
+inline uint8_t ChooseJ3InlineKeyMode(const TenzzaJoinPlanDesc *plan,
+                                     const std::vector<JoinKeyColumnDevice> &hb,
+                                     const std::vector<JoinKeyColumnDevice> &hp,
+                                     uint32_t equi_nk, uint32_t tail_count) {
+    if (equi_nk != 1u || hb.empty() || hp.empty()) return 0u;
+    if ((tail_count ? 0u : plan->is_not_distinct_from_mask) != 0u) return 0u;
+    if (hb[0].is_not_distinct_from != 0u || hp[0].is_not_distinct_from != 0u) return 0u;
+    if (hb[0].dtype != hp[0].dtype || !IsFixed64JoinKeyDType(hb[0].dtype)) return 0u;
+    return IsInline32JoinKeyDType(hb[0].dtype) ? 1u : 2u;
 }
 
 __device__ __forceinline__ uint64_t HashDualFixedKeys(uint64_t k0, uint64_t k1) {
@@ -194,6 +381,15 @@ __host__ __device__ __forceinline__ uint32_t ZeroMatFastSmemBytes(uint32_t slots
     return off;
 }
 
+// Cross-TU opt-in inline-key HT builder (defined in join_build_core.hip; leaves
+// LaunchBuildHashTableAsync in join_build_probe_internal.hpp 100% untouched).
+int32_t LaunchBuildHashTableInlineKeyAsync(const JoinFixedKeyView &bkey0, uint64_t brows,
+                                           uint64_t ht_cap, bool dedup_build, bool dir_bkt,
+                                           uint8_t inline_key_mode, JoinHashSlot16 *d_sl,
+                                           uint32_t *d_dn, uint64_t *d_dh,
+                                           uint32_t *d_build_null_or_null,
+                                           uint32_t *d_max_chain, hipStream_t st);
+
 // Cross-TU entry points implemented in join_probe_fast_grouped.hip,
 // join_probe_fast_ungrouped.hip, and join_partitioned_j3.hip.
 void LaunchCoreProbeFastZeroMatGrouped(
@@ -215,10 +411,10 @@ size_t ZeroMatFinalizeReserveBytes(const PreparedZeroMatHost &z);
 
 int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
                                  bool dedup_build, bool bitmask_out, bool zero_mat,
-                                 bool need_inactive, bool cache_hashes, uint32_t pbits,
-                                 uint32_t b_hist_blks, uint32_t p_hist_blks, size_t scan_tb,
-                                 const PreparedZeroMatHost &za, CoreProbeParams &pm,
-                                 uint32_t *d_u32, U64 *d_u64, BumpAlloc &ba, OwnedTempPool &fb,
-                                 hipStream_t st, int32_t dev);
+                                 bool need_inactive, bool cache_hashes, uint8_t j3_key_mode,
+                                 uint32_t pbits, uint32_t b_hist_blks, uint32_t p_hist_blks,
+                                 size_t scan_tb, const PreparedZeroMatHost &za,
+                                 CoreProbeParams &pm, uint32_t *d_u32, U64 *d_u64,
+                                 BumpAlloc &ba, OwnedTempPool &fb, hipStream_t st, int32_t dev);
 
 } // namespace tenzza::join::core

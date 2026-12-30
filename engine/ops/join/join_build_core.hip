@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_build_probe_internal.hpp"
+#include "ops/join/join_probe_internal.hpp"
 #include "runtime/memory_arbitrator.hpp"
 #include "storage/vnative_dict_view.hpp"
 
@@ -168,6 +169,94 @@ __global__ void FinalizeHTDedupKernel(JoinHashSlot16 *sl, uint64_t cap, uint32_t
     }
 }
 
+__global__ void InitInlineDedupSlotsKernel(JoinHashSlot16 *sl, uint64_t cap) {
+    TENZZA_HJ_GSTRIDE(i, cap) { sl[i] = {0ULL, kEmptyRowId, kNoNextDup}; }
+}
+
+template <bool kDirect>
+__global__ void BuildHTInlineKeyKernel(JoinFixedKeyView bkey0, uint64_t brows,
+                                       JoinHashSlot16 *sl, uint64_t mask,
+                                       uint8_t inline_key_mode, uint32_t *dup_next,
+                                       uint64_t *bkeys_dir, uint32_t *b_has_null) {
+    const uint64_t cap = mask + 1ULL;
+    TENZZA_HJ_GSTRIDE(b, brows) {
+        bool nr = false;
+        const uint64_t k0 = ReadCanonicalFixedKey64Fast(bkey0, b, nr);
+        if constexpr (kDirect) bkeys_dir[b] = nr ? 0ULL : k0;
+        if (nr) {
+            if (b_has_null) atomicOr(b_has_null, 1u);
+            dup_next[b] = kNoNextDup;
+            continue;
+        }
+        if constexpr (kDirect) {
+            const uint64_t pos = HashSingleFixedKey(k0) & mask;
+            dup_next[b] = atomicExch(&sl[pos].build_row_id, static_cast<uint32_t>(b));
+            atomicAdd(&sl[pos].next_dup, 1u);
+        } else if (inline_key_mode == 2u && k0 == 0ULL) {
+            dup_next[b] = atomicExch(&sl[cap].build_row_id, static_cast<uint32_t>(b));
+            atomicAdd(&sl[cap].next_dup, 1u);
+        } else {
+            const uint64_t tag = EncodeInlineKeyTag(inline_key_mode, k0);
+            uint64_t pos = HashSingleFixedKey(k0) & mask;
+            for (;;) {
+                const U64 oh = atomicCAS(reinterpret_cast<U64 *>(&sl[pos].hash64), 0ULL,
+                                         static_cast<U64>(tag));
+                if (oh == 0ULL || oh == static_cast<U64>(tag)) {
+                    dup_next[b] = atomicExch(&sl[pos].build_row_id, static_cast<uint32_t>(b));
+                    atomicAdd(&sl[pos].next_dup, 1u);
+                    break;
+                }
+                pos = (pos + 1ULL) & mask;
+            }
+        }
+    }
+}
+
+__global__ void BuildHTInlineKeyDedupKernel(JoinFixedKeyView bkey0, uint64_t brows,
+                                            JoinHashSlot16 *sl, uint64_t mask,
+                                            uint8_t inline_key_mode, uint32_t *b_has_null,
+                                            uint32_t *max_chain) {
+    __shared__ uint32_t s_any;
+    if (threadIdx.x == 0u) s_any = 0u;
+    __syncthreads();
+    const uint64_t cap = mask + 1ULL;
+    uint32_t local_any = 0u;
+    TENZZA_HJ_GSTRIDE(b, brows) {
+        bool nr = false;
+        const uint64_t k0 = ReadCanonicalFixedKey64Fast(bkey0, b, nr);
+        if (nr) {
+            if (b_has_null) atomicOr(b_has_null, 1u);
+            continue;
+        }
+        local_any = 1u;
+        if (inline_key_mode == 2u && k0 == 0ULL) {
+            atomicCAS(&sl[cap].build_row_id, kEmptyRowId, static_cast<uint32_t>(b));
+            continue;
+        }
+        const uint64_t tag = EncodeInlineKeyTag(inline_key_mode, k0);
+        uint64_t pos = HashSingleFixedKey(k0) & mask;
+        for (;;) {
+            U64 old = __hip_atomic_load(reinterpret_cast<const U64 *>(&sl[pos].hash64),
+                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (old == 0ULL) {
+                old = atomicCAS(reinterpret_cast<U64 *>(&sl[pos].hash64), 0ULL,
+                                static_cast<U64>(tag));
+                if (old == 0ULL) {
+                    sl[pos].build_row_id = static_cast<uint32_t>(b);
+                    break;
+                }
+            }
+            if (old == static_cast<U64>(tag)) break;
+            pos = (pos + 1ULL) & mask;
+        }
+    }
+    if (local_any != 0u) atomicOr(&s_any, 1u);
+    __syncthreads();
+    if (threadIdx.x == 0u && s_any != 0u && max_chain != nullptr) {
+        atomicMax(max_chain, 1u);
+    }
+}
+
 } // namespace
 
 int32_t MaterializeColToFlat(const TenzzaColumnView &src, uint64_t rows, OwnedTempPool &pool,
@@ -197,7 +286,8 @@ int32_t MaterializeColToFlat(const TenzzaColumnView &src, uint64_t rows, OwnedTe
         const size_t expected_w = FixedWidth(src.dtype);
         TENZZA_HJ_CHK(expected_w == 0u || expected_w > 8u, TENZZA_JOIN_ERR_UNSUPPORTED);
         auto ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
-        TENZZA_HJ_CHK(!ff || ff->rows != rows, TENZZA_JOIN_ERR_INVALID_ARG);
+        TENZZA_HJ_CHK(!ff, TENZZA_JOIN_ERR_DEVICE_ALLOC);
+        TENZZA_HJ_CHK(ff->rows != rows, TENZZA_JOIN_ERR_INVALID_ARG);
         TENZZA_HJ_CHK(ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u,
                     TENZZA_JOIN_ERR_INVALID_ARG);
         if (src.dtype == TENZZA_DTYPE_F32 || src.dtype == TENZZA_DTYPE_F64) {
@@ -328,7 +418,8 @@ int32_t BuildJoinKeyColumnDev(const TenzzaColumnView &col, uint64_t rows, uint8_
         const size_t expected_w = FixedWidth(col.dtype);
         TENZZA_HJ_CHK(expected_w == 0u || expected_w > 8u, TENZZA_JOIN_ERR_UNSUPPORTED);
         auto ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
-        TENZZA_HJ_CHK(!ff || ff->rows != rows, TENZZA_JOIN_ERR_INVALID_ARG);
+        TENZZA_HJ_CHK(!ff, TENZZA_JOIN_ERR_DEVICE_ALLOC);
+        TENZZA_HJ_CHK(ff->rows != rows, TENZZA_JOIN_ERR_INVALID_ARG);
         TENZZA_HJ_CHK(ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u,
                     TENZZA_JOIN_ERR_INVALID_ARG);
         if (col.dtype == TENZZA_DTYPE_F32 || col.dtype == TENZZA_DTYPE_F64) {
@@ -647,6 +738,39 @@ int32_t LaunchBuildHashTableAsync(const JoinKeyColumnDevice *d_bk, uint32_t nk, 
             }
             FinalizeHTSlotsKernel<<<GridFor(ht_cap), kBlockThreads, 0, st>>>(
                 d_sl, ht_cap, d_dn, d_dh, d_max_chain);
+        }
+    }
+    return TENZZA_JOIN_OK;
+}
+
+int32_t LaunchBuildHashTableInlineKeyAsync(const JoinFixedKeyView &bkey0, uint64_t brows,
+                                           uint64_t ht_cap, bool dedup_build, bool dir_bkt,
+                                           uint8_t inline_key_mode, JoinHashSlot16 *d_sl,
+                                           uint32_t *d_dn, uint64_t *d_dh,
+                                           uint32_t *d_build_null_or_null,
+                                           uint32_t *d_max_chain, hipStream_t st) {
+    const uint64_t init_slots = (!dir_bkt && inline_key_mode == 2u) ? (ht_cap + 1ULL) : ht_cap;
+    if (dedup_build) {
+        InitInlineDedupSlotsKernel<<<GridFor(init_slots), kBlockThreads, 0, st>>>(d_sl, init_slots);
+        if (brows > 0ULL) {
+            BuildHTInlineKeyDedupKernel<<<GridFor(brows), kBlockThreads, 0, st>>>(
+                bkey0, brows, d_sl, ht_cap - 1ULL, inline_key_mode, d_build_null_or_null,
+                d_max_chain);
+        }
+    } else {
+        InitHashSlotsKernel<<<GridFor(init_slots), kBlockThreads, 0, st>>>(d_sl, init_slots);
+        if (brows > 0ULL) {
+            if (dir_bkt) {
+                BuildHTInlineKeyKernel<true><<<GridFor(brows), kBlockThreads, 0, st>>>(
+                    bkey0, brows, d_sl, ht_cap - 1ULL, inline_key_mode, d_dn, d_dh,
+                    d_build_null_or_null);
+            } else {
+                BuildHTInlineKeyKernel<false><<<GridFor(brows), kBlockThreads, 0, st>>>(
+                    bkey0, brows, d_sl, ht_cap - 1ULL, inline_key_mode, d_dn, nullptr,
+                    d_build_null_or_null);
+            }
+            FinalizeHTSlotsKernel<<<GridFor(init_slots), kBlockThreads, 0, st>>>(
+                d_sl, init_slots, d_dn, dir_bkt ? d_dh : nullptr, d_max_chain);
         }
     }
     return TENZZA_JOIN_OK;

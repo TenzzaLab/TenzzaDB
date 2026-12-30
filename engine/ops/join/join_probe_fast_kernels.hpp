@@ -5,35 +5,40 @@
 #pragma once
 
 // Low-register persistent super-tiled probe kernel for single fixed-width equi-join pair output
-// (INNER/LEFT, no residual/tail): 8x fewer global atomics + zero-scan coalesced 1:1 fast path.
+// (INNER/LEFT, no residual/tail): 8x fewer global atomics, opt-in inline-key SMEM/L2 lookup,
+// 128-bit uint4 coalesced flat non-null i32/i64 probe loads, and 2-barrier warp-shuffle scan.
 template <bool kDirBkt>
-__device__ __forceinline__ uint32_t FastPairsLookup(const JoinHashSlot16 *ht, uint64_t mask,
-                                                    uint64_t ph, uint32_t &snext) {
+__device__ __forceinline__ uint32_t FastPairsLookup(const JoinHashSlot16 *ht,
+                                                    uint64_t mask, uint8_t inline_mode,
+                                                    uint64_t pk0, uint64_t ph, uint32_t &snext) {
     if constexpr (kDirBkt) {
         const JoinHashSlot16 sl = ht[ph & mask];
         snext = sl.next_dup;
-        return (sl.build_row_id != kEmptyRowId && snext == kNoNextDup && sl.hash64 != ph)
-                   ? kEmptyRowId : sl.build_row_id;
+        return (sl.build_row_id != kEmptyRowId && snext == kNoNextDup && sl.hash64 != pk0)
+                   ? kEmptyRowId
+                   : sl.build_row_id;
     }
-    return LookupOpenAddr(ht, mask, ph, snext);
+    return LookupInlineOpenAddr(ht, mask, inline_mode, pk0, ph, snext);
 }
 
 template <bool kSmem, bool kDirBkt>
 __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bkey0,
                                          JoinFixedKeyView pkey0) {
+    (void)bkey0;
     extern __shared__ uint4 s_dyn_raw[];
-    __shared__ uint32_t s_scan[kBlockScanSmemLen];
+    __shared__ JoinBlockScanSmem s_scan;
     __shared__ uint64_t s_pruned[kBlockThreads];
-    __shared__ uint64_t s_base;
     __shared__ uint32_t s_aborted;
     constexpr uint32_t kSuper = 8u;
     const uint32_t tid = threadIdx.x;
+    const uint8_t inl_mode = pm.inline_key_mode;
     JoinHashSlot16 *s_slots = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
     if constexpr (kSmem) {
-        const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
-        for (uint32_t i = tid; i < cap; i += kBlockThreads) s_slots[i] = pm.slots[i];
+        const uint32_t load_slots = static_cast<uint32_t>(pm.cap_mask + 1ULL) +
+                                    ((!kDirBkt && inl_mode == 2u) ? 1u : 0u);
+        for (uint32_t i = tid; i < load_slots; i += kBlockThreads) s_slots[i] = pm.slots[i];
+        __syncthreads();
     }
-    __syncthreads();
 
     const JoinHashSlot16 *ht = kSmem ? s_slots : pm.slots;
     const bool is_left = (pm.join_kind == TENZZA_JOIN_LEFT);
@@ -41,11 +46,63 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
         pm.bloom.enabled && pm.bloom.has_zonemap &&
         (pkey0.dtype == TENZZA_DTYPE_I8 || pkey0.dtype == TENZZA_DTYPE_I16 ||
          pkey0.dtype == TENZZA_DTYPE_I32 || pkey0.dtype == TENZZA_DTYPE_I64);
-    const uint64_t rows_per_blk = (pm.probe_rows + gridDim.x - 1ULL) / gridDim.x;
-    const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
+    const bool vec_i32_ok =
+        (pkey0.has_nulls == 0u) && (pkey0.kind == 2u || pkey0.kind == 6u) &&
+        ((reinterpret_cast<uintptr_t>(pkey0.data) & 15u) == 0u);
+    const bool vec_i64_ok =
+        (pkey0.has_nulls == 0u) && (pkey0.kind == 3u || pkey0.kind == 7u) &&
+        ((reinterpret_cast<uintptr_t>(pkey0.data) & 15u) == 0u);
+    const bool vec_signed = (pkey0.kind == 2u);
+    const uint64_t raw_rpb = (pm.probe_rows + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t rows_per_blk = (raw_rpb + 3ULL) & ~3ULL;
+    const uint64_t r_beg_raw = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
+    const uint64_t r_beg = (r_beg_raw < pm.probe_rows) ? r_beg_raw : pm.probe_rows;
     const uint64_t r_end = (r_beg + rows_per_blk < pm.probe_rows) ? (r_beg + rows_per_blk) : pm.probe_rows;
     uint64_t my_pruned = 0ULL;
     uint32_t cancel_iter = 0u;
+
+    auto probe_one = [&](uint64_t pk0, bool p_null, int32_t &first_b_out) -> uint32_t {
+        first_b_out = -1;
+        uint32_t mcnt = 0u;
+        bool skip = p_null || (pm.build_rows == 0ULL);
+        uint64_t ph = 0ULL;
+        if (!skip) ph = HashSingleFixedKey(pk0);
+        if (!skip && pm.bloom.enabled) {
+            const bool fail = (pm.bloom.has_zonemap && pm.bloom.build_row_count == 0ULL) ||
+                              (bloom_zm_signed && (static_cast<int64_t>(pk0) < pm.bloom.min_i64 ||
+                                                   static_cast<int64_t>(pk0) > pm.bloom.max_i64)) ||
+                              (pm.bloom.d_words && pm.bloom.num_blocks > 0ULL &&
+                               !BloomBlockTest(pm.bloom.d_words, pm.bloom.num_blocks, ph));
+            if (fail) { skip = true; ++my_pruned; }
+        }
+        if (!skip) {
+            uint32_t snext = kNoNextDup;
+            const uint32_t head = FastPairsLookup<kDirBkt>(ht, pm.cap_mask, inl_mode, pk0, ph, snext);
+            if (head != kEmptyRowId) {
+                if constexpr (kDirBkt) {
+                    if (snext == kNoNextDup) {
+                        first_b_out = static_cast<int32_t>(head);
+                        mcnt = 1u;
+                    } else {
+                        for (uint32_t cur = head; cur != kEmptyRowId;
+                             cur = (cur == head) ? snext : pm.dup_next[cur]) {
+                            if (pm.dir_hashes[cur] == pk0) {
+                                if (mcnt == 0u) first_b_out = static_cast<int32_t>(cur);
+                                ++mcnt;
+                            }
+                        }
+                    }
+                } else {
+                    first_b_out = static_cast<int32_t>(head);
+                    for (uint32_t cur = head; cur != kEmptyRowId;
+                         cur = (cur == head) ? snext : pm.dup_next[cur]) {
+                        ++mcnt;
+                    }
+                }
+            }
+        }
+        return is_left ? (mcnt ? mcnt : 1u) : mcnt;
+    };
 
     for (uint64_t sb = r_beg; sb < r_end;
          sb += static_cast<uint64_t>(kSuper) * kBlockThreads, ++cancel_iter) {
@@ -56,87 +113,143 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
             __syncthreads();
             if (s_aborted != 0u) return;
         }
+        const uint64_t st_rows =
+            (sb + static_cast<uint64_t>(kSuper) * kBlockThreads <= r_end)
+                ? (static_cast<uint64_t>(kSuper) * kBlockThreads)
+                : (r_end - sb);
+        const bool full_tile = (pm.probe_fmask == nullptr) && (st_rows == static_cast<uint64_t>(kSuper) * kBlockThreads);
+        const bool use_vec_i32 = full_tile && vec_i32_ok;
+        const bool use_vec_i64 = full_tile && vec_i64_ok;
+
         int32_t r_b[kSuper];
         uint32_t mask_one = 0u, mask_multi = 0u, my_sum = 0u;
-        #pragma unroll
-        for (uint32_t u = 0u; u < kSuper; ++u) {
-            r_b[u] = -1;
-            const uint64_t prow = sb + static_cast<uint64_t>(u) * kBlockThreads + tid;
-            if (prow >= r_end || (pm.probe_fmask != nullptr && !RowIsValid(pm.probe_fmask, prow))) continue;
-            uint32_t mcnt = 0u;
-            int32_t first_b = -1;
-            bool nr = false, skip = (pm.build_rows == 0ULL);
-            uint64_t pk0 = 0ULL, ph = 0ULL;
-            if (!skip) {
-                pk0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
-                if (nr) skip = true; else ph = HashSingleFixedKey(pk0);
+
+        if (use_vec_i32) {
+            const uint32_t *base_u32 = static_cast<const uint32_t *>(pkey0.data) + sb;
+            const uint4 v0 = reinterpret_cast<const uint4 *>(base_u32)[tid];
+            const uint4 v1 = reinterpret_cast<const uint4 *>(base_u32 + 1024u)[tid];
+            const uint32_t raw8[kSuper] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            #pragma unroll
+            for (uint32_t u = 0u; u < kSuper; ++u) {
+                const uint64_t pk0 =
+                    vec_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw8[u])))
+                               : static_cast<uint64_t>(raw8[u]);
+                const uint32_t em = probe_one(pk0, false, r_b[u]);
+                if (em == 1u) mask_one |= (1u << u);
+                else if (em > 1u) mask_multi |= (1u << u);
+                my_sum += em;
             }
-            if (!skip && pm.bloom.enabled) {
-                const bool fail = (pm.bloom.has_zonemap && pm.bloom.build_row_count == 0ULL) ||
-                                  (bloom_zm_signed && (static_cast<int64_t>(pk0) < pm.bloom.min_i64 ||
-                                                       static_cast<int64_t>(pk0) > pm.bloom.max_i64)) ||
-                                  (pm.bloom.d_words && pm.bloom.num_blocks > 0ULL &&
-                                   !BloomBlockTest(pm.bloom.d_words, pm.bloom.num_blocks, ph));
-                if (fail) { skip = true; ++my_pruned; }
+        } else if (use_vec_i64) {
+            const uint64_t *base_u64 = static_cast<const uint64_t *>(pkey0.data) + sb;
+            #pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const uint4 vc = reinterpret_cast<const uint4 *>(base_u64 + static_cast<uint64_t>(c) * 512ULL)[tid];
+                const uint64_t k_lo = static_cast<uint64_t>(vc.x) | (static_cast<uint64_t>(vc.y) << 32u);
+                const uint64_t k_hi = static_cast<uint64_t>(vc.z) | (static_cast<uint64_t>(vc.w) << 32u);
+                const uint32_t u0 = c * 2u;
+                const uint32_t em0 = probe_one(k_lo, false, r_b[u0]);
+                if (em0 == 1u) mask_one |= (1u << u0);
+                else if (em0 > 1u) mask_multi |= (1u << u0);
+                my_sum += em0;
+                const uint32_t u1 = u0 + 1u;
+                const uint32_t em1 = probe_one(k_hi, false, r_b[u1]);
+                if (em1 == 1u) mask_one |= (1u << u1);
+                else if (em1 > 1u) mask_multi |= (1u << u1);
+                my_sum += em1;
             }
-            if (!skip) {
-                uint32_t snext = kNoNextDup;
-                const uint32_t head = FastPairsLookup<kDirBkt>(ht, pm.cap_mask, ph, snext);
-                for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
-                    if constexpr (kDirBkt) if (pm.dir_hashes[cur] != ph) continue;
-                    if (LoadCanonicalFixedKey64Fast(bkey0, cur) == pk0) {
-                        if (mcnt == 0u) first_b = static_cast<int32_t>(cur);
-                        ++mcnt;
-                    }
-                }
+        } else {
+            #pragma unroll
+            for (uint32_t u = 0u; u < kSuper; ++u) {
+                r_b[u] = -1;
+                const uint64_t prow = sb + static_cast<uint64_t>(u) * kBlockThreads + tid;
+                if (prow >= r_end || (pm.probe_fmask != nullptr && !RowIsValid(pm.probe_fmask, prow))) continue;
+                bool nr = false;
+                const uint64_t pk0 = (pm.build_rows == 0ULL) ? 0ULL : ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
+                const uint32_t em = probe_one(pk0, nr, r_b[u]);
+                if (em == 1u) mask_one |= (1u << u);
+                else if (em > 1u) mask_multi |= (1u << u);
+                my_sum += em;
             }
-            const uint32_t em = is_left ? (mcnt ? mcnt : 1u) : mcnt;
-            r_b[u] = first_b;
-            if (em == 1u) mask_one |= (1u << u); else if (em > 1u) mask_multi |= (1u << u);
-            my_sum += em;
         }
-        const int has_multi = __syncthreads_or(mask_multi != 0u);
-        uint32_t bt = 0u;
-        const uint32_t mo = BlockExclScan256(my_sum, s_scan, bt);
+
+        uint32_t bt = 0u, has_multi = 0u;
+        uint64_t base_out = 0ULL;
+        const uint32_t mo = BlockExclScan256Reserve(
+            my_sum, mask_multi != 0u ? 1u : 0u, cancel_iter & 1u, s_scan, pm.write_pos, bt,
+            has_multi, base_out);
         if (bt != 0u) {
-            if (tid == 0u) s_base = static_cast<uint64_t>(atomicAdd(pm.write_pos, static_cast<U64>(bt)));
-            __syncthreads();
-            const uint64_t st_rows =
-                (sb + static_cast<uint64_t>(kSuper) * kBlockThreads <= r_end)
-                    ? (static_cast<uint64_t>(kSuper) * kBlockThreads) : (r_end - sb);
-            if (has_multi == 0 && static_cast<uint64_t>(bt) == st_rows) {
-                #pragma unroll
-                for (uint32_t u = 0u; u < kSuper; ++u) {
-                    const uint64_t off = static_cast<uint64_t>(u) * kBlockThreads + tid;
-                    if (off < st_rows && s_base + off < pm.max_out_cap) {
-                        pm.p_out[s_base + off] = static_cast<int32_t>(sb + off);
-                        if (pm.b_out) pm.b_out[s_base + off] = r_b[u];
+            auto row_for_u = [&](uint32_t u) -> uint64_t {
+                if (use_vec_i32) {
+                    return sb + (static_cast<uint64_t>(u >> 2u) * 1024ULL) +
+                           (static_cast<uint64_t>(tid) << 2u) + static_cast<uint64_t>(u & 3u);
+                }
+                if (use_vec_i64) {
+                    return sb + (static_cast<uint64_t>(u >> 1u) * 512ULL) +
+                           (static_cast<uint64_t>(tid) << 1u) + static_cast<uint64_t>(u & 1u);
+                }
+                return sb + static_cast<uint64_t>(u) * kBlockThreads + tid;
+            };
+            if (has_multi == 0u && static_cast<uint64_t>(bt) == st_rows) {
+                if (use_vec_i32 && (base_out & 3ULL) == 0ULL &&
+                    base_out + st_rows <= pm.max_out_cap &&
+                    ((reinterpret_cast<uintptr_t>(pm.p_out) & 15u) == 0u) &&
+                    (!pm.b_out || ((reinterpret_cast<uintptr_t>(pm.b_out) & 15u) == 0u))) {
+                    const uint64_t off0 = static_cast<uint64_t>(tid) << 2u;
+                    const int32_t p0 = static_cast<int32_t>(sb + off0);
+                    *reinterpret_cast<int4 *>(pm.p_out + base_out + off0) =
+                        make_int4(p0, p0 + 1, p0 + 2, p0 + 3);
+                    const int32_t p1 = p0 + 1024;
+                    *reinterpret_cast<int4 *>(pm.p_out + base_out + 1024ULL + off0) =
+                        make_int4(p1, p1 + 1, p1 + 2, p1 + 3);
+                    if (pm.b_out) {
+                        *reinterpret_cast<int4 *>(pm.b_out + base_out + off0) =
+                            make_int4(r_b[0], r_b[1], r_b[2], r_b[3]);
+                        *reinterpret_cast<int4 *>(pm.b_out + base_out + 1024ULL + off0) =
+                            make_int4(r_b[4], r_b[5], r_b[6], r_b[7]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < kSuper; ++u) {
+                        const uint64_t prow = row_for_u(u);
+                        const uint64_t off = prow - sb;
+                        if (off < st_rows && base_out + off < pm.max_out_cap) {
+                            pm.p_out[base_out + off] = static_cast<int32_t>(prow);
+                            if (pm.b_out) pm.b_out[base_out + off] = r_b[u];
+                        }
                     }
                 }
             } else {
-                uint64_t d = s_base + mo;
+                uint64_t d = base_out + mo;
                 for (uint32_t u = 0u; u < kSuper; ++u) {
-                    const uint64_t prow = sb + static_cast<uint64_t>(u) * kBlockThreads + tid;
+                    const uint64_t prow = row_for_u(u);
                     if ((mask_one >> u) & 1u) {
-                        if (d < pm.max_out_cap) { pm.p_out[d] = static_cast<int32_t>(prow); if (pm.b_out) pm.b_out[d] = r_b[u]; }
+                        if (d < pm.max_out_cap) {
+                            pm.p_out[d] = static_cast<int32_t>(prow);
+                            if (pm.b_out) pm.b_out[d] = r_b[u];
+                        }
                         ++d;
                     } else if ((mask_multi >> u) & 1u) {
                         bool nr = false;
-                        const uint64_t pk0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr), ph = HashSingleFixedKey(pk0);
+                        const uint64_t pk0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
+                        const uint64_t ph = HashSingleFixedKey(pk0);
                         uint32_t snext = kNoNextDup;
-                        const uint32_t head = FastPairsLookup<kDirBkt>(ht, pm.cap_mask, ph, snext);
-                        for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
-                            if constexpr (kDirBkt) if (pm.dir_hashes[cur] != ph) continue;
-                            if (LoadCanonicalFixedKey64Fast(bkey0, cur) == pk0) {
-                                if (d < pm.max_out_cap) { pm.p_out[d] = static_cast<int32_t>(prow); if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(cur); }
-                                ++d;
+                        const uint32_t head = FastPairsLookup<kDirBkt>(
+                            ht, pm.cap_mask, inl_mode, pk0, ph, snext);
+                        for (uint32_t cur = head; cur != kEmptyRowId;
+                             cur = (cur == head) ? snext : pm.dup_next[cur]) {
+                            if constexpr (kDirBkt) {
+                                if (pm.dir_hashes[cur] != pk0) continue;
                             }
+                            if (d < pm.max_out_cap) {
+                                pm.p_out[d] = static_cast<int32_t>(prow);
+                                if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(cur);
+                            }
+                            ++d;
                         }
                     }
                 }
             }
         }
-        __syncthreads();
     }
     if (pm.bloom.enabled && pm.bloom_pruned) {
         const uint64_t bp = BlockReduceSum256U64(my_pruned, s_pruned);
@@ -154,15 +267,18 @@ __global__ void CoreProbeFastZeroMatKernel(CoreProbeParams pm, JoinFixedKeyView 
                                            JoinFixedKeyView pkey0, JoinFixedKeyView gkey0,
                                            uint8_t gkey0_tbl, uint8_t gkey0_same_as_probe,
                                            uint32_t zm_smem_slots, uint32_t zm_smem_off) {
+    (void)bkey0;
     extern __shared__ uint4 s_dyn_raw[];
     constexpr uint64_t kSmemEmptyKey = 0xFFFFFFFFFFFFFFFFULL;
     const uint32_t tid = threadIdx.x;
     const uint32_t na = pm.agg.num_aggs;
+    const uint8_t inl_mode = pm.inline_key_mode;
 
     JoinHashSlot16 *s_ht = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
     if constexpr (kSmem) {
-        const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
-        for (uint32_t i = tid; i < cap; i += kBlockThreads) s_ht[i] = pm.slots[i];
+        const uint32_t load_slots = static_cast<uint32_t>(pm.cap_mask + 1ULL) +
+                                    ((!kDirBkt && inl_mode == 2u) ? 1u : 0u);
+        for (uint32_t i = tid; i < load_slots; i += kBlockThreads) s_ht[i] = pm.slots[i];
     }
 
     ZeroMatAggSpecDev agg_spec[kMaxAggs];
@@ -216,9 +332,7 @@ __global__ void CoreProbeFastZeroMatKernel(CoreProbeParams pm, JoinFixedKeyView 
             }
         }
     }
-    if constexpr (kSmem || kGrouped) {
-        __syncthreads();
-    }
+    __syncthreads();
 
     const JoinHashSlot16 *ht = kSmem ? s_ht : pm.slots;
     const uint64_t *eff_fmask = pm.agg.global_fmask;
@@ -388,20 +502,15 @@ __global__ void CoreProbeFastZeroMatKernel(CoreProbeParams pm, JoinFixedKeyView 
         }
         if (!skip) {
             if constexpr (kDedup) {
-                for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
-                    const JoinHashSlot16 sl = ht[pos];
-                    if (sl.hash64 == 0ULL) break;
-                    if (sl.hash64 == ph) {
-                        const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
-                        if (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0) {
-                            mcnt = 1u;
-                            if (pm.join_kind != TENZZA_JOIN_ANTI) {
-                                emit_row(static_cast<int32_t>(bo), static_cast<int32_t>(prow),
-                                         probe_k0, false);
-                                ++my_out_cnt;
-                            }
-                            break;
-                        }
+                uint32_t snext_unused = kNoNextDup;
+                const uint32_t hd = LookupInlineOpenAddr(ht, pm.cap_mask, inl_mode,
+                                                         probe_k0, ph, snext_unused);
+                if (hd != kEmptyRowId) {
+                    mcnt = 1u;
+                    if (pm.join_kind != TENZZA_JOIN_ANTI) {
+                        emit_row(static_cast<int32_t>(hd), static_cast<int32_t>(prow),
+                                 probe_k0, false);
+                        ++my_out_cnt;
                     }
                 }
             } else {
@@ -410,20 +519,19 @@ __global__ void CoreProbeFastZeroMatKernel(CoreProbeParams pm, JoinFixedKeyView 
                     const JoinHashSlot16 sl = ht[ph & pm.cap_mask];
                     head = sl.build_row_id;
                     snext = sl.next_dup;
-                    if (head != kEmptyRowId && snext == kNoNextDup && sl.hash64 != ph) {
+                    if (head != kEmptyRowId && snext == kNoNextDup && sl.hash64 != probe_k0) {
                         head = kEmptyRowId;
                     }
                 } else {
-                    head = LookupOpenAddr(ht, pm.cap_mask, ph, snext);
+                    head = LookupInlineOpenAddr(ht, pm.cap_mask, inl_mode, probe_k0, ph, snext);
                 }
                 for (uint32_t cur = head; cur != kEmptyRowId;
                      cur = (cur == head) ? snext : pm.dup_next[cur]) {
                     if constexpr (kDirBkt) {
-                        if (pm.dir_hashes[cur] != ph) continue;
+                        if (snext != kNoNextDup && pm.dir_hashes[cur] != probe_k0) continue;
                     }
                     const uint64_t bo = pm.brow_map ? static_cast<uint64_t>(pm.brow_map[cur])
                                                     : static_cast<uint64_t>(cur);
-                    if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0) continue;
                     ++mcnt;
                     if (pm.join_kind != TENZZA_JOIN_ANTI) {
                         emit_row(static_cast<int32_t>(bo), static_cast<int32_t>(prow),

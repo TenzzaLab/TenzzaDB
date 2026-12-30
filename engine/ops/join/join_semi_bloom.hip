@@ -457,7 +457,8 @@ inline int32_t ResolveBloomBuildKeyCol(const TenzzaColumnView &v, uint64_t build
         auto entry = tenzza::storage::internal::Store().Find(ck);
         if (!entry) return TENZZA_JOIN_ERR_INVALID_ARG;
         auto ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
-        if (!ff || !ff->d_data || ff->rows < build_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
+        if (!ff) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        if (!ff->d_data || ff->rows < build_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
         if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
             return TENZZA_JOIN_ERR_UNSUPPORTED;
         }
@@ -792,7 +793,8 @@ int32_t ResolveSpecKeyCol(const TenzzaColumnView &v, uint64_t expected_rows,
     if (v.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF &&
         v.d_indexed_row_ids == nullptr && v.dtype != TENZZA_DTYPE_VARCHAR && v.dtype != TENZZA_DTYPE_I128) {
         auto ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
-        if (!ff || !ff->d_data || ff->rows != expected_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
+        if (!ff) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        if (!ff->d_data || ff->rows != expected_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
         if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
             return TENZZA_JOIN_ERR_UNSUPPORTED;
         }
@@ -1013,7 +1015,7 @@ int32_t RunPrefixAndCapacityCheck(uint64_t build_rows, uint64_t probe_rows, int3
 
 int32_t HandleEmptySideJoin(uint64_t build_rows, uint64_t probe_rows, int32_t join_kind,
                             uint64_t effective_cap, int32_t variant, TenzzaJoinResultDesc *res,
-                            int32_t device_id) {
+                            int32_t device_id, bool bitmask_out = false) {
     res->executed_variant = variant;
     res->max_chain_len_observed = 0u;
     res->bloom_pruned_rows = 0ULL;
@@ -1039,9 +1041,31 @@ int32_t HandleEmptySideJoin(uint64_t build_rows, uint64_t probe_rows, int32_t jo
     };
 
     if (probe_rows == 0ULL) {
+        if (bitmask_out) { res->out_match_count = 0ULL; return TENZZA_JOIN_OK; }
         return (join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL)
                    ? run_fill(build_rows, false)
                    : (res->out_match_count = 0ULL, TENZZA_JOIN_OK);
+    }
+    if (bitmask_out) {
+        if (!res->d_mark_valid_bits_out) return TENZZA_JOIN_ERR_INVALID_ARG;
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
+        if (!sc) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        const size_t nw = static_cast<size_t>((probe_rows + 63ULL) >> 6u);
+        if (join_kind == TENZZA_JOIN_SEMI) {
+            if (HipFail(hipMemsetAsync(res->d_mark_valid_bits_out, 0, nw * sizeof(uint64_t), stream))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            res->out_match_count = 0ULL;
+        } else {
+            FillValidBitsAllOneKernel<<<GridBlocksFor(nw), kBlockThreads, 0, stream>>>(
+                res->d_mark_valid_bits_out, probe_rows);
+            if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            res->out_match_count = probe_rows;
+        }
+        return HipFail(hipStreamSynchronize(stream)) ? TENZZA_JOIN_ERR_KERNEL_LAUNCH : TENZZA_JOIN_OK;
     }
     if (join_kind == TENZZA_JOIN_MARK) {
         if (!res->d_mark_values_out) return TENZZA_JOIN_ERR_INVALID_ARG;
@@ -1074,10 +1098,10 @@ int32_t PrepareTwoPassCommon(const JoinKeysBundleDev &kb_h, const ResidualBundle
                              bool with_pruned, size_t extra_temp, size_t extra_dev,
                              tenzza::runtime::arena_pool::ExecSlotLease &sc, DefaultStreamFence &fence,
                              BumpAlloc &ba_out, TwoPassCommonBufs &c, int32_t device_id,
-                             bool probe_only = false) {
+                             bool probe_only = false, bool single_pass = false) {
     const bool is_mark = (join_kind == TENZZA_JOIN_MARK);
-    const bool need_offsets = !is_mark && !probe_only;
-    const bool need_first = join_kind == TENZZA_JOIN_SEMI && !probe_only;
+    const bool need_offsets = !is_mark && !probe_only && !single_pass;
+    const bool need_first = join_kind == TENZZA_JOIN_SEMI && !probe_only && !single_pass;
     const bool need_bm = (join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL);
     const size_t prb1 = static_cast<size_t>(probe_rows + 1ULL);
     const size_t bld1 = static_cast<size_t>(build_rows + 1ULL);
@@ -1166,6 +1190,55 @@ int32_t FinishUnmatchedAndSync(uint64_t build_rows, bool need_bm, const TwoPassC
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
     return HipFail(hipStreamSynchronize(stream)) ? TENZZA_JOIN_ERR_KERNEL_LAUNCH : TENZZA_JOIN_OK;
+}
+
+int32_t FinishSinglePassCheckAndUnmatched(uint64_t build_rows, int32_t join_kind, int32_t variant,
+                                          uint64_t effective_cap, bool need_bm,
+                                          const unsigned long long *d_write_pos,
+                                          const TwoPassCommonBufs &c, TenzzaJoinResultDesc *res,
+                                          hipStream_t stream) {
+    if (need_bm) {
+        CountUnmatchedBuildKernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, stream>>>(
+            c.d_bmatched, build_rows, c.d_uflags);
+        if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        size_t exec_unm = c.temp_alloc;
+        if (HipFail(tenzza::runtime::prim::ExclusiveSum(
+                c.d_temp, exec_unm, c.d_uflags, c.d_uoffs,
+                static_cast<size_t>(build_rows + 1ULL), stream)) ||
+            HipFail(hipMemcpyAsync(&c.h_meta->total_unm_build, &c.d_uoffs[build_rows],
+                                   sizeof(uint64_t), hipMemcpyDeviceToHost, stream))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+    } else {
+        c.h_meta->total_unm_build = 0ULL;
+    }
+    if (HipFail(hipMemcpyAsync(c.h_meta->flags, c.d_flags, sizeof(uint32_t) * 5u,
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipMemcpyAsync(&c.h_meta->total_probe_out, d_write_pos,
+                               sizeof(unsigned long long), hipMemcpyDeviceToHost, stream)) ||
+        (c.d_pruned != nullptr &&
+         HipFail(hipMemcpyAsync(&c.h_meta->pruned, c.d_pruned, sizeof(unsigned long long),
+                                hipMemcpyDeviceToHost, stream))) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    }
+    if (c.d_pruned == nullptr) c.h_meta->pruned = 0ULL;
+
+    const uint64_t total_out = c.h_meta->total_probe_out + c.h_meta->total_unm_build;
+    res->executed_variant = variant;
+    res->max_chain_len_observed = c.h_meta->flags[0];
+    res->bloom_pruned_rows = static_cast<uint64_t>(c.h_meta->pruned);
+    res->out_match_count = total_out;
+
+    if (c.h_meta->flags[2] != 0u) return TENZZA_JOIN_ERR_EXPR_OVERFLOW;
+    if (c.h_meta->flags[1] != 0u) return TENZZA_JOIN_SINGLE_MULTI_MATCH;
+    if (total_out == 0ULL) return TENZZA_JOIN_OK;
+    if (total_out > effective_cap) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+    if (!res->d_probe_row_ids_out) return TENZZA_JOIN_ERR_INVALID_ARG;
+    if (join_kind != TENZZA_JOIN_SEMI && join_kind != TENZZA_JOIN_ANTI && !res->d_build_row_ids_out) {
+        return TENZZA_JOIN_ERR_INVALID_ARG;
+    }
+    return FinishUnmatchedAndSync(build_rows, need_bm, c, res, stream);
 }
 
 } // namespace tenzza::join::spec

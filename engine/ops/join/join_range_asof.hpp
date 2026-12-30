@@ -366,7 +366,8 @@ inline int32_t ResolveJoinKeyCol(const TenzzaColumnView &src,
     if (v.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && v.dtype != TENZZA_DTYPE_VARCHAR &&
         v.dtype != TENZZA_DTYPE_I128) {
         auto ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
-        if (!ff || !ff->d_data || ff->rows != expected_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
+        if (!ff) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        if (!ff->d_data || ff->rows != expected_rows) return TENZZA_JOIN_ERR_INVALID_ARG;
         if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
             return TENZZA_JOIN_ERR_UNSUPPORTED;
         }
@@ -514,6 +515,108 @@ __device__ __forceinline__ uint32_t RangeKeyBound(
         }
     }
     return lo;
+}
+
+// Contiguous sorted key arrays (O(B) one-time gather) for L1/L2 binary search in J7/J8.
+inline bool CanMaterializeContigU64Key(const tenzza::join::codec::JoinKeyColumnDevice &col,
+                                       uint8_t is_ndf) {
+    return col.dtype != TENZZA_DTYPE_VARCHAR && col.dtype != TENZZA_DTYPE_I128 &&
+           (is_ndf == 0u || col.has_nulls == 0u);
+}
+
+struct SortedContigKeysDev {
+    const uint64_t *equi[TENZZA_JOIN_MAX_KEYS];
+    const uint64_t *range;
+};
+
+__device__ __forceinline__ uint32_t ContiguousBoundU64(const uint64_t *arr, uint32_t lo,
+                                                       uint32_t hi, uint64_t target, bool upper) {
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        const uint64_t v = arr[mid];
+        if (upper ? (v <= target) : (v < target)) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__device__ __forceinline__ int CompareEquiTupleContigNullsLast(
+    const tenzza::join::codec::JoinKeyColumnDevice *equi_b,
+    const tenzza::join::codec::JoinKeyColumnDevice *equi_p,
+    const uint64_t *const *contig_equi,
+    uint32_t num_equi,
+    uint32_t mid,
+    uint64_t brow,
+    uint64_t prow) {
+    for (uint32_t k = 0u; k < num_equi; ++k) {
+        if (contig_equi[k] != nullptr) {
+            const bool pv = tenzza::join::codec::KeyRowIsValid(equi_p[k], prow);
+            if (!pv) return -1;
+            const uint64_t bk = contig_equi[k][mid];
+            const uint64_t pk = tenzza::join::codec::EncodeSortableU64(equi_p[k], prow);
+            if (bk != pk) return (bk < pk) ? -1 : 1;
+        } else {
+            const int cmp = CompareKeyOrderNullsLast(equi_b[k], brow, equi_p[k], prow);
+            if (cmp != 0) return cmp;
+        }
+    }
+    return 0;
+}
+
+__device__ __forceinline__ uint32_t EquiPartitionBoundContig(
+    const tenzza::join::codec::JoinKeyColumnDevice *equi_b,
+    const tenzza::join::codec::JoinKeyColumnDevice *equi_p,
+    const uint64_t *const *contig_equi,
+    uint32_t num_equi,
+    const uint32_t *d_sbr,
+    uint32_t n_vb,
+    uint64_t prow,
+    bool upper) {
+    if (num_equi == 1u && contig_equi[0] != nullptr) {
+        if (!tenzza::join::codec::KeyRowIsValid(equi_p[0], prow)) return n_vb;
+        return ContiguousBoundU64(contig_equi[0], 0u, n_vb,
+                                  tenzza::join::codec::EncodeSortableU64(equi_p[0], prow), upper);
+    }
+    uint32_t lo = 0u;
+    uint32_t hi = n_vb;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        const int cmp = CompareEquiTupleContigNullsLast(equi_b, equi_p, contig_equi, num_equi, mid,
+                                                        d_sbr[mid], prow);
+        if (upper ? (cmp <= 0) : (cmp < 0)) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__device__ __forceinline__ uint32_t RangeKeyBoundContig(
+    const tenzza::join::codec::JoinKeyColumnDevice &bcol,
+    const tenzza::join::codec::JoinKeyColumnDevice &pcol,
+    const uint64_t *contig_range,
+    const uint32_t *d_sbr,
+    uint32_t lo,
+    uint32_t hi,
+    uint64_t prow,
+    bool upper) {
+    if (contig_range != nullptr) {
+        return ContiguousBoundU64(contig_range, lo, hi,
+                                  tenzza::join::codec::EncodeSortableU64(pcol, prow), upper);
+    }
+    return RangeKeyBound(bcol, pcol, d_sbr, lo, hi, prow, upper);
+}
+
+inline int32_t WaitStreamCooperativeOn(hipStream_t st) {
+    const int32_t wrc = tenzza::runtime::WaitStreamCooperative(st, 0ULL);
+    if (wrc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
+    if (wrc != TENZZA_PRIM_OK) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+    return TENZZA_JOIN_OK;
 }
 
 __device__ __forceinline__ void PackBlockValidBits(uint8_t *s_valid,

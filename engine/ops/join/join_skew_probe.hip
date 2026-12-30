@@ -116,20 +116,25 @@ int32_t RunPrefixAndCapacityCheck(uint64_t build_rows, uint64_t probe_rows, int3
                                   TenzzaJoinResultDesc *res, hipStream_t stream);
 int32_t HandleEmptySideJoin(uint64_t build_rows, uint64_t probe_rows, int32_t join_kind,
                             uint64_t effective_cap, int32_t variant, TenzzaJoinResultDesc *res,
-                            int32_t device_id);
+                            int32_t device_id, bool bitmask_out = false);
 int32_t PrepareTwoPassCommon(const JoinKeysBundleDev &kb_h, const ResidualBundleDev &rb_h,
                              uint64_t build_rows, uint64_t probe_rows, int32_t join_kind,
                              bool with_pruned, size_t extra_temp, size_t extra_dev,
                              tenzza::runtime::arena_pool::ExecSlotLease &sc,
                              tenzza::runtime::DefaultStreamFence &fence,
                              tenzza::join::core::BumpAlloc &ba_out, TwoPassCommonBufs &c,
-                             int32_t device_id, bool probe_only = false);
+                             int32_t device_id, bool probe_only = false, bool single_pass = false);
 int32_t LaunchScatterSemiAnti(uint64_t probe_rows, const uint64_t *d_poff,
                               const int32_t *d_sfirst, bool is_semi,
                               int32_t *d_probe_out, int32_t *d_build_out,
                               hipStream_t stream);
 int32_t FinishUnmatchedAndSync(uint64_t build_rows, bool need_bm, const TwoPassCommonBufs &c,
                                TenzzaJoinResultDesc *res, hipStream_t stream);
+int32_t FinishSinglePassCheckAndUnmatched(uint64_t build_rows, int32_t join_kind, int32_t variant,
+                                          uint64_t effective_cap, bool need_bm,
+                                          const unsigned long long *d_write_pos,
+                                          const TwoPassCommonBufs &c, TenzzaJoinResultDesc *res,
+                                          hipStream_t stream);
 
 namespace {
 
@@ -164,6 +169,14 @@ __device__ __forceinline__ SubgroupMask WarpLaneLtMask(unsigned lane) {
 __device__ __forceinline__ uint32_t WarpShflU32(uint32_t v, int src) {
     return static_cast<uint32_t>(__shfl(static_cast<int>(v), src));
 }
+__device__ __forceinline__ uint32_t WarpInclScanU32(uint32_t v, unsigned lane, unsigned ws) {
+    for (unsigned off = 1u; off < ws; off <<= 1u) {
+        const uint32_t up =
+            static_cast<uint32_t>(__shfl_up(static_cast<int>(v), static_cast<int>(off)));
+        if (lane >= off) v += up;
+    }
+    return v;
+}
 #else
 using SubgroupMask = unsigned int;
 __device__ __forceinline__ unsigned WarpSizeRuntime() { return static_cast<unsigned>(warpSize); }
@@ -178,6 +191,14 @@ __device__ __forceinline__ SubgroupMask WarpLaneLtMask(unsigned lane) {
 }
 __device__ __forceinline__ uint32_t WarpShflU32(uint32_t v, int src) {
     return __shfl_sync(0xFFFFFFFFu, v, src);
+}
+__device__ __forceinline__ uint32_t WarpInclScanU32(uint32_t v, unsigned lane, unsigned /*ws*/) {
+    #pragma unroll
+    for (unsigned off = 1u; off < 32u; off <<= 1u) {
+        const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += up;
+    }
+    return v;
 }
 #endif
 
@@ -789,6 +810,385 @@ __global__ void ProbeHashKernel(const JoinKeysBundleDev *kb, const ResidualBundl
 }
 
 
+// Single-pass atomic-append hash probe kernel for J4/J6 (INNER/LEFT/RIGHT/FULL/SINGLE/SEMI/ANTI):
+// Evaluates hashing, CSR probes, and EvalNonEquiAndResidual/EvalWideResidualPair strictly ONCE.
+// Light rows register-buffer up to 4 matches + warp-coalesced atomic append (inline append > 4);
+// heavy rows (kCoopSkew) emit warp-coalesced batches per wave chunk; exact total count even on
+// capacity overflow so caller retries cleanly on TENZZA_JOIN_ERR_BUFFER_TOO_SMALL.
+template <bool kCoopSkew>
+__global__ void ProbeHashSinglePassKernel(const JoinKeysBundleDev *kb, const ResidualBundleDev *rb,
+                                          BloomPushdownDev bp, const uint32_t *d_bkt_offsets,
+                                          const JoinHashSlot16 *d_entries, uint64_t cap_mask,
+                                          uint64_t probe_rows, int32_t join_kind,
+                                          uint32_t skew_threshold, uint64_t write_cap,
+                                          uint32_t *d_build_matched, uint32_t *d_flags,
+                                          unsigned long long *d_pruned,
+                                          unsigned long long *d_write_pos,
+                                          int32_t *d_probe_out, int32_t *d_build_out) {
+    __shared__ uint64_t s_pruned[kBlockThreads];
+
+    const uint32_t tid = threadIdx.x;
+    const unsigned ws = WarpSizeRuntime();
+    const unsigned lane = LaneId();
+    const unsigned warps_per_blk = kBlockThreads / ws;
+    const uint64_t global_warp = static_cast<uint64_t>(blockIdx.x) * warps_per_blk + (tid / ws);
+    const uint64_t total_warps = static_cast<uint64_t>(gridDim.x) * warps_per_blk;
+    const uint64_t num_warps = (probe_rows + ws - 1ULL) / ws;
+
+    const bool is_semi = (join_kind == TENZZA_JOIN_SEMI);
+    const bool is_anti = (join_kind == TENZZA_JOIN_ANTI);
+    const bool is_single = (join_kind == TENZZA_JOIN_SINGLE);
+    const bool emit_unm =
+        (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_FULL || is_single);
+
+    uint32_t l_max_chain = 0u, l_multi = 0u, l_ovf = 0u;
+    uint64_t l_pruned = 0ULL;
+
+    for (uint64_t w = global_warp; w < num_warps; w += total_warps) {
+        const uint64_t p = w * ws + lane;
+        const bool active = (p < probe_rows);
+        uint64_t ph = 0ULL, match_cnt = 0ULL;
+        uint32_t beg = 0u, end = 0u;
+        int32_t mb0 = -1, mb1 = -1, mb2 = -1, mb3 = -1;
+        uint32_t reg_emit = 0u;
+        bool is_heavy = false;
+
+        if (active) {
+            bool null_reject = false;
+            ph = tenzza::join::codec::HashMultiKeyRow(kb->equi_probe, kb->num_equi,
+                                                      kb->equi_ndf_mask, p, null_reject);
+            if (!null_reject) {
+                if (IsBloomOrZoneMapPruned(*kb, bp, p, ph, ProbeHasAnyNullEqui(*kb, p))) {
+                    ++l_pruned;
+                } else {
+                    const uint64_t slot = ph & cap_mask;
+                    beg = d_bkt_offsets[slot];
+                    end = d_bkt_offsets[slot + 1ULL];
+                    const uint32_t clen = end - beg;
+                    if (clen > l_max_chain) l_max_chain = clen;
+                    if constexpr (kCoopSkew) {
+                        if (clen >= skew_threshold) is_heavy = true;
+                    }
+                    if (!is_heavy && clen > 0u) {
+                        bool ovf = false;
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const JoinHashSlot16 e = d_entries[idx];
+                            if (e.hash64 != ph ||
+                                !tenzza::join::codec::VerifyJoinRowPairExact(
+                                    kb->equi_build, e.build_row_id, kb->equi_probe, p,
+                                    kb->num_equi, kb->equi_ndf_mask)) {
+                                continue;
+                            }
+                            if (EvalNonEquiAndResidual(*kb, rb, e.build_row_id, p, ovf) == 1) {
+                                MarkBitAtomic(d_build_matched, e.build_row_id);
+                                if (is_semi) {
+                                    mb0 = static_cast<int32_t>(e.build_row_id);
+                                    match_cnt = 1ULL;
+                                    break;
+                                }
+                                if (is_anti) {
+                                    match_cnt = 1ULL;
+                                    break;
+                                }
+                                if (is_single) {
+                                    if (match_cnt >= 1ULL) {
+                                        l_multi = 1u;
+                                        ++match_cnt;
+                                        break;
+                                    }
+                                    mb0 = static_cast<int32_t>(e.build_row_id);
+                                    match_cnt = 1ULL;
+                                } else {
+                                    if (match_cnt == 0ULL) mb0 = static_cast<int32_t>(e.build_row_id);
+                                    else if (match_cnt == 1ULL) mb1 = static_cast<int32_t>(e.build_row_id);
+                                    else if (match_cnt == 2ULL) mb2 = static_cast<int32_t>(e.build_row_id);
+                                    else if (match_cnt == 3ULL) mb3 = static_cast<int32_t>(e.build_row_id);
+                                    else {
+                                        const unsigned long long pos = atomicAdd(d_write_pos, 1ULL);
+                                        if (pos < write_cap) {
+                                            d_probe_out[pos] = static_cast<int32_t>(p);
+                                            if (d_build_out) d_build_out[pos] = static_cast<int32_t>(e.build_row_id);
+                                        }
+                                    }
+                                    ++match_cnt;
+                                }
+                            }
+                        }
+                        if (ovf) l_ovf = 1u;
+                    }
+                }
+            }
+            if (!is_heavy) {
+                if (is_semi) {
+                    reg_emit = (match_cnt > 0ULL) ? 1u : 0u;
+                } else if (is_anti) {
+                    reg_emit = (match_cnt == 0ULL) ? 1u : 0u;
+                    mb0 = -1;
+                } else if (is_single) {
+                    if (match_cnt <= 1ULL) {
+                        reg_emit = 1u;
+                        if (match_cnt == 0ULL) mb0 = -1;
+                    }
+                } else if (match_cnt > 0ULL) {
+                    reg_emit = (match_cnt < 4ULL) ? static_cast<uint32_t>(match_cnt) : 4u;
+                } else if (emit_unm) {
+                    reg_emit = 1u;
+                    mb0 = -1;
+                }
+            }
+        }
+
+        if constexpr (kCoopSkew) {
+            SubgroupMask hmask = WarpBallot(is_heavy);
+            while (hmask != 0) {
+                const unsigned sl = WarpFfsZero(hmask);
+                hmask &= (hmask - 1);
+                const uint64_t hp = WarpShflU64(p, static_cast<int>(sl));
+                const uint64_t h_hash = WarpShflU64(ph, static_cast<int>(sl));
+                const uint32_t h_beg = WarpShflU32(beg, static_cast<int>(sl));
+                const uint32_t h_end = WarpShflU32(end, static_cast<int>(sl));
+
+                uint64_t total_m = 0ULL;
+                int32_t coop_first = -1;
+                bool ovf = false;
+                for (uint32_t base = h_beg; base < h_end; base += ws) {
+                    const uint32_t idx = base + lane;
+                    bool m = false;
+                    uint32_t brow = 0u;
+                    if (idx < h_end) {
+                        const JoinHashSlot16 e = d_entries[idx];
+                        brow = e.build_row_id;
+                        if (e.hash64 == h_hash &&
+                            tenzza::join::codec::VerifyJoinRowPairExact(
+                                kb->equi_build, brow, kb->equi_probe, hp, kb->num_equi,
+                                kb->equi_ndf_mask) &&
+                            EvalNonEquiAndResidual(*kb, rb, brow, hp, ovf) == 1) {
+                            m = true;
+                            MarkBitAtomic(d_build_matched, brow);
+                        }
+                    }
+                    const SubgroupMask bm = WarpBallot(m);
+                    if (bm != 0) {
+                        const unsigned cnt = WarpPopc(bm);
+                        const unsigned first_l = WarpFfsZero(bm);
+                        if (is_semi || is_anti) {
+                            if (coop_first < 0) {
+                                coop_first = static_cast<int32_t>(
+                                    WarpShflU32(brow, static_cast<int>(first_l)));
+                            }
+                            total_m += static_cast<uint64_t>(cnt);
+                            break;
+                        }
+                        if (is_single) {
+                            if (total_m + static_cast<uint64_t>(cnt) > 1ULL) {
+                                l_multi = 1u;
+                                total_m += static_cast<uint64_t>(cnt);
+                                break;
+                            }
+                            coop_first = static_cast<int32_t>(
+                                WarpShflU32(brow, static_cast<int>(first_l)));
+                            total_m += static_cast<uint64_t>(cnt);
+                        } else {
+                            unsigned long long wbase = 0ULL;
+                            if (lane == first_l) {
+                                wbase = atomicAdd(d_write_pos, static_cast<unsigned long long>(cnt));
+                            }
+                            wbase = WarpShflU64(wbase, static_cast<int>(first_l));
+                            const unsigned loff = WarpPopc(bm & WarpLaneLtMask(lane));
+                            if (m && (static_cast<uint64_t>(wbase) + loff) < write_cap) {
+                                d_probe_out[wbase + loff] = static_cast<int32_t>(hp);
+                                if (d_build_out) d_build_out[wbase + loff] = static_cast<int32_t>(brow);
+                            }
+                            total_m += static_cast<uint64_t>(cnt);
+                        }
+                    }
+                }
+                if (ovf) l_ovf = 1u;
+                if (lane == sl) {
+                    if (is_semi) {
+                        if (total_m > 0ULL) { mb0 = coop_first; reg_emit = 1u; }
+                    } else if (is_anti) {
+                        if (total_m == 0ULL) { mb0 = -1; reg_emit = 1u; }
+                    } else if (is_single) {
+                        if (total_m <= 1ULL) { mb0 = (total_m == 1ULL) ? coop_first : -1; reg_emit = 1u; }
+                    } else if (total_m == 0ULL && emit_unm) {
+                        mb0 = -1;
+                        reg_emit = 1u;
+                    }
+                }
+            }
+        }
+
+        const uint32_t w_inc = WarpInclScanU32(reg_emit, lane, ws);
+        const uint32_t w_tot = WarpShflU32(w_inc, static_cast<int>(ws - 1u));
+        if (w_tot > 0u) {
+            unsigned long long w_base = 0ULL;
+            if (lane == 0u) w_base = atomicAdd(d_write_pos, static_cast<unsigned long long>(w_tot));
+            w_base = WarpShflU64(w_base, 0);
+            uint64_t pos = static_cast<uint64_t>(w_base) + static_cast<uint64_t>(w_inc - reg_emit);
+            const int32_t pi = static_cast<int32_t>(p);
+            if (reg_emit >= 1u) {
+                if (pos < write_cap) { d_probe_out[pos] = pi; if (d_build_out) d_build_out[pos] = mb0; }
+                ++pos;
+            }
+            if (reg_emit >= 2u) {
+                if (pos < write_cap) { d_probe_out[pos] = pi; if (d_build_out) d_build_out[pos] = mb1; }
+                ++pos;
+            }
+            if (reg_emit >= 3u) {
+                if (pos < write_cap) { d_probe_out[pos] = pi; if (d_build_out) d_build_out[pos] = mb2; }
+                ++pos;
+            }
+            if (reg_emit >= 4u) {
+                if (pos < write_cap) { d_probe_out[pos] = pi; if (d_build_out) d_build_out[pos] = mb3; }
+            }
+        }
+    }
+
+    BlockReduceAddU64(s_pruned, l_pruned, d_pruned);
+    if (l_max_chain > 0u) atomicMax(&d_flags[0], l_max_chain);
+    if (l_multi != 0u) atomicOr(&d_flags[1], 1u);
+    if (l_ovf != 0u) atomicOr(&d_flags[2], 1u);
+}
+
+// Single-pass direct bitmask output kernel for J4/J6 SEMI/ANTI joins (0 intermediate arrays,
+// 0 ExclusiveSum, 0 SelectFlagged, ROCm wave32/wave64 portable).
+template <bool kCoopSkew>
+__global__ void ProbeHashBitmaskKernel(const JoinKeysBundleDev *kb, const ResidualBundleDev *rb,
+                                       BloomPushdownDev bp, const uint32_t *d_bkt_offsets,
+                                       const JoinHashSlot16 *d_entries, uint64_t cap_mask,
+                                       uint64_t probe_rows, int32_t join_kind,
+                                       uint32_t skew_threshold, uint64_t *d_bitmask_out,
+                                       uint32_t *d_flags, unsigned long long *d_pruned,
+                                       unsigned long long *d_out_cnt) {
+    __shared__ uint32_t s_w32[8u];
+    __shared__ uint64_t s_red[kBlockThreads];
+
+    const uint32_t tid = threadIdx.x;
+    const unsigned ws = WarpSizeRuntime();
+    const unsigned lane = LaneId();
+    const unsigned wid = tid / ws;
+    const bool is_semi = (join_kind == TENZZA_JOIN_SEMI);
+    const uint64_t total_words = (probe_rows + 63ULL) >> 6u;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+
+    uint32_t l_max_chain = 0u, l_ovf = 0u;
+    uint64_t l_pruned = 0ULL, l_out = 0ULL;
+
+    for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; blk < probe_rows;
+         blk += block_stride) {
+        const uint64_t p = blk + tid;
+        const bool active = (p < probe_rows);
+        uint64_t ph = 0ULL;
+        uint32_t beg = 0u, end = 0u;
+        bool matched = false;
+        bool is_heavy = false;
+
+        if (active) {
+            bool null_reject = false;
+            ph = tenzza::join::codec::HashMultiKeyRow(kb->equi_probe, kb->num_equi,
+                                                      kb->equi_ndf_mask, p, null_reject);
+            if (!null_reject) {
+                if (IsBloomOrZoneMapPruned(*kb, bp, p, ph, ProbeHasAnyNullEqui(*kb, p))) {
+                    ++l_pruned;
+                } else {
+                    const uint64_t slot = ph & cap_mask;
+                    beg = d_bkt_offsets[slot];
+                    end = d_bkt_offsets[slot + 1ULL];
+                    const uint32_t clen = end - beg;
+                    if (clen > l_max_chain) l_max_chain = clen;
+                    if constexpr (kCoopSkew) {
+                        if (clen >= skew_threshold) is_heavy = true;
+                    }
+                    if (!is_heavy && clen > 0u) {
+                        bool ovf = false;
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const JoinHashSlot16 e = d_entries[idx];
+                            if (e.hash64 != ph ||
+                                !tenzza::join::codec::VerifyJoinRowPairExact(
+                                    kb->equi_build, e.build_row_id, kb->equi_probe, p,
+                                    kb->num_equi, kb->equi_ndf_mask)) {
+                                continue;
+                            }
+                            if (EvalNonEquiAndResidual(*kb, rb, e.build_row_id, p, ovf) == 1) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (ovf) l_ovf = 1u;
+                    }
+                }
+            }
+        }
+
+        if constexpr (kCoopSkew) {
+            SubgroupMask hmask = WarpBallot(is_heavy);
+            while (hmask != 0) {
+                const unsigned sl = WarpFfsZero(hmask);
+                hmask &= (hmask - 1);
+                const uint64_t hp = WarpShflU64(p, static_cast<int>(sl));
+                const uint64_t h_hash = WarpShflU64(ph, static_cast<int>(sl));
+                const uint32_t h_beg = WarpShflU32(beg, static_cast<int>(sl));
+                const uint32_t h_end = WarpShflU32(end, static_cast<int>(sl));
+                bool found = false, ovf = false;
+                for (uint32_t base = h_beg; base < h_end; base += ws) {
+                    const uint32_t idx = base + lane;
+                    bool m = false;
+                    if (idx < h_end) {
+                        const JoinHashSlot16 e = d_entries[idx];
+                        if (e.hash64 == h_hash &&
+                            tenzza::join::codec::VerifyJoinRowPairExact(
+                                kb->equi_build, e.build_row_id, kb->equi_probe, hp, kb->num_equi,
+                                kb->equi_ndf_mask) &&
+                            EvalNonEquiAndResidual(*kb, rb, e.build_row_id, hp, ovf) == 1) {
+                            m = true;
+                        }
+                    }
+                    if (WarpBallot(m) != 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (ovf) l_ovf = 1u;
+                if (lane == sl) matched = found;
+            }
+        }
+
+        const bool keep = active && (matched == is_semi);
+        const SubgroupMask km = WarpBallot(keep);
+        if (ws == 64u) {
+            if (lane == 0u) {
+                const uint64_t w_idx = (blk >> 6u) + static_cast<uint64_t>(wid);
+                if (w_idx < total_words) {
+                    const uint64_t word = static_cast<uint64_t>(km);
+                    d_bitmask_out[w_idx] = word;
+                    l_out += static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(word)));
+                }
+            }
+        } else {
+            if (lane == 0u) s_w32[wid] = static_cast<uint32_t>(km);
+            __syncthreads();
+            if (tid < 4u) {
+                const uint64_t w_idx = (blk >> 6u) + static_cast<uint64_t>(tid);
+                if (w_idx < total_words) {
+                    const uint64_t word =
+                        static_cast<uint64_t>(s_w32[tid * 2u]) |
+                        (static_cast<uint64_t>(s_w32[tid * 2u + 1u]) << 32u);
+                    d_bitmask_out[w_idx] = word;
+                    l_out += static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(word)));
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    BlockReduceAddU64(s_red, l_out, d_out_cnt);
+    __syncthreads();
+    BlockReduceAddU64(s_red, l_pruned, d_pruned);
+    if (l_max_chain > 0u) atomicMax(&d_flags[0], l_max_chain);
+    if (l_ovf != 0u) atomicOr(&d_flags[2], 1u);
+}
+
 // ---------------------------------------------------------------------------
 // J5 Kernels: Sort-Range Binary Search & Bounded GPU Nested-Loop Join
 // ---------------------------------------------------------------------------
@@ -1027,13 +1427,15 @@ inline uint64_t ResolveEffectiveCapacity(const TenzzaJoinPlanDesc *plan, const T
 int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleDev &rb_h,
                             const BloomPushdownDev &bp_h, uint64_t build_rows, uint64_t probe_rows,
                             int32_t join_kind, int32_t variant, uint32_t skew_threshold,
-                            uint64_t effective_cap, TenzzaJoinResultDesc *res, int32_t device_id) {
+                            uint64_t effective_cap, bool bitmask_out, TenzzaJoinResultDesc *res,
+                            int32_t device_id) {
     if (build_rows > UINT32_MAX || probe_rows > UINT32_MAX) return TENZZA_JOIN_ERR_UNSUPPORTED;
     const bool is_mark = (join_kind == TENZZA_JOIN_MARK), is_semi = (join_kind == TENZZA_JOIN_SEMI),
                is_anti = (join_kind == TENZZA_JOIN_ANTI), coop = (variant == TENZZA_JOIN_VARIANT_J6_SKEW_COOP);
     const bool track_null_rows = is_mark && !UsesGlobalMarkNull(kb_h, &rb_h);
     const bool need_bm = (join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL);
     if (is_mark && !res->d_mark_values_out) return TENZZA_JOIN_ERR_INVALID_ARG;
+    if (bitmask_out && !res->d_mark_valid_bits_out) return TENZZA_JOIN_ERR_INVALID_ARG;
 
     const uint64_t cap = tenzza::join::core::NextPow2(build_rows * 2ULL, 16ULL), cap_mask = cap - 1ULL;
     const size_t cap1 = static_cast<size_t>(cap + 1ULL);
@@ -1042,11 +1444,16 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
                                             static_cast<uint32_t *>(nullptr), cap1, nullptr))) {
         return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
+    const bool probe_only = !bitmask_out && variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM &&
+        (is_semi || is_anti) && probe_rows <= static_cast<uint64_t>(INT32_MAX) &&
+        effective_cap >= probe_rows && res->d_probe_row_ids_out && !res->d_build_row_ids_out;
+    const bool use_single_pass = !is_mark && !probe_only;
     if (!AddRegion(extra_dev, cap1, sizeof(uint32_t)) || !AddRegion(extra_dev, cap1, sizeof(uint32_t)) ||
         !AddRegion(extra_dev, static_cast<size_t>(cap), sizeof(uint32_t)) ||
         !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint64_t)) ||
         !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(JoinHashSlot16)) ||
-        (track_null_rows && !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)))) {
+        (track_null_rows && !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t))) ||
+        (use_single_pass && !AddRegion(extra_dev, 1u, sizeof(unsigned long long)))) {
         return TENZZA_JOIN_ERR_DEVICE_ALLOC;
     }
 
@@ -1054,13 +1461,9 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
     tenzza::runtime::arena_pool::ExecSlotLease sc;
     BumpAlloc ba(nullptr, 0u);
     TwoPassCommonBufs c{};
-    // A stable select can write directly into a full-capacity single-sided
-    // result. Preserve the count-first ABI for smaller buffers and pair output.
-    const bool probe_only = variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && (is_semi || is_anti) &&
-        probe_rows <= static_cast<uint64_t>(INT32_MAX) && effective_cap >= probe_rows &&
-        res->d_probe_row_ids_out && !res->d_build_row_ids_out;
     const int32_t crc = PrepareTwoPassCommon(kb_h, rb_h, build_rows, probe_rows, join_kind, true,
-                                             t_bkt, extra_dev, sc, fence, ba, c, device_id, probe_only);
+                                             t_bkt, extra_dev, sc, fence, ba, c, device_id,
+                                             probe_only, use_single_pass);
     if (crc != TENZZA_JOIN_OK) return crc;
     hipStream_t stream = sc.stream();
 
@@ -1070,8 +1473,14 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
     auto *d_bhashes = ba.Alloc<uint64_t>(static_cast<size_t>(build_rows));
     auto *d_entries = ba.Alloc<JoinHashSlot16>(static_cast<size_t>(build_rows));
     uint32_t *d_null_b = track_null_rows ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
-    if (!d_bkt_cnt || !d_bkt_off || !d_bkt_cur || !d_bhashes || !d_entries || (track_null_rows && !d_null_b)) {
+    unsigned long long *d_write_pos = use_single_pass ? ba.Alloc<unsigned long long>(1u) : nullptr;
+    if (!d_bkt_cnt || !d_bkt_off || !d_bkt_cur || !d_bhashes || !d_entries ||
+        (track_null_rows && !d_null_b) || (use_single_pass && !d_write_pos)) {
         return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
+    if (use_single_pass &&
+        HipFail(hipMemsetAsync(d_write_pos, 0, sizeof(unsigned long long), stream))) {
+        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
     const int32_t brc = BuildCsrHashTable(
         c.d_kb, build_rows, cap, cap_mask, is_mark, d_bkt_cnt, d_bkt_off, d_bkt_cur, d_bhashes,
@@ -1097,6 +1506,33 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
         return (c.h_meta->flags[2] != 0u) ? TENZZA_JOIN_ERR_EXPR_OVERFLOW : TENZZA_JOIN_OK;
     }
 
+    if (bitmask_out) {
+        if (coop) {
+            ProbeHashBitmaskKernel<true><<<pgrid, kBlockThreads, 0, stream>>>(
+                c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+                skew_threshold, res->d_mark_valid_bits_out, c.d_flags, c.d_pruned, d_write_pos);
+        } else {
+            ProbeHashBitmaskKernel<false><<<pgrid, kBlockThreads, 0, stream>>>(
+                c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+                skew_threshold, res->d_mark_valid_bits_out, c.d_flags, c.d_pruned, d_write_pos);
+        }
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(c.h_meta->flags, c.d_flags, sizeof(uint32_t) * 5u,
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(&c.h_meta->total_probe_out, d_write_pos,
+                                   sizeof(unsigned long long), hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(&c.h_meta->pruned, c.d_pruned, sizeof(unsigned long long),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        res->executed_variant = variant;
+        res->max_chain_len_observed = c.h_meta->flags[0];
+        res->bloom_pruned_rows = static_cast<uint64_t>(c.h_meta->pruned);
+        res->out_match_count = c.h_meta->total_probe_out;
+        return (c.h_meta->flags[2] != 0u) ? TENZZA_JOIN_ERR_EXPR_OVERFLOW : TENZZA_JOIN_OK;
+    }
+
     if (probe_only) {
         ProbeHashKernel<false, false><<<pgrid, kBlockThreads, 0, stream>>>(
             c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
@@ -1118,49 +1554,25 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
         return c.h_meta->flags[2] ? TENZZA_JOIN_ERR_EXPR_OVERFLOW : TENZZA_JOIN_OK;
     }
 
-    auto launch_probe = [&](bool scatter) {
-        uint64_t *co = scatter ? c.d_poff : c.d_pcnt;
-        if (coop && !scatter) {
-            ProbeHashKernel<true, false><<<pgrid, kBlockThreads, 0, stream>>>(
-                c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
-                skew_threshold, co, c.d_sfirst, c.d_bmatched, c.d_flags, c.d_pruned, nullptr, nullptr);
-        } else if (!coop && !scatter) {
-            ProbeHashKernel<false, false><<<pgrid, kBlockThreads, 0, stream>>>(
-                c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
-                skew_threshold, co, c.d_sfirst, c.d_bmatched, c.d_flags, c.d_pruned, nullptr, nullptr);
-        } else if (coop) {
-            ProbeHashKernel<true, true><<<pgrid, kBlockThreads, 0, stream>>>(
-                c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
-                skew_threshold, co, nullptr, nullptr, nullptr, nullptr, res->d_probe_row_ids_out,
-                res->d_build_row_ids_out);
-        } else {
-            ProbeHashKernel<false, true><<<pgrid, kBlockThreads, 0, stream>>>(
-                c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
-                skew_threshold, co, nullptr, nullptr, nullptr, nullptr, res->d_probe_row_ids_out,
-                res->d_build_row_ids_out);
-        }
-    };
-
-    launch_probe(false);
-    if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    const int32_t prc = RunPrefixAndCapacityCheck(
-        build_rows, probe_rows, join_kind, variant, effective_cap, need_bm, c.d_pcnt, c.d_poff,
-        c.d_bmatched, c.d_uflags, c.d_uoffs, c.d_flags, c.d_pruned, c.d_temp, c.temp_alloc,
-        c.h_meta, res, stream);
-    if (prc <= 0) return prc;
-
-    if (c.h_meta->total_probe_out > 0ULL) {
-        if (is_semi || is_anti) {
-            const int32_t src = LaunchScatterSemiAnti(
-                probe_rows, c.d_poff, c.d_sfirst, is_semi, res->d_probe_row_ids_out,
-                res->d_build_row_ids_out, stream);
-            if (src != TENZZA_JOIN_OK) return src;
-        } else {
-            launch_probe(true);
-            if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        }
+    const uint64_t write_cap =
+        (res->d_probe_row_ids_out != nullptr &&
+         (is_semi || is_anti || res->d_build_row_ids_out != nullptr))
+            ? effective_cap
+            : 0ULL;
+    if (coop) {
+        ProbeHashSinglePassKernel<true><<<pgrid, kBlockThreads, 0, stream>>>(
+            c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+            skew_threshold, write_cap, c.d_bmatched, c.d_flags, c.d_pruned, d_write_pos,
+            res->d_probe_row_ids_out, res->d_build_row_ids_out);
+    } else {
+        ProbeHashSinglePassKernel<false><<<pgrid, kBlockThreads, 0, stream>>>(
+            c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+            skew_threshold, write_cap, c.d_bmatched, c.d_flags, c.d_pruned, d_write_pos,
+            res->d_probe_row_ids_out, res->d_build_row_ids_out);
     }
-    return FinishUnmatchedAndSync(build_rows, need_bm, c, res, stream);
+    if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    return FinishSinglePassCheckAndUnmatched(
+        build_rows, join_kind, variant, effective_cap, need_bm, d_write_pos, c, res, stream);
 }
 
 int32_t ExecuteRangeOrNljJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleDev &rb_h,
@@ -1290,6 +1702,14 @@ int32_t tenzza_join_spec_eval(const TenzzaTableDesc *build_table,
         return TENZZA_JOIN_ERR_INVALID_ARG;
     }
     if (plan->enable_zero_mat_agg_sink != 0u) return TENZZA_JOIN_ERR_UNSUPPORTED;
+    const bool bitmask_out = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT) != 0u;
+    if (bitmask_out &&
+        (plan->join_kind != TENZZA_JOIN_SEMI && plan->join_kind != TENZZA_JOIN_ANTI)) {
+        return TENZZA_JOIN_ERR_UNSUPPORTED;
+    }
+    if (bitmask_out && probe_table->row_count > 0ULL && !result_inout->d_mark_valid_bits_out) {
+        return TENZZA_JOIN_ERR_INVALID_ARG;
+    }
 
     std::vector<std::shared_ptr<void>> key_pins;
     JoinKeysBundleDev kb{};
@@ -1336,13 +1756,17 @@ int32_t tenzza_join_spec_eval(const TenzzaTableDesc *build_table,
     if (variant != TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && variant != TENZZA_JOIN_VARIANT_J5_RANGE_NLJ &&
         variant != TENZZA_JOIN_VARIANT_J6_SKEW_COOP) return TENZZA_JOIN_ERR_UNSUPPORTED;
     if (variant != TENZZA_JOIN_VARIANT_J5_RANGE_NLJ && kb.num_equi == 0u) return TENZZA_JOIN_ERR_UNSUPPORTED;
+    if (variant == TENZZA_JOIN_VARIANT_J5_RANGE_NLJ && bitmask_out) {
+        return TENZZA_JOIN_ERR_UNSUPPORTED;
+    }
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_JOIN_OK) return drc;
 
     const uint64_t build_rows = build_table->row_count, probe_rows = probe_table->row_count;
     const uint64_t effective_cap = ResolveEffectiveCapacity(plan, result_inout);
     if (build_rows == 0ULL || probe_rows == 0ULL) {
-        return HandleEmptySideJoin(build_rows, probe_rows, plan->join_kind, effective_cap, variant, result_inout, device_id);
+        return HandleEmptySideJoin(build_rows, probe_rows, plan->join_kind, effective_cap, variant,
+                                   result_inout, device_id, bitmask_out);
     }
     if (variant == TENZZA_JOIN_VARIANT_J5_RANGE_NLJ) {
         return ExecuteRangeOrNljJoin(kb, rb, build_rows, probe_rows, plan->join_kind, effective_cap, result_inout, device_id);
@@ -1357,14 +1781,14 @@ int32_t tenzza_join_spec_eval(const TenzzaTableDesc *build_table,
         }
         if (bh.has_i64_zonemap != 0u) { bp.min_i64 = bh.min_i64; bp.max_i64 = bh.max_i64; bp.has_zonemap = 1u; }
     }
-    if (variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && kb.num_non_equi == 0u && !rb.active &&
-        !plan->bloom_pushdown_or_null && build_rows >= 4096ULL) {
+    if (!bitmask_out && variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && kb.num_non_equi == 0u &&
+        !rb.active && !plan->bloom_pushdown_or_null && build_rows >= 4096ULL) {
         int32_t dedup_rc = TENZZA_JOIN_OK;
         if (tenzza::join::dedup::TryExecuteSemiDedupHashSet(plan, variant, build_rows, probe_rows, effective_cap, kb.equi_build, kb.equi_probe, kb.num_equi, nullptr, false, result_inout, device_id, &dedup_rc)) return dedup_rc;
     }
     const uint32_t skew_th = (plan->skew_chain_threshold > 0u) ? plan->skew_chain_threshold : kDefaultSkewThreshold;
     return ExecuteHashSpecJoin(kb, rb, bp, build_rows, probe_rows, plan->join_kind, variant,
-                               skew_th, effective_cap, result_inout, device_id);
+                               skew_th, effective_cap, bitmask_out, result_inout, device_id);
 }
 
 } // extern "C"

@@ -8,9 +8,54 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe; zero CUB/rocPRIM headers).
 
 #include "ops/join/join_range_asof.hpp"
+#include "runtime/prim_compat.hpp"
+#include "runtime/scratch_arena_pool.hpp"
 
 namespace tenzza::join::range_asof {
 namespace {
+
+constexpr size_t kArenaAlign = 256u;
+
+inline size_t AlignUpArena(size_t n, size_t a = kArenaAlign) { return (n + a - 1u) & ~(a - 1u); }
+
+inline bool AddArenaRegion(size_t &tot, size_t cnt, size_t elem) {
+    uint64_t b = 0ULL;
+    if (MulOverflowU64(static_cast<uint64_t>(cnt), static_cast<uint64_t>(elem), &b)) return false;
+    const size_t mr = (b == 0ULL) ? kArenaAlign : static_cast<size_t>(b);
+    if (mr > std::numeric_limits<size_t>::max() - (kArenaAlign - 1u)) return false;
+    const size_t al = AlignUpArena(mr);
+    if (al > std::numeric_limits<size_t>::max() - tot) return false;
+    tot += al;
+    return true;
+}
+
+struct ArenaBump {
+    uint8_t *base = nullptr;
+    size_t cap = 0u, off = 0u;
+    ArenaBump(uint8_t *p, size_t c) : base(p), cap(c) {}
+    void *AllocBytes(size_t b) {
+        const size_t al = AlignUpArena(b == 0u ? kArenaAlign : b);
+        if (off > cap || al > cap - off) return nullptr;
+        void *out = base + off;
+        off += al;
+        return out;
+    }
+    template <typename T>
+    T *Alloc(size_t n) {
+        uint64_t b = 0ULL;
+        return MulOverflowU64(static_cast<uint64_t>(n), static_cast<uint64_t>(sizeof(T)), &b)
+                   ? nullptr
+                   : static_cast<T *>(AllocBytes(static_cast<size_t>(b)));
+    }
+};
+
+inline tenzza::runtime::arena_pool::ExecLane ArenaLaneFor(size_t need) {
+    return (need <= tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes)
+               ? tenzza::runtime::arena_pool::ExecLane::FAST
+               : tenzza::runtime::arena_pool::ExecLane::HEAVY;
+}
+
+using RowU32Iter = tenzza::runtime::prim::CountingIterator<uint32_t>;
 
 constexpr uint32_t kMaxRangeBounds = TENZZA_JOIN_MAX_KEYS;
 
@@ -167,7 +212,52 @@ __global__ void BuildRangeValidMaskKernel(const RangeKeysDev *__restrict__ rk,
     if (local_null != 0u && d_any_null != nullptr) atomicOr(d_any_null, 1u);
 }
 
+struct SortedContigKeysOutDev {
+    uint64_t *equi[TENZZA_JOIN_MAX_KEYS];
+    uint64_t *range;
+};
+
+// O(n_vb) one-time materialization of sorted contiguous uint64_t keys so RangeProbeBoundsKernel
+// binary-searches contiguous L1/L2 arrays instead of random indirect d_sbr[mid] DRAM gathers.
+__global__ void MaterializeSortedRangeKeysKernel(const RangeKeysDev *__restrict__ rk,
+                                                 const uint32_t *__restrict__ d_sbr,
+                                                 uint32_t n_vb,
+                                                 SortedContigKeysOutDev out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n_vb;
+         i += stride) {
+        const uint64_t brow = static_cast<uint64_t>(d_sbr[i]);
+        if (out.range != nullptr) {
+            out.range[i] = tenzza::join::codec::EncodeSortableU64(rk->range_b, brow);
+        }
+        for (uint32_t k = 0u; k < rk->num_equi; ++k) {
+            if (out.equi[k] != nullptr) {
+                out.equi[k][i] = tenzza::join::codec::EncodeSortableU64(rk->equi_b[k], brow);
+            }
+        }
+    }
+}
+
+__global__ void MaterializeSortedAsofKeysKernel(const AsofKeysDev *__restrict__ ak,
+                                                const uint32_t *__restrict__ d_sbr,
+                                                uint32_t n_vb,
+                                                uint64_t *d_sorted_asof,
+                                                uint64_t *d_sorted_equi0) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n_vb;
+         i += stride) {
+        const uint64_t brow = static_cast<uint64_t>(d_sbr[i]);
+        if (d_sorted_asof != nullptr) {
+            d_sorted_asof[i] = tenzza::join::codec::EncodeSortableU64(ak->asof_b, brow);
+        }
+        if (d_sorted_equi0 != nullptr) {
+            d_sorted_equi0[i] = tenzza::join::codec::EncodeSortableU64(ak->equi_b[0], brow);
+        }
+    }
+}
+
 __global__ void RangeProbeBoundsKernel(const RangeKeysDev *__restrict__ rk,
+                                       SortedContigKeysDev ckeys,
                                        const uint32_t *__restrict__ d_sbr,
                                        uint32_t n_vb,
                                        uint64_t probe_rows,
@@ -211,26 +301,28 @@ __global__ void RangeProbeBoundsKernel(const RangeKeysDev *__restrict__ rk,
         uint32_t lo = 0u;
         uint32_t hi = n_vb;
         if (rk->num_equi > 0u) {
-            lo = EquiPartitionBound(rk->equi_b, rk->equi_p, rk->num_equi, d_sbr, n_vb, p, false);
-            hi = EquiPartitionBound(rk->equi_b, rk->equi_p, rk->num_equi, d_sbr, n_vb, p, true);
+            lo = EquiPartitionBoundContig(rk->equi_b, rk->equi_p, ckeys.equi, rk->num_equi, d_sbr,
+                                          n_vb, p, false);
+            hi = EquiPartitionBoundContig(rk->equi_b, rk->equi_p, ckeys.equi, rk->num_equi, d_sbr,
+                                          n_vb, p, true);
         }
         for (uint32_t r = 0u; r < rk->num_range && lo < hi; ++r) {
             const uint8_t op = rk->range_ops[r];
             if (op == TENZZA_JOIN_CMP_LT) {
-                // probe < build => build > probe => [upper_bound, hi)
-                const uint32_t nl = RangeKeyBound(rk->range_b, rk->range_p[r], d_sbr, lo, hi, p, true);
+                const uint32_t nl = RangeKeyBoundContig(rk->range_b, rk->range_p[r], ckeys.range,
+                                                        d_sbr, lo, hi, p, true);
                 if (nl > lo) lo = nl;
             } else if (op == TENZZA_JOIN_CMP_LE) {
-                // probe <= build => build >= probe => [lower_bound, hi)
-                const uint32_t nl = RangeKeyBound(rk->range_b, rk->range_p[r], d_sbr, lo, hi, p, false);
+                const uint32_t nl = RangeKeyBoundContig(rk->range_b, rk->range_p[r], ckeys.range,
+                                                        d_sbr, lo, hi, p, false);
                 if (nl > lo) lo = nl;
             } else if (op == TENZZA_JOIN_CMP_GT) {
-                // probe > build => build < probe => [lo, lower_bound)
-                const uint32_t nh = RangeKeyBound(rk->range_b, rk->range_p[r], d_sbr, lo, hi, p, false);
+                const uint32_t nh = RangeKeyBoundContig(rk->range_b, rk->range_p[r], ckeys.range,
+                                                        d_sbr, lo, hi, p, false);
                 if (nh < hi) hi = nh;
             } else if (op == TENZZA_JOIN_CMP_GE) {
-                // probe >= build => build <= probe => [lo, upper_bound)
-                const uint32_t nh = RangeKeyBound(rk->range_b, rk->range_p[r], d_sbr, lo, hi, p, true);
+                const uint32_t nh = RangeKeyBoundContig(rk->range_b, rk->range_p[r], ckeys.range,
+                                                        d_sbr, lo, hi, p, true);
                 if (nh < hi) hi = nh;
             }
         }
@@ -632,6 +724,7 @@ __global__ void BuildAsofValidMaskKernel(const AsofKeysDev *__restrict__ ak,
 }
 
 __global__ void AsofProbeKernel(const AsofKeysDev *__restrict__ ak,
+                                SortedContigKeysDev ckeys,
                                 const uint32_t *__restrict__ d_sbr,
                                 uint32_t n_vb,
                                 uint64_t probe_rows,
@@ -661,31 +754,27 @@ __global__ void AsofProbeKernel(const AsofKeysDev *__restrict__ ak,
             uint32_t part_lo = 0u;
             uint32_t part_hi = n_vb;
             if (ak->num_equi > 0u) {
-                part_lo = EquiPartitionBound(ak->equi_b, ak->equi_p, ak->num_equi, d_sbr, n_vb, p,
-                                             false);
-                part_hi = EquiPartitionBound(ak->equi_b, ak->equi_p, ak->num_equi, d_sbr, n_vb, p,
-                                             true);
+                part_lo = EquiPartitionBoundContig(ak->equi_b, ak->equi_p, ckeys.equi,
+                                                   ak->num_equi, d_sbr, n_vb, p, false);
+                part_hi = EquiPartitionBoundContig(ak->equi_b, ak->equi_p, ckeys.equi,
+                                                   ak->num_equi, d_sbr, n_vb, p, true);
             }
             if (part_lo < part_hi) {
                 if (ak->asof_cmp_op == TENZZA_JOIN_CMP_GE) {
-                    // probe >= build => largest build <= probe => upper_bound - 1
-                    const uint32_t u =
-                        RangeKeyBound(ak->asof_b, ak->asof_p, d_sbr, part_lo, part_hi, p, true);
+                    const uint32_t u = RangeKeyBoundContig(ak->asof_b, ak->asof_p, ckeys.range,
+                                                           d_sbr, part_lo, part_hi, p, true);
                     if (u > part_lo) matched_b = static_cast<int32_t>(d_sbr[u - 1u]);
                 } else if (ak->asof_cmp_op == TENZZA_JOIN_CMP_GT) {
-                    // probe > build => largest build < probe => lower_bound - 1
-                    const uint32_t l =
-                        RangeKeyBound(ak->asof_b, ak->asof_p, d_sbr, part_lo, part_hi, p, false);
+                    const uint32_t l = RangeKeyBoundContig(ak->asof_b, ak->asof_p, ckeys.range,
+                                                           d_sbr, part_lo, part_hi, p, false);
                     if (l > part_lo) matched_b = static_cast<int32_t>(d_sbr[l - 1u]);
                 } else if (ak->asof_cmp_op == TENZZA_JOIN_CMP_LE) {
-                    // probe <= build => smallest build >= probe => lower_bound
-                    const uint32_t l =
-                        RangeKeyBound(ak->asof_b, ak->asof_p, d_sbr, part_lo, part_hi, p, false);
+                    const uint32_t l = RangeKeyBoundContig(ak->asof_b, ak->asof_p, ckeys.range,
+                                                           d_sbr, part_lo, part_hi, p, false);
                     if (l < part_hi) matched_b = static_cast<int32_t>(d_sbr[l]);
                 } else if (ak->asof_cmp_op == TENZZA_JOIN_CMP_LT) {
-                    // probe < build => smallest build > probe => upper_bound
-                    const uint32_t u =
-                        RangeKeyBound(ak->asof_b, ak->asof_p, d_sbr, part_lo, part_hi, p, true);
+                    const uint32_t u = RangeKeyBoundContig(ak->asof_b, ak->asof_p, ckeys.range,
+                                                           d_sbr, part_lo, part_hi, p, true);
                     if (u < part_hi) matched_b = static_cast<int32_t>(d_sbr[u]);
                 }
             }
@@ -757,28 +846,6 @@ int32_t RunExclusivePrefixU64(const uint64_t *d_in,
     dst.storage_kind = TENZZA_STORAGE_FLAT;
 
     const int32_t rc = tenzza_prim_prefix_sum(&src, nullptr, /*exclusive=*/1u, &dst, device_id);
-    if (rc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
-    if (rc == TENZZA_PRIM_ERR_DEVICE_ALLOC) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
-    return (rc == TENZZA_PRIM_OK) ? TENZZA_JOIN_OK : TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-}
-
-int32_t RunInclusivePrefixI32(const int32_t *d_in,
-                              int32_t *d_out,
-                              uint64_t count,
-                              int32_t device_id) {
-    TenzzaColumnView src{};
-    src.d_data = const_cast<int32_t *>(d_in);
-    src.row_count = count;
-    src.dtype = TENZZA_DTYPE_I32;
-    src.storage_kind = TENZZA_STORAGE_FLAT;
-
-    TenzzaColumnView dst{};
-    dst.d_data = d_out;
-    dst.row_count = count;
-    dst.dtype = TENZZA_DTYPE_I32;
-    dst.storage_kind = TENZZA_STORAGE_FLAT;
-
-    const int32_t rc = tenzza_prim_prefix_sum(&src, nullptr, /*exclusive=*/0u, &dst, device_id);
     if (rc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
     if (rc == TENZZA_PRIM_ERR_DEVICE_ALLOC) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
     return (rc == TENZZA_PRIM_OK) ? TENZZA_JOIN_OK : TENZZA_JOIN_ERR_KERNEL_LAUNCH;
@@ -1420,13 +1487,6 @@ extern "C" int32_t tenzza_join_range_sort_merge(const TenzzaTableDesc *build_tab
         sort_cols[num_sort_cols++] = primary_range_bview;
     }
 
-    ScopedDevBuf d_rk_buf(device_id);
-    if (!d_rk_buf.Alloc(sizeof(RangeKeysDev))) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
-    if (tenzza_memcpy_h2d(d_rk_buf.ptr, &rk_h, sizeof(RangeKeysDev), device_id) != TENZZA_PRIM_OK) {
-        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    }
-    const auto *d_rk = d_rk_buf.As<RangeKeysDev>();
-
     const bool is_mark = (plan->join_kind == TENZZA_JOIN_MARK);
     const bool is_semi = (plan->join_kind == TENZZA_JOIN_SEMI);
     const bool is_anti = (plan->join_kind == TENZZA_JOIN_ANTI);
@@ -1437,31 +1497,46 @@ extern "C" int32_t tenzza_join_range_sort_merge(const TenzzaTableDesc *build_tab
         (plan->join_kind == TENZZA_JOIN_RIGHT || plan->join_kind == TENZZA_JOIN_FULL);
 
     // Filter out build rows with NULL strict equi or primary range key, then sort via multi-key sort.
+    ScopedDevBuf d_rk_buf(device_id);
     ScopedDevBuf d_build_valid_bits(device_id);
     ScopedDevBuf d_null_b_flags(device_id);
-    ScopedDevBuf d_any_null_b(device_id);
     ScopedDevBuf d_sbr(device_id);
-    if (!d_build_valid_bits.Alloc(NumBitmaskWords(build_rows) * sizeof(uint64_t)) ||
+    if (!d_rk_buf.Alloc(sizeof(RangeKeysDev)) ||
+        !d_build_valid_bits.Alloc(NumBitmaskWords(build_rows) * sizeof(uint64_t)) ||
         (is_mark && !d_null_b_flags.Alloc(build_rows)) ||
-        !d_any_null_b.Alloc(sizeof(uint32_t)) ||
         !d_sbr.Alloc(build_rows * sizeof(uint32_t))) {
         return TENZZA_JOIN_ERR_DEVICE_ALLOC;
     }
-    if (tenzza_device_memset(d_any_null_b.ptr, 0, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
-        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    }
-
-    BuildRangeValidMaskKernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, nullptr>>>(
-        d_rk, build_rows, d_build_valid_bits.As<uint64_t>(),
-        is_mark ? d_null_b_flags.As<uint8_t>() : nullptr, d_any_null_b.As<uint32_t>());
-    if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    int32_t wrc = SyncDefaultCooperative();
-    if (wrc != TENZZA_JOIN_OK) return wrc;
-
+    const auto *d_rk = d_rk_buf.As<RangeKeysDev>();
     uint32_t h_any_null_b = 0u;
-    if (tenzza_memcpy_d2h(&h_any_null_b, d_any_null_b.ptr, sizeof(uint32_t), device_id) !=
-        TENZZA_PRIM_OK) {
-        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    {
+        tenzza::runtime::DefaultStreamFence fence;
+        auto sc0 = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, kArenaAlign * 2u, device_id);
+        if (!sc0 || !sc0.Ensure(kArenaAlign * 2u, kArenaAlign, device_id)) {
+            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t st0 = sc0.stream();
+        tenzza::runtime::StreamSyncGuard g0(st0);
+        if (!fence.Wait(st0, device_id)) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        g0.dirty = true;
+        auto *d_any_null_b = reinterpret_cast<uint32_t *>(sc0.d_base());
+        auto *h_any_ptr = reinterpret_cast<uint32_t *>(sc0.h_meta());
+        if (HipFail(hipMemcpyAsync(d_rk_buf.ptr, &rk_h, sizeof(RangeKeysDev), hipMemcpyHostToDevice, st0)) ||
+            HipFail(hipMemsetAsync(d_any_null_b, 0, sizeof(uint32_t), st0))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        BuildRangeValidMaskKernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, st0>>>(
+            d_rk, build_rows, d_build_valid_bits.As<uint64_t>(),
+            is_mark ? d_null_b_flags.As<uint8_t>() : nullptr, d_any_null_b);
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_any_ptr, d_any_null_b, sizeof(uint32_t), hipMemcpyDeviceToHost, st0))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        const int32_t wrc0 = WaitStreamCooperativeOn(st0);
+        if (wrc0 != TENZZA_JOIN_OK) return wrc0;
+        h_any_null_b = *h_any_ptr;
+        g0.dirty = false;
     }
 
     uint64_t n_vb_u64 = 0ULL;
@@ -1493,32 +1568,83 @@ extern "C" int32_t tenzza_join_range_sort_merge(const TenzzaTableDesc *build_tab
         FillArangeU32Kernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, nullptr>>>(
             d_sbr.As<uint32_t>(), build_rows);
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        wrc = SyncDefaultCooperative();
+        const int32_t wrc = SyncDefaultCooperative();
         if (wrc != TENZZA_JOIN_OK) return wrc;
         n_vb_u64 = build_rows;
     }
 
-    // Per-probe O(log B) branch-free binary search for candidate range [lo, hi).
-    ScopedDevBuf d_probe_lo(device_id);
-    ScopedDevBuf d_probe_hi(device_id);
-    ScopedDevBuf d_probe_null_key(device_id);
-    if (!d_probe_lo.Alloc(probe_rows * sizeof(uint32_t)) ||
-        !d_probe_hi.Alloc(probe_rows * sizeof(uint32_t)) ||
-        (is_mark && !d_probe_null_key.Alloc(probe_rows))) {
-        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
-    }
-
     const volatile uint32_t *d_abort_flag = tenzza::runtime::GetActiveThreadCancelFlag();
-    RangeProbeBoundsKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-        d_rk, d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64), probe_rows,
-        d_probe_lo.As<uint32_t>(), d_probe_hi.As<uint32_t>(),
-        is_mark ? d_probe_null_key.As<uint8_t>() : nullptr, d_abort_flag);
-    if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    wrc = SyncDefaultCooperative();
-    if (wrc != TENZZA_JOIN_OK) return wrc;
+    const bool mat_range = (n_vb_u64 > 0ULL && rk_h.num_range > 0u &&
+                            CanMaterializeContigU64Key(rk_h.range_b, 0u));
+    uint32_t mat_equi_cnt = 0u;
+    bool mat_equi[TENZZA_JOIN_MAX_KEYS]{};
+    for (uint32_t k = 0u; k < rk_h.num_equi; ++k) {
+        mat_equi[k] = (n_vb_u64 > 0ULL && CanMaterializeContigU64Key(rk_h.equi_b[k], rk_h.equi_ndf[k]));
+        if (mat_equi[k]) ++mat_equi_cnt;
+    }
+    auto launch_contig_mat = [&](ArenaBump &ba, SortedContigKeysDev &ckeys_out, hipStream_t st) -> int32_t {
+        ckeys_out = SortedContigKeysDev{};
+        SortedContigKeysOutDev out_ptrs{};
+        if (mat_range) {
+            out_ptrs.range = ba.Alloc<uint64_t>(static_cast<size_t>(n_vb_u64));
+            if (!out_ptrs.range) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+            ckeys_out.range = out_ptrs.range;
+        }
+        for (uint32_t k = 0u; k < rk_h.num_equi; ++k) {
+            if (mat_equi[k]) {
+                out_ptrs.equi[k] = ba.Alloc<uint64_t>(static_cast<size_t>(n_vb_u64));
+                if (!out_ptrs.equi[k]) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+                ckeys_out.equi[k] = out_ptrs.equi[k];
+            }
+        }
+        if (mat_range || mat_equi_cnt > 0u) {
+            MaterializeSortedRangeKeysKernel<<<GridBlocksFor(n_vb_u64), kBlockThreads, 0, st>>>(
+                d_rk, d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64), out_ptrs);
+            if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        return TENZZA_JOIN_OK;
+    };
 
     // Path B: extra non-primary keys and/or residual expression.
     if (rk_h.num_extra > 0u || has_residual) {
+        ScopedDevBuf d_probe_lo(device_id);
+        ScopedDevBuf d_probe_hi(device_id);
+        ScopedDevBuf d_probe_null_key(device_id);
+        if (!d_probe_lo.Alloc(probe_rows * sizeof(uint32_t)) ||
+            !d_probe_hi.Alloc(probe_rows * sizeof(uint32_t)) ||
+            (is_mark && !d_probe_null_key.Alloc(probe_rows))) {
+            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        }
+        {
+            size_t need_b = kArenaAlign * 2u;
+            if (mat_range && !AddArenaRegion(need_b, static_cast<size_t>(n_vb_u64), sizeof(uint64_t))) {
+                return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+            }
+            for (uint32_t k = 0u; k < mat_equi_cnt; ++k) {
+                if (!AddArenaRegion(need_b, static_cast<size_t>(n_vb_u64), sizeof(uint64_t))) {
+                    return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+                }
+            }
+            tenzza::runtime::DefaultStreamFence fence;
+            auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(ArenaLaneFor(need_b), need_b, device_id);
+            if (!sc || !sc.Ensure(need_b, kArenaAlign, device_id)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+            hipStream_t st = sc.stream();
+            tenzza::runtime::StreamSyncGuard guard(st);
+            if (!fence.Wait(st, device_id)) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            guard.dirty = true;
+            ArenaBump ba(sc.d_base(), sc.d_cap());
+            SortedContigKeysDev ckeys{};
+            const int32_t mrc = launch_contig_mat(ba, ckeys, st);
+            if (mrc != TENZZA_JOIN_OK) return mrc;
+            RangeProbeBoundsKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+                d_rk, ckeys, d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64), probe_rows,
+                d_probe_lo.As<uint32_t>(), d_probe_hi.As<uint32_t>(),
+                is_mark ? d_probe_null_key.As<uint8_t>() : nullptr, d_abort_flag);
+            if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            const int32_t wrc = WaitStreamCooperativeOn(st);
+            if (wrc != TENZZA_JOIN_OK) return wrc;
+            guard.dirty = false;
+        }
         return ExecuteRangePostFilter(
             rk_h, d_rk, has_residual ? &compact_residual : nullptr, orig_col_map, build_table,
             probe_table, d_sbr.As<uint32_t>(), d_probe_lo.As<uint32_t>(),
@@ -1527,179 +1653,286 @@ extern "C" int32_t tenzza_join_range_sort_merge(const TenzzaTableDesc *build_tab
             effective_cap, result_inout, device_id);
     }
 
-    // Path A: pure equi + 1/2-sided range join (exact match interval [lo, hi) per probe row).
+    // Path A: pure equi + 1/2-sided range join — runs in ONE ScratchArenaPool lease on ONE stream
+    // with contiguous sorted key arrays and zero intermediate hipMalloc/SyncDefaultCooperative stalls.
+    size_t prim_tb = 0u;
+    if (is_mark) {
+        if (h_any_null_b != 0u &&
+            HipFail(tenzza::runtime::prim::SelectFlagged(
+                nullptr, prim_tb, RowU32Iter(0u), static_cast<const uint8_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                static_cast<size_t>(build_rows), nullptr))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+    } else if (is_semi || is_anti) {
+        if (HipFail(tenzza::runtime::prim::SelectFlagged(
+                nullptr, prim_tb, RowU32Iter(0u), static_cast<const uint8_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                static_cast<size_t>(probe_rows), nullptr))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+    } else {
+        size_t tb1 = 0u, tb2 = 0u, tb3 = 0u;
+        if (HipFail(tenzza::runtime::prim::ExclusiveSum(
+                nullptr, tb1, static_cast<const uint64_t *>(nullptr),
+                static_cast<uint64_t *>(nullptr), static_cast<size_t>(probe_rows + 1ULL), nullptr))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        if (need_build_matched) {
+            if (n_vb_u64 > 0ULL &&
+                HipFail(tenzza::runtime::prim::InclusiveSum(
+                    nullptr, tb2, static_cast<const int32_t *>(nullptr),
+                    static_cast<int32_t *>(nullptr), static_cast<size_t>(n_vb_u64), nullptr))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            if (HipFail(tenzza::runtime::prim::SelectFlagged(
+                    nullptr, tb3, RowU32Iter(0u), static_cast<const uint8_t *>(nullptr),
+                    static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                    static_cast<size_t>(build_rows), nullptr))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+        }
+        prim_tb = std::max(tb1, std::max(tb2, tb3));
+    }
+    const size_t prim_alloc = AlignUpArena(prim_tb ? prim_tb : kArenaAlign);
+
+    size_t need = kArenaAlign * 6u + prim_alloc;
+    if ((mat_range && !AddArenaRegion(need, static_cast<size_t>(n_vb_u64), sizeof(uint64_t))) ||
+        !AddArenaRegion(need, static_cast<size_t>(probe_rows), sizeof(uint32_t)) ||
+        !AddArenaRegion(need, static_cast<size_t>(probe_rows), sizeof(uint32_t))) {
+        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
+    for (uint32_t k = 0u; k < mat_equi_cnt; ++k) {
+        if (!AddArenaRegion(need, static_cast<size_t>(n_vb_u64), sizeof(uint64_t))) {
+            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        }
+    }
+    if (is_mark) {
+        if (!AddArenaRegion(need, static_cast<size_t>(probe_rows), 1u) ||
+            (h_any_null_b != 0u &&
+             (!AddArenaRegion(need, static_cast<size_t>(build_rows), sizeof(uint32_t)) ||
+              !AddArenaRegion(need, 1u, sizeof(uint32_t))))) {
+            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        }
+    } else if (is_semi || is_anti) {
+        if (!AddArenaRegion(need, static_cast<size_t>(probe_rows), 1u) ||
+            !AddArenaRegion(need, static_cast<size_t>(probe_rows), sizeof(uint32_t)) ||
+            !AddArenaRegion(need, 1u, sizeof(uint32_t))) {
+            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        }
+    } else {
+        if (!AddArenaRegion(need, static_cast<size_t>(probe_rows), sizeof(uint32_t)) ||
+            !AddArenaRegion(need, static_cast<size_t>(probe_rows + 1ULL), sizeof(uint64_t)) ||
+            !AddArenaRegion(need, static_cast<size_t>(probe_rows + 1ULL), sizeof(uint64_t)) ||
+            !AddArenaRegion(need, static_cast<size_t>(probe_rows), sizeof(uint32_t)) ||
+            !AddArenaRegion(need, 2u, sizeof(uint32_t)) ||
+            (need_build_matched &&
+             (!AddArenaRegion(need, static_cast<size_t>(n_vb_u64 + 1ULL), sizeof(int32_t)) ||
+              !AddArenaRegion(need, static_cast<size_t>(n_vb_u64 + 1ULL), sizeof(int32_t)) ||
+              !AddArenaRegion(need, static_cast<size_t>(build_rows), 1u) ||
+              !AddArenaRegion(need, static_cast<size_t>(build_rows), 1u) ||
+              !AddArenaRegion(need, static_cast<size_t>(build_rows), sizeof(uint32_t))))) {
+            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        }
+    }
+
+    tenzza::runtime::DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(ArenaLaneFor(need), need, device_id);
+    if (!sc || !sc.Ensure(need, kArenaAlign, device_id)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    hipStream_t st = sc.stream();
+    tenzza::runtime::StreamSyncGuard guard(st);
+    if (!fence.Wait(st, device_id)) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    guard.dirty = true;
+
+    ArenaBump ba(sc.d_base(), sc.d_cap());
+    SortedContigKeysDev ckeys{};
+    const int32_t mrc = launch_contig_mat(ba, ckeys, st);
+    if (mrc != TENZZA_JOIN_OK) return mrc;
+
+    auto *d_probe_lo = ba.Alloc<uint32_t>(static_cast<size_t>(probe_rows));
+    auto *d_probe_hi = ba.Alloc<uint32_t>(static_cast<size_t>(probe_rows));
+    auto *d_probe_null_key = is_mark ? ba.Alloc<uint8_t>(static_cast<size_t>(probe_rows)) : nullptr;
+    void *d_prim_temp = ba.AllocBytes(prim_alloc);
+    if (!d_probe_lo || !d_probe_hi || (is_mark && !d_probe_null_key) || !d_prim_temp) {
+        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
+
+    RangeProbeBoundsKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+        d_rk, ckeys, d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64), probe_rows,
+        d_probe_lo, d_probe_hi, d_probe_null_key, d_abort_flag);
+    if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+
+    result_inout->executed_variant = TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE;
+    result_inout->max_chain_len_observed = 0u;
+    result_inout->bloom_pruned_rows = 0ULL;
+
     if (is_mark) {
         if (!result_inout->d_mark_values_out) return TENZZA_JOIN_ERR_INVALID_ARG;
-        ScopedDevBuf d_null_b_ids(device_id);
-        uint64_t n_null_b = 0ULL;
+        uint32_t *d_null_b_ids = nullptr;
+        uint32_t h_null_b = 0u;
         if (h_any_null_b != 0u) {
-            if (!d_null_b_ids.Alloc(build_rows * sizeof(uint32_t))) {
-                return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+            d_null_b_ids = ba.Alloc<uint32_t>(static_cast<size_t>(build_rows));
+            auto *d_nb_cnt = ba.Alloc<uint32_t>(1u);
+            if (!d_null_b_ids || !d_nb_cnt) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+            size_t exec_tb = prim_alloc;
+            auto *h_nb_ptr = reinterpret_cast<uint32_t *>(sc.h_meta());
+            if (HipFail(tenzza::runtime::prim::SelectFlagged(
+                    d_prim_temp, exec_tb, RowU32Iter(0u), d_null_b_flags.As<uint8_t>(),
+                    d_null_b_ids, d_nb_cnt, static_cast<size_t>(build_rows), st)) ||
+                HipFail(hipMemcpyAsync(h_nb_ptr, d_nb_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, st))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
-            const int32_t sel_rc = tenzza_prim_select_nonzero(
-                d_null_b_flags.As<uint8_t>(), nullptr, build_rows, d_null_b_ids.As<uint32_t>(),
-                &n_null_b, device_id);
-            if (sel_rc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
-            if (sel_rc != TENZZA_PRIM_OK) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            const int32_t wrc = WaitStreamCooperativeOn(st);
+            if (wrc != TENZZA_JOIN_OK) return wrc;
+            h_null_b = *h_nb_ptr;
         }
-        RangeMarkPureKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-            d_rk, d_probe_lo.As<uint32_t>(), d_probe_hi.As<uint32_t>(),
-            d_probe_null_key.As<uint8_t>(),
-            (n_null_b > 0ULL) ? d_null_b_ids.As<uint32_t>() : nullptr, n_null_b, build_rows,
-            probe_rows, result_inout->d_mark_values_out, result_inout->d_mark_valid_bits_out,
-            d_abort_flag);
+        RangeMarkPureKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+            d_rk, d_probe_lo, d_probe_hi, d_probe_null_key, (h_null_b > 0u) ? d_null_b_ids : nullptr,
+            static_cast<uint64_t>(h_null_b), build_rows, probe_rows, result_inout->d_mark_values_out,
+            result_inout->d_mark_valid_bits_out, d_abort_flag);
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        wrc = SyncDefaultCooperative();
+        const int32_t wrc = WaitStreamCooperativeOn(st);
         if (wrc != TENZZA_JOIN_OK) return wrc;
-        result_inout->executed_variant = TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE;
-        result_inout->max_chain_len_observed = 0u;
-        result_inout->bloom_pruned_rows = 0ULL;
         result_inout->out_match_count = probe_rows;
+        guard.dirty = false;
         return TENZZA_JOIN_OK;
     }
 
     if (is_semi || is_anti) {
-        ScopedDevBuf d_keep(device_id);
-        ScopedDevBuf d_sel_p(device_id);
-        if (!d_keep.Alloc(probe_rows) || !d_sel_p.Alloc(probe_rows * sizeof(uint32_t))) {
-            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        auto *d_keep = ba.Alloc<uint8_t>(static_cast<size_t>(probe_rows));
+        auto *d_sel_p = ba.Alloc<uint32_t>(static_cast<size_t>(probe_rows));
+        auto *d_out_n = ba.Alloc<uint32_t>(1u);
+        if (!d_keep || !d_sel_p || !d_out_n) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        BuildSemiAntiKeepFromRangeKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+            d_probe_lo, d_probe_hi, probe_rows, is_semi, d_keep);
+        size_t exec_tb = prim_alloc;
+        auto *h_cnt_ptr = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tenzza::runtime::prim::SelectFlagged(
+                d_prim_temp, exec_tb, RowU32Iter(0u), d_keep, d_sel_p, d_out_n,
+                static_cast<size_t>(probe_rows), st)) ||
+            HipFail(hipMemcpyAsync(h_cnt_ptr, d_out_n, sizeof(uint32_t), hipMemcpyDeviceToHost, st))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }
-        BuildSemiAntiKeepFromRangeKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-            d_probe_lo.As<uint32_t>(), d_probe_hi.As<uint32_t>(), probe_rows, is_semi,
-            d_keep.As<uint8_t>());
-        if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        wrc = SyncDefaultCooperative();
+        const int32_t wrc = WaitStreamCooperativeOn(st);
         if (wrc != TENZZA_JOIN_OK) return wrc;
-
-        uint64_t out_cnt = 0ULL;
-        const int32_t sel_rc = tenzza_prim_select_nonzero(
-            d_keep.As<uint8_t>(), nullptr, probe_rows, d_sel_p.As<uint32_t>(), &out_cnt, device_id);
-        if (sel_rc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
-        if (sel_rc != TENZZA_PRIM_OK) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-
-        result_inout->executed_variant = TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE;
-        result_inout->max_chain_len_observed = 0u;
-        result_inout->bloom_pruned_rows = 0ULL;
+        const uint64_t out_cnt = static_cast<uint64_t>(*h_cnt_ptr);
         result_inout->out_match_count = out_cnt;
-        if (out_cnt == 0ULL) return TENZZA_JOIN_OK;
-        if (out_cnt > effective_cap) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
-        if (!result_inout->d_probe_row_ids_out) return TENZZA_JOIN_ERR_INVALID_ARG;
-
-        ScatterSemiAntiFromRangeKernel<<<GridBlocksFor(out_cnt), kBlockThreads, 0, nullptr>>>(
-            d_sel_p.As<uint32_t>(), out_cnt, d_probe_lo.As<uint32_t>(), d_sbr.As<uint32_t>(),
-            is_semi, result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out);
+        if (out_cnt == 0ULL) { guard.dirty = false; return TENZZA_JOIN_OK; }
+        if (out_cnt > effective_cap) { guard.dirty = false; return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL; }
+        if (!result_inout->d_probe_row_ids_out) { guard.dirty = false; return TENZZA_JOIN_ERR_INVALID_ARG; }
+        ScatterSemiAntiFromRangeKernel<<<GridBlocksFor(out_cnt), kBlockThreads, 0, st>>>(
+            d_sel_p, out_cnt, d_probe_lo, d_sbr.As<uint32_t>(), is_semi,
+            result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out);
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        return SyncDefaultCooperative();
+        const int32_t wrc2 = WaitStreamCooperativeOn(st);
+        guard.dirty = (wrc2 != TENZZA_JOIN_OK);
+        return wrc2;
     }
 
-    // INNER / LEFT / RIGHT / FULL / SINGLE via prefix_sum + tenzza_join_skew_expand_eval.
-    ScopedDevBuf d_match_counts(device_id);
-    ScopedDevBuf d_match_counts_u64(device_id);
-    ScopedDevBuf d_match_offsets(device_id);
-    ScopedDevBuf d_probe_start_slots(device_id);
-    ScopedDevBuf d_slot_diff(device_id);
-    ScopedDevBuf d_slot_cov(device_id);
-    ScopedDevBuf d_build_matched(device_id);
-    ScopedDevBuf d_multi_flag(device_id);
-    if (!d_match_counts.Alloc(probe_rows * sizeof(uint32_t)) ||
-        !d_match_counts_u64.Alloc((probe_rows + 1ULL) * sizeof(uint64_t)) ||
-        !d_match_offsets.Alloc((probe_rows + 1ULL) * sizeof(uint64_t)) ||
-        !d_probe_start_slots.Alloc(probe_rows * sizeof(uint32_t)) ||
-        !d_multi_flag.Alloc(sizeof(uint32_t)) ||
+    // INNER / LEFT / RIGHT / FULL / SINGLE via single-stream ExclusiveSum + LaunchSkewExpandSlice.
+    auto *d_match_counts = ba.Alloc<uint32_t>(static_cast<size_t>(probe_rows));
+    auto *d_match_counts_u64 = ba.Alloc<uint64_t>(static_cast<size_t>(probe_rows + 1ULL));
+    auto *d_match_offsets = ba.Alloc<uint64_t>(static_cast<size_t>(probe_rows + 1ULL));
+    auto *d_probe_start_slots = ba.Alloc<uint32_t>(static_cast<size_t>(probe_rows));
+    auto *d_ctrl_u32 = ba.Alloc<uint32_t>(2u); // [0]=multi_flag, [1]=unm_build_cnt
+    int32_t *d_slot_diff = need_build_matched ? ba.Alloc<int32_t>(static_cast<size_t>(n_vb_u64 + 1ULL)) : nullptr;
+    int32_t *d_slot_cov = need_build_matched ? ba.Alloc<int32_t>(static_cast<size_t>(n_vb_u64 + 1ULL)) : nullptr;
+    uint8_t *d_build_matched = need_build_matched ? ba.Alloc<uint8_t>(static_cast<size_t>(build_rows)) : nullptr;
+    uint8_t *d_unm_flags = need_build_matched ? ba.Alloc<uint8_t>(static_cast<size_t>(build_rows)) : nullptr;
+    uint32_t *d_unm_build_ids = need_build_matched ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
+    if (!d_match_counts || !d_match_counts_u64 || !d_match_offsets || !d_probe_start_slots ||
+        !d_ctrl_u32 ||
         (need_build_matched &&
-         (!d_slot_diff.Alloc((n_vb_u64 + 1ULL) * sizeof(int32_t)) ||
-          !d_slot_cov.Alloc((n_vb_u64 + 1ULL) * sizeof(int32_t)) ||
-          !d_build_matched.Alloc(build_rows)))) {
+         (!d_slot_diff || !d_slot_cov || !d_build_matched || !d_unm_flags || !d_unm_build_ids))) {
         return TENZZA_JOIN_ERR_DEVICE_ALLOC;
     }
-    if (tenzza_device_memset(d_multi_flag.ptr, 0, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK ||
+    if (HipFail(hipMemsetAsync(d_ctrl_u32, 0, sizeof(uint32_t) * 2u, st)) ||
         (need_build_matched &&
-         (tenzza_device_memset(d_slot_diff.ptr, 0, (n_vb_u64 + 1ULL) * sizeof(int32_t),
-                               device_id) != TENZZA_PRIM_OK ||
-          tenzza_device_memset(d_build_matched.ptr, 0, build_rows, device_id) != TENZZA_PRIM_OK))) {
+         (HipFail(hipMemsetAsync(d_slot_diff, 0, static_cast<size_t>(n_vb_u64 + 1ULL) * sizeof(int32_t), st)) ||
+          HipFail(hipMemsetAsync(d_build_matched, 0, static_cast<size_t>(build_rows), st))))) {
         return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
 
-    RangePrepareCountsKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-        d_probe_lo.As<uint32_t>(), d_probe_hi.As<uint32_t>(), probe_rows, emit_unm_probe, is_single,
-        d_match_counts.As<uint32_t>(), d_match_counts_u64.As<uint64_t>(),
-        d_probe_start_slots.As<uint32_t>(),
-        need_build_matched ? d_slot_diff.As<int32_t>() : nullptr, d_multi_flag.As<uint32_t>());
-    if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    wrc = SyncDefaultCooperative();
-    if (wrc != TENZZA_JOIN_OK) return wrc;
-
-    uint32_t h_multi = 0u;
-    if (tenzza_memcpy_d2h(&h_multi, d_multi_flag.ptr, sizeof(uint32_t), device_id) !=
-        TENZZA_PRIM_OK) {
-        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    }
-    if (h_multi != 0u) {
-        result_inout->executed_variant = TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE;
-        result_inout->max_chain_len_observed = 0u;
-        result_inout->bloom_pruned_rows = 0ULL;
-        result_inout->out_match_count = 0ULL;
-        return TENZZA_JOIN_SINGLE_MULTI_MATCH;
-    }
-
-    const int32_t prc = RunExclusivePrefixU64(
-        d_match_counts_u64.As<uint64_t>(), d_match_offsets.As<uint64_t>(), probe_rows + 1ULL,
-        device_id);
-    if (prc != TENZZA_JOIN_OK) return prc;
-
-    uint64_t total_probe_out = 0ULL;
-    if (tenzza_memcpy_d2h(&total_probe_out, d_match_offsets.As<uint64_t>() + probe_rows,
-                          sizeof(uint64_t), device_id) != TENZZA_PRIM_OK) {
+    RangePrepareCountsKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+        d_probe_lo, d_probe_hi, probe_rows, emit_unm_probe, is_single, d_match_counts,
+        d_match_counts_u64, d_probe_start_slots, d_slot_diff, d_ctrl_u32);
+    size_t exec_tb = prim_alloc;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::ExclusiveSum(
+            d_prim_temp, exec_tb, d_match_counts_u64, d_match_offsets,
+            static_cast<size_t>(probe_rows + 1ULL), st))) {
         return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
 
-    ScopedDevBuf d_unm_build_ids(device_id);
-    uint64_t total_unm_build = 0ULL;
     if (need_build_matched) {
         if (n_vb_u64 > 0ULL) {
-            const int32_t drc = RunInclusivePrefixI32(
-                d_slot_diff.As<int32_t>(), d_slot_cov.As<int32_t>(), n_vb_u64, device_id);
-            if (drc != TENZZA_JOIN_OK) return drc;
-            MarkMatchedBuildFromSlotCovKernel<<<GridBlocksFor(n_vb_u64), kBlockThreads, 0, nullptr>>>(
-                d_slot_cov.As<int32_t>(), d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64),
-                d_build_matched.As<uint8_t>());
+            exec_tb = prim_alloc;
+            if (HipFail(tenzza::runtime::prim::InclusiveSum(
+                    d_prim_temp, exec_tb, d_slot_diff, d_slot_cov, static_cast<size_t>(n_vb_u64), st))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            MarkMatchedBuildFromSlotCovKernel<<<GridBlocksFor(n_vb_u64), kBlockThreads, 0, st>>>(
+                d_slot_cov, d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64), d_build_matched);
             if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-            wrc = SyncDefaultCooperative();
-            if (wrc != TENZZA_JOIN_OK) return wrc;
         }
-        const int32_t urc = CompactUnmatchedBuildRows(
-            d_build_matched.As<uint8_t>(), build_rows, d_unm_build_ids, total_unm_build, device_id);
-        if (urc != TENZZA_JOIN_OK) return urc;
+        InvertU8FlagsKernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, st>>>(
+            d_build_matched, build_rows, d_unm_flags);
+        exec_tb = prim_alloc;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tenzza::runtime::prim::SelectFlagged(
+                d_prim_temp, exec_tb, RowU32Iter(0u), d_unm_flags, d_unm_build_ids, d_ctrl_u32 + 1u,
+                static_cast<size_t>(build_rows), st))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
     }
 
+    struct RangePathAMeta {
+        uint32_t ctrl[2];
+        uint64_t total_probe_out;
+    };
+    auto *h_meta = reinterpret_cast<RangePathAMeta *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(h_meta->ctrl, d_ctrl_u32, sizeof(uint32_t) * 2u,
+                               hipMemcpyDeviceToHost, st)) ||
+        HipFail(hipMemcpyAsync(&h_meta->total_probe_out, d_match_offsets + probe_rows,
+                               sizeof(uint64_t), hipMemcpyDeviceToHost, st))) {
+        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    }
+    const int32_t wrc1 = WaitStreamCooperativeOn(st);
+    if (wrc1 != TENZZA_JOIN_OK) return wrc1;
+
+    if (h_meta->ctrl[0] != 0u) {
+        result_inout->out_match_count = 0ULL;
+        guard.dirty = false;
+        return TENZZA_JOIN_SINGLE_MULTI_MATCH;
+    }
+    const uint64_t total_probe_out = h_meta->total_probe_out;
+    const uint64_t total_unm_build = need_build_matched ? static_cast<uint64_t>(h_meta->ctrl[1]) : 0ULL;
     const uint64_t total_out = total_probe_out + total_unm_build;
-    result_inout->executed_variant = TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE;
-    result_inout->max_chain_len_observed = 0u;
-    result_inout->bloom_pruned_rows = 0ULL;
     result_inout->out_match_count = total_out;
-    if (total_out == 0ULL) return TENZZA_JOIN_OK;
-    if (total_out > effective_cap) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+    if (total_out == 0ULL) { guard.dirty = false; return TENZZA_JOIN_OK; }
+    if (total_out > effective_cap) { guard.dirty = false; return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL; }
     if (!result_inout->d_probe_row_ids_out || !result_inout->d_build_row_ids_out) {
+        guard.dirty = false;
         return TENZZA_JOIN_ERR_INVALID_ARG;
     }
 
     if (total_probe_out > 0ULL) {
-        const int32_t erc = tenzza_join_skew_expand_eval(
-            d_match_counts.As<uint32_t>(), d_match_offsets.As<uint64_t>(),
-            reinterpret_cast<const int32_t *>(d_sbr.As<uint32_t>()),
-            d_probe_start_slots.As<uint32_t>(), probe_rows, total_probe_out,
-            result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out, device_id);
+        const int32_t erc = tenzza::join::skew_expand::LaunchSkewExpandSlice(
+            d_match_offsets, reinterpret_cast<const int32_t *>(d_sbr.As<uint32_t>()),
+            d_probe_start_slots, probe_rows, 0ULL, total_probe_out,
+            result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out, st, d_abort_flag);
         if (erc != TENZZA_JOIN_OK) return erc;
     }
     if (total_unm_build > 0ULL) {
-        ScatterUnmatchedBuildIdsKernel<<<GridBlocksFor(total_unm_build), kBlockThreads, 0, nullptr>>>(
-            d_unm_build_ids.As<uint32_t>(), total_unm_build, total_probe_out,
-            result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out);
+        ScatterUnmatchedBuildIdsKernel<<<GridBlocksFor(total_unm_build), kBlockThreads, 0, st>>>(
+            d_unm_build_ids, total_unm_build, total_probe_out, result_inout->d_probe_row_ids_out,
+            result_inout->d_build_row_ids_out);
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        wrc = SyncDefaultCooperative();
-        if (wrc != TENZZA_JOIN_OK) return wrc;
     }
-    return TENZZA_JOIN_OK;
+    const int32_t wrc2 = WaitStreamCooperativeOn(st);
+    guard.dirty = (wrc2 != TENZZA_JOIN_OK);
+    return wrc2;
 }
 
 extern "C" int32_t tenzza_join_asof_eval(const TenzzaTableDesc *build_table,
@@ -1847,29 +2080,101 @@ extern "C" int32_t tenzza_join_asof_eval(const TenzzaTableDesc *build_table,
     const bool need_build_matched =
         (plan->join_kind == TENZZA_JOIN_RIGHT || plan->join_kind == TENZZA_JOIN_FULL);
     const bool need_probe_compact = (!is_left_all && !is_mark);
-
-    ScopedDevBuf d_probe_match_b(device_id);
-    ScopedDevBuf d_probe_keep(device_id);
-    ScopedDevBuf d_build_matched(device_id);
-    if (!d_probe_match_b.Alloc(probe_rows * sizeof(int32_t)) ||
-        (need_probe_compact && !d_probe_keep.Alloc(probe_rows)) ||
-        (need_build_matched && !d_build_matched.Alloc(build_rows))) {
-        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
-    }
-    if (need_build_matched &&
-        tenzza_device_memset(d_build_matched.ptr, 0, build_rows, device_id) != TENZZA_PRIM_OK) {
-        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    if (plan->join_kind == TENZZA_JOIN_LEFT) {
+        result_inout->executed_variant = TENZZA_JOIN_VARIANT_J8_ASOF;
+        result_inout->max_chain_len_observed = 0u;
+        result_inout->bloom_pruned_rows = 0ULL;
+        result_inout->out_match_count = probe_rows;
+        if (probe_rows > effective_cap) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+        if (!result_inout->d_probe_row_ids_out || !result_inout->d_build_row_ids_out) {
+            return TENZZA_JOIN_ERR_INVALID_ARG;
+        }
     }
 
     const volatile uint32_t *d_abort_flag = tenzza::runtime::GetActiveThreadCancelFlag();
-    AsofProbeKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-        d_ak_buf.As<AsofKeysDev>(), d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64),
-        probe_rows, plan->join_kind, d_probe_match_b.As<int32_t>(),
-        need_probe_compact ? d_probe_keep.As<uint8_t>() : nullptr,
-        need_build_matched ? d_build_matched.As<uint8_t>() : nullptr, d_abort_flag);
+    const bool mat_asof = (n_vb_u64 > 0ULL && CanMaterializeContigU64Key(ak_h.asof_b, 0u));
+    const bool mat_aeq0 = (n_vb_u64 > 0ULL && ak_h.num_equi == 1u &&
+                           CanMaterializeContigU64Key(ak_h.equi_b[0], ak_h.equi_ndf[0]));
+    size_t asof_sel_tb = 0u;
+    if (need_probe_compact || need_build_matched) {
+        size_t tb_p = 0u, tb_b = 0u;
+        if (need_probe_compact &&
+            HipFail(tenzza::runtime::prim::SelectFlagged(
+                nullptr, tb_p, RowU32Iter(0u), static_cast<const uint8_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                static_cast<size_t>(probe_rows), nullptr))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        if (need_build_matched &&
+            HipFail(tenzza::runtime::prim::SelectFlagged(
+                nullptr, tb_b, RowU32Iter(0u), static_cast<const uint8_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                static_cast<size_t>(build_rows), nullptr))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        asof_sel_tb = std::max(tb_p, tb_b);
+    }
+    const size_t asof_tb_alloc = AlignUpArena(asof_sel_tb ? asof_sel_tb : kArenaAlign);
+    size_t asof_need = kArenaAlign * 5u + asof_tb_alloc;
+    if ((mat_asof && !AddArenaRegion(asof_need, static_cast<size_t>(n_vb_u64), sizeof(uint64_t))) ||
+        (mat_aeq0 && !AddArenaRegion(asof_need, static_cast<size_t>(n_vb_u64), sizeof(uint64_t))) ||
+        !AddArenaRegion(asof_need, static_cast<size_t>(probe_rows), sizeof(int32_t)) ||
+        (need_probe_compact &&
+         (!AddArenaRegion(asof_need, static_cast<size_t>(probe_rows), 1u) ||
+          !AddArenaRegion(asof_need, static_cast<size_t>(probe_rows), sizeof(uint32_t)))) ||
+        (need_build_matched &&
+         (!AddArenaRegion(asof_need, static_cast<size_t>(build_rows), 1u) ||
+          !AddArenaRegion(asof_need, static_cast<size_t>(build_rows), 1u) ||
+          !AddArenaRegion(asof_need, static_cast<size_t>(build_rows), sizeof(uint32_t)))) ||
+        !AddArenaRegion(asof_need, 2u, sizeof(uint32_t))) {
+        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
+
+    tenzza::runtime::DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(ArenaLaneFor(asof_need), asof_need, device_id);
+    if (!sc || !sc.Ensure(asof_need, kArenaAlign, device_id)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    hipStream_t st = sc.stream();
+    tenzza::runtime::StreamSyncGuard guard(st);
+    if (!fence.Wait(st, device_id)) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    guard.dirty = true;
+
+    ArenaBump ba(sc.d_base(), sc.d_cap());
+    uint64_t *d_sorted_asof = mat_asof ? ba.Alloc<uint64_t>(static_cast<size_t>(n_vb_u64)) : nullptr;
+    uint64_t *d_sorted_aeq0 = mat_aeq0 ? ba.Alloc<uint64_t>(static_cast<size_t>(n_vb_u64)) : nullptr;
+    auto *d_probe_match_b = ba.Alloc<int32_t>(static_cast<size_t>(probe_rows));
+    uint8_t *d_probe_keep = need_probe_compact ? ba.Alloc<uint8_t>(static_cast<size_t>(probe_rows)) : nullptr;
+    uint32_t *d_sel_p = need_probe_compact ? ba.Alloc<uint32_t>(static_cast<size_t>(probe_rows)) : nullptr;
+    uint8_t *d_build_matched = need_build_matched ? ba.Alloc<uint8_t>(static_cast<size_t>(build_rows)) : nullptr;
+    uint8_t *d_unm_flags = need_build_matched ? ba.Alloc<uint8_t>(static_cast<size_t>(build_rows)) : nullptr;
+    uint32_t *d_unm_b = need_build_matched ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
+    auto *d_cnts = ba.Alloc<uint32_t>(2u);
+    void *d_prim_temp = ba.AllocBytes(asof_tb_alloc);
+    if ((mat_asof && !d_sorted_asof) || (mat_aeq0 && !d_sorted_aeq0) || !d_probe_match_b ||
+        (need_probe_compact && (!d_probe_keep || !d_sel_p)) ||
+        (need_build_matched && (!d_build_matched || !d_unm_flags || !d_unm_b)) ||
+        !d_cnts || !d_prim_temp) {
+        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemsetAsync(d_cnts, 0, sizeof(uint32_t) * 2u, st)) ||
+        (need_build_matched &&
+         HipFail(hipMemsetAsync(d_build_matched, 0, static_cast<size_t>(build_rows), st)))) {
+        return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    }
+
+    SortedContigKeysDev akeys{};
+    akeys.range = d_sorted_asof;
+    akeys.equi[0] = d_sorted_aeq0;
+    if (mat_asof || mat_aeq0) {
+        MaterializeSortedAsofKeysKernel<<<GridBlocksFor(n_vb_u64), kBlockThreads, 0, st>>>(
+            d_ak_buf.As<AsofKeysDev>(), d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64),
+            d_sorted_asof, d_sorted_aeq0);
+        if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+    }
+
+    AsofProbeKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+        d_ak_buf.As<AsofKeysDev>(), akeys, d_sbr.As<uint32_t>(), static_cast<uint32_t>(n_vb_u64),
+        probe_rows, plan->join_kind, d_probe_match_b, d_probe_keep, d_build_matched, d_abort_flag);
     if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    wrc = SyncDefaultCooperative();
-    if (wrc != TENZZA_JOIN_OK) return wrc;
 
     result_inout->executed_variant = TENZZA_JOIN_VARIANT_J8_ASOF;
     result_inout->max_chain_len_observed = 0u;
@@ -1877,63 +2182,90 @@ extern "C" int32_t tenzza_join_asof_eval(const TenzzaTableDesc *build_table,
 
     if (is_mark) {
         if (!result_inout->d_mark_values_out) return TENZZA_JOIN_ERR_INVALID_ARG;
-        ScatterAsofMarkKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-            d_probe_match_b.As<int32_t>(), probe_rows, result_inout->d_mark_values_out,
+        ScatterAsofMarkKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+            d_probe_match_b, probe_rows, result_inout->d_mark_values_out,
             result_inout->d_mark_valid_bits_out);
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        wrc = SyncDefaultCooperative();
+        wrc = WaitStreamCooperativeOn(st);
+        guard.dirty = (wrc != TENZZA_JOIN_OK);
         if (wrc != TENZZA_JOIN_OK) return wrc;
         result_inout->out_match_count = probe_rows;
         return TENZZA_JOIN_OK;
     }
 
-    ScopedDevBuf d_sel_p(device_id);
-    uint64_t total_probe_out = probe_rows;
     if (need_probe_compact) {
-        if (!d_sel_p.Alloc(probe_rows * sizeof(uint32_t))) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
-        const int32_t sel_rc = tenzza_prim_select_nonzero(
-            d_probe_keep.As<uint8_t>(), nullptr, probe_rows, d_sel_p.As<uint32_t>(),
-            &total_probe_out, device_id);
-        if (sel_rc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
-        if (sel_rc != TENZZA_PRIM_OK) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        size_t exec_tb = asof_tb_alloc;
+        if (HipFail(tenzza::runtime::prim::SelectFlagged(
+                d_prim_temp, exec_tb, RowU32Iter(0u), d_probe_keep, d_sel_p, d_cnts,
+                static_cast<size_t>(probe_rows), st))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+    }
+    if (need_build_matched) {
+        InvertU8FlagsKernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, st>>>(
+            d_build_matched, build_rows, d_unm_flags);
+        size_t exec_tb = asof_tb_alloc;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tenzza::runtime::prim::SelectFlagged(
+                d_prim_temp, exec_tb, RowU32Iter(0u), d_unm_flags, d_unm_b, d_cnts + 1u,
+                static_cast<size_t>(build_rows), st))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
     }
 
-    ScopedDevBuf d_unm_b(device_id);
+    uint64_t total_probe_out = probe_rows;
     uint64_t total_unm_b = 0ULL;
-    if (need_build_matched) {
-        const int32_t urc = CompactUnmatchedBuildRows(d_build_matched.As<uint8_t>(), build_rows,
-                                                      d_unm_b, total_unm_b, device_id);
-        if (urc != TENZZA_JOIN_OK) return urc;
+    bool stream_synced = false;
+    if (need_probe_compact || need_build_matched) {
+        auto *h_cnts = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipMemcpyAsync(h_cnts, d_cnts, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost, st))) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        wrc = WaitStreamCooperativeOn(st);
+        if (wrc != TENZZA_JOIN_OK) return wrc;
+        stream_synced = true;
+        if (need_probe_compact) total_probe_out = static_cast<uint64_t>(h_cnts[0]);
+        if (need_build_matched) total_unm_b = static_cast<uint64_t>(h_cnts[1]);
     }
 
     const uint64_t total_out = total_probe_out + total_unm_b;
     result_inout->out_match_count = total_out;
-    if (total_out == 0ULL) return TENZZA_JOIN_OK;
-    if (total_out > effective_cap) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
-    if (!result_inout->d_probe_row_ids_out) return TENZZA_JOIN_ERR_INVALID_ARG;
+    if (total_out == 0ULL) {
+        if (stream_synced) guard.dirty = false;
+        return TENZZA_JOIN_OK;
+    }
+    if (total_out > effective_cap) {
+        if (stream_synced) guard.dirty = false;
+        return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+    }
+    if (!result_inout->d_probe_row_ids_out) {
+        if (stream_synced) guard.dirty = false;
+        return TENZZA_JOIN_ERR_INVALID_ARG;
+    }
     if (!is_semi && !is_anti && !result_inout->d_build_row_ids_out) {
+        if (stream_synced) guard.dirty = false;
         return TENZZA_JOIN_ERR_INVALID_ARG;
     }
 
     if (total_probe_out > 0ULL) {
         if (is_left_all) {
-            ScatterAsofLeftAllKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, nullptr>>>(
-                d_probe_match_b.As<int32_t>(), probe_rows, result_inout->d_probe_row_ids_out,
+            ScatterAsofLeftAllKernel<<<GridBlocksFor(probe_rows), kBlockThreads, 0, st>>>(
+                d_probe_match_b, probe_rows, result_inout->d_probe_row_ids_out,
                 result_inout->d_build_row_ids_out);
         } else {
-            ScatterProbeOnlyOrFirstBKernel<<<GridBlocksFor(total_probe_out), kBlockThreads, 0,
-                                             nullptr>>>(
-                d_sel_p.As<uint32_t>(), total_probe_out, 0ULL,
-                is_anti ? nullptr : d_probe_match_b.As<int32_t>(),
+            ScatterProbeOnlyOrFirstBKernel<<<GridBlocksFor(total_probe_out), kBlockThreads, 0, st>>>(
+                d_sel_p, total_probe_out, 0ULL, is_anti ? nullptr : d_probe_match_b,
                 result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out);
         }
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
     if (total_unm_b > 0ULL) {
-        ScatterUnmatchedBuildIdsKernel<<<GridBlocksFor(total_unm_b), kBlockThreads, 0, nullptr>>>(
-            d_unm_b.As<uint32_t>(), total_unm_b, total_probe_out, result_inout->d_probe_row_ids_out,
+        ScatterUnmatchedBuildIdsKernel<<<GridBlocksFor(total_unm_b), kBlockThreads, 0, st>>>(
+            d_unm_b, total_unm_b, total_probe_out, result_inout->d_probe_row_ids_out,
             result_inout->d_build_row_ids_out);
         if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
     }
-    return SyncDefaultCooperative();
+    wrc = WaitStreamCooperativeOn(st);
+    guard.dirty = (wrc != TENZZA_JOIN_OK);
+    return wrc;
 }

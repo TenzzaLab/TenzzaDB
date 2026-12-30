@@ -161,6 +161,69 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
                                   const std::vector<const Expression *> &shared_and, const LateProbePayloadOverride *late_ov,
                                   int rdepth, DeviceTable &out_table);
 
+bool RunSemiBranchBitmaskOnGpu(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &psrc, const DeviceTable &bsrc,
+                               bool flipped, const std::vector<ExecJoinCondSpec> &conds, unique_ptr<Expression> pred,
+                               bool pure_equi, const ColumnBinding &rbind, int rdepth,
+                               std::string &last_join_var, DeviceBuffer &bm_out, bool &has_bm_out, bool &mall_out) {
+    const uint64_t prows = psrc.row_count;
+    ExecNode bn = MakeSynthJoinNode(node, flipped ? JoinType::RIGHT_SEMI : JoinType::SEMI, false);
+    CopyEquiConds(conds, bn.join_conditions); bn.join_predicate = std::move(pred);
+    DeviceTable pw = ShareTable(psrc); const idx_t rci = static_cast<idx_t>(pw.columns.size());
+    pw.columns.push_back(gpu_micro::MakeArangeI32(state, prows)); pw.bindings.push_back(rbind);
+    const bool comp = pw.has_filter_bitmask && (!pure_equi || !CanDirectCoreProbeFilterMask(bn, flipped ? 1u : 0u, state.forced_variant));
+    if (comp) { EnsureCompactedOnGpu(pw, state.device_id); if (!pw.row_count) { has_bm_out = false; return true; } }
+    (flipped ? bn.right_projection_map : bn.left_projection_map).push_back(rci);
+    bn.output_bindings.push_back(rbind); bn.output_types.push_back(LogicalType::INTEGER);
+    JoinExecOptions so; so.rewrite_depth = rdepth + 1;
+    DeviceTable br = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, bsrc, pw, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, pw, bsrc, so);
+    last_join_var = CaptureLastExecutedJoinVariant(state);
+    if (!br.row_count) { has_bm_out = false; return true; }
+    if (!comp && br.has_filter_bitmask) { bm_out = std::move(br.filter_bitmask); has_bm_out = true; return true; }
+    if (!comp && br.row_count == prows) { mall_out = has_bm_out = true; return true; }
+    if (br.has_filter_bitmask) { EnsureCompactedOnGpu(br, state.device_id); if (!br.row_count) { has_bm_out = false; return true; } }
+    EnsureFlatOnGpu(br.columns[0], state.device_id);
+    DeviceColumn ones = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN, br.row_count, state.device_id), db;
+    if (!TryScatterBoolMaskOnGpu(ones, br.columns[0].data.As<uint32_t>(), br.row_count, prows, state.device_id, db)) return false;
+    bm_out = PackBoolColumnToBitmaskOnGpu(db, state.device_id); state.RecordKernelLaunch(1ULL); has_bm_out = true; return true;
+}
+
+bool FinalizeSemiAntiMaskTableOnGpu(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &psrc,
+                                    bool is_semi, bool flipped, const LateProbePayloadOverride *late_ov,
+                                    const std::string &last_join_var, DeviceBuffer &&umask, bool hum, bool mall, DeviceTable &out_table) {
+    const uint64_t prows = psrc.row_count; const auto &pmap = flipped ? node.right_projection_map : node.left_projection_map;
+    const bool hplo = late_ov && (flipped ? (late_ov->orig_rhs && late_ov->d_rhs_orig_ids) : (late_ov->orig_lhs && late_ov->d_lhs_orig_ids));
+    auto finish_all = [&]() -> bool {
+        DeviceTable out; out.row_count = prows; out.device_id = state.device_id; out.bindings = node.output_bindings;
+        if (hplo) AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, (flipped ? *late_ov->d_rhs_orig_ids : *late_ov->d_lhs_orig_ids).As<int32_t>(), prows, false, state.device_id, out);
+        else { AppendProjectedClonedCols(psrc, pmap, state.device_id, out); ShareFilterBitmaskMeta(psrc, out); }
+        RestoreJoinProfileVariantIfPresent(state, last_join_var); out_table = std::move(out); return true;
+    };
+    if (mall) { RestoreJoinProfileVariantIfPresent(state, last_join_var); if (!is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
+    if (!hum) { RestoreJoinProfileVariantIfPresent(state, last_join_var); if (is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
+    DeviceBuffer bmask = is_semi ? std::move(umask) : BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_NOT, umask, nullptr, prows, "JoinAlgebraicRewrite:VALIDITY_NOT");
+    DeviceBuffer fmask = psrc.has_filter_bitmask ? IntersectBitmasksOnGpu(bmask, psrc.filter_bitmask, prows, state.device_id) : std::move(bmask);
+    uint64_t surv = 0ULL;
+    if (!CountBitmaskSetBitsOnGpu(state, fmask, prows, surv)) {
+        DeviceBuffer tmp(prows * sizeof(uint32_t), state.device_id);
+        CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, tmp.As<uint32_t>(), &surv, state.device_id), "JoinAlgebraicRewrite:semi_anti_count");
+        state.RecordKernelLaunch(1ULL);
+    }
+    if (!surv) { RestoreJoinProfileVariantIfPresent(state, last_join_var); out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+    if (hplo) {
+        DeviceBuffer sids(prows * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
+        CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, sids.As<uint32_t>(), &sn, state.device_id), "JoinAlgebraicRewrite:semi_anti_select");
+        state.RecordKernelLaunch(1ULL);
+        DeviceBuffer mp = MapCompactedJoinRowIdsOnGpu(state, flipped ? *late_ov->d_rhs_orig_ids : *late_ov->d_lhs_orig_ids, flipped ? late_ov->rhs_compacted_rows : late_ov->lhs_compacted_rows, sids.As<int32_t>(), sn, false);
+        DeviceTable out; out.row_count = sn; out.device_id = state.device_id; out.bindings = node.output_bindings;
+        AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, mp.As<int32_t>(), sn, false, state.device_id, out);
+        RestoreJoinProfileVariantIfPresent(state, last_join_var); out_table = std::move(out); return true;
+    }
+    DeviceTable out; out.row_count = prows; out.device_id = state.device_id; out.bindings = node.output_bindings;
+    AppendProjectedClonedCols(psrc, pmap, state.device_id, out);
+    if (surv < prows) { out.has_filter_bitmask = out.has_filter_surviving_count = true; out.filter_bitmask = std::move(fmask); out.filter_surviving_count = surv; }
+    RestoreJoinProfileVariantIfPresent(state, last_join_var); out_table = std::move(out); return true;
+}
+
 // Deliverable 1A: Algebraic Extremal / Distinct-2 Rewrite for Residual SEMI/ANTI/MARK Joins
 bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
                                         TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov,
@@ -332,6 +395,66 @@ bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode 
         jc.left = flipped ? std::move(br) : std::move(pc); jc.right = flipped ? std::move(pc) : std::move(br); sn.join_conditions.push_back(std::move(jc));
     }
     const ColumnBinding e0b(sbti, static_cast<idx_t>(nk)), e1b(sbti, static_cast<idx_t>(nk + 1u));
+    // Algebraic <> reduction for SEMI/ANTI: min_v != max_v -> unconditional for non-null probe.v (pure equi),
+    // min_v == max_v -> single probe.v <> min_v (eliminates 2-branch OR VM).
+    if (!is_mark && is_neq && og > 0ULL && (!psrc.has_filter_bitmask || rpe->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF)) {
+        DeviceBuffer dmask = PackBoolColumnToBitmaskOnGpu(gpu_micro::EvalCmpOp(state, rb.columns[nk], rb.columns[nk + 1u], TENZZA_EOP_NOT_EQUAL), state.device_id);
+        state.RecordKernelLaunch(1ULL); uint64_t n_multi = 0ULL;
+        if (CountBitmaskSetBitsOnGpu(state, dmask, og, n_multi)) {
+            const DeviceColumn *pv_col = added_pv ? &ep.columns.back() : nullptr;
+            if (!pv_col && rpe->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const uint64_t pvk = PackBindingKey(rpe->Cast<BoundColumnRefExpression>().binding);
+                for (size_t c = 0u; c < ep.bindings.size() && c < ep.columns.size(); ++c) if (PackBindingKey(ep.bindings[c]) == pvk) { pv_col = &ep.columns[c]; break; }
+            }
+            auto attach_neq = [&](std::vector<ExecJoinCondSpec> &cs, unique_ptr<Expression> &pr, unique_ptr<Expression> pve) {
+                if (vdt == TENZZA_DTYPE_VARCHAR) { ExecJoinCondSpec rc; rc.comparison = ExpressionType::COMPARE_NOTEQUAL; auto br = make_uniq<BoundColumnRefExpression>(vt, e0b); rc.left = flipped ? std::move(br) : std::move(pve); rc.right = flipped ? std::move(pve) : std::move(br); cs.push_back(std::move(rc)); }
+                else pr = make_uniq<BoundComparisonExpression>(ExpressionType::COMPARE_NOTEQUAL, std::move(pve), make_uniq<BoundColumnRefExpression>(vt, e0b));
+            };
+            if (n_multi == 0ULL) {
+                attach_neq(sn.join_conditions, sn.join_predicate, std::move(epv));
+                JoinExecOptions so; so.late_override = late_ov; so.late_mat_opt = lmat_opt; so.rewrite_depth = rdepth + 1;
+                out_table = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, rb, ep, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, ep, rb, so);
+                emit_extremal_trigger(); return true;
+            }
+            if (pv_col != nullptr) {
+                const bool pv_has_nulls = (!pv_col->IsFlat() || pv_col->has_nulls);
+                auto mask_pv_nn = [&](DeviceTable &t) -> bool {
+                    if (!pv_has_nulls) return true;
+                    DeviceBuffer nn = BuildNotNullMaskForColOnGpu(state, *pv_col);
+                    DeviceBuffer fm = t.has_filter_bitmask ? IntersectBitmasksOnGpu(t.filter_bitmask, nn, t.row_count, state.device_id) : std::move(nn);
+                    uint64_t sv = 0ULL;
+                    if (CountBitmaskSetBitsOnGpu(state, fm, t.row_count, sv)) { if (!sv) return false; if (sv < t.row_count) { t.has_filter_bitmask = t.has_filter_surviving_count = true; t.filter_bitmask = std::move(fm); t.filter_surviving_count = sv; } }
+                    else { t.has_filter_bitmask = true; t.filter_bitmask = std::move(fm); }
+                    return true;
+                };
+                if (n_multi == og && (!pv_has_nulls || (jkind == TENZZA_JOIN_SEMI && !hplo))) {
+                    if (!mask_pv_nn(ep)) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); emit_extremal_trigger(); return true; }
+                    JoinExecOptions so; so.late_override = late_ov; so.late_mat_opt = lmat_opt; so.rewrite_depth = rdepth + 1;
+                    out_table = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, rb, ep, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, ep, rb, so);
+                    emit_extremal_trigger(); return true;
+                }
+                if (n_multi == og || vdt == TENZZA_DTYPE_VARCHAR) {
+                    const ColumnBinding rbind(sbti + 2, 0); DeviceTable ep_m = ShareTable(ep); DeviceBuffer umask; bool hum = false, mall = false; std::string lvar;
+                    if (mask_pv_nn(ep_m)) {
+                        DeviceTable rb_m = ShareTable(rb);
+                        if (n_multi < og) { rb_m.has_filter_bitmask = rb_m.has_filter_surviving_count = true; rb_m.filter_bitmask = dmask.Share(); rb_m.filter_surviving_count = n_multi; EnsureCompactedOnGpu(rb_m, state.device_id); }
+                        if (!RunSemiBranchBitmaskOnGpu(state, sn, ep_m, rb_m, flipped, sn.join_conditions, nullptr, true, rbind, rdepth, lvar, umask, hum, mall)) return false;
+                    }
+                    if (n_multi < og && !mall) {
+                        DeviceTable rb_s = ShareTable(rb); rb_s.has_filter_bitmask = rb_s.has_filter_surviving_count = true;
+                        rb_s.filter_bitmask = BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_NOT, dmask, nullptr, og, "JoinAlgebraicRewrite:NEQ_SINGLE_MASK");
+                        rb_s.filter_surviving_count = og - n_multi; EnsureCompactedOnGpu(rb_s, state.device_id);
+                        std::vector<ExecJoinCondSpec> sc; CopyEquiConds(sn.join_conditions, sc); unique_ptr<Expression> sp; attach_neq(sc, sp, std::move(epv));
+                        DeviceBuffer bm2; bool h2 = false;
+                        if (!RunSemiBranchBitmaskOnGpu(state, sn, ep, rb_s, flipped, sc, std::move(sp), false, rbind, rdepth, lvar, bm2, h2, mall)) return false;
+                        if (h2 && !mall) { umask = hum ? BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_OR, umask, &bm2, ep.row_count, "JoinAlgebraicRewrite:VALIDITY_OR") : std::move(bm2); hum = true; }
+                    }
+                    if (FinalizeSemiAntiMaskTableOnGpu(state, sn, psrc, jkind == TENZZA_JOIN_SEMI, flipped, late_ov, lvar, std::move(umask), hum, mall, out_table)) { emit_extremal_trigger(); return true; }
+                    return false;
+                }
+            }
+        }
+    }
     if (vdt == TENZZA_DTYPE_VARCHAR) {
         if (hmn) return false;
         if (is_neq && og > 0ULL) {
@@ -474,68 +597,17 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
     const ColumnBinding rbind(AllocateDisjointTableIndex(lhs, rhs), 0); DeviceBuffer umask; bool hum = false, mall = false;
     std::string last_join_var;
     for (size_t b = 0u; b < branches.size(); ++b) {
-        const auto &bp = branches[b]; ExecNode bn = MakeSynthJoinNode(node, flipped ? JoinType::RIGHT_SEMI : JoinType::SEMI, false);
-        CopyEquiConds(bp.equi_conds, bn.join_conditions); std::vector<unique_ptr<Expression>> pt;
+        const auto &bp = branches[b]; std::vector<unique_ptr<Expression>> pt;
         for (size_t p = 0u; p < bp.extra_preds.size(); ++p) pt.push_back(bp.extra_preds[p]->Copy());
         for (size_t p = 0u; p < shared_and.size(); ++p) pt.push_back(shared_and[p]->Copy());
-        bn.join_predicate = BuildConjunctionFromList(pt);
-        DeviceTable pw = ShareTable(psrc); const idx_t rci = static_cast<idx_t>(pw.columns.size());
-        pw.columns.push_back(gpu_micro::MakeArangeI32(state, prows)); pw.bindings.push_back(rbind);
-        const bool comp = pw.has_filter_bitmask && (!bp.pure_equi || !shared_and.empty() || !CanDirectCoreProbeFilterMask(bn, flipped ? 1u : 0u, state.forced_variant));
-        if (comp) { EnsureCompactedOnGpu(pw, state.device_id); if (!pw.row_count) continue; }
-        (flipped ? bn.right_projection_map : bn.left_projection_map).push_back(rci);
-        bn.output_bindings.push_back(rbind); bn.output_types.push_back(LogicalType::INTEGER);
-        JoinExecOptions so; so.rewrite_depth = rdepth + 1;
-        DeviceTable br = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, bsrc, pw, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, bn, pw, bsrc, so);
-        last_join_var = CaptureLastExecutedJoinVariant(state);
-        if (!br.row_count) continue;
-        DeviceBuffer bm;
-        if (!comp && br.has_filter_bitmask) bm = std::move(br.filter_bitmask);
-        else if (!comp && br.row_count == prows) { mall = true; break; }
-        else {
-            if (br.has_filter_bitmask) { EnsureCompactedOnGpu(br, state.device_id); if (!br.row_count) continue; }
-            EnsureFlatOnGpu(br.columns[0], state.device_id);
-            DeviceColumn ones = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN, br.row_count, state.device_id), db;
-            if (!TryScatterBoolMaskOnGpu(ones, br.columns[0].data.As<uint32_t>(), br.row_count, prows, state.device_id, db)) return false;
-            bm = PackBoolColumnToBitmaskOnGpu(db, state.device_id); state.RecordKernelLaunch(1ULL);
-        }
+        DeviceBuffer bm; bool hbm = false;
+        if (!RunSemiBranchBitmaskOnGpu(state, node, psrc, bsrc, flipped, bp.equi_conds, BuildConjunctionFromList(pt),
+                                       bp.pure_equi && shared_and.empty(), rbind, rdepth, last_join_var, bm, hbm, mall)) return false;
+        if (mall) break;
+        if (!hbm) continue;
         umask = hum ? BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_OR, umask, &bm, prows, "JoinAlgebraicRewrite:VALIDITY_OR") : std::move(bm); hum = true;
     }
-    const auto &pmap = flipped ? node.right_projection_map : node.left_projection_map;
-    const bool hplo = late_ov && (flipped ? (late_ov->orig_rhs && late_ov->d_rhs_orig_ids) : (late_ov->orig_lhs && late_ov->d_lhs_orig_ids));
-    auto finish_all = [&]() -> bool {
-        DeviceTable out; out.row_count = prows; out.device_id = state.device_id; out.bindings = node.output_bindings;
-        if (hplo) AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, (flipped ? *late_ov->d_rhs_orig_ids : *late_ov->d_lhs_orig_ids).As<int32_t>(), prows, false, state.device_id, out);
-        else { AppendProjectedClonedCols(psrc, pmap, state.device_id, out); ShareFilterBitmaskMeta(psrc, out); }
-        RestoreJoinProfileVariantIfPresent(state, last_join_var);
-        out_table = std::move(out); return true;
-    };
-    if (mall) { RestoreJoinProfileVariantIfPresent(state, last_join_var); if (!is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
-    if (!hum) { RestoreJoinProfileVariantIfPresent(state, last_join_var); if (is_semi) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } return finish_all(); }
-    DeviceBuffer bmask = is_semi ? std::move(umask) : BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_NOT, umask, nullptr, prows, "JoinAlgebraicRewrite:VALIDITY_NOT");
-    DeviceBuffer fmask = psrc.has_filter_bitmask ? IntersectBitmasksOnGpu(bmask, psrc.filter_bitmask, prows, state.device_id) : std::move(bmask);
-    uint64_t surv = 0ULL;
-    if (!CountBitmaskSetBitsOnGpu(state, fmask, prows, surv)) {
-        DeviceBuffer tmp(prows * sizeof(uint32_t), state.device_id);
-        CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, tmp.As<uint32_t>(), &surv, state.device_id), "JoinAlgebraicRewrite:semi_anti_count");
-        state.RecordKernelLaunch(1ULL);
-    }
-    if (!surv) { RestoreJoinProfileVariantIfPresent(state, last_join_var); out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
-    if (hplo) {
-        DeviceBuffer sids(prows * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
-        CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, sids.As<uint32_t>(), &sn, state.device_id), "JoinAlgebraicRewrite:semi_anti_select");
-        state.RecordKernelLaunch(1ULL);
-        DeviceBuffer mp = MapCompactedJoinRowIdsOnGpu(state, flipped ? *late_ov->d_rhs_orig_ids : *late_ov->d_lhs_orig_ids, flipped ? late_ov->rhs_compacted_rows : late_ov->lhs_compacted_rows, sids.As<int32_t>(), sn, false);
-        DeviceTable out; out.row_count = sn; out.device_id = state.device_id; out.bindings = node.output_bindings;
-        AppendProjectedGatheredCols(flipped ? *late_ov->orig_rhs : *late_ov->orig_lhs, pmap, mp.As<int32_t>(), sn, false, state.device_id, out);
-        RestoreJoinProfileVariantIfPresent(state, last_join_var);
-        out_table = std::move(out); return true;
-    }
-    DeviceTable out; out.row_count = prows; out.device_id = state.device_id; out.bindings = node.output_bindings;
-    AppendProjectedClonedCols(psrc, pmap, state.device_id, out);
-    if (surv < prows) { out.has_filter_bitmask = out.has_filter_surviving_count = true; out.filter_bitmask = std::move(fmask); out.filter_surviving_count = surv; }
-    RestoreJoinProfileVariantIfPresent(state, last_join_var);
-    out_table = std::move(out); return true;
+    return FinalizeSemiAntiMaskTableOnGpu(state, node, psrc, is_semi, flipped, late_ov, last_join_var, std::move(umask), hum, mall, out_table);
 }
 
 bool ExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
