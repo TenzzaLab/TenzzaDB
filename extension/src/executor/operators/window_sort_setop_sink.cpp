@@ -13,7 +13,7 @@
 #include "executor/composite_keys.hpp"
 #include "executor/dag_cte_cache.hpp"
 #include "executor/dict_propagation.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/operators/agg_sink.hpp"
