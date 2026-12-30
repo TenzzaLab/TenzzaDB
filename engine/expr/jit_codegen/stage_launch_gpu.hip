@@ -485,7 +485,9 @@ bool StageGpuColTable::RegisterResolved(const StageResolvedInput &ri,
     for (std::size_t i = 0u; i < host_inputs.size(); ++i) {
         const auto &ex = host_inputs[i];
         if (ex.col.source_kind == ri.col.source_kind && ex.col.dtype == ri.col.dtype &&
-            ex.col.has_nulls == ri.col.has_nulls && ex.dedup_a == ri.dedup_a &&
+            ex.col.has_nulls == ri.col.has_nulls && ex.col.comp_enc_mask == ri.col.comp_enc_mask &&
+            ex.col.proven_non_null == ri.col.proven_non_null &&
+            ex.col.gather_target_kind == ri.col.gather_target_kind && ex.dedup_a == ri.dedup_a &&
             ex.dedup_b == ri.dedup_b && ex.dedup_c == ri.dedup_c && ex.dedup_d == ri.dedup_d) {
             idx_out = static_cast<uint32_t>(i);
             return true;
@@ -567,18 +569,19 @@ bool StageGpuColTable::ResolveScalarView(const TenzzaColumnView &v, int32_t want
                 const auto &fc = *entry->fixed_comp;
                 const bool want_sgn = tenzza::expr::IsSignedIntDType(static_cast<uint8_t>(want_dtype));
                 const bool is_flt = (want_dtype == TENZZA_DTYPE_F32 || want_dtype == TENZZA_DTYPE_F64);
-                if (is_flt) return false;
                 const bool fc_w_ok =
                     (want_dtype == TENZZA_DTYPE_BOOL)
                         ? (fc.src_width == 1u)
-                        : (fc.src_width > 0u && fc.src_width <= want_w &&
-                           (fc.is_signed == want_sgn ||
-                            (!fc.is_signed && want_sgn && fc.src_width < want_w)));
+                        : (is_flt ? (fc.src_width == want_w)
+                                  : (fc.src_width > 0u && fc.src_width <= want_w &&
+                                     (fc.is_signed == want_sgn ||
+                                      (!fc.is_signed && want_sgn && fc.src_width < want_w))));
                 if (fc.total_rows < row_count || fc.num_segs == 0u || !fc.d_segs ||
                     !fc_w_ok || fc.h_segs.size() != fc.num_segs) {
                     return false;
                 }
                 bool any_seg_null = false;
+                uint8_t enc_mask = 0u;
                 for (uint32_t s = 0u; s < fc.num_segs; ++s) {
                     const auto &hs = fc.h_segs[s];
                     const int32_t enc = hs.encoding;
@@ -587,15 +590,20 @@ bool StageGpuColTable::ResolveScalarView(const TenzzaColumnView &v, int32_t want
                         any_seg_null = true;
                     }
                     if (enc == TENZZA_FIXED_SEG_RLE && !fc.d_rle_prefix) return false;
-                    if (enc != TENZZA_FIXED_SEG_CONST_VAL &&
-                        enc != TENZZA_FIXED_SEG_CONST_ALL_NULL &&
-                        enc != TENZZA_FIXED_SEG_RLE &&
-                        enc != TENZZA_FIXED_SEG_BITPACKING &&
-                        enc != TENZZA_FIXED_SEG_UNCOMPRESSED &&
-                        enc != kFixedSegByteSplit) {
+                    if (enc == TENZZA_FIXED_SEG_CONST_VAL || enc == TENZZA_FIXED_SEG_CONST_ALL_NULL) {
+                        enc_mask |= kStageCompEncConst;
+                    } else if (enc == TENZZA_FIXED_SEG_RLE) {
+                        enc_mask |= kStageCompEncRle;
+                    } else if (enc == TENZZA_FIXED_SEG_BITPACKING) {
+                        enc_mask |= kStageCompEncBp;
+                    } else if (enc == TENZZA_FIXED_SEG_UNCOMPRESSED) {
+                        enc_mask |= kStageCompEncUncomp;
+                    } else if (enc == kFixedSegByteSplit) {
+                        enc_mask |= kStageCompEncByteSplit;
+                    } else {
                         return false;
                     }
-                    if (is_flt && enc == TENZZA_FIXED_SEG_BITPACKING) return false;
+                    if (is_flt && (enc == TENZZA_FIXED_SEG_BITPACKING || enc == kFixedSegByteSplit)) return false;
                     const bool sw_ok =
                         (enc == TENZZA_FIXED_SEG_CONST_ALL_NULL) ||
                         (want_dtype == TENZZA_DTYPE_BOOL
@@ -606,14 +614,16 @@ bool StageGpuColTable::ResolveScalarView(const TenzzaColumnView &v, int32_t want
                                            (hs.is_signed == 0u && want_sgn && hs.src_width < want_w)))));
                     if (!sw_ok) return false;
                 }
+                if (fc.has_delta_for && (enc_mask & kStageCompEncBp) != 0u) enc_mask |= kStageCompEncDeltaFor;
                 ri.col.source_kind = StageSourceKind::FIXED_COMP_REF;
                 ri.col.has_nulls = (fc.has_null || any_seg_null) ? 1u : 0u;
+                ri.col.comp_enc_mask = enc_mask;
                 comp_arg = {fc.d_segs, fc.d_payload, fc.d_valid_bits, fc.d_rle_prefix, fc.num_segs, 0u};
                 ri.dedup_a = reinterpret_cast<uint64_t>(comp_arg.d_segs);
                 ri.dedup_b = reinterpret_cast<uint64_t>(comp_arg.d_payload);
                 ri.dedup_c = reinterpret_cast<uint64_t>(comp_arg.d_valid);
                 ri.dedup_d = static_cast<uint64_t>(comp_arg.num_segs);
-                if (fc.has_minmax) {
+                if (!is_flt && fc.has_minmax) {
                     ri.has_bounds = true; ri.min_val = fc.min_val; ri.max_val = fc.max_val;
                 }
                 pins.push_back(std::move(entry));
@@ -652,6 +662,12 @@ void StageGpuColTable::PopulateKernelColsHost(const StageBuiltPlan &plan,
         out.flat[lid] = flat_args[ridx];
         if (loads[lid].source_kind == StageSourceKind::FIXED_COMP_REF) {
             out.comp.push_back(comp_args[ridx]);
+        }
+    }
+    for (std::size_t lid = 0u; lid < loads.size(); ++lid) {
+        if (loads[lid].source_kind == StageSourceKind::INDEXED_GATHER &&
+            static_cast<StageSourceKind>(loads[lid].gather_target_kind) == StageSourceKind::FIXED_COMP_REF) {
+            out.comp.push_back(comp_args[plan.load_to_resolved_idx[lid]]);
         }
     }
 }

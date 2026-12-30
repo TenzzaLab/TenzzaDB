@@ -292,6 +292,110 @@ __device__ __forceinline__ void packBlockBits256(uint32_t* s_wmask, int pred, Wo
 }
 )rtc";
 
+constexpr char kDevInBitset64[] = R"rtc(
+struct InBitset64 { Word base, mask; bool ok; };
+template<class T> __device__ __forceinline__ InBitset64 buildInBitset(const Word* c, const uint16_t* s, uint32_t n) {
+    T lo = static_cast<T>(c[s[0]]), hi = lo;
+    for (uint32_t i = 1u; i < n; ++i) { const T v = static_cast<T>(c[s[i]]); if (v < lo) lo = v; if (v > hi) hi = v; }
+    const Word wlo = (T(-1) < 0) ? Word(Int(lo)) : Word(lo), whi = (T(-1) < 0) ? Word(Int(hi)) : Word(hi);
+    if (whi - wlo >= 64ULL) return {0ULL, 0ULL, false};
+    Word m = 0ULL;
+    for (uint32_t i = 0u; i < n; ++i) { const T v = static_cast<T>(c[s[i]]); m |= 1ULL << (((T(-1) < 0) ? Word(Int(v)) : Word(v)) - wlo); }
+    return {wlo, m, true};
+}
+__device__ __forceinline__ InBitset64 buildInBitsetS(const Word* c, const uint16_t* s, uint32_t n) { return buildInBitset<Int>(c, s, n); }
+__device__ __forceinline__ InBitset64 buildInBitsetU(const Word* c, const uint16_t* s, uint32_t n) { return buildInBitset<Word>(c, s, n); }
+__device__ __forceinline__ bool evalInBitset64(const InBitset64& bs, Word val, bool sgn) {
+    if (sgn ? (Int(val) < Int(bs.base)) : (val < bs.base)) return false;
+    const Word off = val - bs.base;
+    return (off < 64ULL) && (((bs.mask >> off) & 1ULL) != 0ULL);
+}
+template<class T> __device__ __forceinline__ bool evalInSet64(const InBitset64& bs, T val, const Word* c, const uint16_t* s, uint32_t n) {
+    if (bs.ok) return evalInBitset64(bs, (T(-1) < 0) ? Word(Int(val)) : Word(val), T(-1) < 0);
+    for (uint32_t i = 0u; i < n; ++i) { if (val == static_cast<T>(c[s[i]])) return true; }
+    return false;
+}
+)rtc";
+
+constexpr char kDevFastDiv[] = R"rtc(
+struct FastDivU64 { Word d, m_prime; uint8_t shift, flags; };
+__device__ __forceinline__ Word mulhiU64(Word a, Word b) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __umul64hi(a, b);
+#else
+    return Word((static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b)) >> 64u);
+#endif
+}
+__device__ __forceinline__ FastDivU64 makeFastDivU64(Word d, uint8_t fl = 0u) {
+    if (d == 0ULL) return {0ULL, 0ULL, 0u, uint8_t(fl | 2u)};
+    uint8_t l = 0u; for (Word t = d; t > 1ULL; t >>= 1u) ++l;
+    if ((d & (d - 1ULL)) == 0ULL) return {d, 0ULL, l, uint8_t(fl | 1u)};
+    Word rem = (l == 63u) ? (0ULL - d) : ((1ULL << (l + 1u)) - d), q = 0ULL;
+    #pragma unroll 1
+    for (int i = 0; i < 64; ++i) { const bool hi = (rem >> 63u) != 0ULL; rem <<= 1u; q <<= 1u; if (hi || rem >= d) { rem -= d; q |= 1ULL; } }
+    return {d, q + 1ULL, l, fl};
+}
+template<class T> __device__ __forceinline__ FastDivU64 makeFastDivInt(Word raw) {
+    const T tv = static_cast<T>(raw);
+    if constexpr (T(-1) < 0) { const Int sv = Int(tv); return makeFastDivU64(magnitude(sv), uint8_t((sv < 0 ? 4u : 0u) | (sv == -1LL ? 8u : 0u))); }
+    return makeFastDivU64(Word(tv), 0u);
+}
+__device__ __forceinline__ Word fastDivU64(const FastDivU64& fd, Word n) {
+    if ((fd.flags & 1u) != 0u) return n >> fd.shift;
+    const Word t = mulhiU64(n, fd.m_prime);
+    return (t + ((n - t) >> 1u)) >> fd.shift;
+}
+template<class T, int Op> __device__ __forceinline__ Cell<T> fastDivModInt(T lhs, const FastDivU64& fd) {
+    if ((fd.flags & 2u) != 0u) return missing<T>();
+    if constexpr (T(-1) < 0) {
+        if (lhs == T(lower<T>()) && (fd.flags & 8u) != 0u) return (Op == 28) ? good(T(0)) : missing<T>(true);
+        const Word mn = magnitude(Int(lhs)), mq = fastDivU64(fd, mn);
+        if constexpr (Op == 28) { const Word mr = mn - mq * fd.d; return good((lhs < 0) ? T(Int(0ULL - mr)) : T(mr)); }
+        return good(((lhs < 0) != ((fd.flags & 4u) != 0u)) ? T(Int(0ULL - mq)) : T(mq));
+    } else {
+        const Word mq = fastDivU64(fd, Word(lhs));
+        return (Op == 28) ? good(T(Word(lhs) - mq * fd.d)) : good(T(mq));
+    }
+}
+)rtc";
+
+constexpr char kDevLaneRefill[] = R"rtc(
+struct LaneRefillSmem { uint32_t row_off[512]; uint32_t warp_cnt[8]; uint32_t count; };
+__device__ __forceinline__ void initLaneRefill(LaneRefillSmem& lr) { if (threadIdx.x == 0u) lr.count = 0u; }
+__device__ __forceinline__ uint32_t laneRefillPush(LaneRefillSmem& lr, bool active, uint32_t row_off_val, uint32_t tid) {
+    const uint32_t base = lr.count; uint32_t lane = 0u, wid = 0u, nwarps = 8u, rank = 0u;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const Word m = Word(__ballot(active ? 1 : 0)); lane = tid & 63u; wid = tid >> 6u; nwarps = 4u;
+        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popcll(m));
+        rank = uint32_t(__popcll(lane ? (m & ((1ULL << lane) - 1ULL)) : 0ULL));
+    } else {
+        const uint32_t m = uint32_t(__ballot(active ? 1 : 0)); lane = tid & 31u; wid = tid >> 5u;
+        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m));
+        rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u));
+    }
+#else
+    const uint32_t m = __ballot_sync(~0u, active ? 1 : 0); lane = tid & 31u; wid = tid >> 5u;
+    if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m));
+    rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u));
+#endif
+    __syncthreads();
+    uint32_t woff = 0u, added = 0u;
+    for (uint32_t w = 0u; w < nwarps; ++w) { if (w < wid) woff += lr.warp_cnt[w]; added += lr.warp_cnt[w]; }
+    if (active) lr.row_off[base + woff + rank] = row_off_val;
+    if (tid == 0u) lr.count = base + added;
+    __syncthreads();
+    return base + added;
+}
+__device__ __forceinline__ void laneRefillPop(LaneRefillSmem& lr, uint32_t n_take, uint32_t tid) {
+    const uint32_t rem = (lr.count > n_take) ? (lr.count - n_take) : 0u, v = (tid < rem) ? lr.row_off[n_take + tid] : 0u;
+    __syncthreads();
+    if (tid < rem) lr.row_off[tid] = v;
+    if (tid == 0u) lr.count = rem;
+    __syncthreads();
+}
+)rtc";
+
 constexpr char kDevIntArith[] = R"rtc(
 template<class T, int Op> __device__ __forceinline__ Cell<T> arithmetic(T lhs, T rhs) {
     constexpr Word high = upper<T>();
@@ -569,6 +673,60 @@ template<class Dest> __device__ __forceinline__ Cell<Dest> quantize(Wide val, In
 }
 )rtc";
 
+constexpr char kDevFastDiv128[] = R"rtc(
+struct FastDivU128 { Bits d, m_prime, lhs_lim; uint8_t shift, flags; };
+__device__ __forceinline__ Bits mulhiU128(Bits a, Bits b) {
+    const Word al = Word(a), ah = Word(a >> 64u), bl = Word(b), bh = Word(b >> 64u);
+    const Bits p0 = Bits(al) * Bits(bl), p1 = Bits(al) * Bits(bh), p2 = Bits(ah) * Bits(bl), p3 = Bits(ah) * Bits(bh);
+    const Bits mid = Bits(Word(p0 >> 64u)) + Bits(Word(p1)) + Bits(Word(p2));
+    return p3 + (p1 >> 64u) + (p2 >> 64u) + (mid >> 64u);
+}
+__device__ __noinline__ FastDivU128 makeFastDivU128(Bits d, uint8_t fl, Bits lhs_lim = Bits(0)) {
+    if (d == Bits(0)) return {Bits(0), Bits(0), lhs_lim, 0u, uint8_t(fl | 2u)};
+    uint8_t l = 0u; for (Bits t = d; t > Bits(1); t >>= 1u) ++l;
+    if ((d & (d - Bits(1))) == Bits(0)) return {d, Bits(0), lhs_lim, l, uint8_t(fl | 1u)};
+    Bits rem = (l == 127u) ? (Bits(0) - d) : ((Bits(1) << (l + 1u)) - d), q = 0;
+    #pragma unroll 1
+    for (int i = 0; i < 128; ++i) { const bool hi = (rem >> 127u) != Bits(0); rem <<= 1u; q <<= 1u; if (hi || rem >= d) { rem -= d; q |= Bits(1); } }
+    return {d, q + Bits(1), lhs_lim, l, fl};
+}
+__device__ __forceinline__ FastDivU128 makeFastDivI128(Wide rhs, int shift = 0) {
+    const uint8_t fl = uint8_t((rhs < 0 ? 4u : 0u) | (rhs == Wide(-1) ? 8u : 0u));
+    Bits r = absoluteWide(rhs);
+    if (r == Bits(0)) return {Bits(0), Bits(0), Bits(0), 0u, uint8_t(fl | 2u)};
+    const Bits lim = (shift > 0 && shift <= 38) ? divBits(signBit - 1, factor10(shift)) : Bits(0);
+    if (shift < 0) {
+        if (shift < -38 || r > divBits(signBit - 1, factor10(-shift))) return {r, Bits(0), Bits(0), 0u, uint8_t(fl | 16u)};
+        r *= factor10(-shift);
+    }
+    return makeFastDivU128(r, fl, lim);
+}
+__device__ __forceinline__ Bits fastDivU128(const FastDivU128& fd, Bits n) {
+    if ((fd.flags & 1u) != 0u) return n >> fd.shift;
+    const Bits t = mulhiU128(n, fd.m_prime);
+    return (t + ((n - t) >> 1u)) >> fd.shift;
+}
+__device__ __forceinline__ Cell<Wide> fastInt128DivMod(Wide lhs, const FastDivU128& fd, bool is_mod) {
+    if ((fd.flags & 2u) != 0u) return missing<Wide>();
+    if (lhs == Wide(signBit) && (fd.flags & 8u) != 0u) return is_mod ? good(Wide(0)) : missing<Wide>(true);
+    const Bits l = absoluteWide(lhs), q = fastDivU128(fd, l);
+    if (is_mod) { const Bits rem = l - q * fd.d; return good((lhs < 0) ? Wide(Bits(0) - rem) : Wide(rem)); }
+    return good(((lhs < 0) != ((fd.flags & 4u) != 0u)) ? Wide(Bits(0) - q) : Wide(q));
+}
+template<class Dest> __device__ __forceinline__ Cell<Dest> fastFixedDiv(Wide lhs, const FastDivU128& fd, int width, int shift) {
+    if ((fd.flags & 2u) != 0u) return missing<Dest>();
+    if ((fd.flags & 16u) != 0u) return good(Dest(0));
+    Bits left = absoluteWide(lhs);
+    const bool negative = (lhs < 0) != ((fd.flags & 4u) != 0u);
+    if (shift > 0 && left) { if (shift > 38 || left > fd.lhs_lim) return missing<Dest>(true); left *= factor10(shift); }
+    const Bits q = fastDivU128(fd, left);
+    if (q > signBit - 1 + negative) return missing<Dest>(true);
+    const Bits result = negative ? (Bits(0) - q) : q;
+    if (width && absoluteWide(Wide(result)) >= factor10(width)) return missing<Dest>(true);
+    return narrow<Dest>(Wide(result));
+}
+)rtc";
+
 constexpr char kDevCalendar[] = R"rtc(
 constexpr Int dayUnit = 86400000000LL, timeMax = 9223372036854775807LL, dateMax = 2147483647LL;
 __device__ __forceinline__ Int divideDown(Int v, Int u) { return v / u - (v % u < 0); }
@@ -695,10 +853,10 @@ struct FixedCompSegDesc {
     Word valid_off;
     uint32_t valid_bytes, has_minmax;
 };
-__device__ __forceinline__ uint16_t compU16(const Byte* p) { return uint16_t(p[0]) | uint16_t(uint16_t(p[1]) << 8u); }
-__device__ __forceinline__ uint32_t compU32(const Byte* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u); }
-__device__ __forceinline__ Word compU64(const Byte* p) { return Word(compU32(p)) | (Word(compU32(p + 4u)) << 32u); }
-__device__ __noinline__ Word compReadRaw(const Byte* p, Byte w) { return (w == 1u) ? Word(p[0]) : (w == 2u) ? Word(compU16(p)) : (w == 4u) ? Word(compU32(p)) : compU64(p); }
+__device__ __forceinline__ uint16_t compU16(const Byte* p) { return ((reinterpret_cast<Word>(p) & 1ULL) == 0ULL) ? *reinterpret_cast<const uint16_t*>(p) : uint16_t(p[0] | (uint16_t(p[1]) << 8u)); }
+__device__ __forceinline__ uint32_t compU32(const Byte* p) { return ((reinterpret_cast<Word>(p) & 3ULL) == 0ULL) ? *reinterpret_cast<const uint32_t*>(p) : (uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u)); }
+__device__ __forceinline__ Word compU64(const Byte* p) { return ((reinterpret_cast<Word>(p) & 7ULL) == 0ULL) ? *reinterpret_cast<const Word*>(p) : (Word(compU32(p)) | (Word(compU32(p + 4u)) << 32u)); }
+__device__ __forceinline__ Word compReadRaw(const Byte* p, Byte w) { return (w == 1u) ? Word(p[0]) : (w == 2u) ? Word(compU16(p)) : (w == 4u) ? Word(compU32(p)) : compU64(p); }
 __device__ __forceinline__ Word compExtend(Word raw, Byte w, Byte sgn) {
     if (w == 1u) return sgn ? Word(Int(int8_t(raw))) : (raw & 0xFFULL);
     if (w == 2u) return sgn ? Word(Int(int16_t(raw))) : (raw & 0xFFFFULL);
@@ -741,6 +899,23 @@ __device__ __forceinline__ Word compExtractBp(const Byte* pk, uint32_t gi, uint3
     if (sh + bw > 64u) v |= Word(compU32(sb + (wi + 2u) * 4u)) << (64u - sh);
     return (bw < 64u) ? (v & ((1ULL << bw) - 1ULL)) : v;
 }
+__device__ __forceinline__ Word compExtractBpSmem(const uint32_t* pk, uint32_t sub_off, uint32_t lane, uint32_t bw) {
+    if (bw == 0u) return 0ULL;
+    const uint32_t* sb = pk + sub_off * bw;
+    const uint32_t bp = lane * bw, wi = bp >> 5u, sh = bp & 31u;
+    Word v = Word(sb[wi]) >> sh;
+    if (sh + bw > 32u) v |= Word(sb[wi + 1u]) << (32u - sh);
+    if (sh + bw > 64u) v |= Word(sb[wi + 2u]) << (64u - sh);
+    return (bw < 64u) ? (v & ((1ULL << bw) - 1ULL)) : v;
+}
+)rtc";
+
+constexpr char kDevBlockScanU64[] = R"rtc(
+__device__ __forceinline__ void blockScanU64(Word* s, uint32_t tid) {
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t off = 1u; off < 256u; off <<= 1u) { const Word v = (tid >= off) ? (s[tid] + s[tid - off]) : s[tid]; __syncthreads(); s[tid] = v; __syncthreads(); }
+}
 )rtc";
 
 constexpr char kDevCompByteSplit[] = R"rtc(
@@ -782,37 +957,36 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
     src += kDevCompCore;
     if (cfg.need_null) src += kDevCompValid;
     if (cfg.need_rle) src += kDevCompRle;
-    if (cfg.need_bp) src += kDevCompBp;
+    const bool need_bp_any = cfg.need_bp || (cfg.num_dfor > 0u);
+    if (need_bp_any) src += kDevCompBp;
+    if (cfg.num_dfor > 0u && cfg.smem_comp > 0u) src += kDevBlockScanU64;
     if (cfg.need_byte_split) src += kDevCompByteSplit;
 
     const uint32_t smem_comp = cfg.smem_comp;
-    const uint32_t rle_tile_cap = (cfg.need_rle && smem_comp > 0u) ? 512u : 0u;
+    const uint32_t num_dfor = (smem_comp > 0u) ? (cfg.num_dfor <= 4u ? cfg.num_dfor : 4u) : 0u;
+    const bool has_dfor = (num_dfor > 0u), has_bp_smem = (need_bp_any && smem_comp > 0u);
     const uint32_t rle_smem_slots =
-        (cfg.need_rle && smem_comp > 0u) ? (smem_comp < 3u ? smem_comp : 3u) : 0u;
+        (cfg.need_rle && smem_comp > 0u) ? (smem_comp < (has_dfor ? 2u : 3u) ? smem_comp : (has_dfor ? 2u : 3u)) : 0u;
 
     src += "constexpr uint32_t kNumComp = " + to_string(smem_comp) + "u;\n";
-    if (rle_smem_slots > 0u) {
-        src += "constexpr uint32_t kNumRleSmem = " + to_string(rle_smem_slots) +
-               "u, kRleTileCap = " + to_string(rle_tile_cap) + "u;\n";
-    }
+    if (rle_smem_slots > 0u) src += "constexpr uint32_t kNumRleSmem = " + to_string(rle_smem_slots) + "u, kRleTileCap = " + to_string(has_dfor ? 256u : 512u) + "u;\n";
+    if (has_bp_smem) src += "constexpr uint32_t kBpWordsCap = " + to_string(has_dfor ? 512u : 1024u) + "u;\n";
+    if (has_dfor) src += "constexpr uint32_t kNumDfor = " + to_string(num_dfor) + "u, kDforMask = " + to_string(cfg.dfor_mask) + "u;\n";
     src += "struct CompCache {\n";
     if (smem_comp > 0u) {
-        src += "    FixedCompSegDesc segs[kNumComp];\n"
-               "    Byte uniform[kNumComp];\n"
-               "    Word cached_start, cached_end;\n";
+        src += "    FixedCompSegDesc segs[kNumComp]; Byte uniform[kNumComp]; Word cached_start, cached_end;\n";
         if (cfg.need_rle) {
-            if (rle_smem_slots > 0u) {
-                src += "    Word rle_val[kNumRleSmem][kRleTileCap];\n"
-                       "    Word rle_row0, rle_row1;\n";
-            }
-            src += "    Word rle_single[kNumComp];\n"
-                   "    uint32_t rle_lo[kNumComp], rle_hi[kNumComp], rle_prev_end[kNumComp];\n";
-            if (rle_smem_slots > 0u) {
-                src += "    uint16_t rle_pre[kNumRleSmem][kRleTileCap];\n"
-                       "    Byte rle_slot[kNumComp];\n";
-            }
-            src += "    Byte rle_mode[kNumComp];\n"
-                   "    Word rle_valid_end;\n";
+            if (rle_smem_slots > 0u) src += "    Word rle_val[kNumRleSmem][kRleTileCap], rle_row0, rle_row1;\n    uint16_t rle_pre[kNumRleSmem][kRleTileCap]; Byte rle_slot[kNumComp];\n";
+            src += "    Word rle_single[kNumComp], rle_valid_end; uint32_t rle_lo[kNumComp], rle_hi[kNumComp], rle_prev_end[kNumComp]; Byte rle_mode[kNumComp];\n";
+        }
+        if (has_bp_smem) {
+            src += "    uint32_t bp_words[kBpWordsCap], bp_grp[kNumComp], bp_off[kNumComp];\n"
+                   "    Word bp_frame[kNumComp], bp_param[kNumComp], bp_row0, bp_row1, bp_cache_end;\n"
+                   "    uint16_t bp_word_off[kNumComp]; Byte bp_sub0[kNumComp], bp_bw[kNumComp], bp_mode[kNumComp];\n";
+        }
+        if (has_dfor) {
+            src += "    Word df_vals[kNumDfor][256], df_scan_tmp[256], df_bp_carry[kNumDfor], df_row0;\n"
+                   "    uint32_t df_bp_group[kNumDfor], df_bp_next_gi[kNumDfor]; Byte df_slot[kNumComp];\n";
         }
     } else {
         src += "    uint32_t _empty;\n";
@@ -820,20 +994,19 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
     src += "};\n";
 
     if (smem_comp > 0u) {
-        src += "__device__ __forceinline__ void initCompCache(CompCache& s) {\n"
-               "    const uint32_t tid = threadIdx.x;\n"
-               "    if (tid < kNumComp) {\n"
-               "        s.uniform[tid] = 0u;\n";
+        src += "__device__ __forceinline__ void initCompCache(CompCache& s) {\n    const uint32_t tid = threadIdx.x;\n    if (tid < kNumComp) {\n        s.uniform[tid] = 0u;\n";
         if (cfg.need_rle) {
-            src += "        s.rle_mode[tid] = 0u; s.rle_lo[tid] = 0u; s.rle_hi[tid] = 0u;\n"
-                   "        s.rle_prev_end[tid] = 0u; s.rle_single[tid] = 0ULL;\n";
+            src += "        s.rle_mode[tid] = 0u; s.rle_lo[tid] = 0u; s.rle_hi[tid] = 0u; s.rle_prev_end[tid] = 0u; s.rle_single[tid] = 0ULL;\n";
             if (rle_smem_slots > 0u) src += "        s.rle_slot[tid] = 0xFFu;\n";
         }
-        src += "    }\n    if (tid == 0u) { s.cached_start = 1ULL; s.cached_end = 0ULL;";
-        if (cfg.need_rle) {
-            src += " s.rle_valid_end = 0ULL;";
-            if (rle_smem_slots > 0u) src += " s.rle_row0 = 1ULL; s.rle_row1 = 0ULL;";
-        }
+        if (has_bp_smem) src += "        s.bp_mode[tid] = 0u; s.bp_grp[tid] = 0xFFFFFFFFu; s.bp_off[tid] = 0u; s.bp_word_off[tid] = 0u; s.bp_sub0[tid] = 0u; s.bp_bw[tid] = 0u; s.bp_frame[tid] = 0ULL; s.bp_param[tid] = 0ULL;\n";
+        if (has_dfor) src += "        s.df_slot[tid] = 0xFFu;\n";
+        src += "    }\n";
+        if (has_dfor) src += "    if (tid < kNumDfor) { s.df_bp_carry[tid] = 0ULL; s.df_bp_group[tid] = 0xFFFFFFFFu; s.df_bp_next_gi[tid] = 0u; }\n";
+        src += "    if (tid == 0u) { s.cached_start = 1ULL; s.cached_end = 0ULL;";
+        if (cfg.need_rle) src += (rle_smem_slots > 0u) ? " s.rle_valid_end = 0ULL; s.rle_row0 = 1ULL; s.rle_row1 = 0ULL;" : " s.rle_valid_end = 0ULL;";
+        if (has_bp_smem) src += " s.bp_row0 = 1ULL; s.bp_row1 = 0ULL; s.bp_cache_end = 0ULL;";
+        if (has_dfor) src += " s.df_row0 = 1ULL;";
         src += " }\n}\n";
 
         if (rle_smem_slots > 0u) {
@@ -846,12 +1019,13 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
                    "}\n";
         }
 
-        // Block-uniform SMEM segment + bracketed RLE prefix cache reload.
+        // Block-uniform SMEM segment + RLE + FOR_BP + parallel O(log 256) DELTA_FOR cache reload.
         src += "__device__ __noinline__ Word refreshCompCache(const CompColArg* cols, Word row0, Word row_last, CompCache& s) {\n"
                "    __syncthreads();\n"
                "    const uint32_t tid = threadIdx.x;\n"
                "    const bool seg_hit = (row0 >= s.cached_start && row_last < s.cached_end);\n";
         if (cfg.need_rle) src += "    const bool rle_need = (!seg_hit || row_last >= s.rle_valid_end);\n";
+        if (has_bp_smem) src += "    const bool bp_need = (!seg_hit || row_last >= s.bp_cache_end);\n";
         src += "    if (tid < kNumComp) {\n"
                "        const CompColArg& col = cols[tid];\n"
                "        if (!seg_hit) {\n";
@@ -873,8 +1047,7 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
             if (seg.encoding == 2 && col.d_rle_prefix && seg.entry_count > 0u && row0 >= seg.row_start) {
                 if (!(seg_hit && s.rle_mode[tid] == 1u && row_last < seg.row_start + Word(s.rle_prev_end[tid]))) {
                     const uint32_t nr = seg.entry_count;
-                    const uint32_t lr0 = uint32_t(row0 - seg.row_start);
-                    const uint32_t lr1 = uint32_t(row_last - seg.row_start);
+                    const uint32_t lr0 = uint32_t(row0 - seg.row_start), lr1 = uint32_t(row_last - seg.row_start);
                     const uint32_t* pre = col.d_rle_prefix + seg.rle_prefix_off;
                     uint32_t lo = 0u;
                     const uint32_t prev = seg_hit ? s.rle_hi[tid] : 0u;
@@ -890,9 +1063,7 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
                             while (l < r) { uint32_t m = l + ((r - l) >> 1u); if (pre[m] <= lr0) l = m + 1u; else r = m; }
                             lo = l - 1u;
                         }
-                    } else {
-                        lo = compFindRle(pre, nr, lr0);
-                    }
+                    } else { lo = compFindRle(pre, nr, lr0); }
                     if (lo + 1u >= nr || pre[lo + 1u] > lr1) {
                         const Byte* vals = col.d_payload + seg.payload_off + 8u;
                         s.rle_lo[tid] = lo; s.rle_hi[tid] = lo;
@@ -914,7 +1085,33 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
         }
 )rtc";
         }
-        src += "    }\n    __syncthreads();\n"
+        if (has_bp_smem) {
+            src += "        if (bp_need) {\n            s.bp_mode[tid] = 0u;";
+            if (has_dfor) src += " s.df_slot[tid] = 0xFFu;";
+            src += "\n            if (s.uniform[tid] != 0u && s.segs[tid].encoding == 3) {\n"
+                   "                const FixedCompSegDesc& seg = s.segs[tid];\n"
+                   "                const uint32_t g0 = uint32_t(row0 - seg.row_start) / kBpGroupSize, g1 = uint32_t(row_last - seg.row_start) / kBpGroupSize;\n"
+                   "                if (g0 == g1 && g0 < seg.entry_count) {\n"
+                   "                    const Byte* sb = col.d_payload + seg.payload_off; const uint32_t e0 = compU32(sb + (seg.aux_off - (g0 + 1u) * 4u));\n"
+                   "                    const Byte m0 = Byte(e0 >> 24u), w = seg.src_width, sgn = seg.is_signed; const uint32_t off0 = e0 & 0x00FFFFFFu; const Byte* gp = sb + off0;\n"
+                   "                    if (m0 == 2u) { s.bp_frame[tid] = compExtend(compReadRaw(gp, w), w, sgn); s.bp_grp[tid] = g0; s.bp_mode[tid] = 2u; }\n"
+                   "                    else if (m0 == 3u) { s.bp_frame[tid] = compReadRaw(gp, w); s.bp_param[tid] = compReadRaw(gp + w, w); s.bp_grp[tid] = g0; s.bp_mode[tid] = 3u; }\n"
+                   "                    else if (m0 == 5u) {\n"
+                   "                        const Word f = compReadRaw(gp, w); uint32_t bw = uint32_t(compReadRaw(gp + w, w)); if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u;\n"
+                   "                        s.bp_grp[tid] = g0; if (bw == 0u) { s.bp_frame[tid] = compExtend(f, w, sgn); s.bp_mode[tid] = 2u; }\n"
+                   "                        else { s.bp_frame[tid] = f; s.bp_bw[tid] = Byte(bw); s.bp_off[tid] = off0 + 2u * uint32_t(w); s.bp_mode[tid] = 6u; }\n"
+                   "                    }\n";
+            if (has_dfor) {
+                src += "                    else if (m0 == 4u && ((kDforMask & (1u << tid)) != 0u)) {\n"
+                       "                        uint32_t bw = uint32_t(compReadRaw(gp + w, w)); if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u;\n"
+                       "                        s.bp_frame[tid] = compReadRaw(gp, w); s.bp_param[tid] = compReadRaw(gp + 2u * w, w); s.bp_bw[tid] = Byte(bw); s.bp_grp[tid] = g0; s.bp_off[tid] = off0 + 3u * uint32_t(w); s.bp_mode[tid] = 4u;\n"
+                       "                    }\n";
+            }
+            src += "                }\n            }\n        }\n";
+        }
+        src += "    }\n";
+        if (has_dfor) src += "    if (!seg_hit && tid < kNumDfor) s.df_bp_group[tid] = 0xFFFFFFFFu;\n";
+        src += "    __syncthreads();\n"
                "    Word lo = 0ULL, hi = ~0ULL; bool all_u = true;\n";
         if (cfg.need_rle) src += "    Word rve = ~0ULL;\n";
         src += "    #pragma unroll 1\n    for (uint32_t c = 0u; c < kNumComp; ++c) {\n"
@@ -965,166 +1162,147 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
     }
 )rtc";
         }
-        src += "    __syncthreads();\n"
-               "    Word ve = (new_cend <= row_last) ? 0ULL : new_cend;\n";
+        if (has_bp_smem) {
+            src += "    Word bp_end = bp_need ? ~0ULL : s.bp_cache_end;\n    if (bp_need) {\n        uint32_t bp_used = 0u, bp_loaded_mask = 0u;\n";
+            if (has_dfor) src += "        uint32_t df_used = 0u; const uint32_t tlen = (row_last >= row0) ? uint32_t(row_last - row0 + 1ULL) : 0u;\n";
+            src += "        #pragma unroll 1\n        for (uint32_t c = 0u; c < kNumComp; ++c) {\n"
+                   "            if (s.uniform[c] == 0u || s.segs[c].encoding != 3) continue;\n"
+                   "            const FixedCompSegDesc& seg = s.segs[c]; const Byte bm = s.bp_mode[c];\n"
+                   "            const Word ge0 = seg.row_start + Word(s.bp_grp[c] + 1u) * Word(kBpGroupSize);\n"
+                   "            const Word ge = (ge0 < seg.row_start + Word(seg.row_count)) ? ge0 : (seg.row_start + Word(seg.row_count));\n"
+                   "            if (bm == 2u || bm == 3u) { if (ge < bp_end) bp_end = ge; }\n"
+                   "            else if (bm == 6u) {\n"
+                   "                const uint32_t g0 = s.bp_grp[c], gi0 = uint32_t(row0 - seg.row_start) - g0 * kBpGroupSize, gi1 = uint32_t(row_last - seg.row_start) - g0 * kBpGroupSize;\n"
+                   "                const uint32_t sub0 = gi0 >> 5u, bw = uint32_t(s.bp_bw[c]), nw = ((gi1 >> 5u) - sub0 + 1u) * bw;\n"
+                   "                if (nw <= (kBpWordsCap - bp_used)) {\n"
+                   "                    const Byte* srcp = cols[c].d_payload + seg.payload_off + s.bp_off[c] + Word(sub0) * 4ULL * bw;\n"
+                   "                    const bool al4 = ((reinterpret_cast<Word>(srcp) & 3ULL) == 0ULL);\n"
+                   "                    #pragma unroll 1\n                    for (uint32_t i = tid; i < nw; i += 256u) s.bp_words[bp_used + i] = al4 ? reinterpret_cast<const uint32_t*>(srcp)[i] : compU32(srcp + i * 4u);\n"
+                   "                    if (tid == 0u) { s.bp_word_off[c] = uint16_t(bp_used); s.bp_sub0[c] = Byte(sub0); }\n"
+                   "                    bp_loaded_mask |= (1u << c); bp_used += nw; bp_end = 0ULL;\n"
+                   "                } else if (ge < bp_end) bp_end = ge;\n"
+                   "            }";
+            if (has_dfor) {
+                src += " else if (bm == 4u) {\n                bp_end = 0ULL;\n"
+                       "                if (tlen > 0u && tlen <= 256u && df_used < kNumDfor) {\n"
+                       "                    const uint32_t slot = df_used++, g0 = s.bp_grp[c], df_tag = (c << 24u) | (g0 & 0x00FFFFFFu), gi0 = uint32_t(row0 - seg.row_start) - g0 * kBpGroupSize, gi_end = gi0 + tlen, bw = uint32_t(s.bp_bw[c]);\n"
+                       "                    const Byte* pk = cols[c].d_payload + seg.payload_off + s.bp_off[c]; const Word f = s.bp_frame[c]; const Byte w = seg.src_width, sgn = seg.is_signed;\n"
+                       "                    const bool chit = (seg_hit && s.df_bp_group[slot] == df_tag && s.df_bp_next_gi[slot] == gi0);\n"
+                       "                    Word carry = chit ? s.df_bp_carry[slot] : s.bp_param[c];\n"
+                       "                    #pragma unroll 1\n"
+                       "                    for (uint32_t cur = chit ? gi0 : 0u; cur < gi_end; cur += 256u) {\n"
+                       "                        const uint32_t step = (cur + 256u < gi_end) ? 256u : (gi_end - cur);\n"
+                       "                        s.df_scan_tmp[tid] = (tid < step) ? (f + compExtractBp(pk, cur + tid, bw)) : 0ULL;\n"
+                       "                        blockScanU64(s.df_scan_tmp, tid);\n"
+                       "                        const uint32_t kgi = cur + tid;\n"
+                       "                        if (tid < step && kgi >= gi0 && kgi < gi_end) s.df_vals[slot][kgi - gi0] = compExtend(carry + s.df_scan_tmp[tid], w, sgn);\n"
+                       "                        carry += s.df_scan_tmp[step - 1u]; __syncthreads();\n"
+                       "                    }\n"
+                       "                    if (tid == 0u) { s.df_bp_carry[slot] = carry; s.df_bp_group[slot] = df_tag; s.df_bp_next_gi[slot] = gi_end; s.df_slot[c] = Byte(slot); }\n"
+                       "                }\n            }";
+            }
+            src += " else { bp_end = 0ULL; }\n        }\n        __syncthreads();\n"
+                   "        if (tid < kNumComp && ((bp_loaded_mask & (1u << tid)) != 0u)) s.bp_mode[tid] = 5u;\n"
+                   "        if (tid == 0u) { s.bp_row0 = row0; s.bp_row1 = row_last; s.bp_cache_end = bp_end;";
+            if (has_dfor) src += " s.df_row0 = row0;";
+            src += " }\n    }\n";
+        }
+        src += "    __syncthreads();\n    Word ve = (new_cend <= row_last) ? 0ULL : new_cend;\n";
         if (cfg.need_rle) src += "    if (rve < ve) ve = rve;\n";
-        src += "    return ve;\n}\n";
+        if (has_bp_smem) src += "    if (bp_end < ve) ve = bp_end;\n";
+        if (cfg.emit_const_tile) {
+            src += "    bool all_c = cvalid;\n    #pragma unroll 1\n    for (uint32_t c = 0u; c < kNumComp && all_c; ++c) {\n"
+                   "        const FixedCompSegDesc& sg = s.segs[c];\n"
+                   "        if (sg.valid_kind == 2u) { all_c = false; break; }\n"
+                   "        if (sg.encoding == 0 || sg.encoding == 1) continue;\n";
+            if (cfg.need_rle) src += "        if (sg.encoding == 2 && s.rle_mode[c] == 1u) continue;\n";
+            if (has_bp_smem) src += "        if (sg.encoding == 3 && s.bp_mode[c] == 2u) continue;\n";
+            src += "        all_c = false;\n    }\n    return (ve & 0x7FFFFFFFFFFFFFFFULL) | (all_c ? 0x8000000000000000ULL : 0ULL);\n}\n";
+        } else {
+            src += "    return ve;\n}\n";
+        }
     }
 
-    // L1/global-safe decoder: handles non-uniform segments and excess compressed cols (cidx >= 12).
+    // L1/global-safe decoder: handles non-uniform segments, excess compressed cols (cidx >= 12), and INDEXED_GATHER.
     src += "struct CompLoadRes { Word val; Byte ok; Byte fb; };\n"
            "__device__ __noinline__ CompLoadRes loadCompScalarSlow(const CompColArg* col, uint32_t cidx, Word row, const CompCache* sc) {\n";
-    if (smem_comp > 0u) {
-        src += "    const bool unif = (sc != nullptr && cidx < kNumComp && sc->uniform[cidx] != 0u);\n"
-               "    const FixedCompSegDesc* segp = unif ? &sc->segs[cidx] : nullptr;\n";
-    } else {
-        src += "    (void)cidx; (void)sc; const bool unif = false; const FixedCompSegDesc* segp = nullptr;\n";
-    }
-    src += "    if (!unif) { const auto* segs = reinterpret_cast<const FixedCompSegDesc*>(col->d_segs); segp = &segs[compFindSeg(segs, col->num_segs, row)]; }\n"
+    src += (smem_comp > 0u)
+               ? "    const bool unif = (sc != nullptr && cidx < kNumComp && sc->uniform[cidx] != 0u);\n    const FixedCompSegDesc* segp = unif ? &sc->segs[cidx] : nullptr;\n"
+               : "    (void)cidx; (void)sc; const bool unif = false; const FixedCompSegDesc* segp = nullptr;\n";
+    src += "    if (!unif) {\n        if (!col || col->num_segs == 0u || !col->d_segs) return {0ULL, 0u, 0u};\n"
+           "        const auto* segs = reinterpret_cast<const FixedCompSegDesc*>(col->d_segs); segp = &segs[compFindSeg(segs, col->num_segs, row)];\n    }\n"
            "    const FixedCompSegDesc& seg = *segp;\n"
-           "    const int32_t enc = seg.encoding;\n"
-           "    if (enc == 1 || seg.valid_kind == 1u) return {0ULL, 0u, 0u};\n"
-           "    const uint32_t lr = uint32_t(row - seg.row_start);\n";
+           "    if (row < seg.row_start || row >= seg.row_start + Word(seg.row_count) || seg.encoding == 1 || seg.valid_kind == 1u) return {0ULL, 0u, 0u};\n"
+           "    const int32_t enc = seg.encoding; const uint32_t lr = uint32_t(row - seg.row_start);\n";
     if (cfg.need_null) src += "    if (!compSegValid(seg, col->d_valid, lr)) return {0ULL, 0u, 0u};\n";
     if (cfg.need_const) src += "    if (enc == 0) return {Word(seg.const_val), 1u, 0u};\n";
-    if (cfg.need_uncomp || cfg.need_rle || cfg.need_bp || cfg.need_byte_split) {
-        src += "    const Byte w = seg.src_width, sgn = seg.is_signed;\n"
-               "    Word raw = 0ULL; bool got = false;\n";
-    }
-    if (cfg.need_uncomp) {
-        src += "    if (enc == 4) { raw = compReadRaw(col->d_payload + seg.payload_off + Word(lr) * w, w); got = true; }\n";
-    }
+    if (cfg.need_uncomp || cfg.need_rle || need_bp_any || cfg.need_byte_split) src += "    const Byte w = seg.src_width, sgn = seg.is_signed; Word raw = 0ULL; bool got = false;\n";
+    if (cfg.need_uncomp) src += "    if (enc == 4) { raw = compReadRaw(col->d_payload + seg.payload_off + Word(lr) * w, w); got = true; }\n";
     if (cfg.need_rle) {
         src += "    if (enc == 2) {\n";
         if (smem_comp > 0u) {
-            src += "        const Byte rm = unif ? sc->rle_mode[cidx] : 0u;\n"
-                   "        if (rm == 1u) return {sc->rle_single[cidx], 1u, 0u};\n";
-            if (rle_smem_slots > 0u) {
-                src += "        if (unif && sc->rle_slot[cidx] < kNumRleSmem && row >= sc->rle_row0 && row <= sc->rle_row1)\n"
-                       "            return {compLookupRleSmem(*sc, cidx, sc->rle_slot[cidx], row), 1u, 0u};\n";
-            }
+            src += "        const Byte rm = unif ? sc->rle_mode[cidx] : 0u; if (rm == 1u) return {sc->rle_single[cidx], 1u, 0u};\n";
+            if (rle_smem_slots > 0u) src += "        if (unif && sc->rle_slot[cidx] < kNumRleSmem && row >= sc->rle_row0 && row <= sc->rle_row1) return {compLookupRleSmem(*sc, cidx, sc->rle_slot[cidx], row), 1u, 0u};\n";
         }
-        src += "        const uint32_t* pre = col->d_rle_prefix + seg.rle_prefix_off;\n"
-               "        const Byte* vals = col->d_payload + seg.payload_off + 8u;\n"
-               "        uint32_t rk = 0u;\n";
+        src += "        const uint32_t* pre = col->d_rle_prefix + seg.rle_prefix_off; const Byte* vals = col->d_payload + seg.payload_off + 8u; uint32_t rk = 0u;\n";
         if (smem_comp > 0u) {
             src += "        if (rm == 2u) rk = sc->rle_lo[cidx] + (lr - sc->rle_prev_end[cidx]);\n"
-                   "        else if (rm == 3u) {\n"
-                   "            uint32_t l = sc->rle_lo[cidx] + 1u, r = sc->rle_hi[cidx] + 1u;\n"
-                   "            #pragma unroll 1\n"
-                   "            while (l < r) { uint32_t m = l + ((r - l) >> 1u); if (pre[m] <= lr) l = m + 1u; else r = m; }\n"
-                   "            rk = l - 1u;\n"
-                   "        } else { rk = compFindRle(pre, seg.entry_count, lr); }\n";
-        } else {
-            src += "        rk = compFindRle(pre, seg.entry_count, lr);\n";
-        }
-        src += "        raw = compReadRaw(vals + Word(rk) * w, w); got = true;\n"
-               "    }\n";
+                   "        else if (rm == 3u) {\n            uint32_t l = sc->rle_lo[cidx] + 1u, r = sc->rle_hi[cidx] + 1u;\n            #pragma unroll 1\n"
+                   "            while (l < r) { uint32_t m = l + ((r - l) >> 1u); if (pre[m] <= lr) l = m + 1u; else r = m; } rk = l - 1u;\n        }\n"
+                   "        else rk = compFindRle(pre, seg.entry_count, lr);\n";
+        } else { src += "        rk = compFindRle(pre, seg.entry_count, lr);\n"; }
+        src += "        raw = compReadRaw(vals + Word(rk) * w, w); got = true;\n    }\n";
     }
-    if (cfg.need_bp) {
-        src += R"rtc(
-    if (enc == 3) {
-        const Byte* sb = col->d_payload + seg.payload_off;
-        const uint32_t g = lr / kBpGroupSize, gi = lr - g * kBpGroupSize;
-        const uint32_t e = compU32(sb + (seg.aux_off - (g + 1u) * 4u));
-        const Byte mode = Byte(e >> 24u);
-        const uint32_t off = e & 0x00FFFFFFu;
-        if (mode == 2u || mode == 3u || mode == 5u) {
-            const Byte* gp = sb + off;
-            const Word f = compReadRaw(gp, w);
-            if (mode == 2u) { raw = f; }
-            else {
-                const Word p1 = compReadRaw(gp + w, w);
-                if (mode == 3u) raw = p1 * Word(gi) + f;
-                else {
-                    uint32_t bw = uint32_t(p1);
-                    if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u;
-                    raw = compExtractBp(gp + 2u * w, gi, bw) + f;
-                }
-            }
-            got = true;
-        }
-)rtc";
-        if (cfg.need_dfor_slow) {
-            src += R"rtc(
-        else if (mode == 4u) {
-            const Byte* gp = sb + off;
-            const Word f = compReadRaw(gp, w), d = compReadRaw(gp + 2u * w, w);
-            uint32_t bw = uint32_t(compReadRaw(gp + w, w));
-            if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u;
-            const Byte* pk = gp + 3u * w;
-            Word acc = d;
-            #pragma unroll 1
-            for (uint32_t k = 0u; k <= gi; ++k) acc += f + compExtractBp(pk, k, bw);
-            raw = acc; got = true;
-        }
-)rtc";
+    if (need_bp_any) {
+        src += "    if (enc == 3) {\n";
+        if (has_dfor) src += "        if (unif && sc->df_slot[cidx] < kNumDfor && row >= sc->df_row0 && (row - sc->df_row0) < 256ULL) return {sc->df_vals[sc->df_slot[cidx]][uint32_t(row - sc->df_row0)], 1u, 0u};\n";
+        src += "        const Byte* sb = col->d_payload + seg.payload_off; const uint32_t g = lr / kBpGroupSize, gi = lr - g * kBpGroupSize;\n"
+               "        const uint32_t e = compU32(sb + (seg.aux_off - (g + 1u) * 4u)); const Byte mode = Byte(e >> 24u); const Byte* gp = sb + (e & 0x00FFFFFFu);\n"
+               "        if (mode == 2u || mode == 3u || mode == 5u) {\n"
+               "            const Word f = compReadRaw(gp, w); if (mode == 2u) raw = f;\n"
+               "            else { const Word p1 = compReadRaw(gp + w, w); if (mode == 3u) raw = p1 * Word(gi) + f; else { uint32_t bw = uint32_t(p1); if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u; raw = compExtractBp(gp + 2u * w, gi, bw) + f; } }\n"
+               "            got = true;\n        }\n";
+        if (cfg.need_dfor_slow || has_dfor) {
+            src += "        else if (mode == 4u) {\n            const Word f = compReadRaw(gp, w); Word acc = compReadRaw(gp + 2u * w, w); uint32_t bw = uint32_t(compReadRaw(gp + w, w)); if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u;\n"
+                   "            #pragma unroll 1\n            for (uint32_t k = 0u; k <= gi; ++k) acc += f + compExtractBp(gp + 3u * w, k, bw);\n            raw = acc; got = true;\n        }\n";
         }
         src += "    }\n";
     }
-    if (cfg.need_byte_split) {
-        src += "    if (enc == 5) {\n"
-               "        bool bs_ok = false;\n"
-               "        const Word bs_val = compDecodeByteSplit(col->d_payload + seg.payload_off, lr, w, sgn, bs_ok);\n"
-               "        if (bs_ok) return {bs_val, 1u, 0u};\n"
-               "    }\n";
-    }
-    if (cfg.need_uncomp || cfg.need_rle || cfg.need_bp) {
-        src += "    if (got) return {compExtend(raw, w, sgn), 1u, 0u};\n";
-    }
+    if (cfg.need_byte_split) src += "    if (enc == 5) { bool bs_ok = false; const Word bs_val = compDecodeByteSplit(col->d_payload + seg.payload_off, lr, w, sgn, bs_ok); if (bs_ok) return {bs_val, 1u, 0u}; }\n";
+    if (cfg.need_uncomp || cfg.need_rle || need_bp_any) src += "    if (got) return {compExtend(raw, w, sgn), 1u, 0u};\n";
     src += "    return {0ULL, 0u, 1u};\n}\n";
 
     if (smem_comp > 0u) {
         src += "__device__ __forceinline__ CompLoadRes loadCompScalar(const CompColArg& col, uint32_t cidx, Word row, const CompCache& sc) {\n"
-               "    if (sc.uniform[cidx] != 0u) {\n"
-               "        const FixedCompSegDesc& seg = sc.segs[cidx];\n"
-               "        const int32_t enc = seg.encoding;\n"
+               "    if (sc.uniform[cidx] != 0u) {\n        const FixedCompSegDesc& seg = sc.segs[cidx]; const int32_t enc = seg.encoding;\n"
                "        if (enc == 1 || seg.valid_kind == 1u) return {0ULL, 0u, 0u};\n";
-        if (cfg.need_null || cfg.need_uncomp || cfg.need_bp || cfg.need_byte_split) {
-            src += "        const uint32_t lr = uint32_t(row - seg.row_start);\n";
-        }
+        if (cfg.need_null || cfg.need_uncomp || has_bp_smem || cfg.need_byte_split) src += "        const uint32_t lr = uint32_t(row - seg.row_start);\n";
         if (cfg.need_null) src += "        if (!compSegValid(seg, col.d_valid, lr)) return {0ULL, 0u, 0u};\n";
         if (cfg.need_const) src += "        if (enc == 0) return {Word(seg.const_val), 1u, 0u};\n";
-        if (cfg.need_uncomp) {
-            src += "        if (enc == 4) { const Byte w = seg.src_width; return {compExtend(compReadRaw(col.d_payload + seg.payload_off + Word(lr) * w, w), w, seg.is_signed), 1u, 0u}; }\n";
-        }
+        if (cfg.need_uncomp) src += "        if (enc == 4) { const Byte w = seg.src_width; return {compExtend(compReadRaw(col.d_payload + seg.payload_off + Word(lr) * w, w), w, seg.is_signed), 1u, 0u}; }\n";
         if (cfg.need_rle) {
-            src += "        if (enc == 2) {\n"
-                   "            if (sc.rle_mode[cidx] == 1u) return {sc.rle_single[cidx], 1u, 0u};\n";
-            if (rle_smem_slots > 0u) {
-                src += "            const Byte rsl = sc.rle_slot[cidx];\n"
-                       "            if (rsl < kNumRleSmem && row >= sc.rle_row0 && row <= sc.rle_row1)\n"
-                       "                return {compLookupRleSmem(sc, cidx, rsl, row), 1u, 0u};\n";
-            }
+            src += "        if (enc == 2) {\n            if (sc.rle_mode[cidx] == 1u) return {sc.rle_single[cidx], 1u, 0u};\n";
+            if (rle_smem_slots > 0u) src += "            const Byte rsl = sc.rle_slot[cidx]; if (rsl < kNumRleSmem && row >= sc.rle_row0 && row <= sc.rle_row1) return {compLookupRleSmem(sc, cidx, rsl, row), 1u, 0u};\n";
             src += "        }\n";
         }
-        if (cfg.need_bp) {
-            // Fast inline FOR_BP & CONSTANT_DELTA decode directly from cached segment.
-            src += "        if (enc == 3) {\n"
-                   "            const Byte* sb = col.d_payload + seg.payload_off;\n"
-                   "            const uint32_t g = lr / kBpGroupSize, gi = lr - g * kBpGroupSize;\n"
-                   "            const uint32_t e = compU32(sb + (seg.aux_off - (g + 1u) * 4u));\n"
-                   "            const Byte mode = Byte(e >> 24u);\n"
-                   "            const uint32_t off = e & 0x00FFFFFFu;\n"
-                   "            const Byte w = seg.src_width, sgn = seg.is_signed;\n"
-                   "            if (mode == 5u) {\n"
-                   "                const Byte* gp = sb + off;\n"
-                   "                const Word f = compReadRaw(gp, w);\n"
-                   "                uint32_t bw = uint32_t(compReadRaw(gp + w, w));\n"
-                   "                if (bw > uint32_t(w) * 8u) bw = uint32_t(w) * 8u;\n"
-                   "                return {compExtend(compExtractBp(gp + 2u * w, gi, bw) + f, w, sgn), 1u, 0u};\n"
-                   "            }\n"
-                   "            if (mode == 2u) { return {compExtend(compReadRaw(sb + off, w), w, sgn), 1u, 0u}; }\n"
-                   "            if (mode == 3u) { const Byte* gp = sb + off; return {compExtend(compReadRaw(gp + w, w) * Word(gi) + compReadRaw(gp, w), w, sgn), 1u, 0u}; }\n"
+        if (has_bp_smem) {
+            src += "        if (enc == 3) {\n";
+            if (has_dfor) src += "            const Byte dfs = sc.df_slot[cidx]; if (dfs < kNumDfor && row >= sc.df_row0 && (row - sc.df_row0) < 256ULL) return {sc.df_vals[dfs][uint32_t(row - sc.df_row0)], 1u, 0u};\n";
+            src += "            const Byte bm = sc.bp_mode[cidx];\n"
+                   "            if (bm == 5u && row >= sc.bp_row0 && row <= sc.bp_row1) { const uint32_t gi = lr - sc.bp_grp[cidx] * kBpGroupSize; return {compExtend(compExtractBpSmem(sc.bp_words + sc.bp_word_off[cidx], (gi >> 5u) - uint32_t(sc.bp_sub0[cidx]), gi & 31u, sc.bp_bw[cidx]) + sc.bp_frame[cidx], seg.src_width, seg.is_signed), 1u, 0u}; }\n"
+                   "            if (bm == 2u) return {sc.bp_frame[cidx], 1u, 0u};\n"
+                   "            if (bm == 3u) return {compExtend(sc.bp_param[cidx] * Word(lr - sc.bp_grp[cidx] * kBpGroupSize) + sc.bp_frame[cidx], seg.src_width, seg.is_signed), 1u, 0u};\n"
+                   "            if (bm == 6u) return {compExtend(compExtractBp(col.d_payload + seg.payload_off + sc.bp_off[cidx], lr - sc.bp_grp[cidx] * kBpGroupSize, sc.bp_bw[cidx]) + sc.bp_frame[cidx], seg.src_width, seg.is_signed), 1u, 0u};\n"
                    "        }\n";
         }
-        src += "    }\n"
-               "    return loadCompScalarSlow(&col, cidx, row, &sc);\n}\n";
+        src += "    }\n    return loadCompScalarSlow(&col, cidx, row, &sc);\n}\n";
     }
 }
 
 StagePreludeFlags ResolveTransitiveFlags(const StagePreludeFlags &in) {
     StagePreludeFlags f = in;
+    if (f.fast_div128) { f.decimal = true; }
+    if (f.fast_div) { f.limits = true; f.magnitude = true; f.cell = true; }
     if (f.decimal) { f.wide = true; f.limits = true; f.cell = true; }
     if (f.logical_casts) { f.casts = true; f.limits = true; f.magnitude = true; f.power10 = true; f.float_bits = true; f.cell = true; }
     if (f.casts) { f.limits = true; f.cell = true; }
@@ -1368,11 +1546,15 @@ void CudaHipDialect::EmitPrelude(const StagePreludeFlags &raw_flags, std::string
     if (f.atomic_i192) out += kDevAtomicI192;
     if (f.block_chunk) out += kDevBlockChunk;
     if (f.pack_bits_256) out += kDevPackBits256;
+    if (f.in_bitset) out += kDevInBitset64;
+    if (f.fast_div) out += kDevFastDiv;
+    if (f.lane_refill) out += kDevLaneRefill;
     if (f.int_arith) out += kDevIntArith;
     if (f.casts) out += kDevCasts;
     if (f.logical_casts) out += kDevLogicalCasts;
     if (f.rounding) out += kDevRounding;
     if (f.decimal) out += kDevDecimal;
+    if (f.fast_div128) out += kDevFastDiv128;
     if (f.calendar) out += kDevCalendar;
     if (f.comp_cache) EmitCompCacheSupport(out, f.comp_cfg);
 }

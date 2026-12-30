@@ -16,13 +16,7 @@ using std::string;
 using std::to_string;
 
 uint32_t EstimateCompCacheSmemBytes(const StageCompEmitConfig &cfg) noexcept {
-    if (cfg.smem_comp == 0u) return 0u;
-    uint32_t bytes = cfg.smem_comp * 96u + 32u;
-    if (cfg.need_rle) {
-        const uint32_t slots = (cfg.smem_comp < 3u) ? cfg.smem_comp : 3u;
-        bytes += slots * 512u * 10u + cfg.smem_comp * 24u + 32u;
-    }
-    return bytes;
+    return EstimateStageCompCacheSmemBytes(cfg);
 }
 
 uint32_t ComputeMinBlocks(const StageIR &ir, uint32_t num_comp) noexcept {
@@ -240,21 +234,30 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
         }
     }
     for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
-        const string rname = "r" + to_string(sink.project_regs[p]);
-        sec.row_body += "            if (" + rname + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+        const uint8_t pr = sink.project_regs[p];
+        const string rname = "r" + to_string(pr);
+        if (ctx.reg_can_fail[pr]) {
+            sec.row_body += "            if (" + rname + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+        }
     }
     for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
         const string ps = to_string(p);
-        const string rname = "r" + to_string(sink.project_regs[p]);
+        const uint8_t pr = sink.project_regs[p];
+        const string rname = "r" + to_string(pr);
         const int32_t pdt = sink.project_dtypes[p];
-        const string zero_v = (pdt == TENZZA_DTYPE_I128)
-                                  ? "Wide(0)"
-                                  : ("static_cast<" + dialect_.ScalarTypeName(pdt) + ">(0)");
-        EmitTypedValueStore(dialect_, pdt, ps, "r",
-                            "(" + rname + ".valid ? " + rname + ".value : " + zero_v + ")",
-                            "            ", sec.row_body);
-        sec.row_body += "            out" + ps + "_valid = " + rname + ".valid ? 1 : 0;\n";
-        sec.row_body += "            if (!" + rname + ".valid) local_any_null = true;\n";
+        if (ctx.reg_non_null[pr]) {
+            EmitTypedValueStore(dialect_, pdt, ps, "r", rname + ".value", "            ", sec.row_body);
+            sec.row_body += "            out" + ps + "_valid = 1;\n";
+        } else {
+            const string zero_v = (pdt == TENZZA_DTYPE_I128)
+                                      ? "Wide(0)"
+                                      : ("static_cast<" + dialect_.ScalarTypeName(pdt) + ">(0)");
+            EmitTypedValueStore(dialect_, pdt, ps, "r",
+                                "(" + rname + ".valid ? " + rname + ".value : " + zero_v + ")",
+                                "            ", sec.row_body);
+            sec.row_body += "            out" + ps + "_valid = " + rname + ".valid ? 1 : 0;\n";
+            sec.row_body += "            if (!" + rname + ".valid) local_any_null = true;\n";
+        }
     }
     if (dual_sum) {
         const string r0 = "r" + to_string(sink.project_regs[0]);
@@ -352,8 +355,15 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     if (ir.has_input_filter_bitmask != 0u) ctx.flags.bit_valid = true;
 
     const bool has_comp_smem = ctx.use_comp_cache;
-    constexpr uint32_t kSubTiles = 4u;
-    constexpr uint64_t kTileRows = 1024ULL;
+    const bool use_1024 = (ctx.flags.comp_cfg.num_dfor == 0u);
+    const uint32_t kSubTiles = use_1024 ? 4u : 1u;
+    const uint64_t kTileRows = use_1024 ? 1024ULL : 256ULL;
+    bool can_const_tile = has_comp_smem && (ctx.num_comp_cols == ctx.smem_comp_cols) &&
+                          (ir.num_string_preds == 0u) && !ir.col_loads.entries.empty();
+    for (const auto &e : ir.col_loads.entries) {
+        if (e.source_kind != StageSourceKind::FIXED_COMP_REF) { can_const_tile = false; break; }
+    }
+    if (can_const_tile) ctx.flags.comp_cfg.emit_const_tile = true;
 
     uint32_t smem_bytes = 0u;
     string in_decls, in_setup, in_reg_loads;
@@ -389,9 +399,12 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     sec.block_setup += "    Word local_pop = 0ULL;\n";
     sec.block_setup += "    Word row_begin = 0ULL, row_end = 0ULL;\n";
     sec.block_setup += "    computeBlockChunk(num_rows, " + to_string(kTileRows) + "ULL, row_begin, row_end);\n";
-    if (has_comp_smem) sec.block_setup += "    Word cached_fast_end = 0ULL;\n";
+    if (has_comp_smem) {
+        sec.block_setup += "    Word cached_fast_end = 0ULL;\n";
+        if (can_const_tile) sec.block_setup += "    bool cached_all_const = false;\n";
+    }
 
-    // Block-uniform 1024-row tile setup
+    // Block-uniform tile setup (1024-row when num_dfor == 0, 256-row when num_dfor > 0)
     sec.tile_setup += "        if ((tile_iter & 15u) == 0u) {\n";
     sec.tile_setup += "            " + dialect_.BlockBarrier() + "\n";
     sec.tile_setup += "            if (tid == 0u) {\n";
@@ -408,12 +421,31 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
         sec.tile_setup += "        {\n";
         sec.tile_setup += "            Word any_b = 0ULL;\n";
         sec.tile_setup += "            #pragma unroll 1\n";
-        sec.tile_setup += "            for (Word w = w0; w < we; ++w) any_b |= d_in_filter[w];\n";
+        sec.tile_setup += "            for (Word w = w0; w < we; ++w) {\n";
+        sec.tile_setup += "                const Word rem = block_end - (w << 6u);\n";
+        sec.tile_setup += "                const Word tm = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);\n";
+        sec.tile_setup += "                any_b |= (d_in_filter[w] & tm);\n";
+        sec.tile_setup += "            }\n";
         sec.tile_setup += "            if (any_b == 0ULL) { if (tid < uint32_t(we - w0)) d_dst_bits[w0 + tid] = 0ULL; continue; }\n";
         sec.tile_setup += "        }\n";
     }
     if (has_comp_smem) {
-        sec.tile_setup += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
+        if (can_const_tile) {
+            sec.tile_setup += "        if (block_end > cached_fast_end) { const Word _cr = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp); cached_all_const = ((_cr & 0x8000000000000000ULL) != 0ULL); cached_fast_end = _cr & 0x7FFFFFFFFFFFFFFFULL; }\n";
+            BrickEmitContext cctx(ir, dialect_);
+            cctx.flags = ctx.flags; cctx.use_comp_cache = ctx.use_comp_cache; cctx.smem_comp_cols = ctx.smem_comp_cols;
+            cctx.in_list_bitset_ready = ctx.in_list_bitset_ready; cctx.ssa_bitset_hoisted = ctx.ssa_bitset_hoisted; cctx.const_div_hoisted = ctx.const_div_hoisted;
+            cctx.force_const_tile = true; cctx.in_row_do_loop = true; cctx.row_var = "block_row";
+            string cbody;
+            if (ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ir) && !FilterBrick::EmitSipBloom(cctx, "active", "                ", cbody)) { error_out = cctx.error; return false; }
+            for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) if (!FilterBrick::EmitFilterClause(cctx, fi, "active", "                ", cbody)) { error_out = cctx.error; return false; }
+            sec.tile_setup += "        if (cached_all_const && !local_aborted) {\n            bool active = true;\n            do {\n" + cbody + "            } while (false);\n"
+                              "            if (tid < uint32_t(we - w0)) {\n                const Word wi = w0 + tid, rem = block_end - (wi << 6u), tm = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);\n"
+                              "                const Word mw = " + string(ir.has_input_filter_bitmask != 0u ? "active ? (d_in_filter[wi] & tm) : 0ULL" : "active ? tm : 0ULL") + ";\n"
+                              "                d_dst_bits[wi] = mw; if (mw != 0ULL) local_pop += Word(__popcll(mw));\n            }\n            continue;\n        }\n";
+        } else {
+            sec.tile_setup += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
+        }
     }
 
     // 4 x 256-row sub-tiles with zero inner barriers and portable wave32/wave64 ballot packing

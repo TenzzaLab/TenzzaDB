@@ -36,6 +36,24 @@ struct KernelSections {
     }
 };
 
+struct StageSsaBitsetPlan {
+    uint8_t lhs_reg = kStageNoReg;
+    int32_t lhs_dtype = -1;
+    bool negated = false;
+    bool has_null = false;
+    std::vector<uint16_t> const_slots;
+};
+
+struct StageConstDivPlan {
+    bool is_128 = false;
+    uint16_t const_slot = kStageNoSlot;
+    int32_t rhs_dtype = -1;
+    int shift = 0;
+};
+
+// Shared estimate of CompCache SMEM footprint (0 B phantom RLE when !need_rle).
+uint32_t EstimateStageCompCacheSmemBytes(const StageCompEmitConfig &cfg) noexcept;
+
 // Shared emission context tracking deduplicated column loads, emitted SSA registers,
 // dialect flags, and structured kernel sections.
 struct BrickEmitContext {
@@ -45,13 +63,23 @@ struct BrickEmitContext {
     std::vector<bool> reg_emitted;
     std::vector<int32_t> reg_dtype;
     std::vector<int32_t> reg_def_pc;
+    std::vector<bool> reg_non_null;
+    std::vector<bool> reg_explicit_non_null;
+    std::vector<bool> reg_can_fail;
     std::vector<uint16_t> comp_slots;
     std::vector<bool> in_list_bitset_ready;
+    std::vector<int32_t> ssa_bitset_idx;
+    std::vector<StageSsaBitsetPlan> ssa_bitsets;
+    std::vector<bool> ssa_bitset_hoisted;
+    std::vector<int32_t> const_div_idx;
+    std::vector<StageConstDivPlan> const_divs;
+    std::vector<bool> const_div_hoisted;
     uint32_t num_comp_cols = 0u;
     uint32_t smem_comp_cols = 0u;
     uint32_t block_threads = 256u;
     bool use_comp_cache = false;
     bool in_row_do_loop = false;
+    bool force_const_tile = false;
     KernelSections sections;
     StagePreludeFlags &flags;
     std::string entry_name;
@@ -95,6 +123,22 @@ public:
                                  const std::string &active_var,
                                  const std::string &indent,
                                  std::string &out);
+
+    // Reusable wave32/wave64-portable SMEM active-lane refill helpers (LaneRefillSmem).
+    static bool ShouldUseLaneRefill(const StageIR &ir) noexcept;
+    static void EmitLaneRefillDecl(BrickEmitContext &ctx,
+                                   std::string &decls_out,
+                                   uint32_t *smem_bytes_out = nullptr);
+    static void EmitLaneRefillPush(BrickEmitContext &ctx,
+                                   const std::string &active_var,
+                                   const std::string &row_off_expr,
+                                   const std::string &count_var,
+                                   const std::string &indent,
+                                   std::string &out);
+    static void EmitLaneRefillPop(BrickEmitContext &ctx,
+                                  const std::string &take_expr,
+                                  const std::string &indent,
+                                  std::string &out);
 };
 
 // Emits SSA StageExprInstr nodes lazily, strictly honoring exact result_dtype bit widths.

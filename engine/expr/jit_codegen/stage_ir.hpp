@@ -28,6 +28,15 @@ inline constexpr uint8_t kStageInstrFlagChecked = 0x02u;
 inline constexpr uint8_t kStageInstrFlagUtf8 = 0x04u;
 inline constexpr uint8_t kStageInstrFlagLogicalCast = 0x08u;
 
+// Bitmask of active encodings for FIXED_COMP_REF columns (0 = unknown/all).
+inline constexpr uint8_t kStageCompEncConst     = 0x01u;
+inline constexpr uint8_t kStageCompEncRle       = 0x02u;
+inline constexpr uint8_t kStageCompEncBp        = 0x04u;
+inline constexpr uint8_t kStageCompEncUncomp    = 0x08u;
+inline constexpr uint8_t kStageCompEncByteSplit = 0x10u;
+inline constexpr uint8_t kStageCompEncDeltaFor  = 0x20u;
+inline constexpr uint8_t kStageCompEncAll       = 0x3Fu;
+
 inline constexpr uint32_t kStageTargetCapNone = 0u;
 inline constexpr uint32_t kStageTargetCapWarp64 = (1u << 0);
 inline constexpr uint32_t kStageTargetCapInt128Native = (1u << 1);
@@ -102,7 +111,9 @@ struct StageColumnInput {
     uint16_t orig_col_idx = 0u;
     uint16_t canonical_slot = 0u;
     uint8_t index_reg = kStageNoReg; // for INDEXED_GATHER: SSA register holding build_rid
-    uint8_t _pad = 0u;
+    uint8_t comp_enc_mask = 0u;      // FIXED_COMP_REF active encoding mask (0 = unknown/all)
+    uint8_t proven_non_null = 0u;    // 1 = statically proven non-null (elides runtime .valid branches)
+    uint8_t gather_target_kind = 0u; // For INDEXED_GATHER: StageSourceKind of target table col
 
     bool operator==(const StageColumnInput &) const = default;
 };
@@ -115,7 +126,9 @@ struct StageColLoadEntry {
     uint8_t has_nulls = 0u;
     uint8_t source_table_id = 0u;
     uint8_t index_reg = kStageNoReg;
-    uint8_t _pad = 0u;
+    uint8_t comp_enc_mask = 0u;
+    uint8_t proven_non_null = 0u;
+    uint8_t gather_target_kind = 0u;
 
     bool operator==(const StageColLoadEntry &) const = default;
 };
@@ -345,6 +358,9 @@ bool CanUseInListBitset(int32_t dtype, const std::vector<uint64_t> &values) noex
 
 // Fail-closed validation of complexity budgets, SSA def-use ordering, probes, filters, and sinks.
 bool ValidateStageIR(const StageIR &ir, std::string &error_out);
+
+// Computes the canonical 128-bit FNV-1a StageSignature of an already-canonical StageIR.
+StageSignature ComputeStageIRSignature(const StageIR &canonical_ir) noexcept;
 
 // Deduplicates ColLoadTable, extracts scalar & IN-list literals into bindings_out,
 // canonicalizes SSA registers & narrow-int compute width, preserves may_throw filter barriers,

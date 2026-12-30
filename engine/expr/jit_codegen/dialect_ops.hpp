@@ -62,6 +62,10 @@ struct StagePreludeFlags {
     bool atomic_i192 = false;        // 192-bit checked SUM accumulator atomic
     bool block_chunk = false;        // Tile-aligned contiguous per-block row partitioning
     bool pack_bits_256 = false;      // Portable wave32/wave64 256-row bitmask packer
+    bool in_bitset = false;          // InBitset64 O(1) register bitset + wide-span fallback
+    bool fast_div = false;           // Granlund-Montgomery constant 64b integer div/mod
+    bool fast_div128 = false;        // Granlund-Montgomery constant 128b integer & decimal div/mod
+    bool lane_refill = false;        // Portable wave32/wave64 SMEM active-lane compaction
     bool project_out_struct = false; // ProjectOutArg output descriptor struct
     bool comp_cache = false;         // FIXED_COMP_REF SMEM segment cache & decoders
     StageCompEmitConfig comp_cfg{};

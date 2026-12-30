@@ -151,6 +151,16 @@ void EnsureStopStageCacheAtExitOnTop() noexcept {
     }
 }
 
+void WarmRtcOnceAndArmAtExit(int device_id, const std::string &gpu_arch) noexcept {
+    static std::once_flag g_rtc_warm_once;
+    std::call_once(g_rtc_warm_once, [&] {
+        if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
+        std::vector<uint8_t> wb;
+        (void)CompileToBinaryBytes(device_id, gpu_arch, "extern \"C\" __global__ void __tenzza_rtc_warm() {}\n", wb);
+        EnsureStopStageCacheAtExitOnTop();
+    });
+}
+
 StageModuleCache &GlobalStageCache(int init_device_id = 0) {
     static StageModuleCache *const inst = [init_device_id] {
         // Initialize GPU runtime primary context and dlopen libnvrtc/libcuda strictly BEFORE
@@ -209,17 +219,7 @@ StageModuleCache &GlobalStageCache(int init_device_id = 0) {
                 g_stage_runtime_exiting.load(std::memory_order_acquire)) {
                 return false;
             }
-            // Trigger one-time lazy RTC static initialization with a minimal stub kernel
-            // strictly before compiling full StageIR kernels, then push our idempotent exit
-            // handler above those lazy libnvrtc/libhiprtc __cxa_atexit destructors.
-            static std::once_flag g_rtc_warm_once;
-            std::call_once(g_rtc_warm_once, [&] {
-                std::vector<uint8_t> warm_bytes;
-                (void)CompileToBinaryBytes(
-                    req.key.device_id, req.key.gpu_arch,
-                    "extern \"C\" __global__ void __tenzza_rtc_warm() {}\n", warm_bytes);
-                EnsureStopStageCacheAtExitOnTop();
-            });
+            WarmRtcOnceAndArmAtExit(req.key.device_id, req.key.gpu_arch);
             if (stopping.load(std::memory_order_acquire) ||
                 g_stage_runtime_exiting.load(std::memory_order_acquire)) {
                 return false;
@@ -559,96 +559,92 @@ bool TryEmitInListFromConjunct(const std::vector<StageExprInstr> &instrs,
     return true;
 }
 
-// Extracts conjunctive WHERE filter clauses (with IN_LIST bitset/scan recognition) from root_pred_reg.
-// Never drops conjuncts: if the merged clause count still exceeds remaining kStageMaxFilters budget,
-// rolls back cleanly to a single EXPR_PRED(root_pred_reg) clause (or fails closed if budget == 0).
+bool SsaConeMayThrow(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut, uint8_t root_reg) noexcept {
+    std::array<bool, kStageMaxRegs> seen{};
+    std::vector<uint8_t> wl;
+    if (root_reg < kStageMaxRegs) { wl.push_back(root_reg); seen[root_reg] = true; }
+    while (!wl.empty()) {
+        const StageExprInstr *ins = lut.Get(instrs, wl.back()); wl.pop_back();
+        if (!ins) continue;
+        if (StageInstrMayThrow(*ins)) return true;
+        const uint8_t m = StageInstrRegOperandMask(ins->opcode, ins->src1_reg, ins->aux_u8);
+        const uint8_t s[3] = {ins->src0_reg, ins->src1_reg, ins->src2_reg};
+        for (unsigned k = 0u; k < 3u; ++k) if ((m & (1u << k)) != 0u && s[k] < kStageMaxRegs && !seen[s[k]]) { seen[s[k]] = true; wl.push_back(s[k]); }
+    }
+    return false;
+}
+
+bool MatchNegatedColInConjunct(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut, uint8_t conj_reg,
+                               uint16_t &lid_out, int32_t &dt_out, std::vector<uint64_t> &vals_out,
+                               bool &has_null_out, bool &from_not_or_out) {
+    lid_out = kStageInvalidLoadId; dt_out = -1; vals_out.clear(); has_null_out = false; from_not_or_out = false;
+    uint64_t v0 = 0ULL; bool n0 = false;
+    if (MatchColCmpConst(instrs, lut, conj_reg, TENZZA_EOP_NOT_EQUAL, lid_out, dt_out, v0, n0)) {
+        if (n0) has_null_out = true; else vals_out.push_back(v0);
+        return true;
+    }
+    const StageExprInstr *top = lut.Get(instrs, UnwrapRefReg(instrs, lut, conj_reg));
+    if (!top || top->opcode != TENZZA_EOP_NOT) return false;
+    const uint8_t inner = UnwrapRefReg(instrs, lut, top->src0_reg);
+    const StageExprInstr *in_i = lut.Get(instrs, inner);
+    if (!in_i || in_i->opcode != TENZZA_EOP_OR || !CollectOrEqualChain(instrs, lut, inner, lid_out, dt_out, vals_out, has_null_out) || vals_out.size() < 2u) return false;
+    from_not_or_out = true;
+    return true;
+}
+
 bool ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg, std::string &error_out) {
     SsaDefLookup lut(raw_ir.instrs);
-    const std::size_t orig_filters_sz = raw_ir.filters.size();
-    const std::size_t orig_in_lists_sz = raw_ir.in_lists.size();
-    if (orig_filters_sz >= kStageMaxFilters) {
-        return FailBuild(error_out, "WHERE filter clause budget exhausted");
-    }
-
+    const std::size_t orig_f = raw_ir.filters.size(), orig_il = raw_ir.in_lists.size();
+    if (orig_f >= kStageMaxFilters) return FailBuild(error_out, "WHERE filter clause budget exhausted");
     std::vector<uint8_t> conjuncts;
-    bool exceeded_budget = !SplitTopLevelAnd(raw_ir.instrs, lut, root_pred_reg, conjuncts);
+    bool exceeded = !SplitTopLevelAnd(raw_ir.instrs, lut, root_pred_reg, conjuncts);
+    std::vector<uint8_t> throws(conjuncts.size(), 0u);
+    for (std::size_t i = 0u; i < conjuncts.size(); ++i) throws[i] = SsaConeMayThrow(raw_ir.instrs, lut, conjuncts[i]) ? 1u : 0u;
 
-    std::size_t i = 0u;
-    while (!exceeded_budget && i < conjuncts.size()) {
-        if (raw_ir.filters.size() >= kStageMaxFilters) {
-            exceeded_budget = true;
-            break;
-        }
-        // Merge runs of >=2 adjacent `col != const` clauses on the same column into a NOT IN list.
-        uint16_t lid0 = kStageInvalidLoadId;
-        int32_t dt0 = -1;
-        uint64_t v0 = 0ULL;
-        bool n0 = false;
-        if (raw_ir.in_lists.size() < kStageMaxFilters &&
-            MatchColCmpConst(raw_ir.instrs, lut, conjuncts[i], TENZZA_EOP_NOT_EQUAL, lid0, dt0, v0, n0)) {
-            std::vector<uint64_t> ne_vals;
-            bool ne_null = n0;
-            if (!n0) ne_vals.push_back(v0);
-            std::size_t j = i + 1u;
-            while (j < conjuncts.size() && ne_vals.size() < kStageMaxInListValues) {
-                uint16_t lidj = kStageInvalidLoadId;
-                int32_t dtj = -1;
-                uint64_t vj = 0ULL;
-                bool nj = false;
-                if (!MatchColCmpConst(raw_ir.instrs, lut, conjuncts[j], TENZZA_EOP_NOT_EQUAL, lidj,
-                                      dtj, vj, nj) ||
-                    lidj != lid0 || dtj != dt0) {
-                    break;
-                }
-                if (nj) ne_null = true;
-                else ne_vals.push_back(vj);
-                ++j;
-            }
-            if (j - i >= 2u && !ne_vals.empty()) {
-                StageInListSpec spec{};
-                spec.load_id = lid0;
-                spec.dtype = dt0;
-                spec.negated = 1u;
-                spec.has_null_entry = ne_null ? 1u : 0u;
-                spec.use_bitset = (!ne_null && CanUseInListBitset(dt0, ne_vals)) ? 1u : 0u;
-                spec.num_values = static_cast<uint16_t>(ne_vals.size());
-                spec.raw_values = std::move(ne_vals);
-                const uint16_t il_idx = static_cast<uint16_t>(raw_ir.in_lists.size());
-                raw_ir.in_lists.push_back(std::move(spec));
-                StageFilterClause clause{};
-                clause.kind = static_cast<uint8_t>(StageFilterKind::IN_LIST);
-                clause.may_throw = 0u;
-                clause.pred_reg = kStageNoReg;
-                clause.in_list_idx = il_idx;
-                raw_ir.filters.push_back(clause);
-                i = j;
-                continue;
-            }
-        }
-
-        if (TryEmitInListFromConjunct(raw_ir.instrs, lut, conjuncts[i], raw_ir)) {
-            ++i;
+    for (std::size_t seg = 0u; !exceeded && seg < conjuncts.size();) {
+        if (throws[seg]) {
+            if (raw_ir.filters.size() >= kStageMaxFilters) { exceeded = true; break; }
+            raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 1u, conjuncts[seg++], kStageNoSlot, 0u, 0u});
             continue;
         }
-
-        StageFilterClause clause{};
-        clause.kind = static_cast<uint8_t>(StageFilterKind::EXPR_PRED);
-        clause.may_throw = 0u; // CanonicalizeStageIR computes exact backward-cone may_throw!
-        clause.pred_reg = conjuncts[i];
-        clause.in_list_idx = kStageNoSlot;
-        raw_ir.filters.push_back(clause);
-        ++i;
+        std::size_t end = seg + 1u;
+        while (end < conjuncts.size() && !throws[end]) ++end;
+        std::vector<uint8_t> used(end - seg, 0u);
+        for (std::size_t i = seg; i < end && !exceeded; ++i) {
+            if (used[i - seg]) continue;
+            if (raw_ir.filters.size() >= kStageMaxFilters) { exceeded = true; break; }
+            uint16_t lid0 = kStageInvalidLoadId; int32_t dt0 = -1;
+            std::vector<uint64_t> ne_vals; bool ne_null = false, from_not_or = false;
+            if (raw_ir.in_lists.size() < kStageMaxFilters &&
+                MatchNegatedColInConjunct(raw_ir.instrs, lut, conjuncts[i], lid0, dt0, ne_vals, ne_null, from_not_or)) {
+                std::size_t merged = 1u; std::vector<std::size_t> midx;
+                for (std::size_t j = i + 1u; j < end; ++j) {
+                    uint16_t lidj = kStageInvalidLoadId; int32_t dtj = -1; std::vector<uint64_t> vj; bool nj = false, fnj = false;
+                    if (used[j - seg] || !MatchNegatedColInConjunct(raw_ir.instrs, lut, conjuncts[j], lidj, dtj, vj, nj, fnj) ||
+                        lidj != lid0 || dtj != dt0 || ne_vals.size() + vj.size() > kStageMaxInListValues) continue;
+                    ne_vals.insert(ne_vals.end(), vj.begin(), vj.end());
+                    ne_null = ne_null || nj; midx.push_back(j); ++merged;
+                }
+                if ((merged >= 2u || from_not_or) && !ne_vals.empty()) {
+                    for (std::size_t mj : midx) used[mj - seg] = 1u;
+                    StageInListSpec spec{};
+                    spec.load_id = lid0; spec.dtype = dt0; spec.negated = 1u; spec.has_null_entry = ne_null ? 1u : 0u;
+                    spec.use_bitset = (!ne_null && CanUseInListBitset(dt0, ne_vals)) ? 1u : 0u;
+                    spec.num_values = static_cast<uint16_t>(ne_vals.size()); spec.raw_values = std::move(ne_vals);
+                    const uint16_t il_idx = static_cast<uint16_t>(raw_ir.in_lists.size());
+                    raw_ir.in_lists.push_back(std::move(spec));
+                    raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, il_idx, 0u, 0u});
+                    continue;
+                }
+            }
+            if (TryEmitInListFromConjunct(raw_ir.instrs, lut, conjuncts[i], raw_ir)) continue;
+            raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, conjuncts[i], kStageNoSlot, 0u, 0u});
+        }
+        seg = end;
     }
-
-    if (exceeded_budget) {
-        raw_ir.filters.resize(orig_filters_sz);
-        raw_ir.in_lists.resize(orig_in_lists_sz);
-        StageFilterClause fallback_clause{};
-        fallback_clause.kind = static_cast<uint8_t>(StageFilterKind::EXPR_PRED);
-        fallback_clause.may_throw = 0u;
-        fallback_clause.pred_reg = root_pred_reg;
-        fallback_clause.in_list_idx = kStageNoSlot;
-        raw_ir.filters.push_back(fallback_clause);
+    if (exceeded) {
+        raw_ir.filters.resize(orig_f); raw_ir.in_lists.resize(orig_il);
+        raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, root_pred_reg, kStageNoSlot, 0u, 0u});
     }
     return true;
 }
@@ -658,44 +654,19 @@ bool ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg, std::stri
 void PruneDeadStageInstrs(StageIR &raw_ir) {
     if (raw_ir.instrs.empty()) return;
     std::array<bool, kStageMaxRegs> live{};
-
-    for (const auto &f : raw_ir.filters) {
-        if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED &&
-            f.pred_reg < kStageMaxRegs) {
-            live[f.pred_reg] = true;
-        }
-    }
+    auto mark = [&](uint8_t r) { if (r < kStageMaxRegs) live[r] = true; };
+    for (const auto &f : raw_ir.filters)
+        if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) mark(static_cast<uint8_t>(f.pred_reg));
     const auto &s = raw_ir.sink;
-    switch (s.kind) {
-    case StageKind::EXPR_PROJECT:
-        for (uint8_t p = 0u; p < s.num_project_cols; ++p) {
-            if (s.project_regs[p] < kStageMaxRegs) live[s.project_regs[p]] = true;
-        }
-        break;
-    case StageKind::AGG_UNGROUPED:
-    case StageKind::AGG_GROUPED:
-        for (uint8_t k = 0u; k < s.num_keys; ++k) {
-            if (s.key_regs[k] < kStageMaxRegs) live[s.key_regs[k]] = true;
-        }
-        for (uint8_t a = 0u; a < s.num_aggs; ++a) {
-            if (s.aggs[a].has_val != 0u && s.aggs[a].val_reg < kStageMaxRegs) {
-                live[s.aggs[a].val_reg] = true;
-            }
-        }
-        break;
-    case StageKind::TOPN_BLOCK:
-        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
-            if (s.order_keys[k].key_reg < kStageMaxRegs) live[s.order_keys[k].key_reg] = true;
-        }
-        break;
-    case StageKind::RADIX_SCATTER:
-        for (uint8_t k = 0u; k < s.num_hash_keys; ++k) {
-            if (s.hash_key_regs[k] < kStageMaxRegs) live[s.hash_key_regs[k]] = true;
-        }
-        break;
-    case StageKind::FILTER_BITMASK:
-        break;
-    }
+    if (s.kind == StageKind::EXPR_PROJECT)
+        for (uint8_t p = 0u; p < s.num_project_cols; ++p) mark(s.project_regs[p]);
+    else if (s.kind == StageKind::AGG_UNGROUPED || s.kind == StageKind::AGG_GROUPED) {
+        for (uint8_t k = 0u; k < s.num_keys; ++k) mark(s.key_regs[k]);
+        for (uint8_t a = 0u; a < s.num_aggs; ++a) if (s.aggs[a].has_val != 0u) mark(s.aggs[a].val_reg);
+    } else if (s.kind == StageKind::TOPN_BLOCK)
+        for (uint8_t k = 0u; k < s.num_order_keys; ++k) mark(s.order_keys[k].key_reg);
+    else if (s.kind == StageKind::RADIX_SCATTER)
+        for (uint8_t k = 0u; k < s.num_hash_keys; ++k) mark(s.hash_key_regs[k]);
 
     std::vector<uint8_t> keep(raw_ir.instrs.size(), 0u);
     for (std::size_t idx = raw_ir.instrs.size(); idx > 0u; --idx) {
@@ -703,37 +674,27 @@ void PruneDeadStageInstrs(StageIR &raw_ir) {
         if (ins.dst_reg >= kStageMaxRegs || !live[ins.dst_reg]) continue;
         keep[idx - 1u] = 1u;
         const uint8_t mask = StageInstrRegOperandMask(ins.opcode, ins.src1_reg, ins.aux_u8);
-        if ((mask & 1u) != 0u && ins.src0_reg < kStageMaxRegs) live[ins.src0_reg] = true;
-        if ((mask & 2u) != 0u && ins.src1_reg < kStageMaxRegs) live[ins.src1_reg] = true;
-        if ((mask & 4u) != 0u && ins.src2_reg < kStageMaxRegs) live[ins.src2_reg] = true;
+        if ((mask & 1u) != 0u) mark(ins.src0_reg);
+        if ((mask & 2u) != 0u) mark(ins.src1_reg);
+        if ((mask & 4u) != 0u) mark(ins.src2_reg);
     }
-
     std::vector<StageExprInstr> pruned;
     pruned.reserve(raw_ir.instrs.size());
-    for (std::size_t pc = 0u; pc < raw_ir.instrs.size(); ++pc) {
-        if (keep[pc] != 0u) pruned.push_back(raw_ir.instrs[pc]);
-    }
+    for (std::size_t pc = 0u; pc < raw_ir.instrs.size(); ++pc) if (keep[pc] != 0u) pruned.push_back(raw_ir.instrs[pc]);
     raw_ir.instrs = std::move(pruned);
 }
 
 bool FinalizeBuiltPlan(StageIR &raw_ir, StageBuiltPlan &plan_out, string &error_out) {
     PruneDeadStageInstrs(raw_ir);
-    if (raw_ir.instrs.size() > static_cast<std::size_t>(EffectiveStageMaxInstrs())) {
+    if (raw_ir.instrs.size() > static_cast<std::size_t>(EffectiveStageMaxInstrs()))
         return FailBuild(error_out, "StageIR instruction circuit breaker exceeded (cap <= 128)");
-    }
-    if (!CanonicalizeStageIR(raw_ir, plan_out.canonical_ir, plan_out.bindings, plan_out.signature,
-                             error_out)) {
+    if (!CanonicalizeStageIR(raw_ir, plan_out.canonical_ir, plan_out.bindings, plan_out.signature, error_out))
         return false;
-    }
-    if (!CanEmitStageIR(plan_out.canonical_ir, error_out)) {
-        return false;
-    }
+    if (!CanEmitStageIR(plan_out.canonical_ir, error_out)) return false;
     const std::size_t nloads = plan_out.canonical_ir.col_loads.Size();
     plan_out.load_to_resolved_idx.resize(nloads);
-    for (std::size_t lid = 0u; lid < nloads; ++lid) {
-        plan_out.load_to_resolved_idx[lid] =
-            plan_out.canonical_ir.col_loads.entries[lid].orig_col_idx;
-    }
+    for (std::size_t lid = 0u; lid < nloads; ++lid)
+        plan_out.load_to_resolved_idx[lid] = plan_out.canonical_ir.col_loads.entries[lid].orig_col_idx;
     return true;
 }
 
@@ -742,10 +703,7 @@ void PopulateRawColumns(const std::vector<StageResolvedInput> &resolved_cols, St
     raw_ir.columns.reserve(resolved_cols.size());
     for (std::size_t i = 0u; i < resolved_cols.size(); ++i) {
         StageColumnInput c = resolved_cols[i].col;
-        c.source_table_id = 0u;
-        c.orig_col_idx = static_cast<uint16_t>(i);
-        c.canonical_slot = 0u;
-        c.index_reg = kStageNoReg;
+        c.source_table_id = 0u; c.orig_col_idx = static_cast<uint16_t>(i); c.canonical_slot = 0u; c.index_reg = kStageNoReg;
         raw_ir.columns.push_back(c);
     }
 }
@@ -960,21 +918,13 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
             StageKeyPackPlan kp{};
             if (!ComputeStageKeyPackPlan(canonical_ir.sink, kp, error_out)) return false;
             if (canonical_ir.sink.agg_mode == StageAggMode::SMEM_HASH) {
-                uint32_t num_comp = 0u;
-                for (const auto &e : canonical_ir.col_loads.entries) {
-                    if (e.source_kind == StageSourceKind::FIXED_COMP_REF) ++num_comp;
-                }
-                const uint32_t smem_comp = (num_comp < kStageSmemCompCap) ? num_comp : kStageSmemCompCap;
-                uint32_t fixed_smem = 4u;
+                CudaHipDialect dummy_dialect;
+                BrickEmitContext smem_ctx(canonical_ir, dummy_dialect);
+                uint32_t fixed_smem = 4u + EstimateStageCompCacheSmemBytes(smem_ctx.flags.comp_cfg);
                 for (const auto &il : canonical_ir.in_lists) {
                     if (il.use_bitset != 0u && !(il.negated != 0u && il.has_null_entry != 0u)) {
                         fixed_smem += 16u;
                     }
-                }
-                if (smem_comp > 0u) {
-                    fixed_smem += smem_comp * 96u + 32u +
-                                  ((smem_comp < 3u) ? smem_comp : 3u) * 512u * 10u +
-                                  smem_comp * 24u + 32u;
                 }
                 uint32_t smem_wps = 0u;
                 for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a) {
@@ -1059,6 +1009,41 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
 
     StageModuleHandle raw_handle;
     auto &cache = GlobalStageCache(device_id);
+    // Cold seed compatibility: prewarmed FIXED_COMP_REF skeletons use generic comp_enc_mask == 0
+    // (which includes parallel O(log 256) SMEM DELTA_FOR + FOR_BP). Serve a validated read-only
+    // generic seed when no specialized user disk binary exists yet (strictly respecting B5 Clear()).
+    if (allow_seed && !g_clear_bypass_disk.load(std::memory_order_acquire) &&
+        !cache.IsSeedBypassed() && IsJitSeedCacheEnabled() && !GetJitSeedCacheRootDir().empty()) {
+        bool has_spec = false, has_dfor = false;
+        for (const auto &e : canonical_ir.col_loads.entries)
+            if (e.source_kind == StageSourceKind::FIXED_COMP_REF && e.comp_enc_mask != 0u) {
+                has_spec = true; has_dfor |= ((e.comp_enc_mask & kStageCompEncDeltaFor) != 0u);
+            }
+        std::vector<uint8_t> tmp;
+        if (has_spec && (!has_dfor || !block) &&
+            !LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, tmp)) {
+            StageIR gen = canonical_ir;
+            for (auto &e : gen.col_loads.entries) if (e.source_kind == StageSourceKind::FIXED_COMP_REF) e.comp_enc_mask = 0u;
+            for (auto &c : gen.columns) if (c.source_kind == StageSourceKind::FIXED_COMP_REF) c.comp_enc_mask = 0u;
+            const StageSignature gsig = ComputeStageIRSignature(gen);
+            const string ghex = gsig.FormatHex(), ghash = string(StageCachePrefix(gen.kind)) + ghex, gk = "tenzza_stage_k_" + ghex;
+            bool from_seed = false;
+            if (LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, ghash, gk, tmp, &from_seed) && from_seed) {
+                req.key.ir_hash = ghash; req.key.kernel_name = gk;
+                req.payload = std::make_shared<StageCompilePayload>(StageCompilePayload{std::move(gen), gsig});
+            }
+        }
+    }
+    // Warm libnvrtc/libhiprtc once on the caller thread before first real compile miss so
+    // StopStageCacheWorkerAtExit() is always armed above lazy RTC __cxa_atexit destructors (0 ms on seed/disk hits).
+    static std::atomic<bool> g_rtc_prewarmed{false};
+    if (!g_rtc_prewarmed.load(std::memory_order_acquire)) {
+        std::vector<uint8_t> pb; bool ps = false;
+        const bool byp = g_clear_bypass_disk.load(std::memory_order_acquire) || cache.IsSeedBypassed();
+        const bool hit = !byp && (allow_seed ? LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb, &ps)
+                                             : LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb));
+        if (!hit) { WarmRtcOnceAndArmAtExit(device_id, arch_tag); g_rtc_prewarmed.store(true, std::memory_order_release); }
+    }
     const StageCacheStatus st =
         block ? cache.LookupOrCompileSync(req, raw_handle, allow_seed)
               : cache.LookupOrEnqueueAsync(req, raw_handle, allow_seed);
