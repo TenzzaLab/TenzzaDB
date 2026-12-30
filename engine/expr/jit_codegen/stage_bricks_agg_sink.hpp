@@ -46,6 +46,27 @@ struct StageAggSoaDev {
 };
 static_assert(sizeof(StageAggSoaDev) == 640u, "StageAggSoaDev ABI size");
 
+// Per-sub-sink device table descriptor for MultiSink (ROLLUP / CUBE / GROUPING SETS).
+struct StageMultiSubSinkDev {
+    uint64_t *d_ht_k0 = nullptr;
+    uint64_t *d_ht_k1 = nullptr;
+    uint64_t *d_ht_k2 = nullptr;
+    uint32_t *d_ht_rep = nullptr;
+    const StageAggSoaDev *d_soa = nullptr;
+    StageA0Partial *d_partials = nullptr;
+    uint64_t ht_cap = 0ULL;
+    uint64_t direct_min_key = 0ULL;
+    uint64_t direct_range = 0ULL;
+    uint32_t extra_slots = 0u;
+    uint32_t _pad = 0u;
+};
+static_assert(sizeof(StageMultiSubSinkDev) == 80u, "StageMultiSubSinkDev ABI size");
+
+struct StageMultiSinkDev {
+    StageMultiSubSinkDev sinks[kStageMaxMultiSinks]{};
+};
+static_assert(sizeof(StageMultiSinkDev) == 640u, "StageMultiSinkDev ABI size");
+
 // FusedFinalKeyDesc-compatible metadata for each packed grouped key field.
 struct StageKeyPackField {
     int32_t dtype = TENZZA_DTYPE_I64;
@@ -127,7 +148,12 @@ bool EmitGroupedAggSink(BrickEmitContext &ctx,
                         uint32_t &approx_smem_bytes_out,
                         std::string &error_out);
 
-// Registers AGG_UNGROUPED and AGG_GROUPED sink emitters on `emitter`.
+// Emits single-scan MultiSink fanning out to 2..8 ROLLUP/CUBE/GROUPING SETS sub-sinks.
+bool EmitMultiSink(BrickEmitContext &ctx,
+                   uint32_t &approx_smem_bytes_out,
+                   std::string &error_out);
+
+// Registers AGG_UNGROUPED, AGG_GROUPED, and MULTI_SINK sink emitters on `emitter`.
 void RegisterAggStageSinkEmitters(StageEmitter &emitter);
 
 } // namespace tenzza::jit

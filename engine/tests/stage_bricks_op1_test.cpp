@@ -606,18 +606,64 @@ void TestFloatCompGatherProvenNonNullAndSignature() {
         assert(CanonicalizeStageIR(b, cb, bb, sb, err));
         assert(sa == sb);
 
-        // TOPN limit_k/offset_m MUST stay distinct in P1-2 (BlockTopKSink bakes k_eff into PTX until P1-3).
+        // P1-3b: BlockTopKSink uses runtime limit_k/offset_m + dynamic SMEM, so distinct LIMIT/OFFSET share signature!
         StageIR t1{};
         t1.kind = StageKind::TOPN_BLOCK; t1.sink.kind = StageKind::TOPN_BLOCK;
         t1.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u});
         t1.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u));
         t1.sink.limit_k = 10u; t1.sink.offset_m = 0u; t1.sink.num_order_keys = 1u;
         t1.sink.order_keys[0] = {0u, 0u, 0u, 0u, TENZZA_DTYPE_I64};
-        StageIR t2 = t1; t2.sink.limit_k = 100u;
+        StageIR t2 = t1; t2.sink.limit_k = 25u; t2.sink.offset_m = 5u;
         StageSignature st1, st2;
         assert(CanonicalizeStageIR(t1, ca, ba, st1, err));
         assert(CanonicalizeStageIR(t2, cb, bb, st2, err));
-        assert(st1 != st2);
+        assert(st1 == st2);
+        assert(ca.sink.limit_k == 0u && ca.sink.offset_m == 0u);
+        assert(cb.sink.limit_k == 0u && cb.sink.offset_m == 0u);
+        assert(ValidateStageIR(ca, err));
+
+        // P1-3b: BuildTopKStage wires inline filter_prog (conjuncts + IN_LIST + SIP_BLOOM) cleanly!
+        TenzzaExprProgramDesc fprog{};
+        fprog.output_dtype = TENZZA_DTYPE_BOOL; fprog.num_inputs = 2u;
+        auto push_f = [&](uint8_t op, uint8_t d, uint8_t s0, uint8_t s1, uint8_t dt, int64_t imm = 0LL) {
+            auto &ins = fprog.instructions[fprog.num_instructions++];
+            ins.opcode = op; ins.dst_reg = d; ins.src0_reg = s0; ins.src1_reg = s1;
+            ins.result_type = dt; ins.imm_i64 = imm;
+        };
+        push_f(TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_I64);
+        push_f(TENZZA_EOP_CONSTANT, 1u, 0u, 0u, TENZZA_DTYPE_I64, 100LL);
+        push_f(TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, TENZZA_DTYPE_BOOL);
+        push_f(TENZZA_EOP_COLUMN, 3u, 1u, 0u, TENZZA_DTYPE_I32);
+        push_f(TENZZA_EOP_CONSTANT, 4u, 0u, 0u, TENZZA_DTYPE_I32, 2LL);
+        push_f(TENZZA_EOP_EQUAL, 5u, 3u, 4u, TENZZA_DTYPE_BOOL);
+        push_f(TENZZA_EOP_CONSTANT, 6u, 0u, 0u, TENZZA_DTYPE_I32, 5LL);
+        push_f(TENZZA_EOP_EQUAL, 7u, 3u, 6u, TENZZA_DTYPE_BOOL);
+        push_f(TENZZA_EOP_OR, 8u, 5u, 7u, TENZZA_DTYPE_BOOL);
+        push_f(TENZZA_EOP_AND, 9u, 2u, 8u, TENZZA_DTYPE_BOOL);
+        fprog.output_reg = 9u; fprog.max_live_regs = 10u;
+
+        std::vector<StageResolvedInput> tcols(2u);
+        tcols[0].col = {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u};
+        tcols[1].col = {TENZZA_DTYPE_I32, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u, 0u, 0u};
+        StageTopKBuildInput tspec{};
+        tspec.filter_prog = &fprog;
+        tspec.filter_col_map = {0u, 1u};
+        tspec.limit_k = 10u; tspec.offset_m = 0u; tspec.num_keys = 1u;
+        tspec.key_resolved_idx[0] = 0u; tspec.key_dtypes[0] = TENZZA_DTYPE_I64; tspec.key_desc[0] = 1u;
+        StageBuiltPlan tp1, tp2;
+        assert(BuildTopKStage(tspec, tcols, tp1, err));
+        tspec.limit_k = 25u; tspec.offset_m = 5u;
+        assert(BuildTopKStage(tspec, tcols, tp2, err));
+        assert(tp1.signature == tp2.signature);
+        assert(tp1.canonical_ir.filters.size() == 2u);
+        assert(tp1.canonical_ir.in_lists.size() == 1u && tp1.canonical_ir.in_lists[0].use_bitset == 1u);
+        const auto tres = emitter.Emit(tp1.canonical_ir, tp1.signature);
+        assert(tres.ok);
+        AssertPortable(tres.source);
+        assert(tres.source.find("extern __shared__ Word s_topk_dyn[];") != std::string::npos);
+        assert(tres.source.find("uint32_t limit_k") != std::string::npos);
+        assert(tres.source.find("uint32_t offset_m") != std::string::npos);
+        assert(tres.source.find("s_in0_mask") != std::string::npos);
     }
 
     // (e) P0-2, P1-3, P1-4, P2-1, P2-2, P2-4 review regressions!

@@ -43,12 +43,12 @@ void ForEachStageRootReg(const StageIR &ir, Fn &&fn) {
     for (const auto &p : ir.probes)
         for (uint8_t k = 0u; k < p.num_keys; ++k) fn(p.key_regs[k]);
     const auto &s = ir.sink;
-    if (s.kind == StageKind::EXPR_PROJECT)
+    if (s.kind == StageKind::EXPR_PROJECT || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk == 0u))
         for (uint8_t i = 0u; i < s.num_project_cols; ++i) fn(s.project_regs[i]);
-    else if (s.kind == StageKind::AGG_UNGROUPED || s.kind == StageKind::AGG_GROUPED) {
+    else if (s.kind == StageKind::AGG_UNGROUPED || s.kind == StageKind::AGG_GROUPED || s.kind == StageKind::MULTI_SINK) {
         for (uint8_t k = 0u; k < s.num_keys; ++k) fn(s.key_regs[k]);
         for (uint8_t a = 0u; a < s.num_aggs; ++a) if (s.aggs[a].has_val != 0u) fn(s.aggs[a].val_reg);
-    } else if (s.kind == StageKind::TOPN_BLOCK)
+    } else if (s.kind == StageKind::TOPN_BLOCK || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk != 0u))
         for (uint8_t k = 0u; k < s.num_order_keys; ++k) fn(s.order_keys[k].key_reg);
     else if (s.kind == StageKind::RADIX_SCATTER)
         for (uint8_t k = 0u; k < s.num_hash_keys; ++k) fn(s.hash_key_regs[k]);
@@ -214,7 +214,8 @@ BrickEmitContext::BrickEmitContext(const StageIR &stage_ir, const DialectOps &di
         uint8_t agg_mask = 0u; bool any_unknown = false, any_null = false; uint32_t num_dfor = 0u, dfor_mask = 0u;
         const uint32_t max_dfor =
             ((ir.kind == StageKind::AGG_GROUPED && ir.sink.agg_mode == StageAggMode::SMEM_HASH) ||
-             ir.kind == StageKind::TOPN_BLOCK) ? 2u : 4u;
+             ir.kind == StageKind::TOPN_BLOCK || ir.kind == StageKind::POST_AGG_FINALIZE ||
+             ir.kind == StageKind::MULTI_SINK) ? 2u : 4u;
         for (std::size_t i = 0u; i < ir.col_loads.Size(); ++i) {
             if (comp_slots[i] == kStageInvalidLoadId) continue;
             const auto &e = ir.col_loads.entries[i];

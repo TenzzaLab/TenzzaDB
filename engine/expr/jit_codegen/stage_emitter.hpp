@@ -106,7 +106,7 @@ private:
                            std::string &error_out) const;
 
     const DialectOps &dialect_;
-    std::array<StageSinkEmitterFn, 6u> sink_emitters_{};
+    std::array<StageSinkEmitterFn, 8u> sink_emitters_{};
 };
 
 } // namespace tenzza::jit

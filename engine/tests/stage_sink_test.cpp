@@ -592,27 +592,70 @@ void TestBlockTopKSink() {
         return ir;
     };
 
-    // Small K_eff = 17 (cap_m = 32, batch_b = 256)
+    // Verify StageMultiSubSinkDev / StageMultiSinkDev standard-layout ABI.
+    static_assert(std::is_standard_layout_v<StageMultiSubSinkDev>);
+    static_assert(std::is_trivially_copyable_v<StageMultiSubSinkDev>);
+    static_assert(sizeof(StageMultiSubSinkDev) == 80u);
+    static_assert(sizeof(StageMultiSinkDev) == 640u);
+
+    // P1-3b: LIMIT 10 OFFSET 0 and LIMIT 25 OFFSET 5 share IDENTICAL StageSignature & kernel source!
     {
-        const auto res = CanonicalizeAndEmit(emitter, build_topk(10u, 7u));
-        assert(res.ok && res.approx_smem_bytes < 24576u);
-        AssertPortableSource(res.source);
-        assert(res.source.find("StageTopKBlockCand* __restrict__ d_block_cands") != std::string::npos);
-        assert(res.source.find("topkBitonicSortAsc(v_tile, 256u, tid)") != std::string::npos);
-        assert(res.source.find("topkBitonicMerge(v_best, 0u, 32u, true, tid)") != std::string::npos);
-        assert(res.source.find("doubleOrderKey(") != std::string::npos);
-        assert(res.source.find("floatOrderKey(") != std::string::npos);
+        StageIR c1, c2; StageLiteralBindings b1, b2; StageSignature s1, s2; std::string err;
+        assert(CanonicalizeStageIR(build_topk(10u, 0u), c1, b1, s1, err));
+        assert(CanonicalizeStageIR(build_topk(25u, 5u), c2, b2, s2, err));
+        assert(s1 == s2);
+        assert(c1.sink.limit_k == 0u && c1.sink.offset_m == 0u);
+        assert(ValidateStageIR(c1, err));
+
+        const auto res1 = emitter.Emit(c1, s1);
+        const auto res2 = emitter.Emit(c2, s2);
+        assert(res1.ok && res2.ok && res1.source == res2.source);
+        assert(res1.approx_smem_bytes < 32768u);
+        AssertPortableSource(res1.source);
+        assert(res1.source.find("StageTopKBlockCand* __restrict__ d_block_cands") != std::string::npos);
+        assert(res1.source.find("extern __shared__ Word s_topk_dyn[];") != std::string::npos);
+        assert(res1.source.find("uint32_t limit_k") != std::string::npos);
+        assert(res1.source.find("uint32_t offset_m") != std::string::npos);
+        assert(res1.source.find("const uint32_t k_eff = uint32_t(k_eff64);") != std::string::npos);
+        assert(res1.source.find("uint32_t cap_m = 16u; while (cap_m < k_eff) cap_m <<= 1u;") != std::string::npos);
+        assert(res1.source.find("constexpr uint32_t kEff") == std::string::npos);
+        assert(res1.source.find("topkBitonicSortAsc(v_tile, batch_b, tid)") != std::string::npos);
+        assert(res1.source.find("topkBitonicMerge(v_best, 0u, cap_m, true, tid)") != std::string::npos);
+        assert(res1.source.find("topkBitonicMerge(v_best, 384u, 128u, false, tid)") != std::string::npos);
+        assert(res1.source.find("topkBitonicMerge(v_best, 256u, 256u, false, tid)") != std::string::npos);
+        assert(res1.source.find("topkBitonicMerge(v_best, 0u, 512u, true, tid)") != std::string::npos);
+        assert(res1.source.find("doubleOrderKey(") != std::string::npos);
+        assert(res1.source.find("floatOrderKey(") != std::string::npos);
+
+        // PlanStageTopKSmem exact 8B-aligned sizing checks across 1..512.
+        const auto sp1 = PlanStageTopKSmem(1u, 1u);
+        assert(sp1.cap_m == 16u && sp1.batch_b == 256u && sp1.dyn_smem_bytes > 0u && (sp1.dyn_smem_bytes % 16u) == 0u);
+        const auto sp30 = PlanStageTopKSmem(4u, 30u);
+        assert(sp30.cap_m == 32u && sp30.batch_b == 256u && sp30.dyn_smem_bytes > sp1.dyn_smem_bytes);
+        const auto sp512 = PlanStageTopKSmem(4u, 512u);
+        assert(sp512.cap_m == 512u && sp512.batch_b == 128u && sp512.dyn_smem_bytes < 32768u);
+        assert(PlanStageTopKSmem(4u, 0u).dyn_smem_bytes == 0u);
+        assert(PlanStageTopKSmem(4u, 513u).dyn_smem_bytes == 0u);
+        assert(PlanStageTopKSmem(0u, 10u).dyn_smem_bytes == 0u);
     }
 
-    // Max K_eff = 512 (cap_m = 512, batch_b = 128 -> 3-pass merge, fits <= 32 KiB SMEM!)
+    // Inline filter clauses (EXPR_PRED + IN_LIST) inside BlockTopKSink before order-key evaluation.
     {
-        const auto res = CanonicalizeAndEmit(emitter, build_topk(500u, 12u));
-        assert(res.ok && res.approx_smem_bytes < 32768u);
-        AssertPortableSource(res.source);
-        assert(res.source.find("topkBitonicSortAsc(v_tile, 128u, tid)") != std::string::npos);
-        assert(res.source.find("topkBitonicMerge(v_best, 384u, 128u, false, tid)") != std::string::npos);
-        assert(res.source.find("topkBitonicMerge(v_best, 256u, 256u, false, tid)") != std::string::npos);
-        assert(res.source.find("topkBitonicMerge(v_best, 0u, 512u, true, tid)") != std::string::npos);
+        StageIR filt_ir = build_topk(15u, 0u);
+        filt_ir.instrs.push_back({TENZZA_EOP_CONSTANT, 4u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 42LL, 0ULL, 0u, {}});
+        filt_ir.instrs.push_back({TENZZA_EOP_GREATER_THAN, 5u, 1u, 4u, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        StageInListSpec il{}; il.load_id = 1u; il.dtype = TENZZA_DTYPE_I64; il.use_bitset = 1u; il.raw_values = {10ULL, 20ULL, 30ULL};
+        filt_ir.in_lists.push_back(il);
+        filt_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 5u, kStageNoSlot, 0u, 0u});
+        filt_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, 0u, 0u, 0u});
+        const auto fres = CanonicalizeAndEmit(emitter, filt_ir);
+        assert(fres.ok);
+        AssertPortableSource(fres.source);
+        const std::size_t body_pos = fres.source.find(fres.entry_name);
+        assert(body_pos != std::string::npos);
+        const std::size_t flt_pos = fres.source.find("in0_mask", body_pos);
+        const std::size_t ord_pos = fres.source.find("encodeTopKOrder64(", body_pos);
+        assert(flt_pos != std::string::npos && ord_pos != std::string::npos && flt_pos < ord_pos);
     }
 
     // Fail-closed: I128 order key rejected.
@@ -781,6 +824,163 @@ void TestNonCudaHipDialectFailsClosed() {
         direct_opts.custom_sink_emitter = EmitRadixScatterSink;
         const auto direct_res = CanonicalizeAndEmit(metal_emitter, ir, direct_opts);
         assert(!direct_res.ok && direct_res.error.find("CUDA_HIP") != std::string::npos);
+    }
+
+    // 5. POST_AGG_FINALIZE (both modes) & MULTI_SINK
+    {
+        StageIR ir{};
+        ir.kind = StageKind::POST_AGG_FINALIZE;
+        ir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::POST_AGG_FINALIZE;
+        ir.sink.post_agg_topk = 0u; ir.sink.num_project_cols = 1u;
+        ir.sink.project_regs[0] = 0u; ir.sink.project_dtypes[0] = TENZZA_DTYPE_I64;
+        assert(!CanonicalizeAndEmit(metal_emitter, ir).ok);
+        StageEmitOptions direct_opts{}; direct_opts.custom_sink_emitter = EmitPostAggFinalizeSink;
+        assert(!CanonicalizeAndEmit(metal_emitter, ir, direct_opts).ok);
+
+        StageIR ms{};
+        ms.kind = StageKind::MULTI_SINK;
+        ms.columns = {{TENZZA_DTYPE_I32, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ms.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I32)};
+        ms.sink.kind = StageKind::MULTI_SINK;
+        ms.sink.num_keys = 1u; ms.sink.key_regs[0] = 0u; ms.sink.key_dtypes[0] = TENZZA_DTYPE_I32;
+        ms.sink.num_aggs = 1u;
+        ms.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ms.sink.num_sub_sinks = 2u;
+        ms.sink.sub_sinks[0] = {StageAggMode::GLOBAL_HASH, 0x1u, {0u, 0u}};
+        ms.sink.sub_sinks[1] = {StageAggMode::UNGROUPED_A0, 0x0u, {0u, 0u}};
+        assert(!CanonicalizeAndEmit(metal_emitter, ms).ok);
+        direct_opts.custom_sink_emitter = EmitMultiSink;
+        assert(!CanonicalizeAndEmit(metal_emitter, ms, direct_opts).ok);
+    }
+}
+
+void TestPostAggFinalizeAndMultiSink() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+    std::string err;
+
+    // 1. POST_AGG_FINALIZE: compacted HAVING scatter with computed AVG = sum / cnt!
+    {
+        StageIR ir{};
+        ir.kind = StageKind::POST_AGG_FINALIZE;
+        ir.columns = {
+            {TENZZA_DTYPE_I32, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u}, // group key
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u}, // sum
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 0u, 0u, 2u, 0u, kStageNoReg, 0u}, // cnt
+        };
+        ir.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_I32),
+            MakeColInstr(1u, 1u, TENZZA_DTYPE_F64),
+            MakeColInstr(2u, 2u, TENZZA_DTYPE_F64),
+            {TENZZA_EOP_DIVIDE, 3u, 1u, 2u, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}}, // avg = sum / cnt
+            {TENZZA_EOP_CONSTANT, 4u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+            {TENZZA_EOP_GREATER_THAN, 5u, 3u, 4u, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}}, // HAVING avg > c
+        };
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 5u, kStageNoSlot, 0u, 0u});
+        ir.sink.kind = StageKind::POST_AGG_FINALIZE;
+        ir.sink.post_agg_topk = 0u;
+        ir.sink.num_project_cols = 2u;
+        ir.sink.project_regs[0] = 0u; ir.sink.project_dtypes[0] = TENZZA_DTYPE_I32;
+        ir.sink.project_regs[1] = 3u; ir.sink.project_dtypes[1] = TENZZA_DTYPE_F64;
+
+        StageIR c1, c2; StageLiteralBindings b1, b2; StageSignature s1, s2;
+        assert(CanonicalizeStageIR(ir, c1, b1, s1, err));
+        ir.instrs[4].imm_i64 = 0x4024000000000000LL; // different literal (10.0) -> identical signature!
+        assert(CanonicalizeStageIR(ir, c2, b2, s2, err));
+        assert(s1 == s2);
+
+        const auto res = emitter.Emit(c1, s1);
+        assert(res.ok && res.error.empty());
+        AssertPortableSource(res.source);
+        assert(res.source.find("blockCompactSlot(") != std::string::npos);
+        assert(res.source.find("warpSize") != std::string::npos);
+        assert(res.source.find("__ballot_sync(~0u,") != std::string::npos);
+        assert(res.source.find("d_out_count") != std::string::npos);
+        assert(res.source.find("ProjectOutArg") != std::string::npos);
+
+        // Mode 2: HAVING + inline BlockTopK (shared BlockTopK runtime limit_k/offset_m + dynamic SMEM!)
+        StageIR tk = ir;
+        tk.sink.post_agg_topk = 1u;
+        tk.sink.num_project_cols = 0u;
+        tk.sink.limit_k = 10u; tk.sink.offset_m = 0u; tk.sink.num_order_keys = 1u;
+        tk.sink.order_keys[0] = {3u, 1u, 0u, 0u, TENZZA_DTYPE_F64}; // ORDER BY avg DESC
+        StageIR tk2 = tk; tk2.sink.limit_k = 25u; tk2.sink.offset_m = 5u;
+        StageIR ct1, ct2; StageLiteralBindings bt1, bt2; StageSignature st1, st2;
+        assert(CanonicalizeStageIR(tk, ct1, bt1, st1, err));
+        assert(CanonicalizeStageIR(tk2, ct2, bt2, st2, err));
+        assert(st1 == st2 && st1 != s1);
+        const auto tres = emitter.Emit(ct1, st1);
+        assert(tres.ok);
+        AssertPortableSource(tres.source);
+        assert(tres.source.find("extern __shared__ Word s_topk_dyn[];") != std::string::npos);
+        assert(tres.source.find("uint32_t limit_k") != std::string::npos);
+        assert(tres.source.find("uint32_t offset_m") != std::string::npos);
+
+        // Reject malformed POST_AGG_FINALIZE IRs cleanly.
+        StageIR bad = ir; bad.sink.num_project_cols = 0u; assert(!ValidateStageIR(bad, err));
+        bad = ir; bad.sink.num_order_keys = 1u; assert(!ValidateStageIR(bad, err));
+        bad = tk; bad.sink.num_project_cols = 1u; assert(!ValidateStageIR(bad, err));
+        bad = tk; bad.sink.limit_k = 0u; bad.sink.offset_m = 3u; assert(!ValidateStageIR(bad, err));
+    }
+
+    // 2. MULTI_SINK: 3-level ROLLUP(k0, k1) -> key_mask = {0b11, 0b01, 0b00} (2 grouped + 1 ungrouped).
+    {
+        StageIR ms{};
+        ms.kind = StageKind::MULTI_SINK;
+        ms.columns = {
+            {TENZZA_DTYPE_I32, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I32, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 2u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 1u, 0u, 3u, 0u, kStageNoReg, 0u},
+        };
+        ms.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_I32),
+            MakeColInstr(1u, 1u, TENZZA_DTYPE_I32),
+            MakeColInstr(2u, 2u, TENZZA_DTYPE_I64),
+            MakeColInstr(3u, 3u, TENZZA_DTYPE_F64),
+        };
+        ms.sink.kind = StageKind::MULTI_SINK;
+        ms.sink.num_keys = 2u;
+        ms.sink.key_regs[0] = 0u; ms.sink.key_dtypes[0] = TENZZA_DTYPE_I32;
+        ms.sink.key_regs[1] = 1u; ms.sink.key_dtypes[1] = TENZZA_DTYPE_I32;
+        ms.sink.num_aggs = 3u;
+        ms.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ms.sink.aggs[1] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 2u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ms.sink.aggs[2] = {TENZZA_AGG_OP_SUM_F64, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64, 3u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ms.sink.num_sub_sinks = 3u;
+        ms.sink.sub_sinks[0] = {StageAggMode::GLOBAL_HASH, 0x3u, {0u, 0u}};  // (k0, k1)
+        ms.sink.sub_sinks[1] = {StageAggMode::DIRECT_ARRAY, 0x1u, {0u, 0u}}; // (k0)
+        ms.sink.sub_sinks[2] = {StageAggMode::UNGROUPED_A0, 0x0u, {0u, 0u}}; // ()
+
+        StageIR cm1, cm2; StageLiteralBindings bm1, bm2; StageSignature sm1, sm2;
+        assert(CanonicalizeStageIR(ms, cm1, bm1, sm1, err));
+        assert(CanonicalizeStageIR(cm1, &bm1, cm2, bm2, sm2, err));
+        assert(sm1 == sm2 && cm1 == cm2);
+
+        const auto mres = emitter.Emit(cm1, sm1);
+        assert(mres.ok && mres.error.empty());
+        AssertPortableSource(mres.source);
+        assert(mres.source.find("StageMultiSinkDev") != std::string::npos);
+        assert(mres.source.find("d_msink->sinks[0u]") != std::string::npos);
+        assert(mres.source.find("d_msink->sinks[1u]") != std::string::npos);
+        assert(mres.source.find("d_msink->sinks[2u].d_partials") != std::string::npos);
+        assert(mres.source.find("probeGlobal128(") != std::string::npos);
+        assert(mres.source.find("reduceA0I128(") != std::string::npos);
+        // Single-scan guarantee: each input column is loaded ONCE inside the tile loop!
+        const std::size_t first_loop = mres.source.find("for (Word block_row = row_begin;");
+        assert(first_loop != std::string::npos);
+        assert(mres.source.find("for (Word block_row = row_begin;", first_loop + 1u) == std::string::npos);
+
+        // Fail-closed malformed MULTI_SINK cases.
+        StageIR bad = ms; bad.sink.num_sub_sinks = 1u; assert(!ValidateStageIR(bad, err));
+        bad = ms; bad.sink.num_sub_sinks = 9u; assert(!ValidateStageIR(bad, err));
+        bad = ms; bad.sink.sub_sinks[0].key_mask = 0x4u; assert(!ValidateStageIR(bad, err));
+        bad = ms; bad.sink.sub_sinks[2].agg_mode = StageAggMode::GLOBAL_HASH; assert(!ValidateStageIR(bad, err));
+        bad = ms; bad.sink.sub_sinks[0].agg_mode = StageAggMode::UNGROUPED_A0; assert(!ValidateStageIR(bad, err));
+        bad = ms; bad.sink.sub_sinks[0].agg_mode = StageAggMode::DIRECT_ARRAY;
+        assert(!CanonicalizeAndEmit(emitter, bad).ok);
     }
 }
 
@@ -1018,6 +1218,7 @@ int main() {
     TestCustomSinkOverrideStillWorks();
     TestNarrow64ToI192Arithmetic();
     TestOp2SkewResistantParity();
+    TestPostAggFinalizeAndMultiSink();
     std::puts("stage_sink_test: ALL PASSED");
     return 0;
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure host C++20/C++23 BlockTopKSink and RadixScatterSink Bricks for Modular StageIR JIT,
-// plus RegisterAllStageSinkEmitters() wiring all 4 StageEmitter sink hooks.
+// Pure host C++20/C++23 BlockTopKSink, RadixScatterSink, and PostAggFinalizeSink Bricks
+// for Modular StageIR JIT, plus RegisterAllStageSinkEmitters().
 // Zero CUDA/HIP/Metal runtime headers.
 #pragma once
 
@@ -29,7 +29,18 @@ struct StageTopKBlockCand {
 };
 static_assert(sizeof(StageTopKBlockCand) == 48u, "StageTopKBlockCand ABI size");
 
-// Emits BlockTopKSink (StageKind::TOPN_BLOCK).
+// Dynamic shared memory layout plan for BlockTopKSink / PostAggFinalize(+TopK).
+struct StageTopKSmemPlan {
+    uint32_t k_eff = 0u;
+    uint32_t cap_m = 0u;
+    uint32_t batch_b = 0u;
+    uint32_t dyn_smem_bytes = 0u;
+};
+
+// Computes 8B-aligned dynamic SMEM size for BlockTopKSink (num_keys in 1..4, k_eff in 1..512).
+StageTopKSmemPlan PlanStageTopKSmem(uint32_t num_keys, uint32_t k_eff) noexcept;
+
+// Emits BlockTopKSink (StageKind::TOPN_BLOCK) with runtime limit_k/offset_m & dynamic SMEM.
 bool EmitBlockTopKSink(BrickEmitContext &ctx,
                        uint32_t &approx_smem_bytes_out,
                        std::string &error_out);
@@ -39,7 +50,13 @@ bool EmitRadixScatterSink(BrickEmitContext &ctx,
                           uint32_t &approx_smem_bytes_out,
                           std::string &error_out);
 
-// Registers all 4 J3 sink hooks (AGG_UNGROUPED, AGG_GROUPED, TOPN_BLOCK, RADIX_SCATTER).
+// Emits PostAggFinalizeSink (StageKind::POST_AGG_FINALIZE: HAVING scatter or HAVING+BlockTopK).
+bool EmitPostAggFinalizeSink(BrickEmitContext &ctx,
+                             uint32_t &approx_smem_bytes_out,
+                             std::string &error_out);
+
+// Registers all pluggable sink hooks (AGG_UNGROUPED, AGG_GROUPED, TOPN_BLOCK, RADIX_SCATTER,
+// POST_AGG_FINALIZE, MULTI_SINK).
 void RegisterAllStageSinkEmitters(StageEmitter &emitter);
 
 } // namespace tenzza::jit

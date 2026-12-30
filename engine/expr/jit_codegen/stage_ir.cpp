@@ -48,7 +48,7 @@ public:
 };
 
 constexpr bool IsValidStageKind(StageKind kind) noexcept {
-    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageKind::RADIX_SCATTER);
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(StageKind::MULTI_SINK);
 }
 
 constexpr bool IsValidSourceKind(StageSourceKind kind) noexcept {
@@ -450,7 +450,8 @@ StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
     const uint8_t has_in_filt =
         (ir.has_input_filter_bitmask != 0u ||
          ((ir.kind == StageKind::AGG_UNGROUPED || ir.kind == StageKind::AGG_GROUPED ||
-           ir.kind == StageKind::TOPN_BLOCK || ir.kind == StageKind::RADIX_SCATTER) &&
+           ir.kind == StageKind::TOPN_BLOCK || ir.kind == StageKind::RADIX_SCATTER ||
+           ir.kind == StageKind::POST_AGG_FINALIZE || ir.kind == StageKind::MULTI_SINK) &&
           ir.sink.has_global_filter_bitmask != 0u))
             ? 1u
             : 0u;
@@ -510,13 +511,30 @@ StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
     }
 
     const auto &s = ir.sink;
+    auto hash_agg_keys_items = [&]() {
+        for (uint8_t k = 0u; k < s.num_keys; ++k) {
+            h.U8(s.key_regs[k]); h.I32(s.key_dtypes[k]); h.U8(s.key_is_dict_u32[k] != 0u ? 1u : 0u);
+            if (s.key_is_short_str128[k] != 0u) h.U8(2u);
+        }
+        for (uint8_t a = 0u; a < s.num_aggs; ++a) {
+            const auto &it = s.aggs[a];
+            h.I32(it.agg_op); h.I32(it.has_val != 0u ? it.val_dtype : TENZZA_DTYPE_I64); h.I32(it.out_dtype);
+            h.U8(it.val_reg); h.U8(it.has_val != 0u ? 1u : 0u); h.U8(it.has_filter_mask != 0u ? 1u : 0u);
+            h.U8(it.filter_mask_idx); h.U8(it.checked_i128 != 0u ? 1u : 0u); h.U8(it.val_transform);
+        }
+    };
+    auto hash_order_keys = [&]() {
+        h.U8(s.num_order_keys); h.U8(s.stable_tiebreak != 0u ? 1u : 0u);
+        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
+            h.U8(s.order_keys[k].key_reg); h.I32(s.order_keys[k].dtype);
+            h.U8(s.order_keys[k].desc != 0u ? 1u : 0u); h.U8(s.order_keys[k].nulls_first != 0u ? 1u : 0u);
+        }
+    };
     h.U8(static_cast<uint8_t>(s.kind));
     switch (s.kind) {
     case StageKind::EXPR_PROJECT:
         h.U8(s.num_project_cols); h.U8(s.dual_scalar_sum != 0u ? 1u : 0u);
-        for (uint8_t i = 0u; i < s.num_project_cols; ++i) {
-            h.U8(s.project_regs[i]); h.I32(s.project_dtypes[i]);
-        }
+        for (uint8_t i = 0u; i < s.num_project_cols; ++i) { h.U8(s.project_regs[i]); h.I32(s.project_dtypes[i]); }
         break;
     case StageKind::FILTER_BITMASK:
         break;
@@ -524,35 +542,24 @@ StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
     case StageKind::AGG_GROUPED:
         if (s.kind == StageKind::AGG_GROUPED) h.U8(0xD2u);
         h.U8(s.num_keys); h.U8(s.num_aggs); h.U8(static_cast<uint8_t>(s.agg_mode));
-        for (uint8_t k = 0u; k < s.num_keys; ++k) {
-            h.U8(s.key_regs[k]); h.I32(s.key_dtypes[k]);
-            h.U8(s.key_is_dict_u32[k] != 0u ? 1u : 0u);
-            if (s.key_is_short_str128[k] != 0u) h.U8(2u);
-        }
-        for (uint8_t a = 0u; a < s.num_aggs; ++a) {
-            const auto &item = s.aggs[a];
-            h.I32(item.agg_op);
-            h.I32(item.has_val != 0u ? item.val_dtype : TENZZA_DTYPE_I64);
-            h.I32(item.out_dtype);
-            h.U8(item.val_reg); h.U8(item.has_val != 0u ? 1u : 0u);
-            h.U8(item.has_filter_mask != 0u ? 1u : 0u); h.U8(item.filter_mask_idx);
-            h.U8(item.checked_i128 != 0u ? 1u : 0u); h.U8(item.val_transform);
-        }
+        hash_agg_keys_items();
         break;
     case StageKind::TOPN_BLOCK:
-        // KEEP limit_k & offset_m in P1-2: BlockTopKSink still bakes k_eff & cap_m into PTX.
-        // Slice P1-3 will drop them atomically when converting BlockTopKSink to runtime args.
-        h.U32(s.limit_k); h.U32(s.offset_m); h.U8(s.num_order_keys);
-        h.U8(s.stable_tiebreak != 0u ? 1u : 0u);
-        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
-            h.U8(s.order_keys[k].key_reg); h.I32(s.order_keys[k].dtype);
-            h.U8(s.order_keys[k].desc != 0u ? 1u : 0u);
-            h.U8(s.order_keys[k].nulls_first != 0u ? 1u : 0u);
-        }
+        h.U8(0xD3u); hash_order_keys(); // P1-3b: runtime limit_k/offset_m excluded from signature.
         break;
     case StageKind::RADIX_SCATTER:
         h.U8(s.num_hash_keys); h.U8(s.num_radix_bits);
         for (uint8_t k = 0u; k < s.num_hash_keys; ++k) h.U8(s.hash_key_regs[k]);
+        break;
+    case StageKind::POST_AGG_FINALIZE:
+        h.U8(0xD4u); h.U8(s.post_agg_topk != 0u ? 1u : 0u);
+        if (s.post_agg_topk != 0u) hash_order_keys();
+        else { h.U8(s.num_project_cols); for (uint8_t i = 0u; i < s.num_project_cols; ++i) { h.U8(s.project_regs[i]); h.I32(s.project_dtypes[i]); } }
+        break;
+    case StageKind::MULTI_SINK:
+        h.U8(0xD5u); h.U8(s.num_keys); h.U8(s.num_aggs); h.U8(s.num_sub_sinks);
+        hash_agg_keys_items();
+        for (uint8_t i = 0u; i < s.num_sub_sinks; ++i) { h.U8(static_cast<uint8_t>(s.sub_sinks[i].agg_mode)); h.U8(s.sub_sinks[i].key_mask); }
         break;
     }
     return h.Finish();
@@ -562,12 +569,14 @@ StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
 
 const char *StageCachePrefix(StageKind kind) noexcept {
     switch (kind) {
-    case StageKind::EXPR_PROJECT:   return "e5expr_";
-    case StageKind::FILTER_BITMASK: return "e5filt_";
+    case StageKind::EXPR_PROJECT:      return "e5expr_";
+    case StageKind::FILTER_BITMASK:    return "e5filt_";
     case StageKind::AGG_UNGROUPED:
-    case StageKind::AGG_GROUPED:    return "e5agg_";
-    case StageKind::TOPN_BLOCK:     return "e5topn_";
-    case StageKind::RADIX_SCATTER:  return "e5scat_";
+    case StageKind::AGG_GROUPED:       return "e5agg_";
+    case StageKind::TOPN_BLOCK:        return "e5topn_";
+    case StageKind::RADIX_SCATTER:     return "e5scat_";
+    case StageKind::POST_AGG_FINALIZE: return "e5post_";
+    case StageKind::MULTI_SINK:        return "e5msink_";
     }
     return "e5stage_";
 }
@@ -979,69 +988,51 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
 
     // Validate sink spec.
     const auto &s = ir.sink;
-    switch (s.kind) {
-    case StageKind::EXPR_PROJECT:
-        if (s.num_project_cols == 0u || s.num_project_cols > kStageMaxProjectCols) {
-            return Fail(error_out, "EXPR_PROJECT num_project_cols must be in 1..16");
-        }
+    auto validate_project_cols = [&]() -> bool {
+        if (s.num_project_cols == 0u || s.num_project_cols > kStageMaxProjectCols)
+            return Fail(error_out, "project num_project_cols must be in 1..16");
         for (uint8_t i = 0u; i < s.num_project_cols; ++i) {
-            if (s.project_regs[i] >= kStageMaxRegs || !reg_defined[s.project_regs[i]]) {
-                return Fail(error_out, "EXPR_PROJECT output register undefined");
-            }
-            if (!IsScalarDType(s.project_dtypes[i]) ||
-                reg_dtype[s.project_regs[i]] != s.project_dtypes[i]) {
-                return Fail(error_out, "EXPR_PROJECT output dtype mismatch");
-            }
+            if (s.project_regs[i] >= kStageMaxRegs || !reg_defined[s.project_regs[i]])
+                return Fail(error_out, "project output register undefined");
+            if (!IsScalarDType(s.project_dtypes[i]) || reg_dtype[s.project_regs[i]] != s.project_dtypes[i])
+                return Fail(error_out, "project output dtype mismatch");
         }
-        break;
-    case StageKind::FILTER_BITMASK:
-        if (ir.filters.empty() && ir.sip_bloom.enabled == 0u &&
-            ir.has_input_filter_bitmask == 0u) {
-            return Fail(error_out, "FILTER_BITMASK stage requires at least one filter source");
+        return true;
+    };
+    auto validate_order_keys = [&]() -> bool {
+        if (s.limit_k == 0u && s.offset_m != 0u)
+            return Fail(error_out, "TOPN offset_m requires limit_k >= 1");
+        if (static_cast<uint64_t>(s.limit_k) + static_cast<uint64_t>(s.offset_m) > kStageMaxTopKBound)
+            return Fail(error_out, "TOPN limit_k + offset_m exceeds kStageMaxTopKBound");
+        if (s.num_order_keys == 0u || s.num_order_keys > kStageMaxTopKKeys)
+            return Fail(error_out, "TOPN num_order_keys must be in 1..4");
+        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
+            const auto &ok = s.order_keys[k];
+            if (ok.key_reg >= kStageMaxRegs || !reg_defined[ok.key_reg])
+                return Fail(error_out, "TOPN order key register undefined");
+            if (!IsScalarDType(ok.dtype) || reg_dtype[ok.key_reg] != ok.dtype)
+                return Fail(error_out, "TOPN order key dtype must match scalar register");
         }
-        break;
-    case StageKind::AGG_UNGROUPED:
-    case StageKind::AGG_GROUPED: {
-        if (!IsValidAggMode(s.agg_mode)) {
-            return Fail(error_out, "invalid StageAggMode");
+        return true;
+    };
+    auto validate_agg_keys = [&]() -> bool {
+        for (uint8_t k = 0u; k < s.num_keys; ++k) {
+            if (s.key_regs[k] >= kStageMaxRegs || !reg_defined[s.key_regs[k]])
+                return Fail(error_out, "AGG key register undefined");
+            if (s.key_is_short_str128[k] != 0u && s.key_is_dict_u32[k] != 0u)
+                return Fail(error_out, "AGG key cannot be both short_str128 and dict_u32");
+            if (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] != TENZZA_DTYPE_VARCHAR)
+                return Fail(error_out, "AGG short_str128 key requires VARCHAR dtype");
+            const bool short_str = (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] == TENZZA_DTYPE_VARCHAR);
+            if (!IsScalarDType(s.key_dtypes[k]) && !short_str)
+                return Fail(error_out, "AGG key dtype must be scalar");
+            if (reg_dtype[s.key_regs[k]] != s.key_dtypes[k] &&
+                !(s.key_is_dict_u32[k] != 0u && reg_dtype[s.key_regs[k]] == TENZZA_DTYPE_U32))
+                return Fail(error_out, "AGG key register dtype mismatch");
         }
-        if (s.kind == StageKind::AGG_UNGROUPED) {
-            if (s.num_keys != 0u || s.agg_mode != StageAggMode::UNGROUPED_A0) {
-                return Fail(error_out, "AGG_UNGROUPED requires 0 keys and UNGROUPED_A0 mode");
-            }
-            if (s.num_aggs == 0u || s.num_aggs > kStageMaxAggs) {
-                return Fail(error_out, "AGG_UNGROUPED num_aggs must be in 1..16");
-            }
-        } else {
-            if (s.num_keys == 0u || s.num_keys > kStageMaxKeys) {
-                return Fail(error_out, "AGG_GROUPED num_keys must be in 1..8");
-            }
-            if (s.agg_mode == StageAggMode::UNGROUPED_A0) {
-                return Fail(error_out, "AGG_GROUPED cannot use UNGROUPED_A0 mode");
-            }
-            if (s.num_aggs > kStageMaxAggs) {
-                return Fail(error_out, "AGG_GROUPED num_aggs exceeds kStageMaxAggs");
-            }
-            for (uint8_t k = 0u; k < s.num_keys; ++k) {
-                if (s.key_regs[k] >= kStageMaxRegs || !reg_defined[s.key_regs[k]]) {
-                    return Fail(error_out, "AGG_GROUPED key register undefined");
-                }
-                if (s.key_is_short_str128[k] != 0u && s.key_is_dict_u32[k] != 0u) {
-                    return Fail(error_out, "AGG_GROUPED key cannot be both short_str128 and dict_u32");
-                }
-                if (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] != TENZZA_DTYPE_VARCHAR) {
-                    return Fail(error_out, "AGG_GROUPED short_str128 key requires VARCHAR dtype");
-                }
-                const bool short_str = (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] == TENZZA_DTYPE_VARCHAR);
-                if (!IsScalarDType(s.key_dtypes[k]) && !short_str) {
-                    return Fail(error_out, "AGG_GROUPED key dtype must be scalar");
-                }
-                if (reg_dtype[s.key_regs[k]] != s.key_dtypes[k] &&
-                    !(s.key_is_dict_u32[k] != 0u && reg_dtype[s.key_regs[k]] == TENZZA_DTYPE_U32)) {
-                    return Fail(error_out, "AGG_GROUPED key register dtype mismatch");
-                }
-            }
-        }
+        return true;
+    };
+    auto validate_agg_items = [&]() -> bool {
         for (uint8_t a = 0u; a < s.num_aggs; ++a) {
             const auto &item = s.aggs[a];
             if (!IsScalarDType(item.out_dtype)) return Fail(error_out, "aggregate out_dtype must be scalar");
@@ -1053,48 +1044,79 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                 if (!IsScalarDType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_VARCHAR)
                     return Fail(error_out, "aggregate val_dtype unsupported");
                 const int32_t actual_dt = reg_dtype[item.val_reg];
-                const bool dict_code_val =
-                    (item.val_dtype == TENZZA_DTYPE_VARCHAR && actual_dt == TENZZA_DTYPE_U32);
-                if (actual_dt != item.val_dtype && !dict_code_val)
+                if (actual_dt != item.val_dtype &&
+                    !(item.val_dtype == TENZZA_DTYPE_VARCHAR && actual_dt == TENZZA_DTYPE_U32))
                     return Fail(error_out, "aggregate val_reg dtype mismatch");
             }
         }
+        return true;
+    };
+    switch (s.kind) {
+    case StageKind::EXPR_PROJECT:
+        if (!validate_project_cols()) return false;
         break;
-    }
-    case StageKind::TOPN_BLOCK: {
-        if (s.limit_k == 0u) {
-            return Fail(error_out, "TOPN_BLOCK limit_k must be >= 1");
-        }
-        const uint64_t bound =
-            static_cast<uint64_t>(s.limit_k) + static_cast<uint64_t>(s.offset_m);
-        if (bound > kStageMaxTopKBound) {
-            return Fail(error_out, "TOPN_BLOCK limit_k + offset_m exceeds kStageMaxTopKBound");
-        }
-        if (s.num_order_keys == 0u || s.num_order_keys > kStageMaxTopKKeys) {
-            return Fail(error_out, "TOPN_BLOCK num_order_keys must be in 1..4");
-        }
-        for (uint8_t k = 0u; k < s.num_order_keys; ++k) {
-            const auto &ok = s.order_keys[k];
-            if (ok.key_reg >= kStageMaxRegs || !reg_defined[ok.key_reg]) {
-                return Fail(error_out, "TOPN_BLOCK order key register undefined");
-            }
-            if (!IsScalarDType(ok.dtype) || reg_dtype[ok.key_reg] != ok.dtype) {
-                return Fail(error_out, "TOPN_BLOCK order key dtype must match scalar register");
-            }
-        }
+    case StageKind::FILTER_BITMASK:
+        if (ir.filters.empty() && ir.sip_bloom.enabled == 0u && ir.has_input_filter_bitmask == 0u)
+            return Fail(error_out, "FILTER_BITMASK stage requires at least one filter source");
         break;
-    }
+    case StageKind::AGG_UNGROUPED:
+    case StageKind::AGG_GROUPED:
+        if (!IsValidAggMode(s.agg_mode)) return Fail(error_out, "invalid StageAggMode");
+        if (s.kind == StageKind::AGG_UNGROUPED) {
+            if (s.num_keys != 0u || s.agg_mode != StageAggMode::UNGROUPED_A0)
+                return Fail(error_out, "AGG_UNGROUPED requires 0 keys and UNGROUPED_A0 mode");
+            if (s.num_aggs == 0u || s.num_aggs > kStageMaxAggs)
+                return Fail(error_out, "AGG_UNGROUPED num_aggs must be in 1..16");
+        } else {
+            if (s.num_keys == 0u || s.num_keys > kStageMaxKeys)
+                return Fail(error_out, "AGG_GROUPED num_keys must be in 1..8");
+            if (s.agg_mode == StageAggMode::UNGROUPED_A0)
+                return Fail(error_out, "AGG_GROUPED cannot use UNGROUPED_A0 mode");
+            if (s.num_aggs > kStageMaxAggs) return Fail(error_out, "AGG_GROUPED num_aggs exceeds kStageMaxAggs");
+            if (!validate_agg_keys()) return false;
+        }
+        if (!validate_agg_items()) return false;
+        break;
+    case StageKind::TOPN_BLOCK:
+        if (!validate_order_keys()) return false;
+        break;
     case StageKind::RADIX_SCATTER:
-        if (s.num_hash_keys == 0u || s.num_hash_keys > kStageMaxKeys) {
+        if (s.num_hash_keys == 0u || s.num_hash_keys > kStageMaxKeys)
             return Fail(error_out, "RADIX_SCATTER num_hash_keys must be in 1..8");
-        }
-        if (s.num_radix_bits == 0u || s.num_radix_bits > 16u) {
+        if (s.num_radix_bits == 0u || s.num_radix_bits > 16u)
             return Fail(error_out, "RADIX_SCATTER num_radix_bits must be in 1..16");
-        }
         for (uint8_t k = 0u; k < s.num_hash_keys; ++k) {
-            if (s.hash_key_regs[k] >= kStageMaxRegs || !reg_defined[s.hash_key_regs[k]]) {
+            if (s.hash_key_regs[k] >= kStageMaxRegs || !reg_defined[s.hash_key_regs[k]])
                 return Fail(error_out, "RADIX_SCATTER hash_key_reg undefined");
-            }
+        }
+        break;
+    case StageKind::POST_AGG_FINALIZE:
+        if (s.post_agg_topk != 0u) {
+            if (s.num_project_cols != 0u)
+                return Fail(error_out, "POST_AGG_FINALIZE TopK mode requires num_project_cols == 0");
+            if (!validate_order_keys()) return false;
+        } else {
+            if (s.num_order_keys != 0u)
+                return Fail(error_out, "POST_AGG_FINALIZE scatter mode requires num_order_keys == 0");
+            if (!validate_project_cols()) return false;
+        }
+        break;
+    case StageKind::MULTI_SINK:
+        if (s.num_sub_sinks < 2u || s.num_sub_sinks > kStageMaxMultiSinks)
+            return Fail(error_out, "MULTI_SINK num_sub_sinks must be in 2..8");
+        if (s.num_keys > kStageMaxKeys) return Fail(error_out, "MULTI_SINK num_keys exceeds kStageMaxKeys");
+        if (s.num_aggs == 0u || s.num_aggs > kStageMaxAggs)
+            return Fail(error_out, "MULTI_SINK num_aggs must be in 1..16");
+        if (!validate_agg_keys() || !validate_agg_items()) return false;
+        for (uint8_t i = 0u; i < s.num_sub_sinks; ++i) {
+            const auto &sub = s.sub_sinks[i];
+            if (!IsValidAggMode(sub.agg_mode)) return Fail(error_out, "MULTI_SINK invalid sub_sink agg_mode");
+            if (s.num_keys < 8u && (static_cast<unsigned>(sub.key_mask) >> s.num_keys) != 0u)
+                return Fail(error_out, "MULTI_SINK sub_sink key_mask has bits beyond num_keys");
+            if (sub.key_mask == 0u && sub.agg_mode != StageAggMode::UNGROUPED_A0)
+                return Fail(error_out, "MULTI_SINK ungrouped sub_sink requires UNGROUPED_A0 mode");
+            if (sub.key_mask != 0u && sub.agg_mode == StageAggMode::UNGROUPED_A0)
+                return Fail(error_out, "MULTI_SINK grouped sub_sink cannot use UNGROUPED_A0 mode");
         }
         break;
     }
@@ -1377,61 +1399,69 @@ bool CanonicalizeStageIR(const StageIR &raw,
     // Canonicalize sink specification (remapping SSA registers & zeroing unused tail slots).
     canon.sink = StageSinkSpec{};
     canon.sink.kind = raw.sink.kind;
-    switch (raw.sink.kind) {
-    case StageKind::EXPR_PROJECT:
+    auto canon_proj = [&]() {
         canon.sink.num_project_cols = raw.sink.num_project_cols;
-        canon.sink.dual_scalar_sum = (raw.sink.dual_scalar_sum != 0u) ? 1u : 0u;
         for (uint8_t i = 0u; i < raw.sink.num_project_cols; ++i) {
             canon.sink.project_regs[i] = reg_map[raw.sink.project_regs[i]];
             canon.sink.project_dtypes[i] = raw.sink.project_dtypes[i];
         }
-        break;
-    case StageKind::FILTER_BITMASK:
-        break;
-    case StageKind::AGG_UNGROUPED:
-    case StageKind::AGG_GROUPED:
-        canon.sink.num_keys = raw.sink.num_keys;
-        canon.sink.num_aggs = raw.sink.num_aggs;
-        canon.sink.agg_mode = raw.sink.agg_mode;
-        canon.sink.has_global_filter_bitmask =
-            (raw.sink.has_global_filter_bitmask != 0u) ? 1u : 0u;
+    };
+    auto canon_order = [&]() {
+        canon.sink.limit_k = 0u; canon.sink.offset_m = 0u;
+        canon.sink.num_order_keys = raw.sink.num_order_keys;
+        canon.sink.stable_tiebreak = (raw.sink.stable_tiebreak != 0u) ? 1u : 0u;
+        for (uint8_t k = 0u; k < raw.sink.num_order_keys; ++k) {
+            StageOrderKeySpec ok = raw.sink.order_keys[k];
+            ok.key_reg = reg_map[ok.key_reg]; ok.desc = (ok.desc != 0u) ? 1u : 0u; ok.nulls_first = (ok.nulls_first != 0u) ? 1u : 0u;
+            canon.sink.order_keys[k] = ok;
+        }
+    };
+    auto canon_agg = [&]() {
+        canon.sink.num_keys = raw.sink.num_keys; canon.sink.num_aggs = raw.sink.num_aggs;
+        canon.sink.has_global_filter_bitmask = (raw.sink.has_global_filter_bitmask != 0u) ? 1u : 0u;
         canon.sink.track_overflow_flag = (raw.sink.track_overflow_flag != 0u) ? 1u : 0u;
         for (uint8_t k = 0u; k < raw.sink.num_keys; ++k) {
-            canon.sink.key_regs[k] = reg_map[raw.sink.key_regs[k]];
-            canon.sink.key_dtypes[k] = raw.sink.key_dtypes[k];
+            canon.sink.key_regs[k] = reg_map[raw.sink.key_regs[k]]; canon.sink.key_dtypes[k] = raw.sink.key_dtypes[k];
             canon.sink.key_is_dict_u32[k] = (raw.sink.key_is_dict_u32[k] != 0u) ? 1u : 0u;
             canon.sink.key_is_short_str128[k] = (raw.sink.key_is_short_str128[k] != 0u) ? 1u : 0u;
         }
         for (uint8_t a = 0u; a < raw.sink.num_aggs; ++a) {
             StageAggItemSpec item = raw.sink.aggs[a];
-            item.has_val = (item.has_val != 0u) ? 1u : 0u;
-            item.has_filter_mask = (item.has_filter_mask != 0u) ? 1u : 0u;
+            item.has_val = (item.has_val != 0u) ? 1u : 0u; item.has_filter_mask = (item.has_filter_mask != 0u) ? 1u : 0u;
             if (item.has_filter_mask == 0u) item.filter_mask_idx = 0u;
             item.checked_i128 = (item.checked_i128 != 0u) ? 1u : 0u;
             if (item.has_val == 0u) item.val_dtype = TENZZA_DTYPE_I64;
             item.val_reg = (item.has_val != 0u) ? reg_map[item.val_reg] : kStageNoReg;
             canon.sink.aggs[a] = item;
         }
+    };
+    switch (raw.sink.kind) {
+    case StageKind::EXPR_PROJECT:
+        canon.sink.dual_scalar_sum = (raw.sink.dual_scalar_sum != 0u) ? 1u : 0u; canon_proj();
+        break;
+    case StageKind::FILTER_BITMASK:
+        break;
+    case StageKind::AGG_UNGROUPED:
+    case StageKind::AGG_GROUPED:
+        canon.sink.agg_mode = raw.sink.agg_mode; canon_agg();
         break;
     case StageKind::TOPN_BLOCK:
-        canon.sink.limit_k = raw.sink.limit_k;
-        canon.sink.offset_m = raw.sink.offset_m;
-        canon.sink.num_order_keys = raw.sink.num_order_keys;
-        canon.sink.stable_tiebreak = (raw.sink.stable_tiebreak != 0u) ? 1u : 0u;
-        for (uint8_t k = 0u; k < raw.sink.num_order_keys; ++k) {
-            StageOrderKeySpec ok = raw.sink.order_keys[k];
-            ok.key_reg = reg_map[ok.key_reg];
-            ok.desc = (ok.desc != 0u) ? 1u : 0u;
-            ok.nulls_first = (ok.nulls_first != 0u) ? 1u : 0u;
-            canon.sink.order_keys[k] = ok;
-        }
+        canon.sink.has_global_filter_bitmask = (raw.sink.has_global_filter_bitmask != 0u) ? 1u : 0u; canon_order();
         break;
     case StageKind::RADIX_SCATTER:
-        canon.sink.num_hash_keys = raw.sink.num_hash_keys;
-        canon.sink.num_radix_bits = raw.sink.num_radix_bits;
-        for (uint8_t k = 0u; k < raw.sink.num_hash_keys; ++k) {
-            canon.sink.hash_key_regs[k] = reg_map[raw.sink.hash_key_regs[k]];
-        }
+        canon.sink.has_global_filter_bitmask = (raw.sink.has_global_filter_bitmask != 0u) ? 1u : 0u;
+        canon.sink.num_hash_keys = raw.sink.num_hash_keys; canon.sink.num_radix_bits = raw.sink.num_radix_bits;
+        for (uint8_t k = 0u; k < raw.sink.num_hash_keys; ++k) canon.sink.hash_key_regs[k] = reg_map[raw.sink.hash_key_regs[k]];
+        break;
+    case StageKind::POST_AGG_FINALIZE:
+        canon.sink.has_global_filter_bitmask = (raw.sink.has_global_filter_bitmask != 0u) ? 1u : 0u;
+        canon.sink.post_agg_topk = (raw.sink.post_agg_topk != 0u) ? 1u : 0u;
+        if (canon.sink.post_agg_topk != 0u) canon_order(); else canon_proj();
+        break;
+    case StageKind::MULTI_SINK:
+        canon.sink.num_sub_sinks = raw.sink.num_sub_sinks; canon_agg();
+        for (uint8_t i = 0u; i < raw.sink.num_sub_sinks; ++i)
+            canon.sink.sub_sinks[i] = {raw.sink.sub_sinks[i].agg_mode, raw.sink.sub_sinks[i].key_mask, {0u, 0u}};
         break;
     }
 

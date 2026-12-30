@@ -669,12 +669,12 @@ void PruneDeadStageInstrs(StageIR &raw_ir) {
     for (const auto &f : raw_ir.filters)
         if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) mark(static_cast<uint8_t>(f.pred_reg));
     const auto &s = raw_ir.sink;
-    if (s.kind == StageKind::EXPR_PROJECT)
+    if (s.kind == StageKind::EXPR_PROJECT || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk == 0u))
         for (uint8_t p = 0u; p < s.num_project_cols; ++p) mark(s.project_regs[p]);
-    else if (s.kind == StageKind::AGG_UNGROUPED || s.kind == StageKind::AGG_GROUPED) {
+    else if (s.kind == StageKind::AGG_UNGROUPED || s.kind == StageKind::AGG_GROUPED || s.kind == StageKind::MULTI_SINK) {
         for (uint8_t k = 0u; k < s.num_keys; ++k) mark(s.key_regs[k]);
         for (uint8_t a = 0u; a < s.num_aggs; ++a) if (s.aggs[a].has_val != 0u) mark(s.aggs[a].val_reg);
-    } else if (s.kind == StageKind::TOPN_BLOCK)
+    } else if (s.kind == StageKind::TOPN_BLOCK || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk != 0u))
         for (uint8_t k = 0u; k < s.num_order_keys; ++k) mark(s.order_keys[k].key_reg);
     else if (s.kind == StageKind::RADIX_SCATTER)
         for (uint8_t k = 0u; k < s.num_hash_keys; ++k) mark(s.hash_key_regs[k]);
@@ -947,11 +947,18 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
                 }
             }
         }
-    } else if (canonical_ir.kind == StageKind::TOPN_BLOCK) {
+    } else if (canonical_ir.kind == StageKind::TOPN_BLOCK ||
+               (canonical_ir.kind == StageKind::POST_AGG_FINALIZE && canonical_ir.sink.post_agg_topk != 0u)) {
         for (uint8_t k = 0u; k < canonical_ir.sink.num_order_keys; ++k) {
             const int32_t kdt = canonical_ir.sink.order_keys[k].dtype;
             if (!IsNumeric64(kdt) && kdt != TENZZA_DTYPE_BOOL) {
                 return FailBuild(error_out, "TOPN_BLOCK order key dtype unsupported");
+            }
+        }
+    } else if (canonical_ir.kind == StageKind::MULTI_SINK) {
+        for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a) {
+            if (canonical_ir.sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
+                return FailBuild(error_out, "MULTI_SINK COUNT_DISTINCT unsupported");
             }
         }
     }
@@ -1316,7 +1323,28 @@ bool BuildTopKStage(const StageTopKBuildInput &spec,
     raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
     PopulateRawColumns(resolved_cols, raw);
 
+    if (spec.has_sip_bloom) {
+        if (spec.sip_resolved_idx >= resolved_cols.size()) {
+            return FailBuild(error_out, "TopK SIP bloom resolved index out of range");
+        }
+        raw.sip_bloom = {1u, static_cast<uint8_t>(spec.sip_has_zonemap ? 1u : 0u), static_cast<uint16_t>(spec.sip_resolved_idx)};
+        raw.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
+    }
+
     uint8_t next_reg = 0u;
+    if (spec.filter_prog != nullptr) {
+        uint8_t pred_reg = kStageNoReg;
+        int32_t pred_dt = -1;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map,
+                                        /*allow_string_preds=*/false, raw, next_reg, pred_reg,
+                                        pred_dt, error_out)) {
+            return false;
+        }
+        if (pred_dt != TENZZA_DTYPE_BOOL) {
+            return FailBuild(error_out, "TopK filter program must output BOOL");
+        }
+        if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
+    }
     raw.sink.kind = StageKind::TOPN_BLOCK;
     raw.sink.limit_k = spec.limit_k;
     raw.sink.offset_m = spec.offset_m;

@@ -51,6 +51,7 @@ struct StageComplexityBudget {
     static constexpr uint32_t kStageMaxAggs = 16u;
     static constexpr uint32_t kStageMaxTopKBound = 512u;
     static constexpr uint32_t kStageMaxTopKKeys = 4u;
+    static constexpr uint32_t kStageMaxMultiSinks = 8u;
 };
 
 inline constexpr uint32_t kStageMaxActiveCols = StageComplexityBudget::kStageMaxActiveCols;
@@ -62,6 +63,7 @@ inline constexpr uint32_t kStageMaxAggs = StageComplexityBudget::kStageMaxAggs;
 inline constexpr uint32_t kStageMaxGroupedAggs = StageComplexityBudget::kStageMaxAggs;
 inline constexpr uint32_t kStageMaxTopKBound = StageComplexityBudget::kStageMaxTopKBound;
 inline constexpr uint32_t kStageMaxTopKKeys = StageComplexityBudget::kStageMaxTopKKeys;
+inline constexpr uint32_t kStageMaxMultiSinks = StageComplexityBudget::kStageMaxMultiSinks;
 
 enum class StageKind : uint8_t {
     EXPR_PROJECT = 0u,
@@ -69,7 +71,9 @@ enum class StageKind : uint8_t {
     AGG_UNGROUPED = 2u,
     AGG_GROUPED = 3u,
     TOPN_BLOCK = 4u,
-    RADIX_SCATTER = 5u
+    RADIX_SCATTER = 5u,
+    POST_AGG_FINALIZE = 6u,
+    MULTI_SINK = 7u
 };
 
 enum class StageSourceKind : uint8_t {
@@ -246,6 +250,14 @@ struct StageOrderKeySpec {
     bool operator==(const StageOrderKeySpec &) const = default;
 };
 
+struct StageMultiSubSinkSpec {
+    StageAggMode agg_mode = StageAggMode::UNGROUPED_A0;
+    uint8_t key_mask = 0u; // Bitmask over sink.key_regs[0..num_keys-1] (0 => UNGROUPED_A0)
+    uint8_t _pad[2] = {0u, 0u};
+
+    bool operator==(const StageMultiSubSinkSpec &) const = default;
+};
+
 struct StageSinkSpec {
     StageKind kind = StageKind::EXPR_PROJECT;
 
@@ -290,6 +302,13 @@ struct StageSinkSpec {
     uint8_t hash_key_regs[kStageMaxKeys] = {
         kStageNoReg, kStageNoReg, kStageNoReg, kStageNoReg,
         kStageNoReg, kStageNoReg, kStageNoReg, kStageNoReg};
+
+    // PostAggFinalize (POST_AGG_FINALIZE: 0=HAVING scatter, 1=HAVING+inline BlockTopK)
+    // & MultiSink (MULTI_SINK: ROLLUP / CUBE / GROUPING SETS, 2..8 sub-sinks).
+    uint8_t post_agg_topk = 0u;
+    uint8_t num_sub_sinks = 0u;
+    uint8_t _pad4[2] = {0u, 0u};
+    StageMultiSubSinkSpec sub_sinks[kStageMaxMultiSinks] = {};
 
     bool operator==(const StageSinkSpec &) const = default;
 };

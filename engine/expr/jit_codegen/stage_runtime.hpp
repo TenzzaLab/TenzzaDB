@@ -75,6 +75,11 @@ struct StageAggBuildInput {
 
 struct StageTopKBuildInput {
     bool has_input_filter_bitmask = false;
+    bool has_sip_bloom = false;
+    uint32_t sip_resolved_idx = 0u;
+    bool sip_has_zonemap = false;
+    const TenzzaExprProgramDesc *filter_prog = nullptr;
+    std::vector<uint32_t> filter_col_map;
     uint32_t limit_k = 0u;
     uint32_t offset_m = 0u;
     uint8_t stable_tiebreak = 1u;

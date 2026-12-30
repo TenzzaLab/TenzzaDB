@@ -43,13 +43,6 @@ inline bool HipFailTopK(hipError_t e) noexcept {
     return true;
 }
 
-inline uint64_t NextPow2TopK(uint64_t v) noexcept {
-    if (v <= 1ULL) return 1ULL;
-    --v;
-    v |= v >> 1u; v |= v >> 2u; v |= v >> 4u; v |= v >> 8u; v |= v >> 16u; v |= v >> 32u;
-    return v + 1ULL;
-}
-
 inline bool IsFixed64SortDType(int32_t dt) noexcept {
     return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL;
 }
@@ -219,6 +212,8 @@ __global__ void StageTopKGlobalMergeKernel(const StageTopKBlockCand *__restrict_
                 MergeTopKBitonicMerge(v_best, 256u, 256u, false, num_keys, tid);
                 MergeTopKBitonicMerge(v_best, 0u, 512u, true, num_keys, tid);
             }
+        } else {
+            __syncthreads();
         }
     }
 
@@ -241,14 +236,15 @@ __global__ void StageTopKGlobalMergeKernel(const StageTopKBlockCand *__restrict_
 
 } // namespace
 
-int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
-                             const TenzzaSortPlanDesc *plan,
-                             const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
-                             const uint64_t *d_filter_bitmask_or_null,
-                             uint32_t *d_out_row_ids,
-                             uint64_t *h_out_count,
-                             int32_t device_id,
-                             bool *out_handled) {
+int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
+                                       const TenzzaSortPlanDesc *plan,
+                                       const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
+                                       const TenzzaExprProgramDesc *filter_prog_or_null,
+                                       const uint64_t *d_filter_bitmask_or_null,
+                                       uint32_t *d_out_row_ids,
+                                       uint64_t *h_out_count,
+                                       int32_t device_id,
+                                       bool *out_handled) {
     if (!out_handled) return TENZZA_SORT_ERR_INVALID_ARG;
     *out_handled = false;
 
@@ -269,6 +265,21 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
         return TENZZA_SORT_OK;
     }
     if (tenzza::runtime::IsSpecializationsDisabledEffective(nullptr)) return TENZZA_SORT_OK;
+    if (filter_prog_or_null != nullptr) {
+        if (filter_prog_or_null->collation_is_non_binary != 0u) {
+            *out_handled = true;
+            return TENZZA_SORT_ERR_NON_BINARY_COLLATION;
+        }
+        if (tenzza::runtime::IsSpecializationsDisabledEffective(filter_prog_or_null)) {
+            return TENZZA_SORT_OK;
+        }
+        if (filter_prog_or_null->num_instructions == 0u ||
+            filter_prog_or_null->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS ||
+            filter_prog_or_null->num_inputs > input_table->num_cols ||
+            filter_prog_or_null->output_dtype != TENZZA_DTYPE_BOOL) {
+            return TENZZA_SORT_OK;
+        }
+    }
 
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
         const TenzzaSortKeySpec &ks = plan->keys[k];
@@ -314,6 +325,17 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
     tspec.offset_m = static_cast<uint32_t>(plan->offset_m);
     tspec.stable_tiebreak = (plan->stable_tiebreak != 0u) ? 1u : 0u;
     tspec.num_keys = plan->num_keys;
+    if (filter_prog_or_null != nullptr) {
+        const uint32_t eff_in = (filter_prog_or_null->num_inputs > 0u)
+                                    ? static_cast<uint32_t>(filter_prog_or_null->num_inputs)
+                                    : input_table->num_cols;
+        if (eff_in > input_table->num_cols ||
+            !col_tbl.ResolveProgramInputs(*filter_prog_or_null, input_table->cols, eff_in,
+                                          tspec.filter_col_map)) {
+            return TENZZA_SORT_OK;
+        }
+        tspec.filter_prog = filter_prog_or_null;
+    }
 
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
         const TenzzaSortKeySpec &ks = plan->keys[k];
@@ -369,7 +391,13 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
     col_tbl.PopulateKernelColsHost(built, h_kcols);
 
     const uint32_t k_eff = tspec.limit_k + tspec.offset_m;
-    const uint32_t cap_m = static_cast<uint32_t>(NextPow2TopK(k_eff < 16u ? 16u : k_eff));
+    const StageTopKSmemPlan smem_plan = PlanStageTopKSmem(tspec.num_keys, k_eff);
+    if (smem_plan.dyn_smem_bytes == 0u ||
+        smem_plan.dyn_smem_bytes > module->MaxDynamicSharedMemoryBytes() ||
+        !module->SetMaxDynamicSharedMemoryBytes(smem_plan.dyn_smem_bytes)) {
+        return TENZZA_SORT_OK;
+    }
+    const uint32_t cap_m = smem_plan.cap_m;
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
     const uint32_t hw_cap = std::max<uint32_t>(256u, prof.multiprocessor_count * 8u);
     const uint32_t grid_cap = std::min<uint32_t>(hw_cap, (k_eff > 128u) ? 128u : 256u);
@@ -441,9 +469,14 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
     const uint32_t *d_abort_flag =
         const_cast<const uint32_t *>(tenzza::runtime::GetActiveThreadCancelFlag());
     const uint8_t *d_string_preds = nullptr;
+    uint32_t limit_k_arg = tspec.limit_k;
+    uint32_t offset_m_arg = tspec.offset_m;
     void *kargs[] = {&d_kcols, &d_consts, &d_in_filt, &num_rows_arg, &d_cands,
-                     &d_block_counts, &d_flags, &d_abort_flag, &d_string_preds};
-    if (!module->Launch(grid, kTopKBlockThreads, stream, kargs)) return TENZZA_SORT_OK;
+                     &d_block_counts, &d_flags, &d_abort_flag, &d_string_preds,
+                     &limit_k_arg, &offset_m_arg};
+    if (!module->Launch(grid, kTopKBlockThreads, stream, kargs, smem_plan.dyn_smem_bytes)) {
+        return TENZZA_SORT_OK;
+    }
 
     StageTopKGlobalMergeKernel<<<1u, kTopKBlockThreads, 0, stream>>>(
         d_cands, total_cands, cap_m, k_eff, tspec.offset_m, tspec.limit_k, tspec.num_keys,
@@ -467,6 +500,19 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
     *h_out_count = static_cast<uint64_t>(h_res[2]);
     *out_handled = true;
     return TENZZA_SORT_OK;
+}
+
+int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
+                             const TenzzaSortPlanDesc *plan,
+                             const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
+                             const uint64_t *d_filter_bitmask_or_null,
+                             uint32_t *d_out_row_ids,
+                             uint64_t *h_out_count,
+                             int32_t device_id,
+                             bool *out_handled) {
+    return TryRunStageBlockTopKWithFilter(input_table, plan, key_expr_progs_or_null, nullptr,
+                                          d_filter_bitmask_or_null, d_out_row_ids, h_out_count,
+                                          device_id, out_handled);
 }
 
 } // namespace tenzza::jit
