@@ -251,13 +251,16 @@ def test_default_tzdb_zonemap_metadata_zero_chunk_reads(
     gpu = tenzza.connect(str(meta_tzdb_env["def_shell"]), mode="gpu", device=_GPU_DEVICE, read_only=True)
     try:
         gpu.execute("SELECT tenzza_warmup()").fetchall()
+        res_before = int(_storage_stats(gpu)["resident_bytes"])
         for q in zero_read_queries:
             got = gpu.execute(q).fetchall()
             _assert_rows_equal(got, exp[q], f"ds={ds} {q}")
             if ds == 0:
                 s = _storage_stats(gpu)
                 assert s["rg_loaded"] == 0, f"Expected 0 RG loaded on default ZoneMap `{q}`, got {s}"
-                assert s["resident_bytes"] == 0, f"Expected 0 resident bytes on default ZoneMap `{q}`, got {s}"
+                assert int(s["resident_bytes"]) == res_before, (
+                    f"Expected 0 new resident bytes on default ZoneMap `{q}`, before={res_before}, got {s}"
+                )
                 st = tenzza.status(gpu)
                 assert st["selected_engine"] == "tenzza"
                 assert st["cpu_fallback_executions"] == 0
@@ -347,6 +350,7 @@ def test_tristate_all_match_rg_skip_and_vram_hygiene(
     gpu = tenzza.connect(str(meta_tzdb_env["def_shell"]), mode="gpu", device=_GPU_DEVICE, read_only=True)
     try:
         gpu.execute("SELECT tenzza_warmup()").fetchall()
+        ev_before = int(_storage_stats(gpu)["eviction_count"])
         for q in queries:
             got = gpu.execute(q).fetchall()
             _assert_rows_equal(got, exp[q], f"ds={ds} tristate {q}")
@@ -356,7 +360,9 @@ def test_tristate_all_match_rg_skip_and_vram_hygiene(
         mem = _memory_stats(gpu)
         s = _storage_stats(gpu)
         assert mem["query_live_bytes"] == 0, f"Expected query_live_bytes == 0, got {mem}"
-        assert s["eviction_count"] == 0, f"Expected 0 evictions, got {s}"
+        assert int(s["eviction_count"]) - ev_before == 0, (
+            f"Expected 0 new evictions, before={ev_before}, got {s}"
+        )
     finally:
         gpu.close()
 

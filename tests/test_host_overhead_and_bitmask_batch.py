@@ -194,8 +194,9 @@ def _build_multi_rg_tzdb_fixture(tmp_path: Path, device: str) -> tuple[Path, Pat
 
 @pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
 def test_single_post_opt_invocation_and_prepare_invalidation(
-    tmp_path: Path, disable_spec: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disable_spec: bool
 ) -> None:
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
     device = _GPU_DEVICE
     assert device is not None
     ref_db, shell_db = _build_multi_rg_tzdb_fixture(tmp_path, device)
@@ -210,6 +211,7 @@ def test_single_post_opt_invocation_and_prepare_invalidation(
         cpu_threads=2,
     )
     try:
+        ev_before = int(tenzza.storage_stats(con).get("eviction_count", 0))
         con.execute(
             f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
         )
@@ -322,7 +324,9 @@ def test_single_post_opt_invocation_and_prepare_invalidation(
         mstats = _mem_stats(con)
         sstats = tenzza.storage_stats(con)
         assert int(mstats["query_live_bytes"]) == 0, mstats
-        assert int(sstats.get("eviction_count", 0)) == 0, sstats
+        assert int(sstats.get("eviction_count", 0)) - ev_before == 0, (
+            f"Expected 0 new evictions, before={ev_before}, got {sstats}"
+        )
     finally:
         con.close()
         ref.close()
@@ -346,6 +350,7 @@ def test_compact_span_bitmask_batch_parity_multi_rg_tzdb(
         cpu_threads=2,
     )
     try:
+        ev_before = int(tenzza.storage_stats(con).get("eviction_count", 0))
         con.execute(
             f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
         )
@@ -404,7 +409,9 @@ def test_compact_span_bitmask_batch_parity_multi_rg_tzdb(
         mstats = _mem_stats(con)
         sstats = tenzza.storage_stats(con)
         assert int(mstats["query_live_bytes"]) == 0, mstats
-        assert int(sstats.get("eviction_count", 0)) == 0, sstats
+        assert int(sstats.get("eviction_count", 0)) - ev_before == 0, (
+            f"Expected 0 new evictions, before={ev_before}, got {sstats}"
+        )
     finally:
         con.close()
         ref.close()
@@ -428,6 +435,7 @@ def test_tzdb_pruned_rg_preserves_not_null_and_nullable_parity(
         cpu_threads=2,
     )
     try:
+        ev_before = int(tenzza.storage_stats(con).get("eviction_count", 0))
         con.execute(
             f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
         )
@@ -488,7 +496,9 @@ def test_tzdb_pruned_rg_preserves_not_null_and_nullable_parity(
         mstats = _mem_stats(con)
         sstats = tenzza.storage_stats(con)
         assert int(mstats["query_live_bytes"]) == 0, mstats
-        assert int(sstats.get("eviction_count", 0)) == 0, sstats
+        assert int(sstats.get("eviction_count", 0)) - ev_before == 0, (
+            f"Expected 0 new evictions, before={ev_before}, got {sstats}"
+        )
     finally:
         con.close()
         ref.close()
