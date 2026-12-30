@@ -259,18 +259,36 @@ __device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { __hip_atomic_
 __device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT); }
 __device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
 __device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { unsigned long long e = cmp; __hip_atomic_compare_exchange_strong(reinterpret_cast<unsigned long long*>(p), &e, val, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); return Word(e); }
+__device__ __forceinline__ Word loadAcquireCtaU64(const Word* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP); }
+__device__ __forceinline__ void storeReleaseCtaU64(Word* p, Word v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP); }
+__device__ __forceinline__ uint32_t loadAcquireCtaU32(const uint32_t* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP); }
+__device__ __forceinline__ void storeReleaseCtaU32(uint32_t* p, uint32_t v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP); }
+__device__ __forceinline__ Word loadRelaxedCtaU64(const Word* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); }
+__device__ __forceinline__ void storeRelaxedCtaU64(Word* p, Word v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); }
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 __device__ __forceinline__ Word loadAcquireU64(const Word* p) { Word v; asm volatile("ld.acquire.gpu.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { asm volatile("st.release.gpu.b64 [%0], %1;" :: "l"(p), "l"(v) : "memory"); }
 __device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { uint32_t v; asm volatile("ld.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { asm volatile("st.release.gpu.b32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 __device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { Word r; asm volatile("atom.acquire.gpu.cas.b64 %0, [%1], %2, %3;" : "=l"(r) : "l"(p), "l"(cmp), "l"(val) : "memory"); return r; }
+__device__ __forceinline__ Word loadAcquireCtaU64(const Word* p) { Word v; asm volatile("atom.acquire.cta.add.u64 %0, [%1], %2;" : "=l"(v) : "l"(p), "l"(0ULL) : "memory"); return v; }
+__device__ __forceinline__ void storeReleaseCtaU64(Word* p, Word v) { Word o; asm volatile("atom.release.cta.exch.b64 %0, [%1], %2;" : "=l"(o) : "l"(p), "l"(v) : "memory"); }
+__device__ __forceinline__ uint32_t loadAcquireCtaU32(const uint32_t* p) { uint32_t v; asm volatile("atom.acquire.cta.add.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "r"(0u) : "memory"); return v; }
+__device__ __forceinline__ void storeReleaseCtaU32(uint32_t* p, uint32_t v) { uint32_t o; asm volatile("atom.release.cta.exch.b32 %0, [%1], %2;" : "=r"(o) : "l"(p), "r"(v) : "memory"); }
+__device__ __forceinline__ Word loadRelaxedCtaU64(const Word* p) { Word v; asm volatile("atom.relaxed.cta.add.u64 %0, [%1], %2;" : "=l"(v) : "l"(p), "l"(0ULL) : "memory"); return v; }
+__device__ __forceinline__ void storeRelaxedCtaU64(Word* p, Word v) { Word o; asm volatile("atom.relaxed.cta.exch.b64 %0, [%1], %2;" : "=l"(o) : "l"(p), "l"(v) : "memory"); }
 #else
-__device__ __forceinline__ Word loadAcquireU64(const Word* p) { return atomicAddU64(const_cast<Word*>(p), 0ULL); }
-__device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { atomicExch(reinterpret_cast<unsigned long long*>(p), (unsigned long long)v); }
-__device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { return atomicAdd(const_cast<uint32_t*>(p), 0u); }
-__device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { atomicExch(p, v); }
-__device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { return atomicCasU64(p, cmp, val); }
+__device__ __forceinline__ Word loadAcquireU64(const Word* p) { const Word v = atomicAddU64(const_cast<Word*>(p), 0ULL); __threadfence(); return v; }
+__device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { __threadfence(); atomicExch(reinterpret_cast<unsigned long long*>(p), (unsigned long long)v); }
+__device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { const uint32_t v = atomicAdd(const_cast<uint32_t*>(p), 0u); __threadfence(); return v; }
+__device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { __threadfence(); atomicExch(p, v); }
+__device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { const Word r = atomicCasU64(p, cmp, val); __threadfence(); return r; }
+__device__ __forceinline__ Word loadAcquireCtaU64(const Word* p) { const Word v = atomicAddU64(const_cast<Word*>(p), 0ULL); __threadfence_block(); return v; }
+__device__ __forceinline__ void storeReleaseCtaU64(Word* p, Word v) { __threadfence_block(); atomicExch(reinterpret_cast<unsigned long long*>(p), (unsigned long long)v); }
+__device__ __forceinline__ uint32_t loadAcquireCtaU32(const uint32_t* p) { const uint32_t v = atomicAdd(const_cast<uint32_t*>(p), 0u); __threadfence_block(); return v; }
+__device__ __forceinline__ void storeReleaseCtaU32(uint32_t* p, uint32_t v) { __threadfence_block(); atomicExch(p, v); }
+__device__ __forceinline__ Word loadRelaxedCtaU64(const Word* p) { return atomicAddU64(const_cast<Word*>(p), 0ULL); }
+__device__ __forceinline__ void storeRelaxedCtaU64(Word* p, Word v) { atomicExch(reinterpret_cast<unsigned long long*>(p), (unsigned long long)v); }
 #endif
 )rtc";
 

@@ -817,6 +817,7 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
     }
 
     std::array<bool, kStageMaxRegs> reg_defined{};
+    std::array<bool, kStageMaxRegs> reg_is_short_str{};
     std::array<int32_t, kStageMaxRegs> reg_dtype{};
     reg_dtype.fill(-1);
     std::vector<bool> probe_fired(ir.probes.size(), false);
@@ -916,6 +917,12 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
 
         reg_defined[ins.dst_reg] = true;
         reg_dtype[ins.dst_reg] = static_cast<int32_t>(ins.result_dtype);
+        if (ins.opcode == TENZZA_EOP_COLUMN) {
+            reg_is_short_str[ins.dst_reg] =
+                (GetActiveColInput(ir, ins.load_id).source_kind == StageSourceKind::VARCHAR_SHORT_STR128);
+        } else if (ins.opcode == TENZZA_EOP_REFERENCE) {
+            reg_is_short_str[ins.dst_reg] = reg_is_short_str[ins.src0_reg];
+        }
     }
 
     if (!fire_ready_probes()) return false;
@@ -1019,6 +1026,12 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                 if (s.key_regs[k] >= kStageMaxRegs || !reg_defined[s.key_regs[k]]) {
                     return Fail(error_out, "AGG_GROUPED key register undefined");
                 }
+                if (s.key_is_short_str128[k] != 0u && s.key_is_dict_u32[k] != 0u) {
+                    return Fail(error_out, "AGG_GROUPED key cannot be both short_str128 and dict_u32");
+                }
+                if (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] != TENZZA_DTYPE_VARCHAR) {
+                    return Fail(error_out, "AGG_GROUPED short_str128 key requires VARCHAR dtype");
+                }
                 const bool short_str = (s.key_is_short_str128[k] != 0u && s.key_dtypes[k] == TENZZA_DTYPE_VARCHAR);
                 if (!IsScalarDType(s.key_dtypes[k]) && !short_str) {
                     return Fail(error_out, "AGG_GROUPED key dtype must be scalar");
@@ -1035,6 +1048,8 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
             if (item.has_val != 0u) {
                 if (item.val_reg >= kStageMaxRegs || !reg_defined[item.val_reg])
                     return Fail(error_out, "aggregate val_reg undefined");
+                if (reg_is_short_str[item.val_reg])
+                    return Fail(error_out, "aggregate val_reg unsupported on VARCHAR_SHORT_STR128");
                 if (!IsScalarDType(item.val_dtype) && item.val_dtype != TENZZA_DTYPE_VARCHAR)
                     return Fail(error_out, "aggregate val_dtype unsupported");
                 const int32_t actual_dt = reg_dtype[item.val_reg];

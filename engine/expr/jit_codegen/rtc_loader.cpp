@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <dlfcn.h>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -110,8 +111,6 @@ struct Rtc {
     int (*current)(int *) = nullptr;
     int (*set)(int) = nullptr;
     int (*load)(void **, const void *) = nullptr;
-    int (*dev_attr)(int *, int, int) = nullptr;
-    int (*func_set_attr)(const void *, int, int) = nullptr;
 
     void ResolveAll() {
         compiler_ready =
@@ -129,8 +128,6 @@ struct Rtc {
             driver.Resolve(lookup, "hipModuleGetFunction") &&
             driver.Resolve(launch, "hipModuleLaunchKernel") &&
             driver.Resolve(unload, "hipModuleUnload");
-        (void)driver.Resolve(dev_attr, "hipDeviceGetAttribute");
-        (void)driver.Resolve(func_set_attr, "hipFuncSetAttribute");
     }
 #endif
 };
@@ -250,6 +247,7 @@ struct CompiledJitModule::State {
     uint32_t default_dyn_smem = 49152u;
     uint32_t max_dyn_smem = 49152u;
     mutable std::atomic<uint32_t> configured_dyn_smem{49152u};
+    mutable std::mutex smem_mu;
 #ifndef TENZZA_GPU_BACKEND_ROCM
     void *context = nullptr;
 
@@ -276,15 +274,16 @@ struct CompiledJitModule::State {
     }
 
     bool ConfigureDynSmem(uint32_t bytes) const {
-        uint32_t cur = configured_dyn_smem.load(std::memory_order_acquire);
-        if (bytes <= cur) return true;
+        if (bytes <= configured_dyn_smem.load(std::memory_order_acquire)) return true;
         if (bytes > max_dyn_smem || !api->func_set_attr || !context) return false;
+        std::lock_guard<std::mutex> lk(smem_mu);
+        if (bytes <= configured_dyn_smem.load(std::memory_order_relaxed)) return true;
         if (api->push(context) != 0) return false;
         const int rc = api->func_set_attr(function, 8, static_cast<int>(bytes));
         void *popped = nullptr;
         const int pop_rc = api->pop(&popped);
         if (rc != 0 || pop_rc != 0) return false;
-        while (cur < bytes && !configured_dyn_smem.compare_exchange_weak(cur, bytes, std::memory_order_acq_rel)) {}
+        configured_dyn_smem.store(bytes, std::memory_order_release);
         return true;
     }
 
@@ -300,20 +299,18 @@ struct CompiledJitModule::State {
 #else
     bool Load(const void *data, const char *entry) {
         if (api->load(&module, data) != 0 || api->lookup(&function, module, entry) != 0) return false;
-        int def_b = 65536;
-        if (api->dev_attr && (api->dev_attr(&def_b, 66, device) != 0 || def_b <= 0)) def_b = 65536;
-        default_dyn_smem = max_dyn_smem = static_cast<uint32_t>(def_b);
+        // GCN/CDNA/RDNA per-workgroup LDS is 64 KiB; reserve 16 KiB for static shared state
+        // (CompCache / block partials) so static + dynamic LDS stays <= 64 KiB without relying on
+        // ROCm-version-dependent hipDeviceAttribute_t ordinals or host-stub hipFuncSetAttribute.
+        constexpr uint32_t kRocmLdsBytes = 65536u;
+        constexpr uint32_t kRocmStaticSmemReserveBytes = 16384u;
+        default_dyn_smem = max_dyn_smem = kRocmLdsBytes - kRocmStaticSmemReserveBytes;
         configured_dyn_smem.store(default_dyn_smem, std::memory_order_relaxed);
         return true;
     }
 
     bool ConfigureDynSmem(uint32_t bytes) const {
-        if (bytes <= configured_dyn_smem.load(std::memory_order_acquire)) return true;
-        if (bytes > max_dyn_smem || !api->func_set_attr) return false;
-        if (api->func_set_attr(function, 8, static_cast<int>(bytes)) != 0) return false;
-        uint32_t cur = configured_dyn_smem.load(std::memory_order_acquire);
-        while (cur < bytes && !configured_dyn_smem.compare_exchange_weak(cur, bytes, std::memory_order_acq_rel)) {}
-        return true;
+        return bytes <= max_dyn_smem;
     }
 
     ~State() {

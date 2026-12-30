@@ -1303,15 +1303,15 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
             BumpAlloc dba(dist_buf.As<uint8_t>(), dist_bytes);
             StageAggSoaDev h_dsoa{};
             dist_sg.Arm(stream);
+            std::memcpy(h_stage + off_flags, &dcap, sizeof(uint64_t));
             for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
                 if (sink.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
                 auto &p = h_dsoa.ptrs[a];
                 if (!(p.u64_b = dba.Alloc<uint64_t>(static_cast<size_t>(dcap))) ||
                     !(p.u64_c = dba.Alloc<uint64_t>(static_cast<size_t>(dcap))) ||
                     !(p.u64_d = dba.Alloc<uint64_t>(1u)) ||
-                    HipFail(hipMemsetAsync(p.u64_b, 0xFF, static_cast<size_t>(dcap) * sizeof(uint64_t), stream))) return TENZZA_AGG_OK;
-                std::memcpy(h_stage + off_flags, &dcap, sizeof(uint64_t));
-                if (HipFail(hipMemcpyAsync(p.u64_d, h_stage + off_flags, sizeof(uint64_t), hipMemcpyHostToDevice, stream))) return TENZZA_AGG_OK;
+                    HipFail(hipMemsetAsync(p.u64_b, 0xFF, static_cast<size_t>(dcap) * sizeof(uint64_t), stream)) ||
+                    HipFail(hipMemcpyAsync(p.u64_d, h_stage + off_flags, sizeof(uint64_t), hipMemcpyHostToDevice, stream))) return TENZZA_AGG_OK;
             }
             std::memcpy(h_stage + off_dsoa, &h_dsoa, sizeof(StageAggSoaDev));
             if (HipFail(hipMemcpyAsync(d_dsoa, h_stage + off_dsoa, sizeof(StageAggSoaDev), hipMemcpyHostToDevice, stream))) return TENZZA_AGG_OK;
@@ -1358,7 +1358,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
         result_inout->executed_variant = TENZZA_AGG_VARIANT_A0_TREE_RLE;
         result_inout->spill_triggered = 0u;
         result_inout->partitions_processed = 0u;
-        result_inout->peak_scratch_bytes = std::max<uint64_t>(result_inout->peak_scratch_bytes, stage_bytes);
+        result_inout->peak_scratch_bytes = std::max<uint64_t>(result_inout->peak_scratch_bytes, stage_bytes + dist_bytes);
         for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
             result_inout->out_agg_cols[a].row_count = 1ULL;
             result_inout->out_agg_cols[a].has_nulls = (h_flags[2u + a] != 0u) ? 1u : 0u;
@@ -1553,7 +1553,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
         if (tenzza::runtime::IsActiveThreadCancelled()) { *out_handled = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
         if (h_f[0] != 0u) { PropagateExternalOverflow(stream, d_ext_ovf); *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
         if (h_f[1] != 0u) {
-            if (!reuse_shared_ht && !is_direct && !any_checked_i128 && ht_cap < max_ht_cap) { ht_cap = max_ht_cap; continue; }
+            if (!reuse_shared_ht && !is_direct && !any_checked_i128 && h_f[1] == 1u && ht_cap < max_ht_cap) { ht_cap = max_ht_cap; continue; }
             return TENZZA_AGG_OK;
         }
         if (!reuse_shared_ht) out_groups = h_f[2];

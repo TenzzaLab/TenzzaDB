@@ -66,7 +66,13 @@ void AssertPortableSource(const std::string &src) {
     assert(src.find("__syncwarp") == std::string::npos);
     assert(src.find("__any_sync") == std::string::npos);
     assert(src.find("__all_sync") == std::string::npos);
-    assert(src.find("__threadfence()") == std::string::npos);
+    // Zero __threadfence() in AggSink helpers/kernels (only permitted inside dialect pre-SM70 #else guard).
+    const std::size_t body_pos = src.find("struct StageAggSoaSlotPtrs");
+    const std::size_t entry_pos = src.find("extern \"C\" __global__");
+    const std::size_t check_from = (body_pos != std::string::npos) ? body_pos : entry_pos;
+    assert(check_from != std::string::npos);
+    assert(src.find("__threadfence()", check_from) == std::string::npos);
+    assert(src.find("__threadfence_block()", check_from) == std::string::npos);
 }
 
 void AssertNoBitOverlap(const StageKeyPackPlan &plan) {
@@ -398,6 +404,11 @@ void TestGroupedAggSinks() {
         assert(res.source.find("coal_c0") != std::string::npos);
         assert(res.source.find("storeReleaseU64(") != std::string::npos);
         assert(res.source.find("loadAcquireU64(") != std::string::npos);
+        // P0-1: CTA acquire/release ordering on SMEM_HASH 128b, zero atomicExch on rk0/rk1.
+        assert(res.source.find("storeReleaseCtaU64(") != std::string::npos);
+        assert(res.source.find("loadAcquireCtaU64(") != std::string::npos);
+        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk0[") == std::string::npos);
+        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk1[") == std::string::npos);
     }
 
     // 2. SmemHashAggSink: 6-key 192b + 8 I128 aggs (with checked I128) stays <= 36 KiB SMEM; 16 aggs supported!
@@ -431,6 +442,9 @@ void TestGroupedAggSinks() {
         assert(res.source.find("atomicMinMaxI128(") != std::string::npos);
         assert(res.source.find("storeReleaseU32(") != std::string::npos);
         assert(res.source.find("loadAcquireU32(") != std::string::npos);
+        assert(res.source.find("storeReleaseCtaU32(") != std::string::npos);
+        assert(res.source.find("loadAcquireCtaU32(") != std::string::npos);
+        assert(res.source.find("atomicExch(reinterpret_cast<unsigned long long*>(&rk2[") == std::string::npos);
         assert(res.source.find("const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;") != std::string::npos);
         assert(res.source.find("if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi)") != std::string::npos);
 
@@ -935,6 +949,9 @@ void TestOp2SkewResistantParity() {
         assert(res.source.find("atomicAddU64(&d_soa->ptrs[1u].u64_d[gslot], 1ULL)") != std::string::npos);
         assert(res.source.find("warpDedupLeaderPair(") != std::string::npos);
         assert(res.source.find("__match_any_sync(") != std::string::npos);
+        // P0-2: insertDistinctPair uses single-exit reconvergent loop (no early return inside probe loop).
+        assert(res.source.find("bool done = false, inserted = false;") != std::string::npos);
+        assert(res.source.find("for (Word st = 0ULL; st < max_p && !done; )") != std::string::npos);
 
         // SMEM_HASH fails closed with COUNT_DISTINCT.
         StageIR smem_cd = ir;
@@ -971,6 +988,21 @@ void TestOp2SkewResistantParity() {
         assert(res.source.find("StageVarcharFlatDesc") != std::string::npos);
         assert(res.source.find("packShortStrKey128(") != std::string::npos);
         assert(res.source.find("probeGlobal128(") != std::string::npos);
+
+        // P2-3: Fail closed on mutually exclusive short_str128 + dict_u32, and COUNT_DISTINCT over VARCHAR_SHORT_STR128.
+        {
+            StageIR bad_both = ir;
+            bad_both.sink.key_is_dict_u32[0] = 1u;
+            std::string verr;
+            assert(!ValidateStageIR(bad_both, verr));
+        }
+        {
+            StageIR bad_cd = ir;
+            bad_cd.sink.num_aggs = 1u;
+            bad_cd.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_DISTINCT, TENZZA_DTYPE_VARCHAR, TENZZA_DTYPE_I64, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+            std::string verr;
+            assert(!ValidateStageIR(bad_cd, verr));
+        }
     }
 }
 

@@ -162,19 +162,25 @@ void EmitOrderHelpers(bool need_f32, bool need_f64, string &out) {
 
 void EmitInsertDistinctHelper(string &out) {
     out += R"rtc(__device__ __noinline__ bool insertDistinctPair(Word* d_meta, Word* d_vals, Word dcap, uint32_t gslot, Word val_ord, uint32_t* d_fb) {
-    if (!d_meta || !d_vals || !dcap || (dcap & (dcap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return false; }
+    if (!d_meta || !d_vals || !dcap || (dcap & (dcap - 1ULL))) { if (d_fb) atomicOr(d_fb, 2u); return false; }
     const Word h = combineHash64(splitMix64(Word(gslot) + 1ULL), splitMix64(val_ord)), pend = (((h >> 33u) & 0x7FFFFFFFULL) << 33u) | Word(gslot), pub = pend | (1ULL << 32u), mask = dcap - 1ULL, max_p = (dcap < 256ULL) ? dcap : 256ULL;
-    Word sl = h & mask; uint32_t retries = 0u;
+    Word sl = h & mask; uint32_t retries = 0u; bool done = false, inserted = false;
     #pragma unroll 1
-    for (Word st = 0ULL; st < max_p; ) {
+    for (Word st = 0ULL; st < max_p && !done; ) {
         Word cur = loadAcquireU64(&d_meta[sl]);
-        if (cur == ~0ULL) { if (atomicCasU64(&d_meta[sl], ~0ULL, pend) == ~0ULL) { d_vals[sl] = val_ord; storeReleaseU64(&d_meta[sl], pub); return true; } cur = loadAcquireU64(&d_meta[sl]); }
-        if ((cur & ~(1ULL << 32u)) == pend) {
-            if (cur & (1ULL << 32u)) { if (d_vals[sl] == val_ord) return false; sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
-            else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return false; }
-        } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
+        if (cur == ~0ULL) {
+            if (atomicCasU64(&d_meta[sl], ~0ULL, pend) == ~0ULL) { d_vals[sl] = val_ord; storeReleaseU64(&d_meta[sl], pub); inserted = true; done = true; }
+            else cur = loadAcquireU64(&d_meta[sl]);
+        }
+        if (!done) {
+            if ((cur & ~(1ULL << 32u)) == pend) {
+                if (cur & (1ULL << 32u)) { if (d_vals[sl] == val_ord) { done = true; } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; } }
+                else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 2u); done = true; }
+            } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
+        }
     }
-    if (d_fb) atomicOr(d_fb, 1u); return false;
+    if (!done && d_fb) atomicOr(d_fb, 2u);
+    return inserted;
 }
 )rtc";
 }
@@ -209,9 +215,9 @@ void EmitGroupedStructsAndProbes(uint8_t key_words, bool need_smem, string &out)
     if (key_words == 1u) {
         out += R"rtc(__device__ __noinline__ uint32_t probeGlobal64(Word* d_keys, uint32_t* d_rep, Word ht_cap, uint32_t extra_slots, Word key, bool is_null, uint32_t rrow, uint32_t* d_fb) {
     const uint32_t safe_r = (rrow >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : rrow;
-    if (is_null) { if (extra_slots < 2u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; } const uint32_t ns = uint32_t(ht_cap + 1ULL); if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ns]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ns], 0xFFFFFFFFu, safe_r); return ns; }
-    if (key == ~0ULL) { if (extra_slots < 1u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; } const uint32_t ss = uint32_t(ht_cap); if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ss]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ss], 0xFFFFFFFFu, safe_r); return ss; }
-    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+    if (is_null) { if (extra_slots < 2u) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; } const uint32_t ns = uint32_t(ht_cap + 1ULL); if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ns]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ns], 0xFFFFFFFFu, safe_r); return ns; }
+    if (key == ~0ULL) { if (extra_slots < 1u) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; } const uint32_t ss = uint32_t(ht_cap); if (*reinterpret_cast<const volatile uint32_t*>(&d_rep[ss]) == 0xFFFFFFFFu) atomicCAS(&d_rep[ss], 0xFFFFFFFFu, safe_r); return ss; }
+    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; }
     const Word mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL; Word sl = splitMix64(key) & mask;
     #pragma unroll 1
     for (Word st = 0ULL; st < max_p; ++st) {
@@ -241,7 +247,7 @@ void EmitGroupedStructsAndProbes(uint8_t key_words, bool need_smem, string &out)
     } else if (key_words == 2u) {
         out += R"rtc(__device__ __forceinline__ Word hashKey128(Word k0, Word k1, uint32_t nm) { const Word h = combineHash64(combineHash64(0x243F6A8885A308D3ULL ^ Word(nm), splitMix64(k0)), splitMix64(k1)); return h ? h : 1ULL; }
 __device__ __noinline__ uint32_t probeGlobal128(Word* d_ent, Word* d_k0, Word* d_k1, Word ht_cap, Word k0, Word k1, uint32_t nm, uint32_t rrow, uint32_t* d_fb) {
-    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; }
     const Word h = hashKey128(k0, k1, nm), tag_nm = (((h >> 42u) & 0x3FFFFFULL) << 8u) | Word(nm & 0xFFu), des_pend = (tag_nm << 33u) | Word(rrow), mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL;
     Word sl = h & mask; uint32_t matched = 0xFFFFFFFFu, retries = 0u; bool done = false;
     #pragma unroll 1
@@ -254,7 +260,7 @@ __device__ __noinline__ uint32_t probeGlobal128(Word* d_ent, Word* d_k0, Word* d
         if (!done) {
             if ((cur >> 33u) == tag_nm) {
                 if (cur & (1ULL << 32u)) { if (d_k0[sl] == k0 && d_k1[sl] == k1) { matched = uint32_t(sl); done = true; } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; } }
-                else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+                else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; }
             } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; }
         }
     }
@@ -266,10 +272,10 @@ __device__ __noinline__ uint32_t probeGlobal128(Word* d_ent, Word* d_k0, Word* d
     const uint32_t mask = scap - 1u, max_p = (scap < 16u) ? scap : 16u; uint32_t s = uint32_t(h) & mask;
     #pragma unroll 1
     for (uint32_t st = 0u; st < max_p; ++st) {
-        Word cur = atomicAddU64(&re[s], 0ULL); bool claimed = false;
-        if (cur == ~0ULL) { const Word prev = atomicCasU64(&re[s], ~0ULL, des_pend); if (prev == ~0ULL) { atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s]), (unsigned long long)k0); atomicExch(reinterpret_cast<unsigned long long*>(&rk1[s]), (unsigned long long)k1); atomicOrU64(&re[s], 1ULL << 32u); claimed = true; } else cur = prev; }
+        Word cur = loadAcquireCtaU64(&re[s]); bool claimed = false;
+        if (cur == ~0ULL) { const Word prev = atomicCasU64(&re[s], ~0ULL, des_pend); if (prev == ~0ULL) { storeRelaxedCtaU64(&rk0[s], k0); storeRelaxedCtaU64(&rk1[s], k1); storeReleaseCtaU64(&re[s], des_pend | (1ULL << 32u)); claimed = true; } else cur = loadAcquireCtaU64(&re[s]); }
         if (claimed) return s;
-        if ((cur >> 33u) == tag_nm) { if (!(cur & (1ULL << 32u))) cur = atomicAddU64(&re[s], 0ULL); if (cur & (1ULL << 32u)) { if (atomicAddU64(&rk0[s], 0ULL) == k0 && atomicAddU64(&rk1[s], 0ULL) == k1) return s; } else return 0xFFFFFFFFu; }
+        if ((cur >> 33u) == tag_nm) { if (!(cur & (1ULL << 32u))) cur = loadAcquireCtaU64(&re[s]); if (cur & (1ULL << 32u)) { if (loadRelaxedCtaU64(&rk0[s]) == k0 && loadRelaxedCtaU64(&rk1[s]) == k1) return s; } else return 0xFFFFFFFFu; }
         s = (s + 1u) & mask;
     }
     return 0xFFFFFFFFu;
@@ -278,7 +284,7 @@ __device__ __noinline__ uint32_t probeGlobal128(Word* d_ent, Word* d_k0, Word* d
     } else {
         out += R"rtc(__device__ __forceinline__ Word hashKey192(Word k0, Word k1, Word k2) { const Word h = combineHash64(combineHash64(splitMix64(k0), splitMix64(k1)), splitMix64(k2)); return h ? h : 1ULL; }
 __device__ __noinline__ uint32_t probeGlobal192(Word* d_k0, Word* d_k1, Word* d_k2, uint32_t* d_rep, Word ht_cap, Word k0, Word k1, Word k2, uint32_t rrow, uint32_t* d_fb) {
-    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+    if (!ht_cap || (ht_cap & (ht_cap - 1ULL))) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; }
     const uint32_t safe_r = (rrow >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : rrow;
     const Word h = hashKey192(k0, k1, k2), mask = ht_cap - 1ULL, max_p = (ht_cap < 256ULL) ? ht_cap : 256ULL;
     Word sl = h & mask; uint32_t matched = 0xFFFFFFFFu, retries = 0u; bool done = false;
@@ -291,7 +297,7 @@ __device__ __noinline__ uint32_t probeGlobal192(Word* d_k0, Word* d_k1, Word* d_
         }
         if (!done) {
             if (cur < 0xFFFFFFFEu) { if (d_k0[sl] == k0 && d_k1[sl] == k1 && d_k2[sl] == k2) { matched = uint32_t(sl); done = true; } else { sl = (sl + 1ULL) & mask; ++st; retries = 0u; } }
-            else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 1u); return 0xFFFFFFFFu; }
+            else if (++retries > 65536u) { if (d_fb) atomicOr(d_fb, 2u); return 0xFFFFFFFFu; }
         }
     }
     if (!done && d_fb) atomicOr(d_fb, 1u); return matched;
@@ -301,11 +307,11 @@ __device__ __noinline__ uint32_t probeGlobal192(Word* d_k0, Word* d_k1, Word* d_
     const uint32_t safe_r = (row >= 0xFFFFFFFEu) ? 0xFFFFFFFDu : row, mask = scap - 1u, max_p = (scap < 16u) ? scap : 16u; uint32_t s = uint32_t(hashKey192(k0, k1, k2)) & mask;
     #pragma unroll 1
     for (uint32_t st = 0u; st < max_p; ++st) {
-        uint32_t cur = atomicAdd(&rr[s], 0u); bool claimed = false;
-        if (cur == 0xFFFFFFFFu) { const uint32_t prev = atomicCAS(&rr[s], 0xFFFFFFFFu, 0xFFFFFFFEu); if (prev == 0xFFFFFFFFu) { atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s]), (unsigned long long)k0); atomicExch(reinterpret_cast<unsigned long long*>(&rk1[s]), (unsigned long long)k1); atomicExch(reinterpret_cast<unsigned long long*>(&rk2[s]), (unsigned long long)k2); atomicExch(&rr[s], safe_r); claimed = true; } else cur = prev; }
+        uint32_t cur = loadAcquireCtaU32(&rr[s]); bool claimed = false;
+        if (cur == 0xFFFFFFFFu) { const uint32_t prev = atomicCAS(&rr[s], 0xFFFFFFFFu, 0xFFFFFFFEu); if (prev == 0xFFFFFFFFu) { storeRelaxedCtaU64(&rk0[s], k0); storeRelaxedCtaU64(&rk1[s], k1); storeRelaxedCtaU64(&rk2[s], k2); storeReleaseCtaU32(&rr[s], safe_r); claimed = true; } else cur = loadAcquireCtaU32(&rr[s]); }
         if (claimed) return s;
-        if (cur == 0xFFFFFFFEu) cur = atomicAdd(&rr[s], 0u);
-        if (cur < 0xFFFFFFFEu) { if (atomicAddU64(&rk0[s], 0ULL) == k0 && atomicAddU64(&rk1[s], 0ULL) == k1 && atomicAddU64(&rk2[s], 0ULL) == k2) return s; } else return 0xFFFFFFFFu;
+        if (cur == 0xFFFFFFFEu) cur = loadAcquireCtaU32(&rr[s]);
+        if (cur < 0xFFFFFFFEu) { if (loadRelaxedCtaU64(&rk0[s]) == k0 && loadRelaxedCtaU64(&rk1[s]) == k1 && loadRelaxedCtaU64(&rk2[s]) == k2) return s; } else return 0xFFFFFFFFu;
         s = (s + 1u) & mask;
     }
     return 0xFFFFFFFFu;
@@ -859,11 +865,11 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
         auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
         if (!EmitGroupedAggUpdates(ctx, true, use_coal, ga.smem_offs, "tot", use_coal ? "last_slot" : "smem_slot", "                ", row_body, error_out)) return false;
         ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr);
-        row_body += "            } else { " + string(use_coal ? "" : "const uint32_t ") + "gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_fb = true; local_aborted = true; active = false; break; }\n";
+        row_body += "            } else { " + string(use_coal ? "" : "const uint32_t ") + "gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
         if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "gslot", "                ", row_body, error_out)) return false;
         row_body += "            }\n";
     } else {
-        row_body += "            const uint32_t gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_fb = true; local_aborted = true; active = false; break; }\n";
+        row_body += "            const uint32_t gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
         if (ga.any_distinct) row_body += "            cd_slot = gslot;\n";
         if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "gslot", "            ", row_body, error_out)) return false;
     }
@@ -876,7 +882,7 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
         EmitCoalescerFlushAggs(sink, ga, true, "_rs", "tot", "        ", block_finalize);
         block_finalize += "    }\n";
     }
-    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") + "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; }\n";
+    block_finalize += "    if (d_flags) { if (local_ovf) " + ctx.dialect.AtomicOrU32("&d_flags[0]", "1u") + "; if (local_fb) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "2u") + "; }\n";
     if (use_smem) {
         block_finalize += "    if (smem_replicas > 0u) {\n"; EmitSmemStopBarrier(ctx, block_finalize);
         block_finalize += "        if (s_stop == 0u) {\n            #pragma unroll 1\n            for (uint32_t idx = tid; idx < tot; idx += 256u) {\n";
