@@ -542,10 +542,11 @@ inline bool QueryStoreRefViewHasNulls(const TenzzaColumnView &src_view, int32_t 
     query_dst.storage_kind = TENZZA_STORAGE_FLAT;
     query_dst._reserved_m2 = gather_bridge_protocol::kQueryStoreHasNullsTag;
     const int32_t rc = api.gather(&src_view, nullptr, 0ULL, 0u, &query_dst, device_id);
-    if (rc != TENZZA_PRIM_OK) {
+    if (rc != TENZZA_PRIM_OK ||
+        (query_dst._reserved_m2 != 0ULL && query_dst._reserved_m2 != 1ULL)) {
         return src_view.has_nulls != 0u;
     }
-    return query_dst.has_nulls != 0u;
+    return query_dst._reserved_m2 != 0ULL;
 }
 
 inline bool NeedsValidBitsForGather(const DeviceColumn &src, bool allow_null_sentinel,
@@ -594,10 +595,11 @@ DeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const LogicalType &logical_type,
         dst.valid_bits.Allocate(words * sizeof(uint64_t), device_id);
     }
     // Mode A probe: d_data == nullptr computes exact total_bytes (and fills offsets/lengths/valid_bits)
-    // and stamps a single-use token in probe_view._reserved_m2 so Mode B skips duplicate meta work.
+    // and opts in via kVarcharProbeReqTag so Mode B skips duplicate meta work when total_bytes > 0.
     TenzzaColumnView probe_view = dst.MakeMutableView();
     probe_view.d_data = nullptr;
     probe_view.byte_count = 0ULL;
+    probe_view._reserved_m2 = gather_bridge_protocol::kVarcharProbeReqTag;
     int32_t probe_rc = api.gather(&src_view, d_row_ids_or_null, out_rows,
                                   allow_null_sentinel ? 1u : 0u, &probe_view, device_id);
     if (probe_rc == TENZZA_PRIM_ERR_OVERFLOW) {
@@ -610,6 +612,7 @@ DeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const LogicalType &logical_type,
         probe_view = dst.MakeMutableView();
         probe_view.d_data = nullptr;
         probe_view.byte_count = 0ULL;
+        probe_view._reserved_m2 = gather_bridge_protocol::kVarcharProbeReqTag;
         probe_rc = api.gather(&src_view, d_row_ids_or_null, out_rows,
                               allow_null_sentinel ? 1u : 0u, &probe_view, device_id);
         if (probe_rc == TENZZA_PRIM_ERR_OVERFLOW) {
@@ -849,6 +852,7 @@ DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
         TenzzaColumnView probe_view = dst.MakeMutableView();
         probe_view.d_data = nullptr;
         probe_view.byte_count = 0ULL;
+        probe_view._reserved_m2 = gather_bridge_protocol::kVarcharProbeReqTag;
         int32_t probe_rc = api.gather(&src_view, d_row_ids, out_rows,
                                       allow_null_sentinel ? 1u : 0u, &probe_view, device_id);
         if (probe_rc == TENZZA_PRIM_ERR_OVERFLOW) {
@@ -861,6 +865,7 @@ DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
             probe_view = dst.MakeMutableView();
             probe_view.d_data = nullptr;
             probe_view.byte_count = 0ULL;
+            probe_view._reserved_m2 = gather_bridge_protocol::kVarcharProbeReqTag;
             probe_rc = api.gather(&src_view, d_row_ids, out_rows, allow_null_sentinel ? 1u : 0u,
                                   &probe_view, device_id);
             if (probe_rc == TENZZA_PRIM_ERR_OVERFLOW) {

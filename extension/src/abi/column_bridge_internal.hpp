@@ -69,6 +69,7 @@ inline void ClearFixedNulls(uint8_t *dst, uint64_t invalid) {
 // for table-batched fixed gather (<= 1 post-table stream fence per <= 64 fixed columns).
 namespace gather_bridge_protocol {
 static const uint64_t kTagMask = 0xFFFFFFFF00000000ULL;
+static const uint64_t kVarcharProbeReqTag = 0x545A565200000000ULL;
 static const uint64_t kBatchStartTag = 0x545A474200000000ULL;
 static const uint64_t kBatchActivePrefix = 0x545A474100000000ULL;
 static const uint64_t kBatchFlushPrefix = 0x545A474600000000ULL;

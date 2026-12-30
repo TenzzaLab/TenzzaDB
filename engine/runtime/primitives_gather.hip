@@ -10,11 +10,13 @@
 #include "runtime/device_table.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -25,6 +27,7 @@ namespace {
 // Normal callers leave _reserved_m2 == 0 and experience 100% unchanged C ABI behavior.
 constexpr uint64_t kGatherTagMask = 0xFFFFFFFF00000000ULL;
 constexpr uint64_t kGatherVarcharProbePrefix = 0x545A565000000000ULL; // "TZVP"
+constexpr uint64_t kGatherVarcharProbeReqTag = 0x545A565200000000ULL; // "TZVR"
 constexpr uint64_t kGatherBatchStartTag = 0x545A474200000000ULL;      // "TZGB"
 constexpr uint64_t kGatherBatchActivePrefix = 0x545A474100000000ULL;  // "TZGA"
 constexpr uint64_t kGatherBatchFlushPrefix = 0x545A474600000000ULL;   // "TZGF"
@@ -113,6 +116,7 @@ struct VarcharProbeEntry {
     uint64_t store_table_hash = 0ULL;
     uint64_t store_table_rows = 0ULL;
     uint32_t store_col_idx = 0u;
+    std::weak_ptr<void> store_entry_weak;
     const void *src_d_data = nullptr;
     const uint32_t *src_d_offs = nullptr;
     const uint32_t *src_d_lens = nullptr;
@@ -137,53 +141,73 @@ struct VarcharProbeCache {
     uint64_t Record(VarcharProbeEntry e) {
         uint32_t seq = next_seq.fetch_add(1u, std::memory_order_relaxed);
         if (seq == 0u) seq = next_seq.fetch_add(1u, std::memory_order_relaxed);
-        e.token = kGatherVarcharProbePrefix | static_cast<uint64_t>(seq);
+        const uint64_t tok = kGatherVarcharProbePrefix | static_cast<uint64_t>(seq);
+        e.token = tok;
         std::lock_guard<std::mutex> lk(mu);
-        entries[next_slot] = e;
+        entries[next_slot] = std::move(e);
         next_slot = (next_slot + 1u) % kCap;
-        return e.token;
+        return tok;
     }
 
     bool TryConsume(uint64_t token, const TenzzaColumnView *src, bool is_store_ref,
-                    const int32_t *d_indices, uint64_t out_count, uint8_t allow_null_sentinel,
+                    const void *expected_store_entry_ptr, const int32_t *d_indices,
+                    uint64_t out_count, uint8_t allow_null_sentinel,
                     const TenzzaColumnView *dst_out, int32_t device_id, uint64_t &total_bytes_out,
                     uint8_t &has_nulls_out, bool &undersized_out) {
         if ((token & kGatherTagMask) != kGatherVarcharProbePrefix) return false;
         const uint64_t ref_rows =
             (src->store_table_rows != 0u) ? src->store_table_rows : src->row_count;
-        std::lock_guard<std::mutex> lk(mu);
-        for (size_t i = 0u; i < kCap; ++i) {
-            auto &e = entries[i];
-            if (e.token != token) continue;
-            if (e.is_store_ref != is_store_ref || e.storage_kind != src->storage_kind ||
-                e.device_id != device_id || e.allow_null_sentinel != allow_null_sentinel ||
-                e.d_indices != d_indices || e.out_count != out_count ||
-                e.dst_d_offs != dst_out->d_offs || e.dst_d_lens != dst_out->d_lens ||
-                e.dst_d_valid_bits != dst_out->d_valid_bits) {
-                return false;
-            }
-            if (is_store_ref) {
-                if (e.store_table_hash != src->store_table_hash ||
-                    e.store_table_rows != ref_rows || e.store_col_idx != src->store_col_idx) {
+        // Declared strictly before mutex lock so any last-reference destruction runs outside mu.
+        std::shared_ptr<void> keep_outside_lock;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (size_t i = 0u; i < kCap; ++i) {
+                auto &e = entries[i];
+                if (e.token != token) continue;
+                if (e.is_store_ref != is_store_ref || e.storage_kind != src->storage_kind ||
+                    e.device_id != device_id || e.allow_null_sentinel != allow_null_sentinel ||
+                    e.d_indices != d_indices || e.out_count != out_count ||
+                    e.dst_d_offs != dst_out->d_offs || e.dst_d_lens != dst_out->d_lens ||
+                    e.dst_d_valid_bits != dst_out->d_valid_bits) {
+                    e.token = 0ULL;
+                    e.store_entry_weak.reset();
                     return false;
                 }
-            } else {
-                if (e.src_d_data != src->d_data || e.src_d_offs != src->d_offs ||
-                    e.src_d_lens != src->d_lens || e.src_d_valid_bits != src->d_valid_bits ||
-                    e.src_row_count != src->row_count || e.src_byte_count != src->byte_count) {
-                    return false;
+                if (is_store_ref) {
+                    if (e.store_table_hash != src->store_table_hash ||
+                        e.store_table_rows != ref_rows || e.store_col_idx != src->store_col_idx) {
+                        e.token = 0ULL;
+                        e.store_entry_weak.reset();
+                        return false;
+                    }
+                    keep_outside_lock = e.store_entry_weak.lock();
+                    if (!keep_outside_lock ||
+                        keep_outside_lock.get() != expected_store_entry_ptr) {
+                        e.token = 0ULL;
+                        e.store_entry_weak.reset();
+                        return false;
+                    }
+                } else {
+                    if (e.src_d_data != src->d_data || e.src_d_offs != src->d_offs ||
+                        e.src_d_lens != src->d_lens || e.src_d_valid_bits != src->d_valid_bits ||
+                        e.src_row_count != src->row_count || e.src_byte_count != src->byte_count) {
+                        e.token = 0ULL;
+                        e.store_entry_weak.reset();
+                        return false;
+                    }
                 }
-            }
-            total_bytes_out = e.total_bytes;
-            has_nulls_out = e.has_nulls;
-            const bool check_cap = is_store_ref || (dst_out->byte_count > 0u);
-            if (check_cap && e.total_bytes > dst_out->byte_count) {
-                undersized_out = true;
+                total_bytes_out = e.total_bytes;
+                has_nulls_out = e.has_nulls;
+                const bool check_cap = is_store_ref || (dst_out->byte_count > 0u);
+                if (check_cap && e.total_bytes > dst_out->byte_count) {
+                    undersized_out = true;
+                    return true;
+                }
+                undersized_out = false;
+                e.token = 0ULL;
+                e.store_entry_weak.reset();
                 return true;
             }
-            undersized_out = false;
-            e.token = 0ULL;
-            return true;
         }
         return false;
     }
@@ -197,8 +221,8 @@ VarcharProbeCache &GetVarcharProbeCache() noexcept {
 struct GatherBatchSlot {
     static constexpr uint32_t kMaxCols = 64u;
     std::atomic<bool> in_use{false};
-    uint32_t generation = 1u;
-    int32_t device_id = 0;
+    std::atomic<uint32_t> generation{1u};
+    std::atomic<int32_t> device_id{0};
     uint32_t col_count = 0u;
     hipStream_t stream = nullptr;
     uint32_t *d_flags = nullptr; // 2 * kMaxCols uint32_t
@@ -254,10 +278,10 @@ struct GatherBatchPool {
                     slots[i].in_use.store(false, std::memory_order_release);
                     return nullptr;
                 }
-                slots[i].device_id = device_id;
+                slots[i].device_id.store(device_id, std::memory_order_release);
                 slots[i].col_count = 0u;
                 slots[i].keepalive.clear();
-                const uint32_t gen = slots[i].generation & 0x00FFFFFFu;
+                const uint32_t gen = slots[i].generation.load(std::memory_order_acquire) & 0x00FFFFFFu;
                 active_token_out =
                     kGatherBatchActivePrefix | (static_cast<uint64_t>(gen) << 8u) | i;
                 return &slots[i];
@@ -273,15 +297,19 @@ struct GatherBatchPool {
         if (idx >= kNumSlots) return nullptr;
         auto &slot = slots[idx];
         if (!slot.in_use.load(std::memory_order_acquire)) return nullptr;
-        if ((slot.generation & 0x00FFFFFFu) != gen || slot.device_id != device_id) return nullptr;
+        if ((slot.generation.load(std::memory_order_acquire) & 0x00FFFFFFu) != gen ||
+            slot.device_id.load(std::memory_order_acquire) != device_id) {
+            return nullptr;
+        }
         return &slot;
     }
 
     void Release(GatherBatchSlot *slot) {
         if (!slot) return;
         slot->col_count = 0u;
-        slot->generation = (slot->generation + 1u) & 0x00FFFFFFu;
-        if (slot->generation == 0u) slot->generation = 1u;
+        uint32_t next_gen = (slot->generation.load(std::memory_order_relaxed) + 1u) & 0x00FFFFFFu;
+        if (next_gen == 0u) next_gen = 1u;
+        slot->generation.store(next_gen, std::memory_order_release);
         slot->in_use.store(false, std::memory_order_release);
     }
 };
@@ -842,6 +870,13 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
 
+    const bool probe_cache_opt_in =
+        (dst_out->d_data == nullptr && dst_out->_reserved_m2 == kGatherVarcharProbeReqTag);
+    if (probe_cache_opt_in ||
+        (dst_out->d_data != nullptr && dst_out->_reserved_m2 == kGatherVarcharProbeReqTag)) {
+        dst_out->_reserved_m2 = 0ULL;
+    }
+
     // Mode B fast path: reuse precomputed d_offs/d_lens/d_valid_bits from Mode A probe
     // (0 duplicate meta passes, 0 duplicate ExclusiveSum passes, 0 D2H metadata stalls).
     if (dst_out->d_data != nullptr &&
@@ -850,8 +885,9 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
         uint8_t cached_nulls = 0u;
         bool undersized = false;
         if (GetVarcharProbeCache().TryConsume(dst_out->_reserved_m2, src, /*is_store_ref=*/false,
-                                              d_indices, out_count, allow_null_sentinel, dst_out,
-                                              device_id, cached_bytes, cached_nulls, undersized)) {
+                                              /*expected_store_entry_ptr=*/nullptr, d_indices,
+                                              out_count, allow_null_sentinel, dst_out, device_id,
+                                              cached_bytes, cached_nulls, undersized)) {
             if (undersized) {
                 dst_out->row_count = out_count;
                 dst_out->byte_count = cached_bytes;
@@ -963,7 +999,7 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
         dst_out->row_count = out_count;
         dst_out->byte_count = total_bytes;
         dst_out->has_nulls = has_nulls;
-        if (need_offsets) {
+        if (probe_cache_opt_in && need_offsets && total_bytes > 0u) {
             VarcharProbeEntry pe{};
             pe.is_store_ref = false;
             pe.storage_kind = src->storage_kind;
@@ -982,11 +1018,16 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
             pe.dst_d_lens = dst_out->d_lens;
             pe.dst_d_valid_bits = dst_out->d_valid_bits;
             pe.total_bytes = total_bytes;
-            dst_out->_reserved_m2 = GetVarcharProbeCache().Record(pe);
-        } else {
-            dst_out->_reserved_m2 = 0ULL;
+            dst_out->_reserved_m2 = GetVarcharProbeCache().Record(std::move(pe));
         }
         return TENZZA_PRIM_OK;
+    }
+
+    if (dst_out->byte_count > 0u && total_bytes > dst_out->byte_count) {
+        dst_out->row_count = out_count;
+        dst_out->byte_count = total_bytes;
+        dst_out->has_nulls = has_nulls;
+        return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
     }
 
     if (total_bytes > 0u) {
@@ -1610,6 +1651,13 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     const auto scol = tenzza::storage::internal::MakeFlexStrColDev(entry.get());
     if (scol.kind == 0) return TENZZA_PRIM_ERR_INVALID_ARG;
 
+    const bool probe_cache_opt_in =
+        (dst_out->d_data == nullptr && dst_out->_reserved_m2 == kGatherVarcharProbeReqTag);
+    if (probe_cache_opt_in ||
+        (dst_out->d_data != nullptr && dst_out->_reserved_m2 == kGatherVarcharProbeReqTag)) {
+        dst_out->_reserved_m2 = 0ULL;
+    }
+
     // Mode B fast path: reuse Mode A's precomputed d_offs/d_lens/d_valid_bits with
     // 0 duplicate meta passes, 0 duplicate ExclusiveSum passes, and 0 D2H metadata stalls.
     if (dst_out->d_data != nullptr &&
@@ -1618,8 +1666,9 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
         uint8_t cached_nulls = 0u;
         bool undersized = false;
         if (GetVarcharProbeCache().TryConsume(dst_out->_reserved_m2, src, /*is_store_ref=*/true,
-                                              d_indices, out_count, allow_null_sentinel, dst_out,
-                                              device_id, cached_bytes, cached_nulls, undersized)) {
+                                              entry.get(), d_indices, out_count,
+                                              allow_null_sentinel, dst_out, device_id, cached_bytes,
+                                              cached_nulls, undersized)) {
             if (undersized) {
                 dst_out->row_count = out_count;
                 dst_out->byte_count = cached_bytes;
@@ -1727,12 +1776,13 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
 
     const uint8_t has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
     // Mode A (probe): dst_out->d_data == nullptr returns exact byte_count (offsets already synced)
-    // and records a single-use token in dst_out->_reserved_m2 so Mode B skips duplicate meta work.
+    // and records a single-use token in dst_out->_reserved_m2 when caller explicitly opted in
+    // with kGatherVarcharProbeReqTag and total_bytes > 0.
     if (dst_out->d_data == nullptr) {
         dst_out->row_count = out_count;
         dst_out->byte_count = total_bytes;
         dst_out->has_nulls = has_nulls;
-        if (need_offsets) {
+        if (probe_cache_opt_in && need_offsets && total_bytes > 0u) {
             VarcharProbeEntry pe{};
             pe.is_store_ref = true;
             pe.storage_kind = src->storage_kind;
@@ -1742,15 +1792,14 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
             pe.store_table_hash = src->store_table_hash;
             pe.store_table_rows = ref_rows;
             pe.store_col_idx = src->store_col_idx;
+            pe.store_entry_weak = entry;
             pe.d_indices = d_indices;
             pe.out_count = out_count;
             pe.dst_d_offs = dst_out->d_offs;
             pe.dst_d_lens = dst_out->d_lens;
             pe.dst_d_valid_bits = dst_out->d_valid_bits;
             pe.total_bytes = total_bytes;
-            dst_out->_reserved_m2 = GetVarcharProbeCache().Record(pe);
-        } else {
-            dst_out->_reserved_m2 = 0ULL;
+            dst_out->_reserved_m2 = GetVarcharProbeCache().Record(std::move(pe));
         }
         return TENZZA_PRIM_OK;
     }
@@ -1827,6 +1876,9 @@ extern "C" int32_t tenzza_prim_gather(const TenzzaColumnView *src, const int32_t
             return QueryStoreRefHasNulls(src, dst_out, device_id);
         }
         if (dtype == TENZZA_DTYPE_VARCHAR) {
+            if (dst_out->_reserved_m2 == kGatherVarcharProbeReqTag) {
+                dst_out->_reserved_m2 = 0ULL;
+            }
             if (dst_out->d_offs != nullptr) {
                 DefaultStreamFence fence;
                 auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u,

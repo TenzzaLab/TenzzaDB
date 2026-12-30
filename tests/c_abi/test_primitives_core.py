@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import math
 from pathlib import Path
@@ -47,8 +48,10 @@ TENZZA_STORAGE_FIXED_COMP_REF = 1
 TENZZA_STORAGE_VARCHAR_NATIVE_REF = 2
 TENZZA_STORAGE_VARCHAR_DICT_REF = 3
 
-# Internal telemetry / batch tags carried in TenzzaColumnView::_reserved_m2
+# Internal telemetry / batch / probe tags carried in TenzzaColumnView::_reserved_m2
 _GATHER_STATS_QUERY_PREFIX = 0x545A475300000000
+_GATHER_VARCHAR_PROBE_PREFIX = 0x545A565000000000
+_GATHER_VARCHAR_PROBE_REQ_TAG = 0x545A565200000000
 _GATHER_BATCH_START_TAG = 0x545A474200000000
 _GATHER_BATCH_ACTIVE_PREFIX = 0x545A474100000000
 _GATHER_BATCH_FLUSH_PREFIX = 0x545A474600000000
@@ -1304,7 +1307,8 @@ def test_gather_varchar_flat_mode_a_b_single_pass(prim_lib, gpu, use_src_lengths
     meta_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_META_PASSES)
     fast_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_MODE_B_FAST_COPIES)
 
-    # Mode A: probe exact byte_count & populate offsets/lengths/valid_bits
+    # Mode A (explicit opt-in via _GATHER_VARCHAR_PROBE_REQ_TAG): probe exact byte_count &
+    # populate offsets/lengths/valid_bits
     dst_v = _make_col_view(
         dtype=TENZZA_DTYPE_VARCHAR,
         row_count=0,
@@ -1314,6 +1318,7 @@ def test_gather_varchar_flat_mode_a_b_single_pass(prim_lib, gpu, use_src_lengths
         valid_bits=d_dst_vb,
         byte_count=0,
     )
+    dst_v._reserved_m2 = _GATHER_VARCHAR_PROBE_REQ_TAG
     rc_a = prim_lib.tenzza_prim_gather(
         ctypes.byref(src_v), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
     )
@@ -1321,6 +1326,7 @@ def test_gather_varchar_flat_mode_a_b_single_pass(prim_lib, gpu, use_src_lengths
     assert dst_v.row_count == out_n
     assert dst_v.byte_count == total_exp_bytes
     assert dst_v.has_nulls == 1
+    assert (dst_v._reserved_m2 & _GATHER_TAG_MASK) == _GATHER_VARCHAR_PROBE_PREFIX
 
     # Undersized Mode B fails closed with exact required byte_count and keeps probe token alive.
     d_small = gpu.alloc(max(1, total_exp_bytes - 1))
@@ -1343,6 +1349,7 @@ def test_gather_varchar_flat_mode_a_b_single_pass(prim_lib, gpu, use_src_lengths
     assert dst_v.row_count == out_n
     assert dst_v.byte_count == total_exp_bytes
     assert dst_v.has_nulls == 1
+    assert dst_v._reserved_m2 == 0
 
     meta_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_META_PASSES)
     fast_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_FLAT_MODE_B_FAST_COPIES)
@@ -1474,6 +1481,7 @@ def test_gather_varchar_store_ref_mode_b_single_pass(prim_lib, gpu, with_dst_len
             valid_bits=d_dst_vb,
             byte_count=0,
         )
+        dst_v._reserved_m2 = _GATHER_VARCHAR_PROBE_REQ_TAG
         assert (
             prim_lib.tenzza_prim_gather(
                 ctypes.byref(src_ref), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
@@ -1482,6 +1490,7 @@ def test_gather_varchar_store_ref_mode_b_single_pass(prim_lib, gpu, with_dst_len
         )
         assert dst_v.byte_count == total_exp_bytes
         assert dst_v.has_nulls == 1
+        assert (dst_v._reserved_m2 & _GATHER_TAG_MASK) == _GATHER_VARCHAR_PROBE_PREFIX
 
         # Undersized Mode B reports exact byte_count without dropping the probe token.
         d_small = gpu.alloc(max(1, total_exp_bytes - 1))
@@ -1508,6 +1517,7 @@ def test_gather_varchar_store_ref_mode_b_single_pass(prim_lib, gpu, with_dst_len
         assert dst_v.row_count == out_n
         assert dst_v.byte_count == total_exp_bytes
         assert dst_v.has_nulls == 1
+        assert dst_v._reserved_m2 == 0
 
         meta_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_META_PASSES)
         fast_after = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES)
@@ -1656,3 +1666,441 @@ def test_gather_fixed_null_free_and_batched_single_fence(prim_lib, gpu):
     got_v1 = _unpack_valid_bits(w1, out_n)
     assert not bool(got_v1[0]) and not bool(got_v1[-1])
     assert bool(np.all(got_v1[1:-1]))
+
+
+def _bind_column_store_vnative_api(prim_lib):
+    prim_lib.tenzza_storage_column_store_api.argtypes = []
+    prim_lib.tenzza_storage_column_store_api.restype = ctypes.c_void_p
+    api_ptr = prim_lib.tenzza_storage_column_store_api()
+    assert api_ptr
+    vtable = ctypes.cast(api_ptr, ctypes.POINTER(ctypes.c_void_p))
+    upload_vnative = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        _TenzzaColKey,
+        ctypes.POINTER(_TenzzaVarcharNativeSegInput),
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+    )(vtable[14])
+    invalidate_table = ctypes.CFUNCTYPE(
+        ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)
+    )(vtable[18])
+    return upload_vnative, invalidate_table
+
+
+def _upload_vnative_rows(upload_vnative, table_hash: int, col_idx: int, rows: list[str | None]) -> None:
+    c_bytes, c_offs, _, c_valid = _build_varchar_buffers(rows)
+    has_null = not bool(np.all(c_valid))
+    v_words = _pack_valid_bits(c_valid) if has_null else np.zeros(0, dtype=np.uint64)
+    seg_inputs = (_TenzzaVarcharNativeSegInput * 1)()
+    seg_inputs[0] = _TenzzaVarcharNativeSegInput(
+        row_start=0,
+        row_count=len(rows),
+        encoding=3,  # TENZZA_VNATIVE_SEG_FALLBACK_FLAT
+        bit_width=0,
+        has_symtable=0,
+        seg_has_null=1 if has_null else 0,
+        valid_kind=2 if has_null else 0,
+        num_entries=0,
+        empty_code=0xFFFFFFFF,
+        packed_bytes=0,
+        packed_ptr=None,
+        idx_count=len(rows) + 1,
+        bytes_len=int(c_bytes.nbytes),
+        idx_ptr=c_offs.ctypes.data,
+        bytes_ptr=c_bytes.ctypes.data if c_bytes.nbytes > 0 else None,
+        valid_bytes=int(v_words.nbytes),
+        valid_bits_ptr=v_words.ctypes.data if has_null else None,
+    )
+    ck = _TenzzaColKey(table_hash=table_hash, row_count=len(rows), col_idx=col_idx, _pad=0)
+    assert upload_vnative(ck, seg_inputs, 1, len(rows), 1 if has_null else 0) == 0
+
+
+def test_gather_varchar_mode_a_unopted_and_zero_byte_reuse(prim_lib, gpu):
+    """Unopted-in Mode A (_reserved_m2 == 0) and zero-byte Mode A never leave stale probe tokens."""
+    vocab: list[str | None] = [
+        "",
+        None,
+        "tiny",
+        "long-warp-coop-payload-exceeding-16-bytes-for-reuse-check",
+        "utf8-\u4e2d\u6587-reused-buffer-test",
+    ]
+    chars, offsets, lengths, src_valid = _build_varchar_buffers(vocab)
+    d_chars = gpu.upload(chars)
+    d_off = gpu.upload(offsets)
+    d_len = gpu.upload(lengths)
+    d_src_vb = gpu.upload(_pack_valid_bits(src_valid))
+
+    src_flat = _make_col_view(
+        dtype=TENZZA_DTYPE_VARCHAR,
+        row_count=len(vocab),
+        data=d_chars,
+        offsets=d_off,
+        lengths=d_len,
+        valid_bits=d_src_vb,
+        byte_count=int(chars.nbytes),
+        has_nulls=1,
+    )
+
+    out_n = 131
+    out_words = (out_n + 63) // 64
+    idx_zero = np.array([0 if i % 3 == 0 else (1 if i % 3 == 1 else -1) for i in range(out_n)], dtype=np.int32)
+    idx_v1 = np.array([2 if i % 2 == 0 else 0 for i in range(out_n)], dtype=np.int32)
+    idx_v2 = np.array(
+        [-1 if i % 5 == 0 else (3 if i % 4 == 0 else (4 if i % 3 == 0 else (1 if i % 7 == 0 else 0)))
+         for i in range(out_n)],
+        dtype=np.int32,
+    )
+    exp_v2_strs = [None if (int(i) < 0 or vocab[int(i)] is None) else vocab[int(i)] for i in idx_v2]
+    exp_v2_chars, exp_v2_off, exp_v2_len, exp_v2_vb = _build_varchar_buffers(exp_v2_strs)
+    bytes_v1 = sum(len(vocab[int(i)].encode("utf-8")) for i in idx_v1 if vocab[int(i)] is not None)
+    bytes_v2 = int(exp_v2_chars.nbytes)
+    assert bytes_v1 > 0 and bytes_v2 > bytes_v1
+
+    d_idx = gpu.upload(idx_zero)
+    d_dst_off = gpu.alloc((out_n + 1) * 4, fill_byte=0xEE)
+    d_dst_len = gpu.alloc(out_n * 4, fill_byte=0xEE)
+    d_dst_vb = gpu.alloc(out_words * 8, fill_byte=0xEE)
+    d_dst_chars = gpu.alloc(bytes_v2, fill_byte=0xAA)
+
+    def _overwrite_idx(arr: np.ndarray) -> None:
+        c_arr = np.ascontiguousarray(arr, dtype=np.int32)
+        assert (
+            gpu.engine.tenzza_memcpy_h2d(
+                ctypes.c_void_p(d_idx), ctypes.c_void_p(c_arr.ctypes.data), c_arr.nbytes, 0
+            )
+            == 0
+        )
+
+    def _exercise_source(src_view: TenzzaColumnView, fast_metric: int) -> None:
+        # 1) total_bytes == 0 with unopted-in (_reserved_m2 == 0) AND opted-in (_reserved_m2 == TZVR)
+        _overwrite_idx(idx_zero)
+        for req_tag in (0, _GATHER_VARCHAR_PROBE_REQ_TAG):
+            dst_v = _make_col_view(
+                dtype=TENZZA_DTYPE_VARCHAR,
+                row_count=0,
+                data=None,
+                offsets=d_dst_off,
+                lengths=d_dst_len,
+                valid_bits=d_dst_vb,
+                byte_count=0,
+            )
+            dst_v._reserved_m2 = req_tag
+            rc = prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_view), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+            )
+            assert rc == TENZZA_PRIM_OK
+            assert dst_v.byte_count == 0
+            assert dst_v.has_nulls == 1
+            assert dst_v._reserved_m2 == 0
+
+        # 2) total_bytes > 0 abandoned Mode A with _reserved_m2 == 0 -> mutate d_idx in-place
+        #    with longer strings + -1 sentinels -> reuse exact same dst_v for Mode B.
+        _overwrite_idx(idx_v1)
+        dst_v = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=0,
+            data=None,
+            offsets=d_dst_off,
+            lengths=d_dst_len,
+            valid_bits=d_dst_vb,
+            byte_count=0,
+        )
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_view), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_v.byte_count == bytes_v1
+        assert dst_v._reserved_m2 == 0  # untouched when unopted-in
+
+        fast_before = _query_gather_stat(prim_lib, fast_metric)
+        _overwrite_idx(idx_v2)
+        dst_v.d_data = d_dst_chars
+        dst_v.byte_count = bytes_v2
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_view), ctypes.c_void_p(d_idx), out_n, 1, ctypes.byref(dst_v), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_v.row_count == out_n
+        assert dst_v.byte_count == bytes_v2
+        assert dst_v.has_nulls == 1
+        assert dst_v._reserved_m2 == 0
+        assert _query_gather_stat(prim_lib, fast_metric) == fast_before
+
+        got_off = gpu.download(d_dst_off, out_n + 1, np.uint32)
+        got_len = gpu.download(d_dst_len, out_n, np.uint32)
+        got_words = gpu.download(d_dst_vb, out_words, np.uint64)
+        got_chars = gpu.download(d_dst_chars, bytes_v2, np.uint8).tobytes()
+        np.testing.assert_array_equal(got_off, exp_v2_off)
+        np.testing.assert_array_equal(got_len, exp_v2_len)
+        np.testing.assert_array_equal(_unpack_valid_bits(got_words, out_n), exp_v2_vb)
+        assert (int(got_words[-1]) >> (out_n & 63)) == 0
+        assert got_chars == exp_v2_chars.tobytes()
+
+    _exercise_source(src_flat, _STAT_VARCHAR_FLAT_MODE_B_FAST_COPIES)
+
+    upload_vnative, invalidate_table = _bind_column_store_vnative_api(prim_lib)
+    table_hash = 0x5040_5445_5354_0100
+    _upload_vnative_rows(upload_vnative, table_hash, 0, vocab)
+    try:
+        src_ref = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=len(vocab),
+            storage_kind=TENZZA_STORAGE_VARCHAR_NATIVE_REF,
+            has_nulls=1,
+        )
+        src_ref.store_table_hash = table_hash
+        src_ref.store_table_rows = len(vocab)
+        src_ref.store_col_idx = 0
+        _exercise_source(src_ref, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES)
+    finally:
+        freed = ctypes.c_uint64(0)
+        invalidate_table(table_hash, ctypes.byref(freed))
+
+
+def test_gather_varchar_store_ref_probe_cache_rejects_invalidated_entry(prim_lib, gpu):
+    """StoreRef weak_ptr identity rejects stale Mode A tokens after InvalidateTable + re-upload."""
+    upload_vnative, invalidate_table = _bind_column_store_vnative_api(prim_lib)
+    table_hash = 0x5040_5445_5354_0101
+    n_rows = 259
+    rows_v1: list[str | None] = [
+        None if i % 9 == 0 else ("" if i % 11 == 0 else f"s{i % 10}") for i in range(n_rows)
+    ]
+    rows_v2: list[str | None] = [
+        None if i % 7 == 0 else f"reloaded_longer_payload_{i:04d}_" + ("Q" * (32 + (i % 48)))
+        for i in range(n_rows)
+    ]
+
+    idx_arr = np.array([(i * 5) % n_rows if i % 13 != 0 else -1 for i in range(n_rows)], dtype=np.int32)
+    exp_v1_strs = [None if int(i) < 0 else rows_v1[int(i)] for i in idx_arr]
+    exp_v2_strs = [None if int(i) < 0 else rows_v2[int(i)] for i in idx_arr]
+    exp_v1_chars, _, _, _ = _build_varchar_buffers(exp_v1_strs)
+    exp_v2_chars, exp_v2_off, exp_v2_len, exp_v2_vb = _build_varchar_buffers(exp_v2_strs)
+    bytes_v1 = int(exp_v1_chars.nbytes)
+    bytes_v2 = int(exp_v2_chars.nbytes)
+    assert 0 < bytes_v1 < bytes_v2
+
+    d_idx = gpu.upload(idx_arr)
+    d_dst_off = gpu.alloc((n_rows + 1) * 4, fill_byte=0xDD)
+    d_dst_len = gpu.alloc(n_rows * 4, fill_byte=0xDD)
+    out_words = (n_rows + 63) // 64
+    d_dst_vb = gpu.alloc(out_words * 8, fill_byte=0xDD)
+    d_buf_small = gpu.alloc(bytes_v1, fill_byte=0xCC)
+    d_buf_large = gpu.alloc(bytes_v2, fill_byte=0xBB)
+
+    src_ref = _make_col_view(
+        dtype=TENZZA_DTYPE_VARCHAR,
+        row_count=n_rows,
+        storage_kind=TENZZA_STORAGE_VARCHAR_NATIVE_REF,
+        has_nulls=1,
+    )
+    src_ref.store_table_hash = table_hash
+    src_ref.store_table_rows = n_rows
+    src_ref.store_col_idx = 0
+
+    try:
+        # Subcase A: Undersized Mode B after InvalidateTable + re-upload -> fails closed with bytes_v2, 0 OOB.
+        _upload_vnative_rows(upload_vnative, table_hash, 0, rows_v1)
+        dst_a = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=0,
+            data=None,
+            offsets=d_dst_off,
+            lengths=d_dst_len,
+            valid_bits=d_dst_vb,
+            byte_count=0,
+        )
+        dst_a._reserved_m2 = _GATHER_VARCHAR_PROBE_REQ_TAG
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), ctypes.c_void_p(d_idx), n_rows, 1, ctypes.byref(dst_a), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_a.byte_count == bytes_v1
+        assert (dst_a._reserved_m2 & _GATHER_TAG_MASK) == _GATHER_VARCHAR_PROBE_PREFIX
+
+        freed = ctypes.c_uint64(0)
+        assert invalidate_table(table_hash, ctypes.byref(freed)) == 0
+        _upload_vnative_rows(upload_vnative, table_hash, 0, rows_v2)
+
+        fast_before = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES)
+        dst_a.d_data = d_buf_small
+        dst_a.byte_count = bytes_v1
+        rc_stale_small = prim_lib.tenzza_prim_gather(
+            ctypes.byref(src_ref), ctypes.c_void_p(d_idx), n_rows, 1, ctypes.byref(dst_a), 0
+        )
+        assert rc_stale_small == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS
+        assert dst_a.byte_count == bytes_v2
+        assert dst_a._reserved_m2 == 0
+        assert _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES) == fast_before
+
+        # Subcase B: Adequately sized Mode B with stale token -> rejects weak_ptr, returns exact v2 strings.
+        assert invalidate_table(table_hash, ctypes.byref(freed)) == 0
+        _upload_vnative_rows(upload_vnative, table_hash, 0, rows_v1)
+        dst_b = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=0,
+            data=None,
+            offsets=d_dst_off,
+            lengths=d_dst_len,
+            valid_bits=d_dst_vb,
+            byte_count=0,
+        )
+        dst_b._reserved_m2 = _GATHER_VARCHAR_PROBE_REQ_TAG
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), ctypes.c_void_p(d_idx), n_rows, 1, ctypes.byref(dst_b), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert (dst_b._reserved_m2 & _GATHER_TAG_MASK) == _GATHER_VARCHAR_PROBE_PREFIX
+
+        assert invalidate_table(table_hash, ctypes.byref(freed)) == 0
+        _upload_vnative_rows(upload_vnative, table_hash, 0, rows_v2)
+
+        fast_before_b = _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES)
+        dst_b.d_data = d_buf_large
+        dst_b.byte_count = bytes_v2
+        assert (
+            prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), ctypes.c_void_p(d_idx), n_rows, 1, ctypes.byref(dst_b), 0
+            )
+            == TENZZA_PRIM_OK
+        )
+        assert dst_b.row_count == n_rows
+        assert dst_b.byte_count == bytes_v2
+        assert dst_b._reserved_m2 == 0
+        assert _query_gather_stat(prim_lib, _STAT_VARCHAR_STORE_MODE_B_FAST_COPIES) == fast_before_b
+
+        np.testing.assert_array_equal(gpu.download(d_dst_off, n_rows + 1, np.uint32), exp_v2_off)
+        np.testing.assert_array_equal(gpu.download(d_dst_len, n_rows, np.uint32), exp_v2_len)
+        got_words = gpu.download(d_dst_vb, out_words, np.uint64)
+        np.testing.assert_array_equal(_unpack_valid_bits(got_words, n_rows), exp_v2_vb)
+        assert (int(got_words[-1]) >> (n_rows & 63)) == 0
+        assert gpu.download(d_buf_large, bytes_v2, np.uint8).tobytes() == exp_v2_chars.tobytes()
+    finally:
+        freed = ctypes.c_uint64(0)
+        invalidate_table(table_hash, ctypes.byref(freed))
+
+
+def test_gpu_store_shared_mutex_concurrent_reader_writer_invalidation(prim_lib, gpu):
+    """Stress GpuStoreManager::mu (std::shared_mutex) under concurrent readers + writers/invalidations."""
+    upload_vnative, invalidate_table = _bind_column_store_vnative_api(prim_lib)
+    hash_static = 0x5040_5445_5354_0201
+    hash_churn = 0x5040_5445_5354_0202
+    n_rows = 128
+
+    rows_static: list[str | None] = [
+        None if i % 8 == 0 else f"static_row_{i:03d}_payload_abcdef" for i in range(n_rows)
+    ]
+    rows_gen0: list[str | None] = [
+        None if i % 6 == 0 else f"g0_{i:03d}" for i in range(n_rows)
+    ]
+    rows_gen1: list[str | None] = [
+        None if i % 5 == 0 else f"gen1_extended_payload_{i:03d}_" + ("Z" * 24) for i in range(n_rows)
+    ]
+
+    exp_static_chars, _, _, _ = _build_varchar_buffers(rows_static)
+    exp_g0_chars, _, _, _ = _build_varchar_buffers(rows_gen0)
+    exp_g1_chars, _, _, _ = _build_varchar_buffers(rows_gen1)
+    max_bytes = max(int(exp_static_chars.nbytes), int(exp_g0_chars.nbytes), int(exp_g1_chars.nbytes))
+    out_words = (n_rows + 63) // 64
+
+    _upload_vnative_rows(upload_vnative, hash_static, 0, rows_static)
+    _upload_vnative_rows(upload_vnative, hash_churn, 0, rows_gen0)
+
+    # Pre-allocate per-reader buffers on main thread (EngineGpuMemory._ptrs is single-threaded).
+    num_readers = 4
+    reader_bufs = [
+        (
+            gpu.alloc((n_rows + 1) * 4),
+            gpu.alloc(n_rows * 4),
+            gpu.alloc(out_words * 8),
+            gpu.alloc(max_bytes),
+        )
+        for _ in range(num_readers)
+    ]
+
+    def _run_reader(rid: int, target_hash: int, expect_set: set[bytes], allow_evicted: bool) -> None:
+        d_off, d_len, d_vb, d_chars = reader_bufs[rid]
+        src_ref = _make_col_view(
+            dtype=TENZZA_DTYPE_VARCHAR,
+            row_count=n_rows,
+            storage_kind=TENZZA_STORAGE_VARCHAR_NATIVE_REF,
+            has_nulls=1,
+        )
+        src_ref.store_table_hash = target_hash
+        src_ref.store_table_rows = n_rows
+        src_ref.store_col_idx = 0
+        for _ in range(18):
+            dst_v = _make_col_view(
+                dtype=TENZZA_DTYPE_VARCHAR,
+                row_count=0,
+                data=None,
+                offsets=d_off,
+                lengths=d_len,
+                valid_bits=d_vb,
+                byte_count=0,
+            )
+            dst_v._reserved_m2 = _GATHER_VARCHAR_PROBE_REQ_TAG
+            rc_a = prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), None, n_rows, 0, ctypes.byref(dst_v), 0
+            )
+            if rc_a == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS:
+                assert allow_evicted
+                continue
+            assert rc_a == TENZZA_PRIM_OK
+            dst_v.d_data = d_chars
+            dst_v.byte_count = max_bytes
+            rc_b = prim_lib.tenzza_prim_gather(
+                ctypes.byref(src_ref), None, n_rows, 0, ctypes.byref(dst_v), 0
+            )
+            if rc_b == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS:
+                assert allow_evicted
+                continue
+            assert rc_b == TENZZA_PRIM_OK
+            assert dst_v._reserved_m2 == 0
+            got = gpu.download(d_chars, int(dst_v.byte_count), np.uint8).tobytes()
+            assert got in expect_set
+
+    def _run_writer(wid: int) -> None:
+        freed = ctypes.c_uint64(0)
+        for step in range(16):
+            if step % 2 == 0:
+                assert invalidate_table(hash_churn, ctypes.byref(freed)) == 0
+            rows = rows_gen0 if ((step + wid) % 2 == 0) else rows_gen1
+            _upload_vnative_rows(upload_vnative, hash_churn, 0, rows)
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [
+                pool.submit(_run_reader, 0, hash_static, {exp_static_chars.tobytes()}, False),
+                pool.submit(_run_reader, 1, hash_static, {exp_static_chars.tobytes()}, False),
+                pool.submit(
+                    _run_reader,
+                    2,
+                    hash_churn,
+                    {exp_g0_chars.tobytes(), exp_g1_chars.tobytes()},
+                    True,
+                ),
+                pool.submit(
+                    _run_reader,
+                    3,
+                    hash_churn,
+                    {exp_g0_chars.tobytes(), exp_g1_chars.tobytes()},
+                    True,
+                ),
+                pool.submit(_run_writer, 0),
+                pool.submit(_run_writer, 1),
+            ]
+            for fut in futs:
+                fut.result()
+    finally:
+        freed = ctypes.c_uint64(0)
+        invalidate_table(hash_static, ctypes.byref(freed))
+        invalidate_table(hash_churn, ctypes.byref(freed))

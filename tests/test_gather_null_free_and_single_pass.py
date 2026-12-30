@@ -552,3 +552,257 @@ def test_concurrent_gpu_column_store_shared_mutex_readers(
     finally:
         check_con.close()
     assert _query_live_bytes(lib) == 0
+
+
+@pytest.mark.parametrize("disable_spec", [False, True])
+def test_gather_table_over_64_fixed_columns_chunking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disable_spec: bool
+) -> None:
+    """Verify >64 fixed columns (72 fixed + 2 VARCHAR) chunk cleanly across kMaxBatchColumns=64."""
+    device = detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    if disable_spec:
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+    else:
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+    num_fixed = 72
+    n_rows = 8_192
+    db_path = tmp_path / f"wide72_ds{int(disable_spec)}.db"
+    shell_dir = tmp_path / f"wide72_tzdb_ds{int(disable_spec)}"
+    shell_dir.mkdir(parents=True, exist_ok=True)
+    shell_db = shell_dir / "wide72.db"
+    tzdb_path = shell_dir / "wide72.tzdb"
+
+    # Mix integer/float/bool widths and put NULLs on chunk-boundary columns (0, 63, 64, 71).
+    fixed_exprs: list[str] = []
+    for c in range(num_fixed):
+        if c in (0, 63, 64, 71):
+            expr = f"CASE WHEN i % {5 + (c % 7)} = 0 THEN NULL ELSE CAST(i * {c + 1} AS BIGINT) END AS c{c}"
+        elif c % 5 == 0:
+            expr = f"CAST((i + {c}) % 100 AS TINYINT) AS c{c}"
+        elif c % 5 == 1:
+            expr = f"CAST((i * 3 + {c}) % 10000 AS SMALLINT) AS c{c}"
+        elif c % 5 == 2:
+            expr = f"CAST((i * 7 + {c}) % 100000 AS INTEGER) AS c{c}"
+        elif c % 5 == 3:
+            expr = f"CAST(((i + {c}) % 500) * 0.25 AS DOUBLE) AS c{c}"
+        else:
+            expr = f"CAST((i * 11 + {c}) AS BIGINT) AS c{c}"
+        fixed_exprs.append(expr)
+
+    col_names = [f"c{c}" for c in range(num_fixed)] + ["s0", "s1"]
+    select_list = ", ".join(col_names)
+
+    setup_duck = duckdb.connect(str(db_path), config={"threads": "4"})
+    try:
+        setup_duck.execute(
+            f"""
+            CREATE TABLE wide72 AS
+            SELECT
+                {", ".join(fixed_exprs)},
+                'str72_' || CAST(i % 97 AS VARCHAR) AS s0,
+                CASE WHEN i % 9 = 0 THEN NULL ELSE 'payload_72col_' || CAST(i % 131 AS VARCHAR) END AS s1
+            FROM range({n_rows}) t(i)
+            """
+        )
+        setup_duck.execute("CHECKPOINT")
+    finally:
+        setup_duck.close()
+    _create_companion_shell_db(shell_db, db_path, ["wide72"])
+
+    q_filter = f"""
+        SELECT {select_list}
+        FROM wide72
+        WHERE (c2 + c4) > 15000 AND c1 < 5000
+    """
+    q_topn = f"""
+        SELECT c0 + 0 AS c0, {", ".join(col_names[1:])}
+        FROM wide72
+        WHERE c2 > 1000
+        ORDER BY c4 DESC, c2 ASC
+        LIMIT 200
+    """
+    ref_con = duckdb.connect(str(db_path), read_only=True, config={"threads": "4"})
+    try:
+        exp_filter = sorted(
+            ref_con.execute(q_filter).fetchall(),
+            key=lambda r: (r[4], r[2], r[1]),
+        )
+        exp_topn = ref_con.execute(q_topn).fetchall()
+    finally:
+        ref_con.close()
+
+    lib = _load_engine_lib()
+    con = tenzza.connect(str(db_path), mode="gpu", device=device)
+    try:
+        con.execute(
+            f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+        )
+        con.execute(
+            "SELECT * FROM tenzza_write_tzdb(?, 'wide72', 'SELECT * FROM wide72', 'auto')",
+            [str(tzdb_path)],
+        ).fetchall()
+
+        ev_before = int(tenzza.storage_stats(con)["eviction_count"])
+        enq_before = _gather_stat(lib, _STAT_BATCH_ENQUEUES)
+        fl_before = _gather_stat(lib, _STAT_BATCH_FLUSHES)
+
+        got_duck_filter = sorted(
+            con.execute(q_filter).fetchall(),
+            key=lambda r: (r[4], r[2], r[1]),
+        )
+        assert got_duck_filter == exp_filter
+        got_duck_topn = con.execute(q_topn).fetchall()
+        assert got_duck_topn == exp_topn
+        assert any(r[0] is None for r in got_duck_filter)
+        assert any(r[63] is None for r in got_duck_filter)
+        assert any(r[64] is None for r in got_duck_filter)
+        assert any(r[71] is None for r in got_duck_filter)
+        _assert_clean_gpu_exec(con, lib, ev_before)
+
+        assert _gather_stat(lib, _STAT_BATCH_ENQUEUES) - enq_before >= num_fixed
+        assert _gather_stat(lib, _STAT_BATCH_FLUSHES) - fl_before >= 2
+    finally:
+        con.close()
+
+    tz_con = tenzza.connect(str(shell_db), read_only=True, mode="gpu", device=device)
+    try:
+        tz_con.execute(
+            f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+        )
+        ev_tz = int(tenzza.storage_stats(tz_con)["eviction_count"])
+        enq_tz = _gather_stat(lib, _STAT_BATCH_ENQUEUES)
+        fl_tz = _gather_stat(lib, _STAT_BATCH_FLUSHES)
+
+        got_tz_filter = sorted(
+            tz_con.execute(q_filter).fetchall(),
+            key=lambda r: (r[4], r[2], r[1]),
+        )
+        assert got_tz_filter == exp_filter
+        got_tz_topn = tz_con.execute(q_topn).fetchall()
+        assert got_tz_topn == exp_topn
+        _assert_clean_gpu_exec(tz_con, lib, ev_tz)
+        assert _gather_stat(lib, _STAT_BATCH_ENQUEUES) - enq_tz >= num_fixed
+        assert _gather_stat(lib, _STAT_BATCH_FLUSHES) - fl_tz >= 2
+    finally:
+        tz_con.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True])
+def test_concurrent_gpu_column_store_shared_mutex_readers_and_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disable_spec: bool
+) -> None:
+    """Stress GpuStoreManager::mu (std::shared_mutex) under concurrent SQL readers + store writers/invalidations."""
+    device = detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    if disable_spec:
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+    else:
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+    db_path = tmp_path / f"rw_mu_src_ds{int(disable_spec)}.db"
+    shell_dir = tmp_path / f"rw_mu_tzdb_ds{int(disable_spec)}"
+    shell_dir.mkdir(parents=True, exist_ok=True)
+    shell_db = shell_dir / "wide_nonnull.db"
+    tzdb_path = shell_dir / "wide_nonnull.tzdb"
+    _build_wide_fixture_db(db_path, n_rows=40_000)
+    _create_companion_shell_db(shell_db, db_path, ["wide_nonnull"])
+
+    q_read = """
+        SELECT k0, f1, f2, f5, f9, s0, s1
+        FROM wide_nonnull
+        WHERE f1 > 2000 AND f3 < 80
+        ORDER BY f2 DESC, k0 ASC
+        LIMIT 120
+    """
+    ref_con = duckdb.connect(str(db_path), read_only=True, config={"threads": "4"})
+    try:
+        expected = ref_con.execute(q_read).fetchall()
+    finally:
+        ref_con.close()
+
+    lib = _load_engine_lib()
+    lib.tenzza_storage_column_store_api.argtypes = []
+    lib.tenzza_storage_column_store_api.restype = ctypes.c_void_p
+    api_ptr = lib.tenzza_storage_column_store_api()
+    assert api_ptr
+    vtable = ctypes.cast(api_ptr, ctypes.POINTER(ctypes.c_void_p))
+
+    class _ColKey(ctypes.Structure):
+        _fields_ = [
+            ("table_hash", ctypes.c_uint64),
+            ("row_count", ctypes.c_uint64),
+            ("col_idx", ctypes.c_uint32),
+            ("_pad", ctypes.c_uint32),
+        ]
+
+    upload_fixed = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        _ColKey,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+    )(vtable[1])
+    invalidate_table = ctypes.CFUNCTYPE(
+        ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)
+    )(vtable[18])
+
+    setup_con = tenzza.connect(str(db_path), mode="gpu", device=device)
+    try:
+        setup_con.execute(
+            "SELECT * FROM tenzza_write_tzdb(?, 'wide_nonnull', 'SELECT * FROM wide_nonnull', 'auto')",
+            [str(tzdb_path)],
+        ).fetchall()
+    finally:
+        setup_con.close()
+
+    warm_con = tenzza.connect(str(shell_db), read_only=True, mode="gpu", device=device)
+    try:
+        warm_con.execute("SELECT COUNT(*), SUM(f1) FROM wide_nonnull").fetchall()
+    finally:
+        warm_con.close()
+
+    writer_hashes = [0x5040_5257_0000_0001 + int(disable_spec) * 16 + i for i in range(2)]
+    payload_arr = (ctypes.c_int64 * 4096)(*range(4096))
+
+    def _sql_reader(wid: int) -> None:
+        rcon = tenzza.connect(str(shell_db), read_only=True, mode="gpu", device=device)
+        try:
+            rcon.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for _ in range(8):
+                got = rcon.execute(q_read).fetchall()
+                assert got == expected, f"SQL reader {wid} mismatch under concurrent writer stress"
+                st = tenzza.status(rcon)
+                assert st["cpu_fallback_executions"] == 0, f"Unexpected fallback: {st}"
+        finally:
+            rcon.close()
+
+    def _store_writer(wid: int) -> None:
+        thash = writer_hashes[wid]
+        freed = ctypes.c_uint64(0)
+        ck = _ColKey(table_hash=thash, row_count=4096, col_idx=0, _pad=0)
+        for _ in range(24):
+            assert upload_fixed(ck, ctypes.byref(payload_arr), 8, None, 4096, 0) == 0
+            assert invalidate_table(thash, ctypes.byref(freed)) == 0
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_sql_reader, i) for i in range(4)] + [
+                pool.submit(_store_writer, j) for j in range(2)
+            ]
+            for fut in futs:
+                fut.result()
+    finally:
+        freed = ctypes.c_uint64(0)
+        for thash in writer_hashes:
+            invalidate_table(thash, ctypes.byref(freed))
+    assert _query_live_bytes(lib) == 0
