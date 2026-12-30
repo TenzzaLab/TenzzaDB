@@ -584,6 +584,18 @@ bool ExprMayThrowAtRuntimeRec(const Expression &expr, const std::unordered_map<s
     }
     const bool cont = (cls == ExpressionClass::BOUND_CONSTANT || cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_OPERATOR || cls == ExpressionClass::BOUND_CASE || cls == ExpressionClass::BOUND_COMPARISON || cls == ExpressionClass::BOUND_BETWEEN || cls == ExpressionClass::BOUND_CONJUNCTION);
     if (has_b && !cont && condition_policy::NeedsActiveRows(expr)) return true;
+    if (cls == ExpressionClass::BOUND_AGGREGATE) {
+        const auto &ba = expr.Cast<BoundAggregateExpression>(); const std::string cn = CanonicalFuncName(ba);
+        if (ba.function.errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR) return true;
+        bool agg_ok = (cn == "count_star" || cn == "count" || cn == "bit_and" || cn == "bit_or" || cn == "bit_xor" || cn == "bool_and" || cn == "bool_or" || cn == "approx_count_distinct" || cn == "mode" || cn == "median" || cn == "quantile_disc" || cn == "quantile_cont" ||
+                       ((cn == "min" || cn == "max" || cn == "any_value" || cn == "arbitrary" || cn == "first" || cn == "last") && ba.children.size() == 1u) || ((cn == "arg_min" || cn == "arg_max") && ba.children.size() == 2u));
+        if (!agg_ok && (cn == "sum" || cn == "sum_no_overflow" || cn == "avg") && ba.children.size() == 1u && ba.children[0]) {
+            const LogicalType &it = ba.children[0]->return_type; const LogicalTypeId iid = it.id();
+            const bool narrow = (iid == LogicalTypeId::TINYINT || iid == LogicalTypeId::SMALLINT || iid == LogicalTypeId::UTINYINT || iid == LogicalTypeId::USMALLINT);
+            agg_ok = (iid != LogicalTypeId::HUGEINT && iid != LogicalTypeId::UHUGEINT && iid != LogicalTypeId::INTERVAL && !(iid == LogicalTypeId::DECIMAL && DecimalType::GetWidth(it) > 28u) && !(cn == "sum_no_overflow" && ba.return_type.id() != LogicalTypeId::HUGEINT && !narrow));
+        }
+        if (!agg_ok) return true;
+    }
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>(); const std::string n = CanonicalFuncName(fn);
         static const char *const kR[] = {"/","//","%","div","mod","fdiv","fmod","pow","power","sqrt","ln","log","log2","log10","sin","cos","tan","asin","acos","atan","atan2","acosh","atanh","degrees","radians","factorial","strptime","epoch_ms","date_diff","datediff","date_sub","datesub","list_extract","array_extract","element_at","json_extract","chr","lpad","rpad","like_escape","not_like_escape","ilike_escape","not_ilike_escape","error","assert_true"};
@@ -650,7 +662,10 @@ bool ProjChainMayThrowWithBoundsAst(const std::vector<const ExecNode *> &projs, 
     return false;
 }
 void RemapBoundsThroughFilterAst(const ExecNode &flt, std::unordered_map<size_t, ExactSignedIntBounds> &bounds, vector<ColumnBinding> &binds) {
-    if (!flt.projection_map.empty()) { std::unordered_map<size_t, ExactSignedIntBounds> nb; for (size_t i = 0u; i < flt.projection_map.size(); ++i) { const auto it = bounds.find(static_cast<size_t>(flt.projection_map[i])); if (it != bounds.end()) nb[i] = it->second; } bounds.swap(nb); }
+    if (!flt.projection_map.empty()) {
+        if (flt.output_bindings.empty()) { bounds.clear(); return; }
+        std::unordered_map<size_t, ExactSignedIntBounds> nb; for (size_t i = 0u; i < flt.projection_map.size(); ++i) { const auto it = bounds.find(static_cast<size_t>(flt.projection_map[i])); if (it != bounds.end()) nb[i] = it->second; } bounds.swap(nb);
+    }
     if (!flt.output_bindings.empty()) binds = flt.output_bindings;
 }
 

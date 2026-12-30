@@ -570,5 +570,86 @@ void TestLogicalFdAggregateStripRule() {
                    "11h: BoundColumnRef without input_bindings -> fail closed");
         CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_colref_sub1, lo_edge_i32, &binds),
                    "11h: BoundColumnRef unsafe with input_bindings -> fail closed");
+
+        // P1-1(1): Intermediate-node overflow cancellation: (k - 10) + 10 on [INT32_MIN, 0] MUST fail closed.
+        auto e_cancel_inner = make_bin("-", LogicalType::INTEGER,
+                                       make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                                       make_uniq<BoundConstantExpression>(Value::INTEGER(10)));
+        auto e_cancel = make_bin("+", LogicalType::INTEGER, std::move(e_cancel_inner),
+                                 make_uniq<BoundConstantExpression>(Value::INTEGER(10)));
+        std::unordered_map<size_t, ExactSignedIntBounds> neg_edge_i32;
+        neg_edge_i32[0u] = ExactSignedIntBounds(i32_min, 0LL);
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_cancel, neg_edge_i32),
+                   "11h: intermediate overflow (k - 10) + 10 on [INT32_MIN, 0] must fail closed");
+
+        // P1-1(2): Unsigned types (UINTEGER, UBIGINT) MUST fail closed.
+        std::unordered_map<size_t, ExactSignedIntBounds> small_pos;
+        small_pos[0u] = ExactSignedIntBounds(0LL, 100LL);
+        auto e_u32 = make_bin("+", LogicalType::UINTEGER,
+                              make_uniq<BoundReferenceExpression>(LogicalType::UINTEGER, 0u),
+                              make_uniq<BoundConstantExpression>(Value::UINTEGER(1)));
+        auto e_u64 = make_bin("-", LogicalType::UBIGINT,
+                              make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0u),
+                              make_uniq<BoundConstantExpression>(Value::UBIGINT(1)));
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_u32, small_pos), "11h: UINTEGER must fail closed");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_u64, small_pos), "11h: UBIGINT must fail closed");
+
+        // P1-1(3): NULL BOUND_CONSTANT (k - NULL::INTEGER) fails closed cleanly without crashing.
+        auto e_null_sub = make_bin("-", LogicalType::INTEGER,
+                                   make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                                   make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER)));
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_null_sub, safe_i32),
+                   "11h: k - NULL::INTEGER fails closed without crashing");
+
+        // P1-1(4): HUGEINT safe vs unsafe multiplication + lossless widening BOUND_CAST(INT32 -> BIGINT).
+        std::unordered_map<size_t, ExactSignedIntBounds> h_safe, h_unsafe;
+        h_safe[0u] = ExactSignedIntBounds(-1000000000000LL, 1000000000000LL);
+        h_unsafe[0u] = ExactSignedIntBounds(i64_max / 2LL + 1LL, i64_max);
+        auto e_hmul = make_bin("*", LogicalType::HUGEINT,
+                               make_uniq<BoundReferenceExpression>(LogicalType::HUGEINT, 0u),
+                               make_uniq<BoundConstantExpression>(Value::HUGEINT(hugeint_t(2))));
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_hmul, h_safe),
+                   "11h: HUGEINT [-1e12, 1e12] * 2 is safe");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_hmul, h_unsafe),
+                   "11h: HUGEINT [INT64_MAX/2 + 1, INT64_MAX] * 2 fails closed");
+
+        std::unordered_map<size_t, ExactSignedIntBounds> wide_i32;
+        wide_i32[0u] = ExactSignedIntBounds(0LL, 1000000LL);
+        auto e_widen_mul = make_bin(
+            "*", LogicalType::BIGINT,
+            BoundCastExpression::AddCastToType(
+                *con.context, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                LogicalType::BIGINT, false),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(3000)));
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_widen_mul, wide_i32),
+                   "11h: lossless widening CAST(k_i32 AS BIGINT) * 3000 is safe");
+
+        // P1-1(5): BoundAggregateExpression throw-safety allowlist (P0-1 regression).
+        auto make_arg_vec = [](const LogicalType &lt) {
+            vector<unique_ptr<Expression>> v;
+            v.push_back(make_uniq<BoundReferenceExpression>(lt, 0u));
+            return v;
+        };
+        auto agg_kurt = MakeAggExpr("kurtosis", LogicalType::DOUBLE, make_arg_vec(LogicalType::DOUBLE));
+        auto agg_skew = MakeAggExpr("skewness", LogicalType::DOUBLE, make_arg_vec(LogicalType::DOUBLE));
+        auto agg_sum_h = MakeAggExpr("sum", LogicalType::HUGEINT, make_arg_vec(LogicalType::HUGEINT));
+        auto agg_sno_i64 = MakeAggExpr("sum_no_overflow", LogicalType::BIGINT, make_arg_vec(LogicalType::BIGINT));
+        auto agg_err_flag = MakeAggExpr("count", LogicalType::BIGINT, make_arg_vec(LogicalType::INTEGER));
+        agg_err_flag->function.errors = FunctionErrors::CAN_THROW_RUNTIME_ERROR;
+        auto agg_throw_flt = MakeAggExpr("count", LogicalType::BIGINT, make_arg_vec(LogicalType::INTEGER),
+                                         e_sub1->Copy());
+        auto agg_cstar = MakeAggExpr("count_star", LogicalType::BIGINT, vector<unique_ptr<Expression>>());
+        auto agg_cnt = MakeAggExpr("count", LogicalType::BIGINT, make_arg_vec(LogicalType::INTEGER));
+        auto agg_sum_i32 = MakeAggExpr("sum", LogicalType::HUGEINT, make_arg_vec(LogicalType::INTEGER));
+
+        CHECK_TRUE(ast_analysis::ExprMayThrowAtRuntimeAst(*agg_kurt), "11h: kurtosis must be may-throw");
+        CHECK_TRUE(ast_analysis::ExprMayThrowAtRuntimeAst(*agg_skew), "11h: skewness must be may-throw");
+        CHECK_TRUE(ast_analysis::ExprMayThrowAtRuntimeAst(*agg_sum_h), "11h: sum(HUGEINT) must be may-throw");
+        CHECK_TRUE(ast_analysis::ExprMayThrowAtRuntimeAst(*agg_sno_i64), "11h: sum_no_overflow(BIGINT)->BIGINT must be may-throw");
+        CHECK_TRUE(ast_analysis::ExprMayThrowAtRuntimeAst(*agg_err_flag), "11h: CAN_THROW_RUNTIME_ERROR agg must be may-throw");
+        CHECK_TRUE(ast_analysis::ExprMayThrowAtRuntimeAst(*agg_throw_flt), "11h: agg with throwing FILTER must be may-throw");
+        CHECK_TRUE(!ast_analysis::ExprMayThrowAtRuntimeAst(*agg_cstar), "11h: count_star is safe");
+        CHECK_TRUE(!ast_analysis::ExprMayThrowAtRuntimeAst(*agg_cnt), "11h: count(INTEGER) is safe");
+        CHECK_TRUE(!ast_analysis::ExprMayThrowAtRuntimeAst(*agg_sum_i32), "11h: sum(INTEGER) is safe");
     }
 }

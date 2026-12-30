@@ -591,3 +591,62 @@ def test_logical_fd_strip_tzdb_zonemap_overflow_proof_and_gpu_scheduler(
             gsched_throw.execute(throw_topn_sql).fetchall()
         assert int(_read_memory_stats(gsched_throw)["query_live_bytes"]) == 0
 
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_partitioned_distinct_limit_throwing_agg_throw_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """P0-1 regression: tight-VRAM partitioned COUNT(DISTINCT ...) + LIMIT 1 with a
+    potentially throwing aggregate (`SUM(HUGEINT)`) MUST NOT break early on partition 0
+    and swallow `OutOfRangeException` in a trailing partition (DS=0 & DS=1).
+    """
+    device = _gpu_device()
+    db_path = tmp_path / "fd_part_dist_agg_throw.db"
+    huge_max = "170141183460469231731687303715884105727"
+    with duckdb.connect(str(db_path), config={"threads": 2}) as con:
+        # 60,000 normal rows across 15,000 VARCHAR groups + 2 tail rows whose
+        # HUGEINT sum overflows HUGEINT_MAX in a single group.
+        con.execute(
+            f"""
+            CREATE TABLE part_dist_agg_throw AS
+            SELECT
+                'GrpKey_' || CAST(i % 15000 AS VARCHAR) AS k,
+                'ValStr_' || CAST(i AS VARCHAR) || '_' || REPEAT('p', 32) AS s,
+                1::HUGEINT AS h
+            FROM range(60000) t(i)
+            UNION ALL
+            SELECT 'OverflowTailKey' AS k, 'OverflowVal_1' AS s, {huge_max}::HUGEINT AS h
+            UNION ALL
+            SELECT 'OverflowTailKey' AS k, 'OverflowVal_2' AS s, {huge_max}::HUGEINT AS h;
+            CHECKPOINT;
+            """
+        )
+
+    sql = (
+        "SELECT lower(k), COUNT(DISTINCT lower(s)), SUM(h) "
+        "FROM part_dist_agg_throw GROUP BY 1 LIMIT 1"
+    )
+
+    with duckdb.connect(str(db_path), read_only=True, config={"threads": 2}) as cpu:
+        with pytest.raises(duckdb.OutOfRangeException):
+            cpu.execute(sql).fetchall()
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.setenv("TENZZA_VERIFY_PLAN_INVARIANTS", "1")
+    monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", "128")
+
+    with tenzza.connect(
+        str(db_path),
+        mode="gpu",
+        device=device,
+        require_native=True,
+        read_only=True,
+        cpu_threads=2,
+    ) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations = {disabled}")
+        with pytest.raises(duckdb.OutOfRangeException):
+            gpu.execute(sql).fetchall()
+        assert int(_read_memory_stats(gpu)["query_live_bytes"]) == 0
+
