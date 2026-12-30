@@ -6,6 +6,7 @@
 list(
   APPEND
   EXTENSION_SOURCES
+  src/abi/fragment_cpu_bridge.cpp
   src/planner/admission/gpu_admission.cpp
   src/planner/translators/operator_translators.cpp
   src/planner/expr_compiler/expr_compiler.cpp

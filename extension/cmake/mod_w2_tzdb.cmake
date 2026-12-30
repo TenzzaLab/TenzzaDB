@@ -14,6 +14,7 @@ if(NOT _TENZZA_MOD_W2_TZDB_INCLUDED)
       src/storage/tzdb_handle_gpu_waves.cpp
       src/storage/tzdb_point_extract.cpp
       src/storage/tzdb_point_lookup.cpp
+      src/storage/tzdb_scan_helpers.cpp
       src/storage/tzdb_parallel_writer.cpp
       src/storage/tzdb_cpu_plan_lower_expr.cpp
       src/storage/tzdb_cpu_plan_lower_plan.cpp

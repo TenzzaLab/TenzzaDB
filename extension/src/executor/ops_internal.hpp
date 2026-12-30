@@ -12,6 +12,7 @@
 #include "executor/fragment_executor.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "storage/tzdb_scan_helpers.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/row_group_pruner.hpp"
 #include "tenzza_storage_api.h"
@@ -294,26 +295,8 @@ struct CostOrderedConjResult {
 };
 
 #ifdef TENZZA_PACKED_VARCHAR_130
-struct StoreScanSource {
-    std::shared_ptr<TzdbTableHandle> tz;
-    DuckTableEntry *dt;
-    uint64_t table_hash;
-    uint64_t total_rows;
-    const TenzzaColumnStoreAPI *store;
-
-    StoreScanSource() : dt(nullptr), table_hash(0ULL), total_rows(0ULL), store(nullptr) {}
-};
-
-struct StoreColSpec {
-    StorageIndex storage_idx;
-    uint32_t cidx;
-    LogicalType logical_type;
-    TenzzaDType dtype;
-    bool is_varchar;
-    bool is_row_id;
-
-    StoreColSpec() : cidx(0u), dtype(TENZZA_DTYPE_I64), is_varchar(false), is_row_id(false) {}
-};
+using tenzza::StoreScanSource;
+using tenzza::StoreColSpec;
 
 struct SingleVarcharS1FilterInfo {
     bool has_col;
