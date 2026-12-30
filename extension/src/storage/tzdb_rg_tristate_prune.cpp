@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -720,7 +721,7 @@ bool MakeTypedMinMaxValue(const LogicalType &ret_type, const LogicalType &in_typ
     }
 }
 
-inline void SetBitSpanHost(std::vector<uint64_t> &words, uint64_t lo, uint64_t len,
+inline void SetBitSpanHost(uint64_t *words, uint64_t lo, uint64_t len,
                            uint64_t table_rows) {
     if (len == 0ULL || lo >= table_rows) return;
     const uint64_t hi = std::min<uint64_t>(table_rows, lo + len);
@@ -1097,9 +1098,39 @@ bool BuildTzdbMergedTriStateBitmaskOnGpu(const TzdbTableHandle &tz, const TzdbRg
         part_local_ends.push_back(run_local);
     }
 
-    // Assemble contiguous host bitmask and upload via a single bulk H2D transfer
-    // (avoids per-span device_memset + per-edge-word 8B H2D storms on fragmented ALL_MATCH RGs).
-    std::vector<uint64_t> h_words(static_cast<size_t>(words), 0ULL);
+    // Assemble contiguous host bitmask using a bounded reusable host buffer pool
+    // (avoids per-call mmap/page-fault/munmap TLB storms and multi-thread cold-buffer faults)
+    // and upload via a single bulk H2D transfer.
+    static const uint64_t kMaxReuseWords = 2097152ULL; // 16 MiB (~134M rows)
+    static const size_t kMaxPoolBufs = 4u;
+    static std::mutex s_pool_mu;
+    static std::vector<std::vector<uint64_t>> s_pool;
+    struct ScopedPooledWords {
+        std::vector<uint64_t> buf;
+        bool poolable;
+        explicit ScopedPooledWords(uint64_t nwords) : poolable(nwords <= kMaxReuseWords) {
+            if (poolable) {
+                std::lock_guard<std::mutex> lk(s_pool_mu);
+                if (!s_pool.empty()) {
+                    buf = std::move(s_pool.back());
+                    s_pool.pop_back();
+                }
+            }
+            if (buf.size() < static_cast<size_t>(nwords)) {
+                buf.resize(static_cast<size_t>(nwords), 0ULL);
+            }
+            std::fill_n(buf.data(), static_cast<size_t>(nwords), 0ULL);
+        }
+        ~ScopedPooledWords() {
+            if (poolable && !buf.empty() && buf.size() <= static_cast<size_t>(kMaxReuseWords)) {
+                std::lock_guard<std::mutex> lk(s_pool_mu);
+                if (s_pool.size() < kMaxPoolBufs) {
+                    s_pool.push_back(std::move(buf));
+                }
+            }
+        }
+    } host_words(words);
+    uint64_t *h_words = host_words.buf.data();
     for (size_t s = 0u; s < all_spans.size(); ++s) {
         SetBitSpanHost(h_words, all_spans[s].first, all_spans[s].second, table_rows);
     }
@@ -1122,7 +1153,7 @@ bool BuildTzdbMergedTriStateBitmaskOnGpu(const TzdbTableHandle &tz, const TzdbRg
     if (pos != h_local.size()) return false;
 
     merged_bits_out.Allocate(words * sizeof(uint64_t), device_id);
-    if (papi.memcpy_h2d(merged_bits_out.Data(), &h_words[0],
+    if (papi.memcpy_h2d(merged_bits_out.Data(), h_words,
                         static_cast<size_t>(words) * sizeof(uint64_t),
                         device_id) != TENZZA_PRIM_OK) {
         merged_bits_out.Reset();

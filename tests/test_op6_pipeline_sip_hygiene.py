@@ -739,3 +739,193 @@ def test_ds1_semi_dedup_3key_anti_and_mark_hygiene(tmp_path: Path) -> None:
                 )
     finally:
         gpu_con.close()
+# ---------------------------------------------------------------------------
+# 8. Bounded Top-N & Unordered LIMIT over Compressed VARCHAR (P0-GATE Reg Fix)
+# ---------------------------------------------------------------------------
+def test_bounded_topn_and_limit_over_varchar_dict_lifted_agg(tmp_path: Path) -> None:
+    """Verify bounded ORDER BY COUNT(*) DESC LIMIT K over VARCHAR routes to agg.a7_bloom_topk
+    (not full-group agg.a5_radix_partitioned via DictLiftedAgg / M1b weighted-domain hijack),
+    unordered GROUP BY <int, varchar> LIMIT K executes boundedly without A5, and HAVING+REGEXP_REPLACE
+    (Q28 shape) preserves exact DS=0/DS=1 parity with 0 fallbacks and 0 evictions.
+    """
+    dev = _require_gpu()
+    ref_db = tmp_path / "op6_topn_varchar_ref.db"
+    shell_db = tmp_path / "op6_topn_varchar.db"
+    tzdb_path = tmp_path / "op6_topn_varchar.tzdb"
+
+    init_con = duckdb.connect(str(ref_db), config={"threads": 2})
+    try:
+        # 327,680 rows (10 RGs x 32,768) > 262,144 so LocalDict A7 Top-K is eligible,
+        # with 12 strictly distinct heavy hitters (zero ties at rank 10) + high-card tail.
+        init_con.execute(
+            """
+            CREATE TABLE vhits (
+                uid INTEGER NOT NULL,
+                url_s VARCHAR NOT NULL,
+                phrase_s VARCHAR NOT NULL,
+                ref_s VARCHAR NOT NULL
+            );
+            INSERT INTO vhits
+            SELECT
+                CAST((i * 17) % 100000 AS INTEGER) AS uid,
+                CASE
+                    WHEN (i % 100) < 12 THEN 'https://heavy.example.org/p/' || CAST(i % 12 AS VARCHAR)
+                    WHEN (i % 100) < 23 THEN 'https://heavy.example.org/p/' || CAST(i % 11 AS VARCHAR)
+                    WHEN (i % 100) < 33 THEN 'https://heavy.example.org/p/' || CAST(i % 10 AS VARCHAR)
+                    WHEN (i % 100) < 42 THEN 'https://heavy.example.org/p/' || CAST(i % 9 AS VARCHAR)
+                    WHEN (i % 100) < 50 THEN 'https://heavy.example.org/p/' || CAST(i % 8 AS VARCHAR)
+                    WHEN (i % 100) < 57 THEN 'https://heavy.example.org/p/' || CAST(i % 7 AS VARCHAR)
+                    WHEN (i % 100) < 63 THEN 'https://heavy.example.org/p/' || CAST(i % 6 AS VARCHAR)
+                    WHEN (i % 100) < 68 THEN 'https://heavy.example.org/p/' || CAST(i % 5 AS VARCHAR)
+                    WHEN (i % 100) < 72 THEN 'https://heavy.example.org/p/' || CAST(i % 4 AS VARCHAR)
+                    WHEN (i % 100) < 75 THEN 'https://heavy.example.org/p/' || CAST(i % 3 AS VARCHAR)
+                    WHEN (i % 100) < 77 THEN 'https://heavy.example.org/p/' || CAST(i % 2 AS VARCHAR)
+                    WHEN (i % 100) = 77 THEN 'https://heavy.example.org/p/0'
+                    ELSE 'https://tail.example.org/item/' || CAST(i % 75000 AS VARCHAR)
+                END AS url_s,
+                CASE
+                    WHEN (i % 5) != 0 THEN ''
+                    WHEN ((i // 5) % 100) < 12 THEN 'top_phrase_' || CAST((i // 5) % 12 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 23 THEN 'top_phrase_' || CAST((i // 5) % 11 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 33 THEN 'top_phrase_' || CAST((i // 5) % 10 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 42 THEN 'top_phrase_' || CAST((i // 5) % 9 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 50 THEN 'top_phrase_' || CAST((i // 5) % 8 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 57 THEN 'top_phrase_' || CAST((i // 5) % 7 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 63 THEN 'top_phrase_' || CAST((i // 5) % 6 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 68 THEN 'top_phrase_' || CAST((i // 5) % 5 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 72 THEN 'top_phrase_' || CAST((i // 5) % 4 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 75 THEN 'top_phrase_' || CAST((i // 5) % 3 AS VARCHAR)
+                    WHEN ((i // 5) % 100) < 77 THEN 'top_phrase_' || CAST((i // 5) % 2 AS VARCHAR)
+                    WHEN ((i // 5) % 100) = 77 THEN 'top_phrase_0'
+                    ELSE 'tail_phrase_' || CAST(i % 25000 AS VARCHAR)
+                END AS phrase_s,
+                CASE
+                    WHEN (i % 4) = 0 THEN ''
+                    ELSE 'https://www.host' || CAST(i % 14 AS VARCHAR) || '.example.org/path/' || REPEAT('a', (i % 25) + 1)
+                END AS ref_s
+            FROM range(0, 327680) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    sh = duckdb.connect(str(shell_db), config={"threads": 2})
+    try:
+        sh.execute(
+            """
+            CREATE TABLE vhits (
+                uid INTEGER NOT NULL,
+                url_s VARCHAR NOT NULL,
+                phrase_s VARCHAR NOT NULL,
+                ref_s VARCHAR NOT NULL
+            );
+            CHECKPOINT;
+            """
+        )
+    finally:
+        sh.close()
+
+    writer = tenzza.connect(str(ref_db), mode="auto", device=dev)
+    try:
+        writer.execute(
+            f"COPY (SELECT * FROM vhits) TO '{tzdb_path}' "
+            "(FORMAT TENZZA, CODEC 'zstd', RG_SIZE 32768)"
+        )
+    finally:
+        writer.close()
+
+    ordered_queries = {
+        "q33_url_top10": (
+            "SELECT url_s, COUNT(*) AS c FROM vhits "
+            "GROUP BY url_s ORDER BY c DESC LIMIT 10"
+        ),
+        "q34_const_url_top10": (
+            "SELECT 1 AS k0, url_s, COUNT(*) AS c FROM vhits "
+            "GROUP BY 1, url_s ORDER BY c DESC LIMIT 10"
+        ),
+        "q12_phrase_nonempty_top10": (
+            "SELECT phrase_s, COUNT(*) AS c FROM vhits "
+            "WHERE phrase_s <> '' GROUP BY phrase_s ORDER BY c DESC LIMIT 10"
+        ),
+        "q28_having_regexp_avg_strlen": (
+            "SELECT REGEXP_REPLACE(ref_s, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, "
+            "AVG(STRLEN(ref_s)) AS l, COUNT(*) AS c, MIN(ref_s) AS m "
+            "FROM vhits WHERE ref_s <> '' "
+            "GROUP BY k HAVING COUNT(*) > 5000 ORDER BY l DESC, k ASC LIMIT 10"
+        ),
+    }
+    unordered_sql = (
+        "SELECT uid, phrase_s, COUNT(*) AS c FROM vhits "
+        "GROUP BY uid, phrase_s LIMIT 10"
+    )
+    unordered_oracle_sql = (
+        "SELECT uid, phrase_s, COUNT(*) AS c FROM vhits GROUP BY uid, phrase_s"
+    )
+
+    refs = _compute_cpu_refs(ref_db, ordered_queries)
+    cpu_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": 2})
+    try:
+        unordered_oracle = {
+            (r[0], r[1]): r[2] for r in cpu_con.execute(unordered_oracle_sql).fetchall()
+        }
+    finally:
+        cpu_con.close()
+
+    gpu_con = tenzza.connect(
+        str(shell_db), mode="gpu", device=dev, require_native=True, read_only=True
+    )
+    try:
+        for lbl, sql in ordered_queries.items():
+            p0, _ = _run_dual_mode_checked(gpu_con, refs[lbl], sql, label=lbl)
+            ds0_variants = set(p0.get("_observed_variants", []))
+            if lbl in ("q33_url_top10", "q34_const_url_top10", "q12_phrase_nonempty_top10"):
+                assert "agg.a7_bloom_topk" in ds0_variants, (
+                    f"[{lbl}/ds0] expected agg.a7_bloom_topk on bounded VARCHAR Top-N, got {ds0_variants}"
+                )
+                assert "agg.a5_radix_partitioned" not in ds0_variants, (
+                    f"[{lbl}/ds0] must not regress to full-group agg.a5_radix_partitioned: {ds0_variants}"
+                )
+
+        # Unordered GROUP BY <int, varchar> LIMIT 10: verify exact group-count validity
+        # under DS=0 and DS=1, zero fallbacks/evictions, and no full-table A5 under DS=0.
+        for mode_name, disable_spec in (("ds0", False), ("ds1", True)):
+            gpu_con.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            gpu_con.execute("SET tenzza_profile = true")
+            before = read_status(gpu_con)
+            st_before = read_storage_stats(gpu_con)
+            got = gpu_con.execute(unordered_sql).fetchall()
+            after = read_status(gpu_con)
+            st_after = read_storage_stats(gpu_con)
+            assert int(after["cpu_fallback_executions"]) - int(before["cpu_fallback_executions"]) == 0
+            assert int(st_after.get("eviction_count", 0)) - int(st_before.get("eviction_count", 0)) == 0
+            assert int(after["native_query_executions"]) - int(before["native_query_executions"]) > 0
+            assert len(got) == 10, f"[q17_unordered/{mode_name}] expected 10 rows, got {len(got)}"
+            seen_keys: set[tuple[Any, Any]] = set()
+            for uid_v, phr_v, cnt_v in got:
+                key = (uid_v, phr_v)
+                assert key not in seen_keys, f"[q17_unordered/{mode_name}] duplicate key {key}"
+                seen_keys.add(key)
+                assert key in unordered_oracle, f"[q17_unordered/{mode_name}] unknown key {key}"
+                assert cnt_v == unordered_oracle[key], (
+                    f"[q17_unordered/{mode_name}] count mismatch for {key}: {cnt_v} != {unordered_oracle[key]}"
+                )
+            if not disable_spec:
+                raw_prof = gpu_con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]
+                prof = json.loads(raw_prof) if raw_prof else {}
+                ds0_v = _collect_variants(prof, after)
+                assert "agg.a5_radix_partitioned" not in ds0_v, (
+                    f"[q17_unordered/ds0] unordered LIMIT must not run full A5: {ds0_v}"
+                )
+
+        mem = dict(
+            zip(
+                [d[0] for d in gpu_con.execute("SELECT * FROM tenzza_memory_stats()").description],
+                gpu_con.execute("SELECT * FROM tenzza_memory_stats()").fetchone(),
+            )
+        )
+        assert int(mem.get("query_live_bytes", 0)) == 0, f"Expected query_live_bytes == 0, got {mem}"
+    finally:
+        gpu_con.close()

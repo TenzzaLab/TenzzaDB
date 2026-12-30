@@ -1794,7 +1794,9 @@ bool EvalStoreScanFiltersToSelectionImpl(ExecRuntimeState &state, const StoreSca
                 if (ts.pruned_rgs) AddStorageRgPruned(ts.pruned_rgs);
                 if (ts.all_match_rows == src.total_rows) return emit_ids(DeviceBuffer(), src.total_rows);
                 if (BuildTzdbMergedTriStateBitmaskOnGpu(*src.tz, ts, nullptr, 0ULL, state.device_id, mbits, tsurv)) return fin_bits(std::move(mbits), true, tsurv, false, "StoreScanTriState:all_match");
-            } else if (ts.has_all_match() && state.forced_variant.empty()) {
+            } else if (ts.has_all_match() && state.forced_variant.empty() &&
+                       ts.partial_rows <= 4194304ULL &&
+                       ts.all_match_rows * 4ULL >= ts.all_match_rows + ts.partial_rows) {
                 std::vector<DeviceColumn> pcols;
                 if (LoadTzdbPartialFilterRgsStorage(*src.tz, src.store, src.table_hash, src.total_rows, fspecs, fused, ts.partial_rgs, ts.partial_rows, state.device_id, pcols)) {
                     work_started = true; DeviceTable ptbl; ptbl.row_count = ts.partial_rows; ptbl.device_id = state.device_id; ptbl.bindings = fbinds; ptbl.columns = std::move(pcols);

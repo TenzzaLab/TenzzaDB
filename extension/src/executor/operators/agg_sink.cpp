@@ -1232,7 +1232,24 @@ DeviceTable GpuAggSink::ExecuteStandardAggDirect(const GroupedAggExecOptions *ef
     if (!prep_sp) {
         std::vector<const ExecNode *> projs; const ExecNode *bchild = nullptr; agg_sink_detail::PeelProjectionsBelow(agg_node_, 4u, projs, bchild);
         PreparedDictLiftedAgg dp; bool dl_ok = false; WeightedDomainAggPlan wplan;
-        if (!is_tier1 && state_.forced_variant.empty() && bchild && AnalyzeWeightedDomainAggPlan(agg_node_, projs, *bchild, wplan)) {
+        bool allow_weighted_domain = !has_limit || agg_node_.groups.empty();
+        if (!allow_weighted_domain) {
+            for (size_t p = 0u; !allow_weighted_domain && p < projs.size(); ++p) {
+                if (!projs[p]) continue;
+                for (size_t i = 0u; i < projs[p]->expressions.size(); ++i) {
+                    if (projs[p]->expressions[i] && ExprHasComputedVarcharTransform(*projs[p]->expressions[i], false, false)) {
+                        allow_weighted_domain = true; break;
+                    }
+                }
+            }
+            for (size_t k = 0u; !allow_weighted_domain && k < agg_node_.groups.size(); ++k) {
+                if (agg_node_.groups[k] && ExprHasComputedVarcharTransform(*agg_node_.groups[k], false, false)) allow_weighted_domain = true;
+            }
+            for (size_t a = 0u; !allow_weighted_domain && a < agg_node_.expressions.size(); ++a) {
+                if (agg_node_.expressions[a] && ExprHasComputedVarcharTransform(*agg_node_.expressions[a], false, false)) allow_weighted_domain = true;
+            }
+        }
+        if (!is_tier1 && state_.forced_variant.empty() && bchild && allow_weighted_domain && AnalyzeWeightedDomainAggPlan(agg_node_, projs, *bchild, wplan)) {
             DeviceTable btbl; { ScopedActivePlanGuard g(state_, nullptr); btbl = ExecuteExecNode(state_, *bchild); }
             EnsureHostTableUploadedToGpu(state_, btbl);
             if (agg_sink_detail::ExecuteCompressedDomainWeightedAgg(state_, agg_node_, phys_plan_, eff_ov, partition_depth_, projs, wplan, btbl, fast)) {
@@ -1283,6 +1300,7 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::TzdbMetadataCountStar || pure_tzdb_cs)) return AggDispatchKind::TzdbMetadataCountStar;
     if (NeedsCustomDistinctAggExec(agg_node) || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS) return AggDispatchKind::ExtendedOrGroupingSets;
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::StoreFilteredCountStar || ast_analysis::IsAllCountStarAggNode(agg_node, false))) return AggDispatchKind::StoreFilteredCountStar;
+    if (!precomp && has_lim) return AggDispatchKind::TopNAgg;
     if (!precomp && phys_plan.agg_dispatch == AggDispatchKind::DictLiftedAgg) return AggDispatchKind::DictLiftedAgg;
     if (phys_plan.agg_dispatch == AggDispatchKind::TopNAgg) return phys_plan.agg_dispatch;
     if (!precomp && phys_plan.cost_selected && phys_plan.agg_dispatch == AggDispatchKind::StandardAgg &&

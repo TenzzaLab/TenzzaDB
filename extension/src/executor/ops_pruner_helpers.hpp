@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -276,33 +277,75 @@ inline DeviceBuffer BuildCompactSpanBitmaskOnGpu(const std::vector<std::pair<uin
     if (total_rows == 0ULL || words == 0ULL) return bits;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (!papi.HasDeviceMemoryApi()) return bits;
-    static constexpr uint64_t kMaxReuseWords = 2097152ULL; // 16 MiB (~134M rows)
-    static thread_local std::vector<uint64_t> tl_words;
-    std::vector<uint64_t> local_words;
-    uint64_t *h_words = nullptr;
-    if (words <= kMaxReuseWords) {
-        if (tl_words.size() < static_cast<size_t>(words)) tl_words.resize(static_cast<size_t>(words), 0ULL);
-        h_words = tl_words.data();
-        std::memset(h_words, 0, static_cast<size_t>(words) * sizeof(uint64_t));
-    } else {
-        local_words.assign(static_cast<size_t>(words), 0ULL);
-        h_words = local_words.data();
-    }
-    bool any_set = false;
+    bool any_set = false, sorted_disjoint = true;
+    uint64_t prev_hi = 0ULL;
     for (size_t s = 0u; s < spans.size(); ++s) {
         const uint64_t lo = spans[s].first, len = spans[s].second;
         if (len == 0ULL || lo >= total_rows) continue;
-        const uint64_t hi = (len > total_rows - lo) ? total_rows : (lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
-        const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL), b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
-        any_set = true;
-        if (w_lo == w_hi) { const uint32_t w = b_hi - b_lo + 1u; h_words[static_cast<size_t>(w_lo)] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo); }
-        else {
-            h_words[static_cast<size_t>(w_lo)] |= (~0ULL) << b_lo;
-            if (w_hi > w_lo + 1ULL) std::memset(&h_words[static_cast<size_t>(w_lo + 1ULL)], 0xFF, static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t));
-            h_words[static_cast<size_t>(w_hi)] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
-        }
+        const uint64_t hi = (len > total_rows - lo) ? total_rows : (lo + len);
+        if (any_set && lo < prev_hi) sorted_disjoint = false;
+        prev_hi = hi; any_set = true;
     }
     if (!any_set) { bits.Memset(0, words * sizeof(uint64_t)); return bits; }
+    static const uint64_t kMaxReuseWords = 2097152ULL; // 16 MiB (~134M rows)
+    static const size_t kMaxPoolBufs = 4u;
+    static std::mutex s_pool_mu;
+    static std::vector<std::vector<uint64_t>> s_pool;
+    struct ScopedPooledWords {
+        std::vector<uint64_t> buf;
+        bool poolable;
+        explicit ScopedPooledWords(uint64_t nwords) : poolable(nwords <= kMaxReuseWords) {
+            if (poolable) {
+                std::lock_guard<std::mutex> lk(s_pool_mu);
+                if (!s_pool.empty()) { buf = std::move(s_pool.back()); s_pool.pop_back(); }
+            }
+            if (buf.size() < static_cast<size_t>(nwords)) buf.resize(static_cast<size_t>(nwords), 0ULL);
+        }
+        ~ScopedPooledWords() {
+            if (poolable && !buf.empty() && buf.size() <= static_cast<size_t>(kMaxReuseWords)) {
+                std::lock_guard<std::mutex> lk(s_pool_mu);
+                if (s_pool.size() < kMaxPoolBufs) s_pool.push_back(std::move(buf));
+            }
+        }
+    } host_words(words);
+    uint64_t *h_words = host_words.buf.data();
+    if (sorted_disjoint) {
+        uint64_t cur_w = 0ULL;
+        for (size_t s = 0u; s < spans.size(); ++s) {
+            const uint64_t lo = spans[s].first, len = spans[s].second;
+            if (len == 0ULL || lo >= total_rows) continue;
+            const uint64_t hi = (len > total_rows - lo) ? total_rows : (lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
+            const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL), b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
+            if (w_lo >= cur_w) {
+                std::memset(&h_words[static_cast<size_t>(cur_w)], 0, static_cast<size_t>(w_lo - cur_w + 1ULL) * sizeof(uint64_t));
+                cur_w = w_lo + 1ULL;
+            }
+            if (w_lo == w_hi) {
+                const uint32_t w = b_hi - b_lo + 1u;
+                h_words[static_cast<size_t>(w_lo)] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo);
+            } else {
+                h_words[static_cast<size_t>(w_lo)] |= (~0ULL) << b_lo;
+                if (w_hi > w_lo + 1ULL) std::memset(&h_words[static_cast<size_t>(w_lo + 1ULL)], 0xFF, static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t));
+                h_words[static_cast<size_t>(w_hi)] = (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
+                cur_w = w_hi + 1ULL;
+            }
+        }
+        if (cur_w < words) std::memset(&h_words[static_cast<size_t>(cur_w)], 0, static_cast<size_t>(words - cur_w) * sizeof(uint64_t));
+    } else {
+        std::memset(h_words, 0, static_cast<size_t>(words) * sizeof(uint64_t));
+        for (size_t s = 0u; s < spans.size(); ++s) {
+            const uint64_t lo = spans[s].first, len = spans[s].second;
+            if (len == 0ULL || lo >= total_rows) continue;
+            const uint64_t hi = (len > total_rows - lo) ? total_rows : (lo + len), w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
+            const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL), b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
+            if (w_lo == w_hi) { const uint32_t w = b_hi - b_lo + 1u; h_words[static_cast<size_t>(w_lo)] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo); }
+            else {
+                h_words[static_cast<size_t>(w_lo)] |= (~0ULL) << b_lo;
+                if (w_hi > w_lo + 1ULL) std::memset(&h_words[static_cast<size_t>(w_lo + 1ULL)], 0xFF, static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t));
+                h_words[static_cast<size_t>(w_hi)] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
+            }
+        }
+    }
     CheckPrimStatus(papi.memcpy_h2d(bits.As<uint64_t>(), h_words, words * sizeof(uint64_t), device_id), "BuildCompactSpanBitmaskOnGpu:h2d");
     return bits;
 }
