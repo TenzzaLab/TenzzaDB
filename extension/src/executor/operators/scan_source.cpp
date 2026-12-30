@@ -19,7 +19,7 @@
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/dag_cte_cache.hpp"
 #include "executor/direct_storage_gpu_scan.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/gpu_micro_ops.hpp"

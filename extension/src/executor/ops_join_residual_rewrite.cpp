@@ -4,7 +4,7 @@
 // Strict -std=c++11; ZERO TLS; ZERO optimizer/ includes; ZERO Try* defs (SC-19a).
 
 #include "executor/ops_join_residual_rewrite.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/join_runtime_aqe.hpp"

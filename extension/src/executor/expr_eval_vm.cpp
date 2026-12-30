@@ -9,7 +9,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/dict_propagation.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
 #include "executor/expr_eval_ext.hpp"
