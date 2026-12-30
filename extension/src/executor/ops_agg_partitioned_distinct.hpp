@@ -794,6 +794,14 @@ inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const
         below_projs.push_back(base_child); base_child = base_child->children[0].get();
     }
     if (!below_projs_safe || !base_child) { below_projs.clear(); base_child = agg_node.children[0].get(); has_below_vx = false; }
+    bool allow_limit_early_break = true;
+    if (is_limit) {
+        auto chk = [&](const vector<unique_ptr<Expression>> &es) { for (const auto &e : es) if (e && PredMayThrowAtRuntime(*e)) allow_limit_early_break = false; };
+        for (const ExecNode *p : below_projs) chk(p->expressions);
+        for (const ExecNode *p : lower_projs) chk(p->expressions);
+        for (const ExecNode *p : upper_projs) chk(p->expressions);
+        if (having_filter) chk(having_filter->expressions); chk(agg_node.groups); chk(agg_node.expressions);
+    }
     const bool has_any_varchar_xform = has_below_vx || AggNodeHasComputedVarcharXform(agg_node, is_tier1);
     if (!has_any_varchar_xform && !plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(headroom, !is_tier1)) return false;
 
@@ -897,9 +905,11 @@ inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const
             if (ptop.row_count > 0ULL) RetainPartitionResult(state, part_topks, std::move(ptop));
         } else {
             const uint64_t rem = (lim_target > lim_accum) ? (lim_target - lim_accum) : 0ULL;
-            if (stage.row_count > rem) stage = SliceTable(stage, 0ULL, rem, state.device_id);
-            lim_accum += stage.row_count; RetainPartitionResult(state, part_topks, std::move(stage));
-            if (lim_accum >= lim_target) break;
+            if (rem > 0ULL) {
+                if (stage.row_count > rem) stage = SliceTable(stage, 0ULL, rem, state.device_id);
+                lim_accum += stage.row_count; RetainPartitionResult(state, part_topks, std::move(stage));
+            }
+            if (allow_limit_early_break && lim_accum >= lim_target) break;
         }
     }
 

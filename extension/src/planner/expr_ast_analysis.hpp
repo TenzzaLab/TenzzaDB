@@ -71,6 +71,17 @@ bool CollectExprReferencedSlots(const vector<ColumnBinding> &bindings, size_t ma
 bool ResolveSingleReferencedSlot(const vector<ColumnBinding> &bindings, size_t max_slots, const Expression &expr, size_t &slot_out);
 bool IsNonThrowingExpr(const Expression &expr, NonThrowingProofMode mode = NonThrowingProofMode::PAYLOAD_PRUNER);
 bool ExprMayThrowAtRuntimeAst(const Expression &expr);
+struct ExactSignedIntBounds {
+    int64_t min_val, max_val;
+    ExactSignedIntBounds(int64_t lo = 0LL, int64_t hi = 0LL) : min_val(lo), max_val(hi) {}
+};
+bool ExprMayThrowAtRuntimeWithBoundsAst(const Expression &expr, const std::unordered_map<size_t, ExactSignedIntBounds> &slot_bounds,
+                                        const vector<ColumnBinding> *input_bindings = nullptr);
+void CollectTzdbAggGroupBoundsAst(ClientContext *client_opt, const ExecNode &agg_node, std::unordered_map<size_t, ExactSignedIntBounds> &slot_bounds_out);
+bool ProjChainMayThrowWithBoundsAst(const std::vector<const ExecNode *> &projs, std::unordered_map<size_t, ExactSignedIntBounds> &bounds_inout,
+                                    vector<ColumnBinding> &bindings_inout);
+void RemapBoundsThroughFilterAst(const ExecNode &filter_node, std::unordered_map<size_t, ExactSignedIntBounds> &bounds_inout,
+                                 vector<ColumnBinding> &bindings_inout);
 std::shared_ptr<TzdbTableHandle> ResolveTzdbHandleForScan(ClientContext &client, const ExecNode &scan_node);
 bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const ExecNode &proj_node,
                            const std::unordered_map<uint64_t, size_t> *bmap_or_null = nullptr,

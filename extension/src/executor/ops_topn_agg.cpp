@@ -69,11 +69,17 @@ inline bool IsNodeCteCachedTopNAgg(const ExecRuntimeState &state, const ExecNode
     return state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(node) != nullptr;
 }
 
-bool AnyProjMayThrow(const std::vector<const ExecNode *> &projs) {
-    for (size_t p = 0u; p < projs.size(); ++p)
-        if (projs[p]) for (size_t i = 0u; i < projs[p]->expressions.size(); ++i)
-            if (projs[p]->expressions[i] && PredMayThrowAtRuntime(*projs[p]->expressions[i])) return true;
-    return false;
+bool AnyPostAggProjMayThrow(ClientContext &client, const ExecNode &agg_node,
+                            const std::vector<const ExecNode *> &lower_projs,
+                            const ExecNode *having_filter,
+                            const std::vector<const ExecNode *> &upper_projs) {
+    if (lower_projs.empty() && upper_projs.empty()) return false;
+    std::unordered_map<size_t, ast_analysis::ExactSignedIntBounds> bounds;
+    ast_analysis::CollectTzdbAggGroupBoundsAst(&client, agg_node, bounds);
+    vector<ColumnBinding> cur_binds = agg_node.output_bindings;
+    if (ast_analysis::ProjChainMayThrowWithBoundsAst(lower_projs, bounds, cur_binds)) return true;
+    if (having_filter) ast_analysis::RemapBoundsThroughFilterAst(*having_filter, bounds, cur_binds);
+    return ast_analysis::ProjChainMayThrowWithBoundsAst(upper_projs, bounds, cur_binds);
 }
 
 bool IsNonScanPipelineBreakerChild(const ExecNode *node) {
@@ -133,7 +139,7 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
     auto return_empty = [&]() -> bool { out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings, state.device_id); return true; };
 
     GroupedAggExecOptions agg_opts; agg_opts.min_group_count = min_cnt; agg_opts.has_limit = false;
-    if (AnyProjMayThrow(lower_projs)) agg_opts.min_group_count = 0ULL;
+    if (AnyPostAggProjMayThrow(state.exec_ctx.client, agg_node, lower_projs, nullptr, {})) agg_opts.min_group_count = 0ULL;
     DeviceTable stage = ExecuteAggregateNodeImpl(state, agg_node, &agg_opts);
     if (stage.row_count == 0ULL) return return_empty();
     EnsureHostTableUploadedToGpu(state, stage);
@@ -349,11 +355,11 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
         if (cur_node->children.size() != 1u || !cur_node->children[0] || IsNodeCteCachedTopNAgg(state, *cur_node)) return false;
         having_filter = cur_node; cur_node = cur_node->children[0].get(); if (!peel_projs(lower_projs)) return false;
     }
-    if (AnyProjMayThrow(upper_projs) || AnyProjMayThrow(lower_projs)) return false;
     const ExecNode *agg_node = cur_node;
     if (!agg_node || agg_node->kind != ExecNodeKind::AGGREGATE || agg_node->groups.empty() || agg_node->has_extended_aggs ||
         agg_node->has_grouping_sets || agg_node->expressions.empty() || agg_node->expressions.size() > TENZZA_AGG_MAX_AGGS ||
         IsNodeCteCachedTopNAgg(state, *agg_node)) return false;
+    if (AnyPostAggProjMayThrow(state.exec_ctx.client, *agg_node, lower_projs, having_filter, upper_projs)) return false;
     if (ShouldYieldDistinctTopNToPartitioned(state, topn_node, upper_projs, having_filter, lower_projs, *agg_node)) return false;
 
     uint64_t having_min_cnt = 0ULL; bool having_subsumed = false; uint32_t having_cs_idx = std::numeric_limits<uint32_t>::max();

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Unit tests for Logical Rule 10: FunctionalDependencyStrip.
+// Unit tests for Logical Rule 10: FunctionalDependencyStrip & ZoneMap Overflow Proof.
 // Included inside anonymous namespace of tests/logical_optimizer_test.cpp (strict -std=c++11).
 #pragma once
+
+} // namespace
+#include "planner/expr_ast_analysis.hpp"
+#include <limits>
+#include <unordered_map>
+namespace {
 
 const LogicalAggregate *FindFirstLogicalAgg(const LogicalOperator &op) {
     if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
@@ -419,5 +425,150 @@ void TestLogicalFdAggregateStripRule() {
         const LogicalAggregate *a4 = FindFirstLogicalAgg(*lim4);
         CHECK_TRUE(a4 != nullptr && a4->groups.size() == 1u,
                    "11g(4): LogicalLimit over LogicalOrder shrunk to 1 group key");
+    }
+
+    // 11h. Universal interval-arithmetic signed-integer overflow-freedom proof
+    //      (`ast_analysis::ExprMayThrowAtRuntimeWithBoundsAst`).
+    {
+        using ast_analysis::ExactSignedIntBounds;
+        using ast_analysis::ExprMayThrowAtRuntimeWithBoundsAst;
+
+        auto make_bin = [&](const std::string &op, const LogicalType &lt,
+                            unique_ptr<Expression> lhs, unique_ptr<Expression> rhs) {
+            vector<unique_ptr<Expression>> args;
+            args.push_back(std::move(lhs));
+            args.push_back(std::move(rhs));
+            return MakeFuncExpr(op, lt, std::move(args));
+        };
+        auto make_un = [&](const std::string &op, const LogicalType &lt,
+                           unique_ptr<Expression> arg) {
+            vector<unique_ptr<Expression>> args;
+            args.push_back(std::move(arg));
+            return MakeFuncExpr(op, lt, std::move(args));
+        };
+
+        const int64_t i32_min = std::numeric_limits<int32_t>::min();
+        const int64_t i32_max = std::numeric_limits<int32_t>::max();
+        const int64_t i64_min = std::numeric_limits<int64_t>::min();
+        const int64_t i64_max = std::numeric_limits<int64_t>::max();
+
+        std::unordered_map<size_t, ExactSignedIntBounds> safe_i32;
+        safe_i32[0u] = ExactSignedIntBounds(i32_min + 10LL, i32_max - 10LL);
+
+        // Safe [INT32_MIN + 10, INT32_MAX - 10] for k - 1, k - 3, k + 5, (k - 1) - 2, COALESCE(k - 1, 0).
+        auto e_sub1 = make_bin("-", LogicalType::INTEGER,
+                               make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                               make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        auto e_sub3 = make_bin("-", LogicalType::INTEGER,
+                               make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                               make_uniq<BoundConstantExpression>(Value::INTEGER(3)));
+        auto e_add5 = make_bin("+", LogicalType::INTEGER,
+                               make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                               make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+        auto e_nested = make_bin("-", LogicalType::INTEGER, e_sub1->Copy(),
+                                 make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+        auto e_coal = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE,
+                                                         LogicalType::INTEGER);
+        e_coal->children.push_back(e_sub1->Copy());
+        e_coal->children.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_sub1, safe_i32), "11h: safe k - 1");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_sub3, safe_i32), "11h: safe k - 3");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_add5, safe_i32), "11h: safe k + 5");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_nested, safe_i32), "11h: safe (k - 1) - 2");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_coal, safe_i32), "11h: safe COALESCE(k - 1, 0)");
+
+        // Unsafe [INT32_MIN, 100] for k - 1 -> true; safe for k + 1 -> false.
+        std::unordered_map<size_t, ExactSignedIntBounds> lo_edge_i32;
+        lo_edge_i32[0u] = ExactSignedIntBounds(i32_min, 100LL);
+        auto e_add1 = make_bin("+", LogicalType::INTEGER,
+                               make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                               make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_sub1, lo_edge_i32),
+                   "11h: [INT32_MIN, 100] k - 1 must fail closed");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_add1, lo_edge_i32),
+                   "11h: [INT32_MIN, 100] k + 1 is provably safe");
+
+        // Unsafe [-100, INT32_MAX] for k + 1 -> true.
+        std::unordered_map<size_t, ExactSignedIntBounds> hi_edge_i32;
+        hi_edge_i32[0u] = ExactSignedIntBounds(-100LL, i32_max);
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_add1, hi_edge_i32),
+                   "11h: [-100, INT32_MAX] k + 1 must fail closed");
+
+        // INT64_MIN unary negation (`-k` and `negate(k)`) -> true; [INT64_MIN + 1, INT64_MAX] -> false.
+        std::unordered_map<size_t, ExactSignedIntBounds> edge_i64, safe_i64;
+        edge_i64[0u] = ExactSignedIntBounds(i64_min, 0LL);
+        safe_i64[0u] = ExactSignedIntBounds(i64_min + 1LL, i64_max);
+        auto e_neg_i64 = make_un("-", LogicalType::BIGINT,
+                                 make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0u));
+        auto e_negate_i64 = make_un("negate", LogicalType::BIGINT,
+                                    make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0u));
+        auto e_abs_i64 = make_un("abs", LogicalType::BIGINT,
+                                 make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0u));
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_neg_i64, edge_i64),
+                   "11h: -INT64_MIN must fail closed");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_negate_i64, edge_i64),
+                   "11h: negate(INT64_MIN) must fail closed");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_abs_i64, edge_i64),
+                   "11h: abs(INT64_MIN) must fail closed");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_neg_i64, safe_i64),
+                   "11h: -[INT64_MIN + 1, INT64_MAX] is safe");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_abs_i64, safe_i64),
+                   "11h: abs([INT64_MIN + 1, INT64_MAX]) is safe");
+
+        // Safe / unsafe multiplication `*` (all 4 interval corners).
+        std::unordered_map<size_t, ExactSignedIntBounds> mul_safe, mul_unsafe;
+        mul_safe[0u] = ExactSignedIntBounds(-1000LL, 1000LL);
+        mul_unsafe[0u] = ExactSignedIntBounds(-50000LL, 50000LL);
+        auto e_mul_c = make_bin("*", LogicalType::INTEGER,
+                                make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                                make_uniq<BoundConstantExpression>(Value::INTEGER(-1000)));
+        auto e_mul_sq = make_bin("*", LogicalType::INTEGER,
+                                 make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                                 make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u));
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_mul_c, mul_safe),
+                   "11h: [-1000, 1000] * -1000 is safe in INT32");
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_mul_sq, mul_safe),
+                   "11h: [-1000, 1000]^2 is safe in INT32");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_mul_sq, mul_unsafe),
+                   "11h: [-50000, 50000]^2 overflows INT32 -> must fail closed");
+
+        // TINYINT exact boundary checks.
+        std::unordered_map<size_t, ExactSignedIntBounds> i8_b;
+        i8_b[0u] = ExactSignedIntBounds(-120LL, 120LL);
+        auto e_i8_ok = make_bin("+", LogicalType::TINYINT,
+                                make_uniq<BoundReferenceExpression>(LogicalType::TINYINT, 0u),
+                                make_uniq<BoundConstantExpression>(Value::TINYINT(7)));
+        auto e_i8_bad = make_bin("+", LogicalType::TINYINT,
+                                 make_uniq<BoundReferenceExpression>(LogicalType::TINYINT, 0u),
+                                 make_uniq<BoundConstantExpression>(Value::TINYINT(8)));
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_i8_ok, i8_b), "11h: TINYINT 120 + 7 safe");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_i8_bad, i8_b), "11h: TINYINT 120 + 8 overflows");
+
+        // Missing bounds, malformed bounds, division, error(), and BoundColumnRefExpression.
+        std::unordered_map<size_t, ExactSignedIntBounds> empty_b, inv_b;
+        inv_b[0u] = ExactSignedIntBounds(10LL, -10LL);
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_sub1, empty_b), "11h: missing bounds -> true");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_sub1, inv_b), "11h: inverted bounds -> true");
+        auto e_div = make_bin("/", LogicalType::INTEGER,
+                              make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u),
+                              make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_div, safe_i32), "11h: division -> true");
+        auto e_err = make_un("error", LogicalType::INTEGER,
+                             make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0u));
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_err, safe_i32), "11h: error() -> true");
+
+        vector<ColumnBinding> binds;
+        binds.push_back(ColumnBinding(77u, 0u));
+        auto e_colref_sub1 = make_bin(
+            "-", LogicalType::INTEGER,
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(77u, 0u)),
+            make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+        CHECK_TRUE(!ExprMayThrowAtRuntimeWithBoundsAst(*e_colref_sub1, safe_i32, &binds),
+                   "11h: BoundColumnRef safe with input_bindings");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_colref_sub1, safe_i32, nullptr),
+                   "11h: BoundColumnRef without input_bindings -> fail closed");
+        CHECK_TRUE(ExprMayThrowAtRuntimeWithBoundsAst(*e_colref_sub1, lo_edge_i32, &binds),
+                   "11h: BoundColumnRef unsafe with input_bindings -> fail closed");
     }
 }
