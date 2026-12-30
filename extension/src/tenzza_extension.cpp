@@ -9,7 +9,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "common/config_flags.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/physical_gpu_fragment.hpp"
 #include "tenzza_primitives_api.h"
 #include "storage/tenzza_pin_functions.hpp"

@@ -5,7 +5,7 @@
 // overhead (<0.2us register/unregister) and 0% CPU usage when idle.
 // Strict -std=c++11.
 
-#include "executor/cancel_bridge.hpp"
+#include "abi/cancel_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "tenzza_primitives_api.h"
 

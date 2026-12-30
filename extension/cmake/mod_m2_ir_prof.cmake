@@ -5,4 +5,4 @@ list(
   EXTENSION_SOURCES
   src/abi/nested_column_bridge.cpp
   src/plan/profile_formatter.cpp
-  src/executor/explain_analyze.cpp)
+  src/abi/explain_analyze.cpp)

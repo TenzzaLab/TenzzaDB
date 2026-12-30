@@ -3,7 +3,7 @@
 // and SQL inspection functions. Pure JSON/tree formatting lives in `plan/profile_formatter.{hpp,cpp}`.
 // Strict -std=c++11.
 
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"

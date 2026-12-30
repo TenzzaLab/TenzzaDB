@@ -12,7 +12,7 @@
 #include "common/telemetry_and_profile.hpp"
 #include "optimizer/cost/column_stats_provider.hpp"
 #include "optimizer/cost/gpu_cost_profile.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "optimizer/optimizer_pipeline.hpp"
 #include "optimizer/physical/physical_pass_manager.hpp"
 #include "optimizer/physical/physical_plan_selector.hpp"
