@@ -255,33 +255,6 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
         }
     }
 
-    // 2. O(|dict|) COUNT(*) for single-column computed-VARCHAR ExpressionFilter pushed into scan.
-    if (!mid_filter && scan_node->expressions.empty() && scan_node->table_filters &&
-        scan_node->table_filters->filters.size() == 1u && state.forced_variant.empty()) {
-        const auto &tf_kv = *scan_node->table_filters->filters.begin();
-        StoreColSpec col_spec;
-        if (tf_kv.second && tf_kv.second->filter_type == TableFilterType::EXPRESSION_FILTER &&
-            tf_kv.first < scan_node->column_ids.size() &&
-            ResolveStoreColSpec(src, scan_node->column_ids[tf_kv.first], col_spec) &&
-            !col_spec.is_row_id && col_spec.dtype == TENZZA_DTYPE_VARCHAR) {
-            const ExpressionFilter &ef = tf_kv.second->Cast<ExpressionFilter>();
-            if (ef.expr && ExprHasComputedVarcharTransform(*ef.expr, false)) {
-                std::unordered_map<uint32_t, DeviceColumn> d_refs;
-                std::vector<StoreColSpec> one_spec(1u, col_spec);
-                if (EnsureStoreBaseColumnRefs(state, src, one_spec, d_refs)) {
-                    auto rit = d_refs.find(col_spec.cidx);
-                    uint64_t dict_matched = 0ULL;
-                    if (rit != d_refs.end() &&
-                        CountSingleVarcharDictExprFilter(state, rit->second, *ef.expr, dict_matched)) {
-                        out_table = MakeCountStarHostTable(state, node, dict_matched,
-                                                           "agg.a3_compressed_preagg");
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
     if (!GetNativeAnalyticalApi().HasGroupedAgg()) return false;
     std::unordered_map<uint32_t, DeviceColumn> resident_refs; bool has_sel = false;
     DeviceBuffer d_surv, direct_bitmask; uint64_t surviving = src.total_rows; DeviceColumn pred_col;

@@ -36,6 +36,8 @@
 namespace duckdb {
 namespace tenzza {
 
+struct WeightedDomainAggPlan;
+
 // Pure declarative Descriptor Facet & measured AQE decision for GpuAggSinkOperator.
 struct AggOperatorDescriptor {
     AggDispatchKind dispatch = AggDispatchKind::StandardAgg;
@@ -57,7 +59,6 @@ bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
 bool ExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *mid_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, const StoreColSpec *required_col_or_null, bool allow_order_ops, SingleVarcharS1FilterInfo &out);
 bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
 #endif
-bool CountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out);
 bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node, const GroupedAggExecOptions *override_opts, CapturedAggWorkTable *captured_work_out, DeviceTable &out_table);
 } // namespace ops_detail
 
@@ -308,6 +309,7 @@ struct DeferredHavingPlan {
 };
 bool ExecuteHavingDeferredKeyMatFilter(ExecRuntimeState &state, const ExecNode &filter_node, DeviceTable &out_table);
 bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out);
+bool ExecuteCompressedDomainWeightedAgg(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan, const ops_detail::GroupedAggExecOptions *eff_ov, int partition_depth, const std::vector<const ExecNode *> &projs, WeightedDomainAggPlan &wplan, DeviceTable &btbl, DeviceTable &out_table);
 
 } // namespace agg_sink_detail
 

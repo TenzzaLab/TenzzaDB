@@ -352,9 +352,6 @@ bool TryScatterBoolMaskOnGpu(const DeviceColumn &src_bool, const uint32_t *d_row
                              uint64_t src_count, uint64_t dst_rows, int32_t device_id,
                              DeviceColumn &dst_out);
 
-bool EvalVNativeEmptyPredToBitmaskOnGpu(const DeviceColumn &col, bool want_non_empty,
-                                        int32_t device_id, DeviceBuffer &bitmask_out);
-
 // Adopts an identity-transformed VARCHAR_DICT_TRANSIENT column view produced by
 // the native string expression engine into an owning/borrowing DeviceColumn.
 bool AdoptIdentityTransientDictView(const DeviceColumn &src, const TenzzaColumnView &src_view,

@@ -214,10 +214,6 @@ namespace ops_detail {
 
 bool PredMayThrowAtRuntime(const Expression &expr) { return ast_analysis::ExprMayThrowAtRuntimeAst(expr); }
 
-// Retired narrow StoreRef empty-pred shortcut (Wave S2); link-compat stubs until callers are pruned.
-bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &, const DeviceTable &, const Expression &, DeviceBuffer &) { return false; }
-bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &, const DeviceTable &, const vector<unique_ptr<Expression>> &, DeviceBuffer &) { return false; }
-
 const std::vector<uint8_t> *SwapFilterColEncHintsTls(const std::vector<uint8_t> *next) {
     const std::thread::id tid = std::this_thread::get_id();
     std::lock_guard<std::mutex> lk(g_enc_hints_mu);

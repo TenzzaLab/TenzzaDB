@@ -393,8 +393,6 @@ void PruneRedundantIsNotNullPreds(vector<unique_ptr<Expression>> &preds_io,
                                   const std::unordered_set<uint64_t> &all_valid_keys);
 
 bool PredMayThrowAtRuntime(const Expression &expr);
-bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr, DeviceBuffer &bitmask_out);
-bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates, DeviceBuffer &bitmask_out);
 CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates, ExprLoweringSite site, const std::vector<uint64_t> &col_est_bytes, const DeviceBuffer *d_init_ids_or_null, uint64_t init_ids_count, const DeviceBuffer *init_bitmask_or_null, bool has_init_bitmask_surv, uint64_t init_bitmask_surv, const DeviceBuffer *init_cached_ids_or_null, bool skip_final_popcnt);
 
 #ifdef TENZZA_PACKED_VARCHAR_130

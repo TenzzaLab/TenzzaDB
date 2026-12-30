@@ -362,9 +362,6 @@ bool RunUnifiedPredicateCascade(ExecRuntimeState &state, DeviceTable &tbl, const
         out.kind = PC_ROW_IDS; out.has_surviving = true; return true;
     }
     if (o.allow_direct_bits) {
-        if (EvalSingleVNativeEmptyPredListToBitmask(state, tbl, preds, out.bits)) {
-            out.kind = PC_BITMASK; out.needs_in_intersect = true; out.tag = "PredicateCascade:select_direct_empty"; return true;
-        }
         if (!o.try_vcmp_first && !o.has_zm_ids && !o.has_zm_bits && EvalDirect2ColVarcharCmpBitmaskOnGpu(state, tbl, preds, out.bits)) {
             out.kind = PC_BITMASK; out.tag = "StoreScanDirectBits:select"; return true;
         }

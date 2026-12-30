@@ -26,6 +26,7 @@
 #include "executor/operators/window_sort_setop_sink.hpp"
 #include "executor/result_emit.hpp"
 #include "plan/exec_ir.hpp"
+#include "planner/dict_peel_and_weighted_plan.hpp"
 #include "planner/expr_ast_analysis.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -714,6 +715,10 @@ bool ShouldYieldStreamingAggToFastDirect(ExecRuntimeState &state, const ExecNode
 #ifdef TENZZA_PACKED_VARCHAR_130
     ops_detail::StoreScanSource tmp_src;
     if (ops_detail::ResolveStoreScanSource(state, leaf_scan, tmp_src)) {
+        std::vector<const ExecNode *> wprojs; const ExecNode *wbchild = nullptr;
+        agg_sink_detail::PeelProjectionsBelow(agg_node, 4u, wprojs, wbchild);
+        WeightedDomainAggPlan wplan;
+        if (wbchild && AnalyzeWeightedDomainAggPlan(agg_node, wprojs, *wbchild, wplan)) return true;
         auto any_vx = [](const std::vector<unique_ptr<Expression>> &es) {
             for (size_t i = 0u; i < es.size(); ++i) {
                 if (es[i] && ExprHasComputedVarcharTransform(*es[i], true, false)) return true;

@@ -206,10 +206,6 @@ bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode
                                          uint64_t row_limit = std::numeric_limits<uint64_t>::max());
 
 namespace ops_detail {
-bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input,
-                                         const Expression &expr, DeviceBuffer &bitmask_out);
-bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &state, const DeviceTable &input,
-                                             const vector<unique_ptr<Expression>> &predicates, DeviceBuffer &bitmask_out);
 CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
     ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates,
     ExprLoweringSite site, const std::vector<uint64_t> &col_est_bytes, const DeviceBuffer *d_init_ids_or_null = nullptr,

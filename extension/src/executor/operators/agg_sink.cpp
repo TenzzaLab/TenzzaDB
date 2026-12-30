@@ -8,6 +8,7 @@
 #include "executor/operators/agg_sink.hpp"
 
 #include "abi/engine_loader.hpp"
+#include "abi/local_dict_weights_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/dag_cte_cache.hpp"
@@ -21,6 +22,7 @@
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/operators/fused_stage_op.hpp"
+#include "planner/dict_peel_and_weighted_plan.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/extended_op_classifiers.hpp"
@@ -653,14 +655,9 @@ DeviceTable ExecuteSingleShotWithHints(
                             if (fit != fmask_cache.end()) {
                                 item.filter_bitmask = items[fit->second].filter_bitmask.Share(); item.has_filter_mask = true;
                             } else {
-                                DeviceBuffer dbits;
-                                if (EvalSingleVNativeEmptyPredToBitmask(state, input, fe, dbits)) {
-                                    item.filter_bitmask = std::move(dbits);
-                                } else {
-                                    DeviceColumn fcol = EvaluateExprOnGpu(state, input, fe, ExprLoweringSite::AGG_FILTER);
-                                    if (fcol.dtype != TENZZA_DTYPE_BOOL) fcol = CastColumnOnGpu(state, fcol, LogicalType::BOOLEAN);
-                                    item.filter_bitmask = PackBoolColumnToBitmaskOnGpu(fcol, state.device_id);
-                                }
+                                DeviceColumn fcol = EvaluateExprOnGpu(state, input, fe, ExprLoweringSite::AGG_FILTER);
+                                if (fcol.dtype != TENZZA_DTYPE_BOOL) fcol = CastColumnOnGpu(state, fcol, LogicalType::BOOLEAN);
+                                item.filter_bitmask = PackBoolColumnToBitmaskOnGpu(fcol, state.device_id);
                                 item.has_filter_mask = true;
                                 if (fcse) fmask_cache[&fe] = items.size();
                             }
@@ -1234,8 +1231,17 @@ DeviceTable GpuAggSink::ExecuteStandardAggDirect(const GroupedAggExecOptions *ef
     }
     if (!prep_sp) {
         std::vector<const ExecNode *> projs; const ExecNode *bchild = nullptr; agg_sink_detail::PeelProjectionsBelow(agg_node_, 4u, projs, bchild);
-        PreparedDictLiftedAgg dp; bool dl_ok = false;
-        if (!is_tier1 && bchild) { ScopedActivePlanGuard g(state_, nullptr); dl_ok = PrepareDictLiftedAggInput(state_, agg_node_, eff_ov, projs, bchild, input, dp); }
+        PreparedDictLiftedAgg dp; bool dl_ok = false; WeightedDomainAggPlan wplan;
+        if (!is_tier1 && state_.forced_variant.empty() && bchild && AnalyzeWeightedDomainAggPlan(agg_node_, projs, *bchild, wplan)) {
+            DeviceTable btbl; { ScopedActivePlanGuard g(state_, nullptr); btbl = ExecuteExecNode(state_, *bchild); }
+            EnsureHostTableUploadedToGpu(state_, btbl);
+            if (agg_sink_detail::ExecuteCompressedDomainWeightedAgg(state_, agg_node_, phys_plan_, eff_ov, partition_depth_, projs, wplan, btbl, fast)) {
+                if (deferred_having_opt_) deferred_having_opt_->applied = false;
+                return RetDirectResult(std::move(fast), true, cap_out);
+            }
+            { ScopedActivePlanGuard g(state_, nullptr); dl_ok = PrepareDictLiftedAggInputOnBase(state_, agg_node_, eff_ov, projs, btbl, input, dp); }
+            if (!dl_ok) { dp.base_table = std::move(btbl); dp.has_base_table = true; }
+        } else if (!is_tier1 && bchild) { ScopedActivePlanGuard g(state_, nullptr); dl_ok = PrepareDictLiftedAggInput(state_, agg_node_, eff_ov, projs, bchild, input, dp); }
         if (dl_ok) { if (dp.empty_result) return RetEmptyResult(cap_out); hints.dict_lifted_input_slot_for_key = std::move(dp.lifted_input_slot_for_key); hints.dict_lifted_restore_for_key = std::move(dp.lifted_restore_for_key); }
         else if (bchild && IsAggregateEligibleForChunkedVarchar(agg_node_, projs, false, is_tier1)) {
             DeviceTable btbl; if (dp.has_base_table) btbl = std::move(dp.base_table); else { ScopedActivePlanGuard g(state_, nullptr); btbl = ExecuteExecNode(state_, *bchild); }
@@ -1314,16 +1320,30 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
             ScopedActivePlanGuard g(state_, nullptr);
             return RetDirectResult(apply_ext_topk(ExecuteM4GeneralAggregateNode(state_, agg_node_, precomp)), true, cap_out);
         }
-        if (agg_node_.has_extended_aggs || agg_node_.has_grouping_sets) {
-            const bool brk = !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
-            if (!is_tier1 && !precomp && !brk && IsPureCheckedWideSumAvgExtAggNode(agg_node_) && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
-            if (!run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, precomp); })) throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported grouped aggregate contract");
-            return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
+        {
+            DeviceTable ext_pre; DeviceTable *ep = precomp;
+            if (!is_tier1 && !has_fv && !precomp && !agg_node_.has_grouping_sets) {
+                std::vector<const ExecNode *> projs; const ExecNode *bchild = nullptr; agg_sink_detail::PeelProjectionsBelow(agg_node_, 4u, projs, bchild);
+                WeightedDomainAggPlan wplan;
+                if (bchild && AnalyzeWeightedDomainAggPlan(agg_node_, projs, *bchild, wplan)) {
+                    DeviceTable btbl; { ScopedActivePlanGuard g(state_, nullptr); btbl = ExecuteExecNode(state_, *bchild); }
+                    EnsureHostTableUploadedToGpu(state_, btbl);
+                    if (agg_sink_detail::ExecuteCompressedDomainWeightedAgg(state_, agg_node_, phys_plan_, eff_ov, partition_depth_, projs, wplan, btbl, fast)) {
+                        if (deferred_having_opt_) deferred_having_opt_->applied = false;
+                        return RetDirectResult(std::move(fast), true, cap_out);
+                    }
+                    ext_pre = agg_sink_detail::ApplyProjChain(state_, projs, std::move(btbl)); ep = &ext_pre;
+                }
+            }
+            if (agg_node_.has_extended_aggs || agg_node_.has_grouping_sets) {
+                const bool brk = !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
+                if (!is_tier1 && !ep && !brk && IsPureCheckedWideSumAvgExtAggNode(agg_node_) && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
+                if (!run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, ep); })) throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported grouped aggregate contract");
+                return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
+            }
+            if (run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, ep); })) return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
+            return ExecuteStandardAggDirect(eff_ov, cap_out, ep);
         }
-        if (run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, precomp); })) {
-            return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
-        }
-        return ExecuteStandardAggDirect(eff_ov, cap_out, precomp);
     case AggDispatchKind::TzdbMetadataCountStar:
     case AggDispatchKind::StoreFilteredCountStar:
         if (!is_tier1 && !has_fv && !precomp && !has_lim && IsDisjunctiveCountStarCandidate(agg_node_) &&
@@ -1493,7 +1513,147 @@ DeviceColumn ComputeAvgI128DivExact(ExecRuntimeState &state, const DeviceColumn 
                                    TENZZA_EXPR_VARIANT_E4_MICROTILE);
 }
 
+DeviceColumn CoalesceI64ZeroOnGpu(ExecRuntimeState &state, const DeviceColumn &col) {
+    fused_stage_op::ExprProgBuilder pb(1u, TENZZA_DTYPE_I64);
+    pb.Col(0u, 0u, TENZZA_DTYPE_I64); pb.ConstI64(1u, TENZZA_DTYPE_I64, 0LL); pb.Emit(TENZZA_EOP_COALESCE, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I64);
+    DeviceColumn out = RunCompiledProgramOnGpu(state, pb.prog, {&col}, LogicalType::BIGINT); out.has_nulls = false; return out;
+}
+DeviceColumn MaskWeightsToI64OnGpu(ExecRuntimeState &state, const DeviceColumn &w, const DeviceColumn *ec, const DeviceBuffer *pb) {
+    if (ec && ec->logical_type.id() == LogicalTypeId::SQLNULL) return MakeConstantColumnOnGpu(Value::BIGINT(0), LogicalType::BIGINT, w.row_count, state.device_id);
+    const bool he = (ec && ec->has_nulls && !ec->valid_bits.Empty()), hp = (pb && !pb->Empty());
+    if (!he && !hp) return ShareColumn(w);
+    DeviceColumn mw = ShareColumn(w); mw.has_nulls = true;
+    mw.valid_bits = (he && hp) ? IntersectBitmasksOnGpu(ec->valid_bits, *pb, w.row_count, state.device_id) : (he ? ec->valid_bits.Share() : pb->Share());
+    return CoalesceI64ZeroOnGpu(state, mw);
+}
+DeviceColumn MulI128WeightedOnGpu(ExecRuntimeState &state, const DeviceColumn &a, const DeviceColumn &b, const LogicalType &lt) {
+    fused_stage_op::ExprProgBuilder pb(2u, TENZZA_DTYPE_I128, TENZZA_EXPR_PROG_FLAG_USES_INT128);
+    pb.Col(0u, 0u, TENZZA_DTYPE_I128); pb.Col(1u, 1u, TENZZA_DTYPE_I128); pb.Emit(TENZZA_EOP_MULTIPLY, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I128);
+    return RunCompiledProgramOnGpu(state, pb.prog, {&a, &b}, lt, TENZZA_EXPR_VARIANT_E4_MICROTILE);
+}
+void ApplyMaskToColValid(DeviceColumn &c, const DeviceBuffer *pb, int32_t dev) {
+    if (!pb) return;
+    c.valid_bits = (c.has_nulls && !c.valid_bits.Empty()) ? IntersectBitmasksOnGpu(c.valid_bits, *pb, c.row_count, dev) : pb->Share();
+    c.has_nulls = true;
+}
+
 } // namespace
+
+bool ExecuteCompressedDomainWeightedAgg(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan,
+                                        const GroupedAggExecOptions *eff_ov, int partition_depth,
+                                        const std::vector<const ExecNode *> &projs, WeightedDomainAggPlan &wplan,
+                                        DeviceTable &btbl, DeviceTable &out_table) {
+    (void)phys_plan;
+    if (wplan.single_base_slot >= btbl.columns.size() || !btbl.row_count) return false;
+    const int32_t dev = state.device_id;
+    const uint64_t active_rows = ComputeEffectiveRowCount(state, btbl);
+    const DeviceColumn &src = btbl.columns[wplan.single_base_slot];
+    const uint64_t *d_fm = (btbl.has_filter_bitmask && !btbl.filter_bitmask.Empty()) ? btbl.filter_bitmask.As<uint64_t>() : nullptr;
+    const bool is_nref = (src.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF && src.IsDirectStoreRef() &&
+                          src.ref_table_rows == btbl.row_count && dev == 0 && src.device_id == 0);
+    const bool is_dict = (src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF || src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT);
+    if (!is_nref && !is_dict) return false;
+    ScopedStoreRefPinGuard pin_guard(btbl, nullptr);
+
+    TenzzaLocalDictWeightsPlan lplan; std::memset(&lplan, 0, sizeof(lplan));
+    ScopedLocalDictWeightsHandle lhandle; WeightedDomainChunk single_ch;
+    bool streaming = false, zero_rows = false;
+    if (is_nref) {
+        const uint64_t cap = wplan.all_decomposable ? ((btbl.row_count > 1ULL) ? (btbl.row_count / 2ULL + 1ULL) : 1ULL) : (btbl.row_count / 4ULL);
+        if (!PrepareLocalDictWeightsOnGpu(src, d_fm, btbl.row_count, cap, wplan.all_decomposable, 384ULL << 20, lplan, lhandle, dev) || lplan.out_rows > active_rows / 2ULL) return false;
+        if (!lplan.out_rows) zero_rows = true;
+        else if (lplan._pad[0] == 1u) { if (!wplan.all_decomposable) return false; streaming = true; }
+        else if (!MaterializeLocalDictWeightsSingleShotOnGpu(lhandle, lplan, src.logical_type, dev, single_ch)) return false;
+        if (!streaming) lhandle.Reset();
+    } else if (!ExtractDictCodedWeightedDomainOnGpu(src, d_fm, active_rows, 65536u, dev, single_ch)) return false;
+    else zero_rows = (single_ch.row_count == 0ULL);
+
+    const size_t nk = agg_node.groups.size(), na = wplan.items.size();
+    if (zero_rows) {
+        if (!nk) {
+            if (eff_ov && eff_ov->has_limit && (!eff_ov->limit_k || eff_ov->offset_m >= 1ULL)) { out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, dev); return true; }
+            DeviceTable one; one.row_count = 1ULL; one.device_id = dev; one.bindings = agg_node.output_bindings; one.columns.reserve(na);
+            for (size_t i = 0u; i < na; ++i) {
+                const WeightedAggItemPlan &it = wplan.items[i];
+                const bool is_cnt = (it.kind == WeightedAggKind::COUNT_STAR || it.kind == WeightedAggKind::COUNT_EXPR || it.kind == WeightedAggKind::COUNT_DISTINCT_SINGLE_SHOT);
+                one.columns.push_back(is_cnt ? MakeConstantColumnOnGpu(Value::BIGINT(0), it.orig_return_type, 1ULL, dev) : MakeAllNullColumnOnGpu(it.orig_return_type, 1ULL, dev));
+            }
+            RecordExecutedAggVariantCode(state, TENZZA_AGG_VARIANT_A0_TREE_RLE); out_table = std::move(one); return true;
+        }
+        RecordEmptyGroupedAggVariant(state, eff_ov); out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, dev); return true;
+    }
+
+    const vector<LogicalType> in_types = projs.empty() ? vector<LogicalType>(1u, src.logical_type) : projs[0]->output_types;
+    const vector<ColumnBinding> in_binds = projs.empty() ? vector<ColumnBinding>(1u, btbl.bindings[wplan.single_base_slot]) : projs[0]->output_bindings;
+    ExecNode synth_node; BuildSyntheticWeightedAggNode(agg_node, wplan, in_types, in_binds, synth_node);
+    const bool remap_ref = (projs.empty() && wplan.single_base_slot > 0u);
+    if (remap_ref) for (size_t k = 0u; k < synth_node.groups.size(); ++k) if (synth_node.groups[k]) synth_node.groups[k] = CloneExprWithBoundRefRemap(*synth_node.groups[k], wplan.single_base_slot, 0u);
+
+    auto build_chunk = [&](WeightedDomainChunk &&ch) -> DeviceTable {
+        DeviceTable bc; bc.row_count = ch.row_count; bc.device_id = dev;
+        if (wplan.single_base_slot > 0u && !projs.empty()) {
+            bc.bindings = btbl.bindings; bc.columns.reserve(btbl.columns.size());
+            for (size_t c = 0u; c < btbl.columns.size(); ++c) bc.columns.push_back((c == wplan.single_base_slot) ? std::move(ch.values) : gpu_micro::MakeEmptyColumn(btbl.columns[c].logical_type, dev));
+        } else { bc.bindings.push_back(btbl.bindings[wplan.single_base_slot]); bc.columns.push_back(std::move(ch.values)); }
+        DeviceTable in = projs.empty() ? std::move(bc) : ApplyProjChain(state, projs, std::move(bc));
+        EnsureHostTableUploadedToGpu(state, in);
+        auto eval_ch = [&](const Expression &e, ExprLoweringSite site) -> DeviceColumn {
+            unique_ptr<Expression> rm = remap_ref ? CloneExprWithBoundRefRemap(e, wplan.single_base_slot, 0u) : nullptr;
+            DeviceColumn c = EvaluateExprOnGpu(state, in, rm ? *rm : e, site);
+            if (c.host_source) { DeviceTable t; t.row_count = c.row_count; t.device_id = dev; t.columns.push_back(std::move(c)); EnsureHostTableUploadedToGpu(state, t); c = std::move(t.columns[0]); }
+            if (c.IsStoreRef() || c.IsTransientDict()) EnsureFlatOnGpu(c, dev);
+            return c;
+        };
+        DeviceColumn w128; bool has_w128 = false; std::vector<DeviceColumn> sc; sc.reserve(wplan.total_synth_aggs);
+        for (size_t i = 0u; i < na; ++i) {
+            const WeightedAggItemPlan &it = wplan.items[i]; const auto &ba = agg_node.expressions[it.orig_agg_idx]->Cast<BoundAggregateExpression>();
+            DeviceBuffer pb; const DeviceBuffer *pp = nullptr;
+            if (ba.filter) { DeviceColumn pc = eval_ch(*ba.filter, ExprLoweringSite::AGG_FILTER); if (pc.dtype != TENZZA_DTYPE_BOOL) pc = CastColumnOnGpu(state, pc, LogicalType::BOOLEAN); pb = PackBoolColumnToBitmaskOnGpu(pc, dev); pp = &pb; }
+            if (it.kind == WeightedAggKind::COUNT_STAR) sc.push_back(MaskWeightsToI64OnGpu(state, ch.weights, nullptr, pp));
+            else if (it.kind == WeightedAggKind::COUNT_EXPR) { DeviceColumn ec = eval_ch(*ba.children[0], ExprLoweringSite::AGG_INPUT); sc.push_back(MaskWeightsToI64OnGpu(state, ch.weights, &ec, pp)); }
+            else if (it.kind == WeightedAggKind::SUM_EXACT || it.kind == WeightedAggKind::AVG_EXACT) {
+                if (!has_w128) { w128 = CastColumnOnGpu(state, ch.weights, LogicalType::HUGEINT); has_w128 = true; }
+                DeviceColumn ec = eval_ch(*ba.children[0], ExprLoweringSite::AGG_INPUT), prod = MulI128WeightedOnGpu(state, CastColumnOnGpu(state, ec, it.widened_sum_type), w128, it.widened_sum_type);
+                ApplyMaskToColValid(prod, pp, dev); sc.push_back(std::move(prod));
+                if (it.kind == WeightedAggKind::AVG_EXACT) sc.push_back(MaskWeightsToI64OnGpu(state, ch.weights, &ec, pp));
+            } else { DeviceColumn ec = eval_ch(*ba.children[0], ExprLoweringSite::AGG_INPUT); ApplyMaskToColValid(ec, pp, dev); sc.push_back(std::move(ec)); }
+        }
+        in.columns.reserve(in.columns.size() + sc.size());
+        for (size_t s = 0u; s < sc.size(); ++s) in.columns.push_back(std::move(sc[s]));
+        in.bindings = synth_node.children[0]->output_bindings; return in;
+    };
+
+    GroupedAggExecOptions clean_opts; clean_opts.min_group_count = 0ULL; ClearAggLimitOptions(clean_opts);
+    DeviceTable merged;
+    try {
+        GpuAggSink wsink(state, synth_node, synth_node.phys_plan, static_cast<DeviceId>(dev), state.active_stream, &clean_opts, nullptr, partition_depth + 1);
+        if (!streaming) { DeviceTable win = build_chunk(std::move(single_ch)); merged = wsink.ExecuteDirect(nullptr, &win); }
+        else {
+            while (true) {
+                CheckQueryCancelled(state.exec_ctx.client); WeightedDomainChunk ch;
+                const int32_t crc = NextLocalDictWeightsStreamChunkOnGpu(lhandle, src.logical_type, dev, ch);
+                if (crc == 1) break; else if (crc < 0) return false;
+                if (ch.row_count > 0ULL) wsink.ConsumeDeviceTableMorsel(static_cast<DeviceId>(dev), state.active_stream, 0u, build_chunk(std::move(ch)), false);
+            }
+            lhandle.Reset(); merged = wsink.FinalizeTable(static_cast<DeviceId>(dev), state.active_stream);
+        }
+    } catch (const FlatVarcharOverflowException &) { lhandle.Reset(); return false; }
+
+    if (!merged.row_count) { out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, dev); return true; }
+    DeviceTable fin; fin.row_count = merged.row_count; fin.device_id = dev; fin.bindings = agg_node.output_bindings; fin.columns.reserve(nk + na);
+    for (size_t k = 0u; k < nk; ++k) fin.columns.push_back(std::move(merged.columns[k]));
+    for (size_t i = 0u; i < na; ++i) {
+        const WeightedAggItemPlan &it = wplan.items[i];
+        if (it.kind == WeightedAggKind::AVG_EXACT) fin.columns.push_back(FinalizeMorselAvg(state, merged.columns[nk + it.synth_agg_idx0], merged.columns[nk + it.synth_agg_idx1], it.orig_arg_type));
+        else if (it.kind == WeightedAggKind::COUNT_STAR || it.kind == WeightedAggKind::COUNT_EXPR) {
+            DeviceColumn c = CastAggColToReturnType(state, std::move(merged.columns[nk + it.synth_agg_idx0]), LogicalType::BIGINT);
+            if (c.has_nulls) c = CoalesceI64ZeroOnGpu(state, c);
+            fin.columns.push_back(it.orig_return_type != LogicalType::BIGINT ? CastAggColToReturnType(state, std::move(c), it.orig_return_type) : std::move(c));
+        } else fin.columns.push_back(CastAggColToReturnType(state, std::move(merged.columns[nk + it.synth_agg_idx0]), it.orig_return_type));
+    }
+    if (eff_ov && eff_ov->has_limit) fin = ApplyDeferredDictTopKOnGpu(state, std::move(fin), agg_node, *eff_ov, nk, na);
+    out_table = std::move(fin); return true;
+}
 
 DeviceColumn FinalizeMorselAvg(ExecRuntimeState &state, const DeviceColumn &sum_col,
                                const DeviceColumn &cnt_col, const LogicalType &input_type) {
@@ -1510,12 +1670,6 @@ DeviceColumn FinalizeMorselAvg(ExecRuntimeState &state, const DeviceColumn &sum_
 } // namespace agg_sink_detail
 
 namespace ops_detail {
-
-bool CountSingleVarcharDictExprFilter(ExecRuntimeState &, const DeviceColumn &, const Expression &,
-                                      uint64_t &count_out) {
-    count_out = 0ULL;
-    return false;
-}
 
 DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &node,
                                      const GroupedAggExecOptions *override_opts,
