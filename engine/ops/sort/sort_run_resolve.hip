@@ -10,13 +10,37 @@ namespace {
 template <typename CompareOp>
 __device__ __forceinline__ bool SameLongVarcharPrefixRun(const SortKeyColDev *keys,
                                                          const CompareOp &cmp, uint32_t lk,
-                                                         uint32_t slot_a, uint32_t slot_b) {
+                                                         uint32_t slot_a, uint32_t slot_b,
+                                                         uint8_t check_prefix12) {
     const SortKeyColDev &vcol = keys[lk];
     const uint32_t ra = ResolveSlotRow(vcol, slot_a), rb = ResolveSlotRow(vcol, slot_b);
     if (!RowValidCol(vcol, slot_a, ra) || !RowValidCol(vcol, slot_b, rb)) return false;
     const uint64_t pa = vcol.radix257_keys[slot_a] & kRadix257Mask57;
     const uint64_t pb = vcol.radix257_keys[slot_b] & kRadix257Mask57;
     if (pa != pb || (pa % kRadix257Base) == 0ULL) return false;
+    if (check_prefix12 != 0u) {
+        const uint8_t *ba = nullptr, *bb = nullptr;
+        uint32_t la = 0u, lb = 0u;
+        if (vcol.is_flex_str != 0u) {
+            const uint64_t *sym_a = nullptr, *sym_b = nullptr;
+            const uint8_t *slen_a = nullptr, *slen_b = nullptr;
+            const auto sa = tenzza::storage::internal::ReadFlexStrRowDev(vcol.flex_str, ra, sym_a, slen_a);
+            const auto sb = tenzza::storage::internal::ReadFlexStrRowDev(vcol.flex_str, rb, sym_b, slen_b);
+            if (!sa.is_fsst && !sb.is_fsst) {
+                if (sa.len < 12u || sb.len < 12u) return false;
+                for (uint32_t i = kRadix257Bytes; i < 12u; ++i) {
+                    if (sa.ptr[i] != sb.ptr[i]) return false;
+                }
+            }
+        } else {
+            ResolveVarcharSpan(vcol, ra, ba, la);
+            ResolveVarcharSpan(vcol, rb, bb, lb);
+            if (la < 12u || lb < 12u) return false;
+            for (uint32_t i = kRadix257Bytes; i < 12u; ++i) {
+                if (ba[i] != bb[i]) return false;
+            }
+        }
+    }
     for (uint32_t k = 0u; k < lk; ++k) {
         const SortKeyColDev &col = keys[k];
         const uint32_t r0 = ResolveSlotRow(col, slot_a), r1 = ResolveSlotRow(col, slot_b);
@@ -29,25 +53,27 @@ __device__ __forceinline__ bool SameLongVarcharPrefixRun(const SortKeyColDev *ke
 template <typename CompareOp>
 __global__ void ResolveSmallRunsAndMarkLargeKernel(
     const uint32_t *d_in, uint32_t *d_out, uint64_t sort_n, uint64_t slice_begin, uint64_t slice_end,
-    const SortKeyColDev *d_keys, uint32_t lk, CompareOp cmp, uint32_t *d_large_s, uint32_t *d_large_e,
-    uint32_t *d_s_cnt, uint32_t *d_e_cnt, uint32_t max_large) {
+    const SortKeyColDev *d_keys, uint32_t lk, uint8_t check_prefix12, CompareOp cmp,
+    uint32_t *d_large_s, uint32_t *d_large_e, uint32_t *d_s_cnt, uint32_t *d_e_cnt,
+    uint32_t max_large) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint64_t *r257 = d_keys[lk].radix257_keys;
+    const uint64_t need_flag = (check_prefix12 != 0u) ? kFlexGt12Flag : kFlexLongFlag;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < sort_n; i += stride) {
         const uint32_t cur_s = d_in[i];
-        const bool sp = (i > 0ULL) && SameLongVarcharPrefixRun(d_keys, cmp, lk, d_in[i - 1ULL], cur_s);
-        const bool sn = (i + 1ULL < sort_n) && SameLongVarcharPrefixRun(d_keys, cmp, lk, cur_s, d_in[i + 1ULL]);
+        const bool sp = (i > 0ULL) && SameLongVarcharPrefixRun(d_keys, cmp, lk, d_in[i - 1ULL], cur_s, check_prefix12);
+        const bool sn = (i + 1ULL < sort_n) && SameLongVarcharPrefixRun(d_keys, cmp, lk, cur_s, d_in[i + 1ULL], check_prefix12);
         if (!sp && sn) {
             uint32_t buf[kSmallRunMaxLen];
             buf[0] = cur_s;
-            bool any_long = (r257[cur_s] & kFlexLongFlag) != 0ULL;
+            bool any_long = (r257[cur_s] & need_flag) != 0ULL;
             uint32_t len = 1u;
             while (len <= kSmallRunMaxLen && i + len < sort_n) {
                 const uint32_t nxt = d_in[i + len];
-                if (!SameLongVarcharPrefixRun(d_keys, cmp, lk, cur_s, nxt)) break;
+                if (!SameLongVarcharPrefixRun(d_keys, cmp, lk, cur_s, nxt, check_prefix12)) break;
                 if (len < kSmallRunMaxLen) {
                     buf[len] = nxt;
-                    if ((r257[nxt] & kFlexLongFlag) != 0ULL) any_long = true;
+                    if ((r257[nxt] & need_flag) != 0ULL) any_long = true;
                 }
                 ++len;
             }
@@ -68,7 +94,7 @@ __global__ void ResolveSmallRunsAndMarkLargeKernel(
         }
         if (sp && !sn) {
             uint32_t back = 1u;
-            while (back <= kSmallRunMaxLen && i >= back && SameLongVarcharPrefixRun(d_keys, cmp, lk, d_in[i - back], cur_s)) ++back;
+            while (back <= kSmallRunMaxLen && i >= back && SameLongVarcharPrefixRun(d_keys, cmp, lk, d_in[i - back], cur_s, check_prefix12)) ++back;
             if (back > kSmallRunMaxLen) {
                 const uint32_t pos = atomicAdd(d_e_cnt, 1u);
                 if (pos < max_large) d_large_e[pos] = static_cast<uint32_t>(i + 1ULL);
@@ -81,9 +107,10 @@ template <typename CompareOp>
 __global__ void SortMediumRunsBitonicKernel(uint32_t *d_slots, const uint32_t *d_starts,
                                             const uint32_t *d_ends, uint32_t num_runs,
                                             uint64_t slice_begin, uint64_t slice_end,
-                                            const uint64_t *r257_lk, CompareOp cmp,
-                                            uint32_t *d_giant_s, uint32_t *d_giant_e,
-                                            uint32_t *d_giant_cnt, uint32_t max_giants) {
+                                            const uint64_t *r257_lk, uint64_t need_flag,
+                                            CompareOp cmp, uint32_t *d_giant_s,
+                                            uint32_t *d_giant_e, uint32_t *d_giant_cnt,
+                                            uint32_t max_giants) {
     __shared__ uint32_t s_slots[kMedRunMaxLen];
     __shared__ uint32_t s_any_long;
     const uint32_t tid = threadIdx.x;
@@ -107,7 +134,7 @@ __global__ void SortMediumRunsBitonicKernel(uint32_t *d_slots, const uint32_t *d
             if (i < len) {
                 const uint32_t sl = d_slots[s + i];
                 s_slots[i] = sl;
-                if ((r257_lk[sl] & kFlexLongFlag) != 0ULL) l_long = 1u;
+                if ((r257_lk[sl] & need_flag) != 0ULL) l_long = 1u;
             } else {
                 s_slots[i] = 0xFFFFFFFFu;
             }
@@ -138,10 +165,11 @@ __global__ void SortMediumRunsBitonicKernel(uint32_t *d_slots, const uint32_t *d
 }
 
 __global__ void CheckRunAnyLongKernel(const uint32_t *d_slots, const uint64_t *r257_lk,
-                                      uint32_t start, uint32_t len, uint32_t *d_flag) {
+                                      uint64_t need_flag, uint32_t start, uint32_t len,
+                                      uint32_t *d_flag) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < len; i += stride) {
-        if ((r257_lk[d_slots[start + i]] & kFlexLongFlag) != 0ULL) { atomicOr(d_flag, 1u); return; }
+        if ((r257_lk[d_slots[start + i]] & need_flag) != 0ULL) { atomicOr(d_flag, 1u); return; }
     }
 }
 
@@ -154,7 +182,8 @@ int32_t ResolveLongVarcharFullSort(uint32_t *&d_cur, uint32_t *&d_nxt, uint64_t 
                                    const SortKeyColDev *keys_host, SortKeyColDev *d_keys_desc,
                                    uint32_t num_keys, const uint32_t *h_has_long_per_key,
                                    uint64_t sort_n, uint64_t slice_begin, uint64_t slice_end,
-                                   MultiKeyRowCompare cmp, hipStream_t stream) {
+                                   MultiKeyRowCompare cmp, hipStream_t stream,
+                                   const uint32_t *h_suffix12_done) {
     const size_t keys_bytes = num_keys * sizeof(SortKeyColDev);
     std::memcpy(h_meta, keys_host, keys_bytes);
     if (HipFail(hipMemcpyAsync(d_keys_desc, h_meta, keys_bytes, hipMemcpyHostToDevice, stream))) {
@@ -191,11 +220,13 @@ int32_t ResolveLongVarcharFullSort(uint32_t *&d_cur, uint32_t *&d_nxt, uint64_t 
 
     for (uint32_t lk = 0u; lk < num_keys; ++lk) {
         if (h_has_long_per_key[lk] == 0u) continue;
+        const uint8_t p12 = (h_suffix12_done != nullptr && h_suffix12_done[lk] != 0u) ? 1u : 0u;
+        const uint64_t need_flag = (p12 != 0u) ? kFlexGt12Flag : kFlexLongFlag;
         if (HipFail(hipMemcpyAsync(d_nxt, d_cur, static_cast<size_t>(sort_n) * sizeof(uint32_t), hipMemcpyDeviceToDevice, stream)) ||
             HipFail(hipMemsetAsync(d_aux_flags, 0, sizeof(uint32_t) * 4u, stream))) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
         ResolveSmallRunsAndMarkLargeKernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_cur, d_nxt, sort_n, slice_begin, slice_end, d_keys_desc, lk, cmp, d_large_s, d_large_e,
-            d_aux_flags + 0, d_aux_flags + 1, max_large);
+            d_cur, d_nxt, sort_n, slice_begin, slice_end, d_keys_desc, lk, p12, cmp, d_large_s,
+            d_large_e, d_aux_flags + 0, d_aux_flags + 1, max_large);
         if (!d2h_sync(h_cnts, d_aux_flags, sizeof(uint32_t) * 2u)) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
         std::swap(d_cur, d_nxt);
         const uint32_t n_large = h_cnts[0];
@@ -213,7 +244,8 @@ int32_t ResolveLongVarcharFullSort(uint32_t *&d_cur, uint32_t *&d_nxt, uint64_t 
 
         SortMediumRunsBitonicKernel<<<std::min<uint32_t>(n_large, 4096u), kBlockThreads, 0, stream>>>(
             d_cur, d_sorted_s, d_sorted_e, n_large, slice_begin, slice_end,
-            keys_host[lk].radix257_keys, cmp, d_giant_s, d_giant_e, d_aux_flags + 2, max_giants);
+            keys_host[lk].radix257_keys, need_flag, cmp, d_giant_s, d_giant_e, d_aux_flags + 2,
+            max_giants);
         if (!d2h_sync(h_cnts, d_aux_flags + 2, sizeof(uint32_t))) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
         const uint32_t n_giants = h_cnts[0];
         if (n_giants == 0u) continue;
@@ -229,7 +261,7 @@ int32_t ResolveLongVarcharFullSort(uint32_t *&d_cur, uint32_t *&d_nxt, uint64_t 
             const uint32_t gs = h_gs[g], glen = h_ge[g] - gs;
             if (HipFail(hipMemsetAsync(d_aux_flags + 3, 0, sizeof(uint32_t), stream))) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
             CheckRunAnyLongKernel<<<std::min<uint32_t>(GridBlocksFor(glen), 1024u), kBlockThreads, 0, stream>>>(
-                d_cur, keys_host[lk].radix257_keys, gs, glen, d_aux_flags + 3);
+                d_cur, keys_host[lk].radix257_keys, need_flag, gs, glen, d_aux_flags + 3);
             if (!d2h_sync(h_cnts, d_aux_flags + 3, sizeof(uint32_t))) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
             if (h_cnts[0] == 0u) continue;
             size_t need_m = 0u, use_cap = 0u;

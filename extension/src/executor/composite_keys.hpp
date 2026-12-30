@@ -20,7 +20,11 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -110,7 +114,80 @@ inline DeviceColumn RankCompositeKeys(ExecRuntimeState &state, const std::vector
     return RankCompositeSpan(state, rows, 0, cols.size(), col_at, fl_at);
 }
 
+inline void PackAdjacentNarrowSortKeys(ExecRuntimeState &state, DeviceTable &keys, std::vector<TenzzaSortKeySpec> &specs) {
+    if (specs.size() <= TENZZA_SORT_MAX_KEYS) return;
+    auto kbits = [&](size_t idx, bool &sgn) -> uint8_t {
+        if (idx >= specs.size() || specs[idx].col_idx >= keys.columns.size() || specs[idx].use_exact_lex_dict || specs[idx].collation_is_non_binary) return 0u;
+        const DeviceColumn &c = keys.columns[specs[idx].col_idx]; sgn = (c.dtype == TENZZA_DTYPE_I8 || c.dtype == TENZZA_DTYPE_I16 || c.dtype == TENZZA_DTYPE_I32);
+        if (c.IsNativeNested() || c.logical_type.id() == LogicalTypeId::SQLNULL) return 0u;
+        return (c.dtype == TENZZA_DTYPE_BOOL) ? 1u : ((c.dtype == TENZZA_DTYPE_I8 || c.dtype == TENZZA_DTYPE_U8) ? 8u : ((c.dtype == TENZZA_DTYPE_I16 || c.dtype == TENZZA_DTYPE_U16) ? 16u : ((c.dtype == TENZZA_DTYPE_I32 || c.dtype == TENZZA_DTYPE_U32) ? 32u : 0u)));
+    };
+    std::vector<DeviceColumn> oc; std::vector<TenzzaSortKeySpec> os; oc.reserve(specs.size()); os.reserve(specs.size());
+    for (size_t i = 0u; i < specs.size();) {
+        bool sgn = false; const uint8_t vb = kbits(i, sgn); uint32_t sum = vb ? (vb + (keys.columns[specs[i].col_idx].has_nulls ? 1u : 0u)) : 0u; size_t j = i + 1u;
+        for (; vb && j < specs.size() && (j - i) < 4u; ++j) {
+            bool ns = false; const uint8_t nvb = kbits(j, ns); const uint32_t nb = nvb ? (nvb + (keys.columns[specs[j].col_idx].has_nulls ? 1u : 0u)) : 65u;
+            if (!nvb || sum + nb > 64u) break; else sum += nb;
+        }
+        if (j - i < 2u) { TenzzaSortKeySpec sp = specs[i]; sp.col_idx = static_cast<uint32_t>(oc.size()); oc.push_back(ShareColumn(keys.columns[specs[i].col_idx])); os.push_back(sp); ++i; continue; }
+        DeviceColumn pk = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, 0ULL, 0ULL, false, state.device_id);
+        if (keys.row_count > 0ULL) {
+            gpu_micro::GpuProg p; uint8_t acc = 0xFFu, ti = 0xFFu, uu = 0xFFu, nn = 0xFFu, cm = 0xFFu, cx = 0xFFu;
+            for (size_t k = i; k < j; ++k) {
+                const DeviceColumn &c = keys.columns[specs[k].col_idx]; bool ks = false; const uint8_t kvb = kbits(k, ks);
+                const uint64_t m = (1ULL << kvb) - 1ULL, fl = (ks ? (1ULL << (kvb - 1u)) : 0ULL) ^ ((specs[k].order_flags & TENZZA_ORDER_DESC) ? m : 0ULL);
+                const uint8_t r = p.In(c); ti = p.Cast(r, TENZZA_DTYPE_I64, 0u, 0ULL, ti); cm = p.I64(static_cast<int64_t>(m), cm);
+                p.Bin(TENZZA_EOP_BIT_AND, ti, cm, TENZZA_DTYPE_I64, 0u, 0u, ti); uu = p.Cast(ti, TENZZA_DTYPE_U64, 0u, 0ULL, uu);
+                if (fl) { cx = p.U64(fl, cx); p.Bin(TENZZA_EOP_BIT_XOR, uu, cx, TENZZA_DTYPE_U64, 0u, 0u, uu); }
+                if (c.has_nulls) { nn = p.Un(TENZZA_EOP_IS_NOT_NULL, r, TENZZA_DTYPE_BOOL, 0LL, 0u, nn); cx = p.U64(1ULL << kvb, cx); if (specs[k].order_flags & TENZZA_ORDER_NULLS_LAST) p.Sel(nn, uu, cx, TENZZA_DTYPE_U64, uu); else { p.Bin(TENZZA_EOP_BIT_OR, uu, cx, TENZZA_DTYPE_U64, 0u, 0u, uu); cx = p.U64(0ULL, cx); p.Sel(nn, uu, cx, TENZZA_DTYPE_U64, uu); } }
+                if (acc == 0xFFu) { acc = uu; uu = 0xFFu; } else { cx = p.U64(static_cast<uint64_t>(kvb) + (c.has_nulls ? 1ULL : 0ULL), cx); p.Bin(TENZZA_EOP_BIT_SHL, acc, cx, TENZZA_DTYPE_U64, 0u, 0u, acc); p.Bin(TENZZA_EOP_BIT_OR, acc, uu, TENZZA_DTYPE_U64, 0u, 0u, acc); }
+            }
+            pk = p.Run(state, acc, TENZZA_DTYPE_U64, LogicalType::UBIGINT, true); pk.has_nulls = false; pk.valid_bits.Reset();
+        }
+        TenzzaSortKeySpec sp{}; sp.col_idx = static_cast<uint32_t>(oc.size()); sp.order_flags = TENZZA_ORDER_ASC | TENZZA_ORDER_NULLS_LAST; oc.push_back(std::move(pk)); os.push_back(sp); i = j;
+    }
+    keys.columns = std::move(oc); specs = std::move(os);
+}
+inline bool SelectPrefixTopKSurvivors(ExecRuntimeState &state, const DeviceTable &p_tbl, const std::vector<TenzzaSortKeySpec> &p_specs,
+                                      const DeviceBuffer &d_top_ids, uint64_t tk, uint64_t safe_cap, DeviceBuffer &surv_out, uint64_t &surv_cnt_out) {
+    const PrimitivesApiTable &papi = GetPrimitivesApi(); const int32_t dev = state.device_id;
+    if (!papi.HasCorePrimitives() || !tk || p_specs.empty() || tk > p_tbl.row_count) return false;
+    vector<LogicalType> btypes; DeviceTable btbl; btbl.row_count = 1ULL; btbl.device_id = dev;
+    for (size_t k = 0u; k < p_specs.size(); ++k) { const DeviceColumn &c = p_tbl.columns[p_specs[k].col_idx]; if (c.IsNativeNested()) return false; btypes.push_back(c.logical_type); btbl.columns.push_back(GatherColumn(c, d_top_ids.As<int32_t>() + (tk - 1ULL), 1ULL, false, dev)); }
+    ColumnDataCollection bcoll(state.exec_ctx.client, btypes); DownloadTableToCollection(state.exec_ctx.client, btbl, dev, bcoll);
+    DataChunk bchk; bcoll.InitializeScanChunk(bchk); bcoll.FetchChunk(0, bchk); if (bchk.size() != 1) return false;
+    std::vector<DeviceBuffer> chunks; std::vector<uint64_t> cns; uint64_t keep = 0ULL, eq_n = p_tbl.row_count; DeviceBuffer eq_ids; bool eq_all = true;
+    auto push = [&](DeviceBuffer &&b, uint64_t n) -> bool { if (!n) return true; keep += n; if (keep > safe_cap) return false; chunks.push_back(std::move(b)); cns.push_back(n); return true; };
+    auto sel_map = [&](DeviceColumn &m, DeviceBuffer &o, uint64_t &on) {
+        gpu_micro::EnsureFlatIfRef(m, dev); DeviceBuffer loc(std::max<uint64_t>(1ULL, eq_n) * sizeof(uint32_t), dev); on = 0ULL;
+        CheckPrimStatus(papi.select_nonzero(m.data.As<uint8_t>(), m.has_nulls ? m.valid_bits.As<uint64_t>() : nullptr, eq_n, loc.As<uint32_t>(), &on, dev), "PrefixTopK:sel"); state.RecordKernelLaunch(1ULL);
+        o = !on ? DeviceBuffer() : (eq_all ? std::move(loc) : std::move(GatherColumn(gpu_micro::WrapI32Buf(eq_ids.Share(), eq_n, dev), loc.As<int32_t>(), on, false, dev).data));
+    };
+    try {
+        for (size_t k = 0u; k < p_specs.size() && eq_n > 0ULL; ++k) {
+            const DeviceColumn &sc = p_tbl.columns[p_specs[k].col_idx]; DeviceColumn ck = eq_all ? ShareColumn(sc) : GatherColumn(sc, eq_ids.As<int32_t>(), eq_n, false, dev);
+            const bool desc = (p_specs[k].order_flags & TENZZA_ORDER_DESC) != 0u, nl = (p_specs[k].order_flags & TENZZA_ORDER_NULLS_LAST) != 0u;
+            const Value bv = bchk.GetValue(k, 0); if (!bv.IsNull() && bv.type().id() == LogicalTypeId::VARCHAR && StringValue::Get(bv).size() > 200u) return false;
+            if (ck.logical_type.id() == LogicalTypeId::SQLNULL) { if (k + 1u == p_specs.size()) { if (!push(eq_all ? MakeArangeI32OnGpu(0LL, eq_n, dev) : std::move(eq_ids), eq_n)) return false; eq_n = 0ULL; } continue; }
+            DeviceTable st; st.row_count = eq_n; st.device_id = dev; st.columns.push_back(ShareColumn(ck)); DeviceColumn is_lt, is_eq; bool has_lt = false;
+            auto eval_op = [&](ExpressionType et) { BoundOperatorExpression e(et, LogicalType::BOOLEAN); e.children.push_back(make_uniq<BoundReferenceExpression>(ck.logical_type, 0)); return EvaluateExprOnGpu(state, st, e, ExprLoweringSite::PROJECTION); };
+            auto eval_cmp = [&](ExpressionType et) { BoundComparisonExpression e(et, make_uniq<BoundReferenceExpression>(ck.logical_type, 0), make_uniq<BoundConstantExpression>(bv)); return EvaluateExprOnGpu(state, st, e, ExprLoweringSite::PROJECTION); };
+            if (bv.IsNull()) { if (!ck.has_nulls) { if (nl && !push(eq_all ? MakeArangeI32OnGpu(0LL, eq_n, dev) : std::move(eq_ids), eq_n)) return false; eq_n = 0ULL; break; } is_eq = eval_op(ExpressionType::OPERATOR_IS_NULL); if (nl) { is_lt = eval_op(ExpressionType::OPERATOR_IS_NOT_NULL); has_lt = true; } }
+            else { is_eq = eval_cmp(ExpressionType::COMPARE_EQUAL); is_lt = eval_cmp(desc ? ExpressionType::COMPARE_GREATERTHAN : ExpressionType::COMPARE_LESSTHAN); has_lt = true; if (ck.has_nulls && !nl) is_lt = gpu_micro::EvalConstOrCastOp(state, is_lt, TENZZA_EOP_COALESCE, TENZZA_DTYPE_BOOL, 1LL, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true); }
+            if (has_lt) { DeviceBuffer lti; uint64_t ltn = 0ULL; sel_map(is_lt, lti, ltn); if (!push(std::move(lti), ltn)) return false; }
+            DeviceBuffer eqi; uint64_t eqn = 0ULL; sel_map(is_eq, eqi, eqn);
+            if (k + 1u == p_specs.size()) { if (!push(std::move(eqi), eqn)) return false; eq_n = 0ULL; } else { eq_ids = std::move(eqi); eq_n = eqn; eq_all = false; }
+        }
+    } catch (const NotImplementedException &) { return false; }
+    if (keep < tk || keep > safe_cap) return false;
+    if (chunks.size() == 1u) { surv_out = std::move(chunks[0]); surv_cnt_out = keep; return true; }
+    surv_out.Allocate(keep * sizeof(uint32_t), dev); uint64_t pos = 0ULL;
+    for (size_t i = 0u; i < chunks.size(); ++i) { CheckPrimStatus(DeviceMemcpyD2D(papi, surv_out.As<uint32_t>() + pos, chunks[i].Data(), cns[i] * sizeof(uint32_t), dev), "PrefixTopK:cat"); pos += cns[i]; }
+    surv_cnt_out = keep; return true;
+}
+
 inline void CompactWideSortKeys(ExecRuntimeState &state, DeviceTable &keys, std::vector<TenzzaSortKeySpec> &specs) {
+    PackAdjacentNarrowSortKeys(state, keys, specs);
     if (specs.size() <= TENZZA_SORT_MAX_KEYS) return;
     const CompositeKeyLayout layout(specs.size(), TENZZA_SORT_MAX_KEYS);
     for (const auto &key : specs) {

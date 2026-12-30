@@ -210,13 +210,13 @@ void RunDistinctAggWithAqeFallback(ExecRuntimeState &state, const PhysicalNodePl
     else EmitDistinctVariantAqeTrigger(state, plan, h, eff, emit_aqe);
 }
 
-void EvalSortKeysIntoTable(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, DeviceTable &ktbl, std::vector<TenzzaSortKeySpec> &ksp) {
+void EvalSortKeysIntoTable(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, DeviceTable &ktbl, std::vector<TenzzaSortKeySpec> &ksp, size_t bk = 0u, size_t ek = std::numeric_limits<size_t>::max()) {
     ScopedActivePlanGuard kp_guard(state, nullptr);
-    ktbl = DeviceTable(); ktbl.row_count = in.row_count; ktbl.device_id = state.device_id; ksp.clear();
-    for (size_t i = 0u; i < node.orders.size(); ++i) {
+    if (!bk) { ktbl = DeviceTable(); ktbl.row_count = in.row_count; ktbl.device_id = state.device_id; ksp.clear(); }
+    const size_t end = std::min<size_t>(ek, node.orders.size());
+    for (size_t i = bk; i < end; ++i) {
         CheckNonBinaryCollationOrThrow(*node.orders[i].expression);
-        TenzzaSortKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size());
-        ks.order_flags = gpu_micro::EncodeOrderFlags(node.orders[i].type, node.orders[i].null_order);
+        TenzzaSortKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size()); ks.order_flags = gpu_micro::EncodeOrderFlags(node.orders[i].type, node.orders[i].null_order);
         DeviceColumn kc = EvaluateExprOnGpu(state, in, *node.orders[i].expression, ExprLoweringSite::PROJECTION);
         if (kc.logical_type.id() == LogicalTypeId::INTERVAL || kc.logical_type.id() == LogicalTypeId::TIME_TZ) kc = MakeTemporalComparisonKey(state, kc);
         ktbl.columns.push_back(std::move(kc)); ksp.push_back(ks);
@@ -530,39 +530,59 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
             }
         }
     }
-    EnsureCompactedOnGpu(in, state_.device_id);
-    if (!in.row_count) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
+    DeviceBuffer d_key_surv_ids; DeviceTable key_only_in; bool has_key_surv_map = false;
+    if (in.has_filter_bitmask && !node_.orders.empty() && in.row_count > 0ULL && in.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && GetPrimitivesApi().HasCorePrimitives()) {
+        if (in.has_filter_surviving_count && in.filter_surviving_count == 0ULL) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
+        const bool reuse_surv = !in.filter_surviving_row_ids.Empty() && in.has_filter_surviving_count && in.device_id == state_.device_id && in.filter_surviving_count <= in.row_count && SaturatingMulU64(in.filter_surviving_count, sizeof(uint32_t)) <= in.filter_surviving_row_ids.SizeBytes();
+        if (reuse_surv || !in.filter_bitmask.Empty()) {
+            uint64_t scnt = 0ULL;
+            if (reuse_surv) { d_key_surv_ids = in.filter_surviving_row_ids.Share(); scnt = in.filter_surviving_count; }
+            else { const uint64_t an = (in.has_filter_surviving_count && in.filter_surviving_count <= in.row_count) ? std::max<uint64_t>(1ULL, in.filter_surviving_count) : in.row_count; d_key_surv_ids.Allocate(an * sizeof(uint32_t), state_.device_id); CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, in.filter_bitmask.As<uint64_t>(), in.row_count, d_key_surv_ids.As<uint32_t>(), &scnt, state_.device_id), "SortKeyOnly:sel"); state_.RecordKernelLaunch(1ULL); }
+            if (!scnt) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
+            if (scnt == in.row_count) { in.has_filter_bitmask = false; in.filter_bitmask.Reset(); in.filter_surviving_row_ids.Reset(); in.has_filter_surviving_count = false; in.filter_surviving_count = 0ULL; d_key_surv_ids.Reset(); }
+            else { std::vector<uint8_t> kused(in.columns.size(), 0u); for (size_t i = 0u; i < node_.orders.size(); ++i) if (node_.orders[i].expression) CollectWinInputColsLocal(in, *node_.orders[i].expression, kused); key_only_in = GatherPartitionSliceTableOnGpu(in, kused, d_key_surv_ids.As<int32_t>(), scnt, state_.device_id); has_key_surv_map = true; }
+        } else EnsureCompactedOnGpu(in, state_.device_id);
+    } else EnsureCompactedOnGpu(in, state_.device_id);
+    const DeviceTable &work_in = has_key_surv_map ? key_only_in : in;
+    if (!work_in.row_count) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
     const uint64_t off = (is_topn && node_.has_offset && node_.offset_val > 0LL) ? static_cast<uint64_t>(node_.offset_val) : 0ULL;
-    const uint64_t lim = (is_topn && node_.has_limit && node_.limit_val >= 0LL) ? static_cast<uint64_t>(node_.limit_val) : in.row_count;
-    if (is_topn && (off >= in.row_count || !lim)) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
+    const uint64_t lim = (is_topn && node_.has_limit && node_.limit_val >= 0LL) ? static_cast<uint64_t>(node_.limit_val) : work_in.row_count;
+    if (is_topn && (off >= work_in.row_count || !lim)) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
     if (node_.orders.empty()) { if (is_topn) return SliceTable(in, off, lim, state_.device_id); return in; }
+    auto finish_mapped = [&](const DeviceBuffer &d_ids, uint64_t ocnt, bool used_topn) -> DeviceTable {
+        if (!has_key_surv_map) return FinishSortGatherOutput(state_, node_, in, d_ids, ocnt, is_topn, used_topn, off, lim);
+        const uint64_t goff = (is_topn && !used_topn) ? off : 0ULL, gcnt = (ocnt > goff) ? ((is_topn && !used_topn) ? std::min<uint64_t>(lim, ocnt - goff) : (ocnt - goff)) : 0ULL;
+        if (!gcnt) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
+        DeviceBuffer mapped = std::move(GatherColumn(gpu_micro::WrapI32Buf(d_key_surv_ids.Share(), work_in.row_count, state_.device_id), d_ids.As<int32_t>() + goff, gcnt, false, state_.device_id).data);
+        return FinishSortGatherOutput(state_, node_, in, mapped, gcnt, is_topn, used_topn, 0ULL, gcnt);
+    };
 
     // Measured-only AQE Streaming Chunked Top-K when LIMIT+OFFSET > 65536 under live VRAM pressure (DS=0 & DS=1).
     const uint64_t tk = SaturatingAddU64(off, lim); bool has_vc_ord = false;
     for (size_t i = 0u; !has_vc_ord && i < node_.orders.size(); ++i) if (node_.orders[i].expression && node_.orders[i].expression->return_type.id() == LogicalTypeId::VARCHAR) has_vc_ord = true;
     if (is_topn && (!use_topn || tk > 65536ULL) && state_.forced_variant.empty() && lim <= (1ULL << 20) && off <= (1ULL << 20) &&
-        tk > 0ULL && SaturatingMulU64(tk, 4ULL) < in.row_count && in.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        tk > 0ULL && SaturatingMulU64(tk, 4ULL) < work_in.row_count && work_in.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state_.device_id); const PrimitivesApiTable &papi = GetPrimitivesApi();
         const SortTopNDispatchKind prev_dispatch = active_dispatch_;
-        const AqePartitionModeDecision sdec = SelectNextMode(in, in.row_count, lim, off, has_vc_ord, hr, aqe_driver_opt_);
-        const bool pressure = sdec.use_partitioned || (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && (hr == 0ULL || SaturatingMulU64(in.row_count, 32ULL) > hr));
+        const AqePartitionModeDecision sdec = SelectNextMode(work_in, work_in.row_count, lim, off, has_vc_ord, hr, aqe_driver_opt_);
+        const bool pressure = sdec.use_partitioned || (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && (hr == 0ULL || SaturatingMulU64(work_in.row_count, 32ULL) > hr));
         if (pressure && papi.library_loaded) {
             const uint64_t eff_hr = (hr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (4ULL << 30) : hr;
             const uint64_t chunk_n = (eff_hr < (1ULL << 30))
                 ? std::max<uint64_t>(std::max<uint64_t>(524288ULL, SaturatingMulU64(tk, 2ULL)), std::min<uint64_t>(4194304ULL, eff_hr / 96ULL))
                 : std::max<uint64_t>(std::max<uint64_t>(4194304ULL, SaturatingMulU64(tk, 4ULL)), std::min<uint64_t>(16777216ULL, eff_hr / 96ULL));
             if (!aqe_breaker_triggered_ && prev_dispatch != SortTopNDispatchKind::StreamingChunkedTopK)
-                EmitWssAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "LiveVramHeadroom", ToString(prev_dispatch), "StreamingChunkedTopK", in.row_count, "AqeReason::LiveVramHeadroom (chunk_rows=" + std::to_string(chunk_n) + ")");
-            std::vector<uint8_t> kused(in.columns.size(), 0u);
-            for (size_t i = 0u; i < node_.orders.size(); ++i) if (node_.orders[i].expression) CollectWinInputColsLocal(in, *node_.orders[i].expression, kused);
+                EmitWssAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "LiveVramHeadroom", ToString(prev_dispatch), "StreamingChunkedTopK", work_in.row_count, "AqeReason::LiveVramHeadroom (chunk_rows=" + std::to_string(chunk_n) + ")");
+            std::vector<uint8_t> kused(work_in.columns.size(), 0u);
+            for (size_t i = 0u; i < node_.orders.size(); ++i) if (node_.orders[i].expression) CollectWinInputColsLocal(work_in, *node_.orders[i].expression, kused);
             DeviceBuffer best_rids; uint64_t best_n = 0ULL;
-            for (uint64_t pos = 0ULL; pos < in.row_count; pos += chunk_n) {
+            for (uint64_t pos = 0ULL; pos < work_in.row_count; pos += chunk_n) {
                 CheckQueryCancelled(state_.exec_ctx.client);
-                const uint64_t cn = std::min<uint64_t>(chunk_n, in.row_count - pos), cand_n = best_n + cn;
+                const uint64_t cn = std::min<uint64_t>(chunk_n, work_in.row_count - pos), cand_n = best_n + cn;
                 DeviceBuffer cand_rids(cand_n * sizeof(int32_t), state_.device_id), ar = MakeArangeI32OnGpu(static_cast<int64_t>(pos), cn, state_.device_id);
                 if (best_n) CheckPrimStatus(DeviceMemcpyD2D(papi, cand_rids.Data(), best_rids.Data(), best_n * sizeof(int32_t), state_.device_id), "StreamTopK:copy_best");
                 CheckPrimStatus(DeviceMemcpyD2D(papi, cand_rids.As<int32_t>() + best_n, ar.Data(), cn * sizeof(int32_t), state_.device_id), "StreamTopK:copy_chunk"); ar.Reset();
-                DeviceTable ct = GatherPartitionSliceTableOnGpu(in, kused, cand_rids.As<int32_t>(), cand_n, state_.device_id), ktbl; std::vector<TenzzaSortKeySpec> ksp;
+                DeviceTable ct = GatherPartitionSliceTableOnGpu(work_in, kused, cand_rids.As<int32_t>(), cand_n, state_.device_id), ktbl; std::vector<TenzzaSortKeySpec> ksp;
                 EvalSortKeysIntoTable(state_, node_, ct, ktbl, ksp); CompactWideSortKeys(state_, ktbl, ksp); ct = DeviceTable();
                 for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict()) EnsureFlatOnGpu(ktbl.columns[c], state_.device_id);
                 std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv);
@@ -576,16 +596,39 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
             if (!out_n) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
             DeviceBuffer fr(out_n * sizeof(int32_t), state_.device_id);
             CheckPrimStatus(DeviceMemcpyD2D(papi, fr.Data(), best_rids.As<int32_t>() + off, out_n * sizeof(int32_t), state_.device_id), "StreamTopK:slice_out");
-            return FinishSortGatherOutput(state_, node_, in, fr, out_n, true, true, 0ULL, out_n);
+            return finish_mapped(fr, out_n, true);
         }
     }
 
-    DeviceTable ktbl; std::vector<TenzzaSortKeySpec> ksp; EvalSortKeysIntoTable(state_, node_, in, ktbl, ksp); CompactWideSortKeys(state_, ktbl, ksp);
+    DeviceTable ktbl; std::vector<TenzzaSortKeySpec> ksp; bool pref_eval = false;
+    const size_t kPref = static_cast<size_t>(TENZZA_SORT_MAX_KEYS);
+    bool tail_non_throwing = (node_.orders.size() > kPref);
+    for (size_t i = kPref; tail_non_throwing && i < node_.orders.size(); ++i) if (!node_.orders[i].expression || !ast_analysis::IsNonThrowingExpr(*node_.orders[i].expression)) tail_non_throwing = false;
+    if (is_topn && state_.forced_variant != "sort.v2_multi_key_gpu" && tail_non_throwing && !HasTemporalOrderKey(node_) && work_in.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && tk > 0ULL && tk <= 65536ULL && SaturatingMulU64(tk, 2ULL) < work_in.row_count) {
+        EvalSortKeysIntoTable(state_, node_, work_in, ktbl, ksp, 0u, kPref); pref_eval = true; bool p_ok = true;
+        for (size_t c = 0u; c < ktbl.columns.size(); ++c) { if (ktbl.columns[c].IsNativeNested()) p_ok = false; else if (ktbl.columns[c].IsTransientDict()) EnsureFlatOnGpu(ktbl.columns[c], state_.device_id); }
+        DeviceBuffer top_ids(tk * sizeof(uint32_t), state_.device_id), surv2; uint64_t top_n = 0ULL, surv2_n = 0ULL;
+        const uint64_t scap = std::min<uint64_t>(work_in.row_count / 2ULL, std::max<uint64_t>(SaturatingMulU64(tk, 16ULL), 262144ULL));
+        if (p_ok) { std::vector<TenzzaColumnView> pv; const TenzzaTableDesc pd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, pv); TenzzaSortPlanDesc ppl{}; ppl.num_keys = static_cast<uint32_t>(kPref); ppl.stable_tiebreak = 1u; ppl.has_limit = 1u; ppl.limit_k = tk; ppl.keys = &ksp[0]; DispatchSortMultiKey(pd, ppl, top_ids.As<uint32_t>(), &top_n, state_.device_id); state_.RecordKernelLaunch(1ULL); }
+        if (p_ok && top_n == tk && SelectPrefixTopKSurvivors(state_, ktbl, ksp, top_ids, tk, scap, surv2, surv2_n)) {
+            std::vector<uint8_t> tused(work_in.columns.size(), 0u); for (size_t i = kPref; i < node_.orders.size(); ++i) if (node_.orders[i].expression) CollectWinInputColsLocal(work_in, *node_.orders[i].expression, tused);
+            DeviceTable sub_in = GatherPartitionSliceTableOnGpu(work_in, tused, surv2.As<int32_t>(), surv2_n, state_.device_id), kt2; kt2.row_count = surv2_n; kt2.device_id = state_.device_id; std::vector<TenzzaSortKeySpec> ks2 = ksp;
+            for (size_t k = 0u; k < kPref; ++k) kt2.columns.push_back(GatherColumn(ktbl.columns[k], surv2.As<int32_t>(), surv2_n, false, state_.device_id));
+            ktbl = DeviceTable(); EvalSortKeysIntoTable(state_, node_, sub_in, kt2, ks2, kPref); sub_in = DeviceTable(); CompactWideSortKeys(state_, kt2, ks2);
+            for (size_t c = 0u; c < kt2.columns.size(); ++c) if (kt2.columns[c].IsTransientDict()) EnsureFlatOnGpu(kt2.columns[c], state_.device_id);
+            std::vector<TenzzaColumnView> kv2; const TenzzaTableDesc kd2 = BuildSortOrKeyTableDescFlexSafe(kt2, state_.device_id, kv2);
+            TenzzaSortPlanDesc pl2{}; pl2.num_keys = static_cast<uint32_t>(ks2.size()); pl2.stable_tiebreak = 1u; pl2.has_limit = 1u; pl2.limit_k = lim; pl2.offset_m = off; pl2.keys = &ks2[0];
+            DeviceBuffer s2_ids(std::min<uint64_t>(lim, surv2_n - off) * sizeof(uint32_t), state_.device_id); uint64_t sn2 = 0ULL; DispatchSortMultiKey(kd2, pl2, s2_ids.As<uint32_t>(), &sn2, state_.device_id);
+            DeviceBuffer m2 = sn2 ? std::move(GatherColumn(gpu_micro::WrapI32Buf(std::move(surv2), surv2_n, state_.device_id), s2_ids.As<int32_t>(), sn2, false, state_.device_id).data) : DeviceBuffer();
+            return finish_mapped(m2, sn2, true);
+        }
+    }
+    EvalSortKeysIntoTable(state_, node_, work_in, ktbl, ksp, pref_eval ? kPref : 0u); CompactWideSortKeys(state_, ktbl, ksp);
     bool any_td = false;
     for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict()) { if (!(ktbl.columns[c].dict_is_canonical && ktbl.columns[c].dict_is_sorted_lex)) EnsureLexSortedTransientDictOnGpu(ktbl.columns[c], state_.device_id); any_td = true; }
     std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv);
     TenzzaSortPlanDesc pl{}; pl.num_keys = static_cast<uint32_t>(ksp.size()); pl.stable_tiebreak = 1u; pl.has_limit = use_topn ? 1u : 0u; pl.limit_k = use_topn ? lim : 0ULL; pl.offset_m = use_topn ? off : 0ULL; pl.keys = &ksp[0];
-    const uint64_t ocap = use_topn ? std::min<uint64_t>(lim, in.row_count - off) : in.row_count;
+    const uint64_t ocap = use_topn ? std::min<uint64_t>(lim, work_in.row_count - off) : work_in.row_count;
     DeviceBuffer d_ids(ocap * sizeof(uint32_t), state_.device_id); uint64_t ocnt = 0ULL;
     if (any_td) {
         const auto &sapi = GetNativeAnalyticalApi(); if (!sapi.HasSort()) throw NotImplementedException("Native GPU sort symbol is unavailable in libtenzza_engine");
@@ -593,7 +636,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
         if (rc == TENZZA_SORT_ERR_UNSUPPORTED) { for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict()) EnsureFlatOnGpu(ktbl.columns[c], state_.device_id); DispatchSortMultiKey(BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv), pl, d_ids.As<uint32_t>(), &ocnt, state_.device_id); }
         else ThrowOnSortStatus(rc);
     } else DispatchSortMultiKey(kd, pl, d_ids.As<uint32_t>(), &ocnt, state_.device_id);
-    return FinishSortGatherOutput(state_, node_, in, d_ids, ocnt, is_topn, use_topn, off, lim);
+    return finish_mapped(d_ids, ocnt, use_topn);
 }
 
 // Single exhaustive switch over plan::SortTopNDispatchKind.

@@ -14,6 +14,9 @@ constexpr uint32_t kTopKMaxCascadePreds = 32u;
 constexpr uint32_t kTopKMaxPredCursors = 4u;
 constexpr uint32_t kTopKMaxVarcharChunks = 16u;
 constexpr uint32_t kTopKBlkBufCap = 512u;
+constexpr uint32_t kTopKDynThreshMaxTarget = 256u;
+constexpr uint32_t kTopKDynCheckStrideIters = 64u;
+constexpr uint32_t kTopKSmemFinalizeMax = 4096u;
 constexpr uint32_t kTopKSmemHistMaxBins = 2048u;
 constexpr uint64_t kTopKEarlyCompactMax = 16777216ULL;
 constexpr uint64_t kCachedInactiveFlag = (1ULL << 61u);
@@ -350,6 +353,315 @@ __global__ void TopKSinglePassThresholdKernel(
     BlockReduceSumToGlobal(l_eq, s_red, &d_counters[2]);
     if (l_eq_long != 0u) atomicAdd(&d_counters[3], 1ULL);
     if (l_ovf != 0u) atomicAdd(&d_counters[4], 1ULL);
+}
+
+__device__ __forceinline__ uint64_t LoadGlobalThreshRelaxed(const unsigned long long *p) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint64_t>(__atomic_load_n(p, __ATOMIC_RELAXED));
+#else
+    return static_cast<uint64_t>(__ldcg(p));
+#endif
+}
+
+// Single-pass block-level monotonic atomic threshold kernel (strictly obeying P1-4 invariants):
+// 1. target_k = K + OFFSET (remaining target window, never bare K).
+// 2. Tightens d_global_thresh via atomicMin ONLY when THIS block itself observed >= target_k active rows.
+// 3. Always retains == d_global_thresh boundary ties (preserving secondary keys & stable_tiebreak).
+// 4. Operates on a single 64-bit monotonic word within valid_tier (ZERO torn 65-bit KeyBound races).
+// 5. Tracks exact kept count in d_counters[1]; host falls back to exact radix cascade on compact_cap overflow.
+template <bool kHasActiveExpr, bool kHasPreds>
+__global__ void TopKSinglePassDynThreshKernel(
+    const SortKeyColDev *d_keys, const tenzza::expr::inlined::ExprInlineProgramRef *d_expr_refs,
+    const CascadeEqPred *d_preds, uint32_t num_preds, uint32_t cur_key_idx, uint16_t v_off,
+    uint64_t n, const uint32_t *d_active_cands, const uint64_t *d_filter_mask, uint8_t valid_tier,
+    uint32_t target_k, uint32_t compact_cap, unsigned long long *d_global_thresh,
+    uint32_t *d_strict_rows, uint32_t *d_strict_written, unsigned long long *d_counters) {
+    __shared__ uint32_t s_buf[kTopKBlkBufCap];
+    __shared__ uint64_t s_keys[kTopKBlkBufCap];
+    __shared__ uint64_t s_red[kBlockThreads];
+    __shared__ uint32_t s_cnt, s_lt_cnt, s_base, s_flush_cnt;
+    __shared__ uint64_t s_thresh;
+    __shared__ TenzzaExprProgramDesc s_prog;
+    __shared__ tenzza::expr::ExprProgramMeta s_meta;
+    __shared__ tenzza::expr::ExprDeviceCol s_in[tenzza::expr::inlined::kInlineMaxInputs];
+    const auto *eref = (kHasActiveExpr && d_expr_refs != nullptr) ? (d_expr_refs + cur_key_idx) : nullptr;
+    if constexpr (kHasActiveExpr) tenzza::expr::inlined::LoadInlineProgramToShared(*eref, s_prog, s_meta, s_in);
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_cnt = 0u;
+        s_lt_cnt = 0u;
+        s_thresh = LoadGlobalThreshRelaxed(d_global_thresh);
+    }
+    __syncthreads();
+
+    const SortKeyColDev col = d_keys[cur_key_idx];
+    uint64_t row_begin = 0ULL, row_end = 0ULL;
+    ComputeBlockRowChunk(n, row_begin, row_end);
+
+    TopKKeyCursor cur{};
+    TopKKeyCursor pred_curs[kHasPreds ? kTopKMaxPredCursors : 1u]{};
+    uint64_t l_act = 0ULL, l_ovf_written = 0ULL, l_flushed_total = 0ULL;
+    uint32_t l_ovf = 0u;
+    bool capped = false;
+
+    auto block_tighten_and_prune = [&](bool is_final) {
+        __syncthreads();
+        const uint32_t raw_cnt = s_cnt;
+        const uint32_t m = (raw_cnt < kTopKBlkBufCap) ? raw_cnt : kTopKBlkBufCap;
+        // Only run SMEM Bitonic sort when s_lt_cnt >= target_k (guarantees strict progress on d_global_thresh;
+        // skips wasted Bitonic sorts when staged rows are ties at s_thresh!).
+        if (s_lt_cnt >= target_k && m >= target_k) {
+            uint32_t P = 2u;
+            while (P < m) P <<= 1u;
+            for (uint32_t i = m + tid; i < P; i += kBlockThreads) {
+                s_buf[i] = 0xFFFFFFFFu;
+                s_keys[i] = UINT64_MAX;
+            }
+            __syncthreads();
+            for (uint32_t k = 2u; k <= P; k <<= 1u) {
+                for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                    for (uint32_t i = tid; i < P; i += kBlockThreads) {
+                        const uint32_t ixj = i ^ j;
+                        if (ixj > i) {
+                            const uint32_t sa = s_buf[i], sb = s_buf[ixj];
+                            const uint64_t ka = s_keys[i], kb = s_keys[ixj];
+                            auto less_kv = [](uint64_t xk, uint32_t xs, uint64_t yk,
+                                              uint32_t ys) -> bool {
+                                if (xs == 0xFFFFFFFFu) return false;
+                                if (ys == 0xFFFFFFFFu) return true;
+                                return xk < yk;
+                            };
+                            if (((i & k) == 0u) ? less_kv(kb, sb, ka, sa) : less_kv(ka, sa, kb, sb)) {
+                                s_buf[i] = sb;
+                                s_buf[ixj] = sa;
+                                s_keys[i] = kb;
+                                s_keys[ixj] = ka;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid == 0u) {
+                const uint64_t t_cand = s_keys[target_k - 1u];
+                uint64_t cur_t = LoadGlobalThreshRelaxed(d_global_thresh);
+                if (t_cand < cur_t) {
+                    const uint64_t prev_t = static_cast<uint64_t>(
+                        atomicMin(d_global_thresh, static_cast<unsigned long long>(t_cand)));
+                    cur_t = (t_cand < prev_t) ? t_cand : prev_t;
+                }
+                s_thresh = cur_t;
+                uint32_t lo = 0u, hi = m;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (s_keys[mid] <= cur_t) lo = mid + 1u;
+                    else hi = mid;
+                }
+                uint32_t lt_lo = 0u, lt_hi = lo;
+                while (lt_lo < lt_hi) {
+                    const uint32_t mid = lt_lo + ((lt_hi - lt_lo) >> 1u);
+                    if (s_keys[mid] < cur_t) lt_lo = mid + 1u;
+                    else lt_hi = mid;
+                }
+                s_cnt = lo;
+                s_lt_cnt = lt_lo;
+            }
+            __syncthreads();
+        } else {
+            if (tid == 0u) {
+                s_thresh = LoadGlobalThreshRelaxed(d_global_thresh);
+                if (raw_cnt > kTopKBlkBufCap) s_cnt = kTopKBlkBufCap;
+            }
+            __syncthreads();
+        }
+        if (!is_final && s_cnt >= (kTopKBlkBufCap - 64u)) {
+            if (tid == 0u) s_flush_cnt = 0u;
+            __syncthreads();
+            const uint32_t cur_m = (s_cnt < kTopKBlkBufCap) ? s_cnt : kTopKBlkBufCap;
+            const uint64_t cur_t = s_thresh;
+            auto *s_flush = reinterpret_cast<uint32_t *>(s_red);
+            for (uint32_t i = tid; i < cur_m; i += kBlockThreads) {
+                if (s_keys[i] <= cur_t) {
+                    const uint32_t pos = atomicAdd(&s_flush_cnt, 1u);
+                    s_flush[pos] = s_buf[i];
+                }
+            }
+            __syncthreads();
+            const uint32_t flush_n = s_flush_cnt;
+            FlushStagedHitsDev(compact_cap, s_flush, flush_n, s_base, d_strict_rows,
+                               d_strict_written);
+            if (tid == 0u) {
+                l_flushed_total += static_cast<uint64_t>(flush_n);
+                s_cnt = 0u;
+                s_lt_cnt = 0u;
+            }
+            __syncthreads();
+        }
+    };
+
+    uint32_t iter = 0u;
+    for (uint64_t base = row_begin; base < row_end; base += kBlockThreads, ++iter) {
+        const uint64_t idx = base + tid;
+        if (idx < row_end) {
+            const uint32_t slot =
+                (d_active_cands != nullptr) ? d_active_cands[idx] : static_cast<uint32_t>(idx);
+            if (FilterBitTest(d_filter_mask, slot)) {
+                bool ovf = false;
+                bool pass = true;
+                if constexpr (kHasPreds) {
+                    pass = EvalCascadePredsDev(d_keys, d_expr_refs, d_preds, num_preds, slot,
+                                               pred_curs, ovf);
+                    if (ovf) l_ovf = 1u;
+                }
+                if (pass && !ovf) {
+                    ++l_act;
+                    uint64_t ord_k = 0ULL;
+                    bool more = false;
+                    const bool valid = EvalActiveKeyDev<kHasActiveExpr>(
+                        col, eref, &s_prog, &s_meta, s_in, slot, v_off, &cur, ord_k, more, ovf);
+                    if (ovf) {
+                        l_ovf = 1u;
+                    } else {
+                        uint8_t tier = 0u;
+                        uint64_t rk = 0ULL;
+                        MakeKeyRank(col, valid, ord_k, tier, rk);
+                        const uint64_t cur_t = s_thresh;
+                        const bool keep =
+                            (tier < valid_tier) || (tier == valid_tier && rk <= cur_t);
+                        if (keep) {
+                            const uint64_t rk_t = (tier < valid_tier) ? 0ULL : rk;
+                            const uint32_t sp = atomicAdd(&s_cnt, 1u);
+                            if (sp < kTopKBlkBufCap) {
+                                s_buf[sp] = slot;
+                                s_keys[sp] = rk_t;
+                                if (rk_t < cur_t) atomicAdd(&s_lt_cnt, 1u);
+                            } else {
+                                ++l_ovf_written;
+                                if (!capped) {
+                                    const uint32_t gp = atomicAdd(d_strict_written, 1u);
+                                    if (gp < compact_cap) d_strict_rows[gp] = slot;
+                                    else capped = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ((iter & (kTopKDynCheckStrideIters - 1u)) == (kTopKDynCheckStrideIters - 1u)) {
+            block_tighten_and_prune(false);
+        }
+    }
+    block_tighten_and_prune(true);
+
+    if (tid == 0u) s_flush_cnt = 0u;
+    __syncthreads();
+    const uint32_t final_m = (s_cnt < kTopKBlkBufCap) ? s_cnt : kTopKBlkBufCap;
+    const uint64_t final_t = s_thresh;
+    auto *s_flush = reinterpret_cast<uint32_t *>(s_red);
+    for (uint32_t i = tid; i < final_m; i += kBlockThreads) {
+        if (s_keys[i] <= final_t) {
+            const uint32_t pos = atomicAdd(&s_flush_cnt, 1u);
+            s_flush[pos] = s_buf[i];
+        }
+    }
+    __syncthreads();
+    const uint32_t fn = s_flush_cnt;
+    FlushStagedHitsDev(compact_cap, s_flush, fn, s_base, d_strict_rows, d_strict_written);
+    if (tid == 0u) l_flushed_total += static_cast<uint64_t>(fn);
+    __syncthreads();
+
+    BlockReduceSumToGlobal(l_act, s_red, &d_counters[0]);
+    BlockReduceSumToGlobal(l_ovf_written + l_flushed_total, s_red, &d_counters[1]);
+    if (l_ovf != 0u) atomicAdd(&d_counters[4], 1ULL);
+}
+
+// Single-block SMEM Bitonic Top-K finalizer for <= 4096 candidates (41.5 KiB SMEM < 48 KiB).
+// Evaluates key0 once into SMEM, sorts by exact multi-key comparator on ties, and writes final
+// [slice_begin, slice_begin + slice_count) row IDs directly (skipping RadixSortKeys & RunMultiKeySort).
+__global__ void TopKSmemBitonicFinalizeKernel(
+    const SortKeyColDev *d_keys, uint32_t num_keys, uint8_t stable_tiebreak,
+    const uint32_t *d_cands, uint32_t cand_cnt, uint32_t slice_begin, uint32_t slice_count,
+    uint32_t *d_out_row_ids) {
+    __shared__ uint64_t s_k0[kTopKSmemFinalizeMax];
+    __shared__ uint16_t s_pos[kTopKSmemFinalizeMax];
+    __shared__ uint32_t s_t0_bits[kTopKSmemFinalizeMax / 32u];
+    __shared__ uint32_t s_any_k0_long;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid < (kTopKSmemFinalizeMax / 32u)) s_t0_bits[tid] = 0u;
+    if (tid == 0u) s_any_k0_long = 0u;
+    __syncthreads();
+
+    uint32_t P = 1u;
+    while (P < cand_cnt) P <<= 1u;
+
+    const SortKeyColDev col0 = d_keys[0];
+    const uint32_t valid_tier = (col0.nulls_last != 0u) ? 0u : 1u;
+    TopKKeyCursor cur{};
+    uint32_t local_long = 0u;
+
+    for (uint32_t i = tid; i < P; i += kBlockThreads) {
+        if (i < cand_cnt) {
+            const uint32_t row = d_cands[i];
+            uint64_t ord_k = 0ULL;
+            bool more = false;
+            const bool valid = EvalTopKPlainKeyDev(col0, row, 0u, &cur, ord_k, more);
+            uint8_t tier = 0u;
+            uint64_t rk = 0ULL;
+            MakeKeyRank(col0, valid, ord_k, tier, rk);
+            s_k0[i] = rk;
+            s_pos[i] = static_cast<uint16_t>(i);
+            if (tier != 0u) atomicOr(&s_t0_bits[i >> 5u], 1u << (i & 31u));
+            if (valid && more) local_long = 1u;
+        } else {
+            s_k0[i] = UINT64_MAX;
+            s_pos[i] = 0xFFFFu;
+        }
+    }
+    if (local_long != 0u) atomicOr(&s_any_k0_long, 1u);
+    __syncthreads();
+
+    const bool k0_exact_only = (num_keys == 1u && s_any_k0_long == 0u);
+    const bool k0_has_long = (s_any_k0_long != 0u);
+    const DirectMultiKeyRowCompare dcmp{d_keys, num_keys, stable_tiebreak};
+
+    auto less_pos = [&](uint16_t pa, uint16_t pb) -> bool {
+        if (pa == 0xFFFFu) return false;
+        if (pb == 0xFFFFu) return true;
+        const uint32_t ta = (s_t0_bits[pa >> 5u] >> (pa & 31u)) & 1u;
+        const uint32_t tb = (s_t0_bits[pb >> 5u] >> (pb & 31u)) & 1u;
+        if (ta != tb) return ta < tb;
+        const uint64_t ka = s_k0[pa];
+        const uint64_t kb = s_k0[pb];
+        if (ka != kb) return ka < kb;
+        const uint32_t ra = d_cands[pa];
+        const uint32_t rb = d_cands[pb];
+        if (k0_exact_only) return (stable_tiebreak != 0u) ? (ra < rb) : false;
+        return dcmp.LessAfterKey0Prefix(ra, rb, k0_has_long && (ta == valid_tier));
+    };
+
+    for (uint32_t k = 2u; k <= P; k <<= 1u) {
+        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint32_t i = tid; i < P; i += kBlockThreads) {
+                const uint32_t ixj = i ^ j;
+                if (ixj > i) {
+                    const uint16_t pa = s_pos[i];
+                    const uint16_t pb = s_pos[ixj];
+                    if (((i & k) == 0u) ? less_pos(pb, pa) : less_pos(pa, pb)) {
+                        s_pos[i] = pb;
+                        s_pos[ixj] = pa;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t i = tid; i < slice_count; i += kBlockThreads) {
+        d_out_row_ids[i] = d_cands[s_pos[slice_begin + i]];
+    }
 }
 
 __global__ void TopKSinglePassThresholdCachedKernel(
@@ -751,9 +1063,9 @@ inline KeyBound PickSampleThresholdBound(const SortKeyColDev &col, const uint64_
     const double need_valid = std::max<double>(1.0, static_cast<double>(remaining) - base_nulls);
     const double mu = (est_valid > 0.0) ? ((need_valid / est_valid) * static_cast<double>(samp_valid)) : 1.0;
     const double sq = std::sqrt(std::max<double>(mu, 1.0));
-    const double want_d = mu * 2.5 + 6.0 * sq + 32.0;
+    const double want_d = mu + 4.0 * sq + 12.0;
     const double cap_d = std::max<double>(
-        mu + 4.0 * sq + 16.0,
+        mu + 4.0 * sq + 12.0,
         (static_cast<double>(compact_cap) * 0.6 / std::max<double>(est_active, 1.0)) * static_cast<double>(samp_active));
     uint32_t r_idx = static_cast<uint32_t>(std::ceil(std::min<double>(want_d, cap_d)));
     if (r_idx >= samp_valid) r_idx = samp_valid - 1u;
@@ -767,7 +1079,7 @@ inline KeyBound PickSampleThresholdBound(const SortKeyColDev &col, const uint64_
         else if (v == pivot) ++samp_eq;
     }
     if (static_cast<double>(samp_eq) * scale > static_cast<double>(compact_cap) * 0.5 &&
-        static_cast<double>(samp_lt) >= (mu * 1.5 + 5.0 * sq + 20.0) && samp_lt > 0u) {
+        static_cast<double>(samp_lt) >= (mu + 4.0 * sq + 12.0) && samp_lt > 0u) {
         pivot = max_lt;
     }
     return KeyBound{static_cast<uint8_t>((col.nulls_last != 0u) ? 0u : 1u), {}, pivot};
@@ -838,7 +1150,8 @@ TopKFastResult TryTopKFastAndCascade(
     const SortKeyColDev *keys_host, uint32_t num_keys,
     const std::vector<PreparedSortExprKey> &expr_keys, const int32_t *key_to_expr_idx,
     uint64_t n, const uint64_t *d_filter_mask, uint64_t offset_m, uint64_t limit_k,
-    uint8_t stable_tiebreak, int32_t device_id, tenzza::runtime::arena_pool::ExecSlotLease &sc_out) {
+    uint8_t stable_tiebreak, int32_t device_id, tenzza::runtime::arena_pool::ExecSlotLease &sc_out,
+    uint32_t *d_direct_out_row_ids) {
     TopKFastResult res{};
     if (!FitsTopKWindow(n, offset_m, limit_k) ||
         num_keys == 0u || keys_host[0].dtype == TENZZA_DTYPE_I128) {
@@ -861,9 +1174,9 @@ TopKFastResult TryTopKFastAndCascade(
     const uint32_t scan_grid = std::min<uint32_t>(GridBlocksFor(n), sm_grid);
     const uint32_t want_sample =
         (d_filter_mask != nullptr)
-            ? ((target_window <= 4096ULL) ? 16384u : kTopKSampleSize)
-            : ((target_window <= 256ULL) ? 8192u
-                                         : ((target_window <= 4096ULL) ? 16384u : kTopKSampleSize));
+            ? ((n >= 1000000ULL || target_window > 4096ULL) ? kTopKSampleSize : 32768u)
+            : ((target_window <= 256ULL) ? 16384u
+                                         : ((target_window <= 4096ULL) ? 32768u : kTopKSampleSize));
     const uint32_t sample_n = static_cast<uint32_t>(std::min<uint64_t>(n, want_sample));
 
     bool any_raw_varchar_key = false;
@@ -1029,6 +1342,57 @@ TopKFastResult TryTopKFastAndCascade(
         auto finalize_candidates = [&](const uint32_t *d_tail, uint64_t tail_cnt, uint64_t w_cnt) -> bool {
             const uint64_t total_cands = w_cnt + tail_cnt;
             if (total_cands == 0ULL || total_cands > compact_cap) return false;
+            if (d_direct_out_row_ids != nullptr && expr_keys.empty() &&
+                total_cands <= kTopKSmemFinalizeMax && res.has_active_cnt) {
+                const uint64_t slice_begin = offset_m;
+                const uint64_t slice_count =
+                    (offset_m < res.active_cnt)
+                        ? std::min<uint64_t>(limit_k, res.active_cnt - offset_m)
+                        : 0ULL;
+                if (slice_count == 0ULL) {
+                    res.status = TopKFastStatus::kEmptyResult;
+                    guard.dirty = false;
+                    return true;
+                }
+                if (slice_begin + slice_count <= total_cands) {
+                    const uint32_t *d_cands_src = d_tail;
+                    if (w_cnt > 0ULL) {
+                        uint32_t *d_asm = p.d_final_out;
+                        if (d_tail == d_asm) {
+                            if (tail_cnt > 0ULL &&
+                                HipFail(hipMemcpyAsync(p.d_eq_rows, d_tail,
+                                                       static_cast<size_t>(tail_cnt) * sizeof(uint32_t),
+                                                       hipMemcpyDeviceToDevice, stream))) {
+                                return false;
+                            }
+                            d_tail = p.d_eq_rows;
+                        }
+                        if (HipFail(hipMemcpyAsync(d_asm, p.d_winners,
+                                                   static_cast<size_t>(w_cnt) * sizeof(uint32_t),
+                                                   hipMemcpyDeviceToDevice, stream))) {
+                            return false;
+                        }
+                        if (tail_cnt > 0ULL &&
+                            HipFail(hipMemcpyAsync(d_asm + w_cnt, d_tail,
+                                                   static_cast<size_t>(tail_cnt) * sizeof(uint32_t),
+                                                   hipMemcpyDeviceToDevice, stream))) {
+                            return false;
+                        }
+                        d_cands_src = d_asm;
+                    }
+                    TopKSmemBitonicFinalizeKernel<<<1u, kBlockThreads, 0, stream>>>(
+                        p.d_keys_desc, num_keys, stable_tiebreak, d_cands_src,
+                        static_cast<uint32_t>(total_cands), static_cast<uint32_t>(slice_begin),
+                        static_cast<uint32_t>(slice_count), d_direct_out_row_ids);
+                    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                        return false;
+                    }
+                    res.status = TopKFastStatus::kFinalized;
+                    res.out_count = slice_count;
+                    guard.dirty = false;
+                    return true;
+                }
+            }
             uint32_t *d_asm = (stable_tiebreak != 0u && total_cands > 1ULL) ? p.d_strict_rows : p.d_final_out;
             if (!(d_tail == d_asm && w_cnt == 0ULL)) {
                 if (d_tail == d_asm) {
@@ -1145,16 +1509,72 @@ TopKFastResult TryTopKFastAndCascade(
 
             const KeyBound thresh = PickSampleThresholdBound(cur_col, h_samp_keys, h_samp_tag, eff_samp, cur_n, remaining, avail_cap);
 
-            // Step B: Single-pass barrier-free GPU filter + 2-bucket compaction pass over `cur_n` rows.
+            // Step B: Single-pass GPU filter + compaction.
+            // Use the coarsened dynamic monotonic atomic threshold on fixed-width keys where
+            // coalesced loads avoid warp-divergent stalls; keep variable-latency raw VARCHAR
+            // on the zero-barrier TopKSinglePassThresholdKernel with tightened 32K-64K sample.
             auto *h_cnt = reinterpret_cast<unsigned long long *>(sc_out.h_meta());
-            if (!run_threshold_pass(is_expr_cur, cur_key_idx, cur_v_off, num_preds, thresh, avail_cap,
-                                    p.d_eq_rows, false, cur_col.nulls_last, h_cnt)) return;
-            if (h_cnt[4] != 0ULL) { res.status = TopKFastStatus::kExprOverflow; guard.dirty = false; return; }
-
-            const uint64_t active_cnt = static_cast<uint64_t>(h_cnt[0]);
-            const uint64_t strict_cnt = static_cast<uint64_t>(h_cnt[1]);
-            const uint64_t eq_cnt = static_cast<uint64_t>(h_cnt[2]);
-            const bool eq_has_long = (h_cnt[3] != 0ULL);
+            const uint8_t valid_tier = (cur_col.nulls_last != 0u) ? 0u : 1u;
+            const bool use_dyn_thresh =
+                !is_raw_varchar && (thresh.tier == valid_tier) && (remaining > 0ULL) &&
+                (remaining <= static_cast<uint64_t>(kTopKDynThreshMaxTarget));
+            uint64_t active_cnt = 0ULL, strict_cnt = 0ULL, eq_cnt = 0ULL;
+            bool eq_has_long = false;
+            bool dyn_ran = false;
+            if (use_dyn_thresh) {
+                dyn_ran = true;
+                auto *h_init_t = reinterpret_cast<unsigned long long *>(sc_out.h_meta());
+                *h_init_t = static_cast<unsigned long long>(thresh.key);
+                if (HipFail(hipMemsetAsync(p.d_counters, 0, sizeof(unsigned long long) * 5u, stream)) ||
+                    HipFail(hipMemcpyAsync(p.d_counters + 5, h_init_t, sizeof(unsigned long long),
+                                           hipMemcpyHostToDevice, stream)) ||
+                    HipFail(hipMemsetAsync(p.d_written, 0, sizeof(uint32_t) * 2u, stream))) {
+                    return;
+                }
+                const uint32_t cur_grid = std::min<uint32_t>(GridBlocksFor(cur_n), scan_grid);
+                const uint32_t tgt32 = static_cast<uint32_t>(remaining);
+                const uint32_t cap32 = static_cast<uint32_t>(avail_cap);
+                if (is_expr_cur) {
+                    if (num_preds > 0u) {
+                        TopKSinglePassDynThreshKernel<true, true><<<cur_grid, kBlockThreads, 0, stream>>>(
+                            p.d_keys_desc, p.d_expr_refs, p.d_preds, num_preds, cur_key_idx,
+                            cur_v_off, cur_n, d_active_cands, cur_filter_mask, valid_tier, tgt32,
+                            cap32, p.d_counters + 5, p.d_strict_rows, p.d_written + 0,
+                            p.d_counters);
+                    } else {
+                        TopKSinglePassDynThreshKernel<true, false><<<cur_grid, kBlockThreads, 0, stream>>>(
+                            p.d_keys_desc, p.d_expr_refs, p.d_preds, 0u, cur_key_idx, cur_v_off,
+                            cur_n, d_active_cands, cur_filter_mask, valid_tier, tgt32, cap32,
+                            p.d_counters + 5, p.d_strict_rows, p.d_written + 0, p.d_counters);
+                    }
+                } else {
+                    if (num_preds > 0u) {
+                        TopKSinglePassDynThreshKernel<false, true><<<cur_grid, kBlockThreads, 0, stream>>>(
+                            p.d_keys_desc, p.d_expr_refs, p.d_preds, num_preds, cur_key_idx,
+                            cur_v_off, cur_n, d_active_cands, cur_filter_mask, valid_tier, tgt32,
+                            cap32, p.d_counters + 5, p.d_strict_rows, p.d_written + 0,
+                            p.d_counters);
+                    } else {
+                        TopKSinglePassDynThreshKernel<false, false><<<cur_grid, kBlockThreads, 0, stream>>>(
+                            p.d_keys_desc, p.d_expr_refs, p.d_preds, 0u, cur_key_idx, cur_v_off,
+                            cur_n, d_active_cands, cur_filter_mask, valid_tier, tgt32, cap32,
+                            p.d_counters + 5, p.d_strict_rows, p.d_written + 0, p.d_counters);
+                    }
+                }
+                if (!d2h_sync(h_cnt, p.d_counters, sizeof(unsigned long long) * 6u)) return;
+                if (h_cnt[4] != 0ULL) { res.status = TopKFastStatus::kExprOverflow; guard.dirty = false; return; }
+                active_cnt = static_cast<uint64_t>(h_cnt[0]);
+                strict_cnt = static_cast<uint64_t>(h_cnt[1]);
+                eq_cnt = 0ULL;
+            } else {
+                if (!run_threshold_pass(is_expr_cur, cur_key_idx, cur_v_off, num_preds, thresh, avail_cap,
+                                        p.d_eq_rows, false, cur_col.nulls_last, h_cnt)) return;
+                if (h_cnt[4] != 0ULL) { res.status = TopKFastStatus::kExprOverflow; guard.dirty = false; return; }
+                active_cnt = static_cast<uint64_t>(h_cnt[0]);
+                strict_cnt = static_cast<uint64_t>(h_cnt[1]);
+                eq_cnt = static_cast<uint64_t>(h_cnt[2]);
+                eq_has_long = (h_cnt[3] != 0ULL);
+            }
 
             if (h_all_preds.empty()) {
                 res.active_cnt = active_cnt;
@@ -1172,7 +1592,7 @@ TopKFastResult TryTopKFastAndCascade(
                 (void)finalize_candidates(p.d_strict_rows, strict_cnt, winners_cnt);
                 return;
             }
-            if (strict_cnt + eq_cnt >= need_rem && strict_cnt + eq_cnt <= avail_cap) {
+            if (!dyn_ran && strict_cnt + eq_cnt >= need_rem && strict_cnt + eq_cnt <= avail_cap) {
                 (void)finalize_strict_eq(strict_cnt, eq_cnt, winners_cnt);
                 return;
             }
