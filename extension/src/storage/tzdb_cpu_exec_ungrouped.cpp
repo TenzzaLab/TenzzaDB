@@ -117,7 +117,8 @@ bool CanResolveRgAggFromMetadata(const TzdbTableHandle &tz, const TzdbCpuAggrega
         acc_out.count = static_cast<uint64_t>(nrows);
         return true;
     }
-    if (cidx >= tz.num_cols() || nrows == 0u) return true;
+    if (cidx >= tz.num_cols()) return false;
+    if (nrows == 0u) return true;
     const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
     const TzdbRgZoneMap &zm = cd.zone_map;
     if (zm.null_count > nrows) return false;
@@ -148,11 +149,13 @@ bool CanResolveRgAggFromMetadata(const TzdbTableHandle &tz, const TzdbCpuAggrega
         std::vector<uint32_t> one_rg(1u, rg);
         RowGroupPruner::TableAggSummary as;
         if (!RowGroupPruner::ComputeTableAggSummaryTzdb(tz, cidx, spec.input_type, as, &one_rg) ||
-            !as.valid || !as.has_sum) {
+            !as.valid || !as.has_sum || (as.is_unsigned && as.sum_hi < 0LL)) {
             return false;
         }
         acc_out.count = as.valid_count;
-        acc_out.sum = (static_cast<__int128>(as.sum_hi) << 64) | static_cast<__int128>(as.sum_lo);
+        acc_out.sum = static_cast<__int128>(
+            (static_cast<unsigned __int128>(static_cast<uint64_t>(as.sum_hi)) << 64u) |
+            static_cast<unsigned __int128>(as.sum_lo));
         return true;
     }
     return false;

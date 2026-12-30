@@ -399,8 +399,8 @@ bool BuildTzdbZoneMapSelection(ExecRuntimeState &state, const StoreScanSource &s
                                DeviceBuffer &d_ids, DeviceBuffer &d_bits, uint64_t &surv, bool &hids, bool &hbits, bool &all_pruned) {
     all_pruned = false; RowGroupPruneResult pr;
     if (!src.tz || !PruneTzdbRowGroupsFromGpuPreds(*src.tz, fspecs, fbinds, preds, pr)) return false;
+    if (pr.surviving.empty()) { for (size_t i = 0u; i < preds.size(); ++i) if (preds[i] && ops_detail::PredMayThrowAtRuntime(*preds[i])) return false; if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs)); SetTzdbStorageStatsMeta(*src.tz); all_pruned = true; return true; }
     if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
-    if (pr.surviving.empty()) { SetTzdbStorageStatsMeta(*src.tz); all_pruned = true; return true; }
     if (!pr.pruned_rgs || !pr.surviving_rows || src.total_rows < 262144ULL || src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     std::vector<std::pair<uint64_t, uint64_t>> spans;
     for (size_t i = 0u; i < pr.surviving.size(); ++i) {
@@ -2028,7 +2028,8 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
                 all_specs.push_back(fos[i]);
             }
         }
-        TzdbRgTriStateResult wf_ts; const bool wf_skip_fcols = src.tz && !wf_pre.preds.empty() && ClassifyTzdbRgsTriStateStoreExprs(*src.tz, wf_pre.fspecs, wf_pre.fbinds, wf_pre.preds, wf_ts) && wf_ts.all_surviving_match();
+        const PhysicalNodePlan &wf_splan = (plan_opt != nullptr) ? *plan_opt : sn.phys_plan; const bool wf_allow_sip = !IsScanTier1Base(state, &wf_splan) && wf_splan.use_sip_bloom;
+        TzdbRgTriStateResult wf_ts; const bool wf_skip_fcols = src.tz && !wf_pre.preds.empty() && (state.active_sip_blooms.empty() || !wf_allow_sip) && src.total_rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && ClassifyTzdbRgsTriStateStoreExprs(*src.tz, wf_pre.fspecs, wf_pre.fbinds, wf_pre.preds, wf_ts) && wf_ts.all_surviving_match();
         for (size_t i = 0u; !wf_pre.preds.empty() && !wf_skip_fcols && i < wf_pre.fspecs.size(); ++i) {
             if (i < wf_pre.fused.size() && !wf_pre.fused[i]) continue;
             if (wf_pre.fspecs[i].is_row_id) {

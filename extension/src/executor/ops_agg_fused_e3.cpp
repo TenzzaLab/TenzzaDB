@@ -507,8 +507,8 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 else { filter_prog.active = false; ts_all_match_skip = (ts_e3.pruned_rgs > 0u); }
             } else if (PruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs, base_store_bindings, all_preds, zm_pr)) {
                 have_zm = true;
-                if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
-                if (zm_pr.surviving.empty()) { SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind())); if (num_keys > 0u) return emit_empty(); zm_empty_ungrouped = true; base_table.device_id = state.device_id; base_table.columns.resize(base_store_specs.size()); for (size_t i = 0u; i < base_store_specs.size(); ++i) { base_table.columns[i].logical_type = base_store_specs[i].logical_type; base_table.columns[i].dtype = base_store_specs[i].dtype; base_table.columns[i].device_id = state.device_id; } }
+                if (zm_pr.surviving.empty()) { for (size_t i = 0u; i < all_preds.size(); ++i) if (all_preds[i] && ops_detail::PredMayThrowAtRuntime(*all_preds[i])) return false; if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs)); SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind())); if (num_keys > 0u) return emit_empty(); zm_empty_ungrouped = true; base_table.device_id = state.device_id; base_table.columns.resize(base_store_specs.size()); for (size_t i = 0u; i < base_store_specs.size(); ++i) { base_table.columns[i].logical_type = base_store_specs[i].logical_type; base_table.columns[i].dtype = base_store_specs[i].dtype; base_table.columns[i].device_id = state.device_id; } }
+                else if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
                 if (!zm_empty_ungrouped && zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 10ULL < store_src.total_rows) return false;
             }
         }

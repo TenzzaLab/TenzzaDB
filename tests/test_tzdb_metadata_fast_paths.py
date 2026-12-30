@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import os
 from pathlib import Path
@@ -828,3 +829,360 @@ def test_op5_10m_narrow_domain_sort_end_bit_speedup() -> None:
     finally:
         freed = ctypes.c_uint64(0)
         invalidate_tbl(tbl_hash, ctypes.byref(freed))
+
+
+# ---------------------------------------------------------------------------
+# Review Regression Tests (P0-1, P1-1, MVCC dirty table, DS=1 token isolation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ds", [0, 1])
+def test_tristate_negative_throw_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ds: int
+) -> None:
+    """P0-1 regression: tri-state skip must NEVER suppress runtime exceptions
+    (div-by-zero cast, INT32_MIN - 1 overflow, invalid LIKE ESCAPE constant or
+    dynamic ESCAPE column) under either AND(PRUNED, throwing) or OR(ALL_MATCH, throwing).
+    """
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(ds))
+    ref_db = tmp_path / f"throw_ref_{ds}.db"
+    n_rows = 8 * 16_384
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE throw_t (
+                rg_key INTEGER NOT NULL,
+                min_i32 INTEGER NOT NULL,
+                txt VARCHAR NOT NULL
+            )
+            """
+        )
+        # rg_key spans {0,1,2,4,5,6,7,8} (gap at 3); min_i32 has INT32_MIN and txt has len > 1.
+        con.execute(
+            f"""
+            INSERT INTO throw_t
+            SELECT
+                CAST(CASE WHEN (i // 16384) >= 3 THEN (i // 16384) + 1 ELSE (i // 16384) END AS INTEGER) AS rg_key,
+                CAST(-2147483648 AS INTEGER) AS min_i32,
+                CASE WHEN i % 2 = 0 THEN 'ab' ELSE 'a_long' END AS txt
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    shell_db, tzdb_path = _make_shell(tmp_path, f"throw_tz_{ds}", ref_db, "throw_t")
+    writer = tenzza.connect(str(ref_db), mode="auto", device=_GPU_DEVICE)
+    try:
+        writer.execute(
+            f"COPY (SELECT * FROM throw_t) TO '{tzdb_path}' (FORMAT TENZZA, CODEC 'zstd', RG_SIZE 16384)"
+        )
+    finally:
+        writer.close()
+
+    throw_queries = [
+        # 1/0 (DOUBLE inf -> INT32 ConversionException) under AND(PRUNED, throwing) & OR(ALL_MATCH, throwing)
+        "SELECT COUNT(*) FROM throw_t WHERE (CAST(1 / 0 AS INTEGER) = 1) AND (rg_key = 3 OR rg_key = 9)",
+        "SELECT COUNT(*) FROM throw_t WHERE (CAST(1 / 0 AS INTEGER) = 1) OR (rg_key BETWEEN 4 AND 6)",
+        "SELECT COUNT(*) FROM throw_t WHERE (CAST(1.0 / (rg_key - rg_key) AS INTEGER) = 1) AND (rg_key = 5 OR rg_key = 6)",
+        "SELECT COUNT(*) FROM throw_t WHERE (rg_key BETWEEN 4 AND 6) OR (CAST(1.0 / (rg_key - rg_key) AS INTEGER) = 1)",
+        "SELECT COUNT(*) FROM throw_t WHERE (CAST(1.0 / (rg_key - rg_key) AS INTEGER) = 1) OR (rg_key BETWEEN 4 AND 6)",
+        # INT32_MIN - 1 overflow (OutOfRangeException) under AND(PRUNED, throwing) & OR(ALL_MATCH, throwing)
+        "SELECT COUNT(*) FROM throw_t WHERE ((min_i32 - 1) = rg_key) AND (rg_key = 5 OR rg_key = 6)",
+        "SELECT COUNT(*) FROM throw_t WHERE (rg_key BETWEEN 4 AND 6) OR ((min_i32 - 1) = rg_key)",
+        "SELECT COUNT(*) FROM throw_t WHERE ((min_i32 - 1) = rg_key) OR (rg_key BETWEEN 4 AND 6)",
+        # Invalid constant LIKE ESCAPE 'ab' (SyntaxException) under AND(PRUNED, throwing) & OR(ALL_MATCH, throwing)
+        "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE 'ab') AND (rg_key = 5 OR rg_key = 6)",
+        "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE 'ab') AND (rg_key = 3 OR rg_key = 9)",
+        "SELECT COUNT(*) FROM throw_t WHERE (rg_key BETWEEN 4 AND 6) OR (txt LIKE 'a%' ESCAPE 'ab')",
+        "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE 'ab') OR (rg_key BETWEEN 4 AND 6)",
+        # Dynamic LIKE ESCAPE txt (SyntaxException) under AND(PRUNED, throwing) & OR(ALL_MATCH, throwing)
+        "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE txt) AND (rg_key = 5 OR rg_key = 6)",
+        "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE txt) AND (rg_key = 3 OR rg_key = 9)",
+        "SELECT COUNT(*) FROM throw_t WHERE (rg_key BETWEEN 4 AND 6) OR (txt LIKE 'a%' ESCAPE txt)",
+        "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE txt) OR (rg_key BETWEEN 4 AND 6)",
+    ]
+
+    ref = duckdb.connect(str(ref_db), read_only=True)
+    gpu = tenzza.connect(str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True)
+    try:
+        gpu.execute("SELECT tenzza_warmup()").fetchall()
+        for q in throw_queries:
+            exp_exc: type[BaseException] | None = None
+            try:
+                ref.execute(q).fetchall()
+            except Exception as e:
+                exp_exc = type(e)
+            assert exp_exc is not None, f"DuckDB oracle unexpectedly succeeded on `{q}`"
+
+            got_exc: type[BaseException] | None = None
+            try:
+                gpu.execute(q).fetchall()
+            except Exception as e:
+                got_exc = type(e)
+            assert got_exc is exp_exc, (
+                f"ds={ds} throw-parity mismatch on `{q}`: "
+                f"expected {exp_exc.__name__}, got {got_exc.__name__ if got_exc else 'NO EXCEPTION'}"
+            )
+    finally:
+        gpu.close()
+        ref.close()
+
+
+def test_tristate_warm_resident_mixed_all_match_and_partial(
+    meta_tzdb_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1 regression: warm partial-RG tri-state skip must pass real live arbitrator headroom
+    to SliceResidentTzdbRgsToDeviceCols so mixed PRUNED + PARTIAL + ALL_MATCH queries succeed
+    on warm resident tables without falling back to full-column upload of unprojected cold filter cols.
+    """
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "0")
+    warm_q = (
+        "SELECT COUNT(*), SUM(signed_i64) FROM metrics "
+        "WHERE d_date >= DATE '2019-01-01' AND rg_key >= -1"
+    )
+    mixed_queries = [
+        # d_date & rg_key are warm resident; txt is COLD and only needed on the 2 PARTIAL RGs (1, 5)
+        # while RGs 2..4 are ALL_MATCH and RGs 0,6,7 are PRUNED!
+        (
+            "SELECT signed_i64 FROM metrics "
+            "WHERE d_date BETWEEN DATE '2020-04-15' AND DATE '2021-07-15' "
+            "AND (rg_key BETWEEN 2 AND 4 OR txt IS NOT NULL) "
+            "ORDER BY signed_i64 NULLS LAST LIMIT 50"
+        ),
+        (
+            "SELECT d_date, COUNT(*), SUM(signed_i64) FROM metrics "
+            "WHERE d_date BETWEEN DATE '2020-04-15' AND DATE '2021-07-15' "
+            "GROUP BY d_date ORDER BY d_date LIMIT 30"
+        ),
+        (
+            "SELECT COUNT(*), SUM(signed_i64) FROM metrics "
+            "WHERE d_date BETWEEN DATE '2020-04-15' AND DATE '2021-07-15' "
+            "AND (rg_key BETWEEN 2 AND 4 OR txt IS NOT NULL)"
+        ),
+    ]
+
+    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    try:
+        exp = {q: ref.execute(q).fetchall() for q in mixed_queries}
+    finally:
+        ref.close()
+
+    gpu = tenzza.connect(str(meta_tzdb_env["def_shell"]), mode="gpu", device=_GPU_DEVICE, read_only=True)
+    try:
+        gpu.execute("SELECT tenzza_warmup()").fetchall()
+        # Warm d_date, rg_key, signed_i64 into GpuColumnStore while leaving txt cold.
+        gpu.execute(warm_q).fetchall()
+        s_warm = _storage_stats(gpu)
+        assert s_warm["resident_bytes"] > 0, f"Expected resident columns after warmup query, got {s_warm}"
+        warm_res_bytes = s_warm["resident_bytes"]
+
+        for idx, q in enumerate(mixed_queries):
+            got = gpu.execute(q).fetchall()
+            _assert_rows_equal(got, exp[q], f"warm_mixed[{idx}] {q}")
+            st = tenzza.status(gpu)
+            assert st["selected_engine"] == "tenzza"
+            assert st["cpu_fallback_executions"] == 0
+            s_after = _storage_stats(gpu)
+            assert s_after["rg_pruned"] >= 3, (
+                f"Expected >= 3 pruned RGs on warm mixed tri-state query `{q}`, got {s_after}"
+            )
+            if idx == 0:
+                # If LoadTzdbPartialFilterRgsStorage had failed on warm d_date/rg_key, fallback
+                # would have uploaded full cold `txt` into GpuColumnStore, inflating resident_bytes.
+                assert s_after["resident_bytes"] == warm_res_bytes, (
+                    f"Warm partial-RG tri-state skip should NOT upload full cold `txt` into store "
+                    f"(before={warm_res_bytes}, after={s_after['resident_bytes']}, stats={s_after})"
+                )
+        mem = _memory_stats(gpu)
+        assert mem["query_live_bytes"] == 0, f"Expected query_live_bytes == 0, got {mem}"
+    finally:
+        gpu.close()
+
+
+def test_mvcc_uncommitted_insert_no_stale_metadata_or_a1_minmax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MVCC dirty-table regression: uncommitted INSERT into a companion DuckDB table
+    MUST NOT serve stale `.tzdb` metadata (COUNT/MIN/MAX/SUM/AVG) or stale A1/bitmask-distinct MinMax.
+    """
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "0")
+    gpu_db = tmp_path / "mvcc_meta_gpu.db"
+    ref_db = tmp_path / "mvcc_meta_ref.db"
+    tzdb_path = tmp_path / "mvcc_meta_gpu.tzdb"
+
+    init_sql = """
+        CREATE TABLE mvcc_t (
+            k INTEGER NOT NULL,
+            d INTEGER NOT NULL,
+            v BIGINT NOT NULL
+        );
+        INSERT INTO mvcc_t
+        SELECT
+            CAST(i % 10 AS INTEGER) AS k,
+            CAST(i % 8 AS INTEGER) AS d,
+            CAST((i % 100) + 1 AS BIGINT) AS v
+        FROM range(65536) t(i);
+        CHECKPOINT;
+    """
+    for p in (gpu_db, ref_db):
+        c = duckdb.connect(str(p), config={"threads": str(DUCKDB_BUILD_THREADS)})
+        try:
+            c.execute(init_sql)
+        finally:
+            c.close()
+
+    writer = tenzza.connect(str(gpu_db), mode="auto", device=_GPU_DEVICE)
+    try:
+        writer.execute(
+            f"COPY (SELECT * FROM mvcc_t) TO '{tzdb_path}' "
+            "(FORMAT TENZZA, CODEC 'zstd', RG_SIZE 16384, AGG_STATS true)"
+        )
+    finally:
+        writer.close()
+
+    queries = [
+        "SELECT COUNT(*), COUNT(v), MIN(v), MAX(v), SUM(v), AVG(v) FROM mvcc_t",
+        "SELECT COUNT(*), MIN(k), MAX(k), SUM(v) FROM mvcc_t WHERE k BETWEEN 0 AND 9",
+        "SELECT k, COUNT(*), SUM(v) FROM mvcc_t GROUP BY k ORDER BY k",
+        "SELECT k, COUNT(DISTINCT d), COUNT(*) FROM mvcc_t GROUP BY k ORDER BY k",
+    ]
+
+    gpu = tenzza.connect(str(gpu_db), mode="gpu", device=_GPU_DEVICE)
+    ref = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        gpu.execute("SELECT tenzza_warmup()").fetchall()
+        # 1. Baseline committed state serves `.tzdb` zero-chunk-read metadata with exact parity.
+        for idx, q in enumerate(queries):
+            got = gpu.execute(q).fetchall()
+            exp = ref.execute(q).fetchall()
+            ok, reason = compare_query_results(got, exp, q, db_path=str(ref_db))
+            assert ok, f"MVCC baseline mismatch on `{q}`: {reason}"
+            if idx == 0:
+                s = _storage_stats(gpu)
+                assert s["storage_backend"] == "tzdb", f"Expected tzdb baseline, got {s}"
+                assert s["rg_loaded"] == 0, f"Expected 0 RG loaded on baseline metadata, got {s}"
+
+        # 2. Uncommitted INSERT with out-of-range keys & extreme values MUST invalidate `.tzdb` metadata & A1 bounds.
+        gpu.execute("BEGIN TRANSACTION")
+        ref.execute("BEGIN TRANSACTION")
+        ins_sql = "INSERT INTO mvcc_t VALUES (-9999, 50000, -999999999), (50000, -50000, 999999999)"
+        gpu.execute(ins_sql)
+        ref.execute(ins_sql)
+
+        for q in queries:
+            got = gpu.execute(q).fetchall()
+            exp = ref.execute(q).fetchall()
+            ok, reason = compare_query_results(got, exp, q, db_path=str(ref_db))
+            assert ok, f"MVCC uncommitted INSERT stale metadata/A1 mismatch on `{q}`: {reason}"
+
+        # Direct non-vacuous check that new out-of-range groups and aggregates are visible.
+        meta_row = gpu.execute(queries[0]).fetchone()
+        assert meta_row[0] == 65538 and meta_row[2] == -999999999 and meta_row[3] == 999999999, meta_row
+        grp_keys = [r[0] for r in gpu.execute(queries[2]).fetchall()]
+        assert grp_keys[0] == -9999 and grp_keys[-1] == 50000, grp_keys
+
+        # 3. ROLLBACK restores committed baseline cleanly.
+        gpu.execute("ROLLBACK")
+        ref.execute("ROLLBACK")
+        for q in queries:
+            got = gpu.execute(q).fetchall()
+            exp = ref.execute(q).fetchall()
+            ok, reason = compare_query_results(got, exp, q, db_path=str(ref_db))
+            assert ok, f"MVCC post-rollback mismatch on `{q}`: {reason}"
+    finally:
+        gpu.close()
+        ref.close()
+
+
+def test_disable_specializations_no_variant_token_leak(
+    meta_tzdb_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DS=1 variant-token audit: confirm none of agg.a0_tree_rle, agg.a1_smem_direct, or
+    agg.l2_radix_bitmask_distinct leak under TENZZA_DISABLE_SPECIALIZATIONS=1 across
+    ungrouped ZoneMap/AGG_STATS, narrow-domain grouped A1, and COUNT(DISTINCT) queries.
+    """
+    forbidden_tokens = (
+        "agg.a0_tree_rle",
+        "agg.a1_smem_direct",
+        "agg.l2_radix_bitmask_distinct",
+    )
+
+    # Build a small narrow-domain .tzdb for A1 & bitmask-distinct queries.
+    a1_ref = tmp_path / "ds1_a1_ref.db"
+    c = duckdb.connect(str(a1_ref), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        c.execute(
+            """
+            CREATE TABLE ds1_a1 AS
+            SELECT
+                CAST((i % 20) - 10 AS SMALLINT) AS neg_key,
+                CAST(1000 + (i % 16) AS UINTEGER) AS pos_u32,
+                CAST((i % 40) - 20 AS INTEGER) AS dist_neg,
+                CAST((i % 997) - 400 AS BIGINT) AS val_i64
+            FROM range(120000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        c.close()
+
+    a1_shell, a1_tzdb = _make_shell(tmp_path, "ds1_a1_tz", a1_ref, "ds1_a1")
+    w = tenzza.connect(str(a1_ref), mode="auto", device=_GPU_DEVICE)
+    try:
+        w.execute(
+            f"COPY (SELECT * FROM ds1_a1) TO '{a1_tzdb}' (FORMAT TENZZA, CODEC 'zstd', RG_SIZE 32768)"
+        )
+    finally:
+        w.close()
+
+    opt_queries = [
+        "SELECT COUNT(*) FROM metrics",
+        "SELECT COUNT(*), COUNT(signed_i64), MIN(signed_i64), MAX(signed_i64) FROM metrics",
+        "SELECT SUM(signed_i64), AVG(signed_i64), COUNT(*) FROM metrics",
+        "SELECT SUM(signed_i64), AVG(signed_i64), COUNT(*) FROM metrics WHERE rg_key BETWEEN 2 AND 5",
+    ]
+    a1_queries = [
+        "SELECT neg_key, COUNT(*), SUM(val_i64) FROM ds1_a1 GROUP BY neg_key ORDER BY neg_key",
+        "SELECT pos_u32, COUNT(DISTINCT dist_neg), COUNT(*) FROM ds1_a1 GROUP BY pos_u32 ORDER BY pos_u32",
+    ]
+
+    ref_m = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    ref_a = duckdb.connect(str(a1_ref), read_only=True)
+    try:
+        exp_m = {q: ref_m.execute(q).fetchall() for q in opt_queries}
+        exp_a = {q: ref_a.execute(q).fetchall() for q in a1_queries}
+    finally:
+        ref_m.close()
+        ref_a.close()
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+    for shell_path, queries, exp_map, ref_path in (
+        (meta_tzdb_env["opt_shell"], opt_queries, exp_m, meta_tzdb_env["ref_db"]),
+        (a1_shell, a1_queries, exp_a, a1_ref),
+    ):
+        gpu = tenzza.connect(str(shell_path), mode="gpu", device=_GPU_DEVICE, read_only=True)
+        try:
+            gpu.execute("SET tenzza_profile = true")
+            gpu.execute("SELECT tenzza_warmup()").fetchall()
+            for q in queries:
+                got = gpu.execute(q).fetchall()
+                ok, reason = compare_query_results(got, exp_map[q], q, db_path=str(ref_path))
+                assert ok, f"DS=1 parity mismatch on `{q}`: {reason}"
+                st = tenzza.status(gpu)
+                assert st["selected_engine"] == "tenzza"
+                assert st["cpu_fallback_executions"] == 0
+                pvar = str(st.get("physical_variant", ""))
+                raw_prof = gpu.execute("SELECT tenzza_last_profile_json()").fetchone()[0] or ""
+                prof_nodes = json.loads(raw_prof).get("nodes", []) if raw_prof else []
+                node_vars = [str(n.get("chosen_variant", "")) for n in prof_nodes]
+                for tok in forbidden_tokens:
+                    assert tok not in pvar, f"DS=1 leaked {tok!r} in physical_variant={pvar!r} on `{q}`"
+                    assert tok not in raw_prof, f"DS=1 leaked {tok!r} in profile JSON on `{q}`: {raw_prof}"
+                    assert all(tok not in nv for nv in node_vars), (
+                        f"DS=1 leaked {tok!r} in node variants={node_vars!r} on `{q}`"
+                    )
+        finally:
+            gpu.close()

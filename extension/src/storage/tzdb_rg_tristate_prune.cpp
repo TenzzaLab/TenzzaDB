@@ -121,8 +121,9 @@ bool IsExprSafeForTriStateSkip(const Expression &expr, int depth) {
         const std::string cname = CanonicalFuncName(fn);
         if (cname == "error") return false;
         // Only allow known non-throwing string/null-safe predicates inside mixed expressions;
-        // fail closed on arbitrary functions that might trap at runtime.
-        if (cname != "~~" && cname != "!~~" && cname != "like_escape" && cname != "prefix" &&
+        // fail closed on arbitrary functions (including like_escape, which throws SyntaxException
+        // on invalid escape strings) that might trap at runtime.
+        if (cname != "~~" && cname != "!~~" && cname != "prefix" &&
             cname != "suffix" && cname != "contains" && cname != "strlen" &&
             cname != "octet_length" && cname != "length" && cname != "lower" && cname != "upper") {
             return false;
@@ -232,7 +233,9 @@ bool ExtractValueToI128(const Value &val, const LogicalType &col_type, __int128 
     case LogicalTypeId::UBIGINT: out = static_cast<__int128>(UBigIntValue::Get(val)); return true;
     case LogicalTypeId::HUGEINT: {
         const hugeint_t h = HugeIntValue::Get(val);
-        out = (static_cast<__int128>(h.upper) << 64) | static_cast<__int128>(h.lower);
+        out = static_cast<__int128>(
+            (static_cast<unsigned __int128>(static_cast<uint64_t>(h.upper)) << 64u) |
+            static_cast<unsigned __int128>(h.lower));
         return true;
     }
     default: return false;
@@ -275,7 +278,9 @@ void ReadRgColStatsI128(const TzdbTableHandle &tz, uint32_t cidx, uint32_t rg,
     const TzdbColSchema &sc = tz.col_schema(cidx);
     const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
     const TzdbRgZoneMap &zm = cd.zone_map;
-    if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL || zm.null_count >= cd.row_count) {
+    if (zm.null_count > static_cast<uint64_t>(cd.row_count)) return;
+    if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+        zm.null_count == static_cast<uint64_t>(cd.row_count)) {
         all_null_out = true;
         return;
     }
@@ -729,9 +734,31 @@ inline void SetBitSpanHost(std::vector<uint64_t> &words, uint64_t lo, uint64_t l
         return;
     }
     words[static_cast<size_t>(w_lo)] |= (~0ULL) << b_lo;
-    for (uint64_t w = w_lo + 1ULL; w < w_hi; ++w) words[static_cast<size_t>(w)] = ~0ULL;
+    if (w_hi > w_lo + 1ULL) {
+        std::memset(&words[static_cast<size_t>(w_lo + 1ULL)], 0xFF,
+                    static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t));
+    }
     words[static_cast<size_t>(w_hi)] |=
         (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
+}
+
+uint64_t QueryLiveArbitratorHeadroomBytesStorage(int32_t device_id) {
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    TenzzaMemoryArbitratorStats st;
+    std::memset(&st, 0, sizeof(st));
+    if (!papi.library_loaded || !papi.mem_arbitrator_stats ||
+        papi.mem_arbitrator_stats(device_id, &st) != TENZZA_PRIM_OK ||
+        st.effective_budget_bytes == 0ULL) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    uint64_t used = st.store_live_bytes;
+    used = (st.query_live_bytes > std::numeric_limits<uint64_t>::max() - used)
+               ? std::numeric_limits<uint64_t>::max()
+               : (used + st.query_live_bytes);
+    used = (st.scratch_live_bytes > std::numeric_limits<uint64_t>::max() - used)
+               ? std::numeric_limits<uint64_t>::max()
+               : (used + st.scratch_live_bytes);
+    return (st.effective_budget_bytes > used) ? (st.effective_budget_bytes - used) : 0ULL;
 }
 
 } // namespace
@@ -800,7 +827,7 @@ bool ClassifyTzdbRgsTriStatePreds(const TzdbTableHandle &tz,
         TzdbRgTriState rg_st = TzdbRgTriState::ALL_MATCH;
         for (size_t p = 0u; p < preds.size() && rg_st != TzdbRgTriState::PRUNED; ++p) {
             const uint32_t cidx = pred_cids[p];
-            if (cidx >= tz.num_cols()) {
+            if (cidx >= tz.num_cols() || tz.col_schema(cidx).logical_type == TZDB_TYPE_UINT64) {
                 rg_st = CombineAnd(rg_st, TzdbRgTriState::PARTIAL);
                 continue;
             }
@@ -968,6 +995,7 @@ bool EvalTzdbMetadataAggsToValues(const TzdbTableHandle &tz,
                 out_values.push_back(Value(r.return_type));
                 continue;
             }
+            if (as->is_unsigned && as->sum_hi < 0LL) return false;
             hugeint_t h;
             h.lower = as->sum_lo;
             h.upper = as->sum_hi;
@@ -982,6 +1010,9 @@ bool EvalTzdbMetadataAggsToValues(const TzdbTableHandle &tz,
                            r.input_type.id() == LogicalTypeId::DECIMAL &&
                            DecimalType::GetScale(r.return_type) == DecimalType::GetScale(r.input_type) &&
                            DecimalType::GetWidth(r.return_type) == 38u) {
+                    if (h <= -Hugeint::POWERS_OF_TEN[38] || h >= Hugeint::POWERS_OF_TEN[38]) {
+                        return false;
+                    }
                     out_values.push_back(Value::DECIMAL(h, 38u, DecimalType::GetScale(r.return_type)));
                 } else {
                     return false;
@@ -1026,21 +1057,28 @@ bool BuildTzdbMergedTriStateBitmaskOnGpu(const TzdbTableHandle &tz, const TzdbRg
                                          uint64_t partial_surv_count, int32_t device_id,
                                          DeviceBuffer &merged_bits_out, uint64_t &total_surv_out) {
     merged_bits_out.Reset();
-    total_surv_out = ts.all_match_rows + partial_surv_count;
     const uint64_t table_rows = tz.total_rows();
+    if (ts.all_match_rows > table_rows || partial_surv_count > table_rows - ts.all_match_rows) {
+        return false;
+    }
+    total_surv_out = ts.all_match_rows + partial_surv_count;
     if (table_rows == 0ULL) return true;
     const uint64_t words = BitmaskWordCount(table_rows);
     if (words == 0ULL) return true;
+    if (words > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint64_t))) {
+        return false;
+    }
     if (partial_surv_count > 0ULL && !d_partial_surv_local_ids_or_null) return false;
 
     std::vector<std::pair<uint64_t, uint64_t>> all_spans;
     BuildTzdbRgSpansFromIds(tz, ts.all_match_rgs, all_spans);
 
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.HasDeviceMemoryApi()) return false;
+
     // Copy partial surviving local row IDs (usually only 1-2 boundary RGs) to host.
     std::vector<uint32_t> h_local;
     if (partial_surv_count > 0ULL) {
-        const PrimitivesApiTable &papi = GetPrimitivesApi();
-        if (!papi.HasDeviceMemoryApi()) return false;
         h_local.resize(static_cast<size_t>(partial_surv_count));
         if (papi.memcpy_d2h(&h_local[0], d_partial_surv_local_ids_or_null,
                             static_cast<size_t>(partial_surv_count) * sizeof(uint32_t),
@@ -1053,123 +1091,43 @@ bool BuildTzdbMergedTriStateBitmaskOnGpu(const TzdbTableHandle &tz, const TzdbRg
     std::vector<uint64_t> part_local_ends;
     part_local_ends.reserve(ts.partial_rgs.size());
     uint64_t run_local = 0ULL;
-    bool all_rgs_ge_64 = true;
-    for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
-        const uint32_t rc = tz.row_count(rg);
-        if (rc > 0u && rc < 64u) all_rgs_ge_64 = false;
-    }
     for (size_t i = 0u; i < ts.partial_rgs.size(); ++i) {
+        if (ts.partial_rgs[i] >= tz.rg_count()) return false;
         run_local += static_cast<uint64_t>(tz.row_count(ts.partial_rgs[i]));
         part_local_ends.push_back(run_local);
     }
 
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    const bool use_gpu_sparse_patch =
-        papi.HasDeviceMemoryApi() &&
-        (partial_surv_count == 0ULL || (table_rows > 4194304ULL && all_rgs_ge_64));
-
-    if (use_gpu_sparse_patch) {
-        merged_bits_out.Allocate(words * sizeof(uint64_t), device_id);
-        merged_bits_out.Memset(0, words * sizeof(uint64_t));
-        uint64_t *d_words = merged_bits_out.As<uint64_t>();
-        std::unordered_map<uint64_t, uint64_t> edge_words;
-
-        for (size_t s = 0u; s < all_spans.size(); ++s) {
-            const uint64_t lo = all_spans[s].first, len = all_spans[s].second;
-            if (len == 0ULL || lo >= table_rows) continue;
-            const uint64_t hi = std::min<uint64_t>(table_rows, lo + len);
-            const uint64_t w_lo = lo >> 6u, w_hi = (hi - 1ULL) >> 6u;
-            const uint32_t b_lo = static_cast<uint32_t>(lo & 63ULL);
-            const uint32_t b_hi = static_cast<uint32_t>((hi - 1ULL) & 63ULL);
-            if (w_lo == w_hi) {
-                const uint32_t w = b_hi - b_lo + 1u;
-                edge_words[w_lo] |= (w >= 64u) ? ~0ULL : (((1ULL << w) - 1ULL) << b_lo);
-            } else {
-                edge_words[w_lo] |= (~0ULL) << b_lo;
-                edge_words[w_hi] |= (b_hi >= 63u) ? ~0ULL : ((1ULL << (b_hi + 1u)) - 1ULL);
-                if (w_hi > w_lo + 1ULL) {
-                    if (papi.device_memset(d_words + (w_lo + 1ULL), 0xFF,
-                                           static_cast<size_t>(w_hi - w_lo - 1ULL) * sizeof(uint64_t),
-                                           device_id) != TENZZA_PRIM_OK) {
-                        merged_bits_out.Reset();
-                        return false;
-                    }
-                }
-            }
-        }
-        // Flush ALL_MATCH edge words first.
-        for (auto it = edge_words.begin(); it != edge_words.end(); ++it) {
-            if (papi.memcpy_h2d(d_words + it->first, &it->second, sizeof(uint64_t), device_id) !=
-                TENZZA_PRIM_OK) {
-                merged_bits_out.Reset();
-                return false;
-            }
-        }
-        // Patch ONLY the word ranges covered by each PARTIAL RG that has surviving rows.
-        size_t pos = 0u;
-        uint64_t prev_end = 0ULL;
-        for (size_t pi = 0u; pi < ts.partial_rgs.size() && pos < h_local.size(); ++pi) {
-            const uint64_t cur_end = part_local_ends[pi];
-            if (static_cast<uint64_t>(h_local[pos]) >= cur_end) {
-                prev_end = cur_end;
-                continue;
-            }
-            const uint32_t rg = ts.partial_rgs[pi];
-            const uint64_t rs = tz.row_start(rg);
-            const uint64_t rc = static_cast<uint64_t>(tz.row_count(rg));
-            if (rc == 0ULL) {
-                prev_end = cur_end;
-                continue;
-            }
-            const uint64_t w_lo = rs >> 6u;
-            const uint64_t w_hi = (rs + rc - 1ULL) >> 6u;
-            std::vector<uint64_t> slice_words(static_cast<size_t>(w_hi - w_lo + 1ULL), 0ULL);
-            auto it_lo = edge_words.find(w_lo);
-            if (it_lo != edge_words.end()) slice_words[0] |= it_lo->second;
-            auto it_hi = edge_words.find(w_hi);
-            if (it_hi != edge_words.end()) slice_words.back() |= it_hi->second;
-            while (pos < h_local.size() && static_cast<uint64_t>(h_local[pos]) < cur_end) {
-                const uint64_t gr = rs + (static_cast<uint64_t>(h_local[pos]) - prev_end);
-                const uint64_t gw = gr >> 6u;
-                slice_words[static_cast<size_t>(gw - w_lo)] |= (1ULL << (gr & 63ULL));
-                ++pos;
-            }
-            edge_words[w_lo] = slice_words[0];
-            edge_words[w_hi] = slice_words.back();
-            if (papi.memcpy_h2d(d_words + w_lo, &slice_words[0],
-                                slice_words.size() * sizeof(uint64_t), device_id) !=
-                TENZZA_PRIM_OK) {
-                merged_bits_out.Reset();
-                return false;
-            }
-            prev_end = cur_end;
-        }
-        return true;
-    }
-
-    // Compact host bitmask path (single H2D) for tables <= 4M rows or tiny RGs (< 64 rows).
+    // Assemble contiguous host bitmask and upload via a single bulk H2D transfer
+    // (avoids per-span device_memset + per-edge-word 8B H2D storms on fragmented ALL_MATCH RGs).
     std::vector<uint64_t> h_words(static_cast<size_t>(words), 0ULL);
     for (size_t s = 0u; s < all_spans.size(); ++s) {
         SetBitSpanHost(h_words, all_spans[s].first, all_spans[s].second, table_rows);
     }
-    size_t pi = 0u;
+    size_t pos = 0u;
     uint64_t prev_end = 0ULL;
-    for (size_t i = 0u; i < h_local.size(); ++i) {
-        const uint64_t lid = static_cast<uint64_t>(h_local[i]);
-        while (pi < part_local_ends.size() && lid >= part_local_ends[pi]) {
-            prev_end = part_local_ends[pi];
-            ++pi;
-        }
-        if (pi >= ts.partial_rgs.size()) {
-            return false;
-        }
-        const uint64_t gr = tz.row_start(ts.partial_rgs[pi]) + (lid - prev_end);
-        if (gr < table_rows) {
+    for (size_t pi = 0u; pi < ts.partial_rgs.size() && pos < h_local.size(); ++pi) {
+        const uint64_t cur_end = part_local_ends[pi];
+        const uint32_t rg = ts.partial_rgs[pi];
+        const uint64_t rs = tz.row_start(rg);
+        while (pos < h_local.size() && static_cast<uint64_t>(h_local[pos]) < cur_end) {
+            const uint64_t lid = static_cast<uint64_t>(h_local[pos]);
+            if (lid < prev_end) return false;
+            const uint64_t gr = rs + (lid - prev_end);
+            if (gr >= table_rows) return false;
             h_words[static_cast<size_t>(gr >> 6u)] |= (1ULL << (gr & 63ULL));
+            ++pos;
         }
+        prev_end = cur_end;
     }
+    if (pos != h_local.size()) return false;
+
     merged_bits_out.Allocate(words * sizeof(uint64_t), device_id);
-    merged_bits_out.CopyFromHost(&h_words[0], words * sizeof(uint64_t));
+    if (papi.memcpy_h2d(merged_bits_out.Data(), &h_words[0],
+                        static_cast<size_t>(words) * sizeof(uint64_t),
+                        device_id) != TENZZA_PRIM_OK) {
+        merged_bits_out.Reset();
+        return false;
+    }
     return true;
 }
 
@@ -1212,9 +1170,10 @@ bool LoadTzdbPartialFilterRgsStorage(const TzdbTableHandle &tz, const TenzzaColu
             std::vector<DeviceColumn> sliced;
             bool used_lazy = false;
             DeviceBuffer dummy_bm;
+            const uint64_t live_hr = QueryLiveArbitratorHeadroomBytesStorage(device_id);
             if (!SliceResidentTzdbRgsToDeviceCols(tz, store, table_hash, table_rows, one,
-                                                  partial_rgs, partial_rows, device_id, false, 0ULL,
-                                                  sliced, used_lazy, dummy_bm) ||
+                                                  partial_rgs, partial_rows, device_id, false,
+                                                  live_hr, sliced, used_lazy, dummy_bm) ||
                 sliced.empty()) {
                 return false;
             }
