@@ -334,7 +334,6 @@ _RAII_DEF_RE = re.compile(
 _ALLOWED_NON_CLONE_GUARDS = frozenset(
     {
         ("engine/expr/expr_bytecode_vm.hpp", "TransientDictInputGuard"),
-        ("engine/expr/jit_codegen/fused_agg_api.hip", "DeviceRestoreGuard"),
         ("engine/expr/jit_codegen/jit_disk_cache.cpp", "FdGuard"),
         ("engine/expr/tzdb_zone.hip", "DeviceGuard"),
         ("engine/ops/agg/agg_common_helpers.hpp", "DeviceBuf"),
@@ -951,6 +950,92 @@ def test_loc_and_file_size_budgets_sc09() -> None:
     assert not common_oversized, (
         f"SC-09 violation: engine/common/** files exceeding {_SC09_MAX_ENGINE_COMMON_FILE_LOC} LOC:\n"
         + "\n".join(common_oversized)
+    )
+
+
+_SC09_MAX_JIT_CODEGEN_LOC = 18_500
+_SC09_RETIRED_PHASE3_FILES = frozenset(
+    {
+        "engine/ops/agg/agg_tiny_alu_a0.hip",
+        "engine/ops/agg/agg_tiny_alu_a4.hip",
+        "engine/ops/agg/agg_tiny_alu_device.hpp",
+        "engine/ops/agg/agg_tiny_alu_types.hpp",
+        "engine/expr/jit_codegen/fused_agg_jit.hpp",
+        "engine/expr/jit_codegen/fused_agg_jit.cpp",
+        "engine/expr/jit_codegen/fused_agg_snippets.hpp",
+        "engine/expr/jit_codegen/fused_agg_snippets.cpp",
+        "engine/expr/jit_codegen/fused_agg_nkey.hpp",
+        "engine/expr/jit_codegen/fused_agg_nkey.cpp",
+        "engine/expr/jit_codegen/fused_filter_jit.hpp",
+        "engine/expr/jit_codegen/fused_filter_jit.cpp",
+        "engine/expr/jit_codegen/fused_agg_api.hip",
+        "engine/expr/jit_codegen/structural_ir.hpp",
+        "engine/expr/jit_codegen/structural_ir.cpp",
+        "engine/expr/jit_codegen/jit_cache.hpp",
+        "engine/expr/jit_codegen/jit_cache.cpp",
+        "engine/expr/jit_codegen/cuda_hip_emitter.hpp",
+        "engine/expr/jit_codegen/cuda_hip_emitter.cpp",
+        "engine/expr/jit_codegen/jit_lane_refill.hpp",
+        "engine/tests/jit_structural_ir_test.cpp",
+    }
+)
+_SC09_RETIRED_PHASE3_BASENAMES = frozenset(Path(p).name for p in _SC09_RETIRED_PHASE3_FILES)
+_SC09_RETIRED_PHASE3_HEADERS = frozenset(
+    name for name in _SC09_RETIRED_PHASE3_BASENAMES if name.endswith((".hpp", ".h"))
+)
+_SC09_RETIRED_HEADER_INC_RE = re.compile(
+    r'^\s*#\s*include\s+[<"](?:[^>"]*/)?('
+    + "|".join(re.escape(h) for h in sorted(_SC09_RETIRED_PHASE3_HEADERS))
+    + r')[>"]',
+    re.M,
+)
+
+
+def test_stage_jit_retired_files_and_loc_ceiling_sc09() -> None:
+    """Enforce SC-09 Phase 3 retirement lock (0 legacy AOT/JIT files or includes) & jit_codegen LOC cap."""
+    jit_dir = ENGINE_DIR / "expr" / "jit_codegen"
+    assert jit_dir.is_dir(), "engine/expr/jit_codegen directory is missing"
+
+    retired_present = [
+        rel for rel in sorted(_SC09_RETIRED_PHASE3_FILES) if (REPO_ROOT / rel).exists()
+    ]
+    assert not retired_present, (
+        "SC-09 violation: retired Phase 3 legacy AOT/JIT file(s) reintroduced:\n"
+        + "\n".join(retired_present)
+    )
+
+    all_exts = frozenset({".cpp", ".cc", ".hpp", ".h", ".hip", ".cu", ".mm", ".metal"})
+    relocated_retired: list[str] = []
+    retired_includes: list[str] = []
+    for path in _iter_source_files(ENGINE_DIR, all_exts):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if path.name in _SC09_RETIRED_PHASE3_BASENAMES:
+            relocated_retired.append(rel)
+        raw = _read_text_cached(path)
+        if "#include" not in raw:
+            continue
+        cleaned = _read_cleaned_cached(path)
+        for m in _SC09_RETIRED_HEADER_INC_RE.finditer(cleaned):
+            retired_includes.append(
+                f"{rel}:{_line_number(cleaned, m.start())}: {m.group(0).strip()}"
+            )
+
+    assert not relocated_retired, (
+        "SC-09 violation: retired Phase 3 legacy filename(s) present under engine/:\n"
+        + "\n".join(relocated_retired)
+    )
+    assert not retired_includes, (
+        "SC-09 violation: live #include of retired Phase 3 header(s) found under engine/:\n"
+        + "\n".join(retired_includes)
+    )
+
+    jit_codegen_loc = sum(
+        len(_read_text_cached(path).splitlines()) for path in _iter_source_files(jit_dir, all_exts)
+    )
+    assert jit_codegen_loc > 0, "SC-09 sanity check: expected non-zero LOC in engine/expr/jit_codegen/"
+    assert jit_codegen_loc <= _SC09_MAX_JIT_CODEGEN_LOC, (
+        f"SC-09 violation: engine/expr/jit_codegen/** LOC = {jit_codegen_loc} "
+        f"> {_SC09_MAX_JIT_CODEGEN_LOC}"
     )
 
 

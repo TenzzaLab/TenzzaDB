@@ -13,9 +13,9 @@ class Library {
 public:
     explicit Library(const char *name, const char *fallback = nullptr,
                      const char *fallback2 = nullptr)
-        : handle_(dlopen(name, RTLD_NOW | RTLD_LOCAL)) {
-        if (!handle_ && fallback) handle_ = dlopen(fallback, RTLD_NOW | RTLD_LOCAL);
-        if (!handle_ && fallback2) handle_ = dlopen(fallback2, RTLD_NOW | RTLD_LOCAL);
+        : handle_(OpenNoDelete(name)) {
+        if (!handle_ && fallback) handle_ = OpenNoDelete(fallback);
+        if (!handle_ && fallback2) handle_ = OpenNoDelete(fallback2);
     }
     Library(const Library &) = delete;
     Library &operator=(const Library &) = delete;
@@ -30,6 +30,15 @@ public:
     }
 
 private:
+    static void *OpenNoDelete(const char *name) noexcept {
+        constexpr int kFlags = RTLD_NOW | RTLD_LOCAL
+#ifdef RTLD_NODELETE
+                               | RTLD_NODELETE
+#endif
+            ;
+        return dlopen(name, kFlags);
+    }
+
     void *handle_;
 };
 

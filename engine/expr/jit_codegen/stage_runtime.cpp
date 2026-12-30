@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -124,12 +125,29 @@ struct StageCompilePayload {
 std::atomic<bool> g_clear_bypass_disk{false};
 std::atomic<bool> g_stage_runtime_exiting{false};
 std::atomic<StageModuleCache *> g_stage_cache_ptr{nullptr};
+std::atomic<uint32_t> g_atexit_rearm_count{0u};
+constexpr uint32_t kMaxAtExitRearms = 64u;
+constexpr std::chrono::milliseconds kProcessExitWorkerJoinTimeout{15000};
 
 void StopStageCacheWorkerAtExit() {
-    g_stage_runtime_exiting.store(true, std::memory_order_release);
+    if (g_stage_runtime_exiting.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     if (auto *inst = g_stage_cache_ptr.load(std::memory_order_acquire)) {
         inst->StopWorkerForExit(/*bounded_for_process_exit=*/true,
-                                std::chrono::milliseconds(2500));
+                                kProcessExitWorkerJoinTimeout);
+    }
+}
+
+// Re-registers the idempotent exit handler on top of glibc's LIFO atexit stack after
+// runtime compiler / driver initialization so StopStageCacheWorkerAtExit() strictly
+// precedes any lazy __cxa_atexit destructors registered inside libnvrtc/libhiprtc/libcuda.
+void EnsureStopStageCacheAtExitOnTop() noexcept {
+    if (g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (g_atexit_rearm_count.fetch_add(1u, std::memory_order_relaxed) < kMaxAtExitRearms) {
+        (void)std::atexit(&StopStageCacheWorkerAtExit);
     }
 }
 
@@ -191,7 +209,25 @@ StageModuleCache &GlobalStageCache(int init_device_id = 0) {
                 g_stage_runtime_exiting.load(std::memory_order_acquire)) {
                 return false;
             }
-            return CompileToBinaryBytes(req.key.device_id, req.key.gpu_arch, source, bytes_out);
+            // Trigger one-time lazy RTC static initialization with a minimal stub kernel
+            // strictly before compiling full StageIR kernels, then push our idempotent exit
+            // handler above those lazy libnvrtc/libhiprtc __cxa_atexit destructors.
+            static std::once_flag g_rtc_warm_once;
+            std::call_once(g_rtc_warm_once, [&] {
+                std::vector<uint8_t> warm_bytes;
+                (void)CompileToBinaryBytes(
+                    req.key.device_id, req.key.gpu_arch,
+                    "extern \"C\" __global__ void __tenzza_rtc_warm() {}\n", warm_bytes);
+                EnsureStopStageCacheAtExitOnTop();
+            });
+            if (stopping.load(std::memory_order_acquire) ||
+                g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const bool compiled =
+                CompileToBinaryBytes(req.key.device_id, req.key.gpu_arch, source, bytes_out);
+            EnsureStopStageCacheAtExitOnTop();
+            return compiled;
         };
 
         cbs.load_binary = [](const StageCacheKey &key,
@@ -202,6 +238,7 @@ StageModuleCache &GlobalStageCache(int init_device_id = 0) {
                 return {};
             }
             auto mod = LoadFromBinaryBytes(bytes, key.kernel_name, key.device_id);
+            EnsureStopStageCacheAtExitOnTop();
             return std::static_pointer_cast<void>(std::move(mod));
         };
 
