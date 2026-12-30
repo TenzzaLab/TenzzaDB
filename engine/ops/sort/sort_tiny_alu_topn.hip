@@ -234,8 +234,6 @@ __global__ void StageTopKGlobalMergeKernel(const StageTopKBlockCand *__restrict_
     }
 }
 
-} // namespace
-
 int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
                                        const TenzzaSortPlanDesc *plan,
                                        const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
@@ -249,6 +247,9 @@ int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
     *out_handled = false;
 
     if (!input_table || !plan || !h_out_count || !plan->keys || !RtcAvailable()) {
+        return TENZZA_SORT_OK;
+    }
+    if (input_table->num_cols > 0u && !input_table->cols) {
         return TENZZA_SORT_OK;
     }
     if (plan->has_limit == 0u || plan->limit_k == 0ULL ||
@@ -501,6 +502,8 @@ int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
     *out_handled = true;
     return TENZZA_SORT_OK;
 }
+
+} // namespace
 
 int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
                              const TenzzaSortPlanDesc *plan,

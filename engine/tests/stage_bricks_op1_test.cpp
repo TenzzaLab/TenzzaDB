@@ -758,6 +758,68 @@ void TestFloatCompGatherProvenNonNullAndSignature() {
         gd_in.in_lists.push_back(std::move(gd_spec));
         gd_in.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, 0u, 0u, 0u});
         assert(ValidateStageIR(gd_in, err));
+
+        // P1-3b review (P1-1, P2-3): CanEmitStageIR parity for POST_AGG_FINALIZE & MULTI_SINK.
+        {
+            StageIR pf{};
+            pf.kind = StageKind::POST_AGG_FINALIZE; pf.sink.kind = StageKind::POST_AGG_FINALIZE;
+            pf.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u});
+            pf.columns.push_back({TENZZA_DTYPE_I128, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u, 0u, 0u});
+            pf.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u));
+            pf.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I128, 0u, 1u));
+            pf.sink.post_agg_topk = 0u; pf.sink.num_project_cols = 2u;
+            pf.sink.project_regs[0] = 0u; pf.sink.project_dtypes[0] = TENZZA_DTYPE_I64;
+            pf.sink.project_regs[1] = 1u; pf.sink.project_dtypes[1] = TENZZA_DTYPE_I128;
+            StageIR pfc; assert(CanonicalizeStageIR(pf, pfc, gb, gs, err));
+            assert(CanEmitStageIR(pfc, err));
+            StageIR pft = pf; pft.sink.post_agg_topk = 1u; pft.sink.num_project_cols = 0u;
+            pft.sink.limit_k = 10u; pft.sink.num_order_keys = 1u;
+            pft.sink.order_keys[0] = {0u, 1u, 0u, 0u, TENZZA_DTYPE_I64};
+            assert(CanonicalizeStageIR(pft, pfc, gb, gs, err)); assert(CanEmitStageIR(pfc, err));
+            pft.sink.order_keys[0] = {1u, 1u, 0u, 0u, TENZZA_DTYPE_I128};
+            assert(CanonicalizeStageIR(pft, pfc, gb, gs, err)); assert(!CanEmitStageIR(pfc, err));
+
+            StageIR ms{};
+            ms.kind = StageKind::MULTI_SINK; ms.sink.kind = StageKind::MULTI_SINK;
+            ms.columns = {
+                {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u, 0u, 0u},
+                {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u, 0u, 0u},
+                {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 2u, 0u, kStageNoReg, 0u, 0u, 0u},
+                {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 1u, 0u, 3u, 0u, kStageNoReg, 0u, 0u, 0u},
+                {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 1u, 0u, 4u, 0u, kStageNoReg, 0u, 0u, 0u},
+            };
+            for (uint8_t i = 0u; i < 4u; ++i) ms.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, i, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, i));
+            ms.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 4u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 4u));
+            ms.sink.num_keys = 5u;
+            for (uint8_t i = 0u; i < 4u; ++i) { ms.sink.key_regs[i] = i; ms.sink.key_dtypes[i] = TENZZA_DTYPE_I64; }
+            ms.sink.key_regs[4] = 4u; ms.sink.key_dtypes[4] = TENZZA_DTYPE_F64;
+            ms.sink.num_aggs = 2u;
+            ms.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+            ms.sink.aggs[1] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 0u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+            ms.sink.num_sub_sinks = 3u;
+            ms.sink.sub_sinks[0] = {StageAggMode::GLOBAL_HASH, 0x7u, {0u, 0u}};   // 3xI64 = 192b OK
+            ms.sink.sub_sinks[1] = {StageAggMode::DIRECT_ARRAY, 0x1u, {0u, 0u}};  // 1xI64 OK
+            ms.sink.sub_sinks[2] = {StageAggMode::UNGROUPED_A0, 0x0u, {0u, 0u}};  // A0 OK
+            StageIR msc; assert(CanonicalizeStageIR(ms, msc, gb, gs, err)); assert(CanEmitStageIR(msc, err));
+
+            // SMEM_HASH fails closed in ValidateStageIR & CanEmitStageIR.
+            StageIR bad = ms; bad.sink.sub_sinks[0].agg_mode = StageAggMode::SMEM_HASH;
+            assert(!CanEmitStageIR(bad, err));
+            // DIRECT_ARRAY 2-key fails closed in CanEmitStageIR.
+            bad = ms; bad.sink.sub_sinks[1] = {StageAggMode::DIRECT_ARRAY, 0x3u, {0u, 0u}};
+            assert(CanonicalizeStageIR(bad, msc, gb, gs, err)); assert(!CanEmitStageIR(msc, err));
+            // DIRECT_ARRAY 1-key float fails closed in CanEmitStageIR.
+            bad = ms; bad.sink.sub_sinks[1] = {StageAggMode::DIRECT_ARRAY, 0x10u, {0u, 0u}};
+            assert(CanonicalizeStageIR(bad, msc, gb, gs, err)); assert(!CanEmitStageIR(msc, err));
+            // GLOBAL_HASH >192b (4xI64 = 256b) fails closed in CanEmitStageIR.
+            bad = ms; bad.sink.sub_sinks[0] = {StageAggMode::GLOBAL_HASH, 0xFu, {0u, 0u}};
+            assert(CanonicalizeStageIR(bad, msc, gb, gs, err)); assert(!CanEmitStageIR(msc, err));
+            // Non-identity val_transform & invalid checked_i128 on I64 fail closed in CanEmitStageIR.
+            bad = ms; bad.sink.aggs[1].val_transform = 1u;
+            assert(CanonicalizeStageIR(bad, msc, gb, gs, err)); assert(!CanEmitStageIR(msc, err));
+            bad = ms; bad.sink.aggs[1].checked_i128 = 1u;
+            assert(CanonicalizeStageIR(bad, msc, gb, gs, err)); assert(!CanEmitStageIR(msc, err));
+        }
     }
 }
 

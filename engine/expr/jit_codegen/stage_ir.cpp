@@ -1111,6 +1111,8 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
         for (uint8_t i = 0u; i < s.num_sub_sinks; ++i) {
             const auto &sub = s.sub_sinks[i];
             if (!IsValidAggMode(sub.agg_mode)) return Fail(error_out, "MULTI_SINK invalid sub_sink agg_mode");
+            if (sub.agg_mode == StageAggMode::SMEM_HASH)
+                return Fail(error_out, "MULTI_SINK SMEM_HASH sub_sink unsupported");
             if (s.num_keys < 8u && (static_cast<unsigned>(sub.key_mask) >> s.num_keys) != 0u)
                 return Fail(error_out, "MULTI_SINK sub_sink key_mask has bits beyond num_keys");
             if (sub.key_mask == 0u && sub.agg_mode != StageAggMode::UNGROUPED_A0)

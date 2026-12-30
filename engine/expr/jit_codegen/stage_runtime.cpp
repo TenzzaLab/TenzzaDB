@@ -955,11 +955,41 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
                 return FailBuild(error_out, "TOPN_BLOCK order key dtype unsupported");
             }
         }
+    } else if (canonical_ir.kind == StageKind::POST_AGG_FINALIZE) {
+        for (uint8_t p = 0u; p < canonical_ir.sink.num_project_cols; ++p)
+            if (!IsScalarDType(canonical_ir.sink.project_dtypes[p])) return FailBuild(error_out, "POST_AGG_FINALIZE project dtype unsupported");
     } else if (canonical_ir.kind == StageKind::MULTI_SINK) {
-        for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a) {
-            if (canonical_ir.sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
-                return FailBuild(error_out, "MULTI_SINK COUNT_DISTINCT unsupported");
+        const auto &s = canonical_ir.sink;
+        for (uint32_t a = 0u; a < s.num_aggs; ++a) {
+            const auto &ag = s.aggs[a]; const int32_t op = ag.agg_op, dt = ag.val_dtype;
+            const bool il = IsSignedInt(dt) || IsUnsignedInt(dt) || dt == TENZZA_DTYPE_BOOL;
+            const bool chk = ag.checked_i128 || op == TENZZA_AGG_OP_SUM_CHECKED_I128 || op == TENZZA_AGG_OP_AVG_CHECKED_I128;
+            if (ag.val_transform != TENZZA_AGG_VAL_IDENTITY) return FailBuild(error_out, "MULTI_SINK unsupported val_transform");
+            if (op == TENZZA_AGG_OP_COUNT_DISTINCT) return FailBuild(error_out, "MULTI_SINK COUNT_DISTINCT unsupported");
+            if (chk && (dt != TENZZA_DTYPE_I128 || (op != TENZZA_AGG_OP_SUM_I128 && op != TENZZA_AGG_OP_SUM_CHECKED_I128 && op != TENZZA_AGG_OP_AVG && op != TENZZA_AGG_OP_AVG_CHECKED_I128)))
+                return FailBuild(error_out, "MULTI_SINK checked I128 requires SUM/AVG on I128");
+            if (op == TENZZA_AGG_OP_COUNT_STAR) continue;
+            if (op == TENZZA_AGG_OP_COUNT) { if (!IsScalarDType(dt) && dt != TENZZA_DTYPE_VARCHAR) return FailBuild(error_out, "MULTI_SINK bad COUNT dtype"); }
+            else if (op == TENZZA_AGG_OP_SUM_I128 || op == TENZZA_AGG_OP_SUM_CHECKED_I128 || op == TENZZA_AGG_OP_AVG_CHECKED_I128) { if (!il && dt != TENZZA_DTYPE_I128) return FailBuild(error_out, "MULTI_SINK int/I128 agg dtype required"); }
+            else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG || op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) { if (!IsScalarDType(dt)) return FailBuild(error_out, "MULTI_SINK bad agg dtype"); }
+            else return FailBuild(error_out, "MULTI_SINK unsupported agg_op");
+        }
+        for (uint8_t si = 0u; si < s.num_sub_sinks; ++si) {
+            const auto &sub = s.sub_sinks[si];
+            if (sub.agg_mode == StageAggMode::SMEM_HASH) return FailBuild(error_out, "MULTI_SINK SMEM_HASH sub-sink unsupported");
+            if (!sub.key_mask) continue;
+            StageSinkSpec ss{}; ss.kind = StageKind::AGG_GROUPED; ss.agg_mode = sub.agg_mode;
+            for (uint8_t k = 0u; k < s.num_keys; ++k) if (sub.key_mask & (1u << k)) {
+                const uint8_t dk = ss.num_keys++; ss.key_regs[dk] = s.key_regs[k]; ss.key_dtypes[dk] = s.key_dtypes[k];
+                ss.key_is_dict_u32[dk] = s.key_is_dict_u32[k]; ss.key_is_short_str128[dk] = s.key_is_short_str128[k];
             }
+            if (sub.agg_mode == StageAggMode::DIRECT_ARRAY) {
+                const int32_t kdt = ss.key_dtypes[0]; const bool il = IsSignedInt(kdt) || IsUnsignedInt(kdt) || kdt == TENZZA_DTYPE_BOOL;
+                if (ss.num_keys != 1u || ss.key_is_short_str128[0] || (ss.key_is_dict_u32[0] ? (kdt != TENZZA_DTYPE_U32 && kdt != TENZZA_DTYPE_VARCHAR) : !il))
+                    return FailBuild(error_out, "MULTI_SINK DIRECT_ARRAY sub-sink requires 1 int/DictCodeU32 key");
+            } else if (sub.agg_mode == StageAggMode::GLOBAL_HASH) {
+                StageKeyPackPlan kp{}; if (!ComputeStageKeyPackPlan(ss, kp, error_out)) return false;
+            } else return FailBuild(error_out, "MULTI_SINK unsupported sub-sink agg_mode");
         }
     }
     return true;

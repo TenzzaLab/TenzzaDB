@@ -1208,7 +1208,7 @@ bool EmitMultiSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::
                 error_out = "MultiSink: DIRECT_ARRAY sub-sink requires 1 int/DictCodeU32 key"; return false;
             }
             any_dir = true;
-        } else {
+        } else if (sub.agg_mode == StageAggMode::GLOBAL_HASH) {
             if (!ComputeStageKeyPackPlan(ss, sub_kps[si], error_out)) return false;
             need_kw[sub_kps[si].key_words] = true; any_hash = true;
             for (uint32_t k = 0u; k < sub_kps[si].num_keys; ++k) {
@@ -1218,6 +1218,9 @@ bool EmitMultiSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::
                 if (f.dtype == TENZZA_DTYPE_F32) ctx.flags.order_key_f32 = ga.need_f32_ord = true;
                 if (f.dtype == TENZZA_DTYPE_F64) ctx.flags.order_key_f64 = ga.need_f64_ord = true;
             }
+        } else {
+            error_out = "MultiSink: sub-sink agg_mode must be UNGROUPED_A0, DIRECT_ARRAY, or GLOBAL_HASH";
+            return false;
         }
     }
 

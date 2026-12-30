@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure host C++20/C++23 BlockTopKSink and RadixScatterSink Bricks for Modular StageIR JIT,
-// plus RegisterAllStageSinkEmitters(). Zero CUDA/HIP/Metal runtime headers.
+// Pure host C++20/C++23 BlockTopKSink, PostAggFinalizeSink, and RadixScatterSink Bricks for
+// Modular StageIR JIT, plus RegisterAllStageSinkEmitters(). Zero CUDA/HIP/Metal runtime headers.
 
 #include "expr/jit_codegen/stage_bricks_topk_scatter_sink.hpp"
 #include "expr/jit_codegen/stage_bricks_agg_sink.hpp"
@@ -422,6 +422,7 @@ bool EmitPostAggFinalizeSink(BrickEmitContext &ctx,
     decls += "    " + ctx.dialect.SharedDecl("uint32_t", "s_stop") + "\n" + in_decls;
 
     block_setup += "    const uint32_t tid = " + ctx.dialect.ThreadIdxX() + ";\n";
+    block_setup += "    if (!d_out_count) { if (tid == 0u && d_flags) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "1u") + "; return; }\n";
     if (ctx.use_comp_cache) block_setup += "    initCompCache(s_comp);\n";
     block_setup += "    if (tid == 0u) { s_stop = 0u; s_base_slot = 0u; }\n" + in_setup + "    " + bar + "\n" + in_reg_loads;
     block_setup += "    bool local_ovf = false, local_fb = false, local_any_null = false, local_aborted = false;\n";
