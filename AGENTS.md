@@ -30,7 +30,7 @@ Every error, fallback, and AQE transition MUST expose its owner tag and decision
 
 1. **Executor Zero-`Try*` & Zero-Static-Estimates (`SC-19a`, `SC-19b`)**:
    - `extension/src/executor/` MUST contain **zero** `Try[A-Z]*` route-probing chains (`if (TryA) else if (TryB)`). Route selection happens once in `optimizer/` + `planner/`. If a stamped plan fails a static precondition at execution time, fail fast with `[OWNER:PLANNER_LOWER]` / `[OWNER:PLAN_ADMIT]` — never slide silently into another branch.
-   - `extension/src/executor/` MUST contain **zero** direct reads of static planner guesses (`estimated_cardinality`, `est_ndv`, `est_max_ndv`, static `selectivity`), except read-only formatting in `explain_analyze.{hpp,cpp}`.
+   - `extension/src/executor/` MUST contain **zero** direct reads of static planner guesses (`estimated_cardinality`, `est_ndv`, `est_max_ndv`, static `selectivity`), except read-only formatting in `extension/src/abi/explain_analyze.{hpp,cpp}`.
 2. **Executor Minimalist Model — Scheduler + AQE + 3-Facet Operators + Table-Driven `ExprOp`**:
    - **Scheduler (`GpuPipelineExecutor`)**: drives `GpuPipelineGraph`, manages `PipelineStreamContext` (stream ring), `PipelineBufferRegistry` (ref-counted VRAM & 0-leak abort drain), cancellation, and breaker hooks.
    - **AQE (`AqeRuntimeDriver`)**: the **only** dynamic decision maker in `executor/`, fed strictly by live measured runtime metrics (`MemoryArbitrator` headroom, measured row/byte counts, measured build cardinality, SMEM/hash overflow).

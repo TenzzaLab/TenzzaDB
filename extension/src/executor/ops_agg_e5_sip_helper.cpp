@@ -9,7 +9,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "executor/chunked_varchar_ops.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/ops_agg_dict_lift.hpp"

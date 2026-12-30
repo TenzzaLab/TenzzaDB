@@ -11,7 +11,7 @@
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/dag_cte_cache.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_e5_sip_helper.hpp"

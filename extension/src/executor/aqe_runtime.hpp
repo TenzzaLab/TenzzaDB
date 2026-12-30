@@ -13,7 +13,7 @@
 #include "abi/gpu_morsel.hpp"
 #include "common/error_and_cancel.hpp"
 #include "common/telemetry_and_profile.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "plan/exec_ir.hpp"
 #include "plan/pipeline_ir.hpp"
 

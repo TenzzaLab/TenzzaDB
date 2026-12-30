@@ -11,7 +11,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "abi/window_mapped_spill.hpp"
 #include "executor/chunked_varchar_ops.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/operators/window_sort_setop_sink.hpp"
 #include "executor/ops_agg_ext.hpp"

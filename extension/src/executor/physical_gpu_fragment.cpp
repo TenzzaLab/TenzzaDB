@@ -12,7 +12,7 @@
 #include "abi/result_emit.hpp"
 #include "common/config_flags.hpp"
 #include "common/error_and_cancel.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/table_cache_invalidation.hpp"

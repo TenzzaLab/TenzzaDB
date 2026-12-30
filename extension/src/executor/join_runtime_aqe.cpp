@@ -4,7 +4,7 @@
 
 #include "executor/join_runtime_aqe.hpp"
 #include "executor/dag_cte_cache.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 
 #include "abi/engine_loader.hpp"
 #include "abi/native_backend.hpp"
