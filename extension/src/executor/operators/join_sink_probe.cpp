@@ -11,7 +11,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/dict_propagation.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_join_residual_rewrite.hpp"

@@ -51,7 +51,7 @@ Inside `extension/src/executor/`, **nothing except clean scheduler dispatch, AQE
    - **0** `Try[A-Z]*` function definitions or declarations and **0** `if (TryA) else if (TryB)` route-probing chains inside `extension/src/executor/`.
    - Operator dispatch is a single exhaustive switch/table lookup over the concrete strategy stamped by `optimizer/` + `planner/`. If a stamped plan violates a static precondition, fail fast with `[OWNER:PLANNER_LOWER]` or `[OWNER:PLAN_ADMIT]`.
 2. **Zero Static Estimates in `extension/src/executor/` (`SC-19b`)**:
-   - **0** references to `estimated_cardinality`, `has_estimated_cardinality`, `est_ndv`, `est_max_ndv`, or static `selectivity` inside `extension/src/executor/` (sole read-only exception: `explain_analyze.{hpp,cpp}`).
+   - **0** references to `estimated_cardinality`, `has_estimated_cardinality`, `est_ndv`, `est_max_ndv`, or static `selectivity` inside `extension/src/executor/` (sole read-only exception: `extension/src/abi/explain_analyze.{hpp,cpp}`).
 3. **Conservative Data-Feature AOT Gate in `optimizer/` (`SC-19c`)**:
    - Every AOT/fast-path MUST declare `AotGateClass::ShapeOrEncodingOnly` or `AotGateClass::DataFeatureDependent`.
    - `DataFeatureDependent` strategies MUST reject `DataFeatureTrust::UnverifiedEstimate` and activate ONLY on `HardDomainBound`, `StorageMetadataExact`, `BuildSideMeasured`, or zero-cliff bounded AQE; default conservatively to general cliff-free paths (`HashGroupedGlobal`/`Partitioned`, `HashJoinMaterialized`, `E3`/`E4`/`E5`).

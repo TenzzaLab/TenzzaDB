@@ -11,7 +11,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
-#include "executor/cancel_bridge.hpp"
+#include "abi/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
 #include "executor/gpu_micro_ops.hpp"

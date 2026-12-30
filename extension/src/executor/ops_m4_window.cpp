@@ -12,7 +12,7 @@
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
-#include "executor/cancel_bridge.hpp"
+#include "abi/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_m4_temporal_helpers.hpp"
 #include "planner/column_type.hpp"

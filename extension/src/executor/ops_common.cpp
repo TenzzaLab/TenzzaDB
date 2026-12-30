@@ -14,7 +14,7 @@
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/composite_keys.hpp"
-#include "executor/explain_analyze.hpp"
+#include "abi/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/fragment_executor.hpp"

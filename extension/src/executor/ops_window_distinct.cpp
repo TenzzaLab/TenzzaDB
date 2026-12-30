@@ -7,7 +7,7 @@
 #include "executor/ops_window_distinct.hpp"
 #include "executor/ops_window_frame_bounds.hpp"
 
-#include "executor/cancel_bridge.hpp"
+#include "abi/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"

@@ -3,5 +3,5 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/executor/cancel_bridge.cpp
-  src/executor/result_emit.cpp)
+  src/abi/cancel_bridge.cpp
+  src/abi/result_emit.cpp)

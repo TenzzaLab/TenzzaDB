@@ -1564,8 +1564,8 @@ _SC19B_BREAKER_ESTIMATE_READ_RE = re.compile(
 )
 _SC19B_EXEMPT_RELPATHS = frozenset(
     {
-        "extension/src/executor/explain_analyze.hpp",
-        "extension/src/executor/explain_analyze.cpp",
+        "extension/src/abi/explain_analyze.hpp",
+        "extension/src/abi/explain_analyze.cpp",
     }
 )
 
@@ -1626,7 +1626,7 @@ def test_zero_static_estimates_in_executor_sc19b() -> None:
 
     assert not violations, (
         "SC-19b violation: static estimate identifiers forbidden in extension/src/executor/** "
-        "(excluding extension/src/executor/explain_analyze.{hpp,cpp}):\n" + "\n".join(violations)
+        "(excluding extension/src/abi/explain_analyze.{hpp,cpp}):\n" + "\n".join(violations)
     )
 
 

@@ -2,13 +2,12 @@
 // Fast Pinned D2H DataChunk result materialization & SC-18c Capped Direct DuckDB
 // `DictionaryVector` emission (`kMaxDictVectorEntries = 65536`, `kMaxDictVectorBytes = 4 MiB`)
 // with over-cap flat pinned double-buffered D2H fallback and telemetry accounting.
-// Strict -std=c++11; ZERO optimizer/ includes.
+// Strict -std=c++11; ZERO executor/ or optimizer/ includes.
 
-#include "executor/result_emit.hpp"
+#include "abi/result_emit.hpp"
 
 #include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
-#include "executor/operators/scan_source.hpp"
 #include "planner/column_type.hpp"
 
 #include "duckdb/common/allocator.hpp"

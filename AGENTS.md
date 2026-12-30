@@ -1,24 +1,26 @@
 # TenzzaDB Engineering & Architectural Constitution
 
 Authoritative repository guidelines for **TenzzaDB** (v2 Clean-Cut Architecture). Read this file first, then read the nearest owner guide before modifying a subsystem:
-- Extension (`plan/`, `optimizer/`, `planner/`, `executor/`, `storage/`, `abi/`): `extension/AGENTS.md`
-- GPU/Metal Compute Engine (`include/`, `common/`, `runtime/`, `storage/`, `expr/`, `string/`, `ops/`, `metal/`, `tilelang/`): `engine/AGENTS.md`
+- Extension (`common/`, `plan/`, `optimizer/`, `planner/`, `executor/`, `storage/`, `abi/`): `extension/AGENTS.md`
+- GPU/Metal Compute Engine (`include/`, `common/`, `runtime/`, `storage/`, `pipeline/`, `expr/`, `string/`, `ops/`, `metal/`, `tilelang/`): `engine/AGENTS.md`
+- Public Architecture Guide (always present in tracked checkouts & CI): `docs/architecture.md`
+- Optional Local Target Blueprint (`Arch.md` at repo root): local-only end-to-end target architecture blueprint excluded from git via `.git/info/exclude` (never commit or track `Arch.md`). Local git worktrees may symlink repo-root `Arch.md` from the primary checkout when present; clean clones and CI checkouts without `Arch.md` gracefully skip it and rely on tracked `docs/architecture.md`.
 
 ---
 
-## 1. Six-Layer Ownership & Fault-Attribution Matrix
+## 1. Six Runtime `OwnerComponent` Layers + Logical Storage/I/O Layer
 
-Every layer owns **exactly one** responsibility. Any correctness diff, routing regression, VRAM eviction, or performance cliff MUST map unambiguously to a single owner. Never use downstream fallback probing to mask upstream bugs.
+Every layer owns **exactly one** responsibility. Any correctness diff, routing regression, VRAM eviction, or performance cliff MUST map unambiguously to a single owner. Never use downstream fallback probing to mask upstream bugs. The **6 runtime `OwnerComponent` tags** (`extension/src/plan/exec_ir.hpp`) are paired with the **logical Storage/I/O & Pure-ABI Bridge layer** (which sits outside the `SC-09` 5-dir LOC cap):
 
 | Layer | Paths | Sole Responsibility | Owner Tag |
 | --- | --- | --- | --- |
 | **1. Capability & IR Contract** | `extension/src/plan/` | GPU/Metal admission (`gpu_capability_contract.hpp`) & immutable physical IR (`exec_ir.hpp`, `expr_exec_plan.hpp`, `pipeline_ir.hpp`). | `[OWNER:PLAN_ADMIT]` |
 | **2. Optimizer & Cost Policy** | `extension/src/optimizer/` | Single static route selection, unified cost model, conservative AOT gating (`ShapeOrEncodingOnly` vs `DataFeatureDependent`), & `AqeFallbackPolicy` bounds. | `[OWNER:OPTIMIZER_ROUTE]` |
 | **3. Planner & Lowering** | `extension/src/planner/` | One-time deterministic lowering into complete `PhysicalExprPlan` & `GpuPipelineGraph` (all AST matching and structural rewrites live here). | `[OWNER:PLANNER_LOWER]` |
-| **4. Runtime AQE** | `extension/src/executor/aqe_runtime.*` | **ONLY** permitted runtime adaptation inside `executor/`: live VRAM headroom sizing/spill & measured cardinality/skew/SMEM-overflow transitions. | `[OWNER:AQE_RUNTIME]` |
+| **4. Runtime AQE** | `extension/src/executor/aqe_runtime.*` *(pinned in `executor/` per `SC-18c`)* | **ONLY** permitted runtime adaptation inside `executor/`: live VRAM headroom sizing/spill, dual-scheduler selection (`SelectActiveScheduler`), & measured cardinality/skew/SMEM-overflow transitions. | `[OWNER:AQE_RUNTIME]` |
 | **5. Deterministic Executor** | `extension/src/executor/` | Scheduler + 3-Facet Operators + table-driven `ExprOp` execution following the stamped plan (NULLs, `filter_bitmask`, `StoreRef` pins, ABI calls). | `[OWNER:EXECUTOR_EXEC]` |
-| **6. Native Compute Engine** | `engine/` | Tri-platform (CUDA / ROCm HIP / Apple Metal) kernel semantics, DuckDB 1.3.0 bit-level parity, `MemoryArbitrator`, and hardware throughput. | `[OWNER:ENGINE_KERNEL]` |
-| **7. Storage & I/O** | `extension/src/storage/`, `engine/storage/` | `.tzdb` (`TZDB0001`), DuckDB/Parquet/Vortex adapters, compressed column store, and exact storage metadata. | `[OWNER:STORAGE_IO]` |
+| **6. Native Compute Engine** | `engine/` | Tri-platform (CUDA / ROCm HIP / Apple Metal) kernel semantics, DuckDB 1.3.0 bit-level parity, `MemoryArbitrator`, `GpuScheduler`, and hardware throughput. | `[OWNER:ENGINE_KERNEL]` |
+| **Logical Layer: Storage/I/O & Pure-ABI Bridge** | `extension/src/storage/`, `engine/storage/`, `extension/src/abi/` | `.tzdb` (`TZDB0001` vNext), DuckDB/Parquet/Vortex adapters, compressed column store, exact storage metadata, & pure-C11 dynamic loader/morsel/emit/upload-download bridges (outside `SC-09` 5-dir LOC cap). | `[OWNER:STORAGE_IO]` |
 
 Every error, fallback, and AQE transition MUST expose its owner tag and decision telemetry (`<op>_dispatch`, `aot_gate_class`, `data_feature_trust`, `AqeTriggerRecord`) in `tenzza.status()` and `EXPLAIN ANALYZE`.
 
@@ -28,7 +30,7 @@ Every error, fallback, and AQE transition MUST expose its owner tag and decision
 
 1. **Executor Zero-`Try*` & Zero-Static-Estimates (`SC-19a`, `SC-19b`)**:
    - `extension/src/executor/` MUST contain **zero** `Try[A-Z]*` route-probing chains (`if (TryA) else if (TryB)`). Route selection happens once in `optimizer/` + `planner/`. If a stamped plan fails a static precondition at execution time, fail fast with `[OWNER:PLANNER_LOWER]` / `[OWNER:PLAN_ADMIT]` — never slide silently into another branch.
-   - `extension/src/executor/` MUST contain **zero** direct reads of static planner guesses (`estimated_cardinality`, `est_ndv`, `est_max_ndv`, static `selectivity`), except read-only formatting in `explain_analyze.{hpp,cpp}`.
+   - `extension/src/executor/` MUST contain **zero** direct reads of static planner guesses (`estimated_cardinality`, `est_ndv`, `est_max_ndv`, static `selectivity`), except read-only formatting in `extension/src/abi/explain_analyze.{hpp,cpp}`.
 2. **Executor Minimalist Model — Scheduler + AQE + 3-Facet Operators + Table-Driven `ExprOp`**:
    - **Scheduler (`GpuPipelineExecutor`)**: drives `GpuPipelineGraph`, manages `PipelineStreamContext` (stream ring), `PipelineBufferRegistry` (ref-counted VRAM & 0-leak abort drain), cancellation, and breaker hooks.
    - **AQE (`AqeRuntimeDriver`)**: the **only** dynamic decision maker in `executor/`, fed strictly by live measured runtime metrics (`MemoryArbitrator` headroom, measured row/byte counts, measured build cardinality, SMEM/hash overflow).
@@ -52,10 +54,10 @@ Every error, fallback, and AQE transition MUST expose its owner tag and decision
 
 - `Makefile`: `setup`, `build`, `build-release-fatbin`, `build-server`, `verify-packaging`, `lint`, 4-tier verification pyramid (`verify-quick`, `verify-full`, `verify-nightly`, `verify-weekly`), `bench-clickbench`, `clean`.
 - `engine/`: native C++20 CUDA / ROCm HIP / Apple Metal compute library (`libtenzza_engine.so` / `.dylib`) + `engine/server/` (`tenzza_server`) + `engine/tests/` (C++23 canary). Details in `engine/AGENTS.md`.
-- `extension/`: DuckDB 1.3.0 extension (`tenzza.duckdb_extension`, strict `-std=c++11`, zero patches to `third_party/duckdb/`), structured as `extension/src/{plan,optimizer,planner,executor,storage,abi}/` + 11 `ctest` targets in `extension/tests/`. Details in `extension/AGENTS.md`.
-- `python/tenzza/`: pure-Python DuckDB-first package (`tenzza.enable`, `load`, `connect`, `status`, `storage_stats`, `pin`, `unpin`, `tenzza sql` CLI; zero external Python tensor runtimes).
+- `extension/`: DuckDB 1.3.0 extension (`tenzza.duckdb_extension`, strict `-std=c++11`, zero patches to `third_party/duckdb/`), structured as `extension/src/{common,plan,optimizer,planner,executor,storage,abi}/` + 12 `ctest` targets in `extension/tests/`. Details in `extension/AGENTS.md`.
+- `python/tenzza/`: pure-Python DuckDB-first package (`tenzza.enable`, `load`, `connect`, `status`, `storage_stats`, `scheduler_stats`, `pin`, `unpin`, `tenzza sql` CLI; zero external Python tensor runtimes).
 - `verification/`: 7-pillar verification suite + `workloads/general_bank/` (Red-Team owned — Blue-Team read-only).
-- `tests/`: core Python contract, CLI, architecture invariants (`tests/test_arch_invariants.py`), runtime invariants, Poison Corpus differential fuzzer, C ABI tests (`tests/c_abi/`), TileLang tests, and doc lockstep (`tests/test_documentation.py`).
+- `tests/`: core Python contract, CLI, permanent static architecture invariants (`tests/test_arch_invariants.py`, enforcing `SC-01..SC-19d`: `SC-01` 12-header / 27-slot / 191-export C ABI freeze, `SC-02` RAII & FSST smem, `SC-04` SSOT semantics & `VarcharNative` allowlist, `SC-07` `disable_specializations` containment, `SC-08` canonical function aliases, `SC-09` `45,000` `executor/**` & `112,000` 5-dir LOC caps, `SC-12` acyclic include DAG & pure-host `engine/common/` C++20 `-Werror`, `SC-18c` stream-0/TLS hygiene & pinned `aqe_runtime.*`, `SC-19a/b/c/d` zero `Try*` / zero static estimates / conservative AOT / engine SSOT & `MemoryArbitrator` VRAM truth), runtime invariants (`tests/test_arch_runtime_invariants.py`), Poison Corpus differential fuzzer, C ABI tests (`tests/c_abi/`), TileLang tests, and doc lockstep (`tests/test_documentation.py`).
 - `scripts/`: CI guards (`scripts/ci/{check_anti_hack,check_rocm_portability,check_code_hygiene,check_tilelang_codegen}.py`), packaging verifier (`scripts/build/verify_packaging.py`), and evolution/chart scripts.
 - `benchmarks/clickbench/` & `docs/`: drop-in benchmark harness, oracle verifier, and project documentation.
 
@@ -68,8 +70,8 @@ Use Linux `x86_64` (or macOS ARM64 for Metal), Python 3.11+, and minimal `requir
 ```bash
 make setup              # minimal .venv + editable tenzza + pinned DuckDB v1.3.0
 make build              # builds engine/ (C++20, 0-warn), extension/ (C++11, ninja), tenzza_server
-make verify-packaging   # verifies $ORIGIN RPATH, 0 heavy DT_NEEDED, exact 184 tenzza_* exports
-make lint REQUIRE_CODEGEN=0  # anti-hack, ROCm portability, code hygiene, TileLang AST sync, arch invariants
+make verify-packaging   # verifies $ORIGIN RPATH, 0 heavy DT_NEEDED, exact 191 tenzza_* exports (12 headers, 27 ColumnStore slots)
+make lint REQUIRE_CODEGEN=0  # anti-hack, ROCm portability, code hygiene, TileLang AST sync, SC-01..SC-19d arch invariants
 make lint REQUIRE_CODEGEN=1 CODEGEN_PYTHON=.venv-codegen/bin/python  # byte-exact 8/8 TileLang verify
 make -C engine canary-cxx23  # 0-warning C++23 check over all 12 headers + tenzza_server + canary
 ```
@@ -78,7 +80,7 @@ Climb the 4-tier verification pyramid serially (wrapping GPU tests with `flock /
 
 ```bash
 make verify-quick    # Tier 1 (~1-2m): tests/, smoke differential, plan_fuzz, variants
-make verify-full     # Tier 2 (~10m): 11 ctests, tests/, 6-profile differential, chaos, generalization, TPC-H
+make verify-full     # Tier 2 (~10m): 12 ctests, tests/, 6-profile differential, chaos, generalization, TPC-H
 make verify-nightly  # Tier 3 (~30-45m): verify-full + SQLGlot mutations, guided fuzz, 3-way cover, ddmin
 make verify-weekly   # Tier 4 (~60m): 1M-row multi-thread scaling + 100M perf_gate
 ```
@@ -89,9 +91,9 @@ Exercise the public API (`import tenzza; tenzza.enable()` or `.venv/bin/tenzza s
 
 ## 5. Hard Hygiene, Red/Blue Trust Boundaries, & `dev-team` Discipline
 
-1. **Zero-Allowlist Hygiene (`scripts/ci/check_code_hygiene.py`)**: Hard `<= 2,500` LOC cap (soft `<= 1,500`) on every `.h/.hpp/.cpp/.hip/.cu/.py` file; `extension/src/executor/` recursive total `<= 55,000` LOC (target `<= 52,000`); `printf_and_cast_rules.hpp <= 1,500`; `0` `.inc`, `0` CR (`\r`), `0` opaque `_a/_b/_c` suffixes, `0` legacy prefixes, `0` external Python tensor imports, `0` hardcoded 8-core caps.
-2. **Anti-Hack Purity (`scripts/ci/check_anti_hack.py`)**: Zero benchmark names, wave labels, query IDs, or table/column/literal hardcodes in production code (`engine/`, `extension/src/`, `python/tenzza/`).
-3. **Strict Blind-SQL Zero-Leakage & Protected Paths**: Never list, read, stat, grep, or touch any `*_sealed/` directory. Blue-Team never edits `verification/**`, `scripts/ci/**`, `third_party/duckdb/**`, or `engine/include/tenzza_*.h`.
+1. **Zero-Allowlist Hygiene (`scripts/ci/check_code_hygiene.py` & `SC-09` in `tests/test_arch_invariants.py`)**: Hard `<= 2,500` LOC cap (soft `<= 1,500`) on every `.h/.hpp/.cpp/.hip/.cu/.py` file; `extension/src/executor/**` recursive total **`<= 45,000` LOC** and combined 5-dir (`common+plan+optimizer+planner+executor`) **`<= 112,000` LOC**; `engine/common/**` files `<= 1,500` LOC (`printf_and_cast_rules.hpp <= 1,500`); `0` `.inc`, `0` CR (`\r`), `0` opaque `_a/_b/_c` suffixes, `0` legacy prefixes, `0` external Python tensor imports, `0` hardcoded 8-core caps.
+2. **Anti-Hack Purity (`scripts/ci/check_anti_hack.py`)**: Zero benchmark names, sprint-numbered wave labels, query IDs, or table/column/literal hardcodes in production code (`engine/`, `extension/src/`, `python/tenzza/`).
+3. **Strict Blind-SQL Zero-Leakage, Protected Paths, & Two-Phase C ABI Policy (`SC-01`)**: Never list, read, stat, grep, or touch any `*_sealed/` directory. Blue-Team never edits `verification/**`, `scripts/ci/**`, or `third_party/duckdb/**`. For `engine/include/tenzza_*.h`: **Phases 0–3** remain strictly frozen at **`191`** `tenzza_*` exports (`12` headers, `27` `TenzzaColumnStoreAPI` slots, zero header edits); **Phase 4** permits strictly additive standalone `extern "C"` functions and enum/flag constants inside the existing `12` headers and `27` `TenzzaColumnStoreAPI` slots with **0** existing struct `sizeof`/layout edits, `*_abi_version() == 1`, and 100% `TZDB0001` backward compatibility (updated in lockstep across all 12 headers, CUDA/HIP, Metal, `engine/tests/canary_cxx23.cpp`, `scripts/build/verify_packaging.py`, `tests/test_arch_invariants.py`, `tests/test_documentation.py`, `AGENTS.md`, `engine/AGENTS.md`, `extension/AGENTS.md`, and `docs/*`).
 4. **Single-GPU & Build Serialization**: Never run concurrent builds or concurrent GPU jobs on the local GPU; parallel workers edit strictly disjoint write sets in isolated worktrees.
 5. **`dev-team` Delivery Protocol**: Slice size `<= 15` files, isolated git worktree/branch, mandatory fresh Independent Code Review `PASS (0 P0, 0 P1)` before merging each slice, Whole-Result Independent Delivery Review before milestone promotion. Keep `TZDB0001` binary compatibility and `tests/test_documentation.py` passing.
-6. **Git Hygiene**: Never commit `.venv*`, `build*`, `website/`, datasets (`*.duckdb`, `*.tzdb`, `*.parquet`, `*.csv.gz`), or `.pyc`. Never run `git push` or force-push without explicit user approval.
+6. **Git Hygiene**: Never commit local-only `Arch.md` (excluded via `.git/info/exclude`), `.venv*`, `build*`, `website/`, datasets (`*.duckdb`, `*.tzdb`, `*.parquet`, `*.csv.gz`), or `.pyc`. Never run `git push` or force-push without explicit user approval.
