@@ -523,49 +523,150 @@ void InitSupersetAggSkeleton(const ExecNode &tpl, uint64_t max_c, bool has_c, si
 } // namespace
 
 // --- 1. Core Pure-AST Primitives, Non-Throwing Proof & Projection Inlining ---
-bool ExprMayThrowAtRuntimeAst(const Expression &expr) {
-    if (condition_policy::NeedsActiveRows(expr)) return true;
+namespace {
+bool SignedIntTypeRange(LogicalTypeId id, __int128 &lo, __int128 &hi) {
+    if (id == LogicalTypeId::TINYINT) { lo = -128; hi = 127; return true; }
+    if (id == LogicalTypeId::SMALLINT) { lo = -32768; hi = 32767; return true; }
+    if (id == LogicalTypeId::INTEGER) { lo = std::numeric_limits<int32_t>::min(); hi = std::numeric_limits<int32_t>::max(); return true; }
+    if (id == LogicalTypeId::BIGINT || id == LogicalTypeId::HUGEINT) { lo = std::numeric_limits<int64_t>::min(); hi = std::numeric_limits<int64_t>::max(); return true; }
+    return false;
+}
+bool TryEvalSafeSignedIntInterval(const Expression &expr, const std::unordered_map<size_t, ExactSignedIntBounds> &sb,
+                                  const vector<ColumnBinding> *binds, __int128 &lo, __int128 &hi, int d) {
+    __int128 tlo = 0, thi = 0; if (d > 32 || expr.IsVolatile() || expr.HasSubquery() || !SignedIntTypeRange(expr.return_type.id(), tlo, thi)) return false;
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONSTANT) {
+        const Value &v = expr.Cast<BoundConstantExpression>().value; if (v.IsNull() || v.type().id() != expr.return_type.id()) return false;
+        __int128 cv = 0;
+        if (v.type().id() == LogicalTypeId::HUGEINT) { const hugeint_t h = v.GetValue<hugeint_t>(); cv = static_cast<__int128>((static_cast<unsigned __int128>(static_cast<uint64_t>(h.upper)) << 64u) | static_cast<unsigned __int128>(h.lower)); }
+        else cv = (v.type().id() == LogicalTypeId::TINYINT) ? TinyIntValue::Get(v) : ((v.type().id() == LogicalTypeId::SMALLINT) ? SmallIntValue::Get(v) : ((v.type().id() == LogicalTypeId::INTEGER) ? IntegerValue::Get(v) : BigIntValue::Get(v)));
+        if (cv < tlo || cv > thi) return false;
+        lo = hi = cv; return true;
+    }
+    if (cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_COLUMN_REF) {
+        size_t sl = 0u; if (cls == ExpressionClass::BOUND_REF) sl = static_cast<size_t>(expr.Cast<BoundReferenceExpression>().index); else if (!binds || !ResolveExprColSlotAst(expr, *binds, binds->size(), sl)) return false;
+        const auto it = sb.find(sl); if (it == sb.end() || it->second.min_val > it->second.max_val || static_cast<__int128>(it->second.min_val) < tlo || static_cast<__int128>(it->second.max_val) > thi) return false;
+        lo = it->second.min_val; hi = it->second.max_val; return true;
+    }
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const auto &bc = expr.Cast<BoundCastExpression>(); __int128 clo = 0, chi = 0;
+        if (!bc.child || TryCastMayThrow(bc.child->return_type, bc.return_type) || !IsLosslessIntWidening(bc.child->return_type, bc.return_type, true) || !TryEvalSafeSignedIntInterval(*bc.child, sb, binds, clo, chi, d + 1) || clo < tlo || chi > thi) return false;
+        lo = clo; hi = chi; return true;
+    }
+    if (cls != ExpressionClass::BOUND_FUNCTION) return false;
+    const auto &fn = expr.Cast<BoundFunctionExpression>(); const std::string n = CanonicalFuncName(fn);
+    if (fn.children.size() == 1u && fn.children[0]) {
+        __int128 alo = 0, ahi = 0; if (!TryEvalSafeSignedIntInterval(*fn.children[0], sb, binds, alo, ahi, d + 1)) return false;
+        if (n == "+") { lo = alo; hi = ahi; } else if (n == "-" || n == "negate") { lo = -ahi; hi = -alo; }
+        else if (n == "abs") { const __int128 aa = (alo < 0) ? -alo : alo, ab = (ahi < 0) ? -ahi : ahi; lo = (alo <= 0 && ahi >= 0) ? 0 : (aa < ab ? aa : ab); hi = (aa > ab) ? aa : ab; }
+        else return false;
+        return lo >= tlo && hi <= thi;
+    }
+    if (fn.children.size() == 2u && fn.children[0] && fn.children[1]) {
+        __int128 alo = 0, ahi = 0, blo = 0, bhi = 0;
+        if (!TryEvalSafeSignedIntInterval(*fn.children[0], sb, binds, alo, ahi, d + 1) || !TryEvalSafeSignedIntInterval(*fn.children[1], sb, binds, blo, bhi, d + 1)) return false;
+        if (n == "+") { lo = alo + blo; hi = ahi + bhi; } else if (n == "-") { lo = alo - bhi; hi = ahi - blo; }
+        else if (n == "*") { const __int128 p0 = alo * blo, p1 = alo * bhi, p2 = ahi * blo, p3 = ahi * bhi; lo = std::min(std::min(p0, p1), std::min(p2, p3)); hi = std::max(std::max(p0, p1), std::max(p2, p3)); }
+        else return false;
+        return lo >= tlo && hi <= thi;
+    }
+    return false;
+}
+bool ExprMayThrowAtRuntimeRec(const Expression &expr, const std::unordered_map<size_t, ExactSignedIntBounds> *sb, const vector<ColumnBinding> *binds) {
+    const bool has_b = (sb != nullptr && !sb->empty());
+    if (has_b) { __int128 lo = 0, hi = 0; if (TryEvalSafeSignedIntInterval(expr, *sb, binds, lo, hi, 0)) return false; } else if (condition_policy::NeedsActiveRows(expr)) return true;
+    if (expr.IsVolatile() || expr.HasSubquery()) return true;
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_CAST) {
-        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
-        if (!bc.child) return true;
+        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>(); if (!bc.child) return true;
         const LogicalType &src = bc.child->return_type, &dst = bc.return_type;
-        return TryCastMayThrow(src, dst) ||
-               (!bc.try_cast && src != dst && !IsLosslessIntWidening(src, dst, true) &&
-                !(dst.id() == LogicalTypeId::DOUBLE &&
-                  (src.id() == LogicalTypeId::FLOAT || IsIntegralTypeId(src.id())))) ||
-               ExprMayThrowAtRuntimeAst(*bc.child);
+        return TryCastMayThrow(src, dst) || (!bc.try_cast && src != dst && !IsLosslessIntWidening(src, dst, true) && !(dst.id() == LogicalTypeId::DOUBLE && (src.id() == LogicalTypeId::FLOAT || IsIntegralTypeId(src.id())))) || ExprMayThrowAtRuntimeRec(*bc.child, sb, binds);
+    }
+    const bool cont = (cls == ExpressionClass::BOUND_CONSTANT || cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_OPERATOR || cls == ExpressionClass::BOUND_CASE || cls == ExpressionClass::BOUND_COMPARISON || cls == ExpressionClass::BOUND_BETWEEN || cls == ExpressionClass::BOUND_CONJUNCTION);
+    if (has_b && !cont && condition_policy::NeedsActiveRows(expr)) return true;
+    if (cls == ExpressionClass::BOUND_AGGREGATE) {
+        const auto &ba = expr.Cast<BoundAggregateExpression>(); const std::string cn = CanonicalFuncName(ba);
+        if (ba.function.errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR) return true;
+        bool agg_ok = (cn == "count_star" || cn == "count" || cn == "bit_and" || cn == "bit_or" || cn == "bit_xor" || cn == "bool_and" || cn == "bool_or" || cn == "approx_count_distinct" || cn == "mode" || cn == "median" || cn == "quantile_disc" || cn == "quantile_cont" ||
+                       ((cn == "min" || cn == "max" || cn == "any_value" || cn == "arbitrary" || cn == "first" || cn == "last") && ba.children.size() == 1u) || ((cn == "arg_min" || cn == "arg_max") && ba.children.size() == 2u));
+        if (!agg_ok && (cn == "sum" || cn == "sum_no_overflow" || cn == "avg") && ba.children.size() == 1u && ba.children[0]) {
+            const LogicalType &it = ba.children[0]->return_type; const LogicalTypeId iid = it.id();
+            const bool narrow = (iid == LogicalTypeId::TINYINT || iid == LogicalTypeId::SMALLINT || iid == LogicalTypeId::UTINYINT || iid == LogicalTypeId::USMALLINT);
+            agg_ok = (iid != LogicalTypeId::HUGEINT && iid != LogicalTypeId::UHUGEINT && iid != LogicalTypeId::INTERVAL && !(iid == LogicalTypeId::DECIMAL && DecimalType::GetWidth(it) > 28u) && !(cn == "sum_no_overflow" && ba.return_type.id() != LogicalTypeId::HUGEINT && !narrow));
+        }
+        if (!agg_ok) return true;
     }
     if (cls == ExpressionClass::BOUND_FUNCTION) {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string n = CanonicalFuncName(fn);
-        static const char *const kR[] = {
-            "/", "//", "%", "div", "mod", "fdiv", "fmod", "pow", "power", "sqrt", "ln", "log",
-            "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "acosh", "atanh",
-            "degrees", "radians", "factorial", "strptime", "epoch_ms", "date_diff", "datediff",
-            "date_sub", "datesub", "list_extract", "array_extract", "element_at", "json_extract",
-            "chr", "lpad", "rpad", "like_escape", "not_like_escape", "ilike_escape",
-            "not_ilike_escape", "error", "assert_true"};
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>(); const std::string n = CanonicalFuncName(fn);
+        static const char *const kR[] = {"/","//","%","div","mod","fdiv","fmod","pow","power","sqrt","ln","log","log2","log10","sin","cos","tan","asin","acos","atan","atan2","acosh","atanh","degrees","radians","factorial","strptime","epoch_ms","date_diff","datediff","date_sub","datesub","list_extract","array_extract","element_at","json_extract","chr","lpad","rpad","like_escape","not_like_escape","ilike_escape","not_ilike_escape","error","assert_true"};
         for (size_t i = 0u; i < sizeof(kR) / sizeof(kR[0]); ++i) if (n == kR[i]) return true;
-        if ((n == "date_part" || n == "datepart" || n == "extract" || n == "date_trunc" ||
-             n == "datetrunc") &&
-            (fn.children.empty() || !fn.children[0] ||
-             fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) return true;
+        if ((n == "date_part" || n == "datepart" || n == "extract" || n == "date_trunc" || n == "datetrunc") && (fn.children.empty() || !fn.children[0] || fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) return true;
         const LogicalTypeId rt = fn.return_type.id();
-        if (n == "-" && (rt == LogicalTypeId::INTERVAL || rt == LogicalTypeId::TIMESTAMP ||
-                         rt == LogicalTypeId::TIMESTAMP_TZ)) return true;
-        if ((n == "+" || n == "-" || n == "*" || n == "abs") &&
-            (fn.return_type.IsIntegral() || rt == LogicalTypeId::DECIMAL)) return true;
-        if ((n == "regexp_matches" || n == "regexp_full_match" || n == "regexp_extract" ||
-             n == "regexp_replace") &&
-            fn.children.size() >= 2u && fn.children[1] &&
-            fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return true;
+        if (n == "-" && (rt == LogicalTypeId::INTERVAL || rt == LogicalTypeId::TIMESTAMP || rt == LogicalTypeId::TIMESTAMP_TZ)) return true;
+        if ((n == "+" || n == "-" || n == "*" || n == "abs" || n == "negate") && (fn.return_type.IsIntegral() || rt == LogicalTypeId::DECIMAL)) return true;
+        if ((n == "regexp_matches" || n == "regexp_full_match" || n == "regexp_extract" || n == "regexp_replace") && fn.children.size() >= 2u && fn.children[1] && fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return true;
     }
-    bool risky = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) {
-        if (!risky && ExprMayThrowAtRuntimeAst(c)) risky = true;
-    });
-    return risky;
+    bool risky = false; ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) { if (!risky && ExprMayThrowAtRuntimeRec(c, sb, binds)) risky = true; }); return risky;
+}
+} // namespace
+bool ExprMayThrowAtRuntimeAst(const Expression &expr) { return ExprMayThrowAtRuntimeRec(expr, nullptr, nullptr); }
+bool ExprMayThrowAtRuntimeWithBoundsAst(const Expression &expr, const std::unordered_map<size_t, ExactSignedIntBounds> &sb, const vector<ColumnBinding> *binds) { return ExprMayThrowAtRuntimeRec(expr, &sb, binds); }
+void CollectTzdbAggGroupBoundsAst(ClientContext *client_opt, const ExecNode &agg_node, std::unordered_map<size_t, ExactSignedIntBounds> &out) {
+    out.clear(); if ((agg_node.groups.empty() && agg_node.expressions.empty()) || agg_node.children.size() != 1u || !agg_node.children[0]) return;
+    std::vector<const ExecNode *> chain; const ExecNode *cur = agg_node.children[0].get();
+    while (cur && chain.size() < 8u && (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER)) { if (cur->children.size() != 1u || !cur->children[0]) return; chain.push_back(cur); cur = cur->children[0].get(); }
+    if (!cur || (cur->kind != ExecNodeKind::SEQ_SCAN && cur->kind != ExecNodeKind::DIRECT_STORAGE_SCAN)) return;
+    std::shared_ptr<TzdbTableHandle> tz = (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN && cur->direct_storage.bind_data) ? GetTzdbHandleFromBindData(cur->direct_storage.bind_data.get()) : (cur->bind_data ? GetTzdbHandleFromBindData(cur->bind_data.get()) : std::shared_ptr<TzdbTableHandle>());
+    if (!tz && cur->kind == ExecNodeKind::SEQ_SCAN && client_opt && client_opt->transaction.HasActiveTransaction()) tz = ResolveTzdbHandleForScan(*client_opt, *cur);
+    if (!tz || tz->rg_count() == 0u) return;
+    const auto &cids = (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN && !cur->direct_storage.column_ids.empty()) ? cur->direct_storage.column_ids : cur->column_ids;
+    const auto &pids = (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN && !cur->direct_storage.projection_ids.empty()) ? cur->direct_storage.projection_ids : cur->projection_ids;
+    const bool use_p = (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN || cur->table_function.projection_pushdown) && !pids.empty();
+    auto resolve_col = [&](const Expression *ke, int64_t &gmin, int64_t &gmax) -> bool {
+        __int128 tlo = 0, thi = 0; if (!ke || ke->return_type.id() == LogicalTypeId::HUGEINT || !SignedIntTypeRange(ke->return_type.id(), tlo, thi)) return false;
+        for (size_t i = 0u; i < chain.size() && ke; ++i) {
+            if (chain[i]->kind == ExecNodeKind::PROJECTION) { size_t sl = 0u; if (!ResolveExprColSlotAst(*ke, chain[i]->output_bindings, chain[i]->expressions.size(), sl) || !chain[i]->expressions[sl] || chain[i]->expressions[sl]->return_type != ke->return_type) return false; ke = chain[i]->expressions[sl].get(); }
+            else if (ke->GetExpressionClass() == ExpressionClass::BOUND_REF && !chain[i]->projection_map.empty()) return false;
+        }
+        size_t sslot = 0u; if (!ke || !IsBareColOrBoundRef(*ke) || !ResolveExprColSlotAst(*ke, cur->output_bindings, use_p ? pids.size() : cids.size(), sslot) || sslot >= cur->output_types.size() || cur->output_types[sslot] != ke->return_type) return false;
+        const idx_t rel = use_p ? pids[sslot] : static_cast<idx_t>(sslot); if (rel >= cids.size() || cids[rel].IsVirtualColumn() || cids[rel].IsRowIdColumn() || cids[rel].IsEmptyColumn() || !cids[rel].GetChildIndexes().empty()) return false;
+        const uint32_t cidx = static_cast<uint32_t>(cids[rel].GetPrimaryIndex()); const LogicalTypeId kid = ke->return_type.id(); const uint8_t zt = (cidx < tz->num_cols()) ? tz->col_schema(cidx).logical_type : 255u;
+        if (!((kid == LogicalTypeId::TINYINT && zt == TZDB_TYPE_INT8) || (kid == LogicalTypeId::SMALLINT && zt == TZDB_TYPE_INT16) || (kid == LogicalTypeId::INTEGER && zt == TZDB_TYPE_INT32) || (kid == LogicalTypeId::BIGINT && zt == TZDB_TYPE_INT64))) return false;
+        bool any_rg = false; gmin = std::numeric_limits<int64_t>::max(); gmax = std::numeric_limits<int64_t>::min();
+        for (uint32_t rg = 0u; rg < tz->rg_count(); ++rg) { const TzdbChunkDesc &cd = tz->chunk(cidx, rg); if (cd.row_count == 0u) continue; const TzdbRgZoneMap &zm = cd.zone_map; if (cd.validity_mode == TZDB_VAL_ALL_NULL || zm.has_min_max == 0u || zm.is_floating != 0u || zm.is_unsigned != 0u || zm.min_i64 > zm.max_i64) return false; any_rg = true; gmin = std::min(gmin, zm.min_i64); gmax = std::max(gmax, zm.max_i64); }
+        return any_rg && static_cast<__int128>(gmin) >= tlo && static_cast<__int128>(gmax) <= thi;
+    };
+    int64_t gmin = 0LL, gmax = 0LL; const bool rows_i64 = (tz->total_rows() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+    for (size_t g = 0u; g < agg_node.groups.size(); ++g) if (agg_node.groups[g] && (g >= agg_node.output_types.size() || agg_node.output_types[g] == agg_node.groups[g]->return_type) && resolve_col(agg_node.groups[g].get(), gmin, gmax)) out[g] = ExactSignedIntBounds(gmin, gmax);
+    for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
+        if (!agg_node.expressions[a] || agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
+        const auto &ba = agg_node.expressions[a]->Cast<BoundAggregateExpression>(); const std::string cn = CanonicalFuncName(ba); const size_t slot = agg_node.groups.size() + a;
+        if ((cn == "count_star" || cn == "count") && rows_i64) out[slot] = ExactSignedIntBounds(0LL, static_cast<int64_t>(tz->total_rows()));
+        else if (ba.children.size() == 1u && resolve_col(ba.children[0].get(), gmin, gmax)) {
+            if (cn == "min" || cn == "max") out[slot] = ExactSignedIntBounds(gmin, gmax);
+            else if ((cn == "sum" || cn == "sum_no_overflow") && rows_i64) { const __int128 nr = static_cast<__int128>(tz->total_rows()), slo = std::min<__int128>(0, static_cast<__int128>(gmin) * nr), shi = std::max<__int128>(0, static_cast<__int128>(gmax) * nr); if (slo >= std::numeric_limits<int64_t>::min() && shi <= std::numeric_limits<int64_t>::max()) out[slot] = ExactSignedIntBounds(static_cast<int64_t>(slo), static_cast<int64_t>(shi)); }
+        }
+    }
+}
+bool ProjChainMayThrowWithBoundsAst(const std::vector<const ExecNode *> &projs, std::unordered_map<size_t, ExactSignedIntBounds> &bounds, vector<ColumnBinding> &binds) {
+    for (size_t p = projs.size(); p > 0u; --p) {
+        const ExecNode *pn = projs[p - 1u]; if (!pn) continue;
+        std::unordered_map<size_t, ExactSignedIntBounds> nb;
+        for (size_t i = 0u; i < pn->expressions.size(); ++i) {
+            if (!pn->expressions[i]) continue;
+            const Expression &e = *pn->expressions[i]; if (ExprMayThrowAtRuntimeWithBoundsAst(e, bounds, &binds)) return true;
+            __int128 lo = 0, hi = 0; if (i < pn->output_types.size() && pn->output_types[i] == e.return_type && TryEvalSafeSignedIntInterval(e, bounds, &binds, lo, hi, 0)) nb[i] = ExactSignedIntBounds(static_cast<int64_t>(lo), static_cast<int64_t>(hi));
+        }
+        bounds.swap(nb); binds = pn->output_bindings;
+    }
+    return false;
+}
+void RemapBoundsThroughFilterAst(const ExecNode &flt, std::unordered_map<size_t, ExactSignedIntBounds> &bounds, vector<ColumnBinding> &binds) {
+    if (!flt.projection_map.empty()) {
+        if (flt.output_bindings.empty()) { bounds.clear(); return; }
+        std::unordered_map<size_t, ExactSignedIntBounds> nb; for (size_t i = 0u; i < flt.projection_map.size(); ++i) { const auto it = bounds.find(static_cast<size_t>(flt.projection_map[i])); if (it != bounds.end()) nb[i] = it->second; } bounds.swap(nb);
+    }
+    if (!flt.output_bindings.empty()) binds = flt.output_bindings;
 }
 
 ExpressionType FlipComparisonType(ExpressionType et) {

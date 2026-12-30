@@ -8,6 +8,7 @@
 
 #include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 
@@ -1508,6 +1509,14 @@ GpuSchedulerRouteKind ClassifyGpuSchedulerEligibility(ClientContext *client_opt,
         // are reported accurately even when wrapped by an outer PROJECTION.
         if (!ValidateAggregateNode(agg, reason)) return FailRootCpuOnly(root, reason);
         if (!validate_outer_projections()) return FailRootCpuOnly(root, reason);
+        if (has_limit_k && !mid_projs.empty()) {
+            std::unordered_map<size_t, ast_analysis::ExactSignedIntBounds> bounds;
+            ast_analysis::CollectTzdbAggGroupBoundsAst(client_opt, agg, bounds);
+            vector<ColumnBinding> cur_binds = agg.output_bindings;
+            if (ast_analysis::ProjChainMayThrowWithBoundsAst(mid_projs, bounds, cur_binds)) {
+                return FailRootCpuOnly(root, MakeRouteReason("mid_projection_may_throw_under_limit"));
+            }
+        }
         if (topn_order_node != nullptr) {
             size_t agg_idx = 0u;
             if (!TopNOrderResolvesToAggregateCol(*topn_order_node, mid_projs, agg, agg_idx)) {

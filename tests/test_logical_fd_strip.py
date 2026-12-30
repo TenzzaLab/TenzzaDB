@@ -386,3 +386,267 @@ def test_logical_fd_strip_short_circuit_limit_throw_safety(
         mstats = _read_memory_stats(gpu)
         assert int(mstats["query_live_bytes"]) == 0, mstats
 
+
+def _create_tzdb_fd_dbs(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Creates multi-RG safe and overflowing .tzdb companion DBs + DuckDB reference DBs."""
+    safe_ref = tmp_path / "fd_tzdb_safe_ref.duckdb"
+    safe_shell = tmp_path / "fd_tzdb_safe.duckdb"
+    safe_tzdb = tmp_path / "fd_tzdb_safe.tzdb"
+    throw_ref = tmp_path / "fd_tzdb_throw_ref.duckdb"
+    throw_shell = tmp_path / "fd_tzdb_throw.duckdb"
+    throw_tzdb = tmp_path / "fd_tzdb_throw.tzdb"
+
+    # Safe multi-RG table (>2 RGs = 260,000 rows) with k in [-1000, 1000] and
+    # strictly distinct top-10 frequencies so ORDER BY c DESC LIMIT 5 is deterministic.
+    with duckdb.connect(str(safe_ref), config={"threads": 2}) as con:
+        con.execute(
+            """
+            CREATE TABLE tzdb_tbl AS
+            SELECT
+                CASE
+                    WHEN i < 12000 THEN 100::INTEGER
+                    WHEN i < 23000 THEN 200::INTEGER
+                    WHEN i < 33000 THEN 300::INTEGER
+                    WHEN i < 42000 THEN 400::INTEGER
+                    WHEN i < 50000 THEN 500::INTEGER
+                    WHEN i < 57000 THEN 600::INTEGER
+                    WHEN i % 41 = 0 THEN NULL
+                    ELSE (((i % 1999) - 999))::INTEGER
+                END AS k,
+                (i % 17)::BIGINT AS v
+            FROM range(260000) t(i);
+            CHECKPOINT;
+            """
+        )
+    with duckdb.connect(str(safe_shell), config={"threads": 2}) as con:
+        con.execute("CREATE TABLE tzdb_tbl (k INTEGER, v BIGINT); CHECKPOINT;")
+    with tenzza.connect(safe_ref, mode="auto", device="cpu", cpu_threads=2) as w:
+        row = w.execute(
+            "SELECT * FROM tenzza_write_tzdb(?, 'tzdb_tbl', 'SELECT * FROM tzdb_tbl', 'zstd')",
+            [str(safe_tzdb)],
+        ).fetchone()
+        assert row is not None and row[0] == 260000
+
+    # Overflowing multi-RG table: INT32_MIN appears once in the tail RG (outside Top-1).
+    with duckdb.connect(str(throw_ref), config={"threads": 2}) as con:
+        con.execute(
+            """
+            CREATE TABLE tzdb_throw AS
+            SELECT CASE WHEN i % 3 = 0 THEN 7::INTEGER ELSE 42::INTEGER END AS k
+            FROM range(259999) t(i)
+            UNION ALL
+            SELECT (-2147483648)::INTEGER AS k;
+            CHECKPOINT;
+            """
+        )
+    with duckdb.connect(str(throw_shell), config={"threads": 2}) as con:
+        con.execute("CREATE TABLE tzdb_throw (k INTEGER); CHECKPOINT;")
+    with tenzza.connect(throw_ref, mode="auto", device="cpu", cpu_threads=2) as w:
+        row = w.execute(
+            "SELECT * FROM tenzza_write_tzdb(?, 'tzdb_throw', 'SELECT * FROM tzdb_throw', 'zstd')",
+            [str(throw_tzdb)],
+        ).fetchone()
+        assert row is not None and row[0] == 260000
+
+    return safe_ref, safe_shell, throw_ref, throw_shell
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_logical_fd_strip_tzdb_zonemap_overflow_proof_and_gpu_scheduler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """Verifies exact .tzdb ZoneMap interval-arithmetic overflow-freedom proof:
+    - Safe .tzdb table unlocks agg.a7_bloom_topk (DS=0) with exact parity & 0 fallbacks.
+    - Unsafe .tzdb table (INT32_MIN outside Top-1) fails closed and throws OutOfRangeException
+      on BOTH CpuScheduler (DS=0/DS=1) and GpuScheduler.
+    - Cold .tzdb GpuScheduler inherits FD-stripped grouped + Top-N queries cleanly.
+    """
+    device = _gpu_device()
+    safe_ref, safe_shell, throw_ref, throw_shell = _create_tzdb_fd_dbs(tmp_path)
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.setenv("TENZZA_VERIFY_PLAN_INVARIANTS", "1")
+
+    safe_topn_sql = (
+        "SELECT k, k - 1, k - 2, COUNT(*) AS c "
+        "FROM tzdb_tbl GROUP BY 1, 2, 3 ORDER BY c DESC LIMIT 5"
+    )
+    safe_topn4_sql = (
+        "SELECT k, k - 1, k - 2, k - 3, COUNT(*) AS c "
+        "FROM tzdb_tbl GROUP BY 1, 2, 3, 4 ORDER BY c DESC LIMIT 5"
+    )
+    safe_having_sql = (
+        "SELECT k, k - 1, COUNT(*) AS c "
+        "FROM tzdb_tbl GROUP BY 1, 2 HAVING COUNT(*) > 5000 ORDER BY c DESC LIMIT 5"
+    )
+    safe_full_agg_sql = (
+        "SELECT k, k - 1, k - 2, COUNT(*) AS c FROM tzdb_tbl GROUP BY 1, 2, 3"
+    )
+    throw_topn_sql = (
+        "SELECT k, k - 1, COUNT(*) AS c FROM tzdb_throw GROUP BY 1, 2 ORDER BY c DESC LIMIT 1"
+    )
+    throw_having_sql = (
+        "SELECT k, k - 1, COUNT(*) AS c FROM tzdb_throw GROUP BY 1, 2 "
+        "HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 1"
+    )
+
+    with duckdb.connect(str(safe_ref), read_only=True, config={"threads": 2}) as cpu:
+        exp_topn = cpu.execute(safe_topn_sql).fetchall()
+        exp_topn4 = cpu.execute(safe_topn4_sql).fetchall()
+        exp_having = cpu.execute(safe_having_sql).fetchall()
+        exp_full = _sort_rows(cpu.execute(safe_full_agg_sql).fetchall())
+    with duckdb.connect(str(throw_ref), read_only=True, config={"threads": 2}) as cpu:
+        for sql in (throw_topn_sql, throw_having_sql):
+            with pytest.raises(duckdb.OutOfRangeException):
+                cpu.execute(sql).fetchall()
+
+    # 1. Positive .tzdb table under CpuScheduler (mode="gpu", DS=0 & DS=1).
+    with tenzza.connect(
+        str(safe_shell),
+        mode="gpu",
+        device=device,
+        scheduler="cpu",
+        require_native=True,
+        read_only=True,
+        cpu_threads=2,
+    ) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations = {disabled}")
+        evict_before = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+
+        got_topn = gpu.execute(safe_topn_sql).fetchall()
+        assert got_topn == exp_topn
+        st = tenzza.status(gpu)
+        assert st["selected_engine"] == "tenzza", st
+        assert st["cpu_fallback_executions"] == 0, st
+        if disabled == 0:
+            assert st["physical_variant"] == "agg.a7_bloom_topk", st
+
+        got_topn4 = gpu.execute(safe_topn4_sql).fetchall()
+        assert got_topn4 == exp_topn4
+        st4 = tenzza.status(gpu)
+        assert st4["selected_engine"] == "tenzza" and st4["cpu_fallback_executions"] == 0, st4
+        if disabled == 0:
+            assert st4["physical_variant"] == "agg.a7_bloom_topk", st4
+
+        got_having = gpu.execute(safe_having_sql).fetchall()
+        assert got_having == exp_having
+        sth = tenzza.status(gpu)
+        assert sth["selected_engine"] == "tenzza" and sth["cpu_fallback_executions"] == 0, sth
+
+        evict_after = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+        assert evict_after == evict_before, (evict_before, evict_after)
+        assert int(_read_memory_stats(gpu)["query_live_bytes"]) == 0
+
+    # 2. Negative .tzdb table (INT32_MIN outside Top-1) MUST throw OutOfRangeException (DS=0 & DS=1).
+    with tenzza.connect(
+        str(throw_shell),
+        mode="gpu",
+        device=device,
+        scheduler="cpu",
+        require_native=True,
+        read_only=True,
+        cpu_threads=2,
+    ) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations = {disabled}")
+        for sql in (throw_topn_sql, throw_having_sql):
+            with pytest.raises(duckdb.OutOfRangeException):
+                gpu.execute(sql).fetchall()
+        assert int(_read_memory_stats(gpu)["query_live_bytes"]) == 0
+
+    # 3. Cold .tzdb GpuScheduler (`SET tenzza_scheduler = 'gpu'`):
+    #    - Safe FD-stripped grouped + Top-N queries execute on active_scheduler == 'gpu' with exact parity.
+    #    - Unsafe .tzdb Top-N fails closed and still throws OutOfRangeException!
+    with tenzza.connect(
+        str(safe_shell),
+        mode="auto",
+        device=device,
+        scheduler="gpu",
+        read_only=True,
+        cpu_threads=2,
+    ) as gsched:
+        gsched.execute(f"SET tenzza_disable_specializations = {disabled}")
+        assert gsched.execute(safe_topn_sql).fetchall() == exp_topn
+        sst1 = tenzza.scheduler_stats(gsched)
+        assert sst1.active_scheduler == "gpu", sst1
+        assert sst1.gpu_fallback_to_cpu_count == 0, sst1
+
+        assert _sort_rows(gsched.execute(safe_full_agg_sql).fetchall()) == exp_full
+        sst2 = tenzza.scheduler_stats(gsched)
+        assert sst2.active_scheduler == "gpu", sst2
+        assert sst2.gpu_fallback_to_cpu_count == 0, sst2
+        assert int(_read_memory_stats(gsched)["query_live_bytes"]) == 0
+
+    with tenzza.connect(
+        str(throw_shell),
+        mode="auto",
+        device=device,
+        scheduler="gpu",
+        read_only=True,
+        cpu_threads=2,
+    ) as gsched_throw:
+        gsched_throw.execute(f"SET tenzza_disable_specializations = {disabled}")
+        with pytest.raises(duckdb.OutOfRangeException):
+            gsched_throw.execute(throw_topn_sql).fetchall()
+        assert int(_read_memory_stats(gsched_throw)["query_live_bytes"]) == 0
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_partitioned_distinct_limit_throwing_agg_throw_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """P0-1 regression: tight-VRAM partitioned COUNT(DISTINCT ...) + LIMIT 1 with a
+    potentially throwing aggregate (`SUM(HUGEINT)`) MUST NOT break early on partition 0
+    and swallow `OutOfRangeException` in a trailing partition (DS=0 & DS=1).
+    """
+    device = _gpu_device()
+    db_path = tmp_path / "fd_part_dist_agg_throw.db"
+    huge_max = "170141183460469231731687303715884105727"
+    with duckdb.connect(str(db_path), config={"threads": 2}) as con:
+        # 60,000 normal rows across 15,000 VARCHAR groups + 2 tail rows whose
+        # HUGEINT sum overflows HUGEINT_MAX in a single group.
+        con.execute(
+            f"""
+            CREATE TABLE part_dist_agg_throw AS
+            SELECT
+                'GrpKey_' || CAST(i % 15000 AS VARCHAR) AS k,
+                'ValStr_' || CAST(i AS VARCHAR) || '_' || REPEAT('p', 32) AS s,
+                1::HUGEINT AS h
+            FROM range(60000) t(i)
+            UNION ALL
+            SELECT 'OverflowTailKey' AS k, 'OverflowVal_1' AS s, {huge_max}::HUGEINT AS h
+            UNION ALL
+            SELECT 'OverflowTailKey' AS k, 'OverflowVal_2' AS s, {huge_max}::HUGEINT AS h;
+            CHECKPOINT;
+            """
+        )
+
+    sql = (
+        "SELECT lower(k), COUNT(DISTINCT lower(s)), SUM(h) "
+        "FROM part_dist_agg_throw GROUP BY 1 LIMIT 1"
+    )
+
+    with duckdb.connect(str(db_path), read_only=True, config={"threads": 2}) as cpu:
+        with pytest.raises(duckdb.OutOfRangeException):
+            cpu.execute(sql).fetchall()
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.setenv("TENZZA_VERIFY_PLAN_INVARIANTS", "1")
+    monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", "128")
+
+    with tenzza.connect(
+        str(db_path),
+        mode="gpu",
+        device=device,
+        require_native=True,
+        read_only=True,
+        cpu_threads=2,
+    ) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations = {disabled}")
+        with pytest.raises(duckdb.OutOfRangeException):
+            gpu.execute(sql).fetchall()
+        assert int(_read_memory_stats(gpu)["query_live_bytes"]) == 0
+
