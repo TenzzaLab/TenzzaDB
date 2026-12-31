@@ -438,6 +438,7 @@ detail::FusedSampleNdvOutcome SamplePlainKeysNdv(const StageGpuColTable &col_tbl
                                                  uint32_t num_keys,
                                                  const uint64_t *d_global_filter,
                                                  uint64_t rows,
+                                                 uint64_t max_b3_ndv,
                                                  hipStream_t caller_stream,
                                                  int32_t device_id) {
     detail::FusedSampleNdvOutcome out{};
@@ -496,7 +497,7 @@ detail::FusedSampleNdvOutcome SamplePlainKeysNdv(const StageGpuColTable &col_tbl
         return out;
     }
     std::memcpy(h_res, h_stage + off_out, sizeof(h_res));
-    return detail::EvaluateSampleNdvCounters(h_res);
+    return detail::EvaluateSampleNdvCounters(h_res, max_b3_ndv);
 }
 
 template <class LaunchLensFn, class LaunchCopyFn>
@@ -1538,7 +1539,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
                     if (!resolve_comb_col(plan->keys[k].col_idx, TENZZA_DTYPE_U32, true, ridx, &dict_key_meta[k])) return TENZZA_AGG_OK;
                     bspec.key_resolved_idx[k] = ridx; bspec.key_dtypes[k] = TENZZA_DTYPE_U32; bspec.key_is_dict_u32[k] = 1u;
                     const auto &ri = col_tbl.host_inputs[ridx];
-                    if (ri.is_dict_card && static_cast<uint64_t>(ri.dict_max_code) + 2ULL <= 262144ULL) key_static_ndv[k] = static_cast<uint64_t>(ri.dict_max_code) + 2ULL;
+                    if (ri.is_dict_card && static_cast<uint64_t>(ri.dict_max_code) + 2ULL <= 1048576ULL) key_static_ndv[k] = static_cast<uint64_t>(ri.dict_max_code) + 2ULL;
                 } else if (ktid == 0u && plan->num_keys == 1u && cv.storage_kind == TENZZA_STORAGE_FLAT && cv.dtype == TENZZA_DTYPE_VARCHAR) {
                     if (!ResolveShortStr128VarcharCol(col_tbl, cv, ridx, h_sstr_desc)) return TENZZA_AGG_OK;
                     bspec.key_resolved_idx[k] = ridx; bspec.key_dtypes[k] = TENZZA_DTYPE_VARCHAR; bspec.key_is_short_str128[k] = 1u; all_plain_keys = false;
@@ -1554,7 +1555,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
                     const auto &ri = col_tbl.host_inputs[ridx];
                     if (ri.has_bounds && ri.max_val >= ri.min_val) {
                         const uint64_t sp = static_cast<uint64_t>(ri.max_val) - static_cast<uint64_t>(ri.min_val) + 1ULL;
-                        if (sp <= 262144ULL) key_static_ndv[k] = sp;
+                        if (sp <= 1048576ULL) key_static_ndv[k] = sp;
                     } else if (cv.dtype == TENZZA_DTYPE_BOOL) key_static_ndv[k] = 2ULL;
                     else if (cv.dtype == TENZZA_DTYPE_I8 || cv.dtype == TENZZA_DTYPE_U8) key_static_ndv[k] = 256ULL;
                 }
@@ -1649,7 +1650,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
         const uint64_t bps = key_bps + EstimateSoaBytesPerSlot(probe_sink);
         max_ht_cap = std::clamp<uint64_t>(
             PrevPow2U64(std::max<uint64_t>(65536ULL, ((prof.l2_cache_bytes * 3ULL) / 4ULL) / std::max<uint64_t>(16ULL, bps))),
-            65536ULL, 524288ULL);
+            65536ULL, 2097152ULL);
         if (plan->vram_budget_bytes > 0ULL) {
             const uint64_t bs = plan->vram_budget_bytes / std::max<uint64_t>(16ULL, bps);
             if (bs < max_ht_cap) max_ht_cap = (bs >= 65536ULL) ? PrevPow2U64(bs) : 65536ULL;
@@ -1704,11 +1705,11 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
                 } else if (all_plain_keys && rows > 0ULL) {
                     const auto samp = SamplePlainKeysNdv(col_tbl, bspec.key_resolved_idx, bspec.key_is_dict_u32,
                                                          plan->num_keys, plan->d_global_filter_bitmask_or_null,
-                                                         rows, caller_stream, device_id);
+                                                         rows, max_b3_ndv, caller_stream, device_id);
                     if (!samp.ok || samp.high_card) return TENZZA_AGG_OK;
                     est_ndv = std::min<uint64_t>(samp.est_ndv, std::max<uint64_t>(1ULL, rows));
                 } else if (!all_plain_keys) {
-                    if (plan->ndv_hint > 524288ULL) return TENZZA_AGG_OK;
+                    if (plan->ndv_hint > std::max<uint64_t>(524288ULL, max_b3_ndv)) return TENZZA_AGG_OK;
                     est_ndv = (plan->ndv_hint > max_b3_ndv) ? max_b3_ndv : 0ULL;
                 } else {
                     est_ndv = 1ULL;

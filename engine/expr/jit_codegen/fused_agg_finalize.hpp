@@ -18,8 +18,8 @@ inline constexpr uint32_t kFusedMaxGroupedAggs = kStageMaxGroupedAggs;
 inline constexpr uint32_t kFusedMaxGroupedKeys = kStageMaxKeys;
 inline constexpr uint32_t kFusedEmptyRow = kStageEmptyRow;
 inline constexpr uint64_t kFusedEmptyKey64 = kStageEmptyKey64;
-inline constexpr uint32_t kFusedSampleHtSlots = 16384u;
-inline constexpr uint64_t kFusedSampleTargetRows = 8192ULL;
+inline constexpr uint32_t kFusedSampleHtSlots = 32768u;
+inline constexpr uint64_t kFusedSampleTargetRows = 16384ULL;
 
 enum class FusedSampleColKind : uint8_t {
     FlatBitmask = 0u,
@@ -160,7 +160,8 @@ void LaunchFusedDictKeyCopy(hipStream_t stream, uint32_t grid,
                             uint32_t dict_cardinality, uint8_t code_zero_is_empty,
                             uint8_t *d_out_data);
 
-// Evaluates host NDV decision from 8K-sample output counters [valid, dist, f1, f2, ovf, fb].
-FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6]);
+// Evaluates host NDV decision from strided sample counters [valid, dist, f1, f2, ovf, fb].
+FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6],
+                                                uint64_t max_b3_ndv = 65536ULL);
 
 } // namespace tenzza::jit::detail

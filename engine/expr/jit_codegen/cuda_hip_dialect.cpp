@@ -509,6 +509,28 @@ __device__ __forceinline__ void laneRefillPop(LaneRefillSmem& lr, uint32_t n_tak
     if (tid == 0u) lr.count = rem;
     __syncthreads();
 }
+__device__ __forceinline__ bool laneRefillStep(LaneRefillSmem& lr, bool active, Word row, uint32_t tid, Word& run_r) {
+    uint32_t lane = 0u, wid = 0u, nwarps = 8u, rank = 0u;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) { const Word m = Word(__ballot(active ? 1 : 0)); lane = tid & 63u; wid = tid >> 6u; nwarps = 4u;
+        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popcll(m)); rank = uint32_t(__popcll(lane ? (m & ((1ULL << lane) - 1ULL)) : 0ULL)); }
+    else { const uint32_t m = uint32_t(__ballot(active ? 1 : 0)); lane = tid & 31u; wid = tid >> 5u;
+        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m)); rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u)); }
+#else
+    const uint32_t m = __ballot_sync(~0u, active ? 1 : 0); lane = tid & 31u; wid = tid >> 5u;
+    if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m)); rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u));
+#endif
+    __syncthreads(); uint32_t woff = 0u, added = 0u;
+    for (uint32_t w = 0u; w < nwarps; ++w) { if (w < wid) woff += lr.warp_cnt[w]; added += lr.warp_cnt[w]; }
+    __syncthreads();
+    if (added >= 192u) { run_r = row; return active; }
+    if (added == 0u) return false;
+    const uint32_t base = lr.count; if (active) lr.row_off[base + woff + rank] = uint32_t(row);
+    const uint32_t ncnt = base + added; __syncthreads(); bool run_now = false;
+    if (ncnt >= 256u) { const uint32_t dbase = ncnt - 256u; run_r = Word(lr.row_off[dbase + tid]); run_now = true; if (tid == 0u) lr.count = dbase; }
+    else if (tid == 0u) lr.count = ncnt;
+    __syncthreads(); return run_now;
+}
 )rtc";
 
 constexpr char kDevIntArith[] = R"rtc(

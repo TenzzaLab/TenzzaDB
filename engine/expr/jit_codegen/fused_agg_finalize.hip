@@ -1035,7 +1035,7 @@ void LaunchFusedDictKeyCopy(hipStream_t stream, uint32_t grid,
         dict_cardinality, code_zero_is_empty, d_out_data);
 }
 
-FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6]) {
+FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6], uint64_t max_b3_ndv) {
     FusedSampleNdvOutcome out{};
     const uint32_t s_valid = h_res[0], s_dist = h_res[1], s_f1 = h_res[2], s_f2 = h_res[3];
     const uint32_t s_ovf = h_res[4], s_fb = h_res[5];
@@ -1050,37 +1050,41 @@ FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6]) {
         return out;
     }
 
-    // Chao1 lower-bound NDV estimate on 8,192 strided samples.
+    // Chao1 lower-bound NDV estimate on strided samples.
     uint64_t chao1 = static_cast<uint64_t>(s_dist);
     if (s_f1 > 0u) {
         chao1 += (static_cast<uint64_t>(s_f1) * static_cast<uint64_t>(s_f1)) /
                  (2ULL * std::max<uint64_t>(1ULL, static_cast<uint64_t>(s_f2)));
     }
 
-    // Calibrated repeat-rate criterion on 8,192 samples:
-    //   G = 9,000  -> s_dist/s_valid <= 65.7% (accepted cleanly!)
-    //   G = 14,145 -> s_dist/s_valid <= 75.9% (accepted cleanly!)
-    //   G = 22,000 -> s_dist/s_valid <= 83.4% (accepted cleanly!)
-    //   G = 45,000 -> s_dist/s_valid <= 91.4% (accepted cleanly!)
-    //   G = 65,536 -> s_dist/s_valid <= 94.0% (accepted cleanly!)
-    //   G >= 100K..20M -> s_dist/s_valid >= 96.0%..99.98% (rejected in ~0.03 ms!)
-    if (s_valid >= 256u &&
-        static_cast<uint64_t>(s_dist) * 1000ULL >= static_cast<uint64_t>(s_valid) * 955ULL) {
-        out.high_card = true;
-        return out;
-    }
-    // Skewed high-card guard: catches power-law multi-million keys where heavy hitters compress
-    // s_dist/s_valid below 95.5% while >70% of samples are singletons with Chao1 > 96K.
-    if (s_valid >= 256u &&
-        static_cast<uint64_t>(s_f1) * 100ULL > static_cast<uint64_t>(s_valid) * 70ULL &&
-        chao1 > 98304ULL) {
-        out.high_card = true;
-        return out;
+    const uint64_t cap = std::max<uint64_t>(65536ULL, max_b3_ndv);
+    if (cap <= 65536ULL) {
+        if (s_valid >= 256u &&
+            static_cast<uint64_t>(s_dist) * 1000ULL >= static_cast<uint64_t>(s_valid) * 955ULL) {
+            out.high_card = true;
+            return out;
+        }
+        if (s_valid >= 256u &&
+            static_cast<uint64_t>(s_f1) * 100ULL > static_cast<uint64_t>(s_valid) * 70ULL &&
+            chao1 > 98304ULL) {
+            out.high_card = true;
+            return out;
+        }
+    } else if (s_valid >= 256u) {
+        const bool all_unique = (s_dist == s_valid) ||
+                                (s_f2 == 0u && static_cast<uint64_t>(s_f1) * 100ULL >=
+                                                   static_cast<uint64_t>(s_valid) * 90ULL);
+        const bool ultra_sparse =
+            (static_cast<uint64_t>(s_dist) * 1000ULL >= static_cast<uint64_t>(s_valid) * 997ULL);
+        if (all_unique || ultra_sparse || chao1 > cap) {
+            out.high_card = true;
+            return out;
+        }
     }
 
     uint64_t est = std::max<uint64_t>(static_cast<uint64_t>(s_dist), chao1);
     if (est < 1ULL) est = 1ULL;
-    if (est > 65536ULL) est = 65536ULL;
+    if (est > cap) est = cap;
     out.est_ndv = est;
     return out;
 }

@@ -8,6 +8,7 @@
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/operators/window_sort_setop_sink.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/explain_analyze.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
@@ -356,20 +357,72 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     for (size_t g = 0u; g < nk; ++g) if (!CollectJoinColRefBindings(*kexprs[g], ref_b)) return false;
     for (size_t a = 0u; a < na; ++a) if (aitems[a].has_value_expr && !CollectJoinColRefBindings(*aitems[a].value_expr, ref_b)) return false;
     for (uint64_t bk : ref_b) if (!avail_b.count(bk)) return false;
-    const std::vector<std::string> prev_v = state.stats.executed_variants;
-    const std::string prev_pv = state.stats.primary_variant, prev_pf = state.stats.primary_operator_family;
-    auto restore_st = [&]() -> bool { state.stats.executed_variants = prev_v; state.stats.primary_variant = prev_pv; state.stats.primary_operator_family = prev_pf; return false; };
     DeviceTable probe_tbl = ExecuteJoinChildNode(state, *probe_node); EnsureHostTableUploadedToGpu(state, probe_tbl);
     ScopedStoreRefPinGuard probe_pin(probe_tbl, nullptr);
     if (probe_tbl.has_filter_bitmask) EnsureCompactedOnGpu(probe_tbl, state.device_id);
-    if (probe_tbl.row_count >= static_cast<uint64_t>(INT32_MAX)) return restore_st();
-    std::vector<DeviceTable> btbls(P); std::vector<std::unique_ptr<ScopedStoreRefPinGuard>> bpins(P); uint64_t sum_br = 0ULL;
+    size_t orig_p_cols = probe_tbl.columns.size();
+    std::vector<DeviceTable> btbls(P); std::vector<std::unique_ptr<ScopedStoreRefPinGuard>> bpins(P);
+    std::vector<size_t> orig_b_cols(P, 0u); size_t b_eval_count = 0u; bool swapped_p1 = false;
+    auto finish_standard = [&]() -> bool {
+        if (swapped_p1) { std::swap(btbls[0], probe_tbl); stages[0].build_is_left = !stages[0].build_is_left; std::swap(orig_b_cols[0], orig_p_cols); swapped_p1 = false; }
+        if (probe_tbl.columns.size() > orig_p_cols) probe_tbl.columns.resize(orig_p_cols);
+        for (size_t s = 0u; s < b_eval_count; ++s) if (btbls[s].columns.size() > orig_b_cols[s]) btbls[s].columns.resize(orig_b_cols[s]);
+        DeviceTable cur_tbl = std::move(probe_tbl); uint64_t fb_brows = 0ULL;
+        for (size_t s = 0u; s < P; ++s) {
+            if (s >= b_eval_count) {
+                btbls[s] = ExecuteJoinChildNode(state, *stages[s].build_node); EnsureHostTableUploadedToGpu(state, btbls[s]);
+                bpins[s].reset(new ScopedStoreRefPinGuard(btbls[s], nullptr));
+                if (btbls[s].has_filter_bitmask) EnsureCompactedOnGpu(btbls[s], state.device_id);
+            }
+            if (cur_tbl.has_filter_bitmask) EnsureCompactedOnGpu(cur_tbl, state.device_id);
+            fb_brows += btbls[s].row_count;
+            const ExecNode &jn = *stages[s].join_node;
+            ScopedGpuProfileNode jp(state.profiler, "COMPARISON_JOIN", jn);
+            ScopedActivePlanGuard jg(state, &jn.phys_plan);
+            JoinExecOptions jo; jo.aqe_driver_opt = aqe_opt;
+            cur_tbl = stages[s].build_is_left
+                ? GpuJoinProbeOp::ExecuteJoinOnTables(state, jn, btbls[s], cur_tbl, jo)
+                : GpuJoinProbeOp::ExecuteJoinOnTables(state, jn, cur_tbl, btbls[s], jo);
+            jp.SetRowsOut(EffectiveObservedRows(cur_tbl));
+            bpins[s].reset(); btbls[s] = DeviceTable();
+        }
+        for (size_t p = pprojs.size(); p > 0u; --p) {
+            ScopedGpuProfileNode pp(state.profiler, "PROJECTION", *pprojs[p - 1u]);
+            ScopedActivePlanGuard pg(state, &pprojs[p - 1u]->phys_plan);
+            cur_tbl = ExecuteProjectionNodeWithInput(state, *pprojs[p - 1u], std::move(cur_tbl));
+            pp.SetRowsOut(EffectiveObservedRows(cur_tbl));
+        }
+        DeviceTable res;
+        {
+            ScopedGpuProfileNode ap(state.profiler, "AGGREGATE", agg);
+            ScopedActivePlanGuard ag(state, agg.phys_plan.cost_selected ? &agg.phys_plan : nullptr);
+            res = ExecuteAggregateNodeImpl(state, agg, nullptr, nullptr, &cur_tbl);
+            ap.SetRowsOut(EffectiveObservedRows(res));
+        }
+        cur_tbl = DeviceTable();
+        for (size_t p = outer_projs.size(); p > 0u; --p) {
+            ScopedGpuProfileNode op(state.profiler, "PROJECTION", *outer_projs[p - 1u]);
+            ScopedActivePlanGuard pg(state, &outer_projs[p - 1u]->phys_plan);
+            res = ExecuteProjectionNodeWithInput(state, *outer_projs[p - 1u], std::move(res));
+            op.SetRowsOut(EffectiveObservedRows(res));
+        }
+        if (top_sort) {
+            ScopedGpuProfileNode sp(state.profiler, top_sort->kind == ExecNodeKind::TOP_N ? "TOP_N" : "ORDER_BY", *top_sort);
+            res = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, *top_sort, std::move(res), &top_sort->phys_plan);
+            sp.SetRowsOut(EffectiveObservedRows(res));
+        }
+        obs_brows_out = fb_brows; obs_orows_out = EffectiveObservedRows(res); out_table = std::move(res); return true;
+    };
+    if (probe_tbl.row_count >= static_cast<uint64_t>(INT32_MAX)) return finish_standard();
+    if (P > 1u && probe_tbl.row_count > 0ULL && probe_tbl.row_count < 4096ULL) return finish_standard();
+    uint64_t sum_br = 0ULL;
     bool empty_input = (probe_tbl.row_count == 0ULL);
     for (size_t s = 0u; s < P; ++s) {
         btbls[s] = ExecuteJoinChildNode(state, *stages[s].build_node); EnsureHostTableUploadedToGpu(state, btbls[s]);
         bpins[s].reset(new ScopedStoreRefPinGuard(btbls[s], nullptr));
         if (btbls[s].has_filter_bitmask) EnsureCompactedOnGpu(btbls[s], state.device_id);
-        if (btbls[s].row_count > static_cast<uint64_t>(INT32_MAX)) return restore_st();
+        orig_b_cols[s] = btbls[s].columns.size(); b_eval_count = s + 1u;
+        if (btbls[s].row_count > static_cast<uint64_t>(INT32_MAX)) return finish_standard();
         if (!btbls[s].row_count && (stages[s].join_kind == TENZZA_JOIN_INNER || stages[s].join_kind == TENZZA_JOIN_SEMI)) empty_input = true;
         sum_br += btbls[s].row_count;
     }
@@ -400,8 +453,8 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         if (top_sort) res = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, *top_sort, std::move(res), &top_sort->phys_plan);
         obs_orows_out = EffectiveObservedRows(res); out_table = std::move(res); return true;
     }
-    if (P == 1u && stages[0].join_kind == TENZZA_JOIN_INNER && btbls[0].row_count > probe_tbl.row_count) { std::swap(btbls[0], probe_tbl); stages[0].build_is_left = !stages[0].build_is_left; sum_br = btbls[0].row_count; }
-    if (probe_tbl.row_count < 4096ULL) return restore_st();
+    if (P == 1u && stages[0].join_kind == TENZZA_JOIN_INNER && btbls[0].row_count > probe_tbl.row_count) { std::swap(btbls[0], probe_tbl); stages[0].build_is_left = !stages[0].build_is_left; std::swap(orig_b_cols[0], orig_p_cols); swapped_p1 = true; sum_br = btbls[0].row_count; }
+    if (probe_tbl.row_count < 4096ULL) return finish_standard();
     obs_brows_out = sum_br;
     auto flat_noncomp = [&](DeviceColumn &col) {
         if ((col.IsStoreRef() || col.IsTransientDict()) && !(col.IsDirectStoreRef() && col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF)) EnsureFlatOnGpu(col, state.device_id);
@@ -410,18 +463,18 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     for (size_t s = 0u; s < P; ++s) {
         const ExecJoinCondSpec &c = stages[s].join_node->join_conditions[0];
         const auto *br = ast_analysis::StarKeyInput(*(stages[s].build_is_left ? c.left : c.right), false), *pr = ast_analysis::StarKeyInput(*(stages[s].build_is_left ? c.right : c.left), false);
-        idx_t bi = 0u, pi = 0u; if (!br || !pr || !btbls[s].FindColumnByBinding(br->binding, bi)) return restore_st();
+        idx_t bi = 0u, pi = 0u; if (!br || !pr || !btbls[s].FindColumnByBinding(br->binding, bi)) return finish_standard();
         uint32_t ow = static_cast<uint32_t>(P);
         if (!probe_tbl.FindColumnByBinding(pr->binding, pi)) {
             bool f = false; for (size_t t = 0u; t < s && !f; ++t) if (btbls[t].FindColumnByBinding(pr->binding, pi)) { ow = static_cast<uint32_t>(t); f = true; }
-            if (!f) return restore_st();
+            if (!f) return finish_standard();
         }
         DeviceColumn &bc = btbls[s].columns[bi], &pc = (ow == P) ? probe_tbl.columns[pi] : btbls[ow].columns[pi];
         if (bc.dtype == TENZZA_DTYPE_VARCHAR) {
-            DeviceColumn ub, up; if (!BindSharedDictJoinKeyAsU32(state, bc, pc, TENZZA_JOIN_CMP_EQ, ub, up)) return restore_st();
+            DeviceColumn ub, up; if (!BindSharedDictJoinKeyAsU32(state, bc, pc, TENZZA_JOIN_CMP_EQ, ub, up)) return finish_standard();
             bi = btbls[s].columns.size(); btbls[s].columns.push_back(std::move(ub));
             DeviceTable &pt = (ow == P) ? probe_tbl : btbls[ow]; pi = pt.columns.size(); pt.columns.push_back(std::move(up));
-        } else { if (bc.dtype != pc.dtype || bc.dtype < TENZZA_DTYPE_I8 || bc.dtype > TENZZA_DTYPE_BOOL) return restore_st(); flat_noncomp(bc); flat_noncomp(pc); }
+        } else { if (bc.dtype != pc.dtype || bc.dtype < TENZZA_DTYPE_I8 || bc.dtype > TENZZA_DTYPE_BOOL) return finish_standard(); flat_noncomp(bc); flat_noncomp(pc); }
         bk_c[s] = static_cast<uint32_t>(bi); pk_ow[s] = ow; pk_c[s] = static_cast<uint32_t>(pi);
     }
     auto prep_t = [&](DeviceTable &t, uint32_t boff, std::unordered_map<uint64_t, uint32_t> &cmap, std::vector<TenzzaColumnView> &vs, TenzzaTableDesc &td) -> bool {
@@ -436,17 +489,17 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     };
     std::vector<uint32_t> bbase(P + 1u, 0u); std::unordered_map<uint64_t, uint32_t> cmap;
     std::vector<std::vector<TenzzaColumnView>> bvs(P); std::vector<TenzzaTableDesc> bds(P);
-    for (size_t s = 0u; s < P; ++s) { bbase[s + 1u] = bbase[s] + static_cast<uint32_t>(btbls[s].columns.size()); if (!prep_t(btbls[s], bbase[s], cmap, bvs[s], bds[s])) return restore_st(); }
-    std::vector<TenzzaColumnView> pvs; TenzzaTableDesc pdesc{}; if (!prep_t(probe_tbl, bbase[P], cmap, pvs, pdesc)) return restore_st();
+    for (size_t s = 0u; s < P; ++s) { bbase[s + 1u] = bbase[s] + static_cast<uint32_t>(btbls[s].columns.size()); if (!prep_t(btbls[s], bbase[s], cmap, bvs[s], bds[s])) return finish_standard(); }
+    std::vector<TenzzaColumnView> pvs; TenzzaTableDesc pdesc{}; if (!prep_t(probe_tbl, bbase[P], cmap, pvs, pdesc)) return finish_standard();
     const uint32_t pcols = static_cast<uint32_t>(probe_tbl.columns.size()), tot_cols = bbase[P] + pcols;
     std::vector<TenzzaAggKeySpec> akeys(nk); std::vector<LoweredExprProgram> kprogs(nk);
     for (size_t g = 0u; g < nk; ++g) {
         std::memset(&akeys[g], 0, sizeof(TenzzaAggKeySpec));
         if (kexprs[g]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            auto it = cmap.find(PackBindingKey(kexprs[g]->Cast<BoundColumnRefExpression>().binding)); if (it == cmap.end()) return restore_st();
+            auto it = cmap.find(PackBindingKey(kexprs[g]->Cast<BoundColumnRefExpression>().binding)); if (it == cmap.end()) return finish_standard();
             akeys[g].col_idx = it->second;
         } else {
-            if (!ast_analysis::LowerExprToCombinedMultiTableProg(*kexprs[g], cmap, tot_cols, ExprLoweringSite::GROUP_BY_KEY, kprogs[g])) return restore_st();
+            if (!ast_analysis::LowerExprToCombinedMultiTableProg(*kexprs[g], cmap, tot_cols, ExprLoweringSite::GROUP_BY_KEY, kprogs[g])) return finish_standard();
             kprogs[g].program.flags &= ~static_cast<uint32_t>(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS);
             akeys[g].is_expr = 1u; akeys[g].expr_program_or_null = &kprogs[g].program;
         }
@@ -456,10 +509,10 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         std::memset(&aspecs[a], 0, sizeof(TenzzaAggSpec)); aspecs[a].agg_op = aitems[a].agg_op;
         if (!aitems[a].has_value_expr) continue;
         if (aitems[a].value_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            auto it = cmap.find(PackBindingKey(aitems[a].value_expr->Cast<BoundColumnRefExpression>().binding)); if (it == cmap.end()) return restore_st();
+            auto it = cmap.find(PackBindingKey(aitems[a].value_expr->Cast<BoundColumnRefExpression>().binding)); if (it == cmap.end()) return finish_standard();
             aspecs[a].value_col_idx = it->second;
         } else {
-            if (!ast_analysis::LowerExprToCombinedMultiTableProg(*aitems[a].value_expr, cmap, tot_cols, ExprLoweringSite::AGG_INPUT, aprogs[a])) return restore_st();
+            if (!ast_analysis::LowerExprToCombinedMultiTableProg(*aitems[a].value_expr, cmap, tot_cols, ExprLoweringSite::AGG_INPUT, aprogs[a])) return finish_standard();
             aprogs[a].program.flags &= ~static_cast<uint32_t>(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS);
             aspecs[a].has_expr_input = 1u; aspecs[a].expr_input_or_null = &aprogs[a].program;
         }
@@ -491,9 +544,9 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         if (rc == TENZZA_ERR_CANCELLED) throw InterruptException();
         if (rc == TENZZA_JOIN_OK) { ok_run = true; break; }
         if (rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL && agg_sink_detail::HandleAggBufferTooSmall(ares.out_num_groups, std::max<uint64_t>(cap * 2ULL, probe_tbl.row_count), any_vc, vcap, false, cap, vb)) continue;
-        return restore_st();
+        return finish_standard();
     }
-    if (!ok_run) return restore_st();
+    if (!ok_run) return finish_standard();
     for (size_t s = 0u; s < P; ++s) rec_brk(*stages[s].join_node, PipelineBreakerKind::HashJoinBuild, btbls[s].row_count, btbls[s].row_count * static_cast<uint64_t>(EstimateObservedRowBytes(btbls[s])));
     state.RecordVariant("join.partitioned_zeromat", "hash_join_partitioned_zeromat");
     if (state.stats.executed_variants.size() > 1u) std::swap(state.stats.executed_variants.front(), state.stats.executed_variants.back());

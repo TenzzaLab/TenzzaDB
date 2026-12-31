@@ -1344,3 +1344,264 @@ print("RESULT_JSON:" + json.dumps(dict(results=results, live=int(ms.u[4]))))
         assert r["s3"]["hits"] > r["s2"]["hits"], f"[{rname}] Warm 8K missed 4K cache-hit floor: {r}"
         # 4) Tiny 1K (< 4K hit floor) MUST NOT hit StageIR
         assert r["s4"]["hits"] == r["s3"]["hits"], f"[{rname}] 1K table unexpectedly hit StageIR: {r}"
+
+
+def test_p1_gate_perf_1024_tile_agg_and_distinct_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1 regression: StageIR 1024ULL tile loop parity across 0, 255, 256, 513, 1024, 2050,
+    and 8192 rows including COUNT(DISTINCT), 3-agg LaneRefill, and TZDB FIXED_COMP_REF + DELTA_FOR."""
+    monkeypatch.setenv("TENZZA_JIT_SYNC_COMPILE", "1")
+    monkeypatch.setenv("TENZZA_E5_FUSED_AGG_MIN_ROWS", "0")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+
+    db_path = tmp_path / "tile1024.duckdb"
+    tz_db = tmp_path / "tile1024_tz.duckdb"
+    sizes = (0, 255, 256, 513, 1024, 2050, 8192)
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        for n in sizes:
+            con.execute(
+                f"""
+                CREATE TABLE t_{n} AS SELECT
+                    i::BIGINT AS id,
+                    (i * 7)::BIGINT AS mono,
+                    (i % 17)::INTEGER AS g,
+                    CASE WHEN i % 11 = 0 THEN NULL ELSE ((i * 5) % 97)::INTEGER END AS a,
+                    CASE WHEN i % 13 = 0 THEN NULL ELSE ((i * 3) % 41)::INTEGER END AS d,
+                    CASE WHEN i % 19 = 0 THEN NULL ELSE CAST((i % 250) AS DOUBLE) * 0.5 END AS f
+                FROM range({n}) t(i)
+                """
+            )
+    finally:
+        con.close()
+
+    # Build TZDB companion copy of t_2050 (monotonic DELTA_FOR `mono` + BP/RLE columns).
+    sh = duckdb.connect(str(tz_db), config={"threads": "2"})
+    try:
+        sh.execute(
+            "CREATE TABLE t_2050 (id BIGINT, mono BIGINT, g INTEGER, a INTEGER, d INTEGER, f DOUBLE); CHECKPOINT;"
+        )
+    finally:
+        sh.close()
+    exp_con = tenzza.connect(str(db_path), mode="auto", device=_GPU_DEVICE, read_only=True, cpu_threads=2)
+    try:
+        exp_con.execute(
+            f"COPY (SELECT id, mono, g, a, d, f FROM t_2050) TO '{tz_db.with_suffix('.tzdb')}' "
+            "(FORMAT tenzza, RG_SIZE 16384)"
+        )
+    finally:
+        exp_con.close()
+
+    queries = []
+    for n in sizes:
+        queries.append(
+            (
+                f"ung_3agg_refill_{n}",
+                f"SELECT COUNT(*), COALESCE(SUM(CAST(a AS BIGINT)), 0), AVG(f) FROM t_{n} WHERE a > 10 AND d <> 5",
+                False,
+            )
+        )
+        queries.append(
+            (
+                f"ung_distinct_{n}",
+                f"SELECT COUNT(*), COUNT(DISTINCT d), SUM(CAST(a AS BIGINT)) FROM t_{n} WHERE g IN (1, 3, 5, 7, 9)",
+                False,
+            )
+        )
+        queries.append(
+            (
+                f"grp_distinct_{n}",
+                f"SELECT g, COUNT(*), COUNT(DISTINCT d), SUM(CAST(a AS BIGINT)) FROM t_{n} WHERE a > 5 GROUP BY g",
+                False,
+            )
+        )
+    _exec_and_verify(db_path, queries, False, monkeypatch)
+
+    tz_queries = [
+        (
+            "tz_comp_1024_bp",
+            "SELECT COUNT(*), SUM(CAST(a AS BIGINT)), AVG(f) FROM t_2050 WHERE g IN (1, 2, 3, 4) AND a > 5",
+            False,
+        ),
+        (
+            "tz_comp_dfor_256",
+            "SELECT COUNT(*), SUM(mono), MIN(mono), MAX(mono) FROM t_2050 WHERE mono >= 700 AND a > 0",
+            False,
+        ),
+        (
+            "tz_comp_grouped_distinct",
+            "SELECT g, COUNT(*), COUNT(DISTINCT d), SUM(mono) FROM t_2050 WHERE g < 12 GROUP BY g",
+            False,
+        ),
+    ]
+    _exec_and_verify(tz_db, tz_queries, False, monkeypatch, oracle_db=db_path)
+    assert _query_live_bytes() == 0
+
+
+def test_p1_gate_perf_block_topk_threshold_pruning_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 3 regression: BlockTopKSink CTA worst-threshold pruning parity across >100K rows,
+    ASC/DESC, NULLS FIRST/LAST, ties, multi-key, k=1..512, and OFFSET > 0."""
+    monkeypatch.setenv("TENZZA_JIT_SYNC_COMPILE", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+
+    db_path = tmp_path / "topk_120k.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE tk AS SELECT
+                i::BIGINT AS id,
+                CASE WHEN i % 251 = 0 THEN NULL ELSE ((i * 2654435761) % 50000)::BIGINT END AS k1,
+                CASE WHEN i % 197 = 0 THEN NULL ELSE ((i * 17) % 100)::INTEGER END AS k2,
+                ((i * 31) % 1000)::INTEGER AS tie_v
+            FROM range(120000) t(i)
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        ("topk_k1_asc_nf", "SELECT id, k1, k2 FROM tk ORDER BY (k1 + 1) ASC NULLS FIRST, id ASC LIMIT 1", True),
+        ("topk_k10_desc_nl", "SELECT id, k1, k2 FROM tk ORDER BY (k1 * 2 - k2) DESC NULLS LAST, id ASC LIMIT 10", True),
+        ("topk_k128_off13_ties", "SELECT id, k1, k2, tie_v FROM tk ORDER BY (k2 + 0) ASC NULLS LAST, tie_v DESC NULLS FIRST, id ASC LIMIT 128 OFFSET 13", True),
+        ("topk_k512_max", "SELECT id, k1, tie_v FROM tk ORDER BY (k1 + tie_v) DESC NULLS FIRST, id ASC LIMIT 512", True),
+        ("topk_k64_off448", "SELECT id, k1, tie_v FROM tk ORDER BY (k1 - tie_v) ASC NULLS LAST, id ASC LIMIT 64 OFFSET 448", True),
+    ]
+    statuses, _, _ = _exec_and_verify(db_path, queries, False, monkeypatch)
+    for name, _, _ in queries:
+        toks = _variant_tokens(statuses[name])
+        assert any("sort.tiny_alu_topn" in t for t in toks), f"{name} missed BlockTopKSink: {toks}"
+    assert _query_live_bytes() == 0
+
+
+def test_p1_gate_perf_stage_module_cache_capacity_ge_1024(tmp_path: Path) -> None:
+    """Fix 2 regression: global StageModuleCache holds >128 distinct modules with 0 evictions."""
+    script = f"""
+import ctypes as ct, json, os, sys
+for p in ({str(PROJECT_ROOT / "python")!r}, {str(PROJECT_ROOT)!r}):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+import numpy as np
+from tests.c_abi import test_expr_e3_e4_c_api as vm
+
+class S(ct.Structure):
+    _fields_ = [("cache_hits", ct.c_uint64), ("cache_misses", ct.c_uint64), ("async_enqueued", ct.c_uint64),
+                ("compile_succeeded", ct.c_uint64), ("compile_failed", ct.c_uint64), ("evictions", ct.c_uint64),
+                ("resident_modules", ct.c_uint32), ("rtc_available", ct.c_uint32), ("total_compile_us", ct.c_uint64)]
+
+lib = ct.CDLL({str(_engine_lib_path())!r})
+lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(S)]; lib.tenzza_expr_jit_stats.restype = ct.c_int32
+lib.tenzza_expr_jit_clear_cache.argtypes = []
+lib.tenzza_expr_jit_eval.argtypes = [
+    ct.POINTER(vm.TenzzaExprProgramDesc), ct.POINTER(vm.TenzzaColumnView), ct.c_uint32,
+    ct.c_void_p, ct.c_uint32, ct.c_uint8, ct.POINTER(vm.TenzzaColumnView), ct.c_int32,
+]
+lib.tenzza_expr_jit_eval.restype = ct.c_int32
+
+lib.tenzza_expr_jit_clear_cache()
+gpu = vm.GpuRuntime(lib, {_DEV_ID})
+try:
+    n = 16
+    dtypes = [(vm.TENZZA_DTYPE_I32, np.int32, 4), (vm.TENZZA_DTYPE_I64, np.int64, 8),
+              (vm.TENZZA_DTYPE_U32, np.uint32, 4), (vm.TENZZA_DTYPE_U64, np.uint64, 8)]
+    ops = [vm.TENZZA_EOP_ADD, vm.TENZZA_EOP_SUBTRACT, vm.TENZZA_EOP_MULTIPLY]
+    count = 0
+    for dt, ndt, w in dtypes:
+        arr = np.arange(1000, 1000 + n, dtype=ndt)
+        for has_null in (False, True):
+            valid = (np.arange(n) % 3 != 0) if has_null else None
+            sc = vm._upload_fixed_col(gpu, arr, dt, valid)
+            dv, _, _ = vm._alloc_fixed_dst(gpu, n, dt, w)
+            for op1 in ops:
+                for op2 in ops:
+                    for op3 in ops:
+                        if count >= 136:
+                            break
+                        prog = vm._build_program([
+                            vm._instr(vm.TENZZA_EOP_COLUMN, 0, dt, src0=0),
+                            vm._instr(vm.TENZZA_EOP_CONSTANT, 1, dt, imm_i64=3, imm_u64=3),
+                            vm._instr(op1, 2, dt, src0=0, src1=1),
+                            vm._instr(vm.TENZZA_EOP_CONSTANT, 3, dt, imm_i64=5, imm_u64=5),
+                            vm._instr(op2, 4, dt, src0=2, src1=3),
+                            vm._instr(vm.TENZZA_EOP_CONSTANT, 5, dt, imm_i64=7, imm_u64=7),
+                            vm._instr(op3, 6, dt, src0=4, src1=5),
+                        ], output_reg=6, output_dtype=dt, num_inputs=1)
+                        rc = lib.tenzza_expr_jit_eval(ct.byref(prog), ct.byref(sc), 1, None, 0, 1, ct.byref(dv), {_DEV_ID})
+                        assert rc == 0, f"eval failed rc={{rc}} at count={{count}}"
+                        count += 1
+    st = S()
+    assert lib.tenzza_expr_jit_stats(ct.byref(st)) == 0
+    print("CACHE_JSON:" + json.dumps(dict(resident=int(st.resident_modules), evictions=int(st.evictions), count=count)))
+finally:
+    gpu.free_all()
+"""
+    env = os.environ.copy()
+    env["TENZZA_JIT_SYNC_COMPILE"] = "1"
+    env.pop("TENZZA_DISABLE_SPECIALIZATIONS", None)
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=240.0)
+    assert proc.returncode == 0, f"Cache capacity test failed:\n{proc.stdout}\n{proc.stderr}"
+    payload = None
+    for ln in reversed(proc.stdout.splitlines()):
+        if ln.startswith("CACHE_JSON:"):
+            payload = json.loads(ln[len("CACHE_JSON:") :])
+            break
+    assert payload is not None, proc.stdout
+    assert payload["resident"] >= 136, f"Expected >=136 resident modules (cap>=1024), got {payload}"
+    assert payload["evictions"] == 0, f"Unexpected LRU eviction under 136 modules: {payload}"
+
+
+def test_p1_gate_perf_small_probe_star_join_no_double_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 5 regression: Q91-style small-probe star join (<4096 probe rows after sub-joins)
+    reuses already-evaluated probe/build tables with 0 duplicate join executions and exact parity."""
+    monkeypatch.setenv("TENZZA_JIT_SYNC_COMPILE", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+
+    db_path = tmp_path / "q91_style.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE f AS SELECT i::INTEGER AS sk, (i % 500)::INTEGER AS d1k,
+                (i % 200)::INTEGER AS d2k, (i % 100)::INTEGER AS d3k, (i % 50)::INTEGER AS d4k,
+                (i % 1000)::BIGINT AS amt FROM range(50000) t(i);
+            CREATE TABLE dim1 AS SELECT i::INTEGER AS d1k, (i % 10)::INTEGER AS grp1 FROM range(500) t(i) WHERE i < 8;
+            CREATE TABLE dim2 AS SELECT i::INTEGER AS d2k, (i % 7)::INTEGER AS grp2 FROM range(200) t(i);
+            CREATE TABLE dim3 AS SELECT i::INTEGER AS d3k, (i % 5)::INTEGER AS grp3 FROM range(100) t(i);
+            CREATE TABLE dim4 AS SELECT i::INTEGER AS d4k, (i % 4)::INTEGER AS grp4 FROM range(50) t(i);
+            """
+        )
+    finally:
+        con.close()
+
+    sql = (
+        "SELECT dim3.grp3, dim4.grp4, SUM(f.amt) AS s, COUNT(*) AS c "
+        "FROM f JOIN dim1 ON f.d1k = dim1.d1k JOIN dim2 ON f.d2k = dim2.d2k "
+        "JOIN dim3 ON f.d3k = dim3.d3k JOIN dim4 ON f.d4k = dim4.d4k "
+        "GROUP BY dim3.grp3, dim4.grp4 ORDER BY s DESC, dim3.grp3 ASC"
+    )
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    expected = oracle.execute(sql).fetchall()
+    oracle.close()
+
+    counts = {}
+    for ds1 in (False, True):
+        gcon = _open_gpu(db_path, ds1)
+        try:
+            gcon.execute("SET tenzza_profile = true")
+            got = gcon.execute(sql).fetchall()
+            prof = json.loads(gcon.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+            gcon.execute("SET tenzza_profile = false")
+            _assert_rows_eq(got, expected, f"q91_style_ds{int(ds1)}")
+            counts[ds1] = sum(1 for n in prof.get("nodes", []) if "JOIN" in n.get("op_name", ""))
+        finally:
+            gcon.close()
+    assert counts[False] <= counts[True], f"Duplicate join execution detected: DS0={counts[False]} > DS1={counts[True]}"
+    assert _query_live_bytes() == 0

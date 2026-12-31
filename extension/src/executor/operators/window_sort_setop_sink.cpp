@@ -439,12 +439,19 @@ bool ExecuteStageBlockTopKOnTable(ExecRuntimeState &st, const ExecNode &node, co
     }
     DeviceTable ctbl; ctbl.row_count = base.row_count; ctbl.device_id = st.device_id; ctbl.columns.reserve(cslots.size());
     std::vector<TenzzaColumnView> cviews; cviews.reserve(cslots.size());
+    bool any_comp_key = false;
     for (size_t i = 0u; i < cslots.size(); ++i) {
         DeviceColumn col = ShareColumn(base.columns[cslots[i]]); if (col.IsNativeNested() || !IsFixed64TopKDType(col.dtype)) return false;
-        if ((col.IsStoreRef() || col.IsTransientDict()) &&
-            !(col.IsDirectStoreRef() && col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF)) EnsureFlatOnGpu(col, st.device_id);
+        if (col.IsDirectStoreRef() && col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) any_comp_key = true;
+        else if (col.IsStoreRef() || col.IsTransientDict()) EnsureFlatOnGpu(col, st.device_id);
         cviews.push_back(col.MakeView()); ctbl.columns.push_back(std::move(col));
     }
+    bool pproj_has_compute = false;
+    if (pproj) {
+        for (size_t p = 0u; p < pproj->expressions.size(); ++p)
+            if (pproj->expressions[p] && !ast_analysis::IsBareColOrBoundRef(*pproj->expressions[p])) { pproj_has_compute = true; break; }
+    }
+    if (!any_ek && !pproj_has_compute && !any_comp_key && !base.has_filter_bitmask && (base.row_count > 262144ULL || (lim + off) > 64ULL)) return false;
     std::vector<const TenzzaExprProgramDesc *> pptrs(oexprs.size(), nullptr);
     for (size_t k = 0u; k < oexprs.size(); ++k) if (is_ek[k]) { lprogs[k].program.num_inputs = static_cast<uint8_t>(cviews.size()); lprogs[k].program.flags &= ~static_cast<uint32_t>(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS); pptrs[k] = &lprogs[k].program; }
     TenzzaTableDesc cd{}; cd.num_cols = static_cast<uint32_t>(cviews.size()); cd.row_count = base.row_count; cd.cols = cviews.empty() ? nullptr : &cviews[0];

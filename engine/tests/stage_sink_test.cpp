@@ -1261,6 +1261,112 @@ void TestOp2SkewResistantParity() {
     }
 }
 
+void TestPerfGateCodegenInvariants() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+
+    // 1. 1024ULL (4x256) tile loop across ALL agg modes when num_dfor == 0, plus cached_all_const
+    // on compact FIXED_COMP_REF UNGROUPED_A0 and DELTA_FOR fallback to 256ULL.
+    for (StageAggMode mode : {StageAggMode::UNGROUPED_A0, StageAggMode::DIRECT_ARRAY,
+                              StageAggMode::SMEM_HASH, StageAggMode::GLOBAL_HASH}) {
+        StageIR ir{};
+        const bool is_ung = (mode == StageAggMode::UNGROUPED_A0);
+        ir.kind = is_ung ? StageKind::AGG_UNGROUPED : StageKind::AGG_GROUPED;
+        ir.columns = {
+            {TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 0u, 0u, kStageNoReg,
+             static_cast<uint8_t>(kStageCompEncConst | kStageCompEncBp)},
+            {TENZZA_DTYPE_I64, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 1u, 0u, kStageNoReg,
+             static_cast<uint8_t>(kStageCompEncConst | kStageCompEncRle)},
+        };
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I32), MakeColInstr(1u, 1u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = ir.kind;
+        ir.sink.agg_mode = mode;
+        if (!is_ung) {
+            ir.sink.num_keys = 1u;
+            ir.sink.key_regs[0] = 0u;
+            ir.sink.key_dtypes[0] = TENZZA_DTYPE_I32;
+        }
+        ir.sink.num_aggs = 2u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[1] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 1u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        const auto res1024 = CanonicalizeAndEmit(emitter, ir);
+        assert(res1024.ok);
+        AssertPortableSource(res1024.source);
+        assert(res1024.source.find("block_row += 1024ULL") != std::string::npos);
+        assert(res1024.source.find("computeBlockChunk(num_rows, 1024ULL") != std::string::npos);
+        assert(res1024.source.find("(tile_iter & 15u)") != std::string::npos);
+        assert(res1024.source.find("for (uint32_t u = 0u; u < 4u; ++u)") != std::string::npos);
+        if (is_ung) {
+            assert(res1024.source.find("cached_all_const") != std::string::npos);
+        }
+
+        // Adding DELTA_FOR forces safe fallback to 256ULL tile loop.
+        ir.columns[0].comp_enc_mask = static_cast<uint8_t>(kStageCompEncBp | kStageCompEncDeltaFor);
+        const auto res256 = CanonicalizeAndEmit(emitter, ir);
+        assert(res256.ok);
+        AssertPortableSource(res256.source);
+        assert(res256.source.find("block_row += 256ULL") != std::string::npos);
+        assert(res256.source.find("computeBlockChunk(num_rows, 256ULL") != std::string::npos);
+        assert(res256.source.find("(tile_iter & 63u)") != std::string::npos);
+    }
+
+    // 2. Filtered 3-agg UNGROUPED_A0 activates LaneRefill cleanly.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_UNGROUPED;
+        ir.columns = {
+            {TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 0u, 0u, kStageNoReg, kStageCompEncBp},
+            {TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 1u, 0u, kStageNoReg, kStageCompEncBp},
+            {TENZZA_DTYPE_F64, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 2u, 0u, kStageNoReg, kStageCompEncUncomp},
+        };
+        ir.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_I32),
+            {TENZZA_EOP_CONSTANT, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I32, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+            {TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+            MakeColInstr(3u, 1u, TENZZA_DTYPE_I32),
+            MakeColInstr(4u, 2u, TENZZA_DTYPE_F64),
+        };
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 2u, kStageNoSlot, 0u, 0u});
+        ir.sink.kind = StageKind::AGG_UNGROUPED;
+        ir.sink.agg_mode = StageAggMode::UNGROUPED_A0;
+        ir.sink.num_aggs = 3u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[1] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I32, TENZZA_DTYPE_I128, 3u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[2] = {TENZZA_AGG_OP_AVG, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64, 4u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        const auto res = CanonicalizeAndEmit(emitter, ir);
+        assert(res.ok);
+        AssertPortableSource(res.source);
+        assert(res.source.find("LaneRefillSmem") != std::string::npos);
+        assert(res.source.find("flush_refill();") != std::string::npos);
+        assert(res.source.find("laneRefillPush(") != std::string::npos);
+    }
+
+    // 3. BlockTopKSink CTA worst-threshold pre-filter + 1024ULL tile / DELTA_FOR 256ULL fallback.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::TOPN_BLOCK;
+        ir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FIXED_COMP_REF, 0u, 0u, 0u, 0u, kStageNoReg, kStageCompEncBp}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::TOPN_BLOCK;
+        ir.sink.limit_k = 10u;
+        ir.sink.num_order_keys = 1u;
+        ir.sink.order_keys[0] = {0u, 0u, 0u, 0u, TENZZA_DTYPE_I64};
+        const auto res1024 = CanonicalizeAndEmit(emitter, ir);
+        assert(res1024.ok);
+        AssertPortableSource(res1024.source);
+        assert(res1024.source.find("block_row += 1024ULL") != std::string::npos);
+        assert(res1024.source.find("thr_full") != std::string::npos);
+        assert(res1024.source.find("s_tile_any") != std::string::npos);
+        assert(res1024.source.find("eval_row") != std::string::npos);
+
+        ir.columns[0].comp_enc_mask = static_cast<uint8_t>(kStageCompEncBp | kStageCompEncDeltaFor);
+        const auto res256 = CanonicalizeAndEmit(emitter, ir);
+        assert(res256.ok);
+        assert(res256.source.find("block_row += 256ULL") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1274,6 +1380,7 @@ int main() {
     TestNarrow64ToI192Arithmetic();
     TestOp2SkewResistantParity();
     TestPostAggFinalizeAndMultiSink();
+    TestPerfGateCodegenInvariants();
     std::puts("stage_sink_test: ALL PASSED");
     return 0;
 }
