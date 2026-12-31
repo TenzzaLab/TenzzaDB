@@ -23,14 +23,18 @@ inline StageInlineStrPredDev MakeDictBitmapPredDev(const uint64_t *bm, uint32_t 
 }
 inline StageInlineStrPredDev MakeFlatShortStrPredDev(const uint32_t *offs, const uint8_t *chars, const uint64_t *valid,
                                                      StageFlatShortStrOp op, const void *pat, uint8_t len, bool inv = false) noexcept {
-    StageInlineStrPredDev d{offs, chars, valid, 0ULL, 0ULL, 0u, static_cast<uint8_t>(op), static_cast<uint8_t>(inv), len, 0u};
+    const uint8_t eff_len = (len > 0u && !pat) ? 0xFFu : len;
+    StageInlineStrPredDev d{offs, chars, valid, 0ULL, 0ULL, 0u, static_cast<uint8_t>(op), static_cast<uint8_t>(inv), eff_len, 0u};
     for (uint8_t i = 0u; i < len && i < 16u && pat; ++i)
         (i < 8u ? d.pat_lo : d.pat_hi) |= static_cast<uint64_t>(static_cast<const uint8_t *>(pat)[i]) << ((i & 7u) * 8u);
     return d;
 }
 void EmitInlineStrPredDevStruct(std::string &out);
-inline void AppendInlineStrPredParamIfNeeded(const BrickEmitContext &ctx, std::vector<std::string> &p) {
-    if (!ctx.ir.inline_str_preds.empty()) p.push_back(ctx.dialect.ConstPtr("StageInlineStrPredDev") + " d_inline_spreds");
+inline void AppendInlineStrPredParamIfNeeded(BrickEmitContext &ctx, std::vector<std::string> &p) {
+    if (!ctx.ir.inline_str_preds.empty()) {
+        ctx.flags.inline_str_pred_struct = true;
+        p.push_back(ctx.dialect.ConstPtr("StageInlineStrPredDev") + " d_inline_spreds");
+    }
 }
 class DictBitmapPredBrick { public:
     static void EmitDeviceHelpers(std::string &out);

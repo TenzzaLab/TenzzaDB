@@ -892,6 +892,7 @@ struct StageCompiledAggRun {
 template <typename T>
 inline bool StageArrayIntoBump(const T *src, uint32_t count, BumpAlloc &ba, uint8_t *hs, size_t &ho, hipStream_t st, T *&dst) {
     if (!count) return true;
+    if (!src) return false;
     dst = ba.Alloc<T>(count);
     if (!dst) return false;
     const size_t nb = static_cast<size_t>(count) * sizeof(T);
@@ -900,6 +901,30 @@ inline bool StageArrayIntoBump(const T *src, uint32_t count, BumpAlloc &ba, uint
     ho += AlignUp(nb);
     return true;
 }
+
+struct StageScratchCtx {
+    DefaultStreamFence fence;
+    tenzza::runtime::arena_pool::ExecSlotLease lease;
+    std::vector<uint8_t> h_vec;
+    StreamScopedDeviceBuf dev_buf;
+    StreamSyncGuard sg;
+    hipStream_t stream = nullptr;
+    uint8_t *d_base = nullptr, *h_stage = nullptr;
+    size_t d_cap = 0u;
+    bool Acquire(size_t stage_b, size_t host_b, hipStream_t caller_st, int32_t dev_id) {
+        if (caller_st != nullptr || tenzza::runtime::lock_order::CurrentThreadLockState().exec_slot_depth > 0u) {
+            stream = caller_st; size_t sd_b = 0u;
+            if (!AllocAlignedDeviceBuf(dev_buf, sd_b, stage_b, dev_id, stream)) return false;
+            h_vec.assign(host_b, 0u);
+            d_base = dev_buf.As<uint8_t>(); d_cap = sd_b; h_stage = h_vec.data();
+            sg.Arm(stream, dev_id, true); return true;
+        }
+        lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, stage_b, dev_id);
+        if (!lease || !lease.Ensure(stage_b, host_b, dev_id) || !fence.Wait(lease.stream(), caller_st, dev_id)) return false;
+        stream = lease.stream(); d_base = lease.d_base(); d_cap = lease.d_cap(); h_stage = lease.h_meta();
+        sg.Arm(stream, dev_id, true); return true;
+    }
+};
 
 inline void FillFinalAggDescs(const StageSinkSpec &sink, const TenzzaAggResultDesc *res, detail::FusedFinalAggDesc *dst) {
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
@@ -933,11 +958,10 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
         if (c.vram_budget_bytes && static_cast<uint64_t>(stage_bytes) > c.vram_budget_bytes) return TENZZA_AGG_OK;
         const size_t host_bytes = std::max<size_t>(4096u, kcols_bytes + probe_bytes + spred_bytes + AlignUp(const_bytes) +
             AlignUp(sizeof(detail::FusedA0FinalPlan)) + (any_distinct ? AlignUp(sizeof(StageAggSoaDev)) : 0u) + kAlign * 2u);
-        DefaultStreamFence fence;
-        auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
-        if (!lease || !lease.Ensure(stage_bytes, host_bytes, device_id) || !fence.Wait(lease.stream(), c.caller_stream, device_id)) return TENZZA_AGG_OK;
-        hipStream_t stream = lease.stream();
-        BumpAlloc ba(lease.d_base(), lease.d_cap()); uint8_t *h_stage = lease.h_meta(); size_t h_off = 0u;
+        StageScratchCtx sc;
+        if (!sc.Acquire(stage_bytes, host_bytes, c.caller_stream, device_id)) return TENZZA_AGG_OK;
+        hipStream_t stream = sc.stream;
+        BumpAlloc ba(sc.d_base, sc.d_cap); uint8_t *h_stage = sc.h_stage; size_t h_off = 0u;
         StageKernelCols *d_kcols = nullptr; StageDeviceHashTableView *d_probes = nullptr; StageInlineStrPredDev *d_spreds = nullptr;
         if (!StageKernelColsIntoBump(c.h_kcols, ba, h_stage, h_off, stream, d_kcols) ||
             !StageArrayIntoBump(c.h_probes, num_probes, ba, h_stage, h_off, stream, d_probes) ||
@@ -961,7 +985,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
             if ((c.vram_budget_bytes && static_cast<uint64_t>(stage_bytes + dneed) > c.vram_budget_bytes) ||
                 !AllocAlignedDeviceBuf(dist_buf, dist_bytes, dneed, device_id, stream)) return TENZZA_AGG_OK;
             BumpAlloc dba(dist_buf.As<uint8_t>(), dist_bytes); StageAggSoaDev h_dsoa{};
-            dist_sg.Arm(stream); std::memcpy(h_stage + off_flags, &dcap, sizeof(uint64_t));
+            dist_sg.Arm(stream, device_id, true); std::memcpy(h_stage + off_flags, &dcap, sizeof(uint64_t));
             for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
                 if (sink.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
                 auto &p = h_dsoa.ptrs[a];
@@ -993,15 +1017,15 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
                 if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_flags, d_flags, sizeof(h_pre), hipMemcpyDeviceToHost, stream)) ||
                     HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_OK;
                 std::memcpy(h_pre, h_stage + off_flags, sizeof(h_pre));
-                if (h_pre[1]) { dist_sg.Disarm(); return TENZZA_AGG_OK; }
-                if (h_pre[0]) { dist_sg.Disarm(); PropagateExternalOverflow(stream, c.d_ext_ovf); *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
+                if (h_pre[1]) { dist_sg.Disarm(); sc.sg.Disarm(); return TENZZA_AGG_OK; }
+                if (h_pre[0]) { dist_sg.Disarm(); sc.sg.Disarm(); PropagateExternalOverflow(stream, c.d_ext_ovf); *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
             }
         }
         detail::LaunchFusedA0Finalize(stream, d_fplan, d_partials, nblocks, &d_flags[2], &d_flags[0]);
         uint32_t h_flags[kStageMaxAggs + 4u]{};
         if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_flags, d_flags, sizeof(h_flags), hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_OK;
-        dist_sg.Disarm(); std::memcpy(h_flags, h_stage + off_flags, sizeof(h_flags));
+        dist_sg.Disarm(); sc.sg.Disarm(); std::memcpy(h_flags, h_stage + off_flags, sizeof(h_flags));
         if (h_flags[1]) return TENZZA_AGG_OK;
         if (tenzza::runtime::IsActiveThreadCancelled()) { *out_handled = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
         if (h_flags[0]) { PropagateExternalOverflow(stream, c.d_ext_ovf); *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
@@ -1025,11 +1049,10 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
     if (rows == 0ULL) return set_empty_grouped(0ULL);
     const size_t meta_bytes = kcols_bytes + probe_bytes + spred_bytes + AlignUp(const_bytes) + AlignUp(sizeof(StageAggSoaDev)) +
                               AlignUp(sizeof(detail::FusedBFinalPlan)) + kAlign * 4u;
-    DefaultStreamFence fence;
-    auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, meta_bytes, device_id);
-    if (!lease || !lease.Ensure(meta_bytes, std::max<size_t>(4096u, meta_bytes), device_id) || !fence.Wait(lease.stream(), c.caller_stream, device_id)) return TENZZA_AGG_OK;
-    hipStream_t stream = lease.stream();
-    BumpAlloc mba(lease.d_base(), lease.d_cap()); uint8_t *h_stage = lease.h_meta(); size_t h_off = 0u;
+    StageScratchCtx sc;
+    if (!sc.Acquire(meta_bytes, std::max<size_t>(4096u, meta_bytes), c.caller_stream, device_id)) return TENZZA_AGG_OK;
+    hipStream_t stream = sc.stream;
+    BumpAlloc mba(sc.d_base, sc.d_cap); uint8_t *h_stage = sc.h_stage; size_t h_off = 0u;
     if (c.h_sstr_desc && sink.key_is_short_str128[0] != 0u) {
         StageVarcharFlatDescDev *d_sstr_desc = nullptr;
         if (!StageArrayIntoBump(c.h_sstr_desc, 1u, mba, h_stage, h_off, stream, d_sstr_desc)) return TENZZA_AGG_OK;
@@ -1093,7 +1116,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
         }
         if (!AllocAlignedDeviceBuf(d_soa_buf, d_soa_bytes, soa_bytes + kAlign, device_id, stream)) return TENZZA_AGG_OK;
         peak_bytes = std::max(peak_bytes, meta_bytes + need_total);
-        BumpAlloc sba(d_soa_buf.As<uint8_t>(), d_soa_bytes); sync_guard.Arm(stream);
+        BumpAlloc sba(d_soa_buf.As<uint8_t>(), d_soa_bytes); sc.sg.Arm(stream, device_id, true); sync_guard.Arm(stream, device_id, true);
         if (!AllocInitSoa(sink, total_slots, distinct_cap, h_stage + off_dcap, sba, stream, h_soa)) return TENZZA_AGG_OK;
         if (!reuse_shared_ht) {
             if (key_words == 1u && (HipFail(hipMemsetAsync(d_ht_k0, 0xFF, static_cast<size_t>(ht_cap) * 8u, stream)) || HipFail(hipMemsetAsync(d_ht_rep, 0xFF, static_cast<size_t>(total_slots) * 4u, stream)))) return TENZZA_AGG_OK;
@@ -1139,7 +1162,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
         uint32_t h_f[3]{};
         if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_flags, d_flags, sizeof(h_f), hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_OK;
-        sync_guard.Disarm(); std::memcpy(h_f, h_stage + off_flags, sizeof(h_f));
+        sync_guard.Disarm(); sc.sg.Disarm(); std::memcpy(h_f, h_stage + off_flags, sizeof(h_f));
         if (tenzza::runtime::IsActiveThreadCancelled()) { *out_handled = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
         if (h_f[0]) { PropagateExternalOverflow(stream, c.d_ext_ovf); *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
         if (h_f[1]) { if (!reuse_shared_ht && !is_direct && !any_checked_i128 && h_f[1] == 1u && ht_cap < c.max_ht_cap) { ht_cap = c.max_ht_cap; continue; } return TENZZA_AGG_OK; }
@@ -1178,7 +1201,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
         }
     }
     FillFinalAggDescs(sink, result_inout, h_fplan.aggs);
-    std::memcpy(h_stage + off_fplan, &h_fplan, sizeof(detail::FusedBFinalPlan)); sync_guard.Arm(stream);
+    std::memcpy(h_stage + off_fplan, &h_fplan, sizeof(detail::FusedBFinalPlan)); sc.sg.Arm(stream, device_id, true); sync_guard.Arm(stream, device_id, true);
     if (HipFail(hipMemcpyAsync(d_fplan, h_stage + off_fplan, sizeof(detail::FusedBFinalPlan), hipMemcpyHostToDevice, stream)) ||
         HipFail(hipMemsetAsync(&d_flags[3], 0, (kModeBFlagsCount - 3u) * sizeof(uint32_t), stream))) return TENZZA_AGG_OK;
     if (!reuse_shared_ht) detail::LaunchFusedBCompactSlots(stream, GridFor(ht_cap + extra_slots), d_ht_k0, d_ht_rep, ht_cap, extra_slots, key_words, occ_buf.As<uint32_t>(), &d_flags[3]);
@@ -1187,7 +1210,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
     uint32_t h_fin[kModeBFlagsCount]{};
     if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_flags, d_flags, sizeof(h_fin), hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_OK;
-    sync_guard.Disarm(); std::memcpy(h_fin, h_stage + off_flags, sizeof(h_fin));
+    sync_guard.Disarm(); sc.sg.Disarm(); std::memcpy(h_fin, h_stage + off_flags, sizeof(h_fin));
     if (h_fin[0]) { PropagateExternalOverflow(stream, c.d_ext_ovf); *out_handled = true; return TENZZA_AGG_ERR_OVERFLOW; }
     if (h_fplan.has_out_keys) {
         for (uint32_t k = 0u; k < sink.num_keys; ++k) {
@@ -1221,11 +1244,9 @@ TenzzaExprStatus RunCompiledStageFilterBitmask(const StageLiteralBindings &bindi
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
     const size_t kcols_bytes = StageKernelColsStageBytes(h_kcols), const_bytes = std::max<size_t>(1u, bindings.words.size()) * 8u;
     const size_t stage_bytes = kcols_bytes + (num_spreds ? AlignUp(num_spreds * sizeof(StageInlineStrPredDev)) : 0u) + AlignUp(const_bytes) + kAlign;
-    DefaultStreamFence fence;
-    auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
-    if (!lease || !lease.Ensure(stage_bytes, std::max<size_t>(4096u, stage_bytes + kAlign), device_id) ||
-        !fence.Wait(lease.stream(), static_cast<hipStream_t>(caller_stream_or_null), device_id)) return TENZZA_EXPR_OK;
-    hipStream_t stream = lease.stream(); BumpAlloc ba(lease.d_base(), lease.d_cap()); uint8_t *h_stage = lease.h_meta(); size_t h_off = 0u;
+    StageScratchCtx sc;
+    if (!sc.Acquire(stage_bytes, std::max<size_t>(4096u, stage_bytes + kAlign), static_cast<hipStream_t>(caller_stream_or_null), device_id)) return TENZZA_EXPR_OK;
+    hipStream_t stream = sc.stream; BumpAlloc ba(sc.d_base, sc.d_cap); uint8_t *h_stage = sc.h_stage; size_t h_off = 0u;
     StageKernelCols *d_kcols = nullptr; StageInlineStrPredDev *d_spreds = nullptr;
     if (!StageKernelColsIntoBump(h_kcols, ba, h_stage, h_off, stream, d_kcols) ||
         !StageArrayIntoBump(h_spreds, num_spreds, ba, h_stage, h_off, stream, d_spreds)) return TENZZA_EXPR_OK;
@@ -1239,11 +1260,11 @@ TenzzaExprStatus RunCompiledStageFilterBitmask(const StageLiteralBindings &bindi
     uint32_t *d_flags_ptr = d_status->flags; const uint32_t *d_abort_flag = const_cast<const uint32_t *>(tenzza::runtime::GetActiveThreadCancelFlag());
     const uint8_t *d_string_preds = d_string_preds_or_null;
     void *kargs[] = {&d_kcols, &d_consts, &d_in_filt, &num_rows_arg, &d_dst_arg, &d_pop_ptr, &d_flags_ptr, &d_abort_flag, &d_string_preds, &d_spreds};
-    if (!module->Launch(grid, kStageBlockThreads, stream, kargs)) { (void)hipStreamSynchronize(stream); return TENZZA_EXPR_OK; }
+    if (!module->Launch(grid, kStageBlockThreads, stream, kargs)) return TENZZA_EXPR_OK;
     StageFilterStatusDev h_status{};
     if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_status, d_status, sizeof(StageFilterStatusDev), hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_OK;
-    std::memcpy(&h_status, h_stage + off_status, sizeof(StageFilterStatusDev));
+    sc.sg.Disarm(); std::memcpy(&h_status, h_stage + off_status, sizeof(StageFilterStatusDev));
     if (h_status.flags[1]) return TENZZA_EXPR_OK;
     if (tenzza::runtime::IsActiveThreadCancelled()) { *out_handled = true; return TENZZA_EXPR_ERR_KERNEL_LAUNCH; }
     if (h_status.flags[0]) { *out_handled = true; return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE; }
@@ -1940,31 +1961,12 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc, int32_t devi
     const size_t kcols_b = StageKernelColsStageBytes(h_kcols), const_b = std::max<size_t>(1u, built.bindings.words.size()) * sizeof(uint64_t);
     const size_t stage_b = kcols_b + AlignUp(const_b) + 3u * AlignUp((hist_n + 1u) * sizeof(uint32_t)) + AlignUp((nb + 1u) * sizeof(uint32_t)) + AlignUp(scan_tb) + kAlign * 2u;
     const size_t host_b = std::max<size_t>(4096u, kcols_b + AlignUp(const_b) + AlignUp((nb + 1u) * sizeof(uint32_t)) + kAlign);
-    // Never re-acquire an ExecContextSlot when caller already owns a stream (prevents
-    // recursive ExecContextSlot abort/deadlock under TENZZA_LOCK_ORDER_STRICT=1).
-    std::vector<uint8_t> h_stage_vec;
-    tenzza::runtime::arena_pool::ExecSlotLease lease;
-    StreamScopedDeviceBuf stage_dev(device_id, nullptr);
-    StreamScopedDeviceBuf rids64_buf(device_id, nullptr);
-    hipStream_t stream = static_cast<hipStream_t>(desc.caller_stream_or_null);
-    uint8_t *d_base = nullptr, *h_stage = nullptr;
-    size_t d_cap = 0u;
-    if (stream != nullptr) {
-        size_t sd_b = 0u;
-        if (!AllocAlignedDeviceBuf(stage_dev, sd_b, stage_b, device_id, stream)) return true;
-        h_stage_vec.assign(host_b, 0u);
-        d_base = stage_dev.As<uint8_t>(); d_cap = sd_b; h_stage = h_stage_vec.data();
-    } else {
-        DefaultStreamFence fence;
-        lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
-            tenzza::runtime::arena_pool::ExecLane::FAST, stage_b, device_id);
-        if (!lease || !lease.Ensure(stage_b, host_b, device_id)) return true;
-        stream = lease.stream();
-        if (!fence.Wait(stream, device_id)) return true;
-        d_base = lease.d_base(); d_cap = lease.d_cap(); h_stage = lease.h_meta();
-    }
-    StreamSyncGuard sg(stream);
-    BumpAlloc ba(d_base, d_cap); size_t h_off = 0u; StageKernelCols *d_kcols = nullptr;
+    StageScratchCtx sc;
+    if (!sc.Acquire(stage_b, host_b, static_cast<hipStream_t>(desc.caller_stream_or_null), device_id)) return true;
+    hipStream_t stream = sc.stream;
+    StreamScopedDeviceBuf rids64_buf(device_id, stream);
+    StreamSyncGuard sg(stream, device_id, true);
+    BumpAlloc ba(sc.d_base, sc.d_cap); uint8_t *h_stage = sc.h_stage; size_t h_off = 0u; StageKernelCols *d_kcols = nullptr;
     if (!StageKernelColsIntoBump(h_kcols, ba, h_stage, h_off, stream, d_kcols)) return true;
     auto *d_consts = ba.Alloc<uint64_t>(std::max<size_t>(1u, built.bindings.words.size()));
     auto *d_bhist = ba.Alloc<uint32_t>(hist_n + 1u), *d_chist = ba.Alloc<uint32_t>(hist_n + 1u), *d_boff = ba.Alloc<uint32_t>(hist_n + 1u), *d_poff = ba.Alloc<uint32_t>(nb + 1u), *d_flags = ba.Alloc<uint32_t>(4u);
@@ -1983,7 +1985,7 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc, int32_t devi
     RadixUntransposeOffsKernel<<<GridFor(hist_n + nb + 1u), kStageBlockThreads, 0, stream>>>(d_bhist, grid, nb, d_boff, d_poff);
     if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_poff, d_poff, (nb + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipMemcpyAsync(h_stage + off_flags, d_flags, sizeof(hf), hipMemcpyDeviceToHost, stream)) || HipFail(hipStreamSynchronize(stream))) return true;
-    sg.Disarm(); std::memcpy(hf, h_stage + off_flags, sizeof(hf));
+    sg.Disarm(); sc.sg.Disarm(); std::memcpy(hf, h_stage + off_flags, sizeof(hf));
     if (tenzza::runtime::IsActiveThreadCancelled()) { if (out_cancelled) *out_cancelled = true; return false; }
     if (hf[0] || hf[1]) return true;
     h_part_offsets_out.resize(nb + 1u); std::memcpy(h_part_offsets_out.data(), h_stage + off_poff, (nb + 1u) * sizeof(uint32_t));
@@ -1991,11 +1993,11 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc, int32_t devi
     if (!total_pass) { *out_handled = true; return true; }
     size_t r64_b = 0u;
     if (!AllocAlignedDeviceBuf(rids64_buf, r64_b, static_cast<size_t>(total_pass) * sizeof(uint64_t), device_id, stream)) return true;
-    sg.Arm(stream); d_rids64 = rids64_buf.As<uint64_t>(); pmode = 1u;
+    sc.sg.Arm(stream, device_id, true); sg.Arm(stream, device_id, true); d_rids64 = rids64_buf.As<uint64_t>(); pmode = 1u;
     if (!module->Launch(grid, kStageBlockThreads, stream, kargs)) return true;
     RadixNarrowRidsKernel<<<GridFor(total_pass), kStageBlockThreads, 0, stream>>>(d_rids64, total_pass, d_out_rids_u32);
     if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(h_stage + off_flags, d_flags, sizeof(hf), hipMemcpyDeviceToHost, stream)) || HipFail(hipStreamSynchronize(stream))) return true;
-    sg.Disarm(); std::memcpy(hf, h_stage + off_flags, sizeof(hf));
+    sg.Disarm(); sc.sg.Disarm(); std::memcpy(hf, h_stage + off_flags, sizeof(hf));
     if (tenzza::runtime::IsActiveThreadCancelled()) { if (out_cancelled) *out_cancelled = true; return false; }
     if (hf[0] || hf[1]) return true;
     *out_handled = true; return true;
@@ -2005,46 +2007,97 @@ bool TryRunStageInlineStrPredFilterAgg(const StageInlineStrPredRunDesc &desc, in
                                        bool *out_handled, int32_t *out_status) {
     if (out_handled) *out_handled = false;
     if (out_status) *out_status = 0;
-    if (!out_handled || !desc.canonical_ir || !desc.input_table || !RtcAvailable()) return true;
+    if (!out_handled || tenzza::runtime::IsSpecializationsDisabledEffective(nullptr) ||
+        !desc.canonical_ir || !desc.input_table || !RtcAvailable()) return true;
     const StageIR &ir = *desc.canonical_ir;
     const uint32_t n_sp = static_cast<uint32_t>(ir.inline_str_preds.size());
     std::string err, arch;
-    if ((n_sp > 0u && !desc.inline_spreds) || !ir.probes.empty() || ir.num_string_preds != 0u ||
+    if ((n_sp > 0u && !desc.inline_spreds) || !ir.probes.empty() || ir.num_string_preds != 0u || ir.sip_bloom.enabled != 0u ||
         (ir.kind != StageKind::FILTER_BITMASK && ir.kind != StageKind::AGG_UNGROUPED && ir.kind != StageKind::AGG_GROUPED) ||
         !ValidateStageIR(ir, err) || (ir.col_loads.entries.empty() && !ir.columns.empty())) return true;
+    const StageSignature expected_sig = ComputeStageIRSignature(ir);
+    if (desc.signature.lo != expected_sig.lo || desc.signature.hi != expected_sig.hi) return true;
+    uint32_t need_c = 0u;
+    for (const auto &ins : ir.instrs) if (ins.const_slot_idx != kStageNoSlot) need_c = std::max<uint32_t>(need_c, static_cast<uint32_t>(ins.const_slot_idx) + ((ins.result_dtype == TENZZA_DTYPE_I128) ? 2u : 1u));
+    for (const auto &il : ir.in_lists) need_c = std::max<uint32_t>(need_c, static_cast<uint32_t>(il.const_base_slot) + il.num_values);
+    if (need_c > 0u && (!desc.bindings || desc.bindings->words.size() < need_c)) return true;
     const uint64_t rows = desc.input_table->row_count;
-    if (rows >= static_cast<uint64_t>(kStageClaimingRow) || (desc.input_table->num_cols && !desc.input_table->cols)) return true;
-    if (ir.kind == StageKind::FILTER_BITMASK && rows > 0ULL && !desc.d_dst_bits_or_null) return true;
-    if (ir.kind != StageKind::FILTER_BITMASK && (!desc.agg_result_or_null || !desc.agg_result_or_null->out_agg_cols)) return true;
+    if (rows >= static_cast<uint64_t>(kStageClaimingRow) || (desc.input_table->num_cols && !desc.input_table->cols) ||
+        ((ir.has_input_filter_bitmask != 0u || ir.sink.has_global_filter_bitmask != 0u) && rows > 0ULL && !desc.d_in_filter_bits_or_null)) return true;
+    for (uint32_t i = 0u; i < n_sp; ++i) {
+        const auto &ir_sp = ir.inline_str_preds[i]; const auto &sp = desc.inline_spreds[i];
+        if (ir_sp.kind == StageInlineStrPredKind::FLAT_SHORT_STR) {
+            if (sp.pat_len > 16u || sp.op > 2u || sp.op != ir_sp.op || (sp.invert != 0u) != (ir_sp.invert != 0u) || (rows > 0ULL && !sp.ptr0)) return true;
+        } else if (sp.op != 0u || (sp.invert != 0u) != (ir_sp.invert != 0u) || (rows > 0ULL && sp.card_or_len > 0u && !sp.ptr0)) return true;
+    }
+    StageKeyPackPlan kp{};
+    if (ir.kind == StageKind::FILTER_BITMASK) {
+        if (rows > 0ULL && !desc.d_dst_bits_or_null) return true;
+    } else {
+        const TenzzaAggResultDesc *ar = desc.agg_result_or_null;
+        if (!ar || !ar->out_agg_cols || (ir.kind == StageKind::AGG_UNGROUPED && ar->capacity_groups < 1ULL)) return true;
+        for (uint32_t a = 0u; a < ir.sink.num_aggs; ++a) {
+            const auto &ag = ir.sink.aggs[a]; const auto &oav = ar->out_agg_cols[a];
+            if (ag.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT || ag.checked_i128 != 0u || ag.has_filter_mask != 0u ||
+                ag.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128 || ag.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128 ||
+                oav.storage_kind != TENZZA_STORAGE_FLAT || !ValidateAggOutputDType(ag.agg_op, ag.val_dtype, oav.dtype) ||
+                (ar->capacity_groups > 0ULL && !oav.d_data)) return true;
+        }
+        if (ir.kind == StageKind::AGG_GROUPED) {
+            if (!ar->out_key_cols || ir.sink.agg_mode == StageAggMode::DIRECT_ARRAY || !ComputeStageKeyPackPlan(ir.sink, kp, err)) return true;
+            for (uint32_t k = 0u; k < ir.sink.num_keys; ++k) {
+                const auto &okv = ar->out_key_cols[k];
+                const int32_t exp_dt = (ir.sink.key_is_dict_u32[k] != 0u) ? TENZZA_DTYPE_U32 : ir.sink.key_dtypes[k];
+                if (kp.fields[k].requires_rep_gather != 0u || ir.sink.key_is_short_str128[k] != 0u ||
+                    (ir.sink.key_is_dict_u32[k] != 0u && okv.dtype == TENZZA_DTYPE_VARCHAR) ||
+                    okv.storage_kind != TENZZA_STORAGE_FLAT || okv.dtype != exp_dt ||
+                    (ar->capacity_groups > 0ULL && !okv.d_data)) return true;
+            }
+        }
+    }
     int dev_count = 0, prev_dev = -1;
     if (HipFail(hipGetDeviceCount(&dev_count)) || device_id < 0 || device_id >= dev_count) return true;
-    if (tenzza::runtime::IsActiveThreadCancelled()) { *out_handled = true; if (out_status) *out_status = TENZZA_EXPR_ERR_KERNEL_LAUNCH; return false; }
-    if (ir.kind == StageKind::FILTER_BITMASK && rows == 0ULL) { if (desc.out_popcount_or_null) *desc.out_popcount_or_null = 0ULL; *out_handled = true; return true; }
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        *out_handled = true;
+        if (out_status) *out_status = (ir.kind == StageKind::FILTER_BITMASK) ? static_cast<int32_t>(TENZZA_EXPR_ERR_KERNEL_LAUNCH) : static_cast<int32_t>(TENZZA_AGG_ERR_KERNEL_LAUNCH);
+        return false;
+    }
     StageGpuColTable col_tbl{}; col_tbl.row_count = rows; col_tbl.device_id = device_id;
     StageKernelColsHost h_kcols{}; h_kcols.flat.resize(ir.col_loads.Size());
     for (std::size_t lid = 0u; lid < ir.col_loads.Size(); ++lid) {
         const auto &e = ir.col_loads.entries[lid];
         if (e.orig_col_idx >= desc.input_table->num_cols) return true;
         const TenzzaColumnView &cv = desc.input_table->cols[e.orig_col_idx];
-        if (e.source_kind == StageSourceKind::FLAT && e.dtype == TENZZA_DTYPE_VARCHAR) continue;
+        if (cv.row_count != rows || cv.d_indexed_row_ids != nullptr) return true;
+        const uint8_t cv_nulls = (cv.has_nulls != 0u || cv.d_valid_bits != nullptr) ? 1u : 0u;
         uint32_t ridx = 0u; detail::FusedDictKeyMeta dm{};
-        if (e.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) {
-            if (rows > 0ULL && !cv.d_dict_codes) return true;
+        if (e.source_kind == StageSourceKind::FLAT && e.dtype == TENZZA_DTYPE_VARCHAR) {
+            if (cv.storage_kind != TENZZA_STORAGE_FLAT || cv.dtype != TENZZA_DTYPE_VARCHAR || (e.has_nulls == 0u && cv_nulls != 0u)) return true;
+        } else if (e.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) {
+            if (cv.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT || cv.dtype != TENZZA_DTYPE_VARCHAR ||
+                cv.dict_is_canonical == 0u || cv.d_dict_valid_bits != nullptr || (rows > 0ULL && !cv.d_dict_codes) ||
+                (e.has_nulls == 0u && cv_nulls != 0u)) return true;
             h_kcols.flat[lid] = {cv.d_dict_codes, (e.has_nulls != 0u) ? static_cast<const void *>(cv.d_valid_bits) : nullptr};
         } else if (e.source_kind == StageSourceKind::VARCHAR_DICT_REF) {
-            if (!ResolveDictVarcharCol(col_tbl, cv, ridx, dm)) return true;
+            if (cv.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF || !ResolveDictVarcharCol(col_tbl, cv, ridx, dm) ||
+                (e.has_nulls == 0u && col_tbl.host_inputs[ridx].col.has_nulls != 0u)) return true;
             h_kcols.flat[lid] = col_tbl.flat_args[ridx];
         } else if (e.source_kind == StageSourceKind::FLAT || e.source_kind == StageSourceKind::FIXED_COMP_REF) {
-            if (!col_tbl.ResolveScalarView(cv, e.dtype, ridx) || col_tbl.host_inputs[ridx].col.source_kind != e.source_kind) return true;
+            const int32_t want_sk = (e.source_kind == StageSourceKind::FLAT) ? TENZZA_STORAGE_FLAT : TENZZA_STORAGE_FIXED_COMP_REF;
+            if (cv.storage_kind != want_sk || !col_tbl.ResolveScalarView(cv, e.dtype, ridx)) return true;
+            const auto &rc = col_tbl.host_inputs[ridx].col;
+            if (rc.source_kind != e.source_kind || (e.has_nulls == 0u && (rc.has_nulls != 0u || (e.source_kind == StageSourceKind::FLAT && cv_nulls != 0u))) ||
+                (e.source_kind == StageSourceKind::FIXED_COMP_REF && e.comp_enc_mask != 0u && (rc.comp_enc_mask & ~e.comp_enc_mask) != 0u)) return true;
             h_kcols.flat[lid] = col_tbl.flat_args[ridx];
             if (e.source_kind == StageSourceKind::FIXED_COMP_REF) h_kcols.comp.push_back(col_tbl.comp_args[ridx]);
         } else return true;
     }
+    if (ir.kind == StageKind::FILTER_BITMASK && rows == 0ULL) { if (desc.out_popcount_or_null) *desc.out_popcount_or_null = 0ULL; *out_handled = true; return true; }
     (void)hipGetDevice(&prev_dev); if (HipFail(hipSetDevice(device_id))) return true;
     RestoreActiveDevice restore_dev{prev_dev, prev_dev >= 0 && prev_dev != device_id};
     if (!ResolveArchHint(device_id, arch)) return true;
     std::shared_ptr<CompiledJitModule> module;
-    if (!StageCacheStatusHasModule(AcquireStageModule(ir, desc.signature, device_id, arch, desc.force_sync_compile || ShouldBlockStageCompile(), module, true, true)) || !module) return true;
+    if (!StageCacheStatusHasModule(AcquireStageModule(ir, expected_sig, device_id, arch, desc.force_sync_compile || ShouldBlockStageCompile(), module, true, true)) || !module) return true;
     const StageLiteralBindings empty_b{};
     const StageLiteralBindings &bind = desc.bindings ? *desc.bindings : empty_b;
     if (ir.kind == StageKind::FILTER_BITMASK) {
@@ -2054,8 +2107,6 @@ bool TryRunStageInlineStrPredFilterAgg(const StageInlineStrPredRunDesc &desc, in
         if (out_status) *out_status = static_cast<int32_t>(st);
         return st == TENZZA_EXPR_OK;
     }
-    StageKeyPackPlan kp{};
-    if (ir.kind == StageKind::AGG_GROUPED && (ir.sink.agg_mode == StageAggMode::DIRECT_ARRAY || !ComputeStageKeyPackPlan(ir.sink, kp, err))) return true;
     const uint32_t hw_grid = HardwareGridCap(tenzza::runtime::hw::GetGpuDeviceProfile(device_id));
     StageCompiledAggRun run{ir, bind, h_kcols, kp, module, rows, 0ULL, std::min<uint64_t>(rows, 1024ULL), 65536ULL, 0ULL, 0ULL,
                             desc.d_in_filter_bits_or_null, hw_grid, 0u, n_sp, static_cast<hipStream_t>(desc.caller_stream_or_null),

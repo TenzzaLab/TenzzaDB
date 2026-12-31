@@ -197,6 +197,7 @@ BrickEmitContext::BrickEmitContext(const StageIR &stage_ir, const DialectOps &di
       comp_slots(stage_ir.col_loads.Size(), kStageInvalidLoadId), in_list_bitset_ready(stage_ir.in_lists.size(), false),
       ssa_bitset_idx(stage_ir.instrs.size(), -1), const_div_idx(stage_ir.instrs.size(), -1),
       sections(), flags(sections.prelude_flags), row_var("r") {
+    if (!ir.inline_str_preds.empty()) flags.inline_str_pred_struct = true;
     for (std::size_t i = 0u; i < ir.col_loads.Size(); ++i) {
         if (ir.col_loads.entries[i].source_kind == StageSourceKind::FIXED_COMP_REF) {
             comp_slots[i] = static_cast<uint16_t>(num_comp_cols++);

@@ -1006,11 +1006,16 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                               "in_list INDEXED_GATHER index_reg undefined or non-integer"))
             return false;
     }
+    if (!ir.inline_str_preds.empty() &&
+        (ir.kind == StageKind::TOPN_BLOCK || ir.kind == StageKind::RADIX_SCATTER ||
+         ir.kind == StageKind::POST_AGG_FINALIZE || ir.kind == StageKind::MULTI_SINK))
+        return Fail(error_out, "inline_str_preds unsupported on TOPN_BLOCK/RADIX_SCATTER/POST_AGG_FINALIZE/MULTI_SINK");
     for (const auto &sp : ir.inline_str_preds) {
         if (sp.col_load_id >= col_count || sp.op > static_cast<uint8_t>(StageFlatShortStrOp::LIKE_PREFIX) || sp.pat_len > 16u)
             return Fail(error_out, "invalid inline_str_pred col_load_id/op/pat_len");
         const StageColumnInput col = GetActiveColInput(ir, sp.col_load_id);
         if (sp.kind == StageInlineStrPredKind::DICT_BITMAP) {
+            if (sp.op != 0u || sp.pat_len != 0u) return Fail(error_out, "DICT_BITMAP requires op==0 and pat_len==0");
             const auto eff = (col.source_kind == StageSourceKind::INDEXED_GATHER) ? static_cast<StageSourceKind>(col.gather_target_kind) : col.source_kind;
             if (eff != StageSourceKind::VARCHAR_DICT_REF && eff != StageSourceKind::VARCHAR_DICT_TRANSIENT) return Fail(error_out, "DICT_BITMAP requires dict column");
             if (!check_gather_col(col, "inline_str_pred gather index invalid")) return false;

@@ -168,7 +168,8 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     sec.tile_setup += "            " + dialect_.BlockBarrier() + "\n";
     sec.tile_setup += "            if (s_stop != 0u) { local_aborted = true; break; }\n";
     sec.tile_setup += "        }\n";
-    sec.tile_setup += "        const Word block_end = (block_row + 256ULL < row_end) ? (block_row + 256ULL) : row_end;\n";
+    if (ir.has_input_filter_bitmask != 0u || has_comp_smem)
+        sec.tile_setup += "        const Word block_end = (block_row + 256ULL < row_end) ? (block_row + 256ULL) : row_end;\n";
     if (ir.has_input_filter_bitmask != 0u) {
         sec.tile_setup += "        {\n";
         sec.tile_setup += "            const Word w0 = block_row >> 6u, we = (block_end + 63ULL) >> 6u;\n";
@@ -599,6 +600,7 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
             const uint32_t min_blocks = ComputeMinBlocks(canonical_ir, ctx.num_comp_cols);
             kernel_body = dialect_.KernelEntryHeader(res.entry_name, block_threads, min_blocks, params);
             kernel_body += sec.decls;
+            if (!canonical_ir.inline_str_preds.empty()) kernel_body += "    (void)d_inline_spreds;\n";
             kernel_body += sec.block_setup;
             kernel_body += "    uint32_t tile_iter = 0u;\n";
             kernel_body += "    for (Word block_row = row_begin; block_row < row_end; block_row += 256ULL, ++tile_iter) {\n";

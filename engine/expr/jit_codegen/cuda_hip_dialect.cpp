@@ -1676,7 +1676,7 @@ void CudaHipDialect::EmitPrelude(const StagePreludeFlags &raw_flags, std::string
     if (f.decimal) out += kDevDecimal;
     if (f.fast_div128) out += kDevFastDiv128;
     if (f.calendar) out += kDevCalendar;
-    if (f.inline_dict_str_pred || f.inline_flat_str_pred) EmitInlineStrPredDevStruct(out);
+    if (f.inline_str_pred_struct || f.inline_dict_str_pred || f.inline_flat_str_pred) EmitInlineStrPredDevStruct(out);
     if (f.inline_dict_str_pred) DictBitmapPredBrick::EmitDeviceHelpers(out);
     if (f.inline_flat_str_pred) FlatShortStrPredBrick::EmitDeviceHelpers(out);
     if (f.comp_cache) EmitCompCacheSupport(out, f.comp_cfg);

@@ -16,7 +16,7 @@ void DictBitmapPredBrick::EmitDeviceHelpers(std::string &out) {
 void FlatShortStrPredBrick::EmitDeviceHelpers(std::string &out) {
     out += "__device__ __forceinline__ Cell<Byte> stageEvalFlatShortStrPred(const StageInlineStrPredDev& sp, Word row) {\n"
            "    if (sp.d_valid_bits && !bitValid(sp.d_valid_bits, row)) return missing<Byte>();\n"
-           "    if (!sp.ptr0 || sp.pat_len > 16u) return missing<Byte>();\n"
+           "    if (!sp.ptr0 || sp.pat_len > 16u || sp.op > 2u) return missing<Byte>();\n"
            "    const uint32_t* offs = reinterpret_cast<const uint32_t*>(sp.ptr0);\n"
            "    const uint32_t beg = offs[row], end = offs[row + 1ULL]; if (end < beg) return missing<Byte>();\n"
            "    const uint32_t len = end - beg;\n"
