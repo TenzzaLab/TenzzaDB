@@ -104,6 +104,117 @@ class _TenzzaTableDesc(ct.Structure):
     ]
 
 
+class _TenzzaJoinKeySpec(ct.Structure):
+    _fields_ = [
+        ("build_col_idx", ct.c_uint32),
+        ("probe_col_idx", ct.c_uint32),
+        ("is_not_distinct_from", ct.c_uint8),
+        ("collation_is_non_binary", ct.c_uint8),
+        ("cmp_op", ct.c_uint8),
+        ("has_expr_key", ct.c_uint8),
+        ("build_expr_or_null", ct.c_void_p),
+        ("probe_expr_or_null", ct.c_void_p),
+    ]
+
+
+class _TenzzaJoinPlanDesc(ct.Structure):
+    _fields_ = [
+        ("join_kind", ct.c_int32),
+        ("variant_hint", ct.c_int32),
+        ("num_keys", ct.c_uint32),
+        ("is_not_distinct_from_mask", ct.c_uint32),
+        ("skew_chain_threshold", ct.c_uint32),
+        ("partition_bits", ct.c_uint32),
+        ("vram_budget_bytes", ct.c_uint64),
+        ("max_output_pairs", ct.c_uint64),
+        ("keys", ct.POINTER(_TenzzaJoinKeySpec)),
+        ("residual_expr_or_null", ct.c_void_p),
+        ("bloom_pushdown_or_null", ct.c_void_p),
+        ("enable_zero_mat_agg_sink", ct.c_uint8),
+        ("plan_flags", ct.c_uint8),
+        ("_pad", ct.c_uint8 * 6),
+        ("chained_agg_plan_or_null", ct.c_void_p),
+    ]
+
+
+class _TenzzaJoinResultDesc(ct.Structure):
+    _fields_ = [
+        ("out_match_count", ct.c_uint64),
+        ("capacity_pairs", ct.c_uint64),
+        ("executed_variant", ct.c_int32),
+        ("max_chain_len_observed", ct.c_uint32),
+        ("bloom_pruned_rows", ct.c_uint64),
+        ("d_probe_row_ids_out", ct.c_void_p),
+        ("d_build_row_ids_out", ct.c_void_p),
+        ("d_mark_values_out", ct.c_void_p),
+        ("d_mark_valid_bits_out", ct.c_void_p),
+        ("chained_agg_result_or_null", ct.c_void_p),
+    ]
+
+
+class _TenzzaAggKeySpec(ct.Structure):
+    _fields_ = [
+        ("col_idx", ct.c_uint32),
+        ("is_expr", ct.c_uint8),
+        ("collation_is_non_binary", ct.c_uint8),
+        ("seg_has_null", ct.c_uint8),
+        ("_pad", ct.c_uint8),
+        ("expr_program_or_null", ct.c_void_p),
+        ("d_rle_run_lengths_or_null", ct.c_void_p),
+        ("rle_num_runs", ct.c_uint64),
+    ]
+
+
+class _TenzzaAggSpec(ct.Structure):
+    _fields_ = [
+        ("agg_op", ct.c_int32),
+        ("value_col_idx", ct.c_uint32),
+        ("distinct_tier_hint", ct.c_int32),
+        ("collation_is_non_binary", ct.c_uint8),
+        ("has_filter_mask", ct.c_uint8),
+        ("has_expr_input", ct.c_uint8),
+        ("val_transform", ct.c_uint8),
+        ("d_filter_bitmask_or_null", ct.c_void_p),
+        ("expr_input_or_null", ct.c_void_p),
+    ]
+
+
+class _TenzzaAggPlanDesc(ct.Structure):
+    _fields_ = [
+        ("variant_hint", ct.c_int32),
+        ("num_keys", ct.c_uint32),
+        ("num_aggs", ct.c_uint32),
+        ("order_by_agg_idx", ct.c_uint32),
+        ("order_desc", ct.c_uint8),
+        ("has_limit", ct.c_uint8),
+        ("_pad", ct.c_uint8 * 2),
+        ("limit_k", ct.c_uint64),
+        ("offset_m", ct.c_uint64),
+        ("ndv_hint", ct.c_uint64),
+        ("vram_budget_bytes", ct.c_uint64),
+        ("partition_bits", ct.c_uint32),
+        ("tile_rows", ct.c_uint32),
+        ("keys", ct.POINTER(_TenzzaAggKeySpec)),
+        ("aggs", ct.POINTER(_TenzzaAggSpec)),
+        ("d_global_filter_bitmask_or_null", ct.c_void_p),
+    ]
+
+
+class _TenzzaAggResultDesc(ct.Structure):
+    _fields_ = [
+        ("out_num_groups", ct.c_uint64),
+        ("capacity_groups", ct.c_uint64),
+        ("executed_variant", ct.c_int32),
+        ("spill_triggered", ct.c_uint32),
+        ("partitions_processed", ct.c_uint32),
+        ("_pad", ct.c_uint32),
+        ("peak_scratch_bytes", ct.c_uint64),
+        ("d_rep_row_ids_out", ct.c_void_p),
+        ("out_key_cols", ct.POINTER(vm.TenzzaColumnView)),
+        ("out_agg_cols", ct.POINTER(vm.TenzzaColumnView)),
+    ]
+
+
 class _TenzzaSortKeySpec(ct.Structure):
     _fields_ = [
         ("col_idx", ct.c_uint32),
@@ -176,6 +287,23 @@ def _load_engine_lib() -> ct.CDLL:
         ct.c_int32,
     ]
     lib.tenzza_sort_tiny_alu_topn.restype = ct.c_int32
+    lib.tenzza_join_core_eval.argtypes = [
+        ct.POINTER(_TenzzaTableDesc),
+        ct.POINTER(_TenzzaTableDesc),
+        ct.POINTER(_TenzzaJoinPlanDesc),
+        ct.POINTER(_TenzzaJoinResultDesc),
+        ct.c_int32,
+    ]
+    lib.tenzza_join_core_eval.restype = ct.c_int32
+    lib.tenzza_join_partitioned_zeromat_eval.argtypes = [
+        ct.POINTER(_TenzzaTableDesc),
+        ct.POINTER(_TenzzaTableDesc),
+        ct.POINTER(_TenzzaJoinPlanDesc),
+        ct.POINTER(_TenzzaAggPlanDesc),
+        ct.POINTER(_TenzzaAggResultDesc),
+        ct.c_int32,
+    ]
+    lib.tenzza_join_partitioned_zeromat_eval.restype = ct.c_int32
     return lib
 
 
@@ -579,6 +707,24 @@ def test_p1_5_star_chain_join_probe_brick(
             "SELECT d.g, COUNT(*), SUM(f.v + d.w) FROM fact f JOIN d_str d ON f.s_cat = d.s_cat GROUP BY d.g",
             False,
         ),
+        (
+            "join_ndf_zero_null_build",
+            "SELECT d1.g, COUNT(*), SUM(f.v + d1.w) FROM fact f "
+            "JOIN d1 ON f.k1_null IS NOT DISTINCT FROM d1.k1 GROUP BY d1.g",
+            False,
+        ),
+        (
+            "join_ndf_nullable_build",
+            "SELECT d.g, COUNT(*), SUM(COALESCE(f.v, 0) + COALESCE(d.w, 0)) FROM fact f "
+            "JOIN d1_null d ON f.k1_null IS NOT DISTINCT FROM d.k1 GROUP BY d.g",
+            False,
+        ),
+        (
+            "join_ndf_mark_null_probe_false",
+            "SELECT EXISTS (SELECT 1 FROM d1 WHERE d1.k1 IS NOT DISTINCT FROM f.k1_null) AS m, COUNT(*) "
+            "FROM fact f GROUP BY 1",
+            False,
+        ),
     ]
     statuses, before, after = _exec_and_verify(fusion_dbs["main"], queries, disable_spec, monkeypatch)
     tz_statuses, tz_b, tz_a = _exec_and_verify(
@@ -616,6 +762,7 @@ def test_p1_5_star_chain_join_probe_brick(
             "join_empty_build_ungrouped_rt",
             "join_empty_probe_grouped_rt",
             "join_empty_probe_ungrouped_rt",
+            "join_ndf_zero_null_build",
         ):
             toks = _variant_tokens(statuses[name])
             assert any("join.partitioned_zeromat" in t for t in toks), f"{name} missed ProbeBrick: {toks}"
@@ -628,6 +775,75 @@ def test_p1_5_star_chain_join_probe_brick(
     else:
         assert after.cache_hits == before.cache_hits and after.async_enqueued == before.async_enqueued
         assert tz_a.cache_hits == tz_b.cache_hits and tz_a.async_enqueued == tz_b.async_enqueued
+
+
+def test_p1_5_mark_ndf_null_probe_returns_false_not_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-2 P0-1 regression: TENZZA_JOIN_MARK + is_not_distinct_from=1 with NULL probe keys
+    and zero-NULL build MUST emit FALSE (valid=True, val=0), NEVER NULL; ZeroMat ProbeBrick
+    must decline MARK+NDF so 3VL '=' MARK never misclassifies NULL probe rows as NULL."""
+    monkeypatch.setenv("TENZZA_JIT_SYNC_COMPILE", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+    lib = _load_engine_lib()
+    gpu = vm.GpuRuntime(lib, _DEV_ID)
+    try:
+        nb, np_rows = 64, 4096
+        b_keys = np.arange(nb, dtype=np.int32)
+        p_keys = (np.arange(np_rows, dtype=np.int32) % 96).astype(np.int32)
+        p_valid = (np.arange(np_rows) % 7) != 0  # ~586 NULL probe rows!
+
+        b_col = vm._upload_fixed_col(gpu, b_keys, vm.TENZZA_DTYPE_I32, None)
+        p_col = vm._upload_fixed_col(gpu, p_keys, vm.TENZZA_DTYPE_I32, p_valid)
+        b_tbl = _TenzzaTableDesc(num_cols=1, _pad=0, row_count=nb, cols=ct.pointer(b_col))
+        p_tbl = _TenzzaTableDesc(num_cols=1, _pad=0, row_count=np_rows, cols=ct.pointer(p_col))
+
+        ks = _TenzzaJoinKeySpec(build_col_idx=0, probe_col_idx=0, is_not_distinct_from=1, cmp_op=0)
+        jp = _TenzzaJoinPlanDesc(
+            join_kind=6,  # TENZZA_JOIN_MARK
+            variant_hint=0,
+            num_keys=1,
+            is_not_distinct_from_mask=1,
+            keys=ct.pointer(ks),
+        )
+
+        # 1) Core C ABI MARK + NDF with NULL probe & zero-NULL build -> ALL valid, NULL probe => FALSE (0)
+        d_mv = gpu.alloc(np_rows)
+        n_words = (np_rows + 63) // 64
+        d_mvb = gpu.alloc(n_words * 8)
+        jres = _TenzzaJoinResultDesc(d_mark_values_out=d_mv, d_mark_valid_bits_out=d_mvb)
+        assert lib.tenzza_join_core_eval(ct.byref(b_tbl), ct.byref(p_tbl), ct.byref(jp), ct.byref(jres), _DEV_ID) == 0
+        got_mv = gpu.download(d_mv, np_rows, np.uint8)
+        got_mvb = vm._unpack_valid_bits(gpu.download(d_mvb, n_words, np.uint64), np_rows)
+        exp_mv = np.where(p_valid & (p_keys < nb), 1, 0).astype(np.uint8)
+        assert np.all(got_mvb), "MARK + IS NOT DISTINCT FROM with zero-NULL build must NEVER emit NULL"
+        np.testing.assert_array_equal(got_mv, exp_mv)
+        assert np.all(got_mv[~p_valid] == 0), "NULL probe rows must evaluate to FALSE (0)"
+
+        # 2) ZeroMat ProbeBrick MUST decline MARK + NDF (not misclassify NULL probe as NULL via StageIR)
+        ak = _TenzzaAggKeySpec(col_idx=2)  # combined MARK slot = total_cols (1 build + 1 probe)
+        aspec = _TenzzaAggSpec(agg_op=0, value_col_idx=0)  # COUNT(*)
+        ap = _TenzzaAggPlanDesc(variant_hint=0, num_keys=1, num_aggs=1, keys=ct.pointer(ak), aggs=ct.pointer(aspec))
+        ok_v, ok_d, ok_m = vm._alloc_fixed_dst(gpu, 8, vm.TENZZA_DTYPE_BOOL, 1)
+        oa_v, oa_d, _ = vm._alloc_fixed_dst(gpu, 8, vm.TENZZA_DTYPE_I64, 8)
+        ares = _TenzzaAggResultDesc(capacity_groups=8, out_key_cols=ct.pointer(ok_v), out_agg_cols=ct.pointer(oa_v))
+        rc_zm = lib.tenzza_join_partitioned_zeromat_eval(
+            ct.byref(b_tbl), ct.byref(p_tbl), ct.byref(jp), ct.byref(ap), ct.byref(ares), _DEV_ID
+        )
+        if rc_zm == 0:
+            ng = int(ares.out_num_groups)
+            kvals = gpu.download(ok_d, ng, np.uint8)
+            kvalids = vm._unpack_valid_bits(gpu.download(ok_m, 1, np.uint64), ng)
+            cnts = gpu.download(oa_d, ng, np.int64)
+            assert np.all(kvalids), f"ZeroMat MARK+NDF emitted NULL group: vals={kvals} valids={kvalids} cnts={cnts}"
+            got_map = {int(k): int(c) for k, c in zip(kvals, cnts)}
+            assert got_map == {0: int(np.sum(exp_mv == 0)), 1: int(np.sum(exp_mv == 1))}
+        else:
+            assert rc_zm == -2, f"Expected clean TENZZA_JOIN_ERR_UNSUPPORTED (-2), got {rc_zm}"
+    finally:
+        gpu.free_all()
+    assert _query_live_bytes(lib) == 0
 
 
 @pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])

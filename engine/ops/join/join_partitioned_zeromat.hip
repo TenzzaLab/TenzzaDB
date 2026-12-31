@@ -417,6 +417,9 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
         }
         const bool is_ndf =
             (ks.is_not_distinct_from != 0u) || ((sp.is_not_distinct_from_mask & 1u) != 0u);
+        if (is_ndf && sp.join_kind == TENZZA_JOIN_MARK) {
+            return TENZZA_JOIN_OK;
+        }
         if (ks.build_col_idx >= build_tables[s].num_cols || !build_tables[s].cols) {
             return TENZZA_JOIN_OK;
         }
