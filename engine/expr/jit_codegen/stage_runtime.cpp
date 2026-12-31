@@ -739,12 +739,17 @@ void PopulateRawColumns(const std::vector<StageResolvedInput> &resolved_cols, St
 
 } // namespace
 
-uint64_t StageMinRowsThreshold() noexcept {
+uint64_t StageColdCompileMinRowsThreshold() noexcept {
     const char *v = std::getenv("TENZZA_E5_FUSED_AGG_MIN_ROWS");
-    if (!v || !*v) return 500000ULL;
+    if (!v || !*v) return kStageColdCompileMinRows;
     char *end = nullptr;
     const unsigned long long parsed = std::strtoull(v, &end, 10);
-    return (end == v || *end != '\0') ? 500000ULL : static_cast<uint64_t>(parsed);
+    return (end == v || *end != '\0') ? kStageColdCompileMinRows : static_cast<uint64_t>(parsed);
+}
+
+uint64_t StageMinRowsThreshold() noexcept {
+    const uint64_t cold = StageColdCompileMinRowsThreshold();
+    return (cold < kStageCacheHitMinRows) ? cold : kStageCacheHitMinRows;
 }
 
 bool ShouldBlockStageCompile() noexcept {
@@ -1018,7 +1023,8 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                     const std::string &arch_hint,
                                     bool block,
                                     std::shared_ptr<CompiledJitModule> &module_out,
-                                    bool allow_seed) {
+                                    bool allow_seed,
+                                    bool allow_async_enqueue) {
     module_out.reset();
     if (g_stage_runtime_exiting.load(std::memory_order_acquire) || !RtcAvailable()) {
         return StageCacheStatus::STOPPED;
@@ -1072,7 +1078,16 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
             }
         }
     }
-    // 3. On RAM miss, warm libnvrtc/libhiprtc once before first genuine compile miss so
+    // 3. Cache-hit-only mode (!block && !allow_async_enqueue): serve RAM/disk/seed hits at
+    //    >= 4K rows while avoiding cold NVRTC enqueue on tiny/medium cold misses (< 64K rows).
+    if (!block && !allow_async_enqueue) {
+        std::vector<uint8_t> pb; bool ps = false;
+        const bool disk_hit = !bypass_disk &&
+            (allow_seed ? LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb, &ps)
+                        : LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb));
+        if (!disk_hit) return StageCacheStatus::STOPPED;
+    }
+    // 4. On RAM miss, warm libnvrtc/libhiprtc once before first genuine compile miss so
     //    StopStageCacheWorkerAtExit() sits above lazy RTC __cxa_atexit destructors (0 ms on seed/disk hits).
     static std::atomic<bool> g_rtc_prewarmed{false};
     if (!g_rtc_prewarmed.load(std::memory_order_acquire)) {
@@ -1160,7 +1175,7 @@ bool BuildFilterBitmaskStage(const TenzzaExprProgramDesc &filter_prog, const std
         raw.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
     }
     uint8_t next_reg = 0u, pred_reg = kStageNoReg; int32_t pred_dt = -1;
-    if (!AppendBytecodeProgramToSSA(filter_prog, resolved_cols, filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
+    if (!AppendBytecodeProgramToSSA(filter_prog, resolved_cols, filter_col_map, true, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
     if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "FILTER_BITMASK root register must be BOOL");
     if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     raw.sink.kind = StageKind::FILTER_BITMASK;
@@ -1218,7 +1233,7 @@ bool BuildAggStageCommon(const StageAggBuildInput &spec, const StageProbeBuildIn
             const auto &pin = pspec->probes[pi];
             uint8_t kreg = kStageNoReg; int32_t kdt = pin.key_dtype;
             if (pin.key_prog) {
-                if (!AppendBytecodeProgramToSSA(*pin.key_prog, resolved_cols, pin.key_col_map, false, raw, next_reg, kreg, kdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
+                if (!AppendBytecodeProgramToSSA(*pin.key_prog, resolved_cols, pin.key_col_map, true, raw, next_reg, kreg, kdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
             } else {
                 kdt = (pin.is_dict_preprobe != 0u) ? TENZZA_DTYPE_U32 : kdt;
                 if (!emit_col(pin.key_resolved_idx, kdt, kreg)) return false;
@@ -1250,7 +1265,7 @@ bool BuildAggStageCommon(const StageAggBuildInput &spec, const StageProbeBuildIn
             raw.probes.push_back(step);
             if (pin.residual_prog) {
                 uint8_t rreg = kStageNoReg; int32_t rdt = -1;
-                if (!AppendBytecodeProgramToSSA(*pin.residual_prog, resolved_cols, pin.residual_col_map, false, raw, next_reg, rreg, rdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
+                if (!AppendBytecodeProgramToSSA(*pin.residual_prog, resolved_cols, pin.residual_col_map, true, raw, next_reg, rreg, rdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
                 if (rdt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "probe residual_prog must output BOOL");
                 raw.probes.back().residual_pred_reg = rreg;
             }
@@ -1262,7 +1277,7 @@ bool BuildAggStageCommon(const StageAggBuildInput &spec, const StageProbeBuildIn
     }
     if (spec.filter_prog) {
         uint8_t pred_reg = kStageNoReg; int32_t pred_dt = -1;
-        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, true, raw, next_reg, pred_reg, pred_dt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
         if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "Agg filter program must output BOOL");
         if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     }
@@ -1272,7 +1287,7 @@ bool BuildAggStageCommon(const StageAggBuildInput &spec, const StageProbeBuildIn
     for (uint32_t k = 0u; k < spec.num_keys; ++k) {
         uint8_t kreg = kStageNoReg; int32_t kdt = spec.key_dtypes[k];
         if (spec.key_progs[k]) {
-            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], false, raw, next_reg, kreg, kdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
+            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], true, raw, next_reg, kreg, kdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
         } else {
             kdt = (spec.key_is_dict_u32[k] != 0u) ? TENZZA_DTYPE_U32 : kdt;
             if (!emit_col(spec.key_resolved_idx[k], kdt, kreg)) return false;
@@ -1288,7 +1303,7 @@ bool BuildAggStageCommon(const StageAggBuildInput &spec, const StageProbeBuildIn
         else {
             uint8_t vreg = kStageNoReg; int32_t vdt = spec.agg_val_dtypes[a];
             if (spec.agg_progs[a]) {
-                if (!AppendBytecodeProgramToSSA(*spec.agg_progs[a], resolved_cols, spec.agg_col_maps[a], false, raw, next_reg, vreg, vdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
+                if (!AppendBytecodeProgramToSSA(*spec.agg_progs[a], resolved_cols, spec.agg_col_maps[a], true, raw, next_reg, vreg, vdt, error_out, &mark_reg_by_ridx, &is_mark_ridx)) return false;
             } else {
                 const auto &rc = resolved_cols[spec.agg_resolved_idx[a]].col;
                 const auto ek = (rc.source_kind == StageSourceKind::INDEXED_GATHER) ? static_cast<StageSourceKind>(rc.gather_target_kind) : rc.source_kind;
@@ -1327,7 +1342,7 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
     uint8_t next_reg = 0u;
     if (spec.filter_prog) {
         uint8_t pred_reg = kStageNoReg; int32_t pred_dt = -1;
-        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, true, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
         if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "TopK filter program must output BOOL");
         if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     }
@@ -1336,7 +1351,7 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
     for (uint32_t k = 0u; k < spec.num_keys; ++k) {
         uint8_t kreg = kStageNoReg; int32_t kdt = spec.key_dtypes[k];
         if (spec.key_progs[k]) {
-            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], false, raw, next_reg, kreg, kdt, error_out)) return false;
+            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], true, raw, next_reg, kreg, kdt, error_out)) return false;
         } else {
             if (spec.key_resolved_idx[k] >= resolved_cols.size()) return FailBuild(error_out, "TOPN_BLOCK key resolved index out of range");
             if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) return FailBuild(error_out, "StageIR SSA budget exceeded");
@@ -1345,6 +1360,33 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
             raw.instrs.push_back(ins); kreg = ins.dst_reg;
         }
         raw.sink.order_keys[k] = {kreg, spec.key_desc[k], spec.key_nulls_first[k], 0u, kdt};
+    }
+    return FinalizeBuiltPlan(raw, plan_out, error_out);
+}
+
+bool BuildRadixScatterStage(const StageRadixScatterBuildInput &spec,
+                            const std::vector<StageResolvedInput> &resolved_cols,
+                            StageBuiltPlan &plan_out, std::string &error_out) {
+    plan_out = StageBuiltPlan{}; error_out.clear();
+    if (spec.num_radix_bits == 0u || spec.num_radix_bits > kStageMaxRadixBits ||
+        spec.num_hash_keys == 0u || spec.num_hash_keys > kStageMaxKeys) {
+        return FailBuild(error_out, "RADIX_SCATTER bounds exceeded");
+    }
+    StageIR raw{}; raw.kind = StageKind::RADIX_SCATTER;
+    raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
+    PopulateRawColumns(resolved_cols, raw);
+    uint8_t next_reg = 0u;
+    raw.sink.kind = StageKind::RADIX_SCATTER;
+    raw.sink.num_radix_bits = static_cast<uint8_t>(spec.num_radix_bits);
+    raw.sink.num_hash_keys = static_cast<uint8_t>(spec.num_hash_keys);
+    raw.sink.has_global_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
+    for (uint32_t k = 0u; k < spec.num_hash_keys; ++k) {
+        if (spec.key_resolved_idx[k] >= resolved_cols.size()) return FailBuild(error_out, "RADIX_SCATTER key index out of range");
+        StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++;
+        ins.result_dtype = static_cast<uint8_t>(spec.key_dtypes[k]);
+        ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]);
+        raw.instrs.push_back(ins);
+        raw.sink.hash_key_regs[k] = ins.dst_reg;
     }
     return FinalizeBuiltPlan(raw, plan_out, error_out);
 }

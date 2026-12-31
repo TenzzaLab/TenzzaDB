@@ -410,6 +410,81 @@ bool HasTemporalOrderKey(const ExecNode &n) {
         if (n.orders[i].expression && (n.orders[i].expression->return_type.id() == LogicalTypeId::INTERVAL || n.orders[i].expression->return_type.id() == LogicalTypeId::TIME_TZ)) return true;
     return false;
 }
+inline bool IsFixed64TopKDType(TenzzaDType dt) { return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL; }
+bool ExecuteStageBlockTopKOnTable(ExecRuntimeState &st, const ExecNode &node, const PhysicalNodePlan &plan, const DeviceTable &base,
+                                  const std::vector<const Expression *> &oexprs, const ExecNode *pproj, DeviceTable &out_table) {
+    if (IsWssTier1Base(st, &plan) || !st.forced_variant.empty() || node.kind != ExecNodeKind::TOP_N || !node.has_limit || node.limit_val <= 0LL ||
+        (node.has_offset && node.offset_val < 0LL) || oexprs.empty() || oexprs.size() > 4u || HasTemporalOrderKey(node) || IsHostBackedTable(base) ||
+        !GetNativeAnalyticalApi().HasSortTinyAluTopN()) return false;
+    const uint64_t off = (node.has_offset && node.offset_val > 0LL) ? static_cast<uint64_t>(node.offset_val) : 0ULL, lim = static_cast<uint64_t>(node.limit_val);
+    if (lim > 512ULL || off > 512ULL || lim + off > 512ULL || base.row_count < 4096ULL || base.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || off >= base.row_count) return false;
+    std::vector<TenzzaDType> bdts(base.columns.size()); std::vector<uint8_t> bnest(base.columns.size(), 0u);
+    for (size_t c = 0u; c < base.columns.size(); ++c) { bdts[c] = base.columns[c].dtype; bnest[c] = base.columns[c].IsNativeNested() ? 1u : 0u; }
+    std::vector<idx_t> cslots; std::unordered_map<idx_t, uint32_t> b2c; std::vector<TenzzaSortKeySpec> ksp(oexprs.size());
+    std::vector<LoweredExprProgram> lprogs(oexprs.size()); std::vector<uint8_t> is_ek(oexprs.size(), 0u); bool any_ek = false;
+    for (size_t k = 0u; k < oexprs.size(); ++k) {
+        const Expression *oe = oexprs[k]; if (!oe || ExprContainsErrorFunction(*oe)) return false;
+        CheckNonBinaryCollationOrThrow(*oe); std::memset(&ksp[k], 0, sizeof(TenzzaSortKeySpec));
+        ksp[k].order_flags = gpu_micro::EncodeOrderFlags(node.orders[k].type, node.orders[k].null_order); size_t sl = 0u;
+        if (ast_analysis::IsBareColOrBoundRef(*oe) && ast_analysis::ResolveExprColSlotAst(*oe, base.bindings, base.columns.size(), sl)) {
+            if (!IsFixed64TopKDType(bdts[sl]) || bnest[sl]) return false;
+            auto it = b2c.find(static_cast<idx_t>(sl)); uint32_t ci = 0u;
+            if (it != b2c.end()) ci = it->second; else { if (cslots.size() >= 255u) return false; ci = static_cast<uint32_t>(cslots.size()); cslots.push_back(static_cast<idx_t>(sl)); b2c[static_cast<idx_t>(sl)] = ci; }
+            ksp[k].col_idx = ci;
+        } else {
+            if (!ast_analysis::TryLowerOrderExprToCompactProgram(*oe, base.bindings, bdts, bnest, true, cslots, b2c, nullptr, lprogs[k]) ||
+                !IsFixed64TopKDType(static_cast<TenzzaDType>(lprogs[k].program.output_dtype))) return false;
+            is_ek[k] = 1u; any_ek = true;
+        }
+    }
+    DeviceTable ctbl; ctbl.row_count = base.row_count; ctbl.device_id = st.device_id; ctbl.columns.reserve(cslots.size());
+    std::vector<TenzzaColumnView> cviews; cviews.reserve(cslots.size());
+    for (size_t i = 0u; i < cslots.size(); ++i) {
+        DeviceColumn col = ShareColumn(base.columns[cslots[i]]); if (col.IsNativeNested() || !IsFixed64TopKDType(col.dtype)) return false;
+        if (col.IsStoreRef() || col.IsTransientDict()) EnsureFlatOnGpu(col, st.device_id);
+        cviews.push_back(col.MakeView()); ctbl.columns.push_back(std::move(col));
+    }
+    std::vector<const TenzzaExprProgramDesc *> pptrs(oexprs.size(), nullptr);
+    for (size_t k = 0u; k < oexprs.size(); ++k) if (is_ek[k]) { lprogs[k].program.num_inputs = static_cast<uint8_t>(cviews.size()); lprogs[k].program.flags &= ~static_cast<uint32_t>(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS); pptrs[k] = &lprogs[k].program; }
+    TenzzaTableDesc cd{}; cd.num_cols = static_cast<uint32_t>(cviews.size()); cd.row_count = base.row_count; cd.cols = cviews.empty() ? nullptr : &cviews[0];
+    TenzzaSortPlanDesc sp{}; sp.num_keys = static_cast<uint32_t>(ksp.size()); sp.stable_tiebreak = 1u; sp.has_limit = 1u; sp.limit_k = std::min<uint64_t>(lim, base.row_count - off); sp.offset_m = off; sp.keys = &ksp[0];
+    DeviceBuffer d_ids(std::max<uint64_t>(1ULL, sp.limit_k) * sizeof(uint32_t), st.device_id); uint64_t ocnt = 0ULL;
+    const int32_t rc = TryDispatchSortTinyAluTopN(cd, sp, any_ek ? &pptrs[0] : nullptr, base.has_filter_bitmask ? base.filter_bitmask.As<uint64_t>() : nullptr, d_ids.As<uint32_t>(), &ocnt, st.device_id);
+    if (rc == TENZZA_SORT_ERR_UNSUPPORTED) return false;
+    ThrowOnSortStatus(rc); st.RecordVariant("sort.tiny_alu_topn", "sort_tiny_alu_topn"); st.RecordKernelLaunch(1ULL);
+    if (!ocnt) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, st.device_id); return true; }
+    if (pproj) {
+        DeviceTable po = ExecuteWssProjWithInput(st, *pproj, GatherTable(base, d_ids.As<int32_t>(), ocnt, false, st.device_id));
+        if (!node.projection_map.empty()) {
+            out_table = DeviceTable(); out_table.row_count = po.row_count; out_table.device_id = st.device_id; out_table.bindings = node.output_bindings;
+            for (size_t i = 0u; i < node.projection_map.size(); ++i) out_table.columns.push_back(ShareColumn(po.columns[node.projection_map[i]]));
+        } else { po.bindings = node.output_bindings; out_table = std::move(po); }
+        return true;
+    }
+    out_table = GatherProjectedTable(base, d_ids.As<int32_t>(), ocnt, node.projection_map, node.output_bindings, st.device_id); return true;
+}
+bool ExecuteStageBlockTopKChildRoute(ExecRuntimeState &st, const ExecNode &node, const PhysicalNodePlan &plan, const PipelineNodeExecCallback *ccb, DeviceTable &out_table, DeviceTable &fb_child, bool &has_fb) {
+    if (IsWssTier1Base(st, &plan) || !st.forced_variant.empty() || node.kind != ExecNodeKind::TOP_N || !node.has_limit || node.limit_val <= 0LL || (node.has_offset && node.offset_val < 0LL) ||
+        node.orders.empty() || node.orders.size() > 4u || HasTemporalOrderKey(node) || node.children.size() != 1u || !node.children[0] || !GetNativeAnalyticalApi().HasSortTinyAluTopN()) return false;
+    const uint64_t off = (node.has_offset && node.offset_val > 0LL) ? static_cast<uint64_t>(node.offset_val) : 0ULL, lim = static_cast<uint64_t>(node.limit_val);
+    if (lim > 512ULL || off > 512ULL || lim + off > 512ULL) return false;
+    const ExecNode &ch = *node.children[0]; if (ch.kind != ExecNodeKind::PROJECTION || ch.children.size() != 1u || !ch.children[0] || ch.is_scalar_subquery_error_guard) return false;
+    std::vector<unique_ptr<Expression>> ist; std::vector<const Expression *> iptrs; std::vector<uint8_t> ord_slot(ch.expressions.size(), 0u);
+    for (size_t k = 0u; k < node.orders.size(); ++k) {
+        if (!node.orders[k].expression) return false;
+        size_t ps = 0u; if (ast_analysis::ResolveExprColSlotAst(*node.orders[k].expression, ch.output_bindings, ord_slot.size(), ps)) ord_slot[ps] = 1u;
+        unique_ptr<Expression> cp = node.orders[k].expression->Copy(); TenzzaDType odt = TENZZA_DTYPE_I64;
+        if (!ast_analysis::InlineSingleProjLayer(cp, ch) || ExprContainsErrorFunction(*cp) || !TryMapLogicalTypeToBridgeDType(cp->return_type, odt) || !IsFixed64TopKDType(odt)) return false;
+        iptrs.push_back(cp.get()); ist.push_back(std::move(cp));
+    }
+    for (size_t p = 0u; p < ch.expressions.size(); ++p) {
+        if (!ch.expressions[p]) return false; else CheckNonBinaryCollationOrThrow(*ch.expressions[p]);
+        if (!ord_slot[p] && !ast_analysis::IsNonThrowingExpr(*ch.expressions[p], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) return false;
+    }
+    DeviceTable btbl = ExecuteWssChildNode(st, *ch.children[0], ccb); EnsureHostTableUploadedToGpu(st, btbl);
+    if (ExecuteStageBlockTopKOnTable(st, node, plan, btbl, iptrs, &ch, out_table)) return true;
+    fb_child = ExecuteWssProjWithInput(st, ch, std::move(btbl)); has_fb = true; return false;
+}
 // Child-kind directed Top-N specialization dispatcher (replaces cascading blind Try* waterfall).
 bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &plan,
                            const PipelineNodeExecCallback *ccb, bool allow_fused_expr,
@@ -436,17 +511,12 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
         default: break;
         }
     }
-    if (!hto && allow_fused_expr && !t1) {
+    if (!hto && allow_fused_expr && !t1 && state.forced_variant.empty() && !has_fb && ExecuteStageBlockTopKChildRoute(state, node, plan, ccb, out_table, fb_child, has_fb)) return true;
+    if (!hto && allow_fused_expr && !t1 && !has_fb) {
         ScopedActivePlanGuard rp(state, nullptr);
-        const std::vector<std::string> prev_variants = state.stats.executed_variants;
-        const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
+        const std::vector<std::string> prev_variants = state.stats.executed_variants; const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
         try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; }
-        catch (const FlatVarcharOverflowException &) {
-            has_fb = false;
-            state.stats.executed_variants = prev_variants;
-            state.stats.primary_variant = prev_primary;
-            state.stats.primary_operator_family = prev_family;
-        }
+        catch (const FlatVarcharOverflowException &) { has_fb = false; state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family; }
     }
     if (node.kind == ExecNodeKind::TOP_N && !has_fb && !node.children.empty() && node.children[0]) {
         std::vector<const ExecNode *> peeled; const ExecNode *bc = node.children[0].get();
@@ -496,6 +566,11 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     const uint64_t aoff = (is_topn && node_.has_offset && node_.offset_val > 0LL) ? static_cast<uint64_t>(node_.offset_val) : 0ULL;
     const uint64_t alim = (is_topn && node_.has_limit && node_.limit_val >= 0LL) ? static_cast<uint64_t>(node_.limit_val) : eff;
     const bool use_topn = ShouldUseTopKModeAqe(state_, node_, phys_plan_, eff, alim, aoff);
+    if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant.empty() && is_topn && !node_.orders.empty() && node_.orders.size() <= 4u) {
+        std::vector<const Expression *> op; op.reserve(node_.orders.size());
+        for (size_t k = 0u; k < node_.orders.size(); ++k) if (node_.orders[k].expression) op.push_back(node_.orders[k].expression.get());
+        DeviceTable bs; if (op.size() == node_.orders.size() && ExecuteStageBlockTopKOnTable(state_, node_, phys_plan_, in, op, nullptr, bs)) return bs;
+    }
     if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant != "sort.v2_multi_key_gpu") { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es)) return es; }
     auto rec_emp = [&]() {
         if (!state_.forced_variant.empty()) {
@@ -653,30 +728,20 @@ DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
     DeviceTable out, fb_child; bool has_fb = false;
     switch (active_dispatch_) {
     case SortTopNDispatchKind::StandardSort:
-        if (node_.kind != ExecNodeKind::ORDER_BY && node_.kind != ExecNodeKind::TOP_N)
-            throw InternalException("[OWNER:OPTIMIZER_ROUTE] StandardSort dispatch requires ORDER_BY or TOP_N node");
-        if (node_.kind == ExecNodeKind::TOP_N) {
-            if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out;
-        } else if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant.empty()) {
+        if (node_.kind != ExecNodeKind::ORDER_BY && node_.kind != ExecNodeKind::TOP_N) throw InternalException("[OWNER:OPTIMIZER_ROUTE] StandardSort dispatch requires ORDER_BY or TOP_N node");
+        if (node_.kind == ExecNodeKind::TOP_N) { if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out; }
+        else if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant.empty()) {
             ScopedActivePlanGuard rp(state_, nullptr);
-            const std::vector<std::string> prev_variants = state_.stats.executed_variants;
-            const std::string prev_primary = state_.stats.primary_variant, prev_family = state_.stats.primary_operator_family;
+            const std::vector<std::string> prev_variants = state_.stats.executed_variants; const std::string prev_primary = state_.stats.primary_variant, prev_family = state_.stats.primary_operator_family;
             try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; }
-            catch (const FlatVarcharOverflowException &) {
-                has_fb = false;
-                state_.stats.executed_variants = prev_variants;
-                state_.stats.primary_variant = prev_primary;
-                state_.stats.primary_operator_family = prev_family;
-            }
+            catch (const FlatVarcharOverflowException &) { has_fb = false; state_.stats.executed_variants = prev_variants; state_.stats.primary_variant = prev_primary; state_.stats.primary_operator_family = prev_family; }
         }
         break;
     case SortTopNDispatchKind::FusedExprSortTopN:
         if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, true, out, fb_child, has_fb)) return out;
         break;
-    case SortTopNDispatchKind::RadixTopK:
-    case SortTopNDispatchKind::StreamingChunkedTopK:
-        if (node_.kind != ExecNodeKind::TOP_N)
-            throw InternalException("[OWNER:OPTIMIZER_ROUTE] TopK sort dispatch requires TOP_N node");
+    case SortTopNDispatchKind::RadixTopK: case SortTopNDispatchKind::StreamingChunkedTopK:
+        if (node_.kind != ExecNodeKind::TOP_N) throw InternalException("[OWNER:OPTIMIZER_ROUTE] TopK sort dispatch requires TOP_N node");
         if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, true, out, fb_child, has_fb)) return out;
         break;
     }
@@ -712,16 +777,11 @@ DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &no
         default: break;
         }
     }
-    DeviceTable in;
-    bool got_early = false;
-    if (node.has_limit && node.limit_val > 0LL && (!node.has_offset || node.offset_val >= 0LL) &&
-        node.children.size() == 1u && node.children[0]) {
+    DeviceTable in; bool got_early = false;
+    if (node.has_limit && node.limit_val > 0LL && (!node.has_offset || node.offset_val >= 0LL) && node.children.size() == 1u && node.children[0]) {
         const uint64_t off_l = (node.has_offset && node.offset_val > 0LL) ? static_cast<uint64_t>(node.offset_val) : 0ULL;
         const uint64_t target_l = SaturatingAddU64(off_l, static_cast<uint64_t>(node.limit_val));
-        if (target_l < std::numeric_limits<uint64_t>::max()) {
-            ScopedActivePlanGuard rp(state, nullptr);
-            got_early = ExecuteMorselScanFilterProjPipeline(state, *node.children[0], in, &node.children[0]->phys_plan, target_l);
-        }
+        if (target_l < std::numeric_limits<uint64_t>::max()) { ScopedActivePlanGuard rp(state, nullptr); got_early = ExecuteMorselScanFilterProjPipeline(state, *node.children[0], in, &node.children[0]->phys_plan, target_l); }
     }
     if (!got_early) in = ExecuteWssChildNode(state, *node.children[0], ccb);
     const uint64_t off = (node.has_offset && node.offset_val > 0LL) ? static_cast<uint64_t>(node.offset_val) : 0ULL;
@@ -742,10 +802,7 @@ DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &no
         }
         EnsureHostTableUploadedToGpu(state, in);
     }
-    ScopedStoreRefPinGuard limit_pin(in, nullptr);
-    DeviceTable out = SliceTable(in, off, lim, state.device_id);
-    out.bindings = node.output_bindings;
-    return out;
+    ScopedStoreRefPinGuard limit_pin(in, nullptr); DeviceTable out = SliceTable(in, off, lim, state.device_id); out.bindings = node.output_bindings; return out;
 }
 
 // --- 3-Facet GpuDistinctSink ---

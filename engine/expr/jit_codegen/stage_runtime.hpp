@@ -116,7 +116,10 @@ struct StageTopKBuildInput {
 };
 
 // Runtime threshold & forced-variant / sync-compile policy helpers.
+inline constexpr uint64_t kStageCacheHitMinRows = 4096ULL;
+inline constexpr uint64_t kStageColdCompileMinRows = 65536ULL;
 uint64_t StageMinRowsThreshold() noexcept;
+uint64_t StageColdCompileMinRowsThreshold() noexcept;
 bool ShouldBlockStageCompile() noexcept;
 bool IsStageExprTinyAluForced() noexcept;
 bool IsStageTopNForced() noexcept;
@@ -126,14 +129,16 @@ bool IsStageTopNForced() noexcept;
 bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out);
 
 // Acquires a compiled StageIR module via the unified StageModuleCache (LRU -> disk/seed ->
-// async background compile or blocking sync compile).
+// async background compile or blocking sync compile). When !block && !allow_async_enqueue,
+// returns a cached RAM/disk/seed module on hit and STOPPED without compiling on miss.
 StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                     const StageSignature &sig,
                                     int device_id,
                                     const std::string &arch_hint,
                                     bool block,
                                     std::shared_ptr<CompiledJitModule> &module_out,
-                                    bool allow_seed = true);
+                                    bool allow_seed = true,
+                                    bool allow_async_enqueue = true);
 
 // Populates frozen TenzzaExprJitStats telemetry from the unified StageModuleCache.
 void GetStageJitStats(TenzzaExprJitStats &stats_out) noexcept;
@@ -180,5 +185,19 @@ bool BuildTopKStage(const StageTopKBuildInput &spec,
                     const std::vector<StageResolvedInput> &resolved_cols,
                     StageBuiltPlan &plan_out,
                     std::string &error_out);
+
+struct StageRadixScatterBuildInput {
+    bool has_input_filter_bitmask = false;
+    uint32_t num_radix_bits = 6u;
+    uint32_t num_hash_keys = 0u;
+    uint32_t key_resolved_idx[kStageMaxKeys]{};
+    int32_t key_dtypes[kStageMaxKeys]{};
+};
+
+// Builds canonical RADIX_SCATTER StageIR (optional filter_bitmask + 1..8 fixed/dict hash keys).
+bool BuildRadixScatterStage(const StageRadixScatterBuildInput &spec,
+                            const std::vector<StageResolvedInput> &resolved_cols,
+                            StageBuiltPlan &plan_out,
+                            std::string &error_out);
 
 } // namespace tenzza::jit

@@ -108,7 +108,9 @@ TenzzaExprStatus TryRunStageFilterBitmask(const TenzzaExprProgramDesc *prog,
                                           bool *out_handled,
                                           const StageSipBloomDesc *sip_bloom_or_null = nullptr,
                                           bool ignore_min_rows = false,
-                                          void *caller_stream_or_null = nullptr);
+                                          void *caller_stream_or_null = nullptr,
+                                          const uint8_t *d_string_preds_or_null = nullptr,
+                                          uint32_t num_string_preds = 0u);
 
 // Executes a StageIR fused aggregation pipeline (Ungrouped A0, DirectArray, SmemHash, GlobalHash)
 // with transparent 8-agg chunked batching, 8K NDV sampling, DictCodeU32 materialization,
@@ -161,5 +163,25 @@ int32_t TryRunStageBlockTopK(const TenzzaTableDesc *input_table,
                              uint64_t *h_out_count,
                              int32_t device_id,
                              bool *out_handled);
+
+struct StageRadixScatterPlanDesc {
+    const TenzzaColumnView *key_cols = nullptr;
+    uint32_t num_keys = 0u;
+    uint64_t row_count = 0ULL;
+    const uint64_t *d_in_filter_bitmask_or_null = nullptr;
+    uint32_t num_radix_bits = 6u;
+    void *caller_stream_or_null = nullptr;
+    bool ignore_min_rows = false;
+};
+
+// Executes 2-pass StageIR RADIX_SCATTER (pass 0 block histogram -> bucket-major exclusive scan
+// -> pass 1 scatter into caller's d_out_rids_u32 & optional d_out_hashes_u64).
+bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc,
+                             int32_t device_id,
+                             uint32_t *d_out_rids_u32,
+                             uint64_t *d_out_hashes_u64_or_null,
+                             std::vector<uint32_t> &h_part_offsets_out,
+                             bool *out_handled,
+                             bool *out_cancelled = nullptr);
 
 } // namespace tenzza::jit

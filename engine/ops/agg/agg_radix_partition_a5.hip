@@ -3,7 +3,9 @@
 // Variant A5 bounded-VRAM streaming tile radix-partitioned group-by kernels and host orchestrator.
 
 #include "ops/agg/grouped_agg_internal.hpp"
+#include "expr/jit_codegen/stage_launch_gpu.hpp"
 #include "runtime/cancellation.hpp"
+#include "runtime/runtime_policy.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -1769,10 +1771,73 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
 
     // Phase 1: Pure-GPU global histogram + exclusive scan + contiguous VRAM scatter (zero CPU
     // tile/partition D2H/H2D round-trips whenever partitioned row IDs fit inside budget/2).
+    // Fast path: StageIR RadixScatterSink (DS=0, full 0..n-1 table, fixed/canonical-dict keys).
     std::vector<uint32_t> h_part_offsets(num_parts + 1u, 0u);
     DeviceBuf d_all_part_rows;
     bool pure_gpu_mode = false;
-    {
+    if (d_act_rows == nullptr && n <= 0xFFFFFFFFULL &&
+        ctx.keys.num_keys > 0u && ctx.keys.num_keys <= tenzza::jit::kStageMaxKeys &&
+        !tenzza::runtime::IsSpecializationsDisabledEffective(nullptr)) {
+        const uint64_t max_rows_bytes =
+            static_cast<uint64_t>(AlignUp(static_cast<size_t>(n) * sizeof(uint32_t)));
+        TenzzaColumnView sc_views[tenzza::jit::kStageMaxKeys]{};
+        bool all_sc_ok = (max_rows_bytes <= eff_budget / 2ULL &&
+                          tracker.CanReserve(max_rows_bytes + 65536ULL));
+        for (uint32_t k = 0u; all_sc_ok && k < ctx.keys.num_keys; ++k) {
+            const TenzzaColumnView &kv = ctx.key_views[k];
+            const GaggDeviceCol &gc = ctx.keys.cols[k];
+            if ((kv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
+                 (kv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT && kv.dict_is_canonical != 0u)) &&
+                kv.d_indexed_row_ids == nullptr) {
+                sc_views[k] = kv;
+                if (sc_views[k].row_count == 0ULL) sc_views[k].row_count = n;
+            } else if (gc.is_flex_varchar == 0u && (!gc.has_nulls || gc.valid_is_u8 == 0u) &&
+                       kv.d_indexed_row_ids == nullptr &&
+                       ((gc.dtype >= TENZZA_DTYPE_I8 && gc.dtype <= TENZZA_DTYPE_BOOL) ||
+                        gc.dtype == TENZZA_DTYPE_I128)) {
+                int32_t eff_dt = gc.dtype;
+                if (gc.fixed_width != 0u) {
+                    if (gc.dtype == TENZZA_DTYPE_F32 || gc.dtype == TENZZA_DTYPE_F64) {
+                        const uint8_t fw = (gc.dtype == TENZZA_DTYPE_F32) ? 4u : 8u;
+                        if (gc.fixed_width != fw) { all_sc_ok = false; continue; }
+                    } else if (gc.fixed_width == 1u) { eff_dt = TENZZA_DTYPE_I8; }
+                    else if (gc.fixed_width == 2u) { eff_dt = TENZZA_DTYPE_I16; }
+                    else if (gc.fixed_width == 4u) { eff_dt = TENZZA_DTYPE_I32; }
+                    else if (gc.fixed_width == 8u) { eff_dt = TENZZA_DTYPE_I64; }
+                    else { all_sc_ok = false; continue; }
+                }
+                TenzzaColumnView v{};
+                v.d_data = const_cast<void *>(gc.data);
+                v.d_valid_bits = gc.has_nulls ? const_cast<uint64_t *>(gc.valid_bits) : nullptr;
+                v.row_count = n; v.dtype = eff_dt;
+                v.storage_kind = TENZZA_STORAGE_FLAT; v.has_nulls = gc.has_nulls;
+                sc_views[k] = v;
+            } else {
+                all_sc_ok = false;
+            }
+        }
+        if (all_sc_ok && d_all_part_rows.Alloc(static_cast<size_t>(n) * sizeof(uint32_t), &tracker)) {
+            tenzza::jit::StageRadixScatterPlanDesc rdesc{};
+            rdesc.key_cols = sc_views; rdesc.num_keys = ctx.keys.num_keys; rdesc.row_count = n;
+            rdesc.d_in_filter_bitmask_or_null = ctx.aggs.global_filter;
+            rdesc.num_radix_bits = pbits; rdesc.caller_stream_or_null = static_cast<void *>(stream);
+            bool stage_ok = false, stage_cancel = false;
+            (void)tenzza::jit::TryRunStageRadixScatter(
+                rdesc, device_id, d_all_part_rows.As<uint32_t>(), nullptr,
+                h_part_offsets, &stage_ok, &stage_cancel);
+            if (stage_cancel) return TENZZA_ERR_CANCELLED;
+            if (stage_ok) {
+                ctx.pending_default_stream_work = false;
+                if (h_part_offsets[num_parts] == 0u) {
+                    return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+                }
+                pure_gpu_mode = true;
+            } else {
+                d_all_part_rows.Reset();
+            }
+        }
+    }
+    if (!pure_gpu_mode) {
         DeviceBuf d_counts;
         DeviceBuf d_offsets;
         DeviceBuf d_cursors;

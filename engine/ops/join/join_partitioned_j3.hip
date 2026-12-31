@@ -3,7 +3,10 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "expr/jit_codegen/stage_launch_gpu.hpp"
 #include "runtime/memory_arbitrator.hpp"
+#include "runtime/runtime_policy.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 namespace tenzza::join::core {
 namespace {
@@ -989,6 +992,22 @@ __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
     }
 }
 
+__global__ void J3PackStageScatterKernel(const uint32_t *d_rids, const uint64_t *d_hashes,
+                                         uint64_t n, const JoinKeyColumnDevice *keys,
+                                         uint8_t j3_key_mode, J3PartEntry *d_entries,
+                                         uint64_t *d_keys64_out) {
+    const JoinFixedKeyView k0 = (j3_key_mode != 0u) ? MakeJoinFixedKeyView(keys[0]) : JoinFixedKeyView{};
+    TENZZA_HJ_GSTRIDE(i, n) {
+        const uint32_t r = d_rids[i];
+        if (j3_key_mode == 1u) {
+            d_entries[i] = {static_cast<uint32_t>(LoadCanonicalFixedKey64Fast(k0, r)), r};
+        } else {
+            d_entries[i] = {J3Hash32FromHash64(d_hashes[i]), r};
+            if (j3_key_mode == 2u) d_keys64_out[i] = LoadCanonicalFixedKey64Fast(k0, r);
+        }
+    }
+}
+
 } // namespace
 
 int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
@@ -1041,47 +1060,119 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
     const JoinBloomDev no_bl{};
     const uint64_t *eff_probe_fmask = pm.probe_fmask;
 
-    // Phase 1a: Partition build table (reuses d_bhist/d_boff/d_tmp_hash).
-    J3BlockHistKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
-        pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, no_bl, nullptr, true, nullptr, d_tmp_hash,
-        nullptr, d_bhist, d_u32, nullptr, nullptr);
-    size_t tb = scan_tb;
-    TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
-                HipFail(tenzza::runtime::prim::ExclusiveSum(d_scan_tmp, tb, d_bhist, d_boff, b_hist_n, st)),
-                TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-    J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(
-        d_boff, nparts, b_hist_blks, d_bof);
-    J3BlockScatterKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
-        pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, j3_key_mode, no_bl, nullptr, true, nullptr,
-        d_tmp_hash, nullptr, d_boff, d_b_entries, d_b_keys64);
-
-    // Phase 1b: Partition probe table (reuses d_bhist/d_boff/d_tmp_hash).
-    J3BlockHistKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
-        pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, pm.bloom, eff_probe_fmask, false, d_ps,
-        d_tmp_hash, d_bloom_pass_bits, d_bhist, nullptr, d_has_inact, d_u64 + 1u);
-    tb = scan_tb;
-    TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
-                HipFail(tenzza::runtime::prim::ExclusiveSum(d_scan_tmp, tb, d_bhist, d_boff, p_hist_n, st)),
-                TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-    J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(
-        d_boff, nparts, p_hist_blks, d_pof);
-    J3BlockScatterKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
-        pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, j3_key_mode, pm.bloom, eff_probe_fmask, false,
-        d_ps, d_tmp_hash, d_bloom_pass_bits, d_boff, d_p_entries, d_p_keys64);
-
-    // When emitting a 1-bit/row mask, zero d_out_mask AFTER J3BlockHist/Scatter read probe_fmask!
-    if (bitmask_out && pm.bitmask_out != nullptr && prows > 0ULL) {
-        TENZZA_HJ_CHK(!ZeroAsync(pm.bitmask_out, BitWords(prows), st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-    }
-
     std::vector<uint32_t> hbo(nparts + 1u), hpo(nparts + 1u);
     uint32_t h_has_inact = 0u;
-    TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
-                HipFail(hipMemcpyAsync(hbo.data(), d_bof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
-                HipFail(hipMemcpyAsync(hpo.data(), d_pof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
-                (need_inactive && HipFail(hipMemcpyAsync(&h_has_inact, d_has_inact, sizeof(uint32_t), hipMemcpyDeviceToHost, st))) ||
-                HipFail(hipStreamSynchronize(st)),
-                TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+    bool stage_j3_scattered = false;
+    if (!tenzza::runtime::IsSpecializationsDisabledEffective(nullptr) &&
+        !need_inactive && !pm.bloom.enabled && pm.ndf_mask == 0u &&
+        pm.nk >= 1u && pm.nk <= tenzza::jit::kStageMaxKeys && !pm.brow_map && !pm.prow_map &&
+        brows <= 0xFFFFFFFFULL && prows <= 0xFFFFFFFFULL &&
+        brows >= tenzza::jit::StageMinRowsThreshold() &&
+        prows >= tenzza::jit::StageMinRowsThreshold()) {
+        std::vector<JoinKeyColumnDevice> hbk(pm.nk), hpk(pm.nk);
+        if (!HipFail(hipMemcpyAsync(hbk.data(), pm.bkeys, pm.nk * sizeof(JoinKeyColumnDevice), hipMemcpyDeviceToHost, st)) &&
+            !HipFail(hipMemcpyAsync(hpk.data(), pm.pkeys, pm.nk * sizeof(JoinKeyColumnDevice), hipMemcpyDeviceToHost, st)) &&
+            !HipFail(hipStreamSynchronize(st))) {
+            TenzzaColumnView bviews[tenzza::jit::kStageMaxKeys]{}, pviews[tenzza::jit::kStageMaxKeys]{};
+            bool keys_ok = true;
+            for (uint32_t k = 0u; keys_ok && k < pm.nk; ++k) {
+                const auto &bk = hbk[k]; const auto &pk = hpk[k];
+                if (bk.dtype != pk.dtype || !IsFixed64JoinKeyDType(bk.dtype) ||
+                    bk.has_nulls != 0u || pk.has_nulls != 0u || bk.valid_bits || pk.valid_bits ||
+                    bk.valid_is_u8 != 0u || pk.valid_is_u8 != 0u || bk.fixed_width != 0u || pk.fixed_width != 0u ||
+                    bk.is_not_distinct_from != 0u || pk.is_not_distinct_from != 0u) {
+                    keys_ok = false; break;
+                }
+                bviews[k].d_data = const_cast<void *>(bk.data); bviews[k].row_count = brows;
+                bviews[k].dtype = bk.dtype; bviews[k].storage_kind = TENZZA_STORAGE_FLAT;
+                pviews[k].d_data = const_cast<void *>(pk.data); pviews[k].row_count = prows;
+                pviews[k].dtype = pk.dtype; pviews[k].storage_kind = TENZZA_STORAGE_FLAT;
+            }
+            if (keys_ok) {
+                const uint64_t tmp_n = std::max<uint64_t>(1ULL, std::max(brows, prows));
+                tenzza::runtime::StreamScopedDeviceBuf r_buf(dev, st), h_buf(dev, st);
+                const bool need_h = (j3_key_mode != 1u);
+                if (r_buf.Alloc(tmp_n * sizeof(uint32_t), dev, st) &&
+                    (!need_h || h_buf.Alloc(tmp_n * sizeof(uint64_t), dev, st))) {
+                    tenzza::jit::StageRadixScatterPlanDesc bd{bviews, pm.nk, brows, nullptr, pbits, static_cast<void *>(st), false};
+                    tenzza::jit::StageRadixScatterPlanDesc pd{pviews, pm.nk, prows, eff_probe_fmask, pbits, static_cast<void *>(st), false};
+                    bool b_ok = false, b_can = false, p_ok = false, p_can = false;
+                    (void)tenzza::jit::TryRunStageRadixScatter(
+                        bd, dev, r_buf.As<uint32_t>(), need_h ? h_buf.As<uint64_t>() : nullptr, hbo, &b_ok, &b_can);
+                    if (b_can) return TENZZA_ERR_CANCELLED;
+                    if (b_ok) {
+                        const uint32_t b_tot = hbo[nparts];
+                        if (b_tot > 0u) {
+                            J3PackStageScatterKernel<<<GridFor(b_tot), kBlockThreads, 0, st>>>(
+                                r_buf.As<uint32_t>(), need_h ? h_buf.As<uint64_t>() : nullptr,
+                                b_tot, pm.bkeys, j3_key_mode, d_b_entries, d_b_keys64);
+                            TENZZA_HJ_CHK(HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(st)),
+                                          TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                        }
+                        (void)tenzza::jit::TryRunStageRadixScatter(
+                            pd, dev, r_buf.As<uint32_t>(), need_h ? h_buf.As<uint64_t>() : nullptr, hpo, &p_ok, &p_can);
+                        if (p_can) return TENZZA_ERR_CANCELLED;
+                        if (p_ok) {
+                            const uint32_t p_tot = hpo[nparts];
+                            if (p_tot > 0u) {
+                                J3PackStageScatterKernel<<<GridFor(p_tot), kBlockThreads, 0, st>>>(
+                                    r_buf.As<uint32_t>(), need_h ? h_buf.As<uint64_t>() : nullptr,
+                                    p_tot, pm.pkeys, j3_key_mode, d_p_entries, d_p_keys64);
+                                TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                            }
+                            if (bitmask_out && pm.bitmask_out != nullptr && prows > 0ULL) {
+                                TENZZA_HJ_CHK(!ZeroAsync(pm.bitmask_out, BitWords(prows), st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                            }
+                            TENZZA_HJ_CHK(HipFail(hipStreamSynchronize(st)), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                            stage_j3_scattered = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!stage_j3_scattered) {
+        // Phase 1a: Partition build table (reuses d_bhist/d_boff/d_tmp_hash).
+        J3BlockHistKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
+            pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, no_bl, nullptr, true, nullptr, d_tmp_hash,
+            nullptr, d_bhist, d_u32, nullptr, nullptr);
+        size_t tb = scan_tb;
+        TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
+                    HipFail(tenzza::runtime::prim::ExclusiveSum(d_scan_tmp, tb, d_bhist, d_boff, b_hist_n, st)),
+                    TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(
+            d_boff, nparts, b_hist_blks, d_bof);
+        J3BlockScatterKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
+            pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, j3_key_mode, no_bl, nullptr, true, nullptr,
+            d_tmp_hash, nullptr, d_boff, d_b_entries, d_b_keys64);
+
+        // Phase 1b: Partition probe table (reuses d_bhist/d_boff/d_tmp_hash).
+        J3BlockHistKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
+            pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, pm.bloom, eff_probe_fmask, false, d_ps,
+            d_tmp_hash, d_bloom_pass_bits, d_bhist, nullptr, d_has_inact, d_u64 + 1u);
+        tb = scan_tb;
+        TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
+                    HipFail(tenzza::runtime::prim::ExclusiveSum(d_scan_tmp, tb, d_bhist, d_boff, p_hist_n, st)),
+                    TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(
+            d_boff, nparts, p_hist_blks, d_pof);
+        J3BlockScatterKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
+            pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, j3_key_mode, pm.bloom, eff_probe_fmask, false,
+            d_ps, d_tmp_hash, d_bloom_pass_bits, d_boff, d_p_entries, d_p_keys64);
+
+        // When emitting a 1-bit/row mask, zero d_out_mask AFTER J3BlockHist/Scatter read probe_fmask!
+        if (bitmask_out && pm.bitmask_out != nullptr && prows > 0ULL) {
+            TENZZA_HJ_CHK(!ZeroAsync(pm.bitmask_out, BitWords(prows), st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        }
+
+        TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
+                    HipFail(hipMemcpyAsync(hbo.data(), d_bof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
+                    HipFail(hipMemcpyAsync(hpo.data(), d_pof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
+                    (need_inactive && HipFail(hipMemcpyAsync(&h_has_inact, d_has_inact, sizeof(uint32_t), hipMemcpyDeviceToHost, st))) ||
+                    HipFail(hipStreamSynchronize(st)),
+                    TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+    }
 
     // Phase-1 kernels are synchronized; reclaim Phase-1 scratch for Phase-2 waves & finalize.
     ba.off = phase1_mark;

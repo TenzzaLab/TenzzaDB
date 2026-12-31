@@ -58,7 +58,7 @@ uint8_t FlipRangeOp(uint8_t cmp_op) {
 }
 uint64_t EstimateTableApproxBytes(const DeviceTable &t) {
     const uint64_t rows = EffectiveObservedRows(t), bpr = static_cast<uint64_t>(EstimateObservedRowBytes(t));
-    if (rows == 0ULL) return 0ULL;
+    if (!rows) return 0ULL;
     const uint64_t max_v = std::numeric_limits<uint64_t>::max();
     return (rows > max_v / bpr) ? max_v : (rows * bpr);
 }
@@ -74,34 +74,25 @@ bool ProjectJoinInputs(const DeviceTable &source, const std::unordered_set<uint6
 bool LowerWideJoinComparison(const Expression &predicate, const DeviceTable &build, const DeviceTable &probe, TenzzaExprProgramDesc &program) {
     ExprLoweringOptions opts; opts.site = ExprLoweringSite::JOIN_RESIDUAL;
     const LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(predicate, opts);
-    if (!lowered.ok || !lowered.uses_int128 || !lowered.string_ops.empty() ||
-        lowered.program.output_dtype != TENZZA_DTYPE_BOOL || lowered.program.collation_is_non_binary ||
-        lowered.program.max_live_regs > TENZZA_EXPR_MAX_REGISTERS || lowered.program.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS ||
-        build.columns.size() + probe.columns.size() > 32u) { return false; }
+    if (!lowered.ok || !lowered.uses_int128 || !lowered.string_ops.empty() || lowered.program.output_dtype != TENZZA_DTYPE_BOOL ||
+        lowered.program.collation_is_non_binary || lowered.program.max_live_regs > TENZZA_EXPR_MAX_REGISTERS ||
+        lowered.program.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS || build.columns.size() + probe.columns.size() > 32u) return false;
     program = lowered.program; program.num_inputs = static_cast<uint8_t>(build.columns.size() + probe.columns.size());
     for (uint16_t pc = 0u; pc < program.num_instructions; ++pc) {
         TenzzaExprInstr &ins = program.instructions[pc];
         switch (ins.opcode) {
         case TENZZA_EOP_COLUMN: {
-            if (ins.src0_reg >= lowered.inputs.size()) return false;
-            const ExprInputColumn &input = lowered.inputs[ins.src0_reg];
-            if (input.is_bound_ref) return false;
+            if (ins.src0_reg >= lowered.inputs.size() || lowered.inputs[ins.src0_reg].is_bound_ref) return false;
             idx_t index = 0u;
-            if (build.FindColumnByBinding(input.binding, index)) {
-                ins.src0_reg = static_cast<uint8_t>(index);
-            } else if (probe.FindColumnByBinding(input.binding, index)) {
-                ins.src0_reg = static_cast<uint8_t>(build.columns.size() + index);
-            } else { return false; }
+            if (build.FindColumnByBinding(lowered.inputs[ins.src0_reg].binding, index)) ins.src0_reg = static_cast<uint8_t>(index);
+            else if (probe.FindColumnByBinding(lowered.inputs[ins.src0_reg].binding, index)) ins.src0_reg = static_cast<uint8_t>(build.columns.size() + index);
+            else return false;
             break;
         }
-        case TENZZA_EOP_REFERENCE: case TENZZA_EOP_CONSTANT:
-        case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL:
-        case TENZZA_EOP_LESS_THAN: case TENZZA_EOP_LESS_THAN_OR_EQUAL:
-        case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
-        case TENZZA_EOP_IS_DISTINCT_FROM: case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
-        case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL:
-        case TENZZA_EOP_OR: case TENZZA_EOP_AND: case TENZZA_EOP_NOT:
-            break;
+        case TENZZA_EOP_REFERENCE: case TENZZA_EOP_CONSTANT: case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL:
+        case TENZZA_EOP_LESS_THAN: case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
+        case TENZZA_EOP_IS_DISTINCT_FROM: case TENZZA_EOP_IS_NOT_DISTINCT_FROM: case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL:
+        case TENZZA_EOP_OR: case TENZZA_EOP_AND: case TENZZA_EOP_NOT: break;
         default: return false;
         }
     }
@@ -197,75 +188,52 @@ bool BuildEquiSipBloomOnTable(ExecRuntimeState &state, const ExecNode &node, con
         if (cond.left->return_type != cond.right->return_type || cond.left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
             cond.right->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return false;
         const Expression *bexpr = nullptr;
-        if (fixed_side_or_neg1 >= 0) {
-            bexpr = (fixed_side_or_neg1 == 0) ? cond.left.get() : cond.right.get();
-        } else {
+        if (fixed_side_or_neg1 >= 0) bexpr = (fixed_side_or_neg1 == 0) ? cond.left.get() : cond.right.get();
+        else {
             idx_t bcol_idx = 0u;
-            if (build_table.FindColumnByBinding(cond.right->Cast<BoundColumnRefExpression>().binding, bcol_idx)) {
-                bexpr = cond.right.get();
-            } else if (build_table.FindColumnByBinding(cond.left->Cast<BoundColumnRefExpression>().binding, bcol_idx)) {
-                bexpr = cond.left.get();
-            } else { return false; }
+            if (build_table.FindColumnByBinding(cond.right->Cast<BoundColumnRefExpression>().binding, bcol_idx)) bexpr = cond.right.get();
+            else if (build_table.FindColumnByBinding(cond.left->Cast<BoundColumnRefExpression>().binding, bcol_idx)) bexpr = cond.left.get();
+            else return false;
         }
         DeviceColumn bk = EvaluateExprOnGpu(state, build_table, *bexpr, ExprLoweringSite::JOIN_RESIDUAL);
         if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
         if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
-        TenzzaJoinKeySpec ks{};
-        ks.build_col_idx = static_cast<uint32_t>(bviews.size()); ks.probe_col_idx = ks.build_col_idx;
+        TenzzaJoinKeySpec ks{}; ks.build_col_idx = static_cast<uint32_t>(bviews.size()); ks.probe_col_idx = ks.build_col_idx;
         ks.is_not_distinct_from = (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
-        ks.cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ); bspecs.push_back(ks); bviews.push_back(bk.MakeViewAllowIndexed());
-        bkeys.push_back(std::move(bk));
+        ks.cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ); bspecs.push_back(ks); bviews.push_back(bk.MakeViewAllowIndexed()); bkeys.push_back(std::move(bk));
     }
     if (bspecs.empty()) return false;
-    TenzzaTableDesc bdesc{};
-    bdesc.num_cols = static_cast<uint32_t>(bviews.size()); bdesc.row_count = build_table.row_count; bdesc.cols = &bviews[0];
-    if (api.join_bloom_build(&bdesc, &bspecs[0], static_cast<uint32_t>(bspecs.size()), &bloom_out.handle, device_id) != TENZZA_JOIN_OK) {
-        return false;
-    }
-    bloom_out.active = true; state.RecordKernelLaunch(1ULL);
-    return true;
+    TenzzaTableDesc bdesc{}; bdesc.num_cols = static_cast<uint32_t>(bviews.size()); bdesc.row_count = build_table.row_count; bdesc.cols = &bviews[0];
+    if (api.join_bloom_build(&bdesc, &bspecs[0], static_cast<uint32_t>(bspecs.size()), &bloom_out.handle, device_id) != TENZZA_JOIN_OK) return false;
+    bloom_out.active = true; state.RecordKernelLaunch(1ULL); return true;
 }
 bool IsJoinRootNodeKind(ExecNodeKind k) {
-    return k == ExecNodeKind::COMPARISON_JOIN || k == ExecNodeKind::ANY_JOIN ||
-           k == ExecNodeKind::CROSS_PRODUCT || k == ExecNodeKind::DELIM_JOIN || k == ExecNodeKind::ASOF_JOIN;
+    return k == ExecNodeKind::COMPARISON_JOIN || k == ExecNodeKind::ANY_JOIN || k == ExecNodeKind::CROSS_PRODUCT || k == ExecNodeKind::DELIM_JOIN || k == ExecNodeKind::ASOF_JOIN;
 }
-bool UnwindOuterProjsToJoin(const ExecNode &root, std::vector<const ExecNode *> &outer_projs_out,
-                            const ExecNode *&target_out) {
+bool UnwindOuterProjsToJoin(const ExecNode &root, std::vector<const ExecNode *> &outer_projs_out, const ExecNode *&target_out) {
     outer_projs_out.clear(); target_out = nullptr; const ExecNode *cur = &root;
-    while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
-           cur->children.size() == 1u && cur->children[0] && outer_projs_out.size() < 8u) {
-        outer_projs_out.push_back(cur); cur = cur->children[0].get();
-    }
-    if (cur == nullptr || !IsJoinRootNodeKind(cur->kind)) return false;
-    target_out = cur;
-    return true;
+    while (cur && cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u && cur->children[0] && outer_projs_out.size() < 8u) { outer_projs_out.push_back(cur); cur = cur->children[0].get(); }
+    if (!cur || !IsJoinRootNodeKind(cur->kind)) return false;
+    target_out = cur; return true;
 }
 JoinStrategy VariantHintToJoinStrategy(int32_t vh, JoinStrategy fallback) {
     switch (vh) {
     case TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED: return JoinStrategy::HashJoinPartitioned;
     case TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM: return JoinStrategy::HashJoinSipPushdown;
-    case TENZZA_JOIN_VARIANT_J5_RANGE_NLJ:
-    case TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE: return JoinStrategy::NestedLoopOrRangeJoin;
+    case TENZZA_JOIN_VARIANT_J5_RANGE_NLJ: case TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE: return JoinStrategy::NestedLoopOrRangeJoin;
     case TENZZA_JOIN_VARIANT_J8_ASOF: return JoinStrategy::AsofJoin;
-    case TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST:
-    case TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE:
-    case TENZZA_JOIN_VARIANT_J6_SKEW_COOP: return JoinStrategy::HashJoinMaterialized;
+    case TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST: case TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE: case TENZZA_JOIN_VARIANT_J6_SKEW_COOP: return JoinStrategy::HashJoinMaterialized;
     default: return fallback;
     }
 }
 } // namespace
 
-// ============================================================================
 // GpuHashBuildSink (GpuSink + IAqeAdaptable)
-// ============================================================================
 GpuHashBuildSink::GpuHashBuildSink(ExecRuntimeState &state, const ExecNode &join_node, const PhysicalNodePlan &phys_plan, DeviceId device_id,
-                                   TenzzaStream stream, AqeRuntimeDriver *aqe_driver_opt,
-                                   IRuntimeStatsSink *stats_sink_opt, uint64_t vram_budget_bytes) : state_(state),
-      join_node_(join_node), phys_plan_(phys_plan), device_id_(device_id), stream_(stream),
-      aqe_driver_opt_(aqe_driver_opt), stats_sink_opt_(stats_sink_opt), vram_budget_bytes_(vram_budget_bytes),
-      observed_probe_rows_(0ULL), approx_build_bytes_(0ULL),
-      probe_row_bytes_(16u), morsels_consumed_(0u), last_stream_slot_(0u), publish_buffer_id_(0u), publish_ref_count_(0u),
-      both_sides_materialized_(false) {}
+                                   TenzzaStream stream, AqeRuntimeDriver *aqe_driver_opt, IRuntimeStatsSink *stats_sink_opt, uint64_t vram_budget_bytes)
+    : state_(state), join_node_(join_node), phys_plan_(phys_plan), device_id_(device_id), stream_(stream), aqe_driver_opt_(aqe_driver_opt),
+      stats_sink_opt_(stats_sink_opt), vram_budget_bytes_(vram_budget_bytes), observed_probe_rows_(0ULL), approx_build_bytes_(0ULL),
+      probe_row_bytes_(16u), morsels_consumed_(0u), last_stream_slot_(0u), publish_buffer_id_(0u), publish_ref_count_(0u), both_sides_materialized_(false) {}
 GpuHashBuildSink::~GpuHashBuildSink() {}
 void GpuHashBuildSink::CheckVramBudgetOrThrow() {
     if (vram_budget_bytes_ > 0ULL && approx_build_bytes_ > vram_budget_bytes_) {
@@ -276,64 +244,49 @@ void GpuHashBuildSink::CheckVramBudgetOrThrow() {
 bool GpuHashBuildSink::ApplyAqeReplan(const AqeReplanOutcome &outcome) { return ApplyJoinAqeReplanToDecision(phys_plan_, outcome, decision_); }
 void GpuHashBuildSink::ConsumeMorsel(DeviceId device_id, TenzzaStream stream, uint32_t stream_slot, GpuMorsel &&morsel) {
     device_id_ = device_id; stream_ = stream; last_stream_slot_ = stream_slot;
-    if (morsel.row_count == 0ULL && !build_tables_.empty()) return;
+    if (!morsel.row_count && !build_tables_.empty()) return;
     ConsumeTable(device_id, stream, stream_slot, ConvertMorselToDeviceTable(std::move(morsel), device_id, nullptr));
 }
 void GpuHashBuildSink::ConsumeTable(DeviceId device_id, TenzzaStream stream, uint32_t stream_slot, DeviceTable &&table) {
     device_id_ = device_id; stream_ = stream; last_stream_slot_ = stream_slot;
-    if (table.row_count == 0ULL && !build_tables_.empty()) return;
-    approx_build_bytes_ += EstimateTableApproxBytes(table);
-    ++morsels_consumed_; build_tables_.push_back(std::move(table)); CheckVramBudgetOrThrow();
+    if (!table.row_count && !build_tables_.empty()) return;
+    approx_build_bytes_ += EstimateTableApproxBytes(table); ++morsels_consumed_; build_tables_.push_back(std::move(table)); CheckVramBudgetOrThrow();
 }
 void GpuHashBuildSink::EvaluateBreakerAqeAndFeedback(const DeviceTable &build_table) {
     JoinSinkProbeOperator op(state_, join_node_, &phys_plan_);
-    decision_ = op.SelectNextMode(build_table, observed_probe_rows_, probe_row_bytes_, both_sides_materialized_,
-                                  aqe_driver_opt_, stats_sink_opt_, nullptr);
+    decision_ = op.SelectNextMode(build_table, observed_probe_rows_, probe_row_bytes_, both_sides_materialized_, aqe_driver_opt_, stats_sink_opt_, nullptr);
     if (!both_sides_materialized_ && decision_.use_sip_bloom && !sip_bloom_.active && decision_.actual_build_rows > 0ULL &&
-        BuildEquiSipBloomOnTable(state_, join_node_, build_table, -1, sip_bloom_, static_cast<int32_t>(device_id_)) &&
-        decision_.aqe_sip_activated) {
+        BuildEquiSipBloomOnTable(state_, join_node_, build_table, -1, sip_bloom_, static_cast<int32_t>(device_id_)) && decision_.aqe_sip_activated)
         EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "runtime_sip_activate", "HashJoinMaterialized", "HashJoinSipPushdown", decision_.actual_build_rows, "build_side_measured_sink_sip_bloom");
-    }
 }
-DeviceTable GpuHashBuildSink::FinalizeBuildTable(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry *registry_opt,
-                                                 PipelineStreamContext *stream_ctx_opt) {
+DeviceTable GpuHashBuildSink::FinalizeBuildTable(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry *registry_opt, PipelineStreamContext *stream_ctx_opt) {
     device_id_ = device_id; stream_ = stream; DeviceTable out;
-    if (build_tables_.empty()) {
-        out.device_id = static_cast<int32_t>(device_id); out.row_count = 0ULL;
-    } else if (build_tables_.size() == 1u) {
-        out = std::move(build_tables_[0]);
-    } else {
+    if (build_tables_.empty()) { out.device_id = static_cast<int32_t>(device_id); out.row_count = 0ULL; }
+    else if (build_tables_.size() == 1u) { out = std::move(build_tables_[0]); }
+    else {
         vector<LogicalType> types; types.reserve(build_tables_[0].columns.size());
         for (size_t c = 0u; c < build_tables_[0].columns.size(); ++c) types.push_back(build_tables_[0].columns[c].logical_type);
         out = ConcatDeviceTablesOnGpu(state_, build_tables_, types, build_tables_[0].bindings);
     }
     build_tables_.clear(); EvaluateBreakerAqeAndFeedback(out);
-    if (registry_opt != nullptr && publish_ref_count_ > 0u) {
+    if (registry_opt && publish_ref_count_ > 0u) {
         DeviceTable shared_copy = ShareTable(out); std::vector<StreamScopedDeviceBuf> empty_bufs;
-        registry_opt->Publish(publish_buffer_id_, std::move(shared_copy), std::move(empty_bufs),
-                              publish_ref_count_, device_id_, last_stream_slot_, decision_.actual_build_bytes, stream_ctx_opt);
+        registry_opt->Publish(publish_buffer_id_, std::move(shared_copy), std::move(empty_bufs), publish_ref_count_, device_id_, last_stream_slot_, decision_.actual_build_bytes, stream_ctx_opt);
     }
     return out;
 }
-void GpuHashBuildSink::Finalize(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry &registry) {
-    (void)FinalizeBuildTable(device_id, stream, &registry, nullptr);
-}
+void GpuHashBuildSink::Finalize(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry &registry) { (void)FinalizeBuildTable(device_id, stream, &registry, nullptr); }
 
-// ============================================================================
 // DelimDistinctSink
-// ============================================================================
-DelimDistinctSink::DelimDistinctSink(ExecRuntimeState &state, const ExecNode &delim_node,
-                                     DeviceId device_id, TenzzaStream stream, PipelineStreamContext *stream_ctx_opt)
-    : state_(state), delim_node_(delim_node), device_id_(device_id), stream_(stream),
-      stream_ctx_opt_(stream_ctx_opt), publish_buffer_id_(kDefaultDelimBufferId), publish_ref_count_(1u),
-      last_stream_slot_(0u), distinct_rows_(0ULL), has_producer_(false) {}
+DelimDistinctSink::DelimDistinctSink(ExecRuntimeState &state, const ExecNode &delim_node, DeviceId device_id, TenzzaStream stream, PipelineStreamContext *stream_ctx_opt)
+    : state_(state), delim_node_(delim_node), device_id_(device_id), stream_(stream), stream_ctx_opt_(stream_ctx_opt),
+      publish_buffer_id_(kDefaultDelimBufferId), publish_ref_count_(1u), last_stream_slot_(0u), distinct_rows_(0ULL), has_producer_(false) {}
 DelimDistinctSink::~DelimDistinctSink() {}
 void DelimDistinctSink::ConsumeMorsel(DeviceId device_id, TenzzaStream stream, uint32_t stream_slot, GpuMorsel &&morsel) {
     device_id_ = device_id; stream_ = stream; last_stream_slot_ = stream_slot;
     DeviceTable tbl = ConvertMorselToDeviceTable(std::move(morsel), device_id, nullptr);
-    if (!has_producer_) {
-        producer_table_ = std::move(tbl); has_producer_ = true;
-    } else if (tbl.row_count > 0ULL) {
+    if (!has_producer_) { producer_table_ = std::move(tbl); has_producer_ = true; }
+    else if (tbl.row_count > 0ULL) {
         std::vector<DeviceTable> parts; parts.push_back(std::move(producer_table_)); parts.push_back(std::move(tbl)); vector<LogicalType> types;
         for (size_t c = 0u; c < parts[0].columns.size(); ++c) types.push_back(parts[0].columns[c].logical_type);
         producer_table_ = ConcatDeviceTablesOnGpu(state_, parts, types, parts[0].bindings);
@@ -349,63 +302,39 @@ void DelimDistinctSink::Finalize(DeviceId device_id, TenzzaStream stream, Pipeli
     raw_delim.columns.reserve(nd); raw_delim.bindings.reserve(nd); all_delim_cols.reserve(nd);
     for (size_t i = 0u; i < nd; ++i) {
         CheckNonBinaryCollationOrThrow(*delim_node_.duplicate_eliminated_columns[i]);
-        raw_delim.columns.push_back(EvaluateExprOnGpu(
-            state_, producer_table_, *delim_node_.duplicate_eliminated_columns[i], ExprLoweringSite::GROUP_BY_KEY));
+        raw_delim.columns.push_back(EvaluateExprOnGpu(state_, producer_table_, *delim_node_.duplicate_eliminated_columns[i], ExprLoweringSite::GROUP_BY_KEY));
         raw_delim.bindings.push_back(ColumnBinding(0, i)); all_delim_cols.push_back(static_cast<idx_t>(i));
     }
     if (producer_table_.has_filter_bitmask) ShareFilterBitmaskMeta(producer_table_, raw_delim);
     DeviceTable dedup_delim = DeduplicateTableOnGpu(state_, raw_delim, all_delim_cols); distinct_rows_ = dedup_delim.row_count;
     const uint64_t approx_bytes = EstimateTableApproxBytes(dedup_delim); std::vector<StreamScopedDeviceBuf> empty_bufs;
-    const uint32_t refs = std::max<uint32_t>(1u, publish_ref_count_);
-    registry.Publish(publish_buffer_id_, std::move(dedup_delim), std::move(empty_bufs), refs,
-                     device_id_, last_stream_slot_, approx_bytes, stream_ctx_opt_);
+    registry.Publish(publish_buffer_id_, std::move(dedup_delim), std::move(empty_bufs), std::max<uint32_t>(1u, publish_ref_count_), device_id_, last_stream_slot_, approx_bytes, stream_ctx_opt_);
 }
 uint32_t DelimDistinctSink::CountDelimGetConsumers(const ExecNode &subtree) { return CountDelimGetConsumersRecursive(subtree, 0u); }
-DeviceTable DelimDistinctSink::MaterializeDelimTableFromEntry(ExecRuntimeState &state, const ExecNode &delim_get_node,
-                                                              const DeviceTable &active_delim) {
+DeviceTable DelimDistinctSink::MaterializeDelimTableFromEntry(ExecRuntimeState &state, const ExecNode &delim_get_node, const DeviceTable &active_delim) {
     DeviceTable out = ShareTable(active_delim);
-    if (out.columns.size() != delim_get_node.output_bindings.size()) {
-        throw InternalException("[OWNER:EXECUTOR_EXEC] DELIM_GET column count mismatch with active delim table");
-    }
-    for (size_t c = 0u; c < out.columns.size() && c < delim_get_node.output_types.size(); ++c) {
-        if (out.columns[c].logical_type != delim_get_node.output_types[c]) {
-            out.columns[c] = CastColumnOnGpu(state, out.columns[c], delim_get_node.output_types[c]);
-        }
-    }
-    out.bindings = delim_get_node.output_bindings;
-    return out;
+    if (out.columns.size() != delim_get_node.output_bindings.size()) throw InternalException("[OWNER:EXECUTOR_EXEC] DELIM_GET column count mismatch with active delim table");
+    for (size_t c = 0u; c < out.columns.size() && c < delim_get_node.output_types.size(); ++c)
+        if (out.columns[c].logical_type != delim_get_node.output_types[c]) out.columns[c] = CastColumnOnGpu(state, out.columns[c], delim_get_node.output_types[c]);
+    out.bindings = delim_get_node.output_bindings; return out;
 }
 
-// ============================================================================
-// JoinSinkProbeOperator (3-Facet Operator + Single switch + IAqeAdaptable)
-// ============================================================================
 JoinSinkProbeOperator::JoinSinkProbeOperator(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan *plan_opt)
     : state_(state), node_(node), phys_plan_(plan_opt ? *plan_opt : node.phys_plan), decision_() {}
 JoinOperatorDescriptor JoinSinkProbeOperator::Describe(const ExecNode &node) {
-    JoinOperatorDescriptor desc;
-    desc.dispatch = node.phys_plan.join_dispatch; desc.strategy = node.phys_plan.join_strategy;
-    desc.aot_gate_class = node.phys_plan.aot_gate_class; desc.data_feature_trust = node.phys_plan.data_feature_trust;
-    desc.supports_aqe = (node.kind != ExecNodeKind::ASOF_JOIN) && (node.original_type != LogicalOperatorType::LOGICAL_POSITIONAL_JOIN);
-    return desc;
+    JoinOperatorDescriptor d; d.dispatch = node.phys_plan.join_dispatch; d.strategy = node.phys_plan.join_strategy; d.aot_gate_class = node.phys_plan.aot_gate_class; d.data_feature_trust = node.phys_plan.data_feature_trust;
+    d.supports_aqe = (node.kind != ExecNodeKind::ASOF_JOIN) && (node.original_type != LogicalOperatorType::LOGICAL_POSITIONAL_JOIN); return d;
 }
 bool JoinSinkProbeOperator::ApplyAqeReplan(const AqeReplanOutcome &outcome) { return ApplyJoinAqeReplanToDecision(phys_plan_, outcome, decision_); }
 AqeBreakerObservation JoinSinkProbeOperator::ObserveRuntime(const DeviceTable &build_table, uint64_t live_headroom_bytes) const {
     const uint64_t actual_rows = EffectiveObservedRows(build_table), actual_bytes = EstimateTableApproxBytes(build_table);
-    AqeBreakerObservation obs; obs.base.breaker_id = phys_plan_.pipeline_stage_id;
-    obs.base.actual_rows = actual_rows; obs.base.actual_bytes = actual_bytes;
+    AqeBreakerObservation obs; obs.base.breaker_id = phys_plan_.pipeline_stage_id; obs.base.actual_rows = actual_rows; obs.base.actual_bytes = actual_bytes;
     obs.base.live_vram_headroom_bytes = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown) ? live_headroom_bytes : 0ULL;
     obs.live_free_vram_bytes = obs.base.live_vram_headroom_bytes; obs.actual_ndv = actual_rows; obs.is_measured_actual = true;
-    // A build count describes this join. Borrowing a child identity would
-    // overwrite that child's output cardinality with a different measurement.
+    // A build count describes this join; do not borrow a child identity.
     const auto &stats = node_.est_stats;
-    if (stats.populated && stats.source_table_hash && stats.stage_fingerprint) {
-        obs.table_hash = stats.source_table_hash;
-        obs.committed_epoch = stats.source_committed_epoch;
-        obs.stage_fingerprint = stats.stage_fingerprint;
-    }
-    obs.current_join_strategy = phys_plan_.join_strategy; obs.current_swap_join_sides = phys_plan_.swap_join_sides;
-    obs.current_use_sip_bloom = phys_plan_.use_sip_bloom;
-    return obs;
+    if (stats.populated && stats.source_table_hash && stats.stage_fingerprint) { obs.table_hash = stats.source_table_hash; obs.committed_epoch = stats.source_committed_epoch; obs.stage_fingerprint = stats.stage_fingerprint; }
+    obs.current_join_strategy = phys_plan_.join_strategy; obs.current_swap_join_sides = phys_plan_.swap_join_sides; obs.current_use_sip_bloom = phys_plan_.use_sip_bloom; return obs;
 }
 JoinAqeBreakerDecision JoinSinkProbeOperator::SelectNextMode(const DeviceTable &build_table, uint64_t measured_probe_rows,
                                                              uint32_t measured_probe_row_bytes, bool /*both_sides_materialized*/,
@@ -1167,26 +1096,12 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
     return ExecuteOnTables(producer_table, consumer_table, exec_opts);
 }
 
-// ============================================================================
 // GpuJoinProbeOp Static Facade
-// ============================================================================
-DeviceTable GpuJoinProbeOp::ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
-                                                const DeviceTable &lhs_table, const DeviceTable &rhs_table, const JoinExecOptions &opts) {
-    JoinSinkProbeOperator op(state, node);
-    return op.ExecuteOnTables(lhs_table, rhs_table, opts);
-}
-DeviceTable GpuJoinProbeOp::ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt) {
-    JoinSinkProbeOperator op(state, node);
-    return op.Execute(opts_opt);
-}
-DeviceTable GpuJoinProbeOp::ExecuteDelimJoinNode(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt) {
-    JoinSinkProbeOperator op(state, node);
-    return op.ExecuteDelimJoin(opts_opt);
-}
+DeviceTable GpuJoinProbeOp::ExecuteJoinOnTables(ExecRuntimeState &st, const ExecNode &n, const DeviceTable &l, const DeviceTable &r, const JoinExecOptions &o) { return JoinSinkProbeOperator(st, n).ExecuteOnTables(l, r, o); }
+DeviceTable GpuJoinProbeOp::ExecuteJoinNode(ExecRuntimeState &st, const ExecNode &n, const JoinExecOptions *o) { return JoinSinkProbeOperator(st, n).Execute(o); }
+DeviceTable GpuJoinProbeOp::ExecuteDelimJoinNode(ExecRuntimeState &st, const ExecNode &n, const JoinExecOptions *o) { return JoinSinkProbeOperator(st, n).ExecuteDelimJoin(o); }
 
-// ============================================================================
 // Pipeline Stage Entrypoint for GpuPipelineExecutor
-// ============================================================================
 namespace join_sink_detail {
 bool LateCompactMaskedJoinSide(ExecRuntimeState &state, const ExecNode &node, size_t side_idx, DeviceTable &orig_tbl,
                                DeviceTable &thin_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out) {
@@ -1196,60 +1111,45 @@ bool LateCompactMaskedJoinSide(ExecRuntimeState &state, const ExecNode &node, si
         const Expression *ex = (side_idx == 0u) ? node.join_conditions[k].left.get() : node.join_conditions[k].right.get();
         if (!ex || !CollectJoinColRefBindings(*ex, ref_binds)) return false;
     }
-    if (node.join_predicate != nullptr && !CollectJoinColRefBindings(*node.join_predicate, ref_binds)) return false;
-    if (ref_binds.empty()) return false;
+    if ((node.join_predicate && !CollectJoinColRefBindings(*node.join_predicate, ref_binds)) || ref_binds.empty()) return false;
     std::vector<size_t> ref_cols;
-    for (size_t c = 0u; c < orig_tbl.bindings.size() && c < orig_tbl.columns.size(); ++c) {
-        if (ref_binds.find(PackBindingKey(orig_tbl.bindings[c])) != ref_binds.end()) ref_cols.push_back(c);
-    }
+    for (size_t c = 0u; c < orig_tbl.bindings.size() && c < orig_tbl.columns.size(); ++c)
+        if (ref_binds.count(PackBindingKey(orig_tbl.bindings[c]))) ref_cols.push_back(c);
     if (ref_cols.empty() || ref_cols.size() >= orig_tbl.columns.size()) return false;
     surviving_out = 0ULL;
-    if (orig_tbl.has_filter_surviving_count && orig_tbl.filter_surviving_count == 0ULL) {
-        d_surv_ids_out.Reset();
-    } else if (orig_tbl.has_filter_surviving_count && !orig_tbl.filter_surviving_row_ids.Empty()) {
-        surviving_out = orig_tbl.filter_surviving_count; d_surv_ids_out = orig_tbl.filter_surviving_row_ids.Share();
-    } else {
-        const PrimitivesApiTable &papi = GetPrimitivesApi();
-        const uint64_t alloc_n = orig_tbl.has_filter_surviving_count ? std::max<uint64_t>(1ULL, orig_tbl.filter_surviving_count)
-                                     : orig_tbl.row_count;
+    if (orig_tbl.has_filter_surviving_count && !orig_tbl.filter_surviving_count) d_surv_ids_out.Reset();
+    else if (orig_tbl.has_filter_surviving_count && !orig_tbl.filter_surviving_row_ids.Empty()) { surviving_out = orig_tbl.filter_surviving_count; d_surv_ids_out = orig_tbl.filter_surviving_row_ids.Share(); }
+    else {
+        const uint64_t alloc_n = orig_tbl.has_filter_surviving_count ? std::max<uint64_t>(1ULL, orig_tbl.filter_surviving_count) : orig_tbl.row_count;
         d_surv_ids_out.Allocate(alloc_n * sizeof(uint32_t), state.device_id);
-        CheckPrimStatus(papi.select_nonzero(nullptr, orig_tbl.filter_bitmask.As<uint64_t>(),
-                                            orig_tbl.row_count, d_surv_ids_out.As<uint32_t>(), &surviving_out, state.device_id),
-                        "GpuJoinProbeOp:late_compact_select_nonzero");
+        CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, orig_tbl.filter_bitmask.As<uint64_t>(), orig_tbl.row_count, d_surv_ids_out.As<uint32_t>(), &surviving_out, state.device_id), "GpuJoinProbeOp:late_compact_select_nonzero");
         state.RecordKernelLaunch(1ULL);
     }
-    if (surviving_out == orig_tbl.row_count) {
-        orig_tbl.has_filter_bitmask = false; orig_tbl.filter_bitmask.Reset(); orig_tbl.has_filter_surviving_count = false;
-        return false;
-    }
-    thin_out.row_count = surviving_out; thin_out.device_id = state.device_id;
-    thin_out.bindings.reserve(ref_cols.size()); thin_out.columns.reserve(ref_cols.size());
+    if (surviving_out == orig_tbl.row_count) { orig_tbl.has_filter_bitmask = false; orig_tbl.filter_bitmask.Reset(); orig_tbl.has_filter_surviving_count = false; return false; }
+    thin_out.row_count = surviving_out; thin_out.device_id = state.device_id; thin_out.bindings.reserve(ref_cols.size()); thin_out.columns.reserve(ref_cols.size());
     for (size_t i = 0u; i < ref_cols.size(); ++i) {
         const size_t c = ref_cols[i]; thin_out.bindings.push_back(orig_tbl.bindings[c]);
-        thin_out.columns.push_back((surviving_out == 0ULL)
-            ? AllocateDeviceColumn(orig_tbl.columns[c].logical_type, orig_tbl.columns[c].dtype, 0ULL, 0ULL, true, state.device_id)
-            : GatherColumn(orig_tbl.columns[c], d_surv_ids_out.As<int32_t>(), surviving_out, false, state.device_id));
+        thin_out.columns.push_back(!surviving_out ? AllocateDeviceColumn(orig_tbl.columns[c].logical_type, orig_tbl.columns[c].dtype, 0ULL, 0ULL, true, state.device_id)
+                                                  : GatherColumn(orig_tbl.columns[c], d_surv_ids_out.As<int32_t>(), surviving_out, false, state.device_id));
     }
     return true;
 }
+bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_node, AqeRuntimeDriver *aqe_opt, DeviceTable &out_table, uint64_t &observed_build_rows_out, uint64_t &observed_out_rows_out);
 bool ExecuteJoinStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
                                 AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_build_rows_out, uint64_t &observed_out_rows_out) {
-    observed_build_rows_out = 0ULL; observed_out_rows_out = 0ULL; std::vector<const ExecNode *> outer_projs; const ExecNode *target = nullptr;
-    if (!UnwindOuterProjsToJoin(root_node, outer_projs, target) || target == nullptr) return false;
+    observed_build_rows_out = 0ULL; observed_out_rows_out = 0ULL;
     // Declare GPU stage_out strictly BEFORE sync_guard so StreamRing sync runs before GPU frees.
     DeviceTable stage_out; pipeline_detail::ScopedStreamSyncFirstGuard sync_guard(stream_ctx);
+    if (ExecuteStarJoinAggStageProbe(state, root_node, aqe_driver_opt, stage_out, observed_build_rows_out, observed_out_rows_out)) { out_table = std::move(stage_out); return true; }
+    std::vector<const ExecNode *> outer_projs; const ExecNode *target = nullptr;
+    if (!UnwindOuterProjsToJoin(root_node, outer_projs, target) || !target) return false;
     {
         ScopedActivePlanGuard plan_guard(state, &target->phys_plan);
-        JoinExecOptions opts; opts.aqe_driver_opt = aqe_driver_opt; opts.stream_ctx_opt = &stream_ctx; opts.registry_opt = &registry;
-        opts.stream_slot = 0u; opts.observed_build_rows_out = &observed_build_rows_out;
+        JoinExecOptions opts; opts.aqe_driver_opt = aqe_driver_opt; opts.stream_ctx_opt = &stream_ctx; opts.registry_opt = &registry; opts.stream_slot = 0u; opts.observed_build_rows_out = &observed_build_rows_out;
         stage_out = GpuJoinProbeOp::ExecuteJoinNode(state, *target, &opts);
     }
-    for (size_t p = outer_projs.size(); p > 0u; --p) {
-        ScopedActivePlanGuard proj_guard(state, &outer_projs[p - 1u]->phys_plan);
-        stage_out = ExecuteProjectionNodeWithInput(state, *outer_projs[p - 1u], std::move(stage_out));
-    }
-    observed_out_rows_out = EffectiveObservedRows(stage_out); out_table = std::move(stage_out);
-    return true;
+    for (size_t p = outer_projs.size(); p > 0u; --p) { ScopedActivePlanGuard proj_guard(state, &outer_projs[p - 1u]->phys_plan); stage_out = ExecuteProjectionNodeWithInput(state, *outer_projs[p - 1u], std::move(stage_out)); }
+    observed_out_rows_out = EffectiveObservedRows(stage_out); out_table = std::move(stage_out); return true;
 }
 } // namespace join_sink_detail
 } // namespace tenzza

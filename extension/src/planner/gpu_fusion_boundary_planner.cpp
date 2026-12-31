@@ -43,7 +43,7 @@ namespace tenzza {
 namespace {
 
 static const uint64_t kE5JitMinEstimatedRows = 4096ULL;
-static const uint32_t kMaxStarJoinDepth = 8u;
+static const uint32_t kMaxStarJoinDepth = 6u;
 static const int kMaxTreeWalkDepth = 128;
 
 // ============================================================================
@@ -408,7 +408,8 @@ bool TryClassifyJoinProbeExprAggStage(ExecNode &sink,
         return false;
     }
     const uint64_t probe_rows = QuickNodeRows(*probe_leaf, 0);
-    if (!EvaluateStarZeroMatBenefit(hw, probe_rows, total_build_rows, dim_joins)) {
+    if (probe_rows < kE5JitMinEstimatedRows ||
+        !EvaluateStarZeroMatBenefit(hw, probe_rows, total_build_rows, dim_joins)) {
         return false;
     }
     // Include remaining probe-spine nodes belonging to this stage (e.g. FILTER / SEQ_SCAN).
@@ -474,7 +475,10 @@ bool TryClassifyScanExprTopNStage(const ExecNode &sink) {
     if (cur == nullptr || cur->opt_pipeline_stage_id != stage_id) {
         return false;
     }
-    return cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN;
+    if (cur->kind != ExecNodeKind::SEQ_SCAN && cur->kind != ExecNodeKind::DIRECT_STORAGE_SCAN) {
+        return false;
+    }
+    return QuickNodeRows(*cur, 0) >= kE5JitMinEstimatedRows;
 }
 
 bool IsNonVarcharScalarType(const LogicalType &lt) {
