@@ -40,8 +40,10 @@ template <class Fn>
 void ForEachStageRootReg(const StageIR &ir, Fn &&fn) {
     for (const auto &f : ir.filters)
         if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) fn(static_cast<uint8_t>(f.pred_reg));
-    for (const auto &p : ir.probes)
+    for (const auto &p : ir.probes) {
         for (uint8_t k = 0u; k < p.num_keys; ++k) fn(p.key_regs[k]);
+        if (p.residual_pred_reg < kStageMaxRegs) fn(p.residual_pred_reg);
+    }
     const auto &s = ir.sink;
     if (s.kind == StageKind::EXPR_PROJECT || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk == 0u))
         for (uint8_t i = 0u; i < s.num_project_cols; ++i) fn(s.project_regs[i]);
@@ -240,8 +242,14 @@ BrickEmitContext::BrickEmitContext(const StageIR &stage_ir, const DialectOps &di
     }
     for (const auto &p : ir.probes) {
         if (p.out_build_rid_reg < kStageMaxRegs) {
-            reg_dtype[p.out_build_rid_reg] = TENZZA_DTYPE_I32;
+            reg_dtype[p.out_build_rid_reg] = (p.kind == StageProbeKind::MARK) ? TENZZA_DTYPE_BOOL : TENZZA_DTYPE_I32;
             reg_can_fail[p.out_build_rid_reg] = false;
+            if (p.kind == StageProbeKind::UNIQUE_INNER) reg_non_null[p.out_build_rid_reg] = true;
+        }
+        if (p.cand_rid_reg < kStageMaxRegs) {
+            reg_dtype[p.cand_rid_reg] = TENZZA_DTYPE_I32;
+            reg_can_fail[p.cand_rid_reg] = false;
+            reg_non_null[p.cand_rid_reg] = true;
         }
     }
 

@@ -96,7 +96,10 @@ enum class StageProbeKind : uint8_t {
     SEMI = 0u,
     ANTI = 1u,
     UNIQUE_INNER = 2u,
-    UNIQUE_LEFT = 3u
+    UNIQUE_LEFT = 3u,
+    MARK = 4u,
+    INNER = 2u,
+    LEFT = 3u
 };
 
 enum class StageAggMode : uint8_t {
@@ -212,11 +215,17 @@ struct StageFilterClause {
 
 struct StageProbeStep {
     StageProbeKind kind = StageProbeKind::SEMI;
-    uint8_t build_table_id = 1u; // 1..kStageMaxProbes
-    uint8_t num_keys = 0u;       // 1..kStageMaxKeys
-    uint8_t null_eq_mask = 0u;   // Bit i = 1 iff key i uses IS NOT DISTINCT FROM
-    uint8_t out_build_rid_reg = kStageNoReg;
-    uint8_t _pad[3] = {0u, 0u, 0u};
+    uint8_t build_table_id = 1u;             // 1..kStageMaxProbes (build table ID for INDEXED_GATHER)
+    uint8_t num_keys = 0u;                   // 1..kStageMaxKeys (1 for OP3 inline-key / dict LUT)
+    uint8_t null_eq_mask = 0u;               // Bit i = 1 iff key i uses IS NOT DISTINCT FROM
+    uint8_t out_build_rid_reg = kStageNoReg; // I32 for INNER/LEFT; BOOL for MARK; kStageNoReg for SEMI/ANTI
+    uint8_t is_build_key_unique = 1u;        // 1 = 0-loop O(1) unique probe; 0 = bounded 1:N micro-chain
+    uint8_t is_dict_preprobe = 0u;           // 1 = O(1) VarcharDictPreprobeDesc LUT (d_dict_remap[code])
+    uint8_t is_signed_key = 0u;              // 1 = signed key canonicalization / direct-bucket compare
+    uint8_t residual_pred_reg = kStageNoReg; // Optional per-candidate BOOL SSA predicate
+    uint8_t cand_rid_reg = kStageNoReg;      // Optional I32 candidate build_rid for SEMI/ANTI/MARK residual
+    uint8_t max_chain_inline = 16u;          // Bounded 1:N chain cap (1..64; overflow -> d_flags[1] |= 2u)
+    uint8_t null_aware_anti = 0u;            // 1 = SQL NOT IN null-aware ANTI
     uint8_t key_regs[kStageMaxKeys] = {
         kStageNoReg, kStageNoReg, kStageNoReg, kStageNoReg,
         kStageNoReg, kStageNoReg, kStageNoReg, kStageNoReg};
@@ -224,6 +233,7 @@ struct StageProbeStep {
 
     bool operator==(const StageProbeStep &) const = default;
 };
+using StageProbeSpec = StageProbeStep;
 
 struct StageAggItemSpec {
     int32_t agg_op = TENZZA_AGG_OP_COUNT_STAR;

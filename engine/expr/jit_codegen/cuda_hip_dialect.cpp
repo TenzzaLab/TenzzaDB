@@ -272,11 +272,11 @@ __device__ __forceinline__ uint32_t loadAcquireU32(const uint32_t* p) { uint32_t
 __device__ __forceinline__ void storeReleaseU32(uint32_t* p, uint32_t v) { asm volatile("st.release.gpu.b32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 __device__ __forceinline__ Word atomicCasAcquireU64(Word* p, Word cmp, Word val) { Word r; asm volatile("atom.acquire.gpu.cas.b64 %0, [%1], %2, %3;" : "=l"(r) : "l"(p), "l"(cmp), "l"(val) : "memory"); return r; }
 __device__ __forceinline__ Word loadAcquireCtaU64(const Word* p) { Word v; asm volatile("atom.acquire.cta.add.u64 %0, [%1], %2;" : "=l"(v) : "l"(p), "l"(0ULL) : "memory"); return v; }
-__device__ __forceinline__ void storeReleaseCtaU64(Word* p, Word v) { Word o; asm volatile("atom.release.cta.exch.b64 %0, [%1], %2;" : "=l"(o) : "l"(p), "l"(v) : "memory"); }
+__device__ __forceinline__ void storeReleaseCtaU64(Word* p, Word v) { Word o; asm volatile("atom.release.cta.exch.b64 %0, [%1], %2;" : "=l"(o) : "l"(p), "l"(v) : "memory"); (void)o; }
 __device__ __forceinline__ uint32_t loadAcquireCtaU32(const uint32_t* p) { uint32_t v; asm volatile("atom.acquire.cta.add.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "r"(0u) : "memory"); return v; }
-__device__ __forceinline__ void storeReleaseCtaU32(uint32_t* p, uint32_t v) { uint32_t o; asm volatile("atom.release.cta.exch.b32 %0, [%1], %2;" : "=r"(o) : "l"(p), "r"(v) : "memory"); }
+__device__ __forceinline__ void storeReleaseCtaU32(uint32_t* p, uint32_t v) { uint32_t o; asm volatile("atom.release.cta.exch.b32 %0, [%1], %2;" : "=r"(o) : "l"(p), "r"(v) : "memory"); (void)o; }
 __device__ __forceinline__ Word loadRelaxedCtaU64(const Word* p) { Word v; asm volatile("atom.relaxed.cta.add.u64 %0, [%1], %2;" : "=l"(v) : "l"(p), "l"(0ULL) : "memory"); return v; }
-__device__ __forceinline__ void storeRelaxedCtaU64(Word* p, Word v) { Word o; asm volatile("atom.relaxed.cta.exch.b64 %0, [%1], %2;" : "=l"(o) : "l"(p), "l"(v) : "memory"); }
+__device__ __forceinline__ void storeRelaxedCtaU64(Word* p, Word v) { Word o; asm volatile("atom.relaxed.cta.exch.b64 %0, [%1], %2;" : "=l"(o) : "l"(p), "l"(v) : "memory"); (void)o; }
 #else
 __device__ __forceinline__ Word loadAcquireU64(const Word* p) { const Word v = atomicAddU64(const_cast<Word*>(p), 0ULL); __threadfence(); return v; }
 __device__ __forceinline__ void storeReleaseU64(Word* p, Word v) { __threadfence(); atomicExch(reinterpret_cast<unsigned long long*>(p), (unsigned long long)v); }
@@ -1082,7 +1082,7 @@ void EmitCompCacheSupport(string &src, const StageCompEmitConfig &cfg) {
     const uint32_t rle_smem_slots =
         (cfg.need_rle && smem_comp > 0u) ? (smem_comp < (has_dfor ? 2u : 3u) ? smem_comp : (has_dfor ? 2u : 3u)) : 0u;
 
-    src += "constexpr uint32_t kNumComp = " + to_string(smem_comp) + "u;\n";
+    src += "[[maybe_unused]] constexpr uint32_t kNumComp = " + to_string(smem_comp) + "u;\n";
     if (rle_smem_slots > 0u) src += "constexpr uint32_t kNumRleSmem = " + to_string(rle_smem_slots) + "u, kRleTileCap = " + to_string(has_dfor ? 256u : 512u) + "u;\n";
     if (has_bp_smem) src += "constexpr uint32_t kBpWordsCap = " + to_string(has_dfor ? 512u : 1024u) + "u;\n";
     if (has_dfor) src += "constexpr uint32_t kNumDfor = " + to_string(num_dfor) + "u, kDforMask = " + to_string(cfg.dfor_mask) + "u;\n";
@@ -1678,6 +1678,59 @@ void CudaHipDialect::EmitPrelude(const StagePreludeFlags &raw_flags, std::string
 
 void CudaHipDialect::EmitEpilogue(std::string &out) const {
     out += "} // namespace stage\n";
+}
+
+void EmitCudaHipProbeDeviceHelpers(std::string &out) {
+    out += R"rtc(struct StageHashSlot16 { Word key_or_hash; uint32_t row_id; uint32_t next; };
+struct StageProbeHT {
+    const StageHashSlot16* d_slots; const uint32_t* d_dup_next; const Word* d_dup_key;
+    Word ht_mask; Word build_rows; const uint32_t* d_dict_remap; const uint32_t* d_build_has_null;
+    Int min_key; uint32_t dict_remap_len; uint32_t max_chain_inline;
+    uint8_t dir_bkt; uint8_t inline_key_mode; uint8_t build_has_null; uint8_t key_is_signed; uint32_t _pad;
+};
+__device__ __forceinline__ Word stageProbeHashKey64(Word k) { const Word h = combineHash64(0x243F6A8885A308D3ULL, splitMix64(k)); return h ? h : 1ULL; }
+__device__ __forceinline__ bool stageProbeBuildHasNull(const StageProbeHT& ht) { return ht.build_has_null || (ht.d_build_has_null && *ht.d_build_has_null); }
+__device__ __forceinline__ uint32_t stageProbeDictLutUnique(const StageProbeHT& ht, uint32_t code) { return (ht.d_dict_remap && code < ht.dict_remap_len) ? ht.d_dict_remap[code] : 0xFFFFFFFFu; }
+__device__ __forceinline__ uint32_t stageProbeDictLut(const StageProbeHT& ht, uint32_t code, uint32_t& snext) {
+    snext = 0xFFFFFFFFu; const uint32_t h = stageProbeDictLutUnique(ht, code);
+    if (h != 0xFFFFFFFFu && ht.d_dup_next) snext = ht.d_dup_next[h]; return h;
+}
+__device__ __forceinline__ uint32_t stageProbeLookup(const StageProbeHT& ht, Word k, uint32_t& snext) {
+    snext = 0xFFFFFFFFu; if (!ht.build_rows || !ht.d_slots) return 0xFFFFFFFFu;
+    if (ht.dir_bkt == 1u) {
+        if (ht.key_is_signed ? (Int(k) < ht.min_key) : (k < Word(ht.min_key))) return 0xFFFFFFFFu;
+        const Word idx = k - Word(ht.min_key); if (idx > ht.ht_mask) return 0xFFFFFFFFu;
+        const StageHashSlot16 s = ht.d_slots[idx]; snext = s.next; return s.row_id;
+    }
+    const Word h = stageProbeHashKey64(k);
+    if (ht.dir_bkt == 2u) {
+        const StageHashSlot16 s = ht.d_slots[h & ht.ht_mask]; snext = s.next;
+        const Word cmp = ht.inline_key_mode ? k : h;
+        return (s.row_id != 0xFFFFFFFFu && s.next == 0xFFFFFFFFu && s.key_or_hash != cmp) ? 0xFFFFFFFFu : s.row_id;
+    }
+    if (ht.inline_key_mode == 2u && k == 0ULL) { const StageHashSlot16 z = ht.d_slots[ht.ht_mask + 1ULL]; snext = z.next; return z.row_id; }
+    const Word tag = (ht.inline_key_mode == 1u) ? (0x100000000ULL | (k & 0xFFFFFFFFULL)) : (ht.inline_key_mode == 2u ? k : h);
+    #pragma unroll 1
+    for (Word pos = h & ht.ht_mask;; pos = (pos + 1ULL) & ht.ht_mask) {
+        const StageHashSlot16 s = ht.d_slots[pos];
+        if (!s.key_or_hash) return 0xFFFFFFFFu;
+        if (s.key_or_hash == tag) { snext = s.next; return s.row_id; }
+    }
+}
+__device__ __forceinline__ bool stageProbeCandMatch(const StageProbeHT& ht, uint32_t cur, Word k) {
+    if (ht.dir_bkt == 2u && ht.d_dup_key) return ht.d_dup_key[cur] == (ht.inline_key_mode ? k : stageProbeHashKey64(k));
+    return (ht.dir_bkt == 1u && ht.d_dup_key) ? (ht.d_dup_key[cur] == k) : true;
+}
+__device__ __forceinline__ uint32_t stageProbeLookupUnique(const StageProbeHT& ht, Word k) {
+    uint32_t sn = 0xFFFFFFFFu; const uint32_t hd = stageProbeLookup(ht, k, sn);
+    if (hd == 0xFFFFFFFFu || ht.dir_bkt != 2u || !ht.d_dup_key) return hd;
+    const Word cmp = ht.inline_key_mode ? k : stageProbeHashKey64(k);
+    #pragma unroll 1
+    for (uint32_t cur = hd; cur != 0xFFFFFFFFu; cur = (cur == hd) ? sn : (ht.d_dup_next ? ht.d_dup_next[cur] : 0xFFFFFFFFu))
+        if (ht.d_dup_key[cur] == cmp) return cur;
+    return 0xFFFFFFFFu;
+}
+)rtc";
 }
 
 } // namespace tenzza::jit

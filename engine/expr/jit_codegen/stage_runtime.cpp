@@ -270,7 +270,8 @@ bool AppendBytecodeProgramToSSA(const TenzzaExprProgramDesc &prog,
                                 uint8_t &next_ssa_reg,
                                 uint8_t &out_ssa_reg,
                                 int32_t &out_dtype,
-                                string &error_out) {
+                                string &error_out,
+                                const std::vector<uint8_t> *mark_reg_by_ridx = nullptr) {
     out_ssa_reg = kStageNoReg;
     out_dtype = -1;
     if (prog.collation_is_non_binary != 0u) {
@@ -329,15 +330,26 @@ bool AppendBytecodeProgramToSSA(const TenzzaExprProgramDesc &prog,
             if (ridx >= resolved_cols.size()) {
                 return FailBuild(error_out, "COLUMN resolved index out of range");
             }
-            const auto &col = resolved_cols[ridx].col;
-            const bool dict_as_u32 =
-                (col.source_kind == StageSourceKind::VARCHAR_DICT_REF ||
-                 col.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) &&
-                op.result_type == TENZZA_DTYPE_U32;
-            if (col.dtype != static_cast<int32_t>(op.result_type) && !dict_as_u32) {
-                return FailBuild(error_out, "COLUMN dtype mismatch");
+            if (mark_reg_by_ridx != nullptr && ridx < mark_reg_by_ridx->size() &&
+                (*mark_reg_by_ridx)[ridx] != kStageNoReg) {
+                if (op.result_type != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "MARK column requires BOOL dtype");
+                ins.opcode = TENZZA_EOP_REFERENCE;
+                ins.src0_reg = (*mark_reg_by_ridx)[ridx];
+            } else {
+                const auto &col = resolved_cols[ridx].col;
+                const StageSourceKind eff_kind =
+                    (col.source_kind == StageSourceKind::INDEXED_GATHER)
+                        ? static_cast<StageSourceKind>(col.gather_target_kind)
+                        : col.source_kind;
+                const bool dict_as_u32 =
+                    (eff_kind == StageSourceKind::VARCHAR_DICT_REF ||
+                     eff_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT) &&
+                    op.result_type == TENZZA_DTYPE_U32;
+                if (col.dtype != static_cast<int32_t>(op.result_type) && !dict_as_u32) {
+                    return FailBuild(error_out, "COLUMN dtype mismatch");
+                }
+                ins.load_id = static_cast<uint16_t>(ridx);
             }
-            ins.load_id = static_cast<uint16_t>(ridx);
         } else if (op.opcode == TENZZA_EOP_STRING_PRED_REF) {
             if (op.src0_reg >= 255u) {
                 return FailBuild(error_out, "STRING_PRED_REF index out of range");
@@ -668,6 +680,10 @@ void PruneDeadStageInstrs(StageIR &raw_ir) {
     for (const auto &il : raw_ir.in_lists) mark_col_idx(il.load_id);
     for (const auto &f : raw_ir.filters)
         if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) mark(static_cast<uint8_t>(f.pred_reg));
+    for (const auto &p : raw_ir.probes) {
+        for (uint8_t k = 0u; k < p.num_keys; ++k) mark(p.key_regs[k]);
+        if (p.residual_pred_reg < kStageMaxRegs) mark(p.residual_pred_reg);
+    }
     const auto &s = raw_ir.sink;
     if (s.kind == StageKind::EXPR_PROJECT || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk == 0u))
         for (uint8_t p = 0u; p < s.num_project_cols; ++p) mark(s.project_regs[p]);
@@ -754,6 +770,24 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
 
     std::array<int32_t, kStageMaxRegs> reg_dt{};
     reg_dt.fill(-1);
+    bool any_multi_probe = false;
+    for (const auto &p : canonical_ir.probes) {
+        if (p.num_keys != 1u || p.null_eq_mask != 0u) return FailBuild(error_out, "ProbeBrick requires 1 equi key");
+        if (p.key_dtypes[0] == TENZZA_DTYPE_I128) return FailBuild(error_out, "ProbeBrick I128 key unsupported");
+        if ((p.kind == StageProbeKind::UNIQUE_INNER || p.kind == StageProbeKind::UNIQUE_LEFT) && p.is_build_key_unique == 0u)
+            any_multi_probe = true;
+        if (p.out_build_rid_reg < kStageMaxRegs)
+            reg_dt[p.out_build_rid_reg] = (p.kind == StageProbeKind::MARK) ? TENZZA_DTYPE_BOOL : TENZZA_DTYPE_I32;
+        if (p.cand_rid_reg < kStageMaxRegs) reg_dt[p.cand_rid_reg] = TENZZA_DTYPE_I32;
+    }
+    if (any_multi_probe && canonical_ir.kind != StageKind::AGG_UNGROUPED &&
+        canonical_ir.kind != StageKind::AGG_GROUPED && canonical_ir.kind != StageKind::MULTI_SINK)
+        return FailBuild(error_out, "ProbeBrick bounded 1:N requires Agg/MultiSink stage");
+    if (any_multi_probe && (canonical_ir.kind == StageKind::AGG_UNGROUPED || canonical_ir.kind == StageKind::AGG_GROUPED)) {
+        for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a)
+            if (canonical_ir.sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT)
+                return FailBuild(error_out, "ProbeBrick bounded 1:N unsupported with COUNT_DISTINCT");
+    }
     for (const auto &ins : canonical_ir.instrs) {
         const uint8_t op = ins.opcode;
         const int32_t dt = static_cast<int32_t>(ins.result_dtype);
@@ -1123,296 +1157,212 @@ void ClearStageRuntimeCache(bool clear_disk) noexcept {
     }
 }
 
-bool BuildExprProjectStage(const TenzzaExprProgramDesc &program,
-                           const std::vector<StageResolvedInput> &resolved_cols,
-                           const std::vector<uint32_t> &input_col_map,
-                           int32_t output_dtype,
-                           bool has_input_filter_bitmask,
-                           StageBuiltPlan &plan_out,
-                           std::string &error_out) {
-    plan_out = StageBuiltPlan{};
-    error_out.clear();
-
-    StageIR raw{};
-    raw.kind = StageKind::EXPR_PROJECT;
-    raw.has_input_filter_bitmask = has_input_filter_bitmask ? 1u : 0u;
+bool BuildExprProjectStage(const TenzzaExprProgramDesc &program, const std::vector<StageResolvedInput> &resolved_cols,
+                           const std::vector<uint32_t> &input_col_map, int32_t output_dtype,
+                           bool has_input_filter_bitmask, StageBuiltPlan &plan_out, std::string &error_out) {
+    plan_out = StageBuiltPlan{}; error_out.clear();
+    StageIR raw{}; raw.kind = StageKind::EXPR_PROJECT; raw.has_input_filter_bitmask = has_input_filter_bitmask ? 1u : 0u;
     PopulateRawColumns(resolved_cols, raw);
-
-    uint8_t next_reg = 0u;
-    uint8_t out_reg = kStageNoReg;
-    int32_t actual_dt = -1;
-    if (!AppendBytecodeProgramToSSA(program, resolved_cols, input_col_map,
-                                    /*allow_string_preds=*/true, raw, next_reg, out_reg, actual_dt,
-                                    error_out)) {
-        return false;
-    }
-    if (actual_dt != output_dtype) {
-        return FailBuild(error_out, "EXPR_PROJECT output dtype mismatch");
-    }
-
-    raw.sink.kind = StageKind::EXPR_PROJECT;
-    raw.sink.num_project_cols = 1u;
-    raw.sink.project_regs[0] = out_reg;
-    raw.sink.project_dtypes[0] = output_dtype;
-
+    uint8_t next_reg = 0u, out_reg = kStageNoReg; int32_t actual_dt = -1;
+    if (!AppendBytecodeProgramToSSA(program, resolved_cols, input_col_map, true, raw, next_reg, out_reg, actual_dt, error_out)) return false;
+    if (actual_dt != output_dtype) return FailBuild(error_out, "EXPR_PROJECT output dtype mismatch");
+    raw.sink.kind = StageKind::EXPR_PROJECT; raw.sink.num_project_cols = 1u;
+    raw.sink.project_regs[0] = out_reg; raw.sink.project_dtypes[0] = output_dtype;
     return FinalizeBuiltPlan(raw, plan_out, error_out);
 }
 
-bool BuildFilterBitmaskStage(const TenzzaExprProgramDesc &filter_prog,
-                             const std::vector<StageResolvedInput> &resolved_cols,
-                             const std::vector<uint32_t> &filter_col_map,
-                             bool has_input_filter_bitmask,
-                             bool has_sip_bloom,
-                             uint32_t sip_resolved_idx,
-                             bool sip_has_zonemap,
-                             StageBuiltPlan &plan_out,
-                             std::string &error_out) {
-    plan_out = StageBuiltPlan{};
-    error_out.clear();
-    if (filter_prog.output_dtype != TENZZA_DTYPE_BOOL) {
-        return FailBuild(error_out, "FILTER_BITMASK program must produce BOOL");
-    }
-
-    StageIR raw{};
-    raw.kind = StageKind::FILTER_BITMASK;
-    raw.has_input_filter_bitmask = has_input_filter_bitmask ? 1u : 0u;
+bool BuildFilterBitmaskStage(const TenzzaExprProgramDesc &filter_prog, const std::vector<StageResolvedInput> &resolved_cols,
+                             const std::vector<uint32_t> &filter_col_map, bool has_input_filter_bitmask,
+                             bool has_sip_bloom, uint32_t sip_resolved_idx, bool sip_has_zonemap,
+                             StageBuiltPlan &plan_out, std::string &error_out) {
+    plan_out = StageBuiltPlan{}; error_out.clear();
+    if (filter_prog.output_dtype != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "FILTER_BITMASK program must produce BOOL");
+    StageIR raw{}; raw.kind = StageKind::FILTER_BITMASK; raw.has_input_filter_bitmask = has_input_filter_bitmask ? 1u : 0u;
     PopulateRawColumns(resolved_cols, raw);
-
     if (has_sip_bloom) {
-        if (sip_resolved_idx >= resolved_cols.size()) {
-            return FailBuild(error_out, "SIP bloom resolved index out of range");
-        }
-        raw.sip_bloom.enabled = 1u;
-        raw.sip_bloom.has_zonemap = sip_has_zonemap ? 1u : 0u;
-        raw.sip_bloom.key_load_id = static_cast<uint16_t>(sip_resolved_idx);
-        StageFilterClause sip_clause{};
-        sip_clause.kind = static_cast<uint8_t>(StageFilterKind::SIP_BLOOM);
-        sip_clause.may_throw = 0u;
-        raw.filters.push_back(sip_clause);
+        if (sip_resolved_idx >= resolved_cols.size()) return FailBuild(error_out, "SIP bloom resolved index out of range");
+        raw.sip_bloom = {1u, static_cast<uint8_t>(sip_has_zonemap ? 1u : 0u), static_cast<uint16_t>(sip_resolved_idx)};
+        raw.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
     }
-
-    uint8_t next_reg = 0u;
-    uint8_t pred_reg = kStageNoReg;
-    int32_t pred_dt = -1;
-    if (!AppendBytecodeProgramToSSA(filter_prog, resolved_cols, filter_col_map,
-                                    /*allow_string_preds=*/false, raw, next_reg, pred_reg, pred_dt,
-                                    error_out)) {
-        return false;
-    }
-    if (pred_dt != TENZZA_DTYPE_BOOL) {
-        return FailBuild(error_out, "FILTER_BITMASK root register must be BOOL");
-    }
-
+    uint8_t next_reg = 0u, pred_reg = kStageNoReg; int32_t pred_dt = -1;
+    if (!AppendBytecodeProgramToSSA(filter_prog, resolved_cols, filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
+    if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "FILTER_BITMASK root register must be BOOL");
     if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     raw.sink.kind = StageKind::FILTER_BITMASK;
-
     return FinalizeBuiltPlan(raw, plan_out, error_out);
 }
 
-bool BuildAggStage(const StageAggBuildInput &spec,
-                   const std::vector<StageResolvedInput> &resolved_cols,
-                   StageBuiltPlan &plan_out,
-                   std::string &error_out) {
-    plan_out = StageBuiltPlan{};
-    error_out.clear();
-
-    StageIR raw{};
-    raw.kind = spec.kind;
-    raw.has_input_filter_bitmask = spec.has_global_filter_bitmask ? 1u : 0u;
-    PopulateRawColumns(resolved_cols, raw);
-
+bool BuildAggStageCommon(const StageAggBuildInput &spec, const StageProbeBuildInput *pspec,
+                         const std::vector<StageResolvedInput> &resolved_cols,
+                         StageBuiltPlan &plan_out, std::string &error_out) {
+    plan_out = StageBuiltPlan{}; error_out.clear();
+    StageIR raw{}; raw.kind = spec.kind; raw.has_input_filter_bitmask = spec.has_global_filter_bitmask ? 1u : 0u;
+    std::vector<uint8_t> mark_reg_by_ridx(resolved_cols.size(), kStageNoReg);
+    if (!pspec) {
+        PopulateRawColumns(resolved_cols, raw);
+    } else {
+        raw.columns.reserve(resolved_cols.size());
+        for (std::size_t i = 0u; i < resolved_cols.size(); ++i) {
+            StageColumnInput c = resolved_cols[i].col; c.orig_col_idx = static_cast<uint16_t>(i); c.canonical_slot = 0u; c.index_reg = kStageNoReg;
+            raw.columns.push_back(c);
+        }
+        for (uint32_t pi = 0u; pi < kStageMaxProbes; ++pi) {
+            const uint32_t mr = pspec->mark_col_resolved_idx[pi];
+            if (mr < raw.columns.size()) raw.columns[mr] = {TENZZA_DTYPE_BOOL, StageSourceKind::FLAT, 1u, 0u, static_cast<uint16_t>(mr), 0u, kStageNoReg, 0u, 0u, 0u};
+        }
+    }
     if (spec.has_sip_bloom) {
-        if (spec.sip_resolved_idx >= resolved_cols.size()) {
-            return FailBuild(error_out, "Agg SIP bloom resolved index out of range");
-        }
-        raw.sip_bloom.enabled = 1u;
-        raw.sip_bloom.has_zonemap = spec.sip_has_zonemap ? 1u : 0u;
-        raw.sip_bloom.key_load_id = static_cast<uint16_t>(spec.sip_resolved_idx);
-        StageFilterClause sip_clause{};
-        sip_clause.kind = static_cast<uint8_t>(StageFilterKind::SIP_BLOOM);
-        sip_clause.may_throw = 0u;
-        raw.filters.push_back(sip_clause);
-    }
-
-    uint8_t next_reg = 0u;
-    if (spec.filter_prog != nullptr) {
-        uint8_t pred_reg = kStageNoReg;
-        int32_t pred_dt = -1;
-        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map,
-                                        /*allow_string_preds=*/false, raw, next_reg, pred_reg,
-                                        pred_dt, error_out)) {
-            return false;
-        }
-        if (pred_dt != TENZZA_DTYPE_BOOL) {
-            return FailBuild(error_out, "Agg filter program must output BOOL");
-        }
-        if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
-    }
-
-    auto emit_plain_col_load = [&](uint32_t ridx, int32_t want_dt, uint8_t &reg_out) -> bool {
-        if (ridx >= resolved_cols.size()) {
-            return FailBuild(error_out, "plain column resolved index out of range");
-        }
-        if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) {
-            return FailBuild(error_out, "StageIR SSA register/instruction budget exceeded");
-        }
-        StageExprInstr ins{};
-        ins.opcode = TENZZA_EOP_COLUMN;
-        ins.dst_reg = next_reg++;
-        ins.result_dtype = static_cast<uint8_t>(want_dt);
-        ins.load_id = static_cast<uint16_t>(ridx);
-        raw.instrs.push_back(ins);
-        reg_out = ins.dst_reg;
-        return true;
-    };
-
-    raw.sink.kind = spec.kind;
-    raw.sink.agg_mode = spec.agg_mode;
-    raw.sink.num_keys = static_cast<uint8_t>(spec.num_keys);
-    raw.sink.num_aggs = static_cast<uint8_t>(spec.num_aggs);
-    raw.sink.has_global_filter_bitmask = spec.has_global_filter_bitmask ? 1u : 0u;
-    raw.sink.track_overflow_flag = 1u;
-
-    for (uint32_t k = 0u; k < spec.num_keys; ++k) {
-        uint8_t kreg = kStageNoReg;
-        int32_t kdt = spec.key_dtypes[k];
-        if (spec.key_progs[k] != nullptr) {
-            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k],
-                                            /*allow_string_preds=*/false, raw, next_reg, kreg, kdt,
-                                            error_out)) {
-                return false;
-            }
-        } else {
-            const int32_t load_dt = (spec.key_is_dict_u32[k] != 0u) ? TENZZA_DTYPE_U32 : kdt;
-            if (!emit_plain_col_load(spec.key_resolved_idx[k], load_dt, kreg)) return false;
-            kdt = load_dt;
-        }
-        raw.sink.key_regs[k] = kreg;
-        raw.sink.key_dtypes[k] = kdt;
-        raw.sink.key_is_dict_u32[k] = spec.key_is_dict_u32[k];
-        raw.sink.key_is_short_str128[k] = spec.key_is_short_str128[k];
-    }
-
-    for (uint32_t a = 0u; a < spec.num_aggs; ++a) {
-        StageAggItemSpec item{};
-        item.agg_op = spec.agg_ops[a];
-        item.out_dtype = spec.agg_out_dtypes[a];
-        item.has_filter_mask = spec.agg_has_filter[a];
-        item.filter_mask_idx = static_cast<uint8_t>(a);
-        item.checked_i128 = spec.agg_checked_i128[a];
-        item.val_transform = TENZZA_AGG_VAL_IDENTITY;
-
-        if (item.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-            item.has_val = 0u;
-            item.val_reg = kStageNoReg;
-            item.val_dtype = TENZZA_DTYPE_I64;
-        } else {
-            uint8_t vreg = kStageNoReg;
-            int32_t vdt = spec.agg_val_dtypes[a];
-            if (spec.agg_progs[a] != nullptr) {
-                if (!AppendBytecodeProgramToSSA(*spec.agg_progs[a], resolved_cols,
-                                                spec.agg_col_maps[a], /*allow_string_preds=*/false,
-                                                raw, next_reg, vreg, vdt, error_out)) {
-                    return false;
-                }
-            } else {
-                const auto &rc = resolved_cols[spec.agg_resolved_idx[a]].col;
-                const int32_t load_dt =
-                    (rc.source_kind == StageSourceKind::VARCHAR_DICT_REF ||
-                     rc.source_kind == StageSourceKind::VARCHAR_DICT_TRANSIENT)
-                        ? TENZZA_DTYPE_U32
-                        : vdt;
-                if (!emit_plain_col_load(spec.agg_resolved_idx[a], load_dt, vreg)) return false;
-                vdt = load_dt;
-            }
-            item.has_val = 1u;
-            item.val_reg = vreg;
-            item.val_dtype = vdt;
-        }
-        raw.sink.aggs[a] = item;
-    }
-
-    return FinalizeBuiltPlan(raw, plan_out, error_out);
-}
-
-bool BuildTopKStage(const StageTopKBuildInput &spec,
-                    const std::vector<StageResolvedInput> &resolved_cols,
-                    StageBuiltPlan &plan_out,
-                    std::string &error_out) {
-    plan_out = StageBuiltPlan{};
-    error_out.clear();
-    if (spec.limit_k == 0u ||
-        static_cast<uint64_t>(spec.limit_k) + static_cast<uint64_t>(spec.offset_m) >
-            kStageMaxTopKBound ||
-        spec.num_keys == 0u || spec.num_keys > kStageMaxTopKKeys) {
-        return FailBuild(error_out, "TOPN_BLOCK bounds exceeded");
-    }
-
-    StageIR raw{};
-    raw.kind = StageKind::TOPN_BLOCK;
-    raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
-    PopulateRawColumns(resolved_cols, raw);
-
-    if (spec.has_sip_bloom) {
-        if (spec.sip_resolved_idx >= resolved_cols.size()) {
-            return FailBuild(error_out, "TopK SIP bloom resolved index out of range");
-        }
+        if (spec.sip_resolved_idx >= resolved_cols.size()) return FailBuild(error_out, "Agg SIP bloom resolved index out of range");
         raw.sip_bloom = {1u, static_cast<uint8_t>(spec.sip_has_zonemap ? 1u : 0u), static_cast<uint16_t>(spec.sip_resolved_idx)};
         raw.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
     }
-
     uint8_t next_reg = 0u;
-    if (spec.filter_prog != nullptr) {
-        uint8_t pred_reg = kStageNoReg;
-        int32_t pred_dt = -1;
-        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map,
-                                        /*allow_string_preds=*/false, raw, next_reg, pred_reg,
-                                        pred_dt, error_out)) {
-            return false;
+    auto emit_col = [&](uint32_t ridx, int32_t want_dt, uint8_t &reg_out) -> bool {
+        if (ridx >= resolved_cols.size()) return FailBuild(error_out, "plain column resolved index out of range");
+        if (mark_reg_by_ridx[ridx] != kStageNoReg) {
+            if (want_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "MARK column requires BOOL dtype");
+            reg_out = mark_reg_by_ridx[ridx]; return true;
         }
-        if (pred_dt != TENZZA_DTYPE_BOOL) {
-            return FailBuild(error_out, "TopK filter program must output BOOL");
+        if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) return FailBuild(error_out, "StageIR SSA budget exceeded");
+        StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++;
+        ins.result_dtype = static_cast<uint8_t>(want_dt); ins.load_id = static_cast<uint16_t>(ridx);
+        raw.instrs.push_back(ins); reg_out = ins.dst_reg; return true;
+    };
+    auto bind_table_gather = [&](uint8_t tid, uint8_t reg) {
+        for (auto &c : raw.columns) if (c.source_table_id == tid && c.source_kind == StageSourceKind::INDEXED_GATHER) c.index_reg = reg;
+    };
+    if (pspec) {
+        if (pspec->probes.empty() || pspec->probes.size() > kStageMaxProbes) return FailBuild(error_out, "BuildProbeAggStage: probes count must be in 1..6");
+        for (std::size_t pi = 0u; pi < pspec->probes.size(); ++pi) {
+            const auto &pin = pspec->probes[pi];
+            uint8_t kreg = kStageNoReg; int32_t kdt = pin.key_dtype;
+            if (pin.key_prog) {
+                if (!AppendBytecodeProgramToSSA(*pin.key_prog, resolved_cols, pin.key_col_map, false, raw, next_reg, kreg, kdt, error_out, &mark_reg_by_ridx)) return false;
+            } else {
+                kdt = (pin.is_dict_preprobe != 0u) ? TENZZA_DTYPE_U32 : kdt;
+                if (!emit_col(pin.key_resolved_idx, kdt, kreg)) return false;
+            }
+            StageProbeStep step{};
+            step.kind = pin.kind; step.build_table_id = pin.build_table_id; step.num_keys = 1u;
+            step.key_regs[0] = kreg; step.key_dtypes[0] = kdt;
+            step.is_build_key_unique = pin.is_build_key_unique; step.is_dict_preprobe = pin.is_dict_preprobe;
+            step.is_signed_key = pin.is_signed_key; step.max_chain_inline = pin.max_chain_inline; step.null_aware_anti = pin.null_aware_anti;
+            if (pin.kind == StageProbeKind::UNIQUE_INNER || pin.kind == StageProbeKind::UNIQUE_LEFT || pin.kind == StageProbeKind::MARK) {
+                if (next_reg >= kStageMaxRegs) return FailBuild(error_out, "StageIR SSA budget exceeded");
+                step.out_build_rid_reg = next_reg++;
+                if (pin.kind == StageProbeKind::MARK) {
+                    if (const uint32_t mr = pspec->mark_col_resolved_idx[pi]; mr < mark_reg_by_ridx.size()) mark_reg_by_ridx[mr] = step.out_build_rid_reg;
+                } else bind_table_gather(pin.build_table_id, step.out_build_rid_reg);
+            }
+            if ((pin.kind == StageProbeKind::SEMI || pin.kind == StageProbeKind::ANTI || pin.kind == StageProbeKind::MARK) && pin.residual_prog) {
+                bool uses_b = false;
+                for (uint16_t rpc = 0u; rpc < pin.residual_prog->num_instructions && !uses_b; ++rpc) {
+                    const auto &ri = pin.residual_prog->instructions[rpc];
+                    if (ri.opcode == TENZZA_EOP_COLUMN && ri.src0_reg < pin.residual_col_map.size()) {
+                        const uint32_t ridx = pin.residual_col_map[ri.src0_reg];
+                        if (ridx < raw.columns.size() && raw.columns[ridx].source_table_id == pin.build_table_id) uses_b = true;
+                    }
+                }
+                if (uses_b) {
+                    if (next_reg >= kStageMaxRegs) return FailBuild(error_out, "StageIR SSA budget exceeded");
+                    step.cand_rid_reg = next_reg++; bind_table_gather(pin.build_table_id, step.cand_rid_reg);
+                }
+            }
+            raw.probes.push_back(step);
+            if (pin.residual_prog) {
+                uint8_t rreg = kStageNoReg; int32_t rdt = -1;
+                if (!AppendBytecodeProgramToSSA(*pin.residual_prog, resolved_cols, pin.residual_col_map, false, raw, next_reg, rreg, rdt, error_out, &mark_reg_by_ridx)) return false;
+                if (rdt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "probe residual_prog must output BOOL");
+                raw.probes.back().residual_pred_reg = rreg;
+            }
         }
+    }
+    if (spec.filter_prog) {
+        uint8_t pred_reg = kStageNoReg; int32_t pred_dt = -1;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out, &mark_reg_by_ridx)) return false;
+        if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "Agg filter program must output BOOL");
         if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     }
-    raw.sink.kind = StageKind::TOPN_BLOCK;
-    raw.sink.limit_k = spec.limit_k;
-    raw.sink.offset_m = spec.offset_m;
-    raw.sink.num_order_keys = static_cast<uint8_t>(spec.num_keys);
-    raw.sink.stable_tiebreak = spec.stable_tiebreak;
-
+    raw.sink.kind = spec.kind; raw.sink.agg_mode = spec.agg_mode;
+    raw.sink.num_keys = static_cast<uint8_t>(spec.num_keys); raw.sink.num_aggs = static_cast<uint8_t>(spec.num_aggs);
+    raw.sink.has_global_filter_bitmask = spec.has_global_filter_bitmask ? 1u : 0u; raw.sink.track_overflow_flag = 1u;
     for (uint32_t k = 0u; k < spec.num_keys; ++k) {
-        uint8_t kreg = kStageNoReg;
-        int32_t kdt = spec.key_dtypes[k];
-        if (spec.key_progs[k] != nullptr) {
-            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k],
-                                            /*allow_string_preds=*/false, raw, next_reg, kreg, kdt,
-                                            error_out)) {
-                return false;
-            }
+        uint8_t kreg = kStageNoReg; int32_t kdt = spec.key_dtypes[k];
+        if (spec.key_progs[k]) {
+            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], false, raw, next_reg, kreg, kdt, error_out, &mark_reg_by_ridx)) return false;
         } else {
-            if (spec.key_resolved_idx[k] >= resolved_cols.size()) {
-                return FailBuild(error_out, "TOPN_BLOCK key resolved index out of range");
-            }
-            if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) {
-                return FailBuild(error_out, "StageIR SSA register/instruction budget exceeded");
-            }
-            StageExprInstr ins{};
-            ins.opcode = TENZZA_EOP_COLUMN;
-            ins.dst_reg = next_reg++;
-            ins.result_dtype = static_cast<uint8_t>(kdt);
-            ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]);
-            raw.instrs.push_back(ins);
-            kreg = ins.dst_reg;
+            kdt = (spec.key_is_dict_u32[k] != 0u) ? TENZZA_DTYPE_U32 : kdt;
+            if (!emit_col(spec.key_resolved_idx[k], kdt, kreg)) return false;
         }
-        StageOrderKeySpec ok{};
-        ok.key_reg = kreg;
-        ok.dtype = kdt;
-        ok.desc = spec.key_desc[k];
-        ok.nulls_first = spec.key_nulls_first[k];
-        raw.sink.order_keys[k] = ok;
+        raw.sink.key_regs[k] = kreg; raw.sink.key_dtypes[k] = kdt;
+        raw.sink.key_is_dict_u32[k] = spec.key_is_dict_u32[k]; raw.sink.key_is_short_str128[k] = spec.key_is_short_str128[k];
     }
+    for (uint32_t a = 0u; a < spec.num_aggs; ++a) {
+        StageAggItemSpec item{}; item.agg_op = spec.agg_ops[a]; item.out_dtype = spec.agg_out_dtypes[a];
+        item.has_filter_mask = spec.agg_has_filter[a]; item.filter_mask_idx = static_cast<uint8_t>(a);
+        item.checked_i128 = spec.agg_checked_i128[a]; item.val_transform = TENZZA_AGG_VAL_IDENTITY;
+        if (item.agg_op == TENZZA_AGG_OP_COUNT_STAR) { item.has_val = 0u; item.val_reg = kStageNoReg; item.val_dtype = TENZZA_DTYPE_I64; }
+        else {
+            uint8_t vreg = kStageNoReg; int32_t vdt = spec.agg_val_dtypes[a];
+            if (spec.agg_progs[a]) {
+                if (!AppendBytecodeProgramToSSA(*spec.agg_progs[a], resolved_cols, spec.agg_col_maps[a], false, raw, next_reg, vreg, vdt, error_out, &mark_reg_by_ridx)) return false;
+            } else {
+                const auto &rc = resolved_cols[spec.agg_resolved_idx[a]].col;
+                const auto ek = (rc.source_kind == StageSourceKind::INDEXED_GATHER) ? static_cast<StageSourceKind>(rc.gather_target_kind) : rc.source_kind;
+                vdt = (ek == StageSourceKind::VARCHAR_DICT_REF || ek == StageSourceKind::VARCHAR_DICT_TRANSIENT) ? TENZZA_DTYPE_U32 : vdt;
+                if (!emit_col(spec.agg_resolved_idx[a], vdt, vreg)) return false;
+            }
+            item.has_val = 1u; item.val_reg = vreg; item.val_dtype = vdt;
+        }
+        raw.sink.aggs[a] = item;
+    }
+    return FinalizeBuiltPlan(raw, plan_out, error_out);
+}
 
+bool BuildAggStage(const StageAggBuildInput &spec, const std::vector<StageResolvedInput> &resolved_cols,
+                   StageBuiltPlan &plan_out, std::string &error_out) {
+    return BuildAggStageCommon(spec, nullptr, resolved_cols, plan_out, error_out);
+}
+
+bool BuildProbeAggStage(const StageProbeBuildInput &spec, const std::vector<StageResolvedInput> &resolved_cols,
+                        StageBuiltPlan &plan_out, std::string &error_out) {
+    return BuildAggStageCommon(spec.agg, &spec, resolved_cols, plan_out, error_out);
+}
+
+bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageResolvedInput> &resolved_cols,
+                    StageBuiltPlan &plan_out, std::string &error_out) {
+    plan_out = StageBuiltPlan{}; error_out.clear();
+    if (spec.limit_k == 0u || static_cast<uint64_t>(spec.limit_k) + static_cast<uint64_t>(spec.offset_m) > kStageMaxTopKBound ||
+        spec.num_keys == 0u || spec.num_keys > kStageMaxTopKKeys) return FailBuild(error_out, "TOPN_BLOCK bounds exceeded");
+    StageIR raw{}; raw.kind = StageKind::TOPN_BLOCK; raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
+    PopulateRawColumns(resolved_cols, raw);
+    if (spec.has_sip_bloom) {
+        if (spec.sip_resolved_idx >= resolved_cols.size()) return FailBuild(error_out, "TopK SIP bloom resolved index out of range");
+        raw.sip_bloom = {1u, static_cast<uint8_t>(spec.sip_has_zonemap ? 1u : 0u), static_cast<uint16_t>(spec.sip_resolved_idx)};
+        raw.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
+    }
+    uint8_t next_reg = 0u;
+    if (spec.filter_prog) {
+        uint8_t pred_reg = kStageNoReg; int32_t pred_dt = -1;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
+        if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "TopK filter program must output BOOL");
+        if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
+    }
+    raw.sink.kind = StageKind::TOPN_BLOCK; raw.sink.limit_k = spec.limit_k; raw.sink.offset_m = spec.offset_m;
+    raw.sink.num_order_keys = static_cast<uint8_t>(spec.num_keys); raw.sink.stable_tiebreak = spec.stable_tiebreak;
+    for (uint32_t k = 0u; k < spec.num_keys; ++k) {
+        uint8_t kreg = kStageNoReg; int32_t kdt = spec.key_dtypes[k];
+        if (spec.key_progs[k]) {
+            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], false, raw, next_reg, kreg, kdt, error_out)) return false;
+        } else {
+            if (spec.key_resolved_idx[k] >= resolved_cols.size()) return FailBuild(error_out, "TOPN_BLOCK key resolved index out of range");
+            if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) return FailBuild(error_out, "StageIR SSA budget exceeded");
+            StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++;
+            ins.result_dtype = static_cast<uint8_t>(kdt); ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]);
+            raw.instrs.push_back(ins); kreg = ins.dst_reg;
+        }
+        raw.sink.order_keys[k] = {kreg, spec.key_desc[k], spec.key_nulls_first[k], 0u, kdt};
+    }
     return FinalizeBuiltPlan(raw, plan_out, error_out);
 }
 

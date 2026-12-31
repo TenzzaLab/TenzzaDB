@@ -4,6 +4,7 @@
 // portable wave32/wave64 bitmask packing.
 
 #include "expr/jit_codegen/stage_emitter.hpp"
+#include "expr/jit_codegen/stage_bricks_probe.hpp"
 #include "expr/jit_codegen/stage_bricks_topk_scatter_sink.hpp"
 
 #include <string>
@@ -212,60 +213,34 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     }
     sec.row_body += "        do {\n";
     sec.row_body += "            if (!active) break;\n";
-    if (ir.has_input_filter_bitmask != 0u) {
-        sec.row_body += "            if (!bitValid(d_in_filter, r)) { active = false; break; }\n";
-    }
-    if (ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ir)) {
-        if (!FilterBrick::EmitSipBloom(ctx, "active", "            ", sec.row_body)) {
-            error_out = ctx.error;
-            return false;
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, ir.has_input_filter_bitmask != 0u, false, "active", "            ", sec.row_body, error_out,
+            [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
+        for (uint8_t p = 0u; p < sink.num_project_cols; ++p)
+            if (!ComputeBrick::EmitExprCone(bctx, sink.project_regs[p], ind, rb)) { err = bctx.error; return false; }
+        for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
+            const uint8_t pr = sink.project_regs[p];
+            if (bctx.reg_can_fail[pr]) rb += ind + "if (r" + to_string(pr) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
         }
-    }
-    for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) {
-        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", "            ", sec.row_body)) {
-            error_out = ctx.error;
-            return false;
+        for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
+            const string ps = to_string(p), rname = "r" + to_string(sink.project_regs[p]);
+            const uint8_t pr = sink.project_regs[p];
+            const int32_t pdt = sink.project_dtypes[p];
+            if (bctx.reg_non_null[pr]) {
+                EmitTypedValueStore(dialect_, pdt, ps, "r", rname + ".value", ind, rb);
+                rb += ind + "out" + ps + "_valid = 1;\n";
+            } else {
+                const string zero_v = (pdt == TENZZA_DTYPE_I128) ? "Wide(0)" : ("static_cast<" + dialect_.ScalarTypeName(pdt) + ">(0)");
+                EmitTypedValueStore(dialect_, pdt, ps, "r", "(" + rname + ".valid ? " + rname + ".value : " + zero_v + ")", ind, rb);
+                rb += ind + "out" + ps + "_valid = " + rname + ".valid ? 1 : 0;\n" + ind + "if (!" + rname + ".valid) local_any_null = true;\n";
+            }
         }
-    }
-    for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
-        if (!ComputeBrick::EmitExprCone(ctx, sink.project_regs[p], "            ", sec.row_body)) {
-            error_out = ctx.error;
-            return false;
+        if (dual_sum) {
+            const string r0 = "r" + to_string(sink.project_regs[0]);
+            const string dval = (sink.project_dtypes[0] == TENZZA_DTYPE_I128) ? ("wideToDouble(" + r0 + ".value)") : ("double(" + r0 + ".value)");
+            rb += ind + "if (" + r0 + ".valid) local_dsum += " + dval + ";\n";
         }
-    }
-    for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
-        const uint8_t pr = sink.project_regs[p];
-        const string rname = "r" + to_string(pr);
-        if (ctx.reg_can_fail[pr]) {
-            sec.row_body += "            if (" + rname + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-        }
-    }
-    for (uint8_t p = 0u; p < sink.num_project_cols; ++p) {
-        const string ps = to_string(p);
-        const uint8_t pr = sink.project_regs[p];
-        const string rname = "r" + to_string(pr);
-        const int32_t pdt = sink.project_dtypes[p];
-        if (ctx.reg_non_null[pr]) {
-            EmitTypedValueStore(dialect_, pdt, ps, "r", rname + ".value", "            ", sec.row_body);
-            sec.row_body += "            out" + ps + "_valid = 1;\n";
-        } else {
-            const string zero_v = (pdt == TENZZA_DTYPE_I128)
-                                      ? "Wide(0)"
-                                      : ("static_cast<" + dialect_.ScalarTypeName(pdt) + ">(0)");
-            EmitTypedValueStore(dialect_, pdt, ps, "r",
-                                "(" + rname + ".valid ? " + rname + ".value : " + zero_v + ")",
-                                "            ", sec.row_body);
-            sec.row_body += "            out" + ps + "_valid = " + rname + ".valid ? 1 : 0;\n";
-            sec.row_body += "            if (!" + rname + ".valid) local_any_null = true;\n";
-        }
-    }
-    if (dual_sum) {
-        const string r0 = "r" + to_string(sink.project_regs[0]);
-        const string dval = (sink.project_dtypes[0] == TENZZA_DTYPE_I128)
-                                ? ("wideToDouble(" + r0 + ".value)")
-                                : ("double(" + r0 + ".value)");
-        sec.row_body += "            if (" + r0 + ".valid) local_dsum += " + dval + ";\n";
-    }
+        return true;
+    })) return false;
     sec.row_body += "        } while (false);\n";
     ctx.in_row_do_loop = false;
 
@@ -324,8 +299,11 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
         dialect_.ConstPtr("Byte") + " d_string_preds"
     };
 
+    ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    string probe_helpers;
+    ProbeBrick::EmitHelpersIfNeeded(ctx, probe_helpers);
     const uint32_t min_blocks = ComputeMinBlocks(ir, ctx.num_comp_cols);
-    kernel_body_out = dialect_.KernelEntryHeader(entry_name, block_threads, min_blocks, params);
+    kernel_body_out = probe_helpers + dialect_.KernelEntryHeader(entry_name, block_threads, min_blocks, params);
     if (ir.col_loads.Size() == 0u) kernel_body_out += "    (void)d_cols;\n";
     if (ir.has_input_filter_bitmask == 0u) kernel_body_out += "    (void)d_in_filter;\n";
     if (!dual_sum) kernel_body_out += "    (void)d_dual_sum;\n";
@@ -360,7 +338,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     const uint64_t kTileRows = 1024ULL;
     bool can_const_tile = has_comp_smem && !sub_tile_comp_refresh &&
                           (ctx.num_comp_cols == ctx.smem_comp_cols) &&
-                          (ir.num_string_preds == 0u) && !ir.col_loads.entries.empty();
+                          (ir.num_string_preds == 0u) && ir.probes.empty() && !ir.col_loads.entries.empty();
     for (const auto &e : ir.col_loads.entries) {
         if (e.source_kind != StageSourceKind::FIXED_COMP_REF) { can_const_tile = false; break; }
     }
@@ -474,25 +452,14 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     sec.row_body += "            const Word r = sub_row + tid;\n";
     sec.row_body += "            bool active = (r < row_end) && !local_aborted;\n";
     sec.row_body += "            int pred = 0;\n";
-    sec.row_body += "            do {\n";
-    sec.row_body += "                if (!active) break;\n";
-    if (ir.has_input_filter_bitmask != 0u) {
-        sec.row_body += "                if (!bitValid(d_in_filter, r)) { active = false; break; }\n";
-    }
-    if (ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ir)) {
-        if (!FilterBrick::EmitSipBloom(ctx, "active", "                ", sec.row_body)) {
-            error_out = ctx.error;
-            return false;
-        }
-    }
-    for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) {
-        if (!FilterBrick::EmitFilterClause(ctx, fi, "active", "                ", sec.row_body)) {
-            error_out = ctx.error;
-            return false;
-        }
-    }
-    sec.row_body += "                if (active) pred = 1;\n";
-    sec.row_body += "            } while (false);\n";
+            sec.row_body += "            do {\n";
+            sec.row_body += "                if (!active) break;\n";
+            if (!ProbeBrick::EmitFiltersAndProbes(ctx, ir.has_input_filter_bitmask != 0u, false, "active", "                ", sec.row_body, error_out,
+                    [&](BrickEmitContext &, const string &act_v, const string &ind, string &rb, string &) -> bool {
+                rb += ind + "if (" + act_v + ") pred = 1;\n";
+                return true;
+            })) return false;
+            sec.row_body += "            } while (false);\n";
     ctx.in_row_do_loop = false;
 
     // Portable wave32/wave64 ballot packing via DialectOps (zero backend leakage in StageEmitter).
@@ -524,8 +491,11 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
         dialect_.ConstPtr("Byte") + " d_string_preds"
     };
 
+    ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    string probe_helpers;
+    ProbeBrick::EmitHelpersIfNeeded(ctx, probe_helpers);
     const uint32_t min_blocks = ComputeMinBlocks(ir, ctx.num_comp_cols);
-    kernel_body_out = dialect_.KernelEntryHeader(entry_name, block_threads, min_blocks, params);
+    kernel_body_out = probe_helpers + dialect_.KernelEntryHeader(entry_name, block_threads, min_blocks, params);
     if (ir.col_loads.Size() == 0u) kernel_body_out += "    (void)d_cols;\n";
     if (ir.has_input_filter_bitmask == 0u) kernel_body_out += "    (void)d_in_filter;\n";
     if (ir.num_string_preds == 0u) kernel_body_out += "    (void)d_string_preds;\n";

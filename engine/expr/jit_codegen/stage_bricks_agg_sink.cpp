@@ -6,6 +6,7 @@
 // Zero CUDA/HIP/Metal runtime headers. All -0.0/NaN/acq-rel/warp-match helpers come from CudaHipDialect.
 
 #include "expr/jit_codegen/stage_bricks_agg_sink.hpp"
+#include "expr/jit_codegen/stage_bricks_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,11 +55,6 @@ uint32_t ComputeAggMinBlocks(const StageIR &ir, uint32_t num_comp, uint32_t num_
     for (uint32_t a = 0u; a < num_aggs && !has_wide; ++a)
         if (ir.sink.aggs[a].val_dtype == TENZZA_DTYPE_I128 || ir.sink.aggs[a].out_dtype == TENZZA_DTYPE_I128) has_wide = true;
     return (ir.col_loads.Size() > 8u || num_comp > 4u || has_wide || num_aggs > 6u) ? 2u : 4u;
-}
-
-bool HasExplicitSipClause(const StageIR &ir) noexcept {
-    for (const auto &f : ir.filters) if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::SIP_BLOOM) return true;
-    return false;
 }
 
 uint8_t KeyNativeBits(int32_t dt, uint8_t is_dict, uint8_t is_short_str) noexcept {
@@ -538,13 +534,6 @@ void EmitCommonTilePrologue(const BrickEmitContext &ctx, bool has_in_filt, strin
     if (ctx.use_comp_cache) out += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
 }
 
-bool EmitRowFilters(BrickEmitContext &ctx, bool has_in_filt, const string &ind, string &out, string &error_out) {
-    if (has_in_filt) out += ind + "if (d_in_filter && !bitValid(d_in_filter, r)) { active = false; break; }\n";
-    if (ctx.ir.sip_bloom.enabled != 0u && !HasExplicitSipClause(ctx.ir)) if (!FilterBrick::EmitSipBloom(ctx, "active", ind, out)) { error_out = ctx.error; return false; }
-    for (std::size_t fi = 0u; fi < ctx.ir.filters.size(); ++fi) if (!FilterBrick::EmitFilterClause(ctx, fi, "active", ind, out)) { error_out = ctx.error; return false; }
-    return true;
-}
-
 void EmitAggFilterHoists(const StageSinkSpec &sink, string &out) {
     for (uint32_t a = 0u; a < sink.num_aggs; ++a)
         if (sink.aggs[a].has_filter_mask != 0u)
@@ -714,6 +703,7 @@ bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_o
     if (ga.need_mm128) EmitAtomicMinMaxI128Helper(helpers);
     if (ga.any_distinct) EmitInsertDistinctHelper(helpers);
     EmitSoaStructs(helpers);
+    ProbeBrick::EmitHelpersIfNeeded(ctx, helpers);
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache) { decls += "    " + ctx.dialect.SharedDecl("CompCache", "s_comp") + "\n"; smem_bytes += EstimateStageCompCacheSmemBytes(ctx.flags.comp_cfg); }
@@ -746,29 +736,32 @@ bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_o
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
     if (ga.any_distinct) EmitDistinctTileDecls(sink, true, row_body);
     row_body += "        do {\n            if (!active) break;\n";
-    if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
-    if (!ComputeBrick::EmitExprCone(ctx, sink.key_regs[0], "            ", row_body)) { error_out = ctx.error; return false; }
-    const string kr = "r" + to_string(sink.key_regs[0]);
-    row_body += "            if (" + kr + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-    EmitDirectSlotCompute(kr, kdt, is_dict, "", "slot", can_smem, "            ", row_body);
-    if (!EmitNonFilteredAggCones(ctx, true, "            ", row_body, error_out)) return false;
-    if (ga.any_distinct) row_body += "            cd_slot = slot;\n";
-    if (use_coal) {
-        row_body += "            if (slot != last_slot) { if (last_slot != 0xFFFFFFFFu) {\n"; emit_dir_coal_flush("                ", row_body);
-        row_body += "            } last_slot = slot; last_row = safe_r; last_ek = _enc_k; }\n";
-        if (!EmitGroupedAggUpdates(ctx, false, true, ga.smem_offs, "tot", "slot", "            ", row_body, error_out)) return false;
-    } else if (can_smem) {
-        row_body += "            if (smem_replicas > 0u) { if (atomicCAS(&s_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(direct_range)) s_k0[slot] = _enc_k; const uint32_t rslot = my_rep * stride + slot;\n";
-        auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
-        if (!EmitGroupedAggUpdates(ctx, true, false, ga.smem_offs, "tot", "rslot", "                ", row_body, error_out)) return false;
-        ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr);
-        row_body += "            } else { if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(ht_cap)) d_ht_k0[slot] = _enc_k;\n";
-        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "slot", "                ", row_body, error_out)) return false;
-        row_body += "            }\n";
-    } else {
-        row_body += "            if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(ht_cap)) d_ht_k0[slot] = _enc_k;\n";
-        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "slot", "            ", row_body, error_out)) return false;
-    }
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_distinct, "active", "            ", row_body, error_out,
+            [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
+        if (!ComputeBrick::EmitExprCone(bctx, sink.key_regs[0], ind, rb)) { err = bctx.error; return false; }
+        const string kr = "r" + to_string(sink.key_regs[0]);
+        rb += ind + "if (" + kr + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+        EmitDirectSlotCompute(kr, kdt, is_dict, "", "slot", can_smem, ind, rb);
+        if (!EmitNonFilteredAggCones(bctx, true, ind, rb, err)) return false;
+        if (ga.any_distinct) rb += ind + "cd_slot = slot;\n";
+        if (use_coal) {
+            rb += ind + "if (slot != last_slot) { if (last_slot != 0xFFFFFFFFu) {\n"; emit_dir_coal_flush(ind + "    ", rb);
+            rb += ind + "} last_slot = slot; last_row = safe_r; last_ek = _enc_k; }\n";
+            if (!EmitGroupedAggUpdates(bctx, false, true, ga.smem_offs, "tot", "slot", ind, rb, err)) return false;
+        } else if (can_smem) {
+            rb += ind + "if (smem_replicas > 0u) { if (atomicCAS(&s_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(direct_range)) s_k0[slot] = _enc_k; const uint32_t rslot = my_rep * stride + slot;\n";
+            auto sc = bctx.col_loaded, sr = bctx.reg_emitted;
+            if (!EmitGroupedAggUpdates(bctx, true, false, ga.smem_offs, "tot", "rslot", ind + "    ", rb, err)) return false;
+            bctx.col_loaded = std::move(sc); bctx.reg_emitted = std::move(sr);
+            rb += ind + "} else { if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(ht_cap)) d_ht_k0[slot] = _enc_k;\n";
+            if (!EmitGroupedAggUpdates(bctx, false, false, ga.smem_offs, "0u", "slot", ind + "    ", rb, err)) return false;
+            rb += ind + "}\n";
+        } else {
+            rb += ind + "if (*reinterpret_cast<const volatile uint32_t*>(&d_ht_rep[slot]) == 0xFFFFFFFFu && atomicCAS(&d_ht_rep[slot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && slot < uint32_t(ht_cap)) d_ht_k0[slot] = _enc_k;\n";
+            if (!EmitGroupedAggUpdates(bctx, false, false, ga.smem_offs, "0u", "slot", ind, rb, err)) return false;
+        }
+        return true;
+    })) return false;
     row_body += "        } while (false);\n";
     if (ga.any_distinct) EmitDistinctTileWarpFlush(sink, true, row_body);
     ctx.in_row_do_loop = false;
@@ -792,6 +785,7 @@ bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_o
         ctx.dialect.GlobalPtr("uint32_t") + " d_flags", ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag",
         ctx.dialect.ConstPtr("Byte") + " d_string_preds", "uint32_t smem_replicas"
     };
+    ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
@@ -843,6 +837,7 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
     if (ga.need_mm128) EmitAtomicMinMaxI128Helper(helpers);
     if (ga.any_distinct) EmitInsertDistinctHelper(helpers);
     EmitGroupedStructsAndProbes(plan.key_words, use_smem, helpers);
+    ProbeBrick::EmitHelpersIfNeeded(ctx, helpers);
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache) decls += "    " + ctx.dialect.SharedDecl("CompCache", "s_comp") + "\n";
@@ -876,44 +871,46 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
     if (ga.any_distinct) EmitDistinctTileDecls(sink, true, row_body);
     row_body += "        do {\n            if (!active) break;\n";
-    if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
-    for (uint32_t k = 0u; k < plan.num_keys; ++k) {
-        if (!ComputeBrick::EmitExprCone(ctx, sink.key_regs[k], "            ", row_body)) { error_out = ctx.error; return false; }
-        row_body += "            if (r" + to_string(sink.key_regs[k]) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-    }
-    EmitKeyPackCode(sink, plan, "            ", row_body);
-    if (!EmitNonFilteredAggCones(ctx, true, "            ", row_body, error_out)) return false;
-
     const string fb_ptr = "(d_flags ? &d_flags[1] : nullptr)";
     const string gprobe = (plan.key_words == 1u) ? ("probeGlobal64(d_ht_k0, d_ht_rep, ht_cap, extra_slots, key64, key_null, uint32_t(r), " + fb_ptr + ")")
         : (plan.key_words == 2u ? ("probeGlobal128(d_ht_k0, d_ht_k1, d_ht_k2, ht_cap, k0_enc, k1_enc, nmask, uint32_t(r), " + fb_ptr + ")")
                                 : ("probeGlobal192(d_ht_k0, d_ht_k1, d_ht_k2, d_ht_rep, ht_cap, k0_enc, k1_enc, k2_enc, uint32_t(r), " + fb_ptr + ")"));
-    if (use_smem) {
-        const string sprobe = (plan.key_words == 1u) ? ("lookupSmem64(s_keys + my_rep * smem_cap, s_rep + my_rep * stride, smem_cap, " + to_string(smem_extra) + "u, key64, key_null, uint32_t(r))")
-            : (plan.key_words == 2u ? ("lookupSmem128(s_ent + my_rep * stride, s_k0 + my_rep * stride, s_k1 + my_rep * stride, smem_cap, k0_enc, k1_enc, nmask, uint32_t(r))")
-                                    : ("lookupSmem192(s_rep + my_rep * stride, s_k0 + my_rep * stride, s_k1 + my_rep * stride, s_k2 + my_rep * stride, smem_cap, k0_enc, k1_enc, k2_enc, uint32_t(r))"));
-        if (use_coal) {
-            const string same_k = (plan.key_words == 1u) ? "key64 == last_k0 && key_null == last_kn" : (plan.key_words == 2u ? "k0_enc == last_k0 && k1_enc == last_k1 && nmask == last_nm" : "k0_enc == last_k0 && k1_enc == last_k1 && k2_enc == last_k2");
-            const string save_k = (plan.key_words == 1u) ? "last_k0 = key64; last_kn = key_null;" : (plan.key_words == 2u ? "last_k0 = k0_enc; last_k1 = k1_enc; last_nm = nmask;" : "last_k0 = k0_enc; last_k1 = k1_enc; last_k2 = k2_enc;");
-            row_body += "            bool in_smem = false; uint32_t gslot = 0xFFFFFFFFu;\n            if (smem_replicas > 0u) {\n"
-                        "                if (last_slot != 0xFFFFFFFFu && " + same_k + ") in_smem = true;\n"
-                        "                else { const uint32_t lslot = " + sprobe + "; if (lslot != 0xFFFFFFFFu) { if (last_slot != 0xFFFFFFFFu) { const uint32_t _rs = my_rep * stride + last_slot;\n";
-            EmitCoalescerFlushAggs(sink, ga, true, "_rs", "tot", "                    ", row_body);
-            row_body += "                } last_slot = lslot; " + save_k + " in_smem = true; } }\n            }\n            if (in_smem) {\n";
-        } else {
-            row_body += "            const uint32_t lslot = (smem_replicas > 0u) ? " + sprobe + " : 0xFFFFFFFFu;\n            if (lslot != 0xFFFFFFFFu) { const uint32_t smem_slot = my_rep * stride + lslot;\n";
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_distinct, "active", "            ", row_body, error_out,
+            [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
+        for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+            if (!ComputeBrick::EmitExprCone(bctx, sink.key_regs[k], ind, rb)) { err = bctx.error; return false; }
+            rb += ind + "if (r" + to_string(sink.key_regs[k]) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
         }
-        auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
-        if (!EmitGroupedAggUpdates(ctx, true, use_coal, ga.smem_offs, "tot", use_coal ? "last_slot" : "smem_slot", "                ", row_body, error_out)) return false;
-        ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr);
-        row_body += "            } else { " + string(use_coal ? "" : "const uint32_t ") + "gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
-        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "gslot", "                ", row_body, error_out)) return false;
-        row_body += "            }\n";
-    } else {
-        row_body += "            const uint32_t gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
-        if (ga.any_distinct) row_body += "            cd_slot = gslot;\n";
-        if (!EmitGroupedAggUpdates(ctx, false, false, ga.smem_offs, "0u", "gslot", "            ", row_body, error_out)) return false;
-    }
+        EmitKeyPackCode(sink, plan, ind, rb);
+        if (!EmitNonFilteredAggCones(bctx, true, ind, rb, err)) return false;
+        if (use_smem) {
+            const string sprobe = (plan.key_words == 1u) ? ("lookupSmem64(s_keys + my_rep * smem_cap, s_rep + my_rep * stride, smem_cap, " + to_string(smem_extra) + "u, key64, key_null, uint32_t(r))")
+                : (plan.key_words == 2u ? ("lookupSmem128(s_ent + my_rep * stride, s_k0 + my_rep * stride, s_k1 + my_rep * stride, smem_cap, k0_enc, k1_enc, nmask, uint32_t(r))")
+                                        : ("lookupSmem192(s_rep + my_rep * stride, s_k0 + my_rep * stride, s_k1 + my_rep * stride, s_k2 + my_rep * stride, smem_cap, k0_enc, k1_enc, k2_enc, uint32_t(r))"));
+            if (use_coal) {
+                const string same_k = (plan.key_words == 1u) ? "key64 == last_k0 && key_null == last_kn" : (plan.key_words == 2u ? "k0_enc == last_k0 && k1_enc == last_k1 && nmask == last_nm" : "k0_enc == last_k0 && k1_enc == last_k1 && k2_enc == last_k2");
+                const string save_k = (plan.key_words == 1u) ? "last_k0 = key64; last_kn = key_null;" : (plan.key_words == 2u ? "last_k0 = k0_enc; last_k1 = k1_enc; last_nm = nmask;" : "last_k0 = k0_enc; last_k1 = k1_enc; last_k2 = k2_enc;");
+                rb += ind + "bool in_smem = false; uint32_t gslot = 0xFFFFFFFFu;\n" + ind + "if (smem_replicas > 0u) {\n" +
+                      ind + "    if (last_slot != 0xFFFFFFFFu && " + same_k + ") in_smem = true;\n" +
+                      ind + "    else { const uint32_t lslot = " + sprobe + "; if (lslot != 0xFFFFFFFFu) { if (last_slot != 0xFFFFFFFFu) { const uint32_t _rs = my_rep * stride + last_slot;\n";
+                EmitCoalescerFlushAggs(sink, ga, true, "_rs", "tot", ind + "        ", rb);
+                rb += ind + "    } last_slot = lslot; " + save_k + " in_smem = true; } }\n" + ind + "}\n" + ind + "if (in_smem) {\n";
+            } else {
+                rb += ind + "const uint32_t lslot = (smem_replicas > 0u) ? " + sprobe + " : 0xFFFFFFFFu;\n" + ind + "if (lslot != 0xFFFFFFFFu) { const uint32_t smem_slot = my_rep * stride + lslot;\n";
+            }
+            auto sc = bctx.col_loaded, sr = bctx.reg_emitted;
+            if (!EmitGroupedAggUpdates(bctx, true, use_coal, ga.smem_offs, "tot", use_coal ? "last_slot" : "smem_slot", ind + "    ", rb, err)) return false;
+            bctx.col_loaded = std::move(sc); bctx.reg_emitted = std::move(sr);
+            rb += ind + "} else { " + string(use_coal ? "" : "const uint32_t ") + "gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
+            if (!EmitGroupedAggUpdates(bctx, false, false, ga.smem_offs, "0u", "gslot", ind + "    ", rb, err)) return false;
+            rb += ind + "}\n";
+        } else {
+            rb += ind + "const uint32_t gslot = " + gprobe + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
+            if (ga.any_distinct) rb += ind + "cd_slot = gslot;\n";
+            if (!EmitGroupedAggUpdates(bctx, false, false, ga.smem_offs, "0u", "gslot", ind, rb, err)) return false;
+        }
+        return true;
+    })) return false;
     row_body += "        } while (false);\n";
     if (ga.any_distinct) EmitDistinctTileWarpFlush(sink, true, row_body);
     ctx.in_row_do_loop = false;
@@ -948,6 +945,7 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
         ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag", ctx.dialect.ConstPtr("Byte") + " d_string_preds"
     };
     if (use_smem) { params.push_back("uint32_t smem_replicas"); params.push_back("uint32_t smem_cap"); }
+    ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
@@ -1095,6 +1093,7 @@ bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_
     if (need_mm || any_cd) EmitOrderHelpers(need_f32, need_f64o, helpers);
     if (any_cd) { EmitSoaStructs(helpers); EmitInsertDistinctHelper(helpers); }
     EmitReduceA0Helpers(need_cnt, need_i128, need_f64, need_mm, need_mm128, helpers);
+    ProbeBrick::EmitHelpersIfNeeded(ctx, helpers);
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache) {
@@ -1115,29 +1114,32 @@ bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
     if (any_cd) EmitDistinctTileDecls(sink, false, row_body);
     row_body += "        do {\n            if (!active) break;\n";
-    if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
-    if (!EmitNonFilteredAggCones(ctx, false, "            ", row_body, error_out)) return false;
-    for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-        const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op);
-        const string id = to_string(a), ind1 = (ag.has_filter_mask != 0u) ? "                " : "            ";
-        std::vector<bool> sc, sr;
-        if (ag.has_filter_mask != 0u) {
-            sc = ctx.col_loaded; sr = ctx.reg_emitted;
-            row_body += "            if (bitValid(af" + id + "_bits, r)) {\n";
-            if (op != TENZZA_AGG_OP_COUNT_STAR) {
-                if (!ComputeBrick::EmitExprCone(ctx, ag.val_reg, ind1, row_body)) { error_out = ctx.error; return false; }
-                row_body += ind1 + "if (r" + to_string(ag.val_reg) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !any_cd, "active", "            ", row_body, error_out,
+            [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
+        if (!EmitNonFilteredAggCones(bctx, false, ind, rb, err)) return false;
+        for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+            const auto &ag = sink.aggs[a]; const int32_t op = NormalizeAggOp(ag.agg_op);
+            const string id = to_string(a), ind1 = (ag.has_filter_mask != 0u) ? (ind + "    ") : ind;
+            std::vector<bool> sc, sr;
+            if (ag.has_filter_mask != 0u) {
+                sc = bctx.col_loaded; sr = bctx.reg_emitted;
+                rb += ind + "if (bitValid(af" + id + "_bits, r)) {\n";
+                if (op != TENZZA_AGG_OP_COUNT_STAR) {
+                    if (!ComputeBrick::EmitExprCone(bctx, ag.val_reg, ind1, rb)) { err = bctx.error; return false; }
+                    rb += ind1 + "if (r" + to_string(ag.val_reg) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+                }
             }
+            if (op == TENZZA_AGG_OP_COUNT_STAR) rb += ind1 + "++a" + id + "_cnt;\n";
+            else {
+                const string rn = "r" + to_string(ag.val_reg);
+                rb += ind1 + "if (" + rn + ".valid) {\n";
+                EmitRegAggAccumOne(ag, a, false, true, rn + ".value", ind1 + "    ", rb);
+                rb += ind1 + "}\n";
+            }
+            if (ag.has_filter_mask != 0u) { rb += ind + "}\n"; bctx.col_loaded = std::move(sc); bctx.reg_emitted = std::move(sr); }
         }
-        if (op == TENZZA_AGG_OP_COUNT_STAR) row_body += ind1 + "++a" + id + "_cnt;\n";
-        else {
-            const string rn = "r" + to_string(ag.val_reg);
-            row_body += ind1 + "if (" + rn + ".valid) {\n";
-            EmitRegAggAccumOne(ag, a, false, true, rn + ".value", ind1 + "    ", row_body);
-            row_body += ind1 + "}\n";
-        }
-        if (ag.has_filter_mask != 0u) { row_body += "            }\n"; ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr); }
-    }
+        return true;
+    })) return false;
     row_body += "        } while (false);\n";
     if (any_cd) EmitDistinctTileWarpFlush(sink, false, row_body);
     ctx.in_row_do_loop = false;
@@ -1151,6 +1153,7 @@ bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_
         ctx.dialect.ConstPtr("Byte") + " d_string_preds"
     };
     if (any_cd) params.push_back(ctx.dialect.ConstPtr("StageAggSoaDev") + " d_distinct_soa");
+    ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
@@ -1249,6 +1252,7 @@ bool EmitMultiSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::
     if ((any_dir || any_hash) && ga.need_mm128) EmitAtomicMinMaxI128Helper(helpers);
     for (uint8_t kw = 1u; kw <= 3u; ++kw) if (need_kw[kw]) EmitGroupedProbesOnly(kw, false, helpers);
     if (any_ung) EmitReduceA0Helpers(u_cnt, u_i128, u_f64, u_mm, u_mm128, helpers);
+    ProbeBrick::EmitHelpersIfNeeded(ctx, helpers);
 
     string decls, block_setup, tile_setup, row_body, block_finalize;
     if (ctx.use_comp_cache && any_ung) {
@@ -1270,60 +1274,62 @@ bool EmitMultiSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::
 
     ctx.row_var = "r"; ctx.in_row_do_loop = true;
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n        do {\n            if (!active) break;\n";
-    if (!EmitRowFilters(ctx, has_in_filt, "            ", row_body, error_out)) return false;
-    for (uint8_t k = 0u; k < sink.num_keys; ++k) if (union_k & (1u << k)) {
-        if (!ComputeBrick::EmitExprCone(ctx, sink.key_regs[k], "            ", row_body)) { error_out = ctx.error; return false; }
-        row_body += "            if (r" + to_string(sink.key_regs[k]) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-    }
-    if (!EmitNonFilteredAggCones(ctx, true, "            ", row_body, error_out)) return false;
-    for (uint32_t a = 0u; a < sink.num_aggs; ++a) if (sink.aggs[a].has_filter_mask) {
-        const auto &ag = sink.aggs[a]; const string id = to_string(a);
-        row_body += "            const bool af" + id + "_ok = bitValid(af" + id + "_bits, r);\n";
-        if (ag.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
-            const string ty = (ag.val_dtype == TENZZA_DTYPE_VARCHAR) ? "uint32_t" : ctx.dialect.ScalarTypeName(ag.val_dtype);
-            row_body += "            Cell<" + ty + "> af" + id + "_v = missing<" + ty + ">();\n            if (af" + id + "_ok) {\n";
-            auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
-            if (!ComputeBrick::EmitExprCone(ctx, ag.val_reg, "                ", row_body)) { error_out = ctx.error; return false; }
-            ctx.col_loaded = std::move(sc); ctx.reg_emitted = std::move(sr);
-            const string rn = "r" + to_string(ag.val_reg);
-            row_body += "                if (" + rn + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
-            if (IsCheckedI128Item(ag)) row_body += "                if (" + rn + ".valid) { const Word _vhi = Word(Bits(" + rn + ".value) >> 64u); if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; } }\n";
-            row_body += "                af" + id + "_v = " + rn + ";\n            }\n";
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, true, "active", "            ", row_body, error_out,
+            [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
+        for (uint8_t k = 0u; k < sink.num_keys; ++k) if (union_k & (1u << k)) {
+            if (!ComputeBrick::EmitExprCone(bctx, sink.key_regs[k], ind, rb)) { err = bctx.error; return false; }
+            rb += ind + "if (r" + to_string(sink.key_regs[k]) + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
         }
-    }
-
-    const string fb_ptr = "(d_flags ? &d_flags[1] : nullptr)";
-    auto emit_ms_aggs = [&](uint8_t si, bool is_ung, const string &slot_var, const string &ind) {
-        const string pfx = "ms" + to_string(si) + "_", soa_p = "ms.d_soa->ptrs[";
-        for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
-            const auto &ag = sink.aggs[a]; const bool filt = (ag.has_filter_mask != 0u), hv = (ag.agg_op != TENZZA_AGG_OP_COUNT_STAR);
-            const string id = to_string(a), src = filt ? ("af" + id + "_v") : ("r" + to_string(ag.val_reg));
-            string cond; if (filt) cond += "af" + id + "_ok"; if (hv) cond += (cond.empty() ? "" : " && ") + src + ".valid";
-            const string ind2 = cond.empty() ? ind : (ind + "    "), ve = hv ? (src + ".value") : string("1ULL");
-            if (!cond.empty()) row_body += ind + "if (" + cond + ") {\n";
-            if (is_ung) EmitRegAggAccumOne(ag, a, false, false, ve, ind2, row_body, pfx);
-            else EmitSoaAggUpdateOne(ag, a, false, 0u, "0u", slot_var, ve, ind2, row_body, soa_p);
-            if (!cond.empty()) row_body += ind + "}\n";
+        if (!EmitNonFilteredAggCones(bctx, true, ind, rb, err)) return false;
+        for (uint32_t a = 0u; a < sink.num_aggs; ++a) if (sink.aggs[a].has_filter_mask) {
+            const auto &ag = sink.aggs[a]; const string id = to_string(a);
+            rb += ind + "const bool af" + id + "_ok = bitValid(af" + id + "_bits, r);\n";
+            if (ag.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
+                const string ty = (ag.val_dtype == TENZZA_DTYPE_VARCHAR) ? "uint32_t" : bctx.dialect.ScalarTypeName(ag.val_dtype);
+                rb += ind + "Cell<" + ty + "> af" + id + "_v = missing<" + ty + ">();\n" + ind + "if (af" + id + "_ok) {\n";
+                auto sc = bctx.col_loaded, sr = bctx.reg_emitted;
+                if (!ComputeBrick::EmitExprCone(bctx, ag.val_reg, ind + "    ", rb)) { err = bctx.error; return false; }
+                bctx.col_loaded = std::move(sc); bctx.reg_emitted = std::move(sr);
+                const string rn = "r" + to_string(ag.val_reg);
+                rb += ind + "    if (" + rn + ".failed) { local_ovf = true; local_aborted = true; active = false; break; }\n";
+                if (IsCheckedI128Item(ag)) rb += ind + "    if (" + rn + ".valid) { const Word _vhi = Word(Bits(" + rn + ".value) >> 64u); if ((Int(_vhi) < 0 ? ~_vhi : _vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; active = false; break; } }\n";
+                rb += ind + "    af" + id + "_v = " + rn + ";\n" + ind + "}\n";
+            }
         }
-    };
-    for (uint8_t si = 0u; si < sink.num_sub_sinks; ++si) {
-        const auto &sub = sink.sub_sinks[si]; const string sis = to_string(si);
-        if (!sub.key_mask) { emit_ms_aggs(si, true, "", "            "); continue; }
-        row_body += "            {\n                const StageMultiSubSinkDev& ms = d_msink->sinks[" + sis + "u];\n";
-        if (sub.agg_mode == StageAggMode::DIRECT_ARRAY) {
-            const auto &ss = sub_specs[si];
-            EmitDirectSlotCompute("r" + to_string(ss.key_regs[0]), ss.key_dtypes[0], ss.key_is_dict_u32[0] != 0u, "ms.", "gslot", false, "                ", row_body);
-            row_body += "                if (*reinterpret_cast<const volatile uint32_t*>(&ms.d_ht_rep[gslot]) == 0xFFFFFFFFu && atomicCAS(&ms.d_ht_rep[gslot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && gslot < uint32_t(ms.ht_cap)) ms.d_ht_k0[gslot] = _enc_k;\n";
-        } else {
-            const auto &kp = sub_kps[si]; EmitKeyPackCode(sub_specs[si], kp, "                ", row_body);
-            const string gp = (kp.key_words == 1u) ? ("probeGlobal64(ms.d_ht_k0, ms.d_ht_rep, ms.ht_cap, ms.extra_slots, key64, key_null, uint32_t(r), " + fb_ptr + ")")
-                : (kp.key_words == 2u ? ("probeGlobal128(ms.d_ht_k0, ms.d_ht_k1, ms.d_ht_k2, ms.ht_cap, k0_enc, k1_enc, nmask, uint32_t(r), " + fb_ptr + ")")
-                                      : ("probeGlobal192(ms.d_ht_k0, ms.d_ht_k1, ms.d_ht_k2, ms.d_ht_rep, ms.ht_cap, k0_enc, k1_enc, k2_enc, uint32_t(r), " + fb_ptr + ")"));
-            row_body += "                const uint32_t gslot = " + gp + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
+        const string fb_ptr = "(d_flags ? &d_flags[1] : nullptr)";
+        auto emit_ms_aggs = [&](uint8_t si, bool is_ung, const string &slot_var, const string &aind) {
+            const string pfx = "ms" + to_string(si) + "_", soa_p = "ms.d_soa->ptrs[";
+            for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
+                const auto &ag = sink.aggs[a]; const bool filt = (ag.has_filter_mask != 0u), hv = (ag.agg_op != TENZZA_AGG_OP_COUNT_STAR);
+                const string id = to_string(a), src = filt ? ("af" + id + "_v") : ("r" + to_string(ag.val_reg));
+                string cond; if (filt) cond += "af" + id + "_ok"; if (hv) cond += (cond.empty() ? "" : " && ") + src + ".valid";
+                const string ind2 = cond.empty() ? aind : (aind + "    "), ve = hv ? (src + ".value") : string("1ULL");
+                if (!cond.empty()) rb += aind + "if (" + cond + ") {\n";
+                if (is_ung) EmitRegAggAccumOne(ag, a, false, false, ve, ind2, rb, pfx);
+                else EmitSoaAggUpdateOne(ag, a, false, 0u, "0u", slot_var, ve, ind2, rb, soa_p);
+                if (!cond.empty()) rb += aind + "}\n";
+            }
+        };
+        for (uint8_t si = 0u; si < sink.num_sub_sinks; ++si) {
+            const auto &sub = sink.sub_sinks[si]; const string sis = to_string(si);
+            if (!sub.key_mask) { emit_ms_aggs(si, true, "", ind); continue; }
+            rb += ind + "{\n" + ind + "    const StageMultiSubSinkDev& ms = d_msink->sinks[" + sis + "u];\n";
+            if (sub.agg_mode == StageAggMode::DIRECT_ARRAY) {
+                const auto &ss = sub_specs[si];
+                EmitDirectSlotCompute("r" + to_string(ss.key_regs[0]), ss.key_dtypes[0], ss.key_is_dict_u32[0] != 0u, "ms.", "gslot", false, ind + "    ", rb);
+                rb += ind + "    if (*reinterpret_cast<const volatile uint32_t*>(&ms.d_ht_rep[gslot]) == 0xFFFFFFFFu && atomicCAS(&ms.d_ht_rep[gslot], 0xFFFFFFFFu, safe_r) == 0xFFFFFFFFu && gslot < uint32_t(ms.ht_cap)) ms.d_ht_k0[gslot] = _enc_k;\n";
+            } else {
+                const auto &kp = sub_kps[si]; EmitKeyPackCode(sub_specs[si], kp, ind + "    ", rb);
+                const string gp = (kp.key_words == 1u) ? ("probeGlobal64(ms.d_ht_k0, ms.d_ht_rep, ms.ht_cap, ms.extra_slots, key64, key_null, uint32_t(r), " + fb_ptr + ")")
+                    : (kp.key_words == 2u ? ("probeGlobal128(ms.d_ht_k0, ms.d_ht_k1, ms.d_ht_k2, ms.ht_cap, k0_enc, k1_enc, nmask, uint32_t(r), " + fb_ptr + ")")
+                                          : ("probeGlobal192(ms.d_ht_k0, ms.d_ht_k1, ms.d_ht_k2, ms.d_ht_rep, ms.ht_cap, k0_enc, k1_enc, k2_enc, uint32_t(r), " + fb_ptr + ")"));
+                rb += ind + "    const uint32_t gslot = " + gp + "; if (gslot == 0xFFFFFFFFu) { local_aborted = true; active = false; break; }\n";
+            }
+            emit_ms_aggs(si, false, "gslot", ind + "    ");
+            rb += ind + "}\n";
         }
-        emit_ms_aggs(si, false, "gslot", "                ");
-        row_body += "            }\n";
-    }
+        return true;
+    })) return false;
     row_body += "        } while (false);\n";
     ctx.in_row_do_loop = false;
 
@@ -1343,6 +1349,7 @@ bool EmitMultiSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::
         ctx.dialect.ConstPtr("Word") + " d_in_filter", "Word num_rows", ctx.dialect.ConstPtr("StageMultiSinkDev") + " d_msink",
         ctx.dialect.GlobalPtr("uint32_t") + " d_flags", ctx.dialect.ConstPtr("uint32_t") + " d_abort_flag", ctx.dialect.ConstPtr("Byte") + " d_string_preds"
     };
+    ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";

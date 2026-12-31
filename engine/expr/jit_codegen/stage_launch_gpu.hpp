@@ -7,6 +7,7 @@
 // Host-safe header: zero vendor CUDA/HIP runtime includes.
 #pragma once
 
+#include "expr/jit_codegen/stage_bricks_probe.hpp"
 #include "expr/jit_codegen/stage_emitter.hpp"
 #include "expr/jit_codegen/stage_runtime.hpp"
 #include "tenzza_agg_api.h"
@@ -59,6 +60,7 @@ struct StageKernelColsHost {
 struct StageGpuColTable {
     uint64_t row_count = 0ULL;
     int32_t device_id = 0;
+    uint8_t active_source_table_id = 0u; // 0 = primary scan, 1..6 = build table INDEXED_GATHER
     std::vector<StageResolvedInput> host_inputs;
     std::vector<StageFlatColArg> flat_args;
     std::vector<StageCompColArg> comp_args;
@@ -112,6 +114,39 @@ TenzzaExprStatus TryRunStageFilterBitmask(const TenzzaExprProgramDesc *prog,
 // with transparent 8-agg chunked batching, 8K NDV sampling, DictCodeU32 materialization,
 // -0.0-exact float rep-row gather, 192-bit/I128 keys, d_overflow_flag, and caller_stream support.
 TenzzaAggStatus TryRunStageAggFused(const StageAggPlanDesc *agg_plan,
+                                    TenzzaAggResultDesc *result_inout,
+                                    int32_t device_id,
+                                    bool *out_handled);
+
+// Runtime binding for one ProbeBrick step (1..kStageMaxProbes) in TryRunStageProbeAgg.
+struct StageProbeTableInput {
+    StageProbeKind kind = StageProbeKind::UNIQUE_INNER;
+    uint8_t is_build_key_unique = 1u;
+    uint8_t is_dict_preprobe = 0u;
+    uint8_t is_signed_key = 0u;
+    uint8_t max_chain_inline = 16u;
+    uint8_t null_aware_anti = 0u;
+    uint8_t probe_key_table_id = 0u; // 0 = primary probe table, 1..pi = chained prior build table
+    uint32_t probe_key_col_idx = 0u;
+    const TenzzaExprProgramDesc *probe_key_expr_or_null = nullptr;
+    const TenzzaExprProgramDesc *residual_expr_or_null = nullptr;
+    StageDeviceHashTableView ht{};
+};
+
+// Whole-stage ProbeBrick -> [Filter] -> [Compute] -> AggSink descriptor.
+// tables[0] = primary probe/fact table; tables[1..num_probes] = build/dim tables.
+// Combined column indices span tables[0], tables[1..P], followed by optional MARK slots [total + pi].
+struct StageProbeAggPlanDesc {
+    const TenzzaTableDesc *tables = nullptr;
+    uint32_t num_probes = 0u;
+    const StageProbeTableInput *probes = nullptr;
+    const TenzzaAggPlanDesc *agg_plan = nullptr;
+    const TenzzaAggFusedExprInput *fused_expr_or_null = nullptr;
+    bool ignore_min_rows = false;
+};
+
+// Executes a fused StageIR ProbeBrick -> [Filter] -> [Compute] -> AggSink pipeline on GPU.
+TenzzaAggStatus TryRunStageProbeAgg(const StageProbeAggPlanDesc *probe_agg_plan,
                                     TenzzaAggResultDesc *result_inout,
                                     int32_t device_id,
                                     bool *out_handled);

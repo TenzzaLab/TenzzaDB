@@ -73,6 +73,29 @@ struct StageAggBuildInput {
     int32_t agg_val_dtypes[kStageMaxAggs]{};
 };
 
+struct StageProbeBuildStep {
+    StageProbeKind kind = StageProbeKind::UNIQUE_INNER;
+    uint8_t build_table_id = 1u;
+    uint8_t is_build_key_unique = 1u;
+    uint8_t is_dict_preprobe = 0u;
+    uint8_t is_signed_key = 0u;
+    uint8_t max_chain_inline = 16u;
+    uint8_t null_aware_anti = 0u;
+    const TenzzaExprProgramDesc *key_prog = nullptr;
+    std::vector<uint32_t> key_col_map;
+    uint32_t key_resolved_idx = 0u;
+    int32_t key_dtype = TENZZA_DTYPE_I64;
+    const TenzzaExprProgramDesc *residual_prog = nullptr;
+    std::vector<uint32_t> residual_col_map;
+};
+
+struct StageProbeBuildInput {
+    StageAggBuildInput agg;
+    std::vector<StageProbeBuildStep> probes;
+    uint32_t mark_col_resolved_idx[kStageMaxProbes] = {
+        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+};
+
 struct StageTopKBuildInput {
     bool has_input_filter_bitmask = false;
     bool has_sip_bloom = false;
@@ -144,6 +167,13 @@ bool BuildAggStage(const StageAggBuildInput &spec,
                    const std::vector<StageResolvedInput> &resolved_cols,
                    StageBuiltPlan &plan_out,
                    std::string &error_out);
+
+// Builds canonical probed AGG_UNGROUPED / AGG_GROUPED StageIR (1..6 chained probes +
+// INDEXED_GATHER build columns + optional filter/residuals + LEFT+COALESCE + 0..8 keys + 1..16 aggs).
+bool BuildProbeAggStage(const StageProbeBuildInput &spec,
+                        const std::vector<StageResolvedInput> &resolved_cols,
+                        StageBuiltPlan &plan_out,
+                        std::string &error_out);
 
 // Builds canonical TOPN_BLOCK StageIR (filter_bitmask + 1..4 fixed order keys, K+M <= 512).
 bool BuildTopKStage(const StageTopKBuildInput &spec,
