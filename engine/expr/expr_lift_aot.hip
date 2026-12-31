@@ -12,6 +12,7 @@
 #include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
+#include "storage/fixed_comp_cursor.hpp"
 #include "tilelang/generated_kernels.hpp"
 
 #include <algorithm>
@@ -622,6 +623,95 @@ inline int32_t ResolveLiftColRef(const TenzzaColumnView &v, uint64_t row_count, 
     return TENZZA_EXPR_OK;
 }
 
+__global__ void FixedCompLinearSumKernel(tenzza::storage::internal::FixedCompCursorView fc,
+                                         int32_t col_dtype, double *d_sum_x, uint64_t *d_cnt) {
+    __shared__ double s_sum[kBlockThreads];
+    __shared__ uint64_t s_cnt[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    double local_sum = 0.0;
+    uint64_t local_cnt = 0ULL;
+    tenzza::storage::internal::FixedCompSegmentCursor cur{};
+
+    auto raw_to_double = [&](uint64_t raw, uint8_t sw, uint8_t is_signed) -> double {
+        raw = tenzza::storage::internal::cursor_detail::MaskWidthBits(raw, sw);
+        if (col_dtype == TENZZA_DTYPE_F32) {
+            return static_cast<double>(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw)));
+        }
+        if (col_dtype == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::BitsToDouble(raw);
+        const int64_t ext = tenzza::common::storage_views::fixed_comp::ExtendFixedRaw(raw, sw, is_signed);
+        if (col_dtype == TENZZA_DTYPE_BOOL) return (ext != 0LL) ? 1.0 : 0.0;
+        if (col_dtype == TENZZA_DTYPE_U8) return static_cast<double>(static_cast<uint8_t>(ext));
+        if (col_dtype == TENZZA_DTYPE_U16) return static_cast<double>(static_cast<uint16_t>(ext));
+        if (col_dtype == TENZZA_DTYPE_U32) return static_cast<double>(static_cast<uint32_t>(ext));
+        if (col_dtype == TENZZA_DTYPE_U64) return static_cast<double>(static_cast<uint64_t>(ext));
+        return static_cast<double>(ext);
+    };
+
+    auto count_valid_local = [&](const tenzza::storage::internal::FixedCompSegDesc &seg,
+                                 uint32_t lb, uint32_t le) -> uint64_t {
+        if (lb >= le || seg.valid_kind == TENZZA_VALID_ALL_NULL) return 0ULL;
+        if (seg.valid_kind != TENZZA_VALID_BITMASK || !fc.d_valid_bits) return static_cast<uint64_t>(le - lb);
+        const uint64_t *sv = fc.d_valid_bits + (seg.valid_off >> 3u);
+        const uint32_t w0 = lb >> 6u, w1 = (le - 1u) >> 6u;
+        uint64_t cnt = 0ULL;
+        for (uint32_t w = w0; w <= w1; ++w) {
+            uint64_t m = ~0ULL;
+            if (w == w0) m &= (~0ULL << (lb & 63u));
+            if (w == w1) { const uint32_t eb = le & 63u; if (eb != 0u) m &= ((1ULL << eb) - 1ULL); }
+            cnt += static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(sv[w] & m)));
+        }
+        return cnt;
+    };
+
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t gtid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    for (uint32_t s = 0u; s < fc.num_segs; ++s) {
+        const auto &seg = fc.d_segs[s];
+        if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL || seg.valid_kind == TENZZA_VALID_ALL_NULL) continue;
+        if (seg.encoding == TENZZA_FIXED_SEG_RLE) {
+            const uint32_t *pfx = fc.d_rle_prefix + seg.rle_prefix_off;
+            for (uint64_t r = gtid; r < static_cast<uint64_t>(seg.entry_count); r += stride) {
+                const uint64_t w = count_valid_local(seg, pfx[r], pfx[r + 1u]);
+                if (w != 0ULL) {
+                    const uint64_t raw = tenzza::common::storage_views::fixed_comp::ReadUnalignedRawU(
+                        fc.d_payload + seg.payload_off + 8u + static_cast<size_t>(r) * seg.src_width,
+                        seg.src_width);
+                    local_sum += raw_to_double(raw, seg.src_width, seg.is_signed) * static_cast<double>(w);
+                    local_cnt += w;
+                }
+            }
+        } else if (seg.encoding == TENZZA_FIXED_SEG_CONST_VAL) {
+            constexpr uint32_t kChunk = 65536u;
+            const uint64_t nc = (static_cast<uint64_t>(seg.row_count) + kChunk - 1ULL) / kChunk;
+            const double cv = raw_to_double(static_cast<uint64_t>(seg.const_val), seg.src_width, seg.is_signed);
+            for (uint64_t c = gtid; c < nc; c += stride) {
+                const uint32_t lb = static_cast<uint32_t>(c * kChunk);
+                const uint32_t le = (lb + kChunk < seg.row_count) ? (lb + kChunk) : seg.row_count;
+                const uint64_t w = count_valid_local(seg, lb, le);
+                if (w != 0ULL) { local_sum += cv * static_cast<double>(w); local_cnt += w; }
+            }
+        } else {
+            for (uint64_t lr = gtid; lr < static_cast<uint64_t>(seg.row_count); lr += stride) {
+                uint64_t raw = 0ULL; uint8_t sw = seg.src_width;
+                if (tenzza::storage::internal::ReadFixedCompRawWithCursor(fc, seg.row_start + lr, &cur, raw, &sw)) {
+                    local_sum += raw_to_double(raw, sw, seg.is_signed);
+                    local_cnt += 1ULL;
+                }
+            }
+        }
+    }
+    BlockReduceAddF64(s_sum, local_sum, d_sum_x);
+    s_cnt[tid] = local_cnt;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_cnt[0] != 0ULL) {
+        atomicAdd(reinterpret_cast<unsigned long long *>(d_cnt), static_cast<unsigned long long>(s_cnt[0]));
+    }
+}
+
 int32_t EvalLiftLinearSum(const TenzzaExprLiftSpec *spec, const TenzzaColumnView *inputs,
                           uint32_t num_inputs, TenzzaColumnView *dst_out, double *h_scalar_sum_out,
                           int32_t device_id) {
@@ -632,6 +722,50 @@ int32_t EvalLiftLinearSum(const TenzzaExprLiftSpec *spec, const TenzzaColumnView
     if (num_inputs == 2u && inputs[0].row_count != inputs[1].row_count) return TENZZA_EXPR_ERR_INVALID_ARG;
     const uint64_t n = inputs[0].row_count;
     if (n == 0u) { *h_scalar_sum_out = 0.0; return TENZZA_EXPR_OK; }
+
+    // Zero-decode GPU RLE/CONST weighted path directly over resident FIXED_COMP_REF columns.
+    if (num_inputs == 1u && device_id == 0 && inputs[0].storage_kind == TENZZA_STORAGE_FIXED_COMP_REF &&
+        inputs[0].d_indexed_row_ids == nullptr && inputs[0].dtype != TENZZA_DTYPE_VARCHAR &&
+        inputs[0].dtype != TENZZA_DTYPE_I128) {
+        const uint64_t ref_rows = (inputs[0].store_table_rows != 0ULL) ? inputs[0].store_table_rows : n;
+        if (ref_rows == n) {
+            auto entry = tenzza::storage::internal::Store().Find(
+                TenzzaColKey{inputs[0].store_table_hash, ref_rows, inputs[0].store_col_idx, 0u});
+            tenzza::storage::internal::FixedCompCursorView fcv{};
+            if (entry && entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp &&
+                entry->fixed_comp->total_rows == n &&
+                tenzza::storage::internal::TryBuildFixedCompCursorView(entry->fixed_comp, fcv, true)) {
+                bool has_rle_or_const = false;
+                for (const auto &seg : entry->fixed_comp->h_segs) {
+                    if (seg.encoding == TENZZA_FIXED_SEG_RLE || seg.encoding == TENZZA_FIXED_SEG_CONST_VAL ||
+                        seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) {
+                        has_rle_or_const = true; break;
+                    }
+                }
+                if (has_rle_or_const) {
+                    ScratchSession sess;
+                    if (const int32_t orc = sess.Open(4096u, 256u, device_id); orc != TENZZA_EXPR_OK) return orc;
+                    double *d_sum_x = sess.AllocZero<double>(1u);
+                    uint64_t *d_cnt = sess.AllocZero<uint64_t>(1u);
+                    if (!d_sum_x || !d_cnt) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+                    FixedCompLinearSumKernel<<<kReduceBlocks, kBlockThreads, 0, sess.stream>>>(
+                        fcv, inputs[0].dtype, d_sum_x, d_cnt);
+                    auto *h_sx = reinterpret_cast<double *>(sess.lease.h_meta());
+                    auto *h_cnt = reinterpret_cast<uint64_t *>(sess.lease.h_meta() + 16u);
+                    if (HipFail(hipGetLastError()) || !sess.D2H(h_sx, d_sum_x) || !sess.D2H(h_cnt, d_cnt) || !sess.Sync()) {
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    *h_scalar_sum_out = spec->coeff_a * (*h_sx) + spec->coeff_c * static_cast<double>(*h_cnt);
+                    if (dst_out && dst_out->d_data && dst_out->dtype == TENZZA_DTYPE_F64 && dst_out->row_count == 1u) {
+                        if (!sess.H2D(static_cast<double *>(dst_out->d_data), h_scalar_sum_out) || !sess.Sync()) {
+                            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                        }
+                    }
+                    return TENZZA_EXPR_OK;
+                }
+            }
+        }
+    }
 
     std::vector<std::shared_ptr<void>> pins;
     DeviceColRef c0{}, c1{};

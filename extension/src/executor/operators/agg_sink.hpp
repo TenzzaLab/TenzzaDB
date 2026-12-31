@@ -311,6 +311,21 @@ bool ExecuteHavingDeferredKeyMatFilter(ExecRuntimeState &state, const ExecNode &
 bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out);
 bool ExecuteCompressedDomainWeightedAgg(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan, const ops_detail::GroupedAggExecOptions *eff_ov, int partition_depth, const std::vector<const ExecNode *> &projs, WeightedDomainAggPlan &wplan, DeviceTable &btbl, DeviceTable &out_table);
 
+enum class WeightedDomainKind : uint8_t { None = 0, FixedCompRle = 1, LocalDict = 2, GlobalDict = 3 };
+struct WeightedDomainRleItem {
+    TenzzaAggOpKind agg_op; size_t orig_agg_idx, base_col_slot; bool has_value_col, typed_avg;
+    std::shared_ptr<Expression> filter_expr; LogicalType orig_return_type, orig_arg_type; TenzzaDType kernel_out_dtype;
+    WeightedDomainRleItem() : agg_op(TENZZA_AGG_OP_COUNT_STAR), orig_agg_idx(0u), base_col_slot(0u), has_value_col(false), typed_avg(false), orig_return_type(LogicalType::BIGINT), orig_arg_type(LogicalType::BIGINT), kernel_out_dtype(TENZZA_DTYPE_I64) {}
+};
+struct WeightedDomainPlan {
+    WeightedDomainKind kind; const ExecNode *base_child; std::vector<const ExecNode *> peeled_projs;
+    std::vector<size_t> rle_key_base_slots; std::vector<WeightedDomainRleItem> rle_items; bool rle_synthetic_count;
+    std::shared_ptr<WeightedDomainAggPlan> dict_plan;
+    WeightedDomainPlan() : kind(WeightedDomainKind::None), base_child(nullptr), rle_synthetic_count(false) {}
+};
+bool ResolveWeightedDomainPlan(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan, const ops_detail::GroupedAggExecOptions *eff_ov, bool allow_dict_weighted, WeightedDomainPlan &plan_out);
+bool ExecuteWeightedDomainPlan(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan, const ops_detail::GroupedAggExecOptions *eff_ov, int partition_depth, WeightedDomainPlan &plan, DeviceTable &btbl, DeviceTable &out_table);
+
 } // namespace agg_sink_detail
 
 class GpuAggSink final : public GpuSink, public IAqeAdaptable {
