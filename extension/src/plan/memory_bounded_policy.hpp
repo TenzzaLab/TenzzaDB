@@ -66,15 +66,12 @@ struct MemoryBoundedPolicy {
                estimated_ndv > 192ULL;
     }
 
-    // Pre-checks hash-partitioned QUALIFY (evaluating WINDOW + FILTER inside 1/P slices)
-    // whenever VRAM headroom is < 6 GiB (always-on base in both DS=0 and DS=1) OR when
-    // Tier-2 QualifyTopK specialization is disallowed. Ample-VRAM DS=0 keeps QualifyTopK speed.
-    static bool ShouldPrecheckPartitionedQualify(uint64_t live_headroom_bytes,
-                                                 bool tier2_qualify_topk_allowed) {
-        if (live_headroom_bytes == kHeadroomUnknown) {
-            return false;
-        }
-        return !tier2_qualify_topk_allowed || live_headroom_bytes < kTightHeadroom6GiB;
+    // Demand-driven late-materialized QUALIFY (evaluating WINDOW + FILTER on key columns
+    // before gathering payload columns) is unconditionally active in both DS=0 and DS=1
+    // regardless of live VRAM headroom; partition slicing still scales with live headroom.
+    static bool ShouldPrecheckPartitionedQualify(uint64_t /*live_headroom_bytes*/,
+                                                 bool /*tier2_qualify_topk_allowed*/) {
+        return true;
     }
 
     // Returns true when estimated window scratch exceeds live VRAM headroom on non-trivial inputs.

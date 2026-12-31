@@ -526,11 +526,14 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
         default: break;
         }
     }
+#ifdef TENZZA_PACKED_VARCHAR_130
+    if (allow_fused_expr && !has_fb && ExecuteColdStoreDeferredTopN(state, node, plan, out_table)) return true;
+#endif
     if (!hto && allow_fused_expr && !t1 && state.forced_variant.empty() && !has_fb && ExecuteStageBlockTopKChildRoute(state, node, plan, ccb, out_table, fb_child, has_fb)) return true;
-    if (!hto && allow_fused_expr && !t1 && !has_fb) {
+    if (allow_fused_expr && !has_fb) {
         ScopedActivePlanGuard rp(state, nullptr);
         const std::vector<std::string> prev_variants = state.stats.executed_variants; const std::string prev_primary = state.stats.primary_variant, prev_family = state.stats.primary_operator_family;
-        try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; }
+        try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb, &plan)) return true; }
         catch (const FlatVarcharOverflowException &) { has_fb = false; state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family; }
     }
     if (node.kind == ExecNodeKind::TOP_N && !has_fb && !node.children.empty() && node.children[0]) {
@@ -586,7 +589,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
         for (size_t k = 0u; k < node_.orders.size(); ++k) if (node_.orders[k].expression) op.push_back(node_.orders[k].expression.get());
         DeviceTable bs; if (op.size() == node_.orders.size() && ExecuteStageBlockTopKOnTable(state_, node_, phys_plan_, in, op, nullptr, bs)) return bs;
     }
-    if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant != "sort.v2_multi_key_gpu") { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es)) return es; }
+    if (!HasTemporalOrderKey(node_)) { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es, &phys_plan_)) return es; }
     auto rec_emp = [&]() {
         if (!state_.forced_variant.empty()) {
             if (state_.forced_variant == "sort.v2_topn_gpu" && is_topn) state_.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
@@ -744,11 +747,13 @@ DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
     switch (active_dispatch_) {
     case SortTopNDispatchKind::StandardSort:
         if (node_.kind != ExecNodeKind::ORDER_BY && node_.kind != ExecNodeKind::TOP_N) throw InternalException("[OWNER:OPTIMIZER_ROUTE] StandardSort dispatch requires ORDER_BY or TOP_N node");
-        if (node_.kind == ExecNodeKind::TOP_N) { if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out; }
-        else if (!t1 && !HasTemporalOrderKey(node_) && state_.forced_variant.empty()) {
+        if (node_.kind == ExecNodeKind::TOP_N) {
+            const bool af = state_.forced_variant.empty() || state_.forced_variant == "sort.v2_multi_key_gpu" || state_.forced_variant == "sort.v2_topn_gpu";
+            if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, af, out, fb_child, has_fb)) return out;
+        } else if (!HasTemporalOrderKey(node_) && state_.forced_variant.empty()) {
             ScopedActivePlanGuard rp(state_, nullptr);
             const std::vector<std::string> prev_variants = state_.stats.executed_variants; const std::string prev_primary = state_.stats.primary_variant, prev_family = state_.stats.primary_operator_family;
-            try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; }
+            try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb, &phys_plan_)) return out; }
             catch (const FlatVarcharOverflowException &) { has_fb = false; state_.stats.executed_variants = prev_variants; state_.stats.primary_variant = prev_primary; state_.stats.primary_operator_family = prev_family; }
         }
         break;

@@ -422,11 +422,11 @@ bool ExecutePartitionedQualifyFilterNode(ExecRuntimeState &state, const ExecNode
     if (!cur || cur->kind != ExecNodeKind::WINDOW || (state.dag_cte_cache && state.dag_cte_cache->FindBinding(*cur))) return false;
     const ExecNode &wn = *cur;
     if (wn.children.size() != 1u || !wn.children[0] || wn.expressions.empty()) return false;
-    (void)plan_opt;
-    if (!plan::MemoryBoundedPolicy::ShouldPrecheckPartitionedQualify(QueryLiveArbitratorHeadroomBytes(state.device_id), false)) return false;
+    if (!plan::MemoryBoundedPolicy::ShouldPrecheckPartitionedQualify(
+            QueryLiveArbitratorHeadroomBytes(state.device_id), !IsWssTier1Base(state, plan_opt))) return false;
     auto rp = [&](DeviceTable &si, int d) -> DeviceTable {
         ScopedWssActivePlanGuard wp(state, nullptr);
-        return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d);
+        return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d, &wn.phys_plan);
     };
     try {
         return ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0);

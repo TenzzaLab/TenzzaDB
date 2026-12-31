@@ -7,6 +7,8 @@
 #include "executor/ops_internal.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/operators/join_sink_probe.hpp"
+#include "executor/operators/scan_source.hpp"
+#include "executor/operators/window_sort_setop_sink.hpp"
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
@@ -19,6 +21,7 @@
 #include "storage/tzdb_cpu_plan.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
+#include "storage/tzdb_store_ops.hpp"
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -141,18 +144,66 @@ bool BindRowIdStorage(ExecRuntimeState &state, RowIdProbeCandidate &cand) {
     return true;
 }
 
-bool ExtractUniqueBuildRowIds(ExecRuntimeState &state, const DeviceTable &btbl, const Expression &bexpr,
-                              uint64_t total_rows, std::vector<uint64_t> &rids) {
-    rids.clear(); if (btbl.row_count == 0ULL) return true;
-    CheckNonBinaryCollationOrThrow(bexpr);
-    DeviceColumn kc = EvaluateExprOnGpu(state, btbl, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+bool EvalBuildRowIdKeyCol(ExecRuntimeState &state, const DeviceTable &btbl, const Expression &bexpr, DeviceColumn &kc, bool &is_null) {
+    is_null = false; CheckNonBinaryCollationOrThrow(bexpr); kc = EvaluateExprOnGpu(state, btbl, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
     if (kc.row_count != btbl.row_count) return false;
-    const LogicalTypeId tid = kc.logical_type.id();
-    if (tid == LogicalTypeId::SQLNULL) return true;
+    const LogicalTypeId tid = kc.logical_type.id(); if (tid == LogicalTypeId::SQLNULL) { is_null = true; return true; }
     if (ast_analysis::IsIntegralTypeId(tid) && tid != LogicalTypeId::BIGINT && tid != LogicalTypeId::UBIGINT) kc = CastColumnOnGpu(state, kc, LogicalType::BIGINT);
     else if (tid != LogicalTypeId::BIGINT && tid != LogicalTypeId::UBIGINT) return false;
     if (kc.dtype != TENZZA_DTYPE_I64 && kc.dtype != TENZZA_DTYPE_U64) return false;
-    gpu_micro::EnsureFlatIfRef(kc, state.device_id);
+    gpu_micro::EnsureFlatIfRef(kc, state.device_id); return true;
+}
+
+#ifdef TENZZA_PACKED_VARCHAR_130
+// Direct GPU RowIdPointLookup over GPU-resident GpuColumnStore columns (0 D2H/CPU/H2D round-trip).
+bool ExecuteGpuResidentRowIdLookup(ExecRuntimeState &state, const RowIdProbeCandidate &cand, const DeviceTable &btbl, const Expression &bexpr, DeviceTable &ptbl_out, bool &empty_out) {
+    empty_out = false; const auto *sn = cand.scan_node; StoreScanSource src;
+    if (state.device_id != 0 || !btbl.row_count || !sn || !scan_source_detail::ResolveStoreScanSourceCore(state, *sn, src) || !src.total_rows || src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+    const size_t sc = cand.scan_col_indices.size(); ScopedScanStorePinGuard pin_guard(src.store);
+    DeviceTable stbl; stbl.row_count = src.total_rows; stbl.device_id = state.device_id; std::vector<size_t> pslots;
+    for (size_t i = 0u; i < sc; ++i) {
+        const uint32_t ci = cand.scan_col_indices[i]; if (ci == TzdbTableHandle::kRowIdColSentinel || ci == TzdbTableHandle::kEmptyColSentinel) continue;
+        StoreColSpec sp; sp.cidx = ci; sp.logical_type = sn->output_types[i]; TenzzaColumnStorageKind sk = TENZZA_STORAGE_FLAT;
+        if (!TryMapLogicalTypeToBridgeDType(sp.logical_type, sp.dtype)) return false; else sp.is_varchar = (sp.dtype == TENZZA_DTYPE_VARCHAR);
+        if (pin_guard.Pin(src, ci, sp.is_varchar) != ScanStorePinStatus::Pinned || !IsStoreColResident(src, sp, nullptr, &sk)) return false;
+        pslots.push_back(i); stbl.columns.push_back(MakeStoreRefColumn(sp.logical_type, sp.dtype, sk, src.table_hash, src.total_rows, ci, true, state.device_id));
+    }
+    DeviceColumn kc; bool is_null = false; if (!EvalBuildRowIdKeyCol(state, btbl, bexpr, kc, is_null)) return false;
+    if (is_null) { empty_out = true; return true; }
+    gpu_micro::GpuProg vp; const uint8_t rk = vp.In(kc);
+    const uint8_t rb = (kc.dtype == TENZZA_DTYPE_U64) ? vp.Bin(TENZZA_EOP_LESS_THAN, rk, vp.U64(src.total_rows), TENZZA_DTYPE_BOOL)
+        : vp.Bin(TENZZA_EOP_AND, vp.Bin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, rk, vp.I64(0LL), TENZZA_DTYPE_BOOL), vp.Bin(TENZZA_EOP_LESS_THAN, rk, vp.I64(static_cast<int64_t>(src.total_rows)), TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL);
+    DeviceColumn vmask = vp.Run(state, rb, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+    DeviceBuffer d_vpos; const uint64_t vn = window_sort_setop_detail::SelectNonZeroRowIds(state, vmask, kc.row_count, d_vpos, "RowIdPointLookup:valid");
+    if (!vn) { empty_out = true; return true; }
+    DeviceColumn urids = CastColumnOnGpu(state, (vn == kc.row_count) ? ShareColumn(kc) : GatherColumn(kc, d_vpos.As<int32_t>(), vn, false, state.device_id), LogicalType::INTEGER);
+    urids.has_nulls = false; urids.valid_bits.Reset();
+    if (vn > 1ULL) {
+        DeviceBuffer dp(vn * sizeof(uint32_t), state.device_id), dl(vn * sizeof(uint32_t), state.device_id); uint64_t snr = 0ULL, un = 0ULL;
+        std::vector<DeviceColumn> kv; kv.push_back(ShareColumn(urids));
+        gpu_micro::SortKeysToPerm(state, kv, std::vector<uint32_t>(1u, gpu_micro::EncodeSortFlags(false, false)), vn, dp.As<uint32_t>(), snr);
+        DeviceColumn sr = GatherColumn(urids, dp.As<int32_t>(), snr, false, state.device_id), ded = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, snr, 0ULL, false, state.device_id);
+        sr.has_nulls = false; sr.valid_bits.Reset(); TenzzaColumnView sv = sr.MakeView(), uv = ded.MakeMutableView();
+        CheckPrimStatus(GetPrimitivesApi().rle_unique(&sv, &uv, dl.As<uint32_t>(), &un, state.device_id), "RowIdPointLookup:rle");
+        state.RecordKernelLaunch(1ULL); ded.row_count = un; ded.byte_count = un * sizeof(int32_t); urids = std::move(ded);
+    }
+    const uint64_t on = urids.row_count;
+    DeviceTable gp = stbl.columns.empty() ? DeviceTable() : GatherTableProjected(stbl, vector<idx_t>(), &urids.data, urids.data.As<int32_t>(), on, true, state.device_id, true);
+    ptbl_out = DeviceTable(); ptbl_out.row_count = on; ptbl_out.device_id = state.device_id; ptbl_out.bindings = sn->output_bindings; ptbl_out.columns.resize(sc);
+    for (size_t p = 0u; p < pslots.size(); ++p) ptbl_out.columns[pslots[p]] = std::move(gp.columns[p]);
+    for (size_t i = 0u; i < sc; ++i)
+        if (cand.scan_col_indices[i] == TzdbTableHandle::kRowIdColSentinel) ptbl_out.columns[i] = CastColumnOnGpu(state, urids, sn->output_types[i]);
+        else if (cand.scan_col_indices[i] == TzdbTableHandle::kEmptyColSentinel) ptbl_out.columns[i] = MakeAllNullColumnOnGpu(sn->output_types[i], on, state.device_id);
+    return true;
+}
+#endif
+
+bool ExtractUniqueBuildRowIds(ExecRuntimeState &state, const DeviceTable &btbl, const Expression &bexpr,
+                              uint64_t total_rows, std::vector<uint64_t> &rids) {
+    rids.clear(); if (btbl.row_count == 0ULL) return true;
+    DeviceColumn kc; bool is_null = false;
+    if (!EvalBuildRowIdKeyCol(state, btbl, bexpr, kc, is_null)) return false;
+    if (is_null) return true;
     const uint64_t n = kc.row_count; std::vector<uint64_t> hv_bits;
     const bool cv = !kc.valid_bits.Empty();
     if (cv) { hv_bits.resize(static_cast<size_t>(BitmaskWordCount(n)), 0ULL); kc.valid_bits.CopyToHost(hv_bits.data(), hv_bits.size() * sizeof(uint64_t)); }
@@ -271,8 +322,19 @@ DeviceTable ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode 
     };
     if (btbl.row_count == 0ULL) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
     if (btbl.row_count <= kRowIdPointLookupMaxBuildRows && BindRowIdStorage(state, cand)) {
-        const auto &cond = node.join_conditions[cand.cond_idx]; std::vector<uint64_t> rids;
-        if (ExtractUniqueBuildRowIds(state, btbl, (cand.probe_side == 0u) ? *cond.right : *cond.left, cand.total_rows, rids)) {
+        const auto &cond = node.join_conditions[cand.cond_idx];
+        const Expression &bexpr = (cand.probe_side == 0u) ? *cond.right : *cond.left;
+#ifdef TENZZA_PACKED_VARCHAR_130
+        DeviceTable gpu_ptbl; bool gpu_empty = false;
+        if (ExecuteGpuResidentRowIdLookup(state, cand, btbl, bexpr, gpu_ptbl, gpu_empty)) {
+            if (gpu_empty) return finish_empty();
+            set_meta();
+            if (cand.proj_node) gpu_ptbl = window_sort_setop_detail::ExecuteWssProjWithInput(state, *cand.proj_node, std::move(gpu_ptbl));
+            return finish(gpu_ptbl);
+        }
+#endif
+        std::vector<uint64_t> rids;
+        if (ExtractUniqueBuildRowIds(state, btbl, bexpr, cand.total_rows, rids)) {
             if (rids.empty()) return finish_empty();
             auto pcoll = make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client, cand.scan_node->output_types);
             std::string err;
@@ -295,11 +357,7 @@ DeviceTable ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode 
                     }
                 }
                 DeviceTable ptbl = UploadCollectionToTable(*pcoll, cand.scan_node->output_bindings, state.device_id);
-                if (cand.proj_node) {
-                    DeviceTable pt; pt.row_count = ptbl.row_count; pt.device_id = state.device_id; pt.bindings = cand.proj_node->output_bindings;
-                    for (size_t i = 0u; i < cand.proj_node->expressions.size(); ++i) pt.columns.push_back(EvaluateExprOnGpu(state, ptbl, *cand.proj_node->expressions[i], ExprLoweringSite::PROJECTION));
-                    ptbl = std::move(pt);
-                }
+                if (cand.proj_node) ptbl = window_sort_setop_detail::ExecuteWssProjWithInput(state, *cand.proj_node, std::move(ptbl));
                 return finish(ptbl);
             }
         }
