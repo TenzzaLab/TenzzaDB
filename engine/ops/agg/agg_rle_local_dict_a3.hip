@@ -1843,7 +1843,7 @@ __device__ __forceinline__ uint32_t FindWorkSegBinary(const uint32_t *pfx, uint3
 __device__ __forceinline__ void SegWorkRange(const fcs::FixedCompCursorView &fc,
                                              const fcs::FixedCompSegDesc &seg, uint32_t loc_wi,
                                              uint64_t &gb, uint64_t &ge) {
-    if (seg.encoding == TENZZA_FIXED_SEG_RLE) {
+    if (seg.encoding == TENZZA_FIXED_SEG_RLE && seg.valid_kind != TENZZA_VALID_ALL_NULL) {
         const uint32_t *pfx = fc.d_rle_prefix + seg.rle_prefix_off;
         gb = seg.row_start + static_cast<uint64_t>(pfx[loc_wi]);
         ge = seg.row_start + static_cast<uint64_t>(pfx[loc_wi + 1u]);
@@ -1949,8 +1949,8 @@ __global__ void RleUngroupedAggKernel(RleAggWorkSpec sp, const uint32_t *d_pfx, 
 
 __device__ __forceinline__ bool RleHtInsertKey(uint64_t k64, uint64_t *d_ht, uint64_t mask, uint32_t *d_sp) {
     if (k64 == kRleEmptyHtKey) { atomicOr(&d_sp[1], 1u); return true; }
-    const uint64_t h = SplitMix64(k64);
-    for (uint64_t step = 0ULL; step <= mask; ++step) {
+    const uint64_t h = SplitMix64(k64), max_steps = (mask < 255ULL) ? (mask + 1ULL) : 256ULL;
+    for (uint64_t step = 0ULL; step < max_steps; ++step) {
         const uint64_t sl = (h + step) & mask;
         const uint64_t cur = AtomicLoadU64(&d_ht[sl]);
         if (cur == k64) return true;
@@ -1985,7 +1985,7 @@ __global__ void RleGroupedInsertKeysKernel(fcs::FixedCompCursorView kfc, int32_t
         const auto &seg = kfc.d_segs[sidx];
         const uint32_t lwi = wi - d_pfx[sidx];
         if (seg.encoding == TENZZA_FIXED_SEG_RLE || seg.encoding == TENZZA_FIXED_SEG_CONST_VAL ||
-            seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) {
+            seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL || seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             uint64_t gb = 0ULL, ge = 0ULL, wf = 0ULL, wv = 0ULL, fr = kRleNoRow;
             SegWorkRange(kfc, seg, lwi, gb, ge);
             CountRangeFilterValidDev(seg, kfc.d_valid_bits, gb, ge, gfilt, nullptr, wf, wv, fr);
@@ -2084,7 +2084,7 @@ __global__ void RleGroupedAccumKernel(fcs::FixedCompCursorView kfc, int32_t kdt,
         const auto &kseg = kfc.d_segs[sidx];
         const uint32_t lwi = wi - d_pfx[sidx];
         if (kseg.encoding == TENZZA_FIXED_SEG_RLE || kseg.encoding == TENZZA_FIXED_SEG_CONST_VAL ||
-            kseg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) {
+            kseg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL || kseg.valid_kind == TENZZA_VALID_ALL_NULL) {
             uint64_t gb = 0ULL, ge = 0ULL, wf0 = 0ULL, wv0 = 0ULL, fr0 = kRleNoRow;
             SegWorkRange(kfc, kseg, lwi, gb, ge);
             CountRangeFilterValidDev(kseg, kfc.d_valid_bits, gb, ge, gfilt, nullptr, wf0, wv0, fr0);
@@ -2208,8 +2208,11 @@ bool ResolveFixedCompEntryNoUnpack(const TenzzaColumnView &cv, uint64_t rows, in
         return false;
     }
     for (const auto &seg : entry->fixed_comp->h_segs) {
+        if (seg.encoding != TENZZA_FIXED_SEG_CONST_ALL_NULL && seg.valid_kind != TENZZA_VALID_ALL_NULL &&
+            ((cv.dtype == TENZZA_DTYPE_F32 && seg.src_width != 4u) ||
+             (cv.dtype == TENZZA_DTYPE_F64 && seg.src_width != 8u))) return false;
         if (seg.encoding == TENZZA_FIXED_SEG_RLE || seg.encoding == TENZZA_FIXED_SEG_CONST_VAL ||
-            seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) { has_rle_out = true; break; }
+            seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) has_rle_out = true;
     }
     pin_out = std::move(entry);
     return true;
@@ -2281,9 +2284,10 @@ bool AllocAndInitRleBatchSoa(std::vector<RleAggWorkSpec> &specs, uint64_t out_g,
 bool ResolveRleWeightedPlan(const TenzzaTableDesc *tbl, const TenzzaAggPlanDesc *plan, const TenzzaAggResultDesc *res_opt,
                             int32_t dev, std::shared_ptr<fcs::GpuColEntry> &key_pin, fcs::FixedCompCursorView &key_fcv,
                             int32_t &key_dt, std::vector<std::shared_ptr<fcs::GpuColEntry>> &agg_pins,
-                            std::vector<RleAggWorkSpec> &specs) {
+                            std::vector<RleAggWorkSpec> &specs, int32_t *invalid_err_out) {
+    if (invalid_err_out) *invalid_err_out = TENZZA_AGG_OK;
     if (!tbl || !plan || dev != 0 || plan->num_keys > 1u || plan->num_aggs == 0u || plan->num_aggs > TENZZA_AGG_MAX_AGGS ||
-        plan->has_limit != 0u || !plan->aggs) return false;
+        plan->has_limit != 0u || !plan->aggs || (res_opt && res_opt->d_rep_row_ids_out != nullptr)) return false;
     if (plan->variant_hint != TENZZA_AGG_VARIANT_AUTO &&
         !(plan->num_keys == 0u && plan->variant_hint == TENZZA_AGG_VARIANT_A0_TREE_RLE) &&
         !(plan->num_keys == 1u && plan->variant_hint == TENZZA_AGG_VARIANT_A4_GLOBAL_HASH)) return false;
@@ -2303,6 +2307,10 @@ bool ResolveRleWeightedPlan(const TenzzaTableDesc *tbl, const TenzzaAggPlanDesc 
     for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
         const TenzzaAggSpec &as = plan->aggs[a]; RleAggWorkSpec &sp = specs[a];
         if (!IsRleWeightedSupportedOp(as.agg_op) || as.has_expr_input != 0u || as.collation_is_non_binary != 0u || as.val_transform != TENZZA_AGG_VAL_IDENTITY) return false;
+        if (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null == nullptr) {
+            if (invalid_err_out) *invalid_err_out = TENZZA_AGG_ERR_INVALID_ARG;
+            return false;
+        }
         sp.agg_op = as.agg_op; sp.agg_filter = (as.has_filter_mask != 0u) ? as.d_filter_bitmask_or_null : nullptr;
         if (res_opt) {
             if (!res_opt->out_agg_cols || !res_opt->out_agg_cols[a].d_data) return false;
@@ -2319,7 +2327,13 @@ bool ResolveRleWeightedPlan(const TenzzaTableDesc *tbl, const TenzzaAggPlanDesc 
             sp.same_as_key = (plan->num_keys == 1u && as.value_col_idx == plan->keys[0].col_idx) ? 1u : 0u;
         } else if (res_opt && !ValidateRleOutputDType(as.agg_op, TENZZA_DTYPE_I64, sp.out_dtype)) return false;
     }
-    return any_rle || (plan->num_keys == 0u && all_cs && plan->_pad[0] == 0x52u);
+    if (!any_rle && plan->num_keys == 0u && all_cs && tbl->cols) {
+        for (uint32_t c = 0u; c < tbl->num_cols && !any_rle; ++c) {
+            std::shared_ptr<fcs::GpuColEntry> tp; fcs::FixedCompCursorView tf{}; bool tr = false;
+            if (ResolveFixedCompEntryNoUnpack(tbl->cols[c], rows, dev, tp, tf, tr) && tr) any_rle = true;
+        }
+    }
+    return any_rle;
 }
 
 } // namespace
@@ -2328,7 +2342,7 @@ bool CanRunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
                                    const TenzzaAggPlanDesc *plan, int32_t device_id) {
     std::shared_ptr<fcs::GpuColEntry> kpin; fcs::FixedCompCursorView kfcv{}; int32_t kdt = 0;
     std::vector<std::shared_ptr<fcs::GpuColEntry>> apins; std::vector<RleAggWorkSpec> specs;
-    return ResolveRleWeightedPlan(input_table, plan, nullptr, device_id, kpin, kfcv, kdt, apins, specs);
+    return ResolveRleWeightedPlan(input_table, plan, nullptr, device_id, kpin, kfcv, kdt, apins, specs, nullptr);
 }
 
 int32_t RunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
@@ -2337,12 +2351,12 @@ int32_t RunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
                                    ScratchBudgetTracker &tracker, bool &handled_out) {
     handled_out = false;
     std::shared_ptr<fcs::GpuColEntry> key_pin; fcs::FixedCompCursorView key_fcv{}; int32_t key_dtype = TENZZA_DTYPE_I64;
-    std::vector<std::shared_ptr<fcs::GpuColEntry>> agg_pins; std::vector<RleAggWorkSpec> specs;
-    if (!result || !ResolveRleWeightedPlan(input_table, plan, result, device_id, key_pin, key_fcv, key_dtype, agg_pins, specs)) {
+    std::vector<std::shared_ptr<fcs::GpuColEntry>> agg_pins; std::vector<RleAggWorkSpec> specs; int32_t inv_err = TENZZA_AGG_OK;
+    if (!result || !ResolveRleWeightedPlan(input_table, plan, result, device_id, key_pin, key_fcv, key_dtype, agg_pins, specs, &inv_err)) {
+        if (inv_err != TENZZA_AGG_OK) { handled_out = true; return inv_err; }
         return TENZZA_AGG_OK;
     }
-    handled_out = true;
-    if (const int32_t drc = ValidateDevice(device_id); drc != TENZZA_AGG_OK) return drc;
+    if (const int32_t drc = ValidateDevice(device_id); drc != TENZZA_AGG_OK) { handled_out = true; return drc; }
 
     const uint64_t rows = input_table->row_count;
     const uint64_t *gfilt = plan->d_global_filter_bitmask_or_null;
@@ -2351,21 +2365,23 @@ int32_t RunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
                                 : ((plan->num_keys == 0u) ? TENZZA_AGG_VARIANT_A0_TREE_RLE : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH);
 
     if (plan->num_keys == 0u) {
-        if (result->capacity_groups < 1ULL) { result->out_num_groups = 1ULL; return TENZZA_AGG_ERR_BUFFER_TOO_SMALL; }
+        if (result->capacity_groups < 1ULL) { handled_out = true; result->out_num_groups = 1ULL; return TENZZA_AGG_ERR_BUFFER_TOO_SMALL; }
         std::vector<uint32_t> flat_pfx; std::vector<size_t> pfx_offs(plan->num_aggs, 0u); std::vector<uint32_t> tws(plan->num_aggs, 0u);
         for (uint32_t a = 0u; a < plan->num_aggs; ++a) if (specs[a].has_val_col != 0u) {
             std::vector<uint32_t> tmp; uint64_t unused = 0ULL; BuildSegWorkPrefix(*agg_pins[a]->fixed_comp, false, tmp, unused);
             pfx_offs[a] = flat_pfx.size(); tws[a] = tmp.empty() ? 0u : tmp.back(); flat_pfx.insert(flat_pfx.end(), tmp.begin(), tmp.end());
         }
         const size_t need = EstimateRleBatchSoaBytes(specs, 1ULL) + AlignUp(std::max<size_t>(1u, flat_pfx.size()) * sizeof(uint32_t)) + 4096u;
+        if (!tracker.CanReserve(need)) return TENZZA_AGG_OK;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, need, device_id);
-        if (!sc || !sc.Ensure(need, 256u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        tracker.RecordUsed(need); hipStream_t stream = sc.stream(); DefaultStreamFence fence;
-        if (!fence.Wait(stream, caller_stream_or_null)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        BumpAlloc ba(sc.d_base(), sc.d_cap());
-        if (!AllocAndInitRleBatchSoa(specs, 1ULL, ba, stream)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!sc || !sc.Ensure(need, 256u, device_id)) return TENZZA_AGG_OK;
+        tracker.RecordUsed(need); hipStream_t stream = sc.stream(); DefaultStreamFence fence; StreamSyncGuard u_guard;
+        if (!fence.Wait(stream, caller_stream_or_null)) { handled_out = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
+        u_guard.Arm(stream); BumpAlloc ba(sc.d_base(), sc.d_cap());
+        if (!AllocAndInitRleBatchSoa(specs, 1ULL, ba, stream)) return TENZZA_AGG_OK;
         auto *d_flags = ba.Alloc<uint32_t>(plan->num_aggs + 1u), *d_pfx = ba.Alloc<uint32_t>(std::max<size_t>(1u, flat_pfx.size()));
-        if (!d_flags || !d_pfx) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!d_flags || !d_pfx) return TENZZA_AGG_OK;
+        handled_out = true;
         if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * (plan->num_aggs + 1u), stream)) ||
             (!flat_pfx.empty() && HipFail(hipMemcpyAsync(d_pfx, flat_pfx.data(), flat_pfx.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream)))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
@@ -2382,14 +2398,14 @@ int32_t RunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
         }
         const size_t fbytes = sizeof(uint32_t) * (plan->num_aggs + 1u);
         if (HipFail(hipMemcpyAsync(sc.h_meta(), d_flags, fbytes, hipMemcpyDeviceToHost, stream)) || HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        uint32_t hf[TENZZA_AGG_MAX_AGGS + 1u]{}; std::memcpy(hf, sc.h_meta(), fbytes);
+        u_guard.Disarm(); uint32_t hf[TENZZA_AGG_MAX_AGGS + 1u]{}; std::memcpy(hf, sc.h_meta(), fbytes);
         if (hf[0] != 0u) return TENZZA_AGG_ERR_OVERFLOW;
         result->out_num_groups = 1ULL; result->executed_variant = out_var;
         for (uint32_t a = 0u; a < plan->num_aggs; ++a) { result->out_agg_cols[a].row_count = 1ULL; result->out_agg_cols[a].has_nulls = (hf[1u + a] != 0u) ? 1u : 0u; }
         return TENZZA_AGG_OK;
     }
 
-    // Grouped 1-key path.
+    // Grouped 1-key path: keep handled_out=false until Phase-1 HT + Phase-2 SoA allocations succeed (allows A5 spill fallback).
     std::vector<uint32_t> h_kpfx; uint64_t est_g = 0ULL;
     BuildSegWorkPrefix(*key_pin->fixed_comp, true, h_kpfx, est_g);
     const uint32_t total_kwork = h_kpfx.empty() ? 0u : h_kpfx.back();
@@ -2400,46 +2416,48 @@ int32_t RunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
         const size_t p1_need = AlignUp(std::max<size_t>(1u, h_kpfx.size()) * sizeof(uint32_t)) +
                                AlignUp(static_cast<size_t>(ht_cap) * sizeof(uint64_t)) + AlignUp(static_cast<size_t>(ht_cap) * sizeof(uint32_t)) +
                                AlignUp(cap_g * sizeof(uint64_t)) + AlignUp(cap_g * sizeof(uint8_t)) + 4096u;
+        if (!tracker.CanReserve(p1_need)) return TENZZA_AGG_OK;
         const auto lane = (p1_need <= tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes) ? tenzza::runtime::arena_pool::ExecLane::FAST : tenzza::runtime::arena_pool::ExecLane::HEAVY;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(lane, p1_need, device_id);
-        if (!sc || !sc.Ensure(p1_need, 256u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        tracker.RecordUsed(p1_need); hipStream_t stream = sc.stream(); DefaultStreamFence fence;
-        if (!fence.Wait(stream, caller_stream_or_null)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        if (!sc || !sc.Ensure(p1_need, 256u, device_id)) return TENZZA_AGG_OK;
+        tracker.RecordUsed(p1_need); hipStream_t stream = sc.stream(); DefaultStreamFence fence; StreamSyncGuard p1_guard;
+        if (!fence.Wait(stream, caller_stream_or_null)) { handled_out = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
+        p1_guard.Arm(stream); BumpAlloc ba(sc.d_base(), sc.d_cap());
         auto *d_kpfx = ba.Alloc<uint32_t>(std::max<size_t>(1u, h_kpfx.size())), *d_sgid = ba.Alloc<uint32_t>(static_cast<size_t>(ht_cap)), *d_meta = ba.Alloc<uint32_t>(6u);
         auto *d_ht = ba.Alloc<uint64_t>(static_cast<size_t>(ht_cap)), *d_gk = ba.Alloc<uint64_t>(cap_g);
         auto *d_gv = ba.Alloc<uint8_t>(cap_g);
-        if (!d_kpfx || !d_ht || !d_sgid || !d_gk || !d_gv || !d_meta) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!d_kpfx || !d_ht || !d_sgid || !d_gk || !d_gv || !d_meta) return TENZZA_AGG_OK;
         if (HipFail(hipMemcpyAsync(d_kpfx, h_kpfx.data(), h_kpfx.size() * sizeof(uint32_t), hipMemcpyHostToDevice, stream)) ||
             HipFail(hipMemsetAsync(d_ht, 0xFF, static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-            HipFail(hipMemsetAsync(d_meta, 0, sizeof(uint32_t) * 6u, stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            HipFail(hipMemsetAsync(d_meta, 0, sizeof(uint32_t) * 6u, stream))) { handled_out = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
         if (total_kwork > 0u) {
             RleGroupedInsertKeysKernel<<<std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(total_kwork))), kBlockThreads, 0, stream>>>(
                 key_fcv, key_dtype, d_kpfx, total_kwork, gfilt, d_ht, ht_cap - 1ULL, &d_meta[0], &d_meta[4]);
-            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            if (HipFail(hipGetLastError())) { handled_out = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
         }
         RleGroupedCompactKeysKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)), kBlockThreads, 0, stream>>>(
             d_ht, ht_cap, &d_meta[0], d_sgid, &d_meta[2], d_gk, d_gv, &d_meta[5], result->capacity_groups);
         uint32_t hm[6]{};
         if (HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(sc.h_meta(), d_meta, sizeof(hm), hipMemcpyDeviceToHost, stream)) ||
-            HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        std::memcpy(hm, sc.h_meta(), sizeof(hm));
-        if (hm[4] != 0u) { if (ht_cap >= max_ht) return TENZZA_AGG_ERR_DEVICE_ALLOC; ht_cap = std::min<uint64_t>(max_ht, ht_cap * 2ULL); continue; }
+            HipFail(hipStreamSynchronize(stream))) { handled_out = true; return TENZZA_AGG_ERR_KERNEL_LAUNCH; }
+        p1_guard.Disarm(); std::memcpy(hm, sc.h_meta(), sizeof(hm));
+        if (hm[4] != 0u) { if (ht_cap >= max_ht) return TENZZA_AGG_OK; ht_cap = std::min<uint64_t>(max_ht, ht_cap * 2ULL); continue; }
         const uint64_t out_g = hm[5];
         if (out_g == 0ULL) {
-            result->out_num_groups = 0ULL; result->executed_variant = out_var;
+            handled_out = true; result->out_num_groups = 0ULL; result->executed_variant = out_var;
             result->out_key_cols[0].row_count = 0ULL; result->out_key_cols[0].has_nulls = 0u;
             for (uint32_t a = 0u; a < plan->num_aggs; ++a) { result->out_agg_cols[a].row_count = 0ULL; result->out_agg_cols[a].has_nulls = 0u; }
             return TENZZA_AGG_OK;
         }
-        if (out_g > result->capacity_groups) { result->out_num_groups = out_g; return TENZZA_AGG_ERR_BUFFER_TOO_SMALL; }
+        if (out_g > result->capacity_groups) { handled_out = true; result->out_num_groups = out_g; return TENZZA_AGG_ERR_BUFFER_TOO_SMALL; }
         const size_t soa_need = EstimateRleBatchSoaBytes(specs, out_g) + AlignUp(specs.size() * sizeof(RleAggWorkSpec)) + AlignUp(sizeof(uint32_t) * (plan->num_aggs + 2u)) + 1024u;
         DeviceBuf d_soa(stream); StreamSyncGuard sync_guard;
-        if (!d_soa.Alloc(soa_need, &tracker, stream)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!tracker.CanReserve(p1_need + soa_need) || !d_soa.Alloc(soa_need, &tracker, stream)) return TENZZA_AGG_OK;
         sync_guard.Arm(stream); BumpAlloc sba(d_soa.As<uint8_t>(), d_soa.bytes);
-        if (!AllocAndInitRleBatchSoa(specs, out_g, sba, stream)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!AllocAndInitRleBatchSoa(specs, out_g, sba, stream)) return TENZZA_AGG_OK;
         auto *d_specs = sba.Alloc<RleAggWorkSpec>(specs.size()); auto *d_flags = sba.Alloc<uint32_t>(plan->num_aggs + 2u);
-        if (!d_specs || !d_flags) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (!d_specs || !d_flags) return TENZZA_AGG_OK;
+        handled_out = true;
         if (HipFail(hipMemcpyAsync(d_specs, specs.data(), specs.size() * sizeof(RleAggWorkSpec), hipMemcpyHostToDevice, stream)) ||
             HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * (plan->num_aggs + 2u), stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         if (total_kwork > 0u) {
@@ -2464,7 +2482,7 @@ int32_t RunFixedCompRleWeightedAgg(const TenzzaTableDesc *input_table,
         for (uint32_t a = 0u; a < plan->num_aggs; ++a) { result->out_agg_cols[a].row_count = out_g; result->out_agg_cols[a].has_nulls = (hf[2u + a] != 0u) ? 1u : 0u; }
         return TENZZA_AGG_OK;
     }
-    return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    return TENZZA_AGG_OK;
 }
 
 } // namespace tenzza::agg

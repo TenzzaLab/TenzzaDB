@@ -445,7 +445,6 @@ extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input_table,
 
     // Zero-decode GPU RLE/CONST weighted aggregation directly over resident FIXED_COMP_REF
     // columns (runs in both DS=0 and DS=1; format-native compression algebra, 0 flat N-row decode).
-    const bool require_rle_only = (plan->has_limit == 0u && plan->_pad[0] == 0x52u);
     {
         bool rle_handled = false;
         const int32_t rle_rc = RunFixedCompRleWeightedAgg(
@@ -454,7 +453,6 @@ extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input_table,
             result_inout->peak_scratch_bytes = tracker.peak_bytes;
             return rle_rc;
         }
-        if (require_rle_only) return TENZZA_AGG_ERR_UNSUPPORTED;
     }
 
     if (!IsAggSpecializationsDisabled(plan, nullptr) &&
@@ -553,8 +551,13 @@ extern "C" int32_t tenzza_agg_eval_fused(
                 fused_expr_or_null ? static_cast<hipStream_t>(fused_expr_or_null->stream_or_null) : nullptr;
             TenzzaAggPlanDesc rle_plan = *plan;
             DeviceBuf d_rle_fmask;
-            bool filt_ok = true;
+            bool rle_filt_ready = true;
             if (rfprog != nullptr && input_table->row_count > 0ULL) {
+                // Fence caller_stream before filter evaluation to prevent cross-stream data races.
+                if (ovf_ctx.caller_stream != nullptr &&
+                    HipFail(hipStreamSynchronize(ovf_ctx.caller_stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
                 const uint64_t rrows = input_table->row_count;
                 const uint64_t nw = NumBitmaskWords(rrows);
                 const TenzzaColumnView *rfcols =
@@ -563,60 +566,71 @@ extern "C" int32_t tenzza_agg_eval_fused(
                 const uint32_t rfncols =
                     (fused_expr_or_null && fused_expr_or_null->filter_cols_or_null)
                         ? fused_expr_or_null->num_filter_cols : input_table->num_cols;
-                if (!d_rle_fmask.Alloc(static_cast<size_t>(nw) * sizeof(uint64_t), &rle_trk)) {
-                    return TENZZA_AGG_ERR_DEVICE_ALLOC;
-                }
                 bool fdone = false;
                 if (!disable_spec) {
-                    bool e5_fh = false; uint64_t e5_p = 0ULL;
-                    const TenzzaExprStatus fst = tenzza::jit::TryRunStageFilterBitmask(
-                        rfprog, rfcols, rfncols, rrows, plan->d_global_filter_bitmask_or_null,
-                        d_rle_fmask.As<uint64_t>(), device_id, &e5_p, &e5_fh);
-                    if (e5_fh) {
-                        if (fst == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
-                            PropagateExternalOverflow(ovf_ctx.caller_stream, ovf_ctx);
-                            return TENZZA_AGG_ERR_OVERFLOW;
+                    if (!d_rle_fmask.Alloc(static_cast<size_t>(nw) * sizeof(uint64_t), &rle_trk)) {
+                        rle_filt_ready = false;
+                    } else {
+                        bool e5_fh = false; uint64_t e5_p = 0ULL;
+                        const TenzzaExprStatus fst = tenzza::jit::TryRunStageFilterBitmask(
+                            rfprog, rfcols, rfncols, rrows, plan->d_global_filter_bitmask_or_null,
+                            d_rle_fmask.As<uint64_t>(), device_id, &e5_p, &e5_fh);
+                        if (e5_fh) {
+                            if (fst == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+                                PropagateExternalOverflow(ovf_ctx.caller_stream, ovf_ctx);
+                                return TENZZA_AGG_ERR_OVERFLOW;
+                            }
+                            if (fst != TENZZA_EXPR_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                            fdone = true;
                         }
-                        if (fst != TENZZA_EXPR_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-                        fdone = true;
                     }
                 }
-                if (!fdone) {
+                if (rle_filt_ready && !fdone) {
+                    // Decline fused RLE when a global filter bitmask is active and stage bitmask
+                    // fusion did not handle rfprog (unmasked VM/microtile could overflow on masked rows).
+                    if (plan->d_global_filter_bitmask_or_null != nullptr ||
+                        (d_rle_fmask.ptr == nullptr &&
+                         !d_rle_fmask.Alloc(static_cast<size_t>(nw) * sizeof(uint64_t), &rle_trk))) {
+                        rle_filt_ready = false;
+                    }
+                }
+                if (rle_filt_ready && !fdone) {
                     // Use VM/microtile (reads FIXED_COMP_REF via compressed cursor; avoids tiny_alu flat unpack).
                     DeviceBuf bdata, bvalid;
                     if (!bdata.Alloc(static_cast<size_t>(rrows), &rle_trk) ||
                         !bvalid.Alloc(static_cast<size_t>(nw) * sizeof(uint64_t), &rle_trk)) {
-                        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                        rle_filt_ready = false;
+                    } else {
+                        TenzzaColumnView bv{};
+                        bv.row_count = rrows; bv.dtype = TENZZA_DTYPE_BOOL; bv.storage_kind = TENZZA_STORAGE_FLAT;
+                        bv.d_data = bdata.ptr; bv.d_valid_bits = bvalid.As<uint64_t>();
+                        const bool need_mt = (rfprog->max_live_regs > TENZZA_EXPR_MAX_REGISTERS) ||
+                                             ((rfprog->flags & TENZZA_EXPR_FLAG_USES_INT128) != 0u);
+                        const int32_t erc = need_mt
+                                                ? tenzza_expr_eval_microtile(rfprog, rfcols, rfncols, nullptr, 0u, &bv, device_id)
+                                                : tenzza_expr_eval_vm(rfprog, rfcols, rfncols, nullptr, 0u, &bv, device_id);
+                        if (erc != TENZZA_EXPR_OK) {
+                            if (erc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) PropagateExternalOverflow(ovf_ctx.caller_stream, ovf_ctx);
+                            return MapExprStatus(erc);
+                        }
+                        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                            tenzza::runtime::arena_pool::ExecLane::FAST, 4096u, device_id);
+                        if (!sc || !sc.Ensure(4096u, 256u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                        DefaultStreamFence ffence;
+                        if (!ffence.Wait(sc.stream(), ovf_ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        BumpAlloc fba(sc.d_base(), sc.d_cap());
+                        auto *d_p = fba.Alloc<uint64_t>(1u);
+                        if (!d_p || HipFail(hipMemsetAsync(d_p, 0, sizeof(uint64_t), sc.stream()))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        BoolColToBitmaskKernel<<<std::min<uint32_t>(512u, std::max<uint32_t>(1u, GridBlocksFor(nw))),
+                                                 kBlockThreads, 0, sc.stream()>>>(
+                            static_cast<const uint8_t *>(bv.d_data), bv.d_valid_bits,
+                            nullptr, rrows, d_rle_fmask.As<uint64_t>(), d_p);
+                        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(sc.stream()))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                     }
-                    TenzzaColumnView bv{};
-                    bv.row_count = rrows; bv.dtype = TENZZA_DTYPE_BOOL; bv.storage_kind = TENZZA_STORAGE_FLAT;
-                    bv.d_data = bdata.ptr; bv.d_valid_bits = bvalid.As<uint64_t>();
-                    const bool need_mt = (rfprog->max_live_regs > TENZZA_EXPR_MAX_REGISTERS) ||
-                                         ((rfprog->flags & TENZZA_EXPR_FLAG_USES_INT128) != 0u);
-                    const int32_t erc = need_mt
-                                            ? tenzza_expr_eval_microtile(rfprog, rfcols, rfncols, nullptr, 0u, &bv, device_id)
-                                            : tenzza_expr_eval_vm(rfprog, rfcols, rfncols, nullptr, 0u, &bv, device_id);
-                    if (erc != TENZZA_EXPR_OK) {
-                        if (erc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) PropagateExternalOverflow(ovf_ctx.caller_stream, ovf_ctx);
-                        return MapExprStatus(erc);
-                    }
-                    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
-                        tenzza::runtime::arena_pool::ExecLane::FAST, 4096u, device_id);
-                    if (!sc || !sc.Ensure(4096u, 256u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-                    DefaultStreamFence ffence;
-                    if (!ffence.Wait(sc.stream(), ovf_ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-                    BumpAlloc fba(sc.d_base(), sc.d_cap());
-                    auto *d_p = fba.Alloc<uint64_t>(1u);
-                    if (!d_p || HipFail(hipMemsetAsync(d_p, 0, sizeof(uint64_t), sc.stream()))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-                    BoolColToBitmaskKernel<<<std::min<uint32_t>(512u, std::max<uint32_t>(1u, GridBlocksFor(nw))),
-                                             kBlockThreads, 0, sc.stream()>>>(
-                        static_cast<const uint8_t *>(bv.d_data), bv.d_valid_bits,
-                        plan->d_global_filter_bitmask_or_null, rrows, d_rle_fmask.As<uint64_t>(), d_p);
-                    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(sc.stream()))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }
-                rle_plan.d_global_filter_bitmask_or_null = d_rle_fmask.As<uint64_t>();
+                if (rle_filt_ready) rle_plan.d_global_filter_bitmask_or_null = d_rle_fmask.As<uint64_t>();
             }
-            if (filt_ok) {
+            if (rle_filt_ready) {
                 bool rle_handled = false;
                 const int32_t rrc = RunFixedCompRleWeightedAgg(
                     input_table, &rle_plan, result_inout, device_id, ovf_ctx.caller_stream, rle_trk, rle_handled);

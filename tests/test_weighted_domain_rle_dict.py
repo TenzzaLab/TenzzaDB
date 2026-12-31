@@ -77,7 +77,7 @@ def _assert_rows_exact(actual, expected, ctx: str, float_rtol: float = 0.0) -> N
 
 
 def _assert_gpu_clean(
-    con: duckdb.DuckDBPyConnection, ev_before: int, disabled: int, ctx: st
+    con: duckdb.DuckDBPyConnection, ev_before: int, disabled: int, ctx: str
 ) -> dict:
     st = tenzza.status(con)
     assert st["selected_engine"] == "tenzza", (ctx, st)
@@ -529,7 +529,7 @@ def test_weighted_domain_unified_rle_localdict_globaldict_parity(
                 WHEN i % 41 = 0 THEN NULL
                 ELSE 'https://host' || CAST(i % 24 AS VARCHAR) || '.example.org/p/' || CAST(i % 6 AS VARCHAR)
             END AS local_dict_str,
-            'tier-' || CAST(i % 8 AS VARCHAR) AS global_dict_st
+            'tier-' || CAST(i % 8 AS VARCHAR) AS global_dict_str
         FROM range(196608) t(i)
     """
     src, shell = _build_tzdb_table(
@@ -554,6 +554,17 @@ def test_weighted_domain_unified_rle_localdict_globaldict_parity(
             "wd_global_dict",
             "SELECT global_dict_str, COUNT(*), SUM(STRLEN(global_dict_str)), MIN(global_dict_str) "
             "FROM unified_wd GROUP BY global_dict_str ORDER BY global_dict_str",
+        ),
+        # 4. P1-5: COUNT(*) FILTER (WHERE <varchar_expr>) must not be shadowed by FixedCompRle
+        (
+            "wd_count_star_varchar_filter_local",
+            "SELECT COUNT(*) FILTER (WHERE REGEXP_MATCHES(local_dict_str, '^https://host1[0-9]\\.')) "
+            "FROM unified_wd",
+        ),
+        (
+            "wd_count_star_varchar_filter_global",
+            "SELECT COUNT(*) FILTER (WHERE global_dict_str IN ('tier-1', 'tier-3', 'tier-5')) "
+            "FROM unified_wd",
         ),
     ]
 
@@ -667,3 +678,181 @@ def test_rle_weighted_zero_flat_decode_and_speedup(
         assert rle_ms < max(cpu_ms, 50.0), (
             f"RLE weighted agg unexpectedly slower than baseline: gpu={rle_ms:.2f}ms vs cpu={cpu_ms:.2f}ms"
         )
+
+
+@pytest.mark.parametrize("disabled", [0, 1])
+def test_rle_weighted_edge_regressions_p0_p1_p2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """Regression suite for P0-1 (ALL_NULL grouped RG), P0-3 (masked-out FILTER overflow),
+    FLOAT/DOUBLE weighted ops (-0.0/+0.0/NaN/+-inf), and INT64_MIN/MAX + SUM_CHECKED_I128 overflow.
+    """
+    device = _require_gpu()
+    tbl = f"rle_edge_ds{disabled}"
+    create_sql = f"""
+        CREATE TABLE {tbl} (
+            id BIGINT NOT NULL,
+            k_all_null_rg INTEGER,
+            v_rle BIGINT NOT NULL,
+            f32_rle FLOAT,
+            f64_rle DOUBLE,
+            i64_extremes BIGINT NOT NULL,
+            tiny_ovf TINYINT NOT NULL,
+            huge_ovf HUGEINT NOT NULL
+        )
+    """
+    # RG size 16384 x 3 RGs = 49152 rows:
+    # - RG0 (0..16383): k_all_null_rg is ALL NULL (valid_kind == TENZZA_VALID_ALL_NULL)
+    # - RG1 (16384..32767): k_all_null_rg has RLE runs (0..7)
+    # - RG2 (32768..49151): k_all_null_rg is ALL NULL again
+    # - f32_rle / f64_rle cover -0.0, +0.0, NaN, +inf, -inf, finite values, and NULL runs
+    # - i64_extremes covers INT64_MAX and INT64_MIN exact I128 weighted sums
+    # - tiny_ovf is 127 on id < 1000 (masked-out rows) and 10 on id >= 1000
+    insert_sql = f"""
+        INSERT INTO {tbl}
+        SELECT
+            i AS id,
+            CASE
+                WHEN i < 16384 OR i >= 32768 THEN NULL
+                ELSE CAST(((i - 16384) // 2048) % 8 AS INTEGER)
+            END AS k_all_null_rg,
+            CAST(CASE WHEN i < 16384 THEN 10 WHEN i < 32768 THEN 20 ELSE 30 END AS BIGINT) AS v_rle,
+            CAST(
+                CASE ((i // 1024) % 8)
+                    WHEN 0 THEN -0.0
+                    WHEN 1 THEN 0.0
+                    WHEN 2 THEN 1.5
+                    WHEN 3 THEN -2.25
+                    WHEN 4 THEN 'nan'::FLOAT
+                    WHEN 5 THEN 'inf'::FLOAT
+                    WHEN 6 THEN '-inf'::FLOAT
+                    ELSE NULL
+                END AS FLOAT
+            ) AS f32_rle,
+            CAST(
+                CASE ((i // 1024) % 8)
+                    WHEN 0 THEN -0.0
+                    WHEN 1 THEN 0.0
+                    WHEN 2 THEN 3.125
+                    WHEN 3 THEN -4.5
+                    WHEN 4 THEN 'nan'::DOUBLE
+                    WHEN 5 THEN 'inf'::DOUBLE
+                    WHEN 6 THEN '-inf'::DOUBLE
+                    ELSE NULL
+                END AS DOUBLE
+            ) AS f64_rle,
+            CASE
+                WHEN (i // 2048) % 2 = 0 THEN 9223372036854775807::BIGINT
+                ELSE CAST('-9223372036854775808' AS BIGINT)
+            END AS i64_extremes,
+            CAST(CASE WHEN i < 1000 THEN 127 ELSE 10 END AS TINYINT) AS tiny_ovf,
+            CASE
+                WHEN i < 2 THEN 170141183460469231731687303715884105727::HUGEINT
+                ELSE 1::HUGEINT
+            END AS huge_ovf
+        FROM range(49152) t(i)
+    """
+    src, shell = _build_tzdb_table(tmp_path, device, tbl, create_sql, insert_sql, rg_size=16384)
+
+    queries: list[tuple[str, str, float]] = [
+        # P0-1: Grouped ALL_NULL RGs alongside RLE RG (unfiltered, filtered, and per-agg FILTER)
+        (
+            "p0_1_all_null_rg_grouped",
+            f"SELECT k_all_null_rg, COUNT(*), COUNT(k_all_null_rg), COUNT(v_rle), "
+            f"SUM(v_rle), AVG(v_rle), MIN(v_rle), MAX(v_rle) "
+            f"FROM {tbl} GROUP BY k_all_null_rg ORDER BY k_all_null_rg NULLS LAST",
+            1e-12,
+        ),
+        (
+            "p0_1_all_null_rg_where_and_filter",
+            f"SELECT k_all_null_rg, COUNT(*), "
+            f"SUM(v_rle) FILTER (WHERE v_rle >= 20), "
+            f"COUNT(v_rle) FILTER (WHERE v_rle = 10) "
+            f"FROM {tbl} WHERE id >= 5000 AND id < 45000 "
+            f"GROUP BY k_all_null_rg ORDER BY k_all_null_rg NULLS LAST",
+            1e-12,
+        ),
+        # FLOAT/DOUBLE weighted ops including -0.0/+0.0/NaN/+-inf and NULLs
+        (
+            "float_rle_minmax_all_specials",
+            f"SELECT COUNT(*), COUNT(f32_rle), COUNT(f64_rle), "
+            f"MIN(f32_rle), MAX(f32_rle), MIN(f64_rle), MAX(f64_rle) "
+            f"FROM {tbl}",
+            0.0,
+        ),
+        (
+            "float_rle_sum_avg_finite_and_signed_zero",
+            f"SELECT COUNT(f32_rle), SUM(f32_rle), AVG(f32_rle), "
+            f"COUNT(f64_rle), SUM(f64_rle), AVG(f64_rle), "
+            f"MIN(f64_rle), MAX(f64_rle) "
+            f"FROM {tbl} WHERE ((id // 1024) % 8) IN (0, 1, 2, 3, 7)",
+            1e-9,
+        ),
+        (
+            "float_rle_grouped_with_specials",
+            f"SELECT f64_rle, COUNT(*), COUNT(f64_rle), MIN(v_rle), MAX(v_rle), SUM(v_rle) "
+            f"FROM {tbl} GROUP BY f64_rle ORDER BY f64_rle NULLS LAST",
+            1e-12,
+        ),
+        # INT64_MIN & INT64_MAX exact I128 weighted arithmetic (0 wraparound)
+        (
+            "i64_min_max_exact_i128",
+            f"SELECT COUNT(*), SUM(i64_extremes), AVG(i64_extremes), "
+            f"MIN(i64_extremes), MAX(i64_extremes), "
+            f"BIT_AND(i64_extremes), BIT_OR(i64_extremes), BIT_XOR(i64_extremes) "
+            f"FROM {tbl}",
+            1e-12,
+        ),
+        # P0-3: Per-agg FILTER expression that would overflow on masked-out rows (id < 1000)
+        (
+            "p0_3_masked_filter_overflow_ungrouped",
+            f"SELECT COUNT(*), "
+            f"SUM(v_rle) FILTER (WHERE (tiny_ovf + tiny_ovf) > 15), "
+            f"AVG(v_rle) FILTER (WHERE (tiny_ovf + tiny_ovf) > 15) "
+            f"FROM {tbl} WHERE id >= 1000",
+            1e-12,
+        ),
+        (
+            "p0_3_masked_filter_overflow_grouped",
+            f"SELECT k_all_null_rg, COUNT(*), "
+            f"SUM(v_rle) FILTER (WHERE (tiny_ovf + tiny_ovf) > 15) "
+            f"FROM {tbl} WHERE id >= 1000 "
+            f"GROUP BY k_all_null_rg ORDER BY k_all_null_rg NULLS LAST",
+            1e-12,
+        ),
+    ]
+
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    with duckdb.connect(str(src), read_only=True, config={"threads": 4}) as cpu, tenzza.connect(
+        str(shell), device=device, mode="gpu", require_native=True, read_only=True, cpu_threads=4
+    ) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations={disabled}")
+        for tag, sql, rtol in queries:
+            expected = cpu.execute(sql).fetchall()
+            ev0 = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+            actual = gpu.execute(sql).fetchall()
+            _assert_rows_exact(actual, expected, f"{tag}_ds={disabled}", float_rtol=rtol)
+            _assert_gpu_clean(gpu, ev0, disabled, f"{tag}_ds={disabled}")
+            if tag == "p0_1_all_null_rg_grouped":
+                # Verify NULL group received ALL 32,768 rows from RG0 + RG2 (0 row loss!)
+                null_row = [r for r in actual if r[0] is None]
+                assert len(null_row) == 1 and null_row[0][1] == 32768 and null_row[0][2] == 0
+
+        # Unmasked FILTER overflow must still raise OutOfRangeException on both CPU and GPU
+        unmasked_ovf_sql = (
+            f"SELECT SUM(v_rle) FILTER (WHERE (tiny_ovf + tiny_ovf) > 15) FROM {tbl}"
+        )
+        with pytest.raises(duckdb.OutOfRangeException):
+            cpu.execute(unmasked_ovf_sql).fetchall()
+        with pytest.raises(duckdb.OutOfRangeException):
+            gpu.execute(unmasked_ovf_sql).fetchall()
+
+        # SUM_CHECKED_I128 overflow must raise OutOfRangeException on both CPU and GPU
+        huge_ovf_sql = f"SELECT SUM(huge_ovf) FROM {tbl}"
+        with pytest.raises(duckdb.OutOfRangeException):
+            cpu.execute(huge_ovf_sql).fetchall()
+        with pytest.raises(duckdb.OutOfRangeException):
+            gpu.execute(huge_ovf_sql).fetchall()
+        assert int(_read_mem_stats(gpu)["query_live_bytes"]) == 0

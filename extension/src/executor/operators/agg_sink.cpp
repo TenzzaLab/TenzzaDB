@@ -1679,15 +1679,16 @@ bool ExecuteCompressedDomainWeightedAgg(ExecRuntimeState &state, const ExecNode 
 namespace {
 
 bool IsFixed64RleLogicalType(const LogicalType &lt, TenzzaDType &dt_out) {
-    return lt.id() != LogicalTypeId::INTERVAL && lt.id() != LogicalTypeId::TIME_TZ &&
-           TryMapLogicalTypeToBridgeDType(lt, dt_out) && dt_out != TENZZA_DTYPE_VARCHAR && dt_out != TENZZA_DTYPE_I128;
+    const ColumnTypeInfo cti = ResolveColumnType(lt);
+    if (!cti.InlineFixed64()) return false;
+    dt_out = cti.dtype; return true;
 }
 
 bool ResolveBareBaseSlotThroughProjs(const Expression &expr, const std::vector<const ExecNode *> &projs, const ExecNode &bc, size_t &slot_out) {
     const Expression *cur = &expr;
     for (size_t p = 0u; p < projs.size(); ++p) {
         size_t idx = 0u;
-        if (!projs[p] || !agg_sink_detail::ResolveExprColSlot(*cur, projs[p]->output_bindings, projs[p]->expressions.size(), idx) || !projs[p]->expressions[idx] || projs[p]->expressions[idx]->return_type != cur->return_type) return false;
+        if (!projs[p] || projs[p]->is_scalar_subquery_error_guard || !agg_sink_detail::ResolveExprColSlot(*cur, projs[p]->output_bindings, projs[p]->expressions.size(), idx) || !projs[p]->expressions[idx] || projs[p]->expressions[idx]->return_type != cur->return_type) return false;
         cur = projs[p]->expressions[idx].get();
     }
     return agg_sink_detail::ResolveExprColSlot(*cur, bc.output_bindings, bc.output_types.size(), slot_out) && bc.output_types[slot_out] == expr.return_type;
@@ -1702,7 +1703,7 @@ bool RewriteFilterExprToBase(const Expression &fexpr, const std::vector<const Ex
 
 bool ResolveFixedCompRleWeightedPlan(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *eff_ov, WeightedDomainPlan &plan_out) {
     const ExecNode *bc = plan_out.base_child;
-    if (!bc || agg_node.groups.size() > 1u || agg_node.expressions.size() > TENZZA_AGG_MAX_AGGS || (eff_ov && eff_ov->min_group_count > 1ULL)) return false;
+    if (!bc || agg_node.groups.size() > 1u || agg_node.expressions.size() > TENZZA_AGG_MAX_AGGS || (eff_ov && (eff_ov->min_group_count > 1ULL || (eff_ov->has_limit && !agg_node.groups.empty())))) return false;
     if (!(bc->kind == ExecNodeKind::SEQ_SCAN || (bc->kind == ExecNodeKind::FILTER && bc->children.size() == 1u && bc->children[0] && bc->children[0]->kind == ExecNodeKind::SEQ_SCAN))) return false;
     if (!state.forced_variant.empty() && !((agg_node.groups.empty() && state.forced_variant == "agg.a0_tree_rle") || (!agg_node.groups.empty() && state.forced_variant == "agg.a4_global_hash"))) return false;
     plan_out.rle_key_base_slots.clear(); plan_out.rle_items.clear();
@@ -1711,8 +1712,8 @@ bool ResolveFixedCompRleWeightedPlan(ExecRuntimeState &state, const ExecNode &ag
         if (!agg_node.groups[k] || !IsFixed64RleLogicalType(agg_node.groups[k]->return_type, kdt) || agg_node.groups[k]->return_type != agg_node.output_types[k] || !ResolveBareBaseSlotThroughProjs(*agg_node.groups[k], plan_out.peeled_projs, *bc, kslot)) return false;
         plan_out.rle_key_base_slots.push_back(kslot);
     }
-    if ((plan_out.rle_synthetic_count = agg_node.expressions.empty())) { plan_out.rle_items.push_back(WeightedDomainRleItem()); plan_out.kind = WeightedDomainKind::FixedCompRle; return true; }
-    size_t k_aggs = 0u;
+    if ((plan_out.rle_synthetic_count = agg_node.expressions.empty())) { if (plan_out.rle_key_base_slots.empty()) return false; plan_out.rle_items.push_back(WeightedDomainRleItem()); plan_out.kind = WeightedDomainKind::FixedCompRle; return true; }
+    size_t k_aggs = 0u; bool any_val_col = false;
     for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
         if (!agg_node.expressions[a] || agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
         const auto &ba = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
@@ -1726,7 +1727,7 @@ bool ResolveFixedCompRleWeightedPlan(ExecRuntimeState &state, const ExecNode &ag
             if (ba.children.size() != 1u || !ba.children[0]) return false;
             const LogicalType &vt = ba.children[0]->return_type; TenzzaDType vdt = TENZZA_DTYPE_I64, rdt = TENZZA_DTYPE_I64;
             if (!IsFixed64RleLogicalType(vt, vdt) || !ResolveBareBaseSlotThroughProjs(*ba.children[0], plan_out.peeled_projs, *bc, it.base_col_slot)) return false;
-            it.has_value_col = true; it.orig_arg_type = vt; ++k_aggs;
+            it.has_value_col = true; any_val_col = true; it.orig_arg_type = vt; ++k_aggs;
             if (fn == "count") { it.agg_op = TENZZA_AGG_OP_COUNT; it.kernel_out_dtype = TENZZA_DTYPE_I64; }
             else if (fn == "sum" || fn == "sum_no_overflow") {
                 const bool fl = (vdt == TENZZA_DTYPE_F32 || vdt == TENZZA_DTYPE_F64);
@@ -1744,7 +1745,7 @@ bool ResolveFixedCompRleWeightedPlan(ExecRuntimeState &state, const ExecNode &ag
         }
         plan_out.rle_items.push_back(std::move(it));
     }
-    if (k_aggs == 0u || k_aggs > TENZZA_AGG_MAX_AGGS) return false;
+    if (k_aggs == 0u || k_aggs > TENZZA_AGG_MAX_AGGS || (plan_out.rle_key_base_slots.empty() && !any_val_col)) return false;
     plan_out.kind = WeightedDomainKind::FixedCompRle; return true;
 }
 
@@ -1784,25 +1785,28 @@ bool ExecuteFixedCompRleWeightedAgg(ExecRuntimeState &state, const ExecNode &agg
         const auto &it = plan.rle_items[i]; TenzzaAggSpec as; std::memset(&as, 0, sizeof(as)); as.agg_op = static_cast<int32_t>(it.agg_op);
         if (it.has_value_col && !map_col(it.base_col_slot, as.value_col_idx)) return false;
         if (it.filter_expr) {
-            DeviceColumn fc = EvaluateExprOnGpu(state, btbl, *it.filter_expr, ExprLoweringSite::AGG_FILTER);
-            if (fc.host_source) { DeviceTable t; t.row_count = fc.row_count; t.device_id = dev; t.columns.push_back(std::move(fc)); EnsureHostTableUploadedToGpu(state, t); fc = std::move(t.columns[0]); }
-            if (fc.IsStoreRef()) EnsureFlatOnGpu(fc, dev);
-            if (fc.dtype != TENZZA_DTYPE_BOOL) fc = CastColumnOnGpu(state, fc, LogicalType::BOOLEAN);
-            owned_fms.push_back(PackBoolColumnToBitmaskOnGpu(fc, dev)); as.has_filter_mask = 1u; as.d_filter_bitmask_or_null = owned_fms.back().As<uint64_t>();
+            try {
+                DeviceColumn fc = EvaluateExprOnGpu(state, btbl, *it.filter_expr, ExprLoweringSite::AGG_FILTER);
+                if (fc.host_source) { DeviceTable t; t.row_count = fc.row_count; t.device_id = dev; t.columns.push_back(std::move(fc)); EnsureHostTableUploadedToGpu(state, t); fc = std::move(t.columns[0]); }
+                if (fc.IsStoreRef()) EnsureFlatOnGpu(fc, dev);
+                if (fc.dtype != TENZZA_DTYPE_BOOL) fc = CastColumnOnGpu(state, fc, LogicalType::BOOLEAN);
+                owned_fms.push_back(PackBoolColumnToBitmaskOnGpu(fc, dev)); as.has_filter_mask = 1u; as.d_filter_bitmask_or_null = owned_fms.back().As<uint64_t>();
+            } catch (const OutOfRangeException &) { if (btbl.has_filter_bitmask) return false; throw; }
+              catch (const ConversionException &) { if (btbl.has_filter_bitmask) return false; throw; }
+              catch (const InvalidInputException &) { if (btbl.has_filter_bitmask) return false; throw; }
+              catch (const FlatVarcharOverflowException &) { if (btbl.has_filter_bitmask) return false; throw; }
         }
         aspecs.push_back(as); oatypes.push_back(it.typed_avg ? LogicalType::HUGEINT : it.orig_return_type); oadtypes.push_back(it.kernel_out_dtype); oavcaps.push_back(0ULL);
         if (it.typed_avg) { typed_avg_slots.push_back(i); TenzzaAggSpec cs = as; cs.agg_op = TENZZA_AGG_OP_COUNT; extra_cnt.push_back(cs); }
-    }
-    if (wviews.empty() && !btbl.columns.empty()) {
-        bool any_fc = false; for (size_t c = 0u; !any_fc && c < btbl.columns.size(); ++c) any_fc = (btbl.columns[c].storage_kind == TENZZA_STORAGE_FIXED_COMP_REF);
-        if (!any_fc) return false;
     }
     for (size_t t = 0u; t < extra_cnt.size(); ++t) { aspecs.push_back(extra_cnt[t]); oatypes.push_back(LogicalType::BIGINT); oadtypes.push_back(TENZZA_DTYPE_I64); oavcaps.push_back(0ULL); }
     TenzzaTableDesc in_tbl; std::memset(&in_tbl, 0, sizeof(in_tbl)); in_tbl.row_count = btbl.row_count; in_tbl.num_cols = static_cast<uint32_t>(wviews.size()); in_tbl.cols = wviews.empty() ? nullptr : &wviews[0];
     TenzzaAggPlanDesc rplan; std::memset(&rplan, 0, sizeof(rplan));
     rplan.num_keys = static_cast<uint32_t>(nk); rplan.keys = kspecs.empty() ? nullptr : &kspecs[0]; rplan.num_aggs = static_cast<uint32_t>(aspecs.size()); rplan.aggs = &aspecs[0];
     rplan.d_global_filter_bitmask_or_null = (btbl.has_filter_bitmask && !btbl.filter_bitmask.Empty()) ? btbl.filter_bitmask.As<uint64_t>() : nullptr;
-    rplan.variant_hint = TENZZA_AGG_VARIANT_AUTO; rplan._pad[0] = 0x52u;
+    rplan.variant_hint = (state.forced_variant == "agg.a0_tree_rle") ? TENZZA_AGG_VARIANT_A0_TREE_RLE : ((state.forced_variant == "agg.a4_global_hash") ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : TENZZA_AGG_VARIANT_AUTO);
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(dev);
+    if (agg_sink_detail::IsHeadroomKnown(live_hr)) rplan.vram_budget_bytes = live_hr;
     uint64_t cap_g = (nk == 0u) ? 1ULL : std::min<uint64_t>(btbl.row_count, std::max<uint64_t>(256ULL, EstimateGroupedAggNdv(state, agg_node, btbl.row_count) + 64ULL));
     std::vector<DeviceColumn> okc, oac; std::vector<TenzzaColumnView> okv, oav; TenzzaAggResultDesc res; bool ran_ok = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -1826,7 +1830,7 @@ bool ExecuteFixedCompRleWeightedAgg(ExecRuntimeState &state, const ExecNode &agg
         for (size_t i = 0u; i < na; ++i) fin.columns.push_back(agg_sink_detail::CastAggColToReturnType(state, std::move(oac[i]), plan.rle_items[i].orig_return_type));
     }
     if (eff_ov && eff_ov->has_limit && !is_tier1) fin = ApplyDeferredDictTopKOnGpu(state, std::move(fin), agg_node, *eff_ov, nk, agg_node.expressions.size());
-    agg_sink_detail::RecordExecutedAggVariantCode(state, is_tier1 ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : res.executed_variant);
+    agg_sink_detail::RecordExecutedAggVariantCode(state, (is_tier1 && res.executed_variant != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : res.executed_variant);
     state.RecordKernelLaunch(1ULL); out_table = std::move(fin); return true;
 }
 
@@ -1835,12 +1839,11 @@ bool ExecuteFixedCompRleWeightedAgg(ExecRuntimeState &state, const ExecNode &agg
 bool ResolveWeightedDomainPlan(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan, const GroupedAggExecOptions *eff_ov, bool allow_dict_weighted, WeightedDomainPlan &plan_out) {
     plan_out = WeightedDomainPlan(); PeelProjectionsBelow(agg_node, 4u, plan_out.peeled_projs, plan_out.base_child);
     if (!plan_out.base_child || agg_node.has_grouping_sets || NodeHasM4GeneralAggregates(agg_node)) return false;
-    if (ResolveFixedCompRleWeightedPlan(state, agg_node, eff_ov, plan_out)) return true;
     if (allow_dict_weighted && !IsAggTier1Base(state, &phys_plan) && state.forced_variant.empty()) {
         std::shared_ptr<WeightedDomainAggPlan> dp(new WeightedDomainAggPlan());
         if (AnalyzeWeightedDomainAggPlan(agg_node, plan_out.peeled_projs, *plan_out.base_child, *dp)) { plan_out.kind = WeightedDomainKind::LocalDict; plan_out.dict_plan = std::move(dp); return true; }
     }
-    return false;
+    return ResolveFixedCompRleWeightedPlan(state, agg_node, eff_ov, plan_out);
 }
 
 bool ExecuteWeightedDomainPlan(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan, const GroupedAggExecOptions *eff_ov, int partition_depth, WeightedDomainPlan &plan, DeviceTable &btbl, DeviceTable &out_table) {

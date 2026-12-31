@@ -685,8 +685,11 @@ __global__ void FixedCompLinearSumKernel(tenzza::storage::internal::FixedCompCur
             const uint64_t nc = (static_cast<uint64_t>(seg.row_count) + kChunk - 1ULL) / kChunk;
             const double cv = raw_to_double(static_cast<uint64_t>(seg.const_val), seg.src_width, seg.is_signed);
             for (uint64_t c = gtid; c < nc; c += stride) {
-                const uint32_t lb = static_cast<uint32_t>(c * kChunk);
-                const uint32_t le = (lb + kChunk < seg.row_count) ? (lb + kChunk) : seg.row_count;
+                const uint64_t lb64 = c * static_cast<uint64_t>(kChunk);
+                const uint32_t lb = static_cast<uint32_t>(lb64);
+                const uint32_t le = (lb64 + kChunk < static_cast<uint64_t>(seg.row_count))
+                                        ? static_cast<uint32_t>(lb64 + kChunk)
+                                        : seg.row_count;
                 const uint64_t w = count_valid_local(seg, lb, le);
                 if (w != 0ULL) { local_sum += cv * static_cast<double>(w); local_cnt += w; }
             }
@@ -735,14 +738,20 @@ int32_t EvalLiftLinearSum(const TenzzaExprLiftSpec *spec, const TenzzaColumnView
             if (entry && entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp &&
                 entry->fixed_comp->total_rows == n &&
                 tenzza::storage::internal::TryBuildFixedCompCursorView(entry->fixed_comp, fcv, true)) {
-                bool has_rle_or_const = false;
+                bool has_rle_or_const = false, width_ok = true;
                 for (const auto &seg : entry->fixed_comp->h_segs) {
+                    if (seg.encoding != TENZZA_FIXED_SEG_CONST_ALL_NULL &&
+                        seg.valid_kind != TENZZA_VALID_ALL_NULL &&
+                        ((inputs[0].dtype == TENZZA_DTYPE_F32 && seg.src_width != 4u) ||
+                         (inputs[0].dtype == TENZZA_DTYPE_F64 && seg.src_width != 8u))) {
+                        width_ok = false; break;
+                    }
                     if (seg.encoding == TENZZA_FIXED_SEG_RLE || seg.encoding == TENZZA_FIXED_SEG_CONST_VAL ||
                         seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) {
-                        has_rle_or_const = true; break;
+                        has_rle_or_const = true;
                     }
                 }
-                if (has_rle_or_const) {
+                if (width_ok && has_rle_or_const) {
                     ScratchSession sess;
                     if (const int32_t orc = sess.Open(4096u, 256u, device_id); orc != TENZZA_EXPR_OK) return orc;
                     double *d_sum_x = sess.AllocZero<double>(1u);
