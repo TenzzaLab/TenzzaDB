@@ -235,7 +235,7 @@ void ZeroEmptyVarcharKeyOffs(TenzzaAggResultDesc *agg_res, uint32_t num_keys, in
 bool RemapExprColumns(const TenzzaExprProgramDesc &src, const std::vector<uint32_t> &col_map,
                       uint32_t new_num_inputs, TenzzaExprProgramDesc &dst) {
     dst = src;
-    dst.num_inputs = new_num_inputs;
+    dst.num_inputs = (new_num_inputs <= 255u) ? static_cast<uint8_t>(new_num_inputs) : 0u;
     const uint16_t nins = std::min<uint16_t>(dst.num_instructions, TENZZA_EXPR_MAX_INSTRUCTIONS);
     for (uint16_t pc = 0u; pc < nins; ++pc) {
         auto &ins = dst.instructions[pc];
@@ -291,6 +291,36 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
     }
     if (!agg_plan || !agg_result_inout || !agg_plan->aggs || !agg_result_inout->out_agg_cols) {
         return TENZZA_JOIN_OK;
+    }
+    for (uint32_t s = 0u; s < num_build_tables; ++s) {
+        if (stage_plans[s].residual_expr_or_null != nullptr &&
+            tenzza::runtime::IsSpecializationsDisabledEffective(
+                stage_plans[s].residual_expr_or_null)) {
+            return TENZZA_JOIN_OK;
+        }
+    }
+    if (agg_plan->keys != nullptr) {
+        const uint32_t nk_chk = std::min<uint32_t>(agg_plan->num_keys, TENZZA_AGG_MAX_KEYS);
+        for (uint32_t k = 0u; k < nk_chk; ++k) {
+            if (agg_plan->keys[k].is_expr != 0u &&
+                agg_plan->keys[k].expr_program_or_null != nullptr &&
+                tenzza::runtime::IsSpecializationsDisabledEffective(
+                    agg_plan->keys[k].expr_program_or_null)) {
+                return TENZZA_JOIN_OK;
+            }
+        }
+    }
+    {
+        const uint32_t na_chk = std::min<uint32_t>(agg_plan->num_aggs, TENZZA_AGG_MAX_AGGS);
+        for (uint32_t a = 0u; a < na_chk; ++a) {
+            if (agg_plan->aggs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
+                agg_plan->aggs[a].has_expr_input != 0u &&
+                agg_plan->aggs[a].expr_input_or_null != nullptr &&
+                tenzza::runtime::IsSpecializationsDisabledEffective(
+                    agg_plan->aggs[a].expr_input_or_null)) {
+                return TENZZA_JOIN_OK;
+            }
+        }
     }
     if (agg_plan->has_limit != 0u || agg_plan->num_keys > tenzza::jit::kStageMaxKeys ||
         agg_plan->num_aggs == 0u) {
@@ -710,6 +740,7 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
 
     if (stage_rc != TENZZA_AGG_OK) {
         handled_out = true;
+        if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
         return MapAggStatusToJoinStatus(static_cast<int32_t>(stage_rc));
     }
 
@@ -872,7 +903,8 @@ int32_t RunCoreJoinWithRetry(const TenzzaTableDesc *build_tbl,
     TenzzaJoinPlanDesc eff_plan = *plan;
     eff_plan.enable_zero_mat_agg_sink = 0u;
     eff_plan.chained_agg_plan_or_null = nullptr;
-    eff_plan.plan_flags &= static_cast<uint8_t>(~TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT);
+    eff_plan.max_output_pairs = 0ULL;
+    eff_plan.plan_flags &= static_cast<uint8_t>(TENZZA_JOIN_PLAN_FLAG_BUILD_DEDUP);
     if (probe_fmask_or_null != nullptr) {
         eff_plan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK;
     }
@@ -923,8 +955,14 @@ int32_t ExecuteJoinZeroMatTwoStepGpu(const TenzzaTableDesc *build_tables,
         TenzzaJoinPlanDesc mark_plan = stage_plans[0];
         mark_plan.enable_zero_mat_agg_sink = 0u;
         mark_plan.chained_agg_plan_or_null = nullptr;
-        mark_plan.plan_flags &= static_cast<uint8_t>(~TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT);
+        mark_plan.max_output_pairs = 0ULL;
+        mark_plan.plan_flags &= static_cast<uint8_t>(TENZZA_JOIN_PLAN_FLAG_BUILD_DEDUP);
         TenzzaJoinResultDesc mark_res{};
+        if (agg_plan->d_global_filter_bitmask_or_null != nullptr) {
+            mark_plan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK;
+            mark_res.d_probe_row_ids_out = const_cast<int32_t *>(
+                reinterpret_cast<const int32_t *>(agg_plan->d_global_filter_bitmask_or_null));
+        }
         tenzza::runtime::StreamScopedDeviceBuf mv_buf(device_id, nullptr);
         tenzza::runtime::StreamScopedDeviceBuf mvb_buf(device_id, nullptr);
         if (prows > 0ULL) {
@@ -986,7 +1024,10 @@ int32_t ExecuteJoinZeroMatTwoStepGpu(const TenzzaTableDesc *build_tables,
 
         const int32_t arc =
             tenzza_agg_eval_fused(probe_table, &eff_agg_plan, nullptr, agg_result_inout, device_id);
-        if (arc != TENZZA_AGG_OK) return MapAggStatusToJoinStatus(arc);
+        if (arc != TENZZA_AGG_OK) {
+            if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+            return MapAggStatusToJoinStatus(arc);
+        }
         agg_result_inout->partitions_processed =
             std::max<uint32_t>(1u, agg_result_inout->partitions_processed);
         ZeroEmptyVarcharKeyOffs(agg_result_inout, agg_plan->num_keys, device_id);
@@ -1164,8 +1205,8 @@ int32_t ExecuteJoinZeroMatTwoStepGpu(const TenzzaTableDesc *build_tables,
             const int32_t jrc = RunCoreJoinWithRetry(
                 &build_tables[s], &cur_probe, &step_plan, nullptr, need_b_rids, device_id,
                 step_p_buf, step_b_buf, jres);
-            stage_gather_pool.preparing = false;
             if (jrc != TENZZA_JOIN_OK) return jrc;
+            stage_gather_pool.preparing = false;
 
             max_chain_seen = std::max(max_chain_seen, jres.max_chain_len_observed);
             bloom_pruned_sum += jres.bloom_pruned_rows;
@@ -1342,7 +1383,10 @@ int32_t ExecuteJoinZeroMatTwoStepGpu(const TenzzaTableDesc *build_tables,
 
     const int32_t arc =
         tenzza_agg_eval_fused(&gathered_table, &eff_agg_plan, nullptr, agg_result_inout, device_id);
-    if (arc != TENZZA_AGG_OK) return MapAggStatusToJoinStatus(arc);
+    if (arc != TENZZA_AGG_OK) {
+        if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+        return MapAggStatusToJoinStatus(arc);
+    }
 
     if (agg_result_inout->d_rep_row_ids_out != nullptr &&
         agg_result_inout->out_num_groups > 0ULL &&
@@ -1421,9 +1465,22 @@ int32_t ExecuteJoinZeroMatAggSink(const TenzzaTableDesc *build_tables,
         if (stage_plans[s].num_keys == 0u || !stage_plans[s].keys) {
             return TENZZA_JOIN_ERR_INVALID_ARG;
         }
+        if (stage_plans[s].residual_expr_or_null != nullptr &&
+            stage_plans[s].residual_expr_or_null->collation_is_non_binary != 0u) {
+            return TENZZA_JOIN_ERR_NON_BINARY_COLLATION;
+        }
         for (uint32_t k = 0u; k < stage_plans[s].num_keys; ++k) {
-            if (stage_plans[s].keys[k].collation_is_non_binary != 0u) {
+            const auto &ks = stage_plans[s].keys[k];
+            if (ks.collation_is_non_binary != 0u) {
                 return TENZZA_JOIN_ERR_NON_BINARY_COLLATION;
+            }
+            if (ks.has_expr_key != 0u) {
+                if ((ks.build_expr_or_null != nullptr &&
+                     ks.build_expr_or_null->collation_is_non_binary != 0u) ||
+                    (ks.probe_expr_or_null != nullptr &&
+                     ks.probe_expr_or_null->collation_is_non_binary != 0u)) {
+                    return TENZZA_JOIN_ERR_NON_BINARY_COLLATION;
+                }
             }
         }
         bbase[s + 1u] = bbase[s] + build_tables[s].num_cols;
