@@ -1092,8 +1092,583 @@ __global__ void LocalMapSlotsToGidsKernel(const uint32_t *d_row_slots, const uin
     }
 }
 
+// ---------------------------------------------------------------------------
+// 2-Level Per-RG LocalDict SMEM Pre-Aggregation (Zero N*4B Global Code Alloc)
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kLocalDictTwoLevelMaxRgEntries = 4096u;
+constexpr uint32_t kLocalDictTwoLevelMaxSmemBytes = 45056u;
+
+__host__ __device__ inline uint32_t LocalDictAggWordsForOp(const GaggAggDesc &ad) {
+    if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR || ad.agg_op == TENZZA_AGG_OP_COUNT) return 1u;
+    if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 ||
+        (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
+        return 4u;
+    }
+    if (ad.agg_op == TENZZA_AGG_OP_SUM_F64 || ad.agg_op == TENZZA_AGG_OP_AVG ||
+        ad.agg_op == TENZZA_AGG_OP_MIN || ad.agg_op == TENZZA_AGG_OP_MAX) {
+        return 2u;
+    }
+    return 0u;
+}
+
+__host__ __device__ inline uint32_t LocalDictComputeLayout(const GaggAggSet &aggs,
+                                                           uint16_t agg_off[TENZZA_AGG_MAX_AGGS]) {
+    uint32_t off = 0u;
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        agg_off[a] = static_cast<uint16_t>(off);
+        const uint32_t w = LocalDictAggWordsForOp(aggs.aggs[a]);
+        if (w == 0u) return 0u;
+        off += w;
+    }
+    return off;
+}
+
+__device__ inline void AtomicAddI192(uint64_t *lo_ptr, uint64_t *hi_ptr, uint64_t *ext_ptr,
+                                     uint64_t v_lo, uint64_t v_hi, uint64_t v_ext) {
+    uint64_t c0 = 0ULL;
+    if (v_lo != 0ULL) {
+        const uint64_t old_lo = AtomicAddU64(lo_ptr, v_lo);
+        if ((old_lo + v_lo) < old_lo) c0 = 1ULL;
+    }
+    uint64_t c1 = 0ULL;
+    if (v_hi != 0ULL) {
+        const uint64_t old_hi = AtomicAddU64(hi_ptr, v_hi);
+        if ((old_hi + v_hi) < old_hi) c1 += 1ULL;
+    }
+    if (c0 != 0ULL && AtomicAddU64(hi_ptr, 1ULL) == 0xFFFFFFFFFFFFFFFFULL) c1 += 1ULL;
+    if (const uint64_t ext_delta = v_ext + c1; ext_delta != 0ULL) AtomicAddU64(ext_ptr, ext_delta);
+}
+
+__device__ inline void LocalDictInitPool(const GaggAggSet &aggs,
+                                         const uint16_t agg_off[TENZZA_AGG_MAX_AGGS],
+                                         uint64_t *s_pool, uint32_t stride_slots) {
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        const uint32_t w = LocalDictAggWordsForOp(ad);
+        const uint32_t base = static_cast<uint32_t>(agg_off[a]) * stride_slots;
+        for (uint32_t f = 0u; f < w; ++f) {
+            const uint64_t init_val =
+                (ad.agg_op == TENZZA_AGG_OP_MIN && f == 0u) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+            uint64_t *dst = s_pool + base + f * stride_slots;
+            for (uint32_t s = tid; s < stride_slots; s += kBlockThreads) dst[s] = init_val;
+        }
+    }
+}
+
+__device__ inline void LocalDictAccumRowIntoPool(const GaggAggSet &aggs,
+                                                 const uint16_t agg_off[TENZZA_AGG_MAX_AGGS],
+                                                 uint64_t *s_pool, uint32_t stride_slots,
+                                                 uint32_t slot, uint32_t row) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
+        uint64_t *base = s_pool + static_cast<uint32_t>(agg_off[a]) * stride_slots;
+        if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
+            AtomicAddU64(&base[slot], 1ULL);
+            continue;
+        }
+        if (!ColRowValidFixed(ad.val_col, row)) continue;
+        if (ad.agg_op == TENZZA_AGG_OP_COUNT) {
+            AtomicAddU64(&base[slot], 1ULL);
+        } else if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 ||
+                   (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
+            AtomicAddI128Checked(&base[slot], &base[stride_slots + slot],
+                                 &base[2u * stride_slots + slot],
+                                 LoadNumericAsI128Fixed(ad.val_col, row));
+            AtomicAddU64(&base[3u * stride_slots + slot], 1ULL);
+        } else if (ad.agg_op == TENZZA_AGG_OP_SUM_F64 || ad.agg_op == TENZZA_AGG_OP_AVG) {
+            AtomicAddF64(reinterpret_cast<double *>(&base[slot]),
+                         LoadNumericAsDoubleFixed(ad.val_col, row));
+            AtomicAddU64(&base[stride_slots + slot], 1ULL);
+        } else if (ad.agg_op == TENZZA_AGG_OP_MIN || ad.agg_op == TENZZA_AGG_OP_MAX) {
+            const uint64_t ok = EncodeTotalOrderKey64Fixed(ad.val_col, row);
+            if (ad.agg_op == TENZZA_AGG_OP_MIN) AtomicMinU64(&base[slot], ok);
+            else AtomicMaxU64(&base[slot], ok);
+            AtomicUpdateMinMaxTag(&base[stride_slots + slot],
+                                  EncodeMinMaxRowTagFixed(ad.val_col, row));
+        }
+    }
+}
+
+__device__ inline void LocalDictMergeSingleAggToSoa(const GaggAggDesc &ad, const AggSoaPtrs &p,
+                                                    uint32_t dst_slot, uint64_t u0, uint64_t u1,
+                                                    uint64_t u2, uint64_t u3, double f0) {
+    if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR || ad.agg_op == TENZZA_AGG_OP_COUNT) {
+        if (u0 != 0ULL) AtomicAddU64(&p.u64_a[dst_slot], u0);
+    } else if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 ||
+               (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
+        if (u3 != 0ULL) {
+            AtomicAddI192(&p.u64_a[dst_slot], &p.u64_b[dst_slot], &p.u64_c[dst_slot], u0, u1, u2);
+            AtomicAddU64(&p.u64_d[dst_slot], u3);
+        }
+    } else if (ad.agg_op == TENZZA_AGG_OP_SUM_F64 || ad.agg_op == TENZZA_AGG_OP_AVG) {
+        if (u1 != 0ULL) {
+            AtomicAddF64(&p.f64_a[dst_slot], f0);
+            AtomicAddU64(&p.u64_b[dst_slot], u1);
+        }
+    } else if (ad.agg_op == TENZZA_AGG_OP_MIN || ad.agg_op == TENZZA_AGG_OP_MAX) {
+        if (u1 != 0ULL) {
+            if (ad.agg_op == TENZZA_AGG_OP_MIN) AtomicMinU64(&p.u64_a[dst_slot], u0);
+            else AtomicMaxU64(&p.u64_a[dst_slot], u0);
+            AtomicUpdateMinMaxTag(&p.u64_b[dst_slot], u1);
+        }
+    }
+}
+
+__device__ inline void LocalDictMergePoolSlotToSoa(const GaggAggSet &aggs,
+                                                   const uint16_t agg_off[TENZZA_AGG_MAX_AGGS],
+                                                   const uint64_t *s_pool, uint32_t stride_slots,
+                                                   uint32_t src_slot, const AggSoaSet &dst_soa,
+                                                   uint32_t dst_slot) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        const uint32_t w = LocalDictAggWordsForOp(ad);
+        const uint64_t *b = s_pool + static_cast<uint32_t>(agg_off[a]) * stride_slots;
+        const uint64_t u0 = b[src_slot];
+        const uint64_t u1 = (w >= 2u) ? b[stride_slots + src_slot] : 0ULL;
+        const uint64_t u2 = (w >= 4u) ? b[2u * stride_slots + src_slot] : 0ULL;
+        const uint64_t u3 = (w >= 4u) ? b[3u * stride_slots + src_slot] : 0ULL;
+        const double f0 = (ad.agg_op == TENZZA_AGG_OP_SUM_F64 ||
+                           (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg == 0u))
+                              ? *reinterpret_cast<const double *>(&b[src_slot])
+                              : 0.0;
+        LocalDictMergeSingleAggToSoa(ad, dst_soa.ptrs[a], dst_slot, u0, u1, u2, u3, f0);
+    }
+}
+
+__device__ inline void LocalDictMergeSoaSlotToSoa(const GaggAggSet &aggs, const AggSoaSet &src_soa,
+                                                  uint32_t src_slot, const AggSoaSet &dst_soa,
+                                                  uint32_t dst_slot) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        const AggSoaPtrs &sp = src_soa.ptrs[a];
+        const uint64_t u0 = sp.u64_a ? sp.u64_a[src_slot] : 0ULL;
+        const uint64_t u1 = sp.u64_b ? sp.u64_b[src_slot] : 0ULL;
+        const uint64_t u2 = sp.u64_c ? sp.u64_c[src_slot] : 0ULL;
+        const uint64_t u3 = sp.u64_d ? sp.u64_d[src_slot] : 0ULL;
+        const double f0 = sp.f64_a ? sp.f64_a[src_slot] : 0.0;
+        LocalDictMergeSingleAggToSoa(ad, dst_soa.ptrs[a], dst_slot, u0, u1, u2, u3, f0);
+    }
+}
+
+__device__ inline uint64_t LocalDictResolveCodeHash64(const GaggFlexVarcharRef &fref,
+                                                      uint32_t seg_idx, uint32_t code) {
+    uint64_t term = 0xD1B54A32D192ED03ULL;
+    if (code != 0u) {
+        bool used_eph = false;
+        if (fref.d_ephemeral_dict_h64 != nullptr && fref.d_ephemeral_seg_dict_base != nullptr &&
+            seg_idx < fref.ephemeral_num_segs) {
+            const uint32_t seg_base = ReadOnlyLoadU32(&fref.d_ephemeral_seg_dict_base[seg_idx]);
+            if (seg_base != 0xFFFFFFFFu) {
+                term = ReadOnlyLoadU64(&fref.d_ephemeral_dict_h64[seg_base + code]);
+                used_eph = true;
+            }
+        }
+        if (!used_eph) {
+            const uint64_t *sym = nullptr;
+            const uint8_t *slen = nullptr;
+            const auto sp =
+                ReadVNativeDictSpanByCodeWithSym(fref.flex.vn, seg_idx, code, sym, slen);
+            if (sp.is_null == 0u) term = FastVNativeRowHash64Dev(sp, sym, slen);
+        }
+    }
+    const uint64_t h = CombineHash64(0x243F6A8885A308D3ULL, term);
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+__device__ inline uint32_t LocalDictProbeOrInsertGlobalSlot(const GaggDeviceCol &key_col,
+                                                            uint32_t rep_row, uint64_t h64,
+                                                            uint64_t *d_entries, uint64_t cap_mask,
+                                                            uint64_t max_probe) {
+    const uint32_t tag = static_cast<uint32_t>(h64 >> 32u);
+    const uint64_t desired = (static_cast<uint64_t>(tag) << 32u) | static_cast<uint64_t>(rep_row);
+    for (uint64_t step = 0ULL; step < max_probe; ++step) {
+        const uint64_t sl = (h64 + step) & cap_mask;
+        uint64_t cur = AtomicLoadU64(&d_entries[sl]);
+        if (cur == kEmptyEntryU64) {
+            const uint64_t prev = AtomicCasU64(&d_entries[sl], kEmptyEntryU64, desired);
+            if (prev == kEmptyEntryU64) return static_cast<uint32_t>(sl);
+            cur = prev;
+        }
+        if (static_cast<uint32_t>(cur >> 32u) == tag &&
+            VarcharRowsEqual(key_col, static_cast<uint32_t>(cur & 0xFFFFFFFFULL), rep_row)) {
+            return static_cast<uint32_t>(sl);
+        }
+    }
+    return kEmptyRowId;
+}
+
+// Level-1 + Level-2 Fused Direct-SMEM Per-RG LocalDict Pre-Agg Kernel.
+__launch_bounds__(256)
+__global__ void LocalDictRgDirectSmemTwoLevelKernel(
+    GaggDeviceCol key_col, GaggAggSet aggs, const uint64_t *global_filter, uint32_t chunks_per_seg,
+    uint64_t *d_entries, AggSoaSet slot_soa, uint64_t cap_mask, uint64_t max_probe,
+    uint32_t *d_need_grow) {
+    extern __shared__ uint64_t s_dyn[];
+    __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t seg_idx = blockIdx.y;
+    const auto &fref = *key_col.d_flex;
+    const auto &vn = fref.flex.vn;
+    const auto &seg = vn.d_segs[seg_idx];
+    const uint32_t d_rg = (seg.num_entries > 0u) ? seg.num_entries : 1u;
+    if (tid == 0u) (void)LocalDictComputeLayout(aggs, s_agg_off);
+    __syncthreads();
+
+    auto *s_rep = reinterpret_cast<uint32_t *>(s_dyn);
+    uint64_t *s_pool = s_dyn + ((d_rg + 1u) >> 1u);
+    for (uint32_t c = tid; c < d_rg; c += kBlockThreads) s_rep[c] = kEmptyRowId;
+    LocalDictInitPool(aggs, s_agg_off, s_pool, d_rg);
+    __syncthreads();
+
+    const uint32_t rows_per_chunk = (seg.row_count + chunks_per_seg - 1u) / chunks_per_seg;
+    const uint32_t r_beg = blockIdx.x * rows_per_chunk;
+    const uint32_t r_end =
+        (r_beg + rows_per_chunk < seg.row_count) ? (r_beg + rows_per_chunk) : seg.row_count;
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+    const uint64_t seg_row_start = seg.row_start;
+    for (uint32_t r_in = r_beg + tid; r_in < r_end; r_in += kBlockThreads) {
+        const uint32_t r32 = static_cast<uint32_t>(seg_row_start + static_cast<uint64_t>(r_in));
+        if (global_filter != nullptr && !RowIsValid(global_filter, r32)) continue;
+        const uint32_t code = sv.ReadCode(r_in);
+        atomicMin(&s_rep[code], r32);
+        LocalDictAccumRowIntoPool(aggs, s_agg_off, s_pool, d_rg, code, r32);
+    }
+    __syncthreads();
+
+    for (uint32_t c = tid; c < d_rg; c += kBlockThreads) {
+        if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) break;
+        const uint32_t rep = s_rep[c];
+        if (rep == kEmptyRowId) continue;
+        const uint64_t h64 = LocalDictResolveCodeHash64(fref, seg_idx, c);
+        const uint32_t sl =
+            LocalDictProbeOrInsertGlobalSlot(key_col, rep, h64, d_entries, cap_mask, max_probe);
+        if (sl == kEmptyRowId) {
+            atomicOr(d_need_grow, 1u);
+            break;
+        }
+        LocalDictMergePoolSlotToSoa(aggs, s_agg_off, s_pool, d_rg, c, slot_soa, sl);
+    }
+}
+
+// Level-1 Tiled SMEM Combiner Kernel (used when D_rg <= 4096 exceeds direct 44 KiB SMEM).
+__launch_bounds__(256)
+__global__ void LocalDictRgSmemCombLevel1Kernel(
+    GaggDeviceCol key_col, GaggAggSet aggs, const uint64_t *global_filter,
+    const uint32_t *d_seg_entry_off, uint32_t chunks_per_seg, uint32_t smem_cap,
+    uint32_t *d_rg_rep, AggSoaSet rg_soa) {
+    extern __shared__ uint64_t s_dyn[];
+    __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t seg_idx = blockIdx.y;
+    const auto &fref = *key_col.d_flex;
+    const auto &vn = fref.flex.vn;
+    const auto &seg = vn.d_segs[seg_idx];
+    const uint32_t seg_entry_base = d_seg_entry_off[seg_idx];
+    if (tid == 0u) (void)LocalDictComputeLayout(aggs, s_agg_off);
+    __syncthreads();
+
+    auto *s_code = reinterpret_cast<uint32_t *>(s_dyn);
+    auto *s_rep = s_code + smem_cap;
+    uint64_t *s_pool = s_dyn + smem_cap;
+    for (uint32_t s = tid; s < smem_cap; s += kBlockThreads) {
+        s_code[s] = kEmptyRowId;
+        s_rep[s] = kEmptyRowId;
+    }
+    LocalDictInitPool(aggs, s_agg_off, s_pool, smem_cap);
+    __syncthreads();
+
+    const uint32_t smem_mask = smem_cap - 1u;
+    const uint32_t rows_per_chunk = (seg.row_count + chunks_per_seg - 1u) / chunks_per_seg;
+    const uint32_t r_beg = blockIdx.x * rows_per_chunk;
+    const uint32_t r_end =
+        (r_beg + rows_per_chunk < seg.row_count) ? (r_beg + rows_per_chunk) : seg.row_count;
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+    const uint64_t seg_row_start = seg.row_start;
+    for (uint32_t r_in = r_beg + tid; r_in < r_end; r_in += kBlockThreads) {
+        const uint32_t r32 = static_cast<uint32_t>(seg_row_start + static_cast<uint64_t>(r_in));
+        if (global_filter != nullptr && !RowIsValid(global_filter, r32)) continue;
+        const uint32_t code = sv.ReadCode(r_in);
+        const uint32_t slot = code & smem_mask;
+        uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_code[slot]);
+        if (cur == kEmptyRowId) {
+            const uint32_t prev = atomicCAS(&s_code[slot], kEmptyRowId, code);
+            cur = (prev == kEmptyRowId) ? code : prev;
+        }
+        if (cur == code) {
+            atomicMin(&s_rep[slot], r32);
+            LocalDictAccumRowIntoPool(aggs, s_agg_off, s_pool, smem_cap, slot, r32);
+        } else {
+            const uint32_t eidx = seg_entry_base + code;
+            atomicMin(&d_rg_rep[eidx], r32);
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                AtomicAccumulateSingleAggToSoa(aggs.aggs[a], rg_soa.ptrs[a], eidx, r32);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t s = tid; s < smem_cap; s += kBlockThreads) {
+        const uint32_t code = s_code[s];
+        const uint32_t rep = s_rep[s];
+        if (code == kEmptyRowId || rep == kEmptyRowId) continue;
+        const uint32_t eidx = seg_entry_base + code;
+        atomicMin(&d_rg_rep[eidx], rep);
+        LocalDictMergePoolSlotToSoa(aggs, s_agg_off, s_pool, smem_cap, s, rg_soa, eidx);
+    }
+}
+
+// Level-2 Cross-RG Merge Kernel (O(sum(D_rg)) threads): merges active RG entries into global HT.
+__launch_bounds__(256)
+__global__ void LocalDictMergeRgEntriesLevel2Kernel(
+    GaggDeviceCol key_col, GaggAggSet aggs, const uint32_t *d_seg_entry_off,
+    const uint32_t *d_rg_rep, AggSoaSet rg_soa, uint64_t *d_entries, AggSoaSet slot_soa,
+    uint64_t cap_mask, uint64_t max_probe, uint32_t *d_need_grow) {
+    const uint32_t seg_idx = blockIdx.y;
+    const uint32_t code = blockIdx.x * kBlockThreads + threadIdx.x;
+    const auto &fref = *key_col.d_flex;
+    const auto &seg = fref.flex.vn.d_segs[seg_idx];
+    const uint32_t d_rg = (seg.num_entries > 0u) ? seg.num_entries : 1u;
+    if (code >= d_rg || *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
+    const uint32_t eidx = d_seg_entry_off[seg_idx] + code;
+    const uint32_t rep = d_rg_rep[eidx];
+    if (rep == kEmptyRowId) return;
+    const uint64_t h64 = LocalDictResolveCodeHash64(fref, seg_idx, code);
+    const uint32_t sl =
+        LocalDictProbeOrInsertGlobalSlot(key_col, rep, h64, d_entries, cap_mask, max_probe);
+    if (sl == kEmptyRowId) {
+        atomicOr(d_need_grow, 1u);
+        return;
+    }
+    LocalDictMergeSoaSlotToSoa(aggs, rg_soa, eidx, slot_soa, sl);
+}
+
 
 } // namespace
+
+// Engine-side 2-level per-RG LocalDict SMEM pre-aggregation (zero N*4B global code allocation).
+int32_t TryAggregateLocalDictTwoLevelSmem(
+    hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx,
+    const uint32_t *d_row_ids_or_null, uint64_t num_rows, const uint64_t *global_filter_or_null,
+    uint64_t expected_ndv, uint64_t &out_groups, DeviceBuf &d_rep_rows_out,
+    DeviceBuf &d_soa_buf_out, AggSoaSet &soa_out, ScratchBudgetTracker &tracker,
+    DeviceBuf *d_row_gids_out, std::vector<DeviceBuf> *deferred_free_or_null, bool skip_distinct,
+    bool &handled_out) {
+    handled_out = false;
+    if (num_rows == 0ULL || d_row_ids_or_null != nullptr || d_row_gids_out != nullptr ||
+        ctx.keys.num_keys != 1u || ctx.has_any_var || (ctx.has_any_distinct && !skip_distinct) ||
+        ctx.aggs.num_aggs == 0u || ctx.aggs.num_aggs > TENZZA_AGG_MAX_AGGS) {
+        return TENZZA_AGG_OK;
+    }
+    const GaggDeviceCol &key_col = ctx.keys.cols[0];
+    const auto *vn = ctx.key_host_vnative[0];
+    if (key_col.is_flex_varchar != 1u || key_col.d_flex == nullptr || vn == nullptr ||
+        vn->num_segs == 0u || vn->num_segs > 65535u || vn->h_segs.size() != vn->num_segs ||
+        vn->total_rows != num_rows) {
+        return TENZZA_AGG_OK;
+    }
+
+    uint16_t agg_off[TENZZA_AGG_MAX_AGGS]{};
+    const uint32_t wps = LocalDictComputeLayout(ctx.aggs, agg_off);
+    if (wps == 0u) return TENZZA_AGG_OK;
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = ctx.aggs.aggs[a];
+        if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) return TENZZA_AGG_OK;
+        if (ad.agg_op != TENZZA_AGG_OP_COUNT_STAR &&
+            (ad.val_col.is_flex_varchar != 0u || ad.val_col.data == nullptr ||
+             ((ad.agg_op == TENZZA_AGG_OP_MIN || ad.agg_op == TENZZA_AGG_OP_MAX) &&
+              IsRowIdMinMaxCol(ad.val_col)))) {
+            return TENZZA_AGG_OK;
+        }
+    }
+
+    std::vector<uint32_t> h_seg_entry_off(vn->num_segs + 1u, 0u);
+    uint32_t max_d_rg = 0u;
+    uint32_t max_seg_rows = 0u;
+    uint64_t total_entries = 0ULL;
+    for (uint32_t s = 0u; s < vn->num_segs; ++s) {
+        const auto &seg = vn->h_segs[s];
+        if (!tenzza::storage::IsStrictDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens)) {
+            return TENZZA_AGG_OK;
+        }
+        const uint32_t d_rg = (seg.num_entries > 0u) ? seg.num_entries : 1u;
+        if (d_rg > kLocalDictTwoLevelMaxRgEntries) return TENZZA_AGG_OK;
+        h_seg_entry_off[s] = static_cast<uint32_t>(total_entries);
+        total_entries += static_cast<uint64_t>(d_rg);
+        if (total_entries > 16777216ULL) return TENZZA_AGG_OK;
+        max_d_rg = std::max(max_d_rg, d_rg);
+        max_seg_rows = std::max(max_seg_rows, seg.row_count);
+    }
+    h_seg_entry_off[vn->num_segs] = static_cast<uint32_t>(total_entries);
+    if (total_entries == 0ULL || total_entries > num_rows + static_cast<uint64_t>(vn->num_segs)) {
+        return TENZZA_AGG_OK;
+    }
+
+    const size_t direct_smem_bytes =
+        static_cast<size_t>((max_d_rg + 1u) >> 1u) * sizeof(uint64_t) +
+        static_cast<size_t>(max_d_rg) * static_cast<size_t>(wps) * sizeof(uint64_t);
+    const bool use_direct_smem = (direct_smem_bytes <= kLocalDictTwoLevelMaxSmemBytes);
+
+    uint32_t comb_smem_cap = 0u;
+    size_t comb_smem_bytes = 0u;
+    if (!use_direct_smem) {
+        const size_t bytes_per_slot = (static_cast<size_t>(wps) + 1u) * sizeof(uint64_t);
+        const uint32_t max_slots =
+            static_cast<uint32_t>(kLocalDictTwoLevelMaxSmemBytes / bytes_per_slot);
+        comb_smem_cap = 512u;
+        while (comb_smem_cap > 32u && comb_smem_cap > max_slots) comb_smem_cap >>= 1u;
+        if (comb_smem_cap < 32u || comb_smem_cap > max_slots) return TENZZA_AGG_OK;
+        comb_smem_bytes = static_cast<size_t>(comb_smem_cap) * bytes_per_slot;
+        const size_t rg_soa_est =
+            EstimateAggSoaBytes(ctx.aggs, total_entries, false, true) +
+            static_cast<size_t>(total_entries) * sizeof(uint32_t);
+        if (static_cast<uint64_t>(rg_soa_est) > kFusedMultiAggMaxSoaBytes ||
+            (tracker.budget_bytes > 0ULL && !tracker.CanReserve(rg_soa_est + 65536u))) {
+            return TENZZA_AGG_OK;
+        }
+    }
+
+    uint32_t chunks_per_seg = 1u;
+    if (vn->num_segs < 64u && max_seg_rows >= 32768u) {
+        chunks_per_seg = std::min<uint32_t>(
+            std::min<uint32_t>(32u, std::max<uint32_t>(1u, 128u / vn->num_segs)),
+            std::max<uint32_t>(1u, max_seg_rows / 16384u));
+    }
+
+    DeviceBuf d_flags, d_seg_entry_off, d_rg_rep, d_rg_soa_buf, d_entries, d_slot_soa_buf;
+    StreamSyncGuard stream_guard;
+    if (!d_flags.Alloc(sizeof(uint32_t) * 2u, &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+
+    AggSoaSet rg_soa{};
+    if (!use_direct_smem) {
+        const size_t off_bytes = h_seg_entry_off.size() * sizeof(uint32_t);
+        const size_t rep_bytes = static_cast<size_t>(total_entries) * sizeof(uint32_t);
+        const size_t rg_soa_bytes = EstimateAggSoaBytes(ctx.aggs, total_entries, false, true);
+        if (!d_seg_entry_off.Alloc(off_bytes, &tracker) || !d_rg_rep.Alloc(rep_bytes, &tracker) ||
+            !d_rg_soa_buf.Alloc(rg_soa_bytes, &tracker)) {
+            return TENZZA_AGG_OK;
+        }
+        BumpAlloc rba(d_rg_soa_buf.As<uint8_t>(), d_rg_soa_buf.bytes);
+        if (!AllocAndInitAggSoa(ctx.aggs, total_entries, rba, stream, rg_soa, false, true) ||
+            !StageH2DAsync(d_seg_entry_off.ptr, h_seg_entry_off.data(), off_bytes, stream) ||
+            HipFail(hipMemsetAsync(d_rg_rep.ptr, 0xFF, rep_bytes, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        stream_guard.Arm(stream);
+        dim3 grid1(chunks_per_seg, vn->num_segs, 1u);
+        LocalDictRgSmemCombLevel1Kernel<<<grid1, kBlockThreads, comb_smem_bytes, stream>>>(
+            key_col, ctx.aggs, global_filter_or_null, d_seg_entry_off.As<uint32_t>(),
+            chunks_per_seg, comb_smem_cap, d_rg_rep.As<uint32_t>(), rg_soa);
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+
+    const uint64_t seed_ndv = std::max<uint64_t>(
+        static_cast<uint64_t>(max_d_rg),
+        (expected_ndv > 0ULL) ? std::min<uint64_t>(expected_ndv, total_entries) : 64ULL);
+    const uint64_t max_ht = NextPow2(std::max<uint64_t>(128ULL, total_entries * 4ULL));
+    uint64_t ht_cap = std::min<uint64_t>(max_ht, NextPow2(std::max<uint64_t>(64ULL, seed_ndv * 2ULL)));
+
+    AggSoaSet slot_soa{};
+    uint32_t ng = 0u;
+    for (;;) {
+        const size_t slot_soa_bytes = EstimateAggSoaBytes(ctx.aggs, ht_cap, false, true);
+        if (ht_cap > kFusedMultiAggMaxCap ||
+            static_cast<uint64_t>(slot_soa_bytes) > kFusedMultiAggMaxSoaBytes ||
+            (tracker.budget_bytes > 0ULL &&
+             !tracker.CanReserve(slot_soa_bytes + static_cast<size_t>(ht_cap) * sizeof(uint64_t) +
+                                 65536u)) ||
+            !d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+            !d_slot_soa_buf.Alloc(slot_soa_bytes, &tracker)) {
+            return TENZZA_AGG_OK;
+        }
+        BumpAlloc sba(d_slot_soa_buf.As<uint8_t>(), d_slot_soa_buf.bytes);
+        if (!AllocAndInitAggSoa(ctx.aggs, ht_cap, sba, stream, slot_soa, false, true) ||
+            HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                   static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+            HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 2u, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        stream_guard.Arm(stream);
+        auto *flags = d_flags.As<uint32_t>();
+        const uint64_t max_probe = (ht_cap >= max_ht) ? ht_cap : std::min<uint64_t>(ht_cap, 256ULL);
+        if (use_direct_smem) {
+            dim3 grid(chunks_per_seg, vn->num_segs, 1u);
+            LocalDictRgDirectSmemTwoLevelKernel<<<grid, kBlockThreads, direct_smem_bytes, stream>>>(
+                key_col, ctx.aggs, global_filter_or_null, chunks_per_seg, d_entries.As<uint64_t>(),
+                slot_soa, ht_cap - 1ULL, max_probe, &flags[0]);
+        } else {
+            const uint32_t bx = std::max<uint32_t>(1u, (max_d_rg + kBlockThreads - 1u) / kBlockThreads);
+            dim3 grid2(bx, vn->num_segs, 1u);
+            LocalDictMergeRgEntriesLevel2Kernel<<<grid2, kBlockThreads, 0, stream>>>(
+                key_col, ctx.aggs, d_seg_entry_off.As<uint32_t>(), d_rg_rep.As<uint32_t>(), rg_soa,
+                d_entries.As<uint64_t>(), slot_soa, ht_cap - 1ULL, max_probe, &flags[0]);
+        }
+        LocalCountOccupiedKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)), kBlockThreads, 0,
+                                   stream>>>(d_entries.As<uint64_t>(), ht_cap, &flags[1]);
+        uint32_t h_f[2] = {0u, 0u};
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_meta, flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+                                   stream)) ||
+            !SyncStream(stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        stream_guard.Disarm();
+        std::memcpy(h_f, h_meta, sizeof(h_f));
+        if (h_f[0] != 0u) {
+            d_entries.Reset();
+            d_slot_soa_buf.Reset();
+            ht_cap <<= 1u;
+            if (ht_cap > max_ht) return TENZZA_AGG_ERR_OVERFLOW;
+            continue;
+        }
+        ng = h_f[1];
+        break;
+    }
+
+    handled_out = true;
+    out_groups = ng;
+    if (ng == 0u) return TENZZA_AGG_OK;
+
+    if (!d_rep_rows_out.Alloc(static_cast<size_t>(ng) * sizeof(uint32_t), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, ng, false);
+    if (!d_soa_buf_out.Alloc(soa_bytes, &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    BumpAlloc ba(d_soa_buf_out.As<uint8_t>(), d_soa_buf_out.bytes);
+    if (!AllocAndInitAggSoa(ctx.aggs, ng, ba, stream, soa_out, false)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    auto *flags = d_flags.As<uint32_t>();
+    if (HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    stream_guard.Arm(stream);
+    LocalCompactSlotsMultiAggKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)), kBlockThreads,
+                                      0, stream>>>(
+        ctx.aggs, d_entries.As<uint64_t>(), slot_soa, ht_cap, nullptr,
+        d_rep_rows_out.As<uint32_t>(), soa_out, &flags[1]);
+    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+
+    const bool eager_free = (tracker.budget_bytes > 0ULL);
+    if (deferred_free_or_null != nullptr && !eager_free) {
+        auto defer_buf = [&](DeviceBuf &b) {
+            if (b.ptr != nullptr) deferred_free_or_null->push_back(std::move(b));
+        };
+        defer_buf(d_slot_soa_buf);
+        defer_buf(d_entries);
+        defer_buf(d_rg_soa_buf);
+        defer_buf(d_rg_rep);
+        defer_buf(d_seg_entry_off);
+        defer_buf(d_flags);
+        stream_guard.Disarm();
+        return TENZZA_AGG_OK;
+    }
+    if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    stream_guard.Disarm();
+    return TENZZA_AGG_OK;
+}
 
 int32_t AggregateRowsIntoSoa(hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx,
                              const uint32_t *d_row_ids_or_null, uint64_t num_rows,
@@ -1107,6 +1682,14 @@ int32_t AggregateRowsIntoSoa(hipStream_t stream, uint8_t *h_meta, const GaggReso
     out_groups = 0ULL;
     if (d_row_gids_out != nullptr) d_row_gids_out->Reset();
     if (num_rows == 0ULL) return TENZZA_AGG_OK;
+
+    // 2-Level Per-RG LocalDict SMEM Pre-Agg (zero N*4B global code/slot allocation).
+    bool local_dict_handled = false;
+    const int32_t ld_rc = TryAggregateLocalDictTwoLevelSmem(
+        stream, h_meta, ctx, d_row_ids_or_null, num_rows, global_filter_or_null, expected_ndv,
+        out_groups, d_rep_rows_out, d_soa_buf_out, soa_out, tracker, d_row_gids_out,
+        deferred_free_or_null, skip_distinct, local_dict_handled);
+    if (local_dict_handled || ld_rc != TENZZA_AGG_OK) return ld_rc;
 
     bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs) && (d_row_gids_out == nullptr);
     bool inline_pair32 = false;

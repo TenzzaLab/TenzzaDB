@@ -257,6 +257,143 @@ __global__ void BuildHTInlineKeyDedupKernel(JoinFixedKeyView bkey0, uint64_t bro
     }
 }
 
+// O(D_dim) build-side dictionary pre-hash + integer-code HT build kernels for dict-encoded VARCHAR.
+__global__ void HashBuildDictEntriesKernel(const JoinKeyColumnDevice *d_bk, uint8_t b_dict_mode,
+                                           uint32_t b_dict_len, uint64_t *d_bdict_h64) {
+    const JoinKeyColumnDevice &bcol = d_bk[0];
+    TENZZA_HJ_GSTRIDE(e64, static_cast<uint64_t>(b_dict_len)) {
+        const uint32_t e = static_cast<uint32_t>(e64);
+        const uint8_t *ep = nullptr;
+        uint32_t elen = 0u;
+        bool e_null = false;
+        if (b_dict_mode == 1u) {
+            if (e > 0u) {
+                const uint32_t off = bcol.str.offsets[e];
+                elen = bcol.str.lengths ? bcol.str.lengths[e] : (bcol.str.offsets[e + 1u] - off);
+                ep = (elen > 0u && bcol.str.char_arr) ? (bcol.str.char_arr + off) : nullptr;
+            }
+        } else if (b_dict_mode == 2u) {
+            if (e > 0u) {
+                const auto &fl = bcol.str.flex;
+                elen = fl.d_dict_len[e];
+                ep = (elen > 0u) ? (fl.d_dict_bytes + fl.d_dict_off[e]) : nullptr;
+            }
+        } else if (b_dict_mode == 3u) {
+            if (bcol.str.dict_valid_bits != nullptr && !RowIsValid(bcol.str.dict_valid_bits, e)) {
+                e_null = true;
+            } else {
+                const uint32_t off = bcol.str.offsets[e];
+                elen = bcol.str.lengths ? bcol.str.lengths[e] : (bcol.str.offsets[e + 1u] - off);
+                ep = (elen > 0u && bcol.str.char_arr) ? (bcol.str.char_arr + off) : nullptr;
+            }
+        }
+        d_bdict_h64[e] = e_null ? 0ULL : HashSingleVarcharSpanJoin(ep, elen, nullptr, nullptr, false);
+    }
+}
+
+__device__ __forceinline__ bool ReadBuildDictCodeDev(const JoinKeyColumnDevice &bcol,
+                                                     uint8_t b_dict_mode, uint32_t b_dict_len,
+                                                     uint64_t b, uint32_t &code_out) {
+    if (b_dict_mode == 1u) {
+        const uint32_t c = bcol.str.dict_codes[b];
+        code_out = (c < b_dict_len) ? c : 0u;
+        return true;
+    }
+    if (b_dict_mode == 2u) {
+        uint64_t r_id = b;
+        if (bcol.str.flex.d_row_ids != nullptr) {
+            const int32_t m = bcol.str.flex.d_row_ids[b];
+            if (m < 0) return false;
+            r_id = static_cast<uint64_t>(m);
+        }
+        const uint32_t c = bcol.str.flex.d_dict_codes[r_id];
+        if (c == 0xFFFFFFFFu) return false;
+        code_out = (c < b_dict_len) ? c : 0u;
+        return true;
+    }
+    return ResolveTransientDictCodeJoin(bcol.str, b, code_out) && code_out < b_dict_len;
+}
+
+template <bool kDirect>
+__global__ void BuildHTDictVarcharKernel(const JoinKeyColumnDevice *d_bk, uint8_t b_dict_mode,
+                                         uint32_t b_dict_len, const uint64_t *d_bdict_h64,
+                                         uint64_t brows, JoinHashSlot16 *sl, uint64_t mask,
+                                         uint32_t *dup_next, uint64_t *bhashes,
+                                         uint32_t *b_has_null) {
+    const JoinKeyColumnDevice &bcol = d_bk[0];
+    TENZZA_HJ_GSTRIDE(b, brows) {
+        uint32_t code = 0u;
+        uint64_t h = 0ULL;
+        const bool ok = ReadBuildDictCodeDev(bcol, b_dict_mode, b_dict_len, b, code);
+        if (ok) h = d_bdict_h64[code];
+        if constexpr (kDirect) bhashes[b] = h;
+        if (h == 0ULL) {
+            if (b_has_null) atomicOr(b_has_null, 1u);
+            dup_next[b] = kNoNextDup;
+            continue;
+        }
+        uint64_t pos = h & mask;
+        if constexpr (kDirect) {
+            dup_next[b] = atomicExch(&sl[pos].build_row_id, static_cast<uint32_t>(b));
+            atomicAdd(&sl[pos].next_dup, 1u);
+        } else {
+            for (;;) {
+                const U64 oh = atomicCAS(reinterpret_cast<U64 *>(&sl[pos].hash64), 0ULL,
+                                         static_cast<U64>(h));
+                if (oh == 0ULL || oh == static_cast<U64>(h)) {
+                    dup_next[b] = atomicExch(&sl[pos].build_row_id, static_cast<uint32_t>(b));
+                    atomicAdd(&sl[pos].next_dup, 1u);
+                    break;
+                }
+                pos = (pos + 1ULL) & mask;
+            }
+        }
+    }
+}
+
+__global__ void BuildHTDictVarcharDedupKernel(const JoinKeyColumnDevice *d_bk, uint8_t b_dict_mode,
+                                              uint32_t b_dict_len, const uint64_t *d_bdict_h64,
+                                              uint64_t brows, JoinHashSlot16 *sl, uint64_t mask,
+                                              uint32_t *b_has_null) {
+    const JoinKeyColumnDevice &bcol = d_bk[0];
+    TENZZA_HJ_GSTRIDE(b, brows) {
+        uint32_t code = 0u;
+        uint64_t h = 0ULL;
+        const bool ok = ReadBuildDictCodeDev(bcol, b_dict_mode, b_dict_len, b, code);
+        if (ok) h = d_bdict_h64[code];
+        if (h == 0ULL) {
+            if (b_has_null) atomicOr(b_has_null, 1u);
+            continue;
+        }
+        const uint32_t h_hi = static_cast<uint32_t>(h >> 32u);
+        const uint32_t h_lo = static_cast<uint32_t>(h);
+        const U64 claim =
+            (static_cast<U64>(h_hi) << 32u) | static_cast<U64>(static_cast<uint32_t>(b) + 1u);
+        uint64_t pos = h & mask;
+        for (;;) {
+            U64 old = __hip_atomic_load(reinterpret_cast<const U64 *>(&sl[pos].hash64),
+                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (old == 0ULL) {
+                old = atomicCAS(reinterpret_cast<U64 *>(&sl[pos].hash64), 0ULL, claim);
+                if (old == 0ULL) {
+                    sl[pos].next_dup = h_lo;
+                    break;
+                }
+            }
+            if (static_cast<uint32_t>(old >> 32u) == h_hi) {
+                const uint32_t rep = static_cast<uint32_t>(old) - 1u;
+                uint32_t rep_code = 0u;
+                if ((ReadBuildDictCodeDev(bcol, b_dict_mode, b_dict_len, rep, rep_code) &&
+                     rep_code == code) ||
+                    VerifyJoinRowPairExact(d_bk, rep, d_bk, b, 1u, 0u)) {
+                    break;
+                }
+            }
+            pos = (pos + 1ULL) & mask;
+        }
+    }
+}
+
 } // namespace
 
 int32_t MaterializeColToFlat(const TenzzaColumnView &src, uint64_t rows, OwnedTempPool &pool,
@@ -771,6 +908,44 @@ int32_t LaunchBuildHashTableInlineKeyAsync(const JoinFixedKeyView &bkey0, uint64
             }
             FinalizeHTSlotsKernel<<<GridFor(init_slots), kBlockThreads, 0, st>>>(
                 d_sl, init_slots, d_dn, dir_bkt ? d_dh : nullptr, d_max_chain);
+        }
+    }
+    return TENZZA_JOIN_OK;
+}
+
+int32_t LaunchBuildHashTableDictVarcharAsync(const JoinKeyColumnDevice *d_bk, uint8_t b_dict_mode,
+                                             uint32_t b_dict_len, uint64_t brows, uint64_t ht_cap,
+                                             bool dedup_build, bool dir_bkt, uint64_t *d_bdict_h64,
+                                             JoinHashSlot16 *d_sl, uint32_t *d_dn, uint64_t *d_dh,
+                                             uint32_t *d_build_null_or_null, uint32_t *d_max_chain,
+                                             hipStream_t st) {
+    if (b_dict_len > 0u) {
+        HashBuildDictEntriesKernel<<<GridFor(b_dict_len), kBlockThreads, 0, st>>>(
+            d_bk, b_dict_mode, b_dict_len, d_bdict_h64);
+    }
+    if (dedup_build) {
+        TENZZA_HJ_CHK(!ZeroAsync(d_sl, ht_cap, st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        if (brows > 0ULL) {
+            BuildHTDictVarcharDedupKernel<<<GridFor(brows), kBlockThreads, 0, st>>>(
+                d_bk, b_dict_mode, b_dict_len, d_bdict_h64, brows, d_sl, ht_cap - 1ULL,
+                d_build_null_or_null);
+            FinalizeHTDedupKernel<<<GridFor(ht_cap), kBlockThreads, 0, st>>>(
+                d_sl, ht_cap, d_max_chain);
+        }
+    } else {
+        InitHashSlotsKernel<<<GridFor(ht_cap), kBlockThreads, 0, st>>>(d_sl, ht_cap);
+        if (brows > 0ULL) {
+            if (dir_bkt) {
+                BuildHTDictVarcharKernel<true><<<GridFor(brows), kBlockThreads, 0, st>>>(
+                    d_bk, b_dict_mode, b_dict_len, d_bdict_h64, brows, d_sl, ht_cap - 1ULL, d_dn,
+                    d_dh, d_build_null_or_null);
+            } else {
+                BuildHTDictVarcharKernel<false><<<GridFor(brows), kBlockThreads, 0, st>>>(
+                    d_bk, b_dict_mode, b_dict_len, d_bdict_h64, brows, d_sl, ht_cap - 1ULL, d_dn,
+                    nullptr, d_build_null_or_null);
+            }
+            FinalizeHTSlotsKernel<<<GridFor(ht_cap), kBlockThreads, 0, st>>>(
+                d_sl, ht_cap, d_dn, d_dh, d_max_chain);
         }
     }
     return TENZZA_JOIN_OK;

@@ -623,9 +623,13 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         }
     }
     bool lowered_shared_dict_u32 = false;
+    const bool allow_cross_table_u32_remap =
+        !use_spec && (extra_probe_keys.size() > 1u || variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED);
     for (size_t k = 0u; k < extra_probe_keys.size() && k < extra_build_keys.size(); ++k) {
         DeviceColumn u32_b, u32_p;
-        if (BindSharedDictJoinKeyAsU32(state_, extra_build_keys[k], extra_probe_keys[k], key_specs[k].cmp_op, u32_b, u32_p)) {
+        if (BindSharedDictJoinKeyAsU32(state_, extra_build_keys[k], extra_probe_keys[k], key_specs[k].cmp_op, u32_b, u32_p) ||
+            (allow_cross_table_u32_remap &&
+             BindCrossTableDictRemapJoinKeyAsU32(state_, extra_build_keys[k], extra_probe_keys[k], key_specs[k].cmp_op, u32_b, u32_p))) {
             extra_build_keys[k] = std::move(u32_b); extra_probe_keys[k] = std::move(u32_p); lowered_shared_dict_u32 = true;
         }
     }
@@ -634,7 +638,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         if (col.IsNativeNested()) {
             col = EncodeNativeNestedSortKeyOnGpu(col, state_.device_id);
         } else if (col.IsTransientDict()) {
-            if (is_tier1) {
+            if (use_spec) {
                 col = MaterializeTransientDictToFlatOnGpu(col, state_.device_id);
             } else {
                 if (!col.dict_is_canonical) col = CanonicalizeTransientDictOnGpu(col, state_.device_id);

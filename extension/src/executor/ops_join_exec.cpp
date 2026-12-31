@@ -495,7 +495,11 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         }
         DeviceColumn &bc = btbls[s].columns[bi], &pc = (ow == P) ? probe_tbl.columns[pi] : btbls[ow].columns[pi];
         if (bc.dtype == TENZZA_DTYPE_VARCHAR) {
-            DeviceColumn ub, up; if (!BindSharedDictJoinKeyAsU32(state, bc, pc, TENZZA_JOIN_CMP_EQ, ub, up)) return finish_standard();
+            DeviceColumn ub, up;
+            if (!BindSharedDictJoinKeyAsU32(state, bc, pc, TENZZA_JOIN_CMP_EQ, ub, up) &&
+                !BindCrossTableDictRemapJoinKeyAsU32(state, bc, pc, TENZZA_JOIN_CMP_EQ, ub, up)) {
+                return finish_standard();
+            }
             bi = btbls[s].columns.size(); btbls[s].columns.push_back(std::move(ub));
             DeviceTable &pt = (ow == P) ? probe_tbl : btbls[ow]; pi = pt.columns.size(); pt.columns.push_back(std::move(up));
         } else { if (bc.dtype != pc.dtype || bc.dtype < TENZZA_DTYPE_I8 || bc.dtype > TENZZA_DTYPE_BOOL) return finish_standard(); flat_noncomp(bc); flat_noncomp(pc); }

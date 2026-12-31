@@ -185,11 +185,75 @@ TENZZA_HD TENZZA_FORCEINLINE void LoadBe128Prefix(const uint8_t *ptr, uint32_t l
 
 inline constexpr uint32_t kCompositeMaxKeys = 16u;
 
+// Exact minimum bit-width b in [0..64] such that 2^b >= states.
+TENZZA_HD TENZZA_FORCEINLINE uint32_t CeilLog2U64(uint64_t states) {
+    if (states <= 1ULL) return 0u;
+    uint64_t x = states - 1ULL;
+    uint32_t bits = 0u;
+    while (x != 0ULL) {
+        x >>= 1u;
+        ++bits;
+    }
+    return bits;
+}
+
+// Bitmask sentinel for NULL dictionary codes packed into `val_bits` bits (all-ones).
+TENZZA_HD TENZZA_FORCEINLINE uint64_t DictNullSentinelForBits(uint32_t val_bits) {
+    return (val_bits >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << val_bits) - 1ULL);
+}
+
+// Tight bit-width for dictionary codes:
+//   inclusive_max == false: valid codes in [0 .. dict_cardinality - 1]
+//   inclusive_max == true:  valid codes in [0 .. dict_cardinality] (e.g., VDict 0="" + 1..U)
+// When has_nulls is true, reserves 1 extra state (all-ones sentinel) for NULL.
+// Returns 0u only if required states exceed 2^32.
+TENZZA_HD TENZZA_FORCEINLINE uint32_t TightDictBitWidth(uint64_t dict_cardinality, bool has_nulls,
+                                                        bool inclusive_max = false) {
+    constexpr uint64_t kMaxStates32 = 1ULL << 32u;
+    uint64_t states = dict_cardinality;
+    if (inclusive_max) {
+        if (states >= kMaxStates32) return 0u;
+        ++states;
+    }
+    if (has_nulls) {
+        if (states >= kMaxStates32) return 0u;
+        ++states;
+    }
+    if (states > kMaxStates32) return 0u;
+    const uint32_t b = CeilLog2U64(states);
+    return (b == 0u) ? 1u : b;
+}
+
+// Tight bit-width for a signed integer domain [min_val, max_val] (bias-encoded as val - min_val).
+TENZZA_HD TENZZA_FORCEINLINE uint32_t TightIntDomainBitWidth(int64_t min_val, int64_t max_val) {
+    if (min_val > max_val) return 0u;
+    const uint64_t span = static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
+    if (span == 0xFFFFFFFFFFFFFFFFULL) return 64u;
+    const uint32_t b = CeilLog2U64(span + 1ULL);
+    return (b == 0u) ? 1u : b;
+}
+
+// Tight bit-width for an unsigned integer domain [min_val, max_val].
+TENZZA_HD TENZZA_FORCEINLINE uint32_t TightU64DomainBitWidth(uint64_t min_val, uint64_t max_val) {
+    if (min_val > max_val) return 0u;
+    const uint64_t span = max_val - min_val;
+    if (span == 0xFFFFFFFFFFFFFFFFULL) return 64u;
+    const uint32_t b = CeilLog2U64(span + 1ULL);
+    return (b == 0u) ? 1u : b;
+}
+
 struct CompositeKeyColumnDesc {
     uint8_t dtype = 0u;
-    uint8_t fixed_width = 0u; // 0 = natural width, or narrowed byte width (1, 2, 4, 8)
+    uint8_t fixed_width = 0u;        // 0 = natural width, or narrowed byte width (1, 2, 4, 8)
     uint8_t has_nulls = 0u;
-    uint8_t is_dict_u32 = 0u; // 1 = 32-bit dictionary code column (0xFFFFFFFF sentinel for NULL)
+    uint8_t is_dict_u32 = 0u;        // 1 = dictionary code column (0xFFFFFFFF sentinel for NULL)
+    uint8_t dict_inclusive_max = 0u; // 1 = codes in [0..dict_cardinality], 0 = [0..dict_cardinality-1]
+    uint8_t has_dict_card = 0u;      // 1 = dict_cardinality is known (else 32-bit fallback)
+    uint8_t domain_bit_width = 0u;   // optional explicit FOR_BP bit-width (1..64; 0 = unspecified)
+    uint8_t has_domain_range = 0u;   // 1 = signed [domain_min_i64, domain_max_i64], 2 = unsigned u64
+    uint64_t dict_cardinality = 0ULL;
+    int64_t domain_min_i64 = 0LL;
+    int64_t domain_max_i64 = 0LL;
 };
 
 struct CompositeKeyPackPlan {
@@ -197,6 +261,9 @@ struct CompositeKeyPackPlan {
     uint8_t num_keys = 0u;
     uint8_t fast_kind = 0u; // 1 = 1x64b, 2 = 2x<=32b, 3 = 2x64b (128b), 0 = general
     uint8_t has_dict = 0u;
+    uint8_t total_bits = 0u;
+    uint16_t dict_key_mask = 0u;
+    uint16_t dict_null_mask = 0u;
     uint8_t word_idx[kCompositeMaxKeys]{};
     uint8_t val_shift[kCompositeMaxKeys]{};
     uint8_t val_bits[kCompositeMaxKeys]{};
@@ -212,25 +279,38 @@ static_assert(sizeof(CompositeKey128) == 16u, "CompositeKey128 must be 16 bytes"
 
 TENZZA_HD TENZZA_FORCEINLINE uint32_t CompositeColBitWidth(const CompositeKeyColumnDesc &col,
                                                            bool allow_float_inline = false) {
-    if (col.is_dict_u32 != 0u) return 32u;
+    if (col.is_dict_u32 != 0u) {
+        if (col.has_dict_card != 0u) {
+            return TightDictBitWidth(col.dict_cardinality, col.has_nulls != 0u,
+                                     col.dict_inclusive_max != 0u);
+        }
+        return 32u;
+    }
+    uint32_t bits = 0u;
+    bool is_int = false;
     switch (col.dtype) {
     case TENZZA_DTYPE_BOOL:
         return 1u;
     case TENZZA_DTYPE_I8:
     case TENZZA_DTYPE_U8:
-        return 8u;
+        bits = 8u;
+        is_int = true;
+        break;
     case TENZZA_DTYPE_I16:
     case TENZZA_DTYPE_U16:
-        return 16u;
+        bits = 16u;
+        is_int = true;
+        break;
     case TENZZA_DTYPE_I32:
     case TENZZA_DTYPE_U32:
-        return 32u;
+        bits = 32u;
+        is_int = true;
+        break;
     case TENZZA_DTYPE_I64:
     case TENZZA_DTYPE_U64:
-        if (col.fixed_width == 1u) return 8u;
-        if (col.fixed_width == 2u) return 16u;
-        if (col.fixed_width == 4u) return 32u;
-        return 64u;
+        bits = 64u;
+        is_int = true;
+        break;
     case TENZZA_DTYPE_F32:
         return allow_float_inline ? 32u : 0u;
     case TENZZA_DTYPE_F64:
@@ -238,6 +318,26 @@ TENZZA_HD TENZZA_FORCEINLINE uint32_t CompositeColBitWidth(const CompositeKeyCol
     default:
         return 0u;
     }
+    if (is_int) {
+        if (col.fixed_width == 1u && bits > 8u) bits = 8u;
+        else if (col.fixed_width == 2u && bits > 16u) bits = 16u;
+        else if (col.fixed_width == 4u && bits > 32u) bits = 32u;
+        if (col.has_domain_range == 1u) {
+            const uint32_t db = TightIntDomainBitWidth(col.domain_min_i64, col.domain_max_i64);
+            if (db == 0u) return 0u;
+            if (db < bits) bits = db;
+        } else if (col.has_domain_range == 2u) {
+            const uint32_t db =
+                TightU64DomainBitWidth(static_cast<uint64_t>(col.domain_min_i64),
+                                       static_cast<uint64_t>(col.domain_max_i64));
+            if (db == 0u) return 0u;
+            if (db < bits) bits = db;
+        }
+        if (col.domain_bit_width > 0u && col.domain_bit_width < bits) {
+            bits = static_cast<uint32_t>(col.domain_bit_width);
+        }
+    }
+    return bits;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE CompositeKeyPackPlan
@@ -252,18 +352,28 @@ BuildCompositeKeyPackPlan(const CompositeKeyColumnDesc *cols, uint32_t num_keys,
     uint8_t needs_vb[kCompositeMaxKeys]{};
     uint32_t total_bits = 0u;
     uint8_t any_dict = 0u;
+    bool any_domain_tight = false;
     for (uint32_t k = 0u; k < num_keys; ++k) {
         const uint32_t vb = CompositeColBitWidth(cols[k], allow_float_inline);
         if (vb == 0u) return p;
-        if (cols[k].is_dict_u32 != 0u) any_dict = 1u;
+        if (cols[k].is_dict_u32 != 0u) {
+            any_dict = 1u;
+            p.dict_key_mask |= static_cast<uint16_t>(1u << k);
+            if (cols[k].has_nulls != 0u) {
+                p.dict_null_mask |= static_cast<uint16_t>(1u << k);
+            }
+        } else if (cols[k].has_domain_range != 0u || cols[k].domain_bit_width != 0u) {
+            any_domain_tight = true;
+        }
         const uint8_t nv = (cols[k].is_dict_u32 == 0u && cols[k].has_nulls != 0u) ? 1u : 0u;
         vbits[k] = vb;
         needs_vb[k] = nv;
         total_bits += vb + static_cast<uint32_t>(nv);
     }
     p.has_dict = any_dict;
+    p.total_bits = (total_bits <= 255u) ? static_cast<uint8_t>(total_bits) : 255u;
 
-    if (num_keys == 1u && needs_vb[0] == 0u && any_dict == 0u) {
+    if (num_keys == 1u && needs_vb[0] == 0u && any_dict == 0u && !any_domain_tight) {
         p.mode = 1u;
         p.fast_kind = 1u;
         p.word_idx[0] = 0u;
@@ -272,7 +382,7 @@ BuildCompositeKeyPackPlan(const CompositeKeyColumnDesc *cols, uint32_t num_keys,
         return p;
     }
     if (num_keys == 2u && needs_vb[0] == 0u && needs_vb[1] == 0u && any_dict == 0u &&
-        vbits[0] <= 32u && vbits[1] <= 32u) {
+        !any_domain_tight && vbits[0] <= 32u && vbits[1] <= 32u) {
         p.mode = 1u;
         p.fast_kind = 2u;
         p.word_idx[0] = 0u;
@@ -300,7 +410,8 @@ BuildCompositeKeyPackPlan(const CompositeKeyColumnDesc *cols, uint32_t num_keys,
         p.fast_kind = 0u;
         return p;
     }
-    if (num_keys == 2u && any_dict == 0u && needs_vb[0] == 0u && needs_vb[1] == 0u) {
+    if (num_keys == 2u && any_dict == 0u && !any_domain_tight && needs_vb[0] == 0u &&
+        needs_vb[1] == 0u) {
         p.mode = 2u;
         p.fast_kind = 3u;
         p.word_idx[0] = 0u;
@@ -313,9 +424,7 @@ BuildCompositeKeyPackPlan(const CompositeKeyColumnDesc *cols, uint32_t num_keys,
     }
     if (total_bits <= 128u) {
         uint32_t used[2] = {0u, 0u};
-        const uint32_t sizes[5] = {64u, 32u, 16u, 8u, 1u};
-        for (uint32_t si = 0u; si < 5u; ++si) {
-            const uint32_t sz = sizes[si];
+        for (uint32_t sz = 64u; sz >= 1u; --sz) {
             for (uint32_t k = 0u; k < num_keys; ++k) {
                 if (vbits[k] != sz) continue;
                 const uint8_t w = (used[0] + sz <= 64u) ? 0u : ((used[1] + sz <= 64u) ? 1u : 0xFFu);
@@ -378,6 +487,53 @@ TENZZA_HD TENZZA_FORCEINLINE void UnpackCompositeKeyField(const CompositeKeyPack
     const uint32_t vb = static_cast<uint32_t>(plan.val_bits[key_idx]);
     const uint64_t shifted = raw >> static_cast<uint32_t>(plan.val_shift[key_idx]);
     field_bits_out = (vb >= 64u) ? shifted : (shifted & ((1ULL << vb) - 1ULL));
+}
+
+// Lossless bit-tight dictionary-code pack/unpack (encodes NULL as DictNullSentinelForBits(vb)).
+TENZZA_HD TENZZA_FORCEINLINE void PackCompositeKeyDictField(const CompositeKeyPackPlan &plan,
+                                                            uint32_t key_idx, uint32_t code,
+                                                            bool valid, CompositeKey128 &dst) {
+    const uint32_t vb = static_cast<uint32_t>(plan.val_bits[key_idx]);
+    const uint64_t sentinel = DictNullSentinelForBits(vb);
+    const uint64_t encoded =
+        (!valid || code == 0xFFFFFFFFu) ? sentinel : (static_cast<uint64_t>(code) & sentinel);
+    PackCompositeKeyField(plan, key_idx, encoded, true, dst);
+}
+
+TENZZA_HD TENZZA_FORCEINLINE void UnpackCompositeKeyDictField(const CompositeKeyPackPlan &plan,
+                                                              uint32_t key_idx,
+                                                              const CompositeKey128 &src,
+                                                              uint32_t &code_out,
+                                                              bool &valid_out) {
+    uint64_t raw = 0ULL;
+    bool vbit = true;
+    UnpackCompositeKeyField(plan, key_idx, src, raw, vbit);
+    const uint32_t vb = static_cast<uint32_t>(plan.val_bits[key_idx]);
+    const bool nullable = ((plan.dict_null_mask >> key_idx) & 1u) != 0u;
+    if (!vbit || (nullable && raw == DictNullSentinelForBits(vb))) {
+        code_out = 0xFFFFFFFFu;
+        valid_out = false;
+        return;
+    }
+    code_out = static_cast<uint32_t>(raw);
+    valid_out = true;
+}
+
+// Lossless bit-tight FOR_BP / domain-biased signed integer pack/unpack (offset = val - domain_min).
+TENZZA_HD TENZZA_FORCEINLINE void PackCompositeKeyIntDomainField(
+    const CompositeKeyPackPlan &plan, uint32_t key_idx, int64_t val, int64_t domain_min_i64,
+    bool valid, CompositeKey128 &dst) {
+    const uint64_t biased =
+        valid ? (static_cast<uint64_t>(val) - static_cast<uint64_t>(domain_min_i64)) : 0ULL;
+    PackCompositeKeyField(plan, key_idx, biased, valid, dst);
+}
+
+TENZZA_HD TENZZA_FORCEINLINE void UnpackCompositeKeyIntDomainField(
+    const CompositeKeyPackPlan &plan, uint32_t key_idx, const CompositeKey128 &src,
+    int64_t domain_min_i64, int64_t &val_out, bool &valid_out) {
+    uint64_t raw = 0ULL;
+    UnpackCompositeKeyField(plan, key_idx, src, raw, valid_out);
+    val_out = valid_out ? static_cast<int64_t>(static_cast<uint64_t>(domain_min_i64) + raw) : 0LL;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE bool CompositeKey128Equal(const CompositeKey128 &a,

@@ -182,6 +182,13 @@ int32_t LaunchBuildHashTableAsync(const JoinKeyColumnDevice *d_bk, uint32_t nk, 
                                   uint32_t *d_build_null_or_null, uint32_t *d_max_chain,
                                   hipStream_t st);
 
+int32_t LaunchBuildHashTableDictVarcharAsync(const JoinKeyColumnDevice *d_bk, uint8_t b_dict_mode,
+                                             uint32_t b_dict_len, uint64_t brows, uint64_t ht_cap,
+                                             bool dedup_build, bool dir_bkt, uint64_t *d_bdict_h64,
+                                             JoinHashSlot16 *d_sl, uint32_t *d_dn, uint64_t *d_dh,
+                                             uint32_t *d_build_null_or_null, uint32_t *d_max_chain,
+                                             hipStream_t st);
+
 void LaunchPackValidNotEqU8Async(const uint8_t *src, uint64_t rows, uint64_t *vb,
                                  hipStream_t st);
 

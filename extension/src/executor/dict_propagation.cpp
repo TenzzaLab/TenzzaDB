@@ -356,6 +356,111 @@ bool BindSharedDictJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &bui
     }
     return false;
 }
+bool BindCrossTableDictRemapJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &build_key,
+                                         const DeviceColumn &probe_key, uint8_t cmp_op,
+                                         DeviceColumn &u32_build_out, DeviceColumn &u32_probe_out) {
+    if (cmp_op != TENZZA_JOIN_CMP_EQ || build_key.dtype != TENZZA_DTYPE_VARCHAR ||
+        probe_key.dtype != TENZZA_DTYPE_VARCHAR || build_key.device_id != state.device_id ||
+        probe_key.device_id != state.device_id || !HasBinaryCollation(build_key.logical_type) ||
+        !HasBinaryCollation(probe_key.logical_type) || build_key.row_count == 0ULL ||
+        probe_key.row_count == 0ULL || build_key.row_count > static_cast<uint64_t>(INT32_MAX)) {
+        return false;
+    }
+    const NativeAnalyticalApiTable &napi = GetNativeAnalyticalApi();
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!napi.library_loaded || !napi.join_core_eval || !papi.library_loaded ||
+        !papi.histogram_scatter || !papi.device_memset) {
+        return false;
+    }
+    DeviceColumn p_holder;
+    const DeviceColumn *p_td = nullptr;
+    if (probe_key.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
+        if (!LiftStoreRefToIdentityTransientDict(probe_key, state.device_id, false, p_holder)) return false;
+        p_td = &p_holder;
+    } else if (probe_key.IsTransientDict()) {
+        if (probe_key.dict_is_canonical) {
+            p_td = &probe_key;
+        } else {
+            p_holder = CanonicalizeTransientDictOnGpu(probe_key, state.device_id);
+            if (!p_holder.IsTransientDict() || !p_holder.dict_is_canonical) return false;
+            p_td = &p_holder;
+        }
+    } else {
+        return false;
+    }
+    const uint32_t m = p_td->dict_cardinality;
+    const uint64_t n_dim = build_key.row_count;
+    const uint64_t n_fact = probe_key.row_count;
+    if (m == 0u || m > kMaxDictLutCard || !p_td->dict_is_canonical || p_td->DictCodesPtr() == nullptr ||
+        n_fact <= static_cast<uint64_t>(m) * 4ULL || n_dim > std::max<uint64_t>(65536ULL, n_fact / 2ULL)) {
+        return false;
+    }
+    DeviceColumn dict_flat = MakeFlatDictEntriesColumn(*p_td, state.device_id);
+    DeviceColumn b_work = ShareColumn(build_key);
+    DeviceBuffer b_valid_out;
+    bool b_has_nulls_out = false;
+    if (b_work.IsTransientDict()) {
+        if (!b_work.dict_is_canonical) b_work = CanonicalizeTransientDictOnGpu(b_work, state.device_id);
+        if (b_work.has_nulls || b_work.ValidBitsPtr() != nullptr || !b_work.dict_valid_bits.Empty()) {
+            DeviceColumn b_tmp_u32;
+            if (!WrapTransientDictAsExactNullU32OnGpu(state, b_work, b_tmp_u32)) return false;
+            b_valid_out = std::move(b_tmp_u32.valid_bits);
+            b_has_nulls_out = b_tmp_u32.has_nulls && !b_valid_out.Empty();
+        }
+    } else if (b_work.IsStoreRef()) {
+        if (b_work.has_nulls || b_work.IsIndexedStoreRef()) EnsureFlatOnGpu(b_work, state.device_id);
+        if (b_work.storage_kind == TENZZA_STORAGE_FLAT && b_work.has_nulls && b_work.ValidBitsPtr() != nullptr) {
+            b_valid_out = CopyOrShareRowValidBitsOnGpu(b_work, state.device_id);
+            b_has_nulls_out = !b_valid_out.Empty();
+        }
+    } else if (b_work.has_nulls && b_work.ValidBitsPtr() != nullptr) {
+        b_valid_out = CopyOrShareRowValidBitsOnGpu(b_work, state.device_id);
+        b_has_nulls_out = !b_valid_out.Empty();
+    }
+    const TenzzaColumnView dict_v = dict_flat.MakeView();
+    const TenzzaColumnView bkey_v = b_work.MakeViewAllowIndexed();
+    TenzzaTableDesc dict_tbl{}, bkey_tbl{};
+    dict_tbl.num_cols = 1u; dict_tbl.row_count = static_cast<uint64_t>(m); dict_tbl.cols = &dict_v;
+    bkey_tbl.num_cols = 1u; bkey_tbl.row_count = n_dim; bkey_tbl.cols = &bkey_v;
+    TenzzaJoinKeySpec ks{}; ks.build_col_idx = 0u; ks.probe_col_idx = 0u; ks.cmp_op = TENZZA_JOIN_CMP_EQ;
+    TenzzaJoinPlanDesc jplan{};
+    jplan.join_kind = TENZZA_JOIN_LEFT; jplan.variant_hint = TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+    jplan.num_keys = 1u; jplan.keys = &ks;
+    DeviceBuffer d_p_ids(n_dim * sizeof(int32_t), state.device_id);
+    DeviceBuffer d_b_ids(n_dim * sizeof(int32_t), state.device_id);
+    TenzzaJoinResultDesc jres{};
+    jres.capacity_pairs = n_dim; jres.d_probe_row_ids_out = d_p_ids.As<int32_t>(); jres.d_build_row_ids_out = d_b_ids.As<int32_t>();
+    const int32_t jrc = napi.join_core_eval(&dict_tbl, &bkey_tbl, &jplan, &jres, state.device_id);
+    if (jrc != TENZZA_JOIN_OK || jres.out_match_count != n_dim) return false;
+    state.RecordKernelLaunch(1ULL);
+    DeviceColumn raw_c; raw_c.logical_type = LogicalType::INTEGER; raw_c.dtype = TENZZA_DTYPE_I32;
+    raw_c.row_count = n_dim; raw_c.device_id = state.device_id; raw_c.storage_kind = TENZZA_STORAGE_FLAT;
+    raw_c.data = std::move(d_b_ids);
+    TenzzaExprProgramDesc mp{}; mp.num_instructions = 5u; mp.output_reg = 4u; mp.output_dtype = TENZZA_DTYPE_I32;
+    mp.num_inputs = 1u; mp.max_live_regs = 5u;
+    expr_eval_detail::SetInstr(mp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
+    expr_eval_detail::SetInstr(mp.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_I32, 0u, 0u, 0LL, 0ULL);
+    expr_eval_detail::SetInstr(mp.instructions[2], TENZZA_EOP_GREATER_THAN_OR_EQUAL, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+    expr_eval_detail::SetInstr(mp.instructions[3], TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_I32, 0u, 0u,
+                               static_cast<int64_t>(m), static_cast<uint64_t>(m));
+    expr_eval_detail::SetInstr(mp.instructions[4], TENZZA_EOP_CASE_WHEN, 4u, 2u, 0u, 3u, TENZZA_DTYPE_I32);
+    std::vector<const DeviceColumn *> mins(1u, &raw_c);
+    DeviceColumn mapped_c = RunCompiledProgramOnGpu(state, mp, mins, LogicalType::INTEGER);
+    DeviceColumn b_u32 = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, n_dim, 0ULL, false, state.device_id);
+    CheckPrimStatus(papi.device_memset(b_u32.data.Data(), 0, n_dim * sizeof(uint32_t), state.device_id),
+                    "DictRemapJoin:zero_build_codes");
+    TenzzaColumnView wv{}; wv.d_data = mapped_c.data.Data(); wv.row_count = n_dim;
+    wv.dtype = TENZZA_DTYPE_U32; wv.storage_kind = TENZZA_STORAGE_FLAT;
+    TenzzaColumnView dst_v = b_u32.MakeMutableView();
+    CheckPrimStatus(papi.histogram_scatter(reinterpret_cast<const uint32_t *>(d_p_ids.Data()), &wv,
+                                           n_dim, static_cast<uint32_t>(n_dim), &dst_v, state.device_id),
+                    "DictRemapJoin:scatter_build_codes");
+    state.RecordKernelLaunch(1ULL);
+    if (b_has_nulls_out) { b_u32.valid_bits = std::move(b_valid_out); b_u32.has_nulls = true; }
+    if (!WrapTransientDictAsExactNullU32OnGpu(state, *p_td, u32_probe_out)) return false;
+    u32_build_out = std::move(b_u32);
+    return true;
+}
 bool EnsureLexSortedTransientDictOnGpu(DeviceColumn &col, int32_t device_id) {
     if (!col.IsTransientDict() || col.dtype != TENZZA_DTYPE_VARCHAR || col.device_id != device_id || !HasBinaryCollation(col.logical_type)) {
         return false;

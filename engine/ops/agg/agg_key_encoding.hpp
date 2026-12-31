@@ -90,12 +90,16 @@ __host__ __device__ inline uint32_t InlineKeyColValBits(const GaggDeviceCol &col
     if (col.is_flex_varchar == 2u) {
         if (col.d_flex == nullptr || col.byte_count >= 0xFFFFFFFFULL) return 0u;
         desc.is_dict_u32 = 1u;
+        desc.has_dict_card = 1u;
+        desc.dict_inclusive_max = 1u;
+        desc.has_nulls = col.has_nulls;
+        desc.dict_cardinality = col.byte_count;
         return tenzza::common::keys::CompositeColBitWidth(desc, /*allow_float_inline=*/false);
     }
     if (col.is_flex_varchar != 0u || col.data == nullptr || !IsFixed64EncodableDType(col.dtype)) {
         return 0u;
     }
-    desc.dtype = col.dtype;
+    desc.dtype = static_cast<uint8_t>(col.dtype);
     desc.fixed_width = col.fixed_width;
     desc.has_nulls = col.has_nulls;
     return tenzza::common::keys::CompositeColBitWidth(desc, /*allow_float_inline=*/false);
@@ -134,11 +138,15 @@ __host__ __device__ inline InlineKeyPackPlan BuildInlineKeyPackPlan(const GaggKe
         if (c.is_flex_varchar == 2u) {
             if (c.d_flex == nullptr || c.byte_count >= 0xFFFFFFFFULL) return p;
             descs[k].is_dict_u32 = 1u;
+            descs[k].has_dict_card = 1u;
+            descs[k].dict_inclusive_max = 1u;
+            descs[k].has_nulls = c.has_nulls;
+            descs[k].dict_cardinality = c.byte_count;
         } else {
             if (c.is_flex_varchar != 0u || c.data == nullptr || !IsFixed64EncodableDType(c.dtype)) {
                 return p;
             }
-            descs[k].dtype = c.dtype;
+            descs[k].dtype = static_cast<uint8_t>(c.dtype);
             descs[k].fixed_width = c.fixed_width;
             descs[k].has_nulls = c.has_nulls;
             descs[k].is_dict_u32 = 0u;
@@ -148,6 +156,16 @@ __host__ __device__ inline InlineKeyPackPlan BuildInlineKeyPackPlan(const GaggKe
     const auto cp = tenzza::common::keys::BuildCompositeKeyPackPlan(
         descs, keys.num_keys, /*allow_float_inline=*/false);
     if (cp.mode == 0u) return p;
+    // Device-side BuildInlineKeyPackPlanInPlace (in agg_smem_preagg.hpp) handles arbitrary
+    // bit-tight widths for mode == 1 (<= 64b), and {1, 8, 16, 32, 64} widths for mode == 2.
+    if (cp.mode == 2u) {
+        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+            const uint8_t vb = cp.val_bits[k];
+            if (vb != 1u && vb != 8u && vb != 16u && vb != 32u && vb != 64u) {
+                return InlineKeyPackPlan{};
+            }
+        }
+    }
     p.mode = cp.mode;
     p.num_keys = cp.num_keys;
     p.fast_kind = cp.fast_kind;
@@ -168,7 +186,8 @@ __host__ __device__ inline uint64_t EncodeInlineKeyFieldRaw(const GaggDeviceCol 
         valid_out = true;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         const uint32_t code = NormGaggDictCode(*col.d_flex, row);
-        return static_cast<uint64_t>(code);
+        const uint64_t mask = tenzza::common::keys::DictNullSentinelForBits(val_bits);
+        return (code == 0xFFFFFFFFu) ? mask : (static_cast<uint64_t>(code) & mask);
 #else
         (void)row;
         (void)val_bits;
@@ -415,13 +434,33 @@ __host__ __device__ inline uint8_t DecodeInlineKeyColValue(const GaggDeviceCol &
     const uint64_t w = (plan.word_idx[key_idx] == 0u) ? k0 : k1;
     const uint32_t vb = plan.val_bits[key_idx];
     const uint64_t raw = (vb >= 64u) ? w : ((w >> plan.val_shift[key_idx]) & ((1ULL << vb) - 1ULL));
-    if ((col.dtype == TENZZA_DTYPE_I64 || col.dtype == TENZZA_DTYPE_U64) && vb < 64u) {
+    const uint32_t nat_bits =
+        (col.dtype == TENZZA_DTYPE_BOOL)
+            ? 1u
+            : ((col.dtype == TENZZA_DTYPE_I8 || col.dtype == TENZZA_DTYPE_U8)
+                   ? 8u
+                   : ((col.dtype == TENZZA_DTYPE_I16 || col.dtype == TENZZA_DTYPE_U16)
+                          ? 16u
+                          : ((col.dtype == TENZZA_DTYPE_I32 || col.dtype == TENZZA_DTYPE_U32)
+                                 ? 32u
+                                 : 64u)));
+    if (vb < nat_bits &&
+        (col.dtype == TENZZA_DTYPE_I16 || col.dtype == TENZZA_DTYPE_U16 ||
+         col.dtype == TENZZA_DTYPE_I32 || col.dtype == TENZZA_DTYPE_U32 ||
+         col.dtype == TENZZA_DTYPE_I64 || col.dtype == TENZZA_DTYPE_U64)) {
         int64_t sv = 0LL;
         if (vb == 8u) sv = static_cast<int64_t>(static_cast<int8_t>(raw));
         else if (vb == 16u) sv = static_cast<int64_t>(static_cast<int16_t>(raw));
         else sv = static_cast<int64_t>(static_cast<int32_t>(raw));
-        if (col.dtype == TENZZA_DTYPE_I64) static_cast<int64_t *>(dst_data)[dst_idx] = sv;
-        else static_cast<uint64_t *>(dst_data)[dst_idx] = static_cast<uint64_t>(sv);
+        switch (col.dtype) {
+        case TENZZA_DTYPE_I16: static_cast<int16_t *>(dst_data)[dst_idx] = static_cast<int16_t>(sv); break;
+        case TENZZA_DTYPE_U16: static_cast<uint16_t *>(dst_data)[dst_idx] = static_cast<uint16_t>(sv); break;
+        case TENZZA_DTYPE_I32: static_cast<int32_t *>(dst_data)[dst_idx] = static_cast<int32_t>(sv); break;
+        case TENZZA_DTYPE_U32: static_cast<uint32_t *>(dst_data)[dst_idx] = static_cast<uint32_t>(sv); break;
+        case TENZZA_DTYPE_I64: static_cast<int64_t *>(dst_data)[dst_idx] = sv; break;
+        case TENZZA_DTYPE_U64: static_cast<uint64_t *>(dst_data)[dst_idx] = static_cast<uint64_t>(sv); break;
+        default: break;
+        }
         return 1u;
     }
     DecodeTotalOrderKey64(dst_data, col.dtype, dst_idx, raw);

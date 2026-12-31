@@ -65,6 +65,17 @@ bool BindSharedDictJoinKeyAsU32(ExecRuntimeState &state,
                                 DeviceColumn &u32_build_out,
                                 DeviceColumn &u32_probe_out);
 
+// O(D_fact + N_dim) cross-table dictionary-remapped join key lowering (active in DS=0 & DS=1):
+// probes independent dim build keys against fact's canonical M-entry dictionary once, mapping
+// matched dim rows -> fact dict code [0..M-1] and unmatched non-null dim rows -> M while sharing
+// fact's u32 dict_codes with exact SQL NULL propagation.
+bool BindCrossTableDictRemapJoinKeyAsU32(ExecRuntimeState &state,
+                                         const DeviceColumn &build_key,
+                                         const DeviceColumn &probe_key,
+                                         uint8_t cmp_op,
+                                         DeviceColumn &u32_build_out,
+                                         DeviceColumn &u32_probe_out);
+
 // For a low-cardinality VARCHAR_DICT_TRANSIENT column (`M <= 65536 && N > 4 * M`), sorts the
 // M-entry flat dictionary once in binary UTF-8 lexicographical order, builds the inverse rank
 // LUT `rank[old_code] = new_sorted_code`, remaps `dict_codes` on GPU, and stamps
