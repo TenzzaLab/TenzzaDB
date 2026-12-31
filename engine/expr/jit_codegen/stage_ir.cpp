@@ -313,6 +313,11 @@ uint32_t ComputeFilterClauseCost(const StageIR &ir, const StageFilterClause &f) 
             c += cone_cost(ir.col_loads.entries[lid].index_reg, 0u);
         return c;
     };
+    if (f.kind == static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED)) {
+        if (f.in_list_idx >= ir.inline_str_preds.size()) return 100u;
+        const auto &sp = ir.inline_str_preds[f.in_list_idx];
+        return (sp.kind == StageInlineStrPredKind::FLAT_SHORT_STR) ? 10u : std::max<uint32_t>(3u, load_with_idx_cost(sp.col_load_id));
+    }
     if (f.kind == static_cast<uint8_t>(StageFilterKind::SIP_BLOOM)) {
         return 2u + (ir.sip_bloom.enabled != 0u ? load_with_idx_cost(ir.sip_bloom.key_load_id) : 3u);
     }
@@ -350,9 +355,8 @@ bool ValidateColumnDescriptor(const StageColumnInput &col, std::string &error_ou
         if (col.gather_target_kind != 0u) {
             return Fail(error_out, "non-INDEXED_GATHER column must have gather_target_kind == 0");
         }
-        if (!IsColumnDTypeAllowed(col.dtype, col.source_kind)) {
+        if (!IsColumnDTypeAllowed(col.dtype, col.source_kind) && !(col.source_kind == StageSourceKind::FLAT && col.dtype == TENZZA_DTYPE_VARCHAR))
             return Fail(error_out, "unsupported column dtype for StageSourceKind");
-        }
         if (col.index_reg != kStageNoReg) {
             return Fail(error_out, "non-INDEXED_GATHER column must have index_reg == kStageNoReg");
         }
@@ -424,6 +428,8 @@ bool SegmentDependsOnExprPredReg(const StageIR &ir,
                 load_uses_pred_reg(ir.in_lists[f.in_list_idx].load_id)) {
                 return true;
             }
+        } else if (f.kind == static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED)) {
+            if (f.in_list_idx < ir.inline_str_preds.size() && load_uses_pred_reg(ir.inline_str_preds[f.in_list_idx].col_load_id)) return true;
         } else if (f.kind == static_cast<uint8_t>(StageFilterKind::SIP_BLOOM)) {
             if (ir.sip_bloom.enabled != 0u && load_uses_pred_reg(ir.sip_bloom.key_load_id)) {
                 return true;
@@ -485,6 +491,10 @@ StageSignature ComputeCanonicalSignature(const StageIR &ir) noexcept {
         h.U16(in_list.const_base_slot); h.U16(in_list.num_values);
     }
 
+    if (!ir.inline_str_preds.empty()) {
+        h.U8(0xD7u); h.U32(static_cast<uint32_t>(ir.inline_str_preds.size()));
+        for (const auto &sp : ir.inline_str_preds) { h.U8(static_cast<uint8_t>(sp.kind)); h.U16(sp.col_load_id); h.U8(sp.op); h.U8(sp.invert != 0u ? 1u : 0u); }
+    }
     // Strip non-structural f.instr_begin / f.instr_end (never read by emitters; may_throw is materialized).
     h.U32(static_cast<uint32_t>(ir.filters.size()));
     for (const auto &f : ir.filters) {
@@ -748,6 +758,7 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
     if (ir.instrs.size() > kStageMaxInstrs) return Fail(error_out, "instruction count exceeds kStageMaxInstrs");
     if (ir.filters.size() > kStageMaxFilters) return Fail(error_out, "filter clause count exceeds kStageMaxFilters");
     if (ir.in_lists.size() > kStageMaxFilters) return Fail(error_out, "in_list count exceeds kStageMaxFilters");
+    if (ir.inline_str_preds.size() > kStageMaxInlineStrPreds) return Fail(error_out, "inline_str_preds exceeds kStageMaxInlineStrPreds");
     if (ir.probes.size() > kStageMaxProbes) return Fail(error_out, "probe count exceeds kStageMaxProbes");
 
     const std::size_t col_count = ActiveColTableSize(ir);
@@ -906,6 +917,8 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
         if (ins.opcode == TENZZA_EOP_COLUMN) {
             if (ins.load_id >= col_count) return Fail(error_out, "COLUMN instruction load_id out of range");
             const StageColumnInput col = GetActiveColInput(ir, ins.load_id);
+            if (col.source_kind == StageSourceKind::FLAT && col.dtype == TENZZA_DTYPE_VARCHAR)
+                return Fail(error_out, "FLAT VARCHAR column only supported by FLAT_SHORT_STR inline pred");
             const StageSourceKind eff_kind =
                 (col.source_kind == StageSourceKind::INDEXED_GATHER)
                     ? static_cast<StageSourceKind>(col.gather_target_kind)
@@ -993,6 +1006,19 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                               "in_list INDEXED_GATHER index_reg undefined or non-integer"))
             return false;
     }
+    for (const auto &sp : ir.inline_str_preds) {
+        if (sp.col_load_id >= col_count || sp.op > static_cast<uint8_t>(StageFlatShortStrOp::LIKE_PREFIX) || sp.pat_len > 16u)
+            return Fail(error_out, "invalid inline_str_pred col_load_id/op/pat_len");
+        const StageColumnInput col = GetActiveColInput(ir, sp.col_load_id);
+        if (sp.kind == StageInlineStrPredKind::DICT_BITMAP) {
+            const auto eff = (col.source_kind == StageSourceKind::INDEXED_GATHER) ? static_cast<StageSourceKind>(col.gather_target_kind) : col.source_kind;
+            if (eff != StageSourceKind::VARCHAR_DICT_REF && eff != StageSourceKind::VARCHAR_DICT_TRANSIENT) return Fail(error_out, "DICT_BITMAP requires dict column");
+            if (!check_gather_col(col, "inline_str_pred gather index invalid")) return false;
+            if (!ir.probes.empty() && col.source_kind == StageSourceKind::INDEXED_GATHER && reg_probe_dep[col.index_reg] >= 0) return Fail(error_out, "inline_str_pred gather unsupported with probes");
+        } else if (sp.kind == StageInlineStrPredKind::FLAT_SHORT_STR) {
+            if (col.source_kind != StageSourceKind::FLAT || col.dtype != TENZZA_DTYPE_VARCHAR) return Fail(error_out, "FLAT_SHORT_STR requires FLAT VARCHAR column");
+        } else return Fail(error_out, "invalid StageInlineStrPredKind");
+    }
 
     // Validate filter clauses.
     for (const auto &f : ir.filters) {
@@ -1020,6 +1046,9 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
             if (ir.sip_bloom.enabled == 0u) {
                 return Fail(error_out, "filter SIP_BLOOM clause requires sip_bloom.enabled");
             }
+            break;
+        case StageFilterKind::INLINE_STR_PRED:
+            if (f.in_list_idx >= ir.inline_str_preds.size()) return Fail(error_out, "filter INLINE_STR_PRED index out of range");
             break;
         default:
             return Fail(error_out, "invalid StageFilterClause kind");
@@ -1373,6 +1402,12 @@ bool CanonicalizeStageIR(const StageIR &raw,
         }
         canon.in_lists.push_back(std::move(cil));
     }
+    canon.inline_str_preds.reserve(raw.inline_str_preds.size());
+    for (const auto &rsp : raw.inline_str_preds) {
+        uint16_t lid = kStageInvalidLoadId;
+        if (!intern_col(rsp.col_load_id, lid)) return false;
+        canon.inline_str_preds.push_back({rsp.kind, rsp.op, static_cast<uint8_t>(rsp.invert != 0u ? 1u : 0u), 0u, lid, 0u});
+    }
 
     // Canonicalize filter clauses while strictly respecting may_throw reordering barriers.
     auto gather_load_may_throw = [&](uint16_t lid) noexcept {
@@ -1402,6 +1437,9 @@ bool CanonicalizeStageIR(const StageIR &raw,
                 gather_load_may_throw(canon.in_lists[cf.in_list_idx].load_id)) {
                 cf.may_throw = 1u;
             }
+        } else if (rf.kind == static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED)) {
+            cf.pred_reg = kStageNoReg; cf.in_list_idx = rf.in_list_idx;
+            if (cf.may_throw == 0u && cf.in_list_idx < canon.inline_str_preds.size() && gather_load_may_throw(canon.inline_str_preds[cf.in_list_idx].col_load_id)) cf.may_throw = 1u;
         } else {
             cf.pred_reg = kStageNoReg;
             cf.in_list_idx = kStageNoSlot;

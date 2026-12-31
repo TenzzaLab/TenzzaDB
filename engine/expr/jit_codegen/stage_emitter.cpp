@@ -5,6 +5,7 @@
 
 #include "expr/jit_codegen/stage_emitter.hpp"
 #include "expr/jit_codegen/stage_bricks_probe.hpp"
+#include "expr/jit_codegen/stage_bricks_string_pred.hpp"
 #include "expr/jit_codegen/stage_bricks_topk_scatter_sink.hpp"
 
 #include <string>
@@ -300,6 +301,7 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     };
 
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    AppendInlineStrPredParamIfNeeded(ctx, params);
     string probe_helpers;
     ProbeBrick::EmitHelpersIfNeeded(ctx, probe_helpers);
     const uint32_t min_blocks = ComputeMinBlocks(ir, ctx.num_comp_cols);
@@ -308,6 +310,7 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     if (ir.has_input_filter_bitmask == 0u) kernel_body_out += "    (void)d_in_filter;\n";
     if (!dual_sum) kernel_body_out += "    (void)d_dual_sum;\n";
     if (ir.num_string_preds == 0u) kernel_body_out += "    (void)d_string_preds;\n";
+    if (!ir.inline_str_preds.empty()) kernel_body_out += "    (void)d_inline_spreds;\n";
     kernel_body_out += sec.decls;
     kernel_body_out += sec.block_setup;
     kernel_body_out += "    uint32_t tile_iter = 0u;\n";
@@ -338,7 +341,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     const uint64_t kTileRows = 1024ULL;
     bool can_const_tile = has_comp_smem && !sub_tile_comp_refresh &&
                           (ctx.num_comp_cols == ctx.smem_comp_cols) &&
-                          (ir.num_string_preds == 0u) && ir.probes.empty() && !ir.col_loads.entries.empty();
+                          (ir.num_string_preds == 0u) && ir.inline_str_preds.empty() && ir.probes.empty() && !ir.col_loads.entries.empty();
     for (const auto &e : ir.col_loads.entries) {
         if (e.source_kind != StageSourceKind::FIXED_COMP_REF) { can_const_tile = false; break; }
     }
@@ -492,6 +495,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     };
 
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    AppendInlineStrPredParamIfNeeded(ctx, params);
     string probe_helpers;
     ProbeBrick::EmitHelpersIfNeeded(ctx, probe_helpers);
     const uint32_t min_blocks = ComputeMinBlocks(ir, ctx.num_comp_cols);
@@ -499,6 +503,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     if (ir.col_loads.Size() == 0u) kernel_body_out += "    (void)d_cols;\n";
     if (ir.has_input_filter_bitmask == 0u) kernel_body_out += "    (void)d_in_filter;\n";
     if (ir.num_string_preds == 0u) kernel_body_out += "    (void)d_string_preds;\n";
+    if (!ir.inline_str_preds.empty()) kernel_body_out += "    (void)d_inline_spreds;\n";
     kernel_body_out += sec.decls;
     kernel_body_out += sec.block_setup;
     kernel_body_out += "    uint32_t tile_iter = 0u;\n";
@@ -556,6 +561,12 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
         res.error = "StageEmitter: ProbeBrick unsupported on TOPN_BLOCK/RADIX_SCATTER/POST_AGG_FINALIZE";
         return res;
     }
+    if (!canonical_ir.inline_str_preds.empty() &&
+        (canonical_ir.kind == StageKind::TOPN_BLOCK || canonical_ir.kind == StageKind::RADIX_SCATTER ||
+         canonical_ir.kind == StageKind::POST_AGG_FINALIZE || canonical_ir.kind == StageKind::MULTI_SINK)) {
+        res.error = "StageEmitter: inline_str_preds unsupported on TOPN_BLOCK/RADIX_SCATTER/POST_AGG_FINALIZE/MULTI_SINK";
+        return res;
+    }
     const StageSinkEmitterFn *hook = nullptr;
     if (opts.custom_sink_emitter) {
         hook = &opts.custom_sink_emitter;
@@ -583,6 +594,7 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
             params.push_back(dialect_.GlobalPtr("uint32_t") + " d_flags");
             params.push_back(dialect_.ConstPtr("uint32_t") + " d_abort_flag");
             params.push_back(dialect_.ConstPtr("Byte") + " d_string_preds");
+            AppendInlineStrPredParamIfNeeded(ctx, params);
 
             const uint32_t min_blocks = ComputeMinBlocks(canonical_ir, ctx.num_comp_cols);
             kernel_body = dialect_.KernelEntryHeader(res.entry_name, block_threads, min_blocks, params);

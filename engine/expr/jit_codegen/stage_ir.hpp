@@ -22,6 +22,7 @@ inline constexpr uint16_t kStageInvalidLoadId = 0xFFFFu;
 inline constexpr uint32_t kStageMaxRegs = 192u;
 inline constexpr uint32_t kStageMaxInListValues = 64u;
 inline constexpr uint32_t kStageMaxProjectCols = 16u;
+inline constexpr uint32_t kStageMaxInlineStrPreds = 4u;
 
 inline constexpr uint8_t kStageInstrFlagConstNull = 0x01u;
 inline constexpr uint8_t kStageInstrFlagChecked = 0x02u;
@@ -86,11 +87,10 @@ enum class StageSourceKind : uint8_t {
     VARCHAR_SHORT_STR128 = 6u
 };
 
-enum class StageFilterKind : uint8_t {
-    EXPR_PRED = 0u,
-    IN_LIST = 1u,
-    SIP_BLOOM = 2u
-};
+enum class StageFilterKind : uint8_t { EXPR_PRED = 0u, IN_LIST = 1u, SIP_BLOOM = 2u, INLINE_STR_PRED = 3u };
+using StageFilterClauseKind = StageFilterKind;
+enum class StageInlineStrPredKind : uint8_t { DICT_BITMAP = 0u, FLAT_SHORT_STR = 1u };
+enum class StageFlatShortStrOp : uint8_t { EQ = 0u, NEQ = 1u, LIKE_PREFIX = 2u };
 
 enum class StageProbeKind : uint8_t {
     SEMI = 0u,
@@ -200,6 +200,13 @@ struct StageSipBloomSpec {
     uint16_t key_load_id = kStageInvalidLoadId;
 
     bool operator==(const StageSipBloomSpec &) const = default;
+};
+
+struct StageInlineStrPred {
+    StageInlineStrPredKind kind = StageInlineStrPredKind::DICT_BITMAP;
+    uint8_t op = 0u, invert = 0u, pat_len = 0u; // pat_len <= 16; zeroed on canon for PTX reuse
+    uint16_t col_load_id = kStageInvalidLoadId, _pad = 0u;
+    bool operator==(const StageInlineStrPred &) const = default;
 };
 
 struct StageFilterClause {
@@ -334,6 +341,7 @@ struct StageIR {
     StageColLoadTable col_loads;
     StageSipBloomSpec sip_bloom;
     std::vector<StageInListSpec> in_lists;
+    std::vector<StageInlineStrPred> inline_str_preds;
     std::vector<StageFilterClause> filters;
     std::vector<StageProbeStep> probes;
     std::vector<StageExprInstr> instrs;

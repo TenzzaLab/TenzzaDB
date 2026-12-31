@@ -7,6 +7,7 @@
 
 #include "expr/jit_codegen/stage_bricks_agg_sink.hpp"
 #include "expr/jit_codegen/stage_bricks_probe.hpp"
+#include "expr/jit_codegen/stage_bricks_string_pred.hpp"
 
 #include <algorithm>
 #include <array>
@@ -615,6 +616,7 @@ string AssembleAggKernel(const BrickEmitContext &ctx, const string &helpers, con
                          const string &voids, const string &decls, const string &block_setup,
                          const string &tile_setup, const string &row_body, const string &block_finalize) {
     string k = helpers + ctx.dialect.KernelEntryHeader(ctx.entry_name, ctx.block_threads, ComputeAggMinBlocks(ctx.ir, ctx.num_comp_cols, ctx.ir.sink.num_aggs), params);
+    if (!ctx.ir.inline_str_preds.empty()) k += "    (void)d_inline_spreds;\n";
     k += voids + decls + block_setup + "    uint32_t tile_iter = 0u;\n    for (Word block_row = row_begin; block_row < row_end; block_row += 256ULL, ++tile_iter) {\n" + tile_setup + row_body + "    }\n" + block_finalize + "}\n";
     return k;
 }
@@ -786,6 +788,7 @@ bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_o
         ctx.dialect.ConstPtr("Byte") + " d_string_preds", "uint32_t smem_replicas"
     };
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    AppendInlineStrPredParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
@@ -946,6 +949,7 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
     };
     if (use_smem) { params.push_back("uint32_t smem_replicas"); params.push_back("uint32_t smem_cap"); }
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    AppendInlineStrPredParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";
@@ -1154,6 +1158,7 @@ bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_
     };
     if (any_cd) params.push_back(ctx.dialect.ConstPtr("StageAggSoaDev") + " d_distinct_soa");
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
+    AppendInlineStrPredParamIfNeeded(ctx, params);
     string voids = "    (void)d_consts;\n";
     if (!ir.col_loads.Size()) voids += "    (void)d_cols;\n";
     if (!has_in_filt) voids += "    (void)d_in_filter;\n";

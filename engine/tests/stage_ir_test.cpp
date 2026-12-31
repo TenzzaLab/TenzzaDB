@@ -8,6 +8,7 @@
 #include "expr/jit_codegen/dialect_ops.hpp"
 #include "expr/jit_codegen/jit_disk_cache.hpp"
 #include "expr/jit_codegen/stage_bricks_core.hpp"
+#include "expr/jit_codegen/stage_bricks_string_pred.hpp"
 #include "expr/jit_codegen/stage_cache.hpp"
 #include "expr/jit_codegen/stage_emitter.hpp"
 #include "expr/jit_codegen/stage_ir.hpp"
@@ -2237,6 +2238,167 @@ void CheckDynamicPoolLimits() {
     }
 }
 
+void TestInlineStringPredBricksAndStageIR() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+    std::string err;
+
+    // 1. POD builder packing: 0B, 16B, embedded NUL.
+    {
+        const auto bm = MakeDictBitmapPredDev(nullptr, 128u, true);
+        assert(bm.ptr0 == nullptr && bm.card_or_len == 128u && bm.invert == 1u);
+        const char emb[4] = {'a', '\0', 'b', 'c'};
+        const auto f_emb = MakeFlatShortStrPredDev(nullptr, nullptr, nullptr, StageFlatShortStrOp::EQ, emb, 4u);
+        assert(f_emb.pat_len == 4u && f_emb.op == 0u);
+        assert((f_emb.pat_lo & 0xFFULL) == 'a' && ((f_emb.pat_lo >> 8u) & 0xFFULL) == 0u &&
+               ((f_emb.pat_lo >> 16u) & 0xFFULL) == 'b' && ((f_emb.pat_lo >> 24u) & 0xFFULL) == 'c');
+        const char p16[17] = "0123456789abcdef";
+        const auto f16 = MakeFlatShortStrPredDev(nullptr, nullptr, nullptr, StageFlatShortStrOp::LIKE_PREFIX, p16, 16u);
+        assert(f16.pat_len == 16u && f16.op == 2u && (f16.pat_lo & 0xFFULL) == '0' && ((f16.pat_hi >> 56u) & 0xFFULL) == 'f');
+    }
+
+    // 2. Validation rejections: pat_len > 16, > 4 preds, invalid op/kind, wrong col storage kind, bad clause idx, FLAT VARCHAR COLUMN.
+    auto make_flat_str_filt = [](uint8_t op, uint8_t pat_len, uint8_t inv = 0u) {
+        StageIR ir{};
+        ir.kind = StageKind::FILTER_BITMASK; ir.sink.kind = StageKind::FILTER_BITMASK;
+        ir.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u});
+        ir.inline_str_preds.push_back({StageInlineStrPredKind::FLAT_SHORT_STR, op, inv, pat_len, 0u, 0u});
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterClauseKind::INLINE_STR_PRED), 0u, kStageNoReg, 0u, 0u, 0u});
+        return ir;
+    };
+    {
+        assert(!ValidateStageIR(make_flat_str_filt(0u, 17u), err) && !err.empty());
+        assert(!ValidateStageIR(make_flat_str_filt(3u, 4u), err) && !err.empty());
+        StageIR bad_kind = make_flat_str_filt(0u, 4u);
+        bad_kind.inline_str_preds[0].kind = static_cast<StageInlineStrPredKind>(2u);
+        assert(!ValidateStageIR(bad_kind, err));
+
+        StageIR too_many = make_flat_str_filt(0u, 4u);
+        for (uint32_t i = 0u; i < kStageMaxInlineStrPreds; ++i) too_many.inline_str_preds.push_back(too_many.inline_str_preds[0]);
+        assert(too_many.inline_str_preds.size() == 5u && !ValidateStageIR(too_many, err));
+
+        StageIR bad_idx = make_flat_str_filt(0u, 4u);
+        bad_idx.filters[0].in_list_idx = 1u;
+        assert(!ValidateStageIR(bad_idx, err));
+
+        StageIR bad_flat_col = make_flat_str_filt(0u, 4u);
+        bad_flat_col.columns[0].dtype = TENZZA_DTYPE_I64;
+        assert(!ValidateStageIR(bad_flat_col, err));
+
+        StageIR bad_flat_dict = make_flat_str_filt(0u, 4u);
+        bad_flat_dict.columns[0].source_kind = StageSourceKind::VARCHAR_DICT_REF;
+        assert(!ValidateStageIR(bad_flat_dict, err));
+
+        StageIR bad_dict_flat = make_flat_str_filt(0u, 0u);
+        bad_dict_flat.inline_str_preds[0].kind = StageInlineStrPredKind::DICT_BITMAP;
+        assert(!ValidateStageIR(bad_dict_flat, err)); // FLAT VARCHAR is not a dict column
+
+        StageIR bad_col_op = make_flat_str_filt(0u, 4u);
+        bad_col_op.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_VARCHAR, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        assert(!ValidateStageIR(bad_col_op, err));
+    }
+
+    // 3. Signature invariance across pat_len ("https://" vs "http://"), sensitivity to op/invert, and 0-pred invariance!
+    {
+        StageIR c1, c2, c_neq, c_inv;
+        StageLiteralBindings b1, b2, b_neq, b_inv;
+        StageSignature s1, s2, s_neq, s_inv;
+        assert(CanonicalizeStageIR(make_flat_str_filt(2u, 8u, 0u), c1, b1, s1, err));
+        assert(CanonicalizeStageIR(make_flat_str_filt(2u, 7u, 0u), c2, b2, s2, err));
+        assert(s1 == s2 && c1 == c2 && c1.inline_str_preds[0].pat_len == 0u);
+        assert(CanonicalizeStageIR(make_flat_str_filt(1u, 8u, 0u), c_neq, b_neq, s_neq, err));
+        assert(CanonicalizeStageIR(make_flat_str_filt(2u, 8u, 1u), c_inv, b_inv, s_inv, err));
+        assert(s_neq != s1 && s_inv != s1);
+
+        const StageEmitResult r1 = emitter.Emit(c1, s1), r2 = emitter.Emit(c2, s2);
+        assert(r1.ok && r2.ok && r1.source == r2.source);
+        assert(r1.source.find("Cell<Byte>") != std::string::npos);
+        assert(r1.source.find("Val<Byte>") == std::string::npos);
+        assert(r1.source.find("if (sp.pat_len > 0u && len > 0u && !sp.ptr1) return missing<Byte>();") != std::string::npos);
+        assert(r1.source.find("d_inline_spreds") != std::string::npos);
+        assert(r1.source.find("stageEvalFlatShortStrPred") != std::string::npos);
+        assert(r1.source.find("stageEvalDictBitmapPred") == std::string::npos);
+
+        // 0-inline-str-pred kernel MUST NOT emit d_inline_spreds or string pred helpers!
+        StageIR plain{};
+        plain.kind = StageKind::FILTER_BITMASK; plain.sink.kind = StageKind::FILTER_BITMASK;
+        plain.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        plain.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        plain.instrs.push_back({TENZZA_EOP_CONSTANT, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 5LL, 0ULL, 0u, {}});
+        plain.instrs.push_back({TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        plain.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 2u, kStageNoSlot, 0u, 3u});
+        StageIR pc; StageLiteralBindings pb; StageSignature ps;
+        assert(CanonicalizeStageIR(plain, pc, pb, ps, err));
+        const StageEmitResult pr = emitter.Emit(pc, ps);
+        assert(pr.ok && pr.source.find("d_inline_spreds") == std::string::npos);
+    }
+
+    // 4. Filter cost ordering (DICT_BITMAP 3u < FLAT_SHORT_STR 10u < EXPR_PRED >=15u) + may_throw barrier + single-load dedup in AGG_GROUPED.
+    {
+        StageIR g{};
+        g.kind = StageKind::AGG_GROUPED; g.sink.kind = StageKind::AGG_GROUPED;
+        g.sink.agg_mode = StageAggMode::SMEM_HASH;
+        g.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        g.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u});
+        g.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::VARCHAR_DICT_REF, 1u, 0u, 2u, 0u, kStageNoReg, 0u});
+        // Numeric pred r2 = (c0 > 10), dict key r3 = c2 (U32)
+        g.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        g.instrs.push_back({TENZZA_EOP_CONSTANT, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 10LL, 0ULL, 0u, {}});
+        g.instrs.push_back({TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u, kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        g.instrs.push_back({TENZZA_EOP_COLUMN, 3u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_U32, 0u, 0u, 2u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        g.inline_str_preds.push_back({StageInlineStrPredKind::FLAT_SHORT_STR, 2u, 0u, 5u, 1u, 0u});
+        g.inline_str_preds.push_back({StageInlineStrPredKind::DICT_BITMAP, 0u, 0u, 0u, 2u, 0u});
+        // Intentionally insert worst-cost order: EXPR_PRED, FLAT_SHORT_STR, DICT_BITMAP
+        g.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 2u, kStageNoSlot, 0u, 3u});
+        g.filters.push_back({static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED), 0u, kStageNoReg, 0u, 0u, 0u});
+        g.filters.push_back({static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED), 0u, kStageNoReg, 1u, 0u, 0u});
+        g.sink.num_keys = 1u; g.sink.key_regs[0] = 3u; g.sink.key_dtypes[0] = TENZZA_DTYPE_U32; g.sink.key_is_dict_u32[0] = 1u;
+        g.sink.num_aggs = 1u; g.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        StageIR gc; StageLiteralBindings gb; StageSignature gs;
+        assert(CanonicalizeStageIR(g, gc, gb, gs, err));
+        assert(gc.filters.size() == 3u);
+        assert(gc.filters[0].kind == static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED) && gc.filters[0].in_list_idx == 1u); // DICT_BITMAP (3u)
+        assert(gc.filters[1].kind == static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED) && gc.filters[1].in_list_idx == 0u); // FLAT_SHORT_STR (10u)
+        assert(gc.filters[2].kind == static_cast<uint8_t>(StageFilterKind::EXPR_PRED)); // EXPR_PRED (>=15u)
+
+        const StageEmitResult gr = emitter.Emit(gc, gs);
+        assert(gr.ok);
+        assert(gr.source.find("code >= sp.card_or_len") != std::string::npos);
+        assert(gr.source.find("stageEvalDictBitmapPred") != std::string::npos);
+        assert(gr.source.find("stageEvalFlatShortStrPred") != std::string::npos);
+        assert(gr.source.find("d_inline_spreds") != std::string::npos);
+        // Single-decode dedup: dict column (load_id 1 in canonical col_loads) loaded ONCE across DictBitmapPredBrick + GROUP BY key!
+        const uint16_t dict_lid = gc.inline_str_preds[1].col_load_id;
+        assert(CountOccurrences(gr.source, "d_cols->d_flat[" + std::to_string(dict_lid) + "u].data") == 1u);
+
+        // Also test EXPR_PROJECT & AGG_UNGROUPED emit cleanly; unsupported sinks (TOPN_BLOCK/RADIX_SCATTER) fail closed.
+        StageIR proj{};
+        proj.kind = StageKind::EXPR_PROJECT; proj.sink.kind = StageKind::EXPR_PROJECT;
+        proj.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        proj.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::VARCHAR_DICT_TRANSIENT, 1u, 0u, 1u, 0u, kStageNoReg, 0u});
+        proj.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        proj.inline_str_preds.push_back({StageInlineStrPredKind::DICT_BITMAP, 0u, 1u, 0u, 1u, 0u});
+        proj.filters.push_back({static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED), 0u, kStageNoReg, 0u, 0u, 0u});
+        proj.sink.num_project_cols = 1u; proj.sink.project_regs[0] = 0u; proj.sink.project_dtypes[0] = TENZZA_DTYPE_I64;
+        StageIR pc2; StageLiteralBindings pb2; StageSignature ps2;
+        assert(CanonicalizeStageIR(proj, pc2, pb2, ps2, err) && emitter.Emit(pc2, ps2).ok);
+
+        StageIR bad_topk{};
+        bad_topk.kind = StageKind::TOPN_BLOCK; bad_topk.sink.kind = StageKind::TOPN_BLOCK;
+        bad_topk.columns.push_back({TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u});
+        bad_topk.columns.push_back({TENZZA_DTYPE_VARCHAR, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u});
+        bad_topk.instrs.push_back({TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u, 0u, kStageNoSlot, 0LL, 0ULL, 0u, {}});
+        bad_topk.inline_str_preds.push_back({StageInlineStrPredKind::FLAT_SHORT_STR, 0u, 0u, 3u, 1u, 0u});
+        bad_topk.filters.push_back({static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED), 0u, kStageNoReg, 0u, 0u, 0u});
+        bad_topk.sink.limit_k = 10u; bad_topk.sink.num_order_keys = 1u; bad_topk.sink.order_keys[0] = {0u, 0u, 0u, 0u, TENZZA_DTYPE_I64};
+        StageIR tc; StageLiteralBindings tb; StageSignature ts;
+        assert(CanonicalizeStageIR(bad_topk, tc, tb, ts, err));
+        const StageEmitResult tr = emitter.Emit(tc, ts);
+        assert(!tr.ok && tr.error.find("inline_str_preds unsupported") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2254,6 +2416,7 @@ int main() {
     TestExprProjectLiteralNonLeakageAndRoundBinding();
     TestLruCacheLifetime();
     CheckDynamicPoolLimits();
+    TestInlineStringPredBricksAndStageIR();
     std::puts("stage_ir_test: ALL PASSED");
     return 0;
 }

@@ -5,6 +5,7 @@ list(APPEND _tenzza_mod_host_sources
     expr/jit_codegen/stage_cache.cpp
     expr/jit_codegen/cuda_hip_dialect.cpp
     expr/jit_codegen/stage_bricks_core.cpp
+    expr/jit_codegen/stage_bricks_string_pred.cpp
     expr/jit_codegen/stage_bricks_probe.cpp
     expr/jit_codegen/stage_bricks_agg_sink.cpp
     expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp
@@ -22,6 +23,7 @@ add_executable(tenzza_jit_prewarm
     expr/jit_codegen/stage_ir.cpp
     expr/jit_codegen/cuda_hip_dialect.cpp
     expr/jit_codegen/stage_bricks_core.cpp
+    expr/jit_codegen/stage_bricks_string_pred.cpp
     expr/jit_codegen/stage_bricks_probe.cpp
     expr/jit_codegen/stage_bricks_agg_sink.cpp
     expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp

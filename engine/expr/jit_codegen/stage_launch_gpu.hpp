@@ -8,6 +8,7 @@
 #pragma once
 
 #include "expr/jit_codegen/stage_bricks_probe.hpp"
+#include "expr/jit_codegen/stage_bricks_string_pred.hpp"
 #include "expr/jit_codegen/stage_emitter.hpp"
 #include "expr/jit_codegen/stage_runtime.hpp"
 #include "tenzza_agg_api.h"
@@ -184,5 +185,23 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc,
                              std::vector<uint32_t> &h_part_offsets_out,
                              bool *out_handled,
                              bool *out_cancelled = nullptr);
+
+struct StageInlineStrPredRunDesc {
+    const StageIR *canonical_ir = nullptr;
+    const StageLiteralBindings *bindings = nullptr;
+    StageSignature signature{};
+    const StageInlineStrPredDev *inline_spreds = nullptr;
+    const TenzzaTableDesc *input_table = nullptr;
+    const uint64_t *d_in_filter_bits_or_null = nullptr;
+    uint64_t *d_dst_bits_or_null = nullptr;
+    uint64_t *out_popcount_or_null = nullptr;
+    TenzzaAggResultDesc *agg_result_or_null = nullptr;
+    void *caller_stream_or_null = nullptr;
+    bool force_sync_compile = true;
+};
+
+// Executes canonical FILTER_BITMASK / AGG_UNGROUPED / AGG_GROUPED StageIR with inline string predicates.
+bool TryRunStageInlineStrPredFilterAgg(const StageInlineStrPredRunDesc &desc, int32_t device_id,
+                                       bool *out_handled, int32_t *out_status = nullptr);
 
 } // namespace tenzza::jit

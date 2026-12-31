@@ -3,6 +3,7 @@
 // Pure host C++20/C++23: zero CUDA/HIP/Metal runtime headers.
 
 #include "expr/jit_codegen/stage_bricks_core.hpp"
+#include "expr/jit_codegen/stage_bricks_string_pred.hpp"
 #include "expr/expr_cast_spec.hpp"
 
 #include <algorithm>
@@ -717,6 +718,12 @@ bool FilterBrick::EmitFilterClause(BrickEmitContext &ctx,
     switch (static_cast<StageFilterKind>(clause.kind)) {
     case StageFilterKind::SIP_BLOOM:
         return EmitSipBloom(ctx, active_var, indent, out);
+
+    case StageFilterKind::INLINE_STR_PRED:
+        if (clause.in_list_idx >= ctx.ir.inline_str_preds.size()) return FailCtx(ctx, "FilterBrick: INLINE_STR_PRED index out of range");
+        return (ctx.ir.inline_str_preds[clause.in_list_idx].kind == StageInlineStrPredKind::DICT_BITMAP)
+                   ? DictBitmapPredBrick::EmitClause(ctx, clause_idx, clause.in_list_idx, active_var, indent, out)
+                   : FlatShortStrPredBrick::EmitClause(ctx, clause_idx, clause.in_list_idx, active_var, indent, out);
 
     case StageFilterKind::IN_LIST: {
         if (clause.in_list_idx >= ctx.ir.in_lists.size()) {

@@ -70,6 +70,8 @@ struct StagePreludeFlags {
     bool fast_div128 = false;        // Granlund-Montgomery constant 128b integer & decimal div/mod
     bool lane_refill = false;        // Portable wave32/wave64 SMEM active-lane compaction
     bool project_out_struct = false; // ProjectOutArg output descriptor struct
+    bool inline_dict_str_pred = false; // DictBitmapPredBrick device helper
+    bool inline_flat_str_pred = false; // FlatShortStrPredBrick device helper
     bool comp_cache = false;         // FIXED_COMP_REF SMEM segment cache & decoders
     StageCompEmitConfig comp_cfg{};
 };
