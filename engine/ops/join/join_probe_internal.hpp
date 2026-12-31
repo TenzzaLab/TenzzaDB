@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared CoreProbeParams, device candidate helpers, ZeroMat device accumulators,
-// J3 host sizing utilities, and cross-TU probe launch declarations.
+// Shared CoreProbeParams, device candidate helpers, J3 host sizing utilities,
+// and cross-TU probe / StageIR ZeroMat launch declarations.
 #pragma once
 
 #include "ops/join/join_build_probe_internal.hpp"
 #include "runtime/cancellation.hpp"
 
 namespace tenzza::join::core {
-
-#include "ops/join/join_zeromat_agg.hpp"
 
 struct CoreProbeParams {
     const JoinKeyColumnDevice *bkeys, *pkeys;
@@ -28,7 +26,6 @@ struct CoreProbeParams {
     uint8_t *mark_vals, *mark_vb;
     U64 *write_pos, *bloom_pruned;
     uint32_t *single_err, *ovf_flag;
-    ZeroMatAggCtxDev agg;
     const uint8_t *tail_ops;
     uint32_t tail_count;
     const uint64_t *probe_fmask;
@@ -368,19 +365,6 @@ inline uint32_t ChooseJ3HistBlocks(uint64_t rows, int32_t dev) {
     return static_cast<uint32_t>(std::max<uint64_t>(1ULL, std::min<uint64_t>(need_g, max_g)));
 }
 
-__host__ __device__ __forceinline__ uint32_t Align16U32(uint32_t n) { return (n + 15u) & ~15u; }
-
-__host__ __device__ __forceinline__ uint32_t ZeroMatFastSmemBytes(uint32_t slots, uint32_t na) {
-    if (slots == 0u) return 0u;
-    const uint32_t total = slots + 2u;
-    uint32_t off = Align16U32(slots * static_cast<uint32_t>(sizeof(uint64_t)));
-    off += Align16U32(total * static_cast<uint32_t>(sizeof(int32_t)));
-    off += Align16U32(total * static_cast<uint32_t>(sizeof(int32_t)));
-    off += 16u;
-    off += Align16U32(total * na * static_cast<uint32_t>(sizeof(ZeroMatAggSlot)));
-    return off;
-}
-
 // Cross-TU opt-in inline-key HT builder (defined in join_build_core.hip; leaves
 // LaunchBuildHashTableAsync in join_build_probe_internal.hpp 100% untouched).
 int32_t LaunchBuildHashTableInlineKeyAsync(const JoinFixedKeyView &bkey0, uint64_t brows,
@@ -390,31 +374,24 @@ int32_t LaunchBuildHashTableInlineKeyAsync(const JoinFixedKeyView &bkey0, uint64
                                            uint32_t *d_build_null_or_null,
                                            uint32_t *d_max_chain, hipStream_t st);
 
-// Cross-TU entry points implemented in join_probe_fast_grouped.hip,
-// join_probe_fast_ungrouped.hip, and join_partitioned_j3.hip.
-void LaunchCoreProbeFastZeroMatGrouped(
-    bool use_smem, bool dir_bkt, bool dedup_build, uint32_t pg, size_t dyn_smem, hipStream_t st,
-    const CoreProbeParams &pm, const JoinFixedKeyView &bkey0, const JoinFixedKeyView &pkey0,
-    const JoinFixedKeyView &gkey0, uint8_t gkey0_tbl, uint8_t gkey0_same_as_probe,
-    uint32_t zm_smem_slots, uint32_t zm_smem_off);
-
-void LaunchCoreProbeFastZeroMatUngrouped(
-    bool use_smem, bool dir_bkt, bool dedup_build, uint32_t pg, size_t dyn_smem, hipStream_t st,
-    const CoreProbeParams &pm, const JoinFixedKeyView &bkey0, const JoinFixedKeyView &pkey0,
-    const JoinFixedKeyView &gkey0, uint32_t zm_smem_off);
-
-void LaunchCoreProbeFastPairs(bool use_smem, bool dir_bkt, uint32_t pg, size_t dyn_smem,
-                              hipStream_t st, const CoreProbeParams &pm,
-                              const JoinFixedKeyView &bkey0, const JoinFixedKeyView &pkey0);
-
-size_t ZeroMatFinalizeReserveBytes(const PreparedZeroMatHost &z);
-
+// Cross-TU J3 radix-partitioned probe orchestrator (defined in join_partitioned_j3.hip).
 int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
-                                 bool dedup_build, bool bitmask_out, bool zero_mat,
-                                 bool need_inactive, bool cache_hashes, uint8_t j3_key_mode,
-                                 uint32_t pbits, uint32_t b_hist_blks, uint32_t p_hist_blks,
-                                 size_t scan_tb, const PreparedZeroMatHost &za,
+                                 bool dedup_build, bool bitmask_out, bool need_inactive,
+                                 bool cache_hashes, uint8_t j3_key_mode, uint32_t pbits,
+                                 uint32_t b_hist_blks, uint32_t p_hist_blks, size_t scan_tb,
                                  CoreProbeParams &pm, uint32_t *d_u32, U64 *d_u64,
                                  BumpAlloc &ba, OwnedTempPool &fb, hipStream_t st, int32_t dev);
+
+// Shared StageIR ProbeBrick -> AggSink + two-step GPU fallback entrypoint
+// (defined in join_partitioned_zeromat.hip; used by tenzza_join_partitioned_zeromat_eval,
+// tenzza_join_core_eval, and tenzza_join_chained_probe).
+int32_t ExecuteJoinZeroMatAggSink(const TenzzaTableDesc *build_tables,
+                                  uint32_t num_build_tables,
+                                  const TenzzaTableDesc *probe_table,
+                                  const TenzzaJoinPlanDesc *stage_plans,
+                                  const TenzzaAggPlanDesc *agg_plan,
+                                  TenzzaAggResultDesc *agg_result_inout,
+                                  TenzzaJoinResultDesc *join_result_or_null,
+                                  int32_t device_id);
 
 } // namespace tenzza::join::core

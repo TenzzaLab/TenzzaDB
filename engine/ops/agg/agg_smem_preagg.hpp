@@ -2,8 +2,7 @@
 // Universal block-local key-indexed SMEM pre-aggregator for low/medium cardinality grouped
 // aggregation (G <= 1024): Tier 1 (4x sub-block replicated for G <= 32, wave32/wave64 safe)
 // and Tier 2 (open-addressed block-local SMEM HT up to 2048 slots with exact per-row spill
-// to global HT on overflow). Supports flat Inline64 and Inline128 (and shared device helpers
-// used by fused TinyAlu Inline64 in agg_tiny_alu_a4.hip).
+// to global HT on overflow). Supports flat Inline64 and Inline128.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (zero spin-locks, uniform barriers).
 #pragma once
 

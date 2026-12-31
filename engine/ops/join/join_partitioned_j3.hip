@@ -486,7 +486,7 @@ __device__ inline int J3CheckCandidate(const CoreProbeParams &pm, uint64_t bo, u
     return J3CheckTailAndResidual(pm, bo, prow);
 }
 
-template <bool kDedup, bool kBitmaskOut, bool kZeroMat, uint8_t kKeyMode>
+template <bool kDedup, bool kBitmaskOut, uint8_t kKeyMode>
 __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_parts,
                                      const J3PartEntry *d_b_entries, const uint64_t *d_b_keys64,
                                      const J3PartEntry *d_p_entries, const uint64_t *d_p_keys64,
@@ -494,8 +494,7 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
                                      CoreProbeParams pm, uint32_t *d_max_chain) {
     __shared__ uint32_t s_pidx;
     __shared__ JoinBlockScanSmem s_scan;
-    __shared__ uint64_t s_red[(kZeroMat || kBitmaskOut) ? kBlockThreads : 1u];
-    __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
+    __shared__ uint64_t s_red[kBitmaskOut ? kBlockThreads : 1u];
 
     if (threadIdx.x == 0u) s_pidx = J3FindPartByProbeBlk(parts, num_parts, blockIdx.x);
     __syncthreads();
@@ -513,11 +512,6 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
     if (slice_beg >= pt.p_count) return;
     const uint32_t slice_end =
         (slice_beg + per_blk < pt.p_count) ? (slice_beg + per_blk) : pt.p_count;
-
-    ZeroMatBlockPreAgg zm_pre{};
-    if constexpr (kZeroMat) {
-        zm_pre.Init(pm.agg, s_zm_raw, kZeroMatSmemCacheBytesJ2);
-    }
 
     const bool single_fixed =
         (kKeyMode == 0u) && (pm.nk == 1u && IsFixed64JoinKeyDType(pm.pkeys[0].dtype) &&
@@ -633,7 +627,7 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
         }
     };
 
-    if constexpr (!kZeroMat && !kBitmaskOut) {
+    if constexpr (!kBitmaskOut) {
         if (pm.join_kind != TENZZA_JOIN_MARK) {
             // Low-register 1-row/thread pair output with 2-barrier warp-shuffle block scan and
             // 4-match per-row register buffering (zero local-memory spill, eliminates 2nd chain
@@ -804,16 +798,6 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
             }
             if constexpr (kDedup) {
                 mcnt = lookup_dedup(pe.hash32, prow, probe_k0, probe_k1, first_b);
-                if (mcnt > 0u) {
-                    if constexpr (kZeroMat) {
-                        if (pm.join_kind != TENZZA_JOIN_ANTI && pm.join_kind != TENZZA_JOIN_MARK &&
-                            pm.join_kind != TENZZA_JOIN_SINGLE) {
-                            const int32_t rids[2] = {first_b, static_cast<int32_t>(prow)};
-                            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-                            ++my_cnt;
-                        }
-                    }
-                }
                 if (mcnt > l_max_chain) l_max_chain = mcnt;
             } else {
                 const uint32_t head = lookup_chain_head(pe.hash32);
@@ -831,15 +815,6 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
                             const uint32_t bit = 1u << (static_cast<uint32_t>(bo) & 31u);
                             if ((pm.bmatched_bits[wi] & bit) == 0u) {
                                 atomicOr(&pm.bmatched_bits[wi], bit);
-                            }
-                        }
-                        if constexpr (kZeroMat) {
-                            if (pm.join_kind != TENZZA_JOIN_ANTI && pm.join_kind != TENZZA_JOIN_MARK &&
-                                pm.join_kind != TENZZA_JOIN_SINGLE) {
-                                const int32_t rids[2] = {static_cast<int32_t>(bo),
-                                                         static_cast<int32_t>(prow)};
-                                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-                                ++my_cnt;
                             }
                         }
                         if (pm.join_kind == TENZZA_JOIN_SEMI || pm.join_kind == TENZZA_JOIN_ANTI ||
@@ -864,15 +839,6 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
                 pm.mark_vb[prow] =
                     (pm.build_rows == 0ULL || mcnt > 0u || !(b_null || saw_rnull)) ? 1u : 0u;
             }
-        } else if constexpr (kZeroMat) {
-            if ((pm.join_kind == TENZZA_JOIN_SINGLE && mcnt == 1u) ||
-                (mcnt == 0u &&
-                 (pm.join_kind == TENZZA_JOIN_LEFT || pm.join_kind == TENZZA_JOIN_FULL ||
-                  pm.join_kind == TENZZA_JOIN_ANTI || pm.join_kind == TENZZA_JOIN_SINGLE))) {
-                const int32_t rids[2] = {(mcnt == 1u) ? first_b : -1, static_cast<int32_t>(prow)};
-                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-                ++my_cnt;
-            }
         } else if constexpr (kBitmaskOut) {
             const bool keep = (pm.join_kind == TENZZA_JOIN_SEMI) ? (mcnt > 0u) : (mcnt == 0u);
             if (keep) {
@@ -883,24 +849,20 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
     }
 
     if (l_max_chain > 0u && d_max_chain != nullptr) atomicMax(d_max_chain, l_max_chain);
-    if constexpr (kZeroMat) {
-        zm_pre.Flush(pm.agg);
-    }
-    if constexpr (kZeroMat || kBitmaskOut) {
+    if constexpr (kBitmaskOut) {
         const uint64_t bm = BlockReduceSum256U64(my_cnt, s_red);
         if (threadIdx.x == 0u && bm > 0ULL) atomicAdd(pm.write_pos, static_cast<U64>(bm));
     }
 }
 
 template <uint8_t kKeyMode>
-inline void LaunchJ3WaveByKeyMode(bool dedup_build, bool bitmask_out, bool zero_mat,
-                                  uint32_t build_blks, uint32_t probe_blks,
-                                  const J3WavePartDesc *d_wp, uint32_t num_parts,
-                                  const J3PartEntry *d_b_entries, const uint64_t *d_b_keys64,
-                                  const J3PartEntry *d_p_entries, const uint64_t *d_p_keys64,
-                                  void *d_batch_ht, uint32_t *d_batch_dup,
-                                  const CoreProbeParams &pm, uint32_t *d_max_chain,
-                                  hipStream_t st) {
+inline void LaunchJ3WaveByKeyMode(bool dedup_build, bool bitmask_out, uint32_t build_blks,
+                                  uint32_t probe_blks, const J3WavePartDesc *d_wp,
+                                  uint32_t num_parts, const J3PartEntry *d_b_entries,
+                                  const uint64_t *d_b_keys64, const J3PartEntry *d_p_entries,
+                                  const uint64_t *d_p_keys64, void *d_batch_ht,
+                                  uint32_t *d_batch_dup, const CoreProbeParams &pm,
+                                  uint32_t *d_max_chain, hipStream_t st) {
     if (build_blks > 0u) {
         if (dedup_build) {
             J3BatchedBuildKernel<true, kKeyMode><<<build_blks, kBlockThreads, 0, st>>>(
@@ -914,30 +876,22 @@ inline void LaunchJ3WaveByKeyMode(bool dedup_build, bool bitmask_out, bool zero_
     }
     if (probe_blks > 0u) {
         if (dedup_build) {
-            if (zero_mat) {
-                J3BatchedProbeKernel<true, false, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
-                    d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
-                    nullptr, pm, d_max_chain);
-            } else if (bitmask_out) {
-                J3BatchedProbeKernel<true, true, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+            if (bitmask_out) {
+                J3BatchedProbeKernel<true, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
                     d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
                     nullptr, pm, d_max_chain);
             } else {
-                J3BatchedProbeKernel<true, false, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+                J3BatchedProbeKernel<true, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
                     d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
                     nullptr, pm, d_max_chain);
             }
         } else {
-            if (zero_mat) {
-                J3BatchedProbeKernel<false, false, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
-                    d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
-                    d_batch_dup, pm, d_max_chain);
-            } else if (bitmask_out) {
-                J3BatchedProbeKernel<false, true, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+            if (bitmask_out) {
+                J3BatchedProbeKernel<false, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
                     d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
                     d_batch_dup, pm, d_max_chain);
             } else {
-                J3BatchedProbeKernel<false, false, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+                J3BatchedProbeKernel<false, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
                     d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
                     d_batch_dup, pm, d_max_chain);
             }
@@ -945,506 +899,12 @@ inline void LaunchJ3WaveByKeyMode(bool dedup_build, bool bitmask_out, bool zero_
     }
 }
 
-constexpr uint32_t kJ3InactKeysBuildOnly = 1u;
-constexpr uint32_t kJ3InactAggsFastOnly = 2u;
-constexpr uint32_t kJ3InactAggsBuildOnly = 4u;
-
-__device__ __forceinline__ bool J3ExprIsBuildOnly(const InlineExprBundle *eb,
-                                                  const MultiTableColDev *cols,
-                                                  uint32_t probe_tbl) {
-    if (!eb) return false;
-    const auto &p = eb->prog;
-    for (uint16_t pc = 0u; pc < p.num_instructions; ++pc) {
-        const auto &ins = p.instructions[pc];
-        if (ins.opcode == TENZZA_EOP_COLUMN && cols[ins.src0_reg].table_idx >= probe_tbl) {
-            return false;
-        }
-    }
-    return true;
-}
-
-__global__ void J3ClassifyInactiveZeroMatKernel(ZeroMatAggCtxDev c, uint32_t *d_mode_out) {
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    if (c.num_tables < 2u) {
-        *d_mode_out = 0u;
-        return;
-    }
-    const uint32_t probe_tbl = c.num_tables - 1u;
-    bool keys_build_only = true;
-    for (uint32_t k = 0u; k < c.num_keys; ++k) {
-        if (c.keys[k].is_expr != 0u) {
-            if (!J3ExprIsBuildOnly(c.keys[k].expr, c.cols, probe_tbl)) {
-                keys_build_only = false;
-                break;
-            }
-        } else if (c.raw_ktbl[k] >= probe_tbl) {
-            keys_build_only = false;
-            break;
-        }
-    }
-    bool aggs_fast_only = (c.num_aggs <= kZeroMatMaxRegAggs);
-    bool aggs_build_only = (c.num_aggs <= kZeroMatMaxRegAggs);
-    for (uint32_t a = 0u; a < c.num_aggs; ++a) {
-        const ZeroMatAggSpecDev as = c.aggs[a];
-        if (as.has_fmask != 0u) {
-            aggs_fast_only = false;
-            aggs_build_only = false;
-            continue;
-        }
-        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) continue;
-        if (as.in_dt == TENZZA_DTYPE_I128) aggs_build_only = false;
-        if (as.has_expr != 0u) {
-            if (as.fast_expr_kind == kZmFastExprNone) aggs_fast_only = false;
-            if (!J3ExprIsBuildOnly(as.expr, c.cols, probe_tbl)) aggs_build_only = false;
-        } else {
-            const MultiTableColDev mc = c.cols[as.col_idx];
-            if (mc.table_idx >= probe_tbl) aggs_build_only = false;
-            if (mc.col.dtype == TENZZA_DTYPE_VARCHAR || mc.col.dtype == TENZZA_DTYPE_I128) {
-                aggs_fast_only = false;
-            }
-        }
-    }
-    uint32_t mode = 0u;
-    if (keys_build_only) mode |= kJ3InactKeysBuildOnly;
-    if (aggs_fast_only) mode |= kJ3InactAggsFastOnly;
-    if (aggs_build_only) mode |= kJ3InactAggsBuildOnly;
-    *d_mode_out = mode;
-}
-
-__device__ __forceinline__ void J3MulScalar64ByCountToI128(uint64_t sv, bool is_signed,
-                                                           uint64_t cnt, uint64_t &lo_out,
-                                                           int64_t &hi_out) {
-    const bool neg = is_signed && (static_cast<int64_t>(sv) < 0LL);
-    const uint64_t mag = neg ? (0ULL - sv) : sv;
-    const uint64_t a0 = mag & 0xFFFFFFFFULL, a1 = mag >> 32u;
-    const uint64_t b0 = cnt & 0xFFFFFFFFULL, b1 = cnt >> 32u;
-    const uint64_t p00 = a0 * b0;
-    const uint64_t p01 = a0 * b1;
-    const uint64_t p10 = a1 * b0;
-    const uint64_t p11 = a1 * b1;
-    const uint64_t mid = (p00 >> 32u) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
-    const uint64_t u_lo = (p00 & 0xFFFFFFFFULL) | (mid << 32u);
-    const uint64_t u_hi = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
-    if (neg && (u_lo != 0ULL || u_hi != 0ULL)) {
-        lo_out = 0ULL - u_lo;
-        hi_out = static_cast<int64_t>(~u_hi + ((lo_out == 0ULL) ? 1ULL : 0ULL));
-    } else {
-        lo_out = u_lo;
-        hi_out = static_cast<int64_t>(u_hi);
-    }
-}
-
-__device__ __noinline__ bool J3ResolveConstZeroMatGroup(const ZeroMatAggCtxDev &c,
-                                                        const int32_t *rep_rids,
-                                                        uint32_t &gid_out) {
-    if (c.num_keys == 0u) {
-        gid_out = 0u;
-        return true;
-    }
-    if (IsZeroMatInlineFixedKey(c)) {
-        bool k0_is_null = false;
-        uint64_t k0_raw = 0ULL;
-        if (c.keys[0].is_expr != 0u) {
-            uint64_t v = 0ULL;
-            tenzza::expr::ExprStrSlice sl{};
-            bool ok = false;
-            EvalExprBundle(*c.keys[0].expr, c.cols, rep_rids, v, sl, ok, c.ovf_flag);
-            if (!ok) {
-                k0_is_null = true;
-            } else {
-                k0_raw = ScalarToOrderKey(c.keys[0].dtype, v);
-            }
-        } else {
-            const auto &kc = c.raw_kcols[0];
-            const int32_t r0 = rep_rids[c.raw_ktbl[0]];
-            if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
-                k0_is_null = true;
-            } else {
-                k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
-            }
-        }
-        return LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rep_rids, gid_out);
-    }
-    const uint64_t h = HashZeroMatRow(c, rep_rids);
-    uint64_t pos = h & c.ht_mask, probes = 0ULL;
-    while (probes <= c.ht_mask) {
-        uint32_t st = c.gslots[pos].state;
-        if (st != 2u) {
-            st = AtomicLoadAcqU32(&c.gslots[pos].state);
-        }
-        if (st == 0u) {
-            if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
-                const uint32_t ng = atomicAdd(c.num_groups, 1u);
-                c.gslots[pos].hash64 = h;
-                c.gslots[pos].inline_key0 = 0ULL;
-                c.gslots[pos].inline_key0_null = 0u;
-                c.gslots[pos].group_id = ng;
-                for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rep_rids[t];
-                if (ng < c.group_cap) {
-                    int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
-                    for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rep_rids[t];
-                } else {
-                    atomicOr(c.cap_err, 1u);
-                }
-                (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
-                gid_out = ng;
-                return ng < c.group_cap;
-            }
-            continue;
-        }
-        if (st == 1u) continue;
-        if (c.gslots[pos].hash64 == h && ZeroMatRowsEq(c, rep_rids, c.gslots[pos].rep_rows)) {
-            gid_out = c.gslots[pos].group_id;
-            return gid_out < c.group_cap;
-        }
-        pos = (pos + 1ULL) & c.ht_mask;
-        ++probes;
-    }
-    atomicOr(c.cap_err, 1u);
-    return false;
-}
-
-__device__ __noinline__ void J3MergeBuildOnlyConstAggs(const ZeroMatAggCtxDev &c,
-                                                       const int32_t *rep_rids,
-                                                       uint64_t blk_cnt,
-                                                       ZeroMatAggSlot *dst) {
-    for (uint32_t a = 0u; a < c.num_aggs; ++a) {
-        const ZeroMatAggSpecDev as = c.aggs[a];
-        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-            atomicAdd(reinterpret_cast<U64 *>(&dst[a].count), static_cast<U64>(blk_cnt));
-            continue;
-        }
-        uint64_t sv = 0ULL;
-        TenzzaI128 v128{0ULL, 0LL};
-        bool ok = false;
-        LoadZeroMatAggValue(c, as, rep_rids, sv, v128, ok);
-        if (!ok) continue;
-        atomicAdd(reinterpret_cast<U64 *>(&dst[a].count), static_cast<U64>(blk_cnt));
-        if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
-            uint64_t plo = 0ULL;
-            int64_t phi = 0LL;
-            J3MulScalar64ByCountToI128(sv, tenzza::expr::IsSignedIntDType(as.in_dt), blk_cnt,
-                                       plo, phi);
-            AtomicAddSignedI128(&dst[a].val_lo, &dst[a].val_hi, plo, phi);
-        } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
-            const double dv = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
-            const double tot =
-                tenzza::runtime::semantics::CanonicalizeF64(dv * static_cast<double>(blk_cnt));
-            AtomicAddF64(&dst[a].val_lo, tot);
-        } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
-            ZmAtomicMergeMinMax(as.agg_op == TENZZA_AGG_OP_MIN, as.in_dt, &dst[a].val_lo,
-                                &dst[a].val_hi, ScalarToMinMaxOrderKey(as.in_dt, sv),
-                                ZmMakeZeroTag(as.in_dt, sv, rep_rids, c.num_tables));
-        }
-    }
-}
-
-template <uint32_t kMaxAggs>
-__device__ inline void J3ReduceAndMergeRegAccBlock(const ZeroMatAggCtxDev &c,
-                                                   const ZeroMatAggSlot (&reg_acc)[kMaxAggs],
-                                                   ZeroMatAggSlot *dst_states,
-                                                   uint64_t *s_red_lo, int64_t *s_red_hi) {
-    const uint32_t tid = threadIdx.x;
-    for (uint32_t a = 0u; a < c.num_aggs; ++a) {
-        const ZeroMatAggSpecDev as = c.aggs[a];
-        s_red_lo[tid] = reg_acc[a].count;
-        __syncthreads();
-        for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
-            if (tid < st) s_red_lo[tid] += s_red_lo[tid + st];
-            __syncthreads();
-        }
-        const uint64_t tot_cnt = s_red_lo[0];
-        __syncthreads();
-        if (tot_cnt == 0ULL) continue;
-        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR || as.agg_op == TENZZA_AGG_OP_COUNT) {
-            if (tid == 0u) {
-                atomicAdd(reinterpret_cast<U64 *>(&dst_states[a].count),
-                          static_cast<U64>(tot_cnt));
-            }
-            continue;
-        }
-        if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
-            s_red_lo[tid] = reg_acc[a].val_lo;
-            s_red_hi[tid] = reg_acc[a].val_hi;
-            __syncthreads();
-            for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
-                if (tid < st) {
-                    const uint64_t nlo = s_red_lo[tid] + s_red_lo[tid + st];
-                    s_red_hi[tid] += s_red_hi[tid + st] + ((nlo < s_red_lo[tid]) ? 1LL : 0LL);
-                    s_red_lo[tid] = nlo;
-                }
-                __syncthreads();
-            }
-            if (tid == 0u) {
-                ZeroMatAggSlot merged{s_red_lo[0], s_red_hi[0], tot_cnt};
-                MergeOneZeroMatSlotToGlobal(as, merged, dst_states[a]);
-            }
-            __syncthreads();
-        } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
-            s_red_lo[tid] = reg_acc[a].val_lo;
-            s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
-            __syncthreads();
-            for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
-                if (tid < st && s_red_hi[tid + st] != 0LL) {
-                    if (s_red_hi[tid] == 0LL) {
-                        s_red_lo[tid] = s_red_lo[tid + st];
-                        s_red_hi[tid] = 1LL;
-                    } else {
-                        const double d = tenzza::runtime::semantics::CanonicalizeF64(
-                            tenzza::runtime::semantics::BitsToDouble(s_red_lo[tid]) +
-                            tenzza::runtime::semantics::BitsToDouble(s_red_lo[tid + st]));
-                        s_red_lo[tid] = tenzza::runtime::semantics::DoubleToBits(d);
-                    }
-                }
-                __syncthreads();
-            }
-            if (tid == 0u && s_red_hi[0] != 0LL) {
-                ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
-                MergeOneZeroMatSlotToGlobal(as, merged, dst_states[a]);
-            }
-            __syncthreads();
-        } else {
-            const bool is_min = (as.agg_op == TENZZA_AGG_OP_MIN);
-            s_red_lo[tid] = reg_acc[a].val_lo;
-            s_red_hi[tid] = (reg_acc[a].count > 0ULL)
-                                ? ((reg_acc[a].val_hi != 0LL) ? reg_acc[a].val_hi : 1LL)
-                                : 0LL;
-            __syncthreads();
-            for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
-                if (tid < st && s_red_hi[tid + st] != 0LL) {
-                    const uint64_t oth_raw = static_cast<uint64_t>(s_red_hi[tid + st]);
-                    const uint64_t oth_tag = (oth_raw >= 2ULL) ? oth_raw : 0ULL;
-                    if (s_red_hi[tid] == 0LL) {
-                        s_red_lo[tid] = s_red_lo[tid + st];
-                        s_red_hi[tid] = s_red_hi[tid + st];
-                    } else {
-                        const uint64_t cur_raw = static_cast<uint64_t>(s_red_hi[tid]);
-                        uint64_t cur_tag = (cur_raw >= 2ULL) ? cur_raw : 0ULL;
-                        ZmCombineMinMaxLocal(is_min, as.in_dt, s_red_lo[tid], cur_tag,
-                                             s_red_lo[tid + st], oth_tag);
-                        s_red_hi[tid] = static_cast<int64_t>((cur_tag >= 2ULL) ? cur_tag : 1ULL);
-                    }
-                }
-                __syncthreads();
-            }
-            if (tid == 0u && s_red_hi[0] != 0LL) {
-                const uint64_t fraw = static_cast<uint64_t>(s_red_hi[0]);
-                ZeroMatAggSlot merged{s_red_lo[0],
-                                      (fraw >= 2ULL) ? static_cast<int64_t>(fraw) : 0LL,
-                                      tot_cnt};
-                MergeOneZeroMatSlotToGlobal(as, merged, dst_states[a]);
-            }
-            __syncthreads();
-        }
-    }
-}
-
-// 1-thread helper: resolves the constant build-only group ID once on GPU so the high-throughput
-// inactive scan kernels never link EvalExprBundle / hash-table insertion into their register file.
-__global__ void J3ResolveConstGroupOnceKernel(ZeroMatAggCtxDev c, int32_t rep_p,
-                                              uint32_t *d_gid_out) {
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    const int32_t rep_rids[2] = {-1, rep_p};
-    uint32_t gid = 0u;
-    if (J3ResolveConstZeroMatGroup(c, rep_rids, gid) && gid < c.group_cap) {
-        *d_gid_out = gid;
-    } else {
-        atomicOr(c.cap_err, 1u);
-        *d_gid_out = 0xFFFFFFFFu;
-    }
-}
-
-// Tier 1a: Ultra-low-register (~20 regs, 0 stack frame) inactive row counter.
-__global__ void J3CountInactiveRowsKernel(const uint8_t *pst, uint64_t prows,
-                                          const uint64_t *gfmask_or_null, U64 *d_tot_cnt,
-                                          uint32_t *d_rep_p1) {
-    __shared__ uint64_t s_red[kBlockThreads];
-    __shared__ uint32_t s_rep_p1;
-
-    const uint32_t tid = threadIdx.x;
-    const uint64_t rows_per_blk = (prows + gridDim.x - 1ULL) / gridDim.x;
-    const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
-    const uint64_t r_end = (r_beg + rows_per_blk < prows) ? (r_beg + rows_per_blk) : prows;
-    if (r_beg >= r_end) return;
-
-    uint64_t my_cnt = 0ULL;
-    uint32_t my_rep_p1 = 0u;
-    if (gfmask_or_null == nullptr) {
-        for (uint64_t p = r_beg + tid; p < r_end; p += kBlockThreads) {
-            const uint8_t st = pst[p];
-            if (st == 1u || st == 2u) {
-                if (my_rep_p1 == 0u) my_rep_p1 = static_cast<uint32_t>(p) + 1u;
-                ++my_cnt;
-            }
-        }
-    } else {
-        for (uint64_t p = r_beg + tid; p < r_end; p += kBlockThreads) {
-            const uint8_t st = pst[p];
-            if ((st == 1u || st == 2u) && RowIsValid(gfmask_or_null, p)) {
-                if (my_rep_p1 == 0u) my_rep_p1 = static_cast<uint32_t>(p) + 1u;
-                ++my_cnt;
-            }
-        }
-    }
-
-    const uint64_t blk_cnt = BlockReduceSum256U64(my_cnt, s_red);
-    if (tid == 0u) s_rep_p1 = 0u;
-    __syncthreads();
-    if (my_rep_p1 != 0u) atomicMax(&s_rep_p1, my_rep_p1);
-    __syncthreads();
-    if (tid == 0u && blk_cnt > 0ULL) {
-        atomicAdd(d_tot_cnt, static_cast<U64>(blk_cnt));
-        if (s_rep_p1 != 0u) atomicMax(d_rep_p1, s_rep_p1);
-    }
-}
-
-// Tier 1b: Single-thread finalize for build-only inactive probes (1 group lookup + 1 merge total).
-__global__ void J3FinishBuildOnlyInactiveKernel(CoreProbeParams pm, const U64 *d_tot_cnt,
-                                                const uint32_t *d_rep_p1) {
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    const uint64_t tot_cnt = static_cast<uint64_t>(*d_tot_cnt);
-    const uint32_t rep_p1 = *d_rep_p1;
-    if (tot_cnt == 0ULL || rep_p1 == 0u) return;
-    const int32_t rep_rids[2] = {-1, static_cast<int32_t>(rep_p1 - 1u)};
-    uint32_t gid = 0u;
-    if (J3ResolveConstZeroMatGroup(pm.agg, rep_rids, gid) && gid < pm.agg.group_cap) {
-        ZeroMatAggSlot *dst = pm.agg.states + static_cast<size_t>(gid) * pm.agg.num_aggs;
-        J3MergeBuildOnlyConstAggs(pm.agg, rep_rids, tot_cnt, dst);
-    } else {
-        atomicOr(pm.agg.cap_err, 1u);
-    }
-    atomicAdd(pm.write_pos, static_cast<U64>(tot_cnt));
-}
-
-// Tier 2: Low-register (~40-56 regs, 0 stack frame) inactive probe aggregator when all keys are
-// build-only (group ID pre-resolved in d_const_gid) and all aggs are fast-classified.
-template <uint32_t kMaxAggs>
-__global__ void J3InactiveZeroMatConstKeyFastAggKernel(const uint8_t *pst, CoreProbeParams pm,
-                                                       const uint32_t *d_const_gid) {
-    __shared__ uint64_t s_red_lo[kBlockThreads];
-    __shared__ int64_t s_red_hi[kBlockThreads];
-
-    const uint32_t gid = *d_const_gid;
-    const ZeroMatAggCtxDev c = pm.agg;
-    if (gid >= c.group_cap) return;
-
-    const uint32_t tid = threadIdx.x;
-    const uint64_t rows_per_blk = (pm.probe_rows + gridDim.x - 1ULL) / gridDim.x;
-    const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
-    const uint64_t r_end =
-        (r_beg + rows_per_blk < pm.probe_rows) ? (r_beg + rows_per_blk) : pm.probe_rows;
-    if (r_beg >= r_end) return;
-
-    const uint32_t na = c.num_aggs;
-    ZeroMatAggSlot reg_acc[kMaxAggs];
-    for (uint32_t a = 0u; a < na; ++a) {
-        reg_acc[a] = {
-            (c.aggs[a].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
-    }
-
-    uint64_t my_cnt = 0ULL;
-    for (uint64_t p = r_beg + tid; p < r_end; p += kBlockThreads) {
-        const uint8_t st = pst[p];
-        if (st == 1u || st == 2u) {
-            const int32_t rids[2] = {-1, static_cast<int32_t>(p)};
-            for (uint32_t a = 0u; a < na; ++a) {
-                const ZeroMatAggSpecDev as = c.aggs[a];
-                if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-                    ++reg_acc[a].count;
-                } else {
-                    AccumZeroMatFastOne(as, c.cols[as.col_idx], rids, reg_acc[a]);
-                }
-            }
-            ++my_cnt;
-        }
-    }
-
-    const uint64_t blk_cnt = BlockReduceSum256U64(my_cnt, s_red_lo);
-    if (tid == 0u && blk_cnt > 0ULL) atomicAdd(pm.write_pos, static_cast<U64>(blk_cnt));
-    __syncthreads();
-
-    ZeroMatAggSlot *dst_states = c.states + static_cast<size_t>(gid) * na;
-    J3ReduceAndMergeRegAccBlock<kMaxAggs>(c, reg_acc, dst_states, s_red_lo, s_red_hi);
-}
-
-// Tier 3: Build-only constant group key with arbitrary general E3/filtered probe aggs
-// (eliminates 100% of per-row key eval and global group-table probes).
-__global__ void J3InactiveZeroMatConstKeyGenAggKernel(const uint8_t *pst, CoreProbeParams pm,
-                                                      bool check_gfmask) {
-    __shared__ uint64_t s_red_lo[kBlockThreads];
-    __shared__ int64_t s_red_hi[kBlockThreads];
-    __shared__ int32_t s_rep_p;
-    __shared__ uint32_t s_gid;
-    __shared__ uint32_t s_gid_ok;
-
-    const uint32_t tid = threadIdx.x;
-    const uint64_t rows_per_blk = (pm.probe_rows + gridDim.x - 1ULL) / gridDim.x;
-    const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
-    const uint64_t r_end =
-        (r_beg + rows_per_blk < pm.probe_rows) ? (r_beg + rows_per_blk) : pm.probe_rows;
-    if (r_beg >= r_end) return;
-
-    const bool emits = (pm.join_kind == TENZZA_JOIN_LEFT || pm.join_kind == TENZZA_JOIN_FULL ||
-                        pm.join_kind == TENZZA_JOIN_ANTI || pm.join_kind == TENZZA_JOIN_SINGLE);
-    if (!emits) return;
-
-    const ZeroMatAggCtxDev c = pm.agg;
-    const uint32_t na = c.num_aggs;
-    ZeroMatAggSlot reg_acc[kZeroMatMaxRegAggs];
-    for (uint32_t a = 0u; a < na; ++a) {
-        reg_acc[a] = {
-            (c.aggs[a].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
-    }
-
-    uint64_t my_cnt = 0ULL;
-    int32_t rep_p = -1;
-    for (uint64_t p = r_beg + tid; p < r_end; p += kBlockThreads) {
-        const uint8_t st = pst[p];
-        if (st == 1u || st == 2u) {
-            if (check_gfmask && !RowIsValid(c.global_fmask, p)) continue;
-            if (rep_p < 0) rep_p = static_cast<int32_t>(p);
-            const int32_t rids[2] = {-1, static_cast<int32_t>(p)};
-            AccumulateZeroMatRowLocal(c, rids, reg_acc);
-            ++my_cnt;
-        }
-    }
-
-    const uint64_t blk_cnt = BlockReduceSum256U64(my_cnt, s_red_lo);
-    if (tid == 0u) {
-        s_rep_p = -1;
-        s_gid = 0u;
-        s_gid_ok = 0u;
-    }
-    __syncthreads();
-    if (rep_p >= 0) atomicMax(&s_rep_p, rep_p);
-    __syncthreads();
-    if (s_rep_p < 0) return;
-
-    if (tid == 0u) {
-        const int32_t rep_rids[2] = {-1, s_rep_p};
-        uint32_t gid = 0u;
-        if (J3ResolveConstZeroMatGroup(c, rep_rids, gid) && gid < c.group_cap) {
-            s_gid = gid;
-            s_gid_ok = 1u;
-        } else {
-            atomicOr(c.cap_err, 1u);
-        }
-        if (blk_cnt > 0ULL) atomicAdd(pm.write_pos, static_cast<U64>(blk_cnt));
-    }
-    __syncthreads();
-    if (s_gid_ok == 0u) return;
-
-    ZeroMatAggSlot *dst_states = c.states + static_cast<size_t>(s_gid) * na;
-    J3ReduceAndMergeRegAccBlock<kZeroMatMaxRegAggs>(c, reg_acc, dst_states, s_red_lo, s_red_hi);
-}
-
-template <bool kBitmaskOut, bool kZeroMat>
+template <bool kBitmaskOut>
 __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
-    __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockScanSmemLen : 1u];
+    __shared__ uint32_t s_scan[(!kBitmaskOut) ? kBlockScanSmemLen : 1u];
     __shared__ uint64_t s_red[kBlockThreads];
     __shared__ uint64_t s_base;
     __shared__ uint64_t s_blk_total;
-    __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
 
     const uint32_t tid = threadIdx.x;
     const uint64_t rows_per_blk = (pm.probe_rows + gridDim.x - 1ULL) / gridDim.x;
@@ -1467,24 +927,7 @@ __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
         return;
     }
 
-    if constexpr (kZeroMat) {
-        if (!emits) return;
-        ZeroMatBlockPreAgg zm_pre{};
-        zm_pre.Init(pm.agg, s_zm_raw, kZeroMatSmemCacheBytesJ2);
-        uint64_t my_cnt = 0ULL;
-        for (uint64_t p = r_beg + tid; p < r_end; p += kBlockThreads) {
-            const uint8_t st = pst[p];
-            if (st == 1u || st == 2u) {
-                const int32_t rids[2] = {-1, static_cast<int32_t>(p)};
-                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-                ++my_cnt;
-            }
-        }
-        zm_pre.Flush(pm.agg);
-        const uint64_t bm = BlockReduceSum256U64(my_cnt, s_red);
-        if (tid == 0u && bm > 0ULL) atomicAdd(pm.write_pos, static_cast<U64>(bm));
-        return;
-    } else if constexpr (kBitmaskOut) {
+    if constexpr (kBitmaskOut) {
         if (pm.join_kind != TENZZA_JOIN_ANTI) return;
         uint32_t *u32_out_mask = reinterpret_cast<uint32_t *>(pm.bitmask_out);
         uint64_t my_cnt = 0ULL;
@@ -1549,13 +992,11 @@ __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
 } // namespace
 
 int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
-                                        bool dedup_build, bool bitmask_out, bool zero_mat,
-                                        bool need_inactive, bool cache_hashes, uint8_t j3_key_mode,
-                                        uint32_t pbits, uint32_t b_hist_blks, uint32_t p_hist_blks,
-                                        size_t scan_tb, const PreparedZeroMatHost &za,
-                                        CoreProbeParams &pm, uint32_t *d_u32, U64 *d_u64,
-                                        BumpAlloc &ba, OwnedTempPool &fb, hipStream_t st,
-                                        int32_t dev) {
+                                 bool dedup_build, bool bitmask_out, bool need_inactive,
+                                 bool cache_hashes, uint8_t j3_key_mode, uint32_t pbits,
+                                 uint32_t b_hist_blks, uint32_t p_hist_blks, size_t scan_tb,
+                                 CoreProbeParams &pm, uint32_t *d_u32, U64 *d_u64,
+                                 BumpAlloc &ba, OwnedTempPool &fb, hipStream_t st, int32_t dev) {
     const uint32_t nparts = 1u << pbits;
     const size_t b_hist_n = static_cast<size_t>(nparts) * b_hist_blks + 1u;
     const size_t p_hist_n = static_cast<size_t>(nparts) * p_hist_blks + 1u;
@@ -1598,8 +1039,7 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
     }
 
     const JoinBloomDev no_bl{};
-    const uint64_t *eff_probe_fmask =
-        pm.probe_fmask ? pm.probe_fmask : (zero_mat ? pm.agg.global_fmask : nullptr);
+    const uint64_t *eff_probe_fmask = pm.probe_fmask;
 
     // Phase 1a: Partition build table (reuses d_bhist/d_boff/d_tmp_hash).
     J3BlockHistKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
@@ -1634,20 +1074,14 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
         TENZZA_HJ_CHK(!ZeroAsync(pm.bitmask_out, BitWords(prows), st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     }
 
-    if (need_inactive && zero_mat) {
-        J3ClassifyInactiveZeroMatKernel<<<1u, 1u, 0, st>>>(pm.agg, d_has_inact + 1u);
-    }
-
     std::vector<uint32_t> hbo(nparts + 1u), hpo(nparts + 1u);
-    uint32_t h_inact_meta[2]{0u, 0u};
+    uint32_t h_has_inact = 0u;
     TENZZA_HJ_CHK(HipFail(hipGetLastError()) ||
                 HipFail(hipMemcpyAsync(hbo.data(), d_bof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
                 HipFail(hipMemcpyAsync(hpo.data(), d_pof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
-                (need_inactive && HipFail(hipMemcpyAsync(h_inact_meta, d_has_inact, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost, st))) ||
+                (need_inactive && HipFail(hipMemcpyAsync(&h_has_inact, d_has_inact, sizeof(uint32_t), hipMemcpyDeviceToHost, st))) ||
                 HipFail(hipStreamSynchronize(st)),
                 TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-    const uint32_t h_has_inact = h_inact_meta[0];
-    const uint32_t h_inact_mode = h_inact_meta[1];
 
     // Phase-1 kernels are synchronized; reclaim Phase-1 scratch for Phase-2 waves & finalize.
     ba.off = phase1_mark;
@@ -1696,8 +1130,7 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
     if (!act_parts.empty()) {
         const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(dev);
         const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
-        const size_t fin_reserve = ZeroMatFinalizeReserveBytes(za);
-        const size_t avail_ba = (ba.cap > ba.off + fin_reserve) ? (ba.cap - ba.off - fin_reserve) : 0u;
+        const size_t avail_ba = (ba.cap > ba.off) ? (ba.cap - ba.off) : 0u;
         const uint64_t min_wave_slots = std::max<uint64_t>(64ULL, max_part_slots);
         const uint64_t min_wave_dup = dedup_build ? 0ULL : static_cast<uint64_t>(max_part_brows);
         const uint64_t total_ht_bytes = total_ht_slots * sizeof(J3ChainSlot8) +
@@ -1818,60 +1251,12 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
                     TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     }
 
-    // Launch J3InactiveProbesKernel (or low-register build-only-key fast path) with bounded grid.
+    // Launch J3InactiveProbesKernel with bounded grid for outer/anti/mark inactive probe rows.
     if (need_inactive && h_has_inact != 0u && prows > 0ULL) {
-        const bool emits_inact =
-            (plan->join_kind == TENZZA_JOIN_LEFT || plan->join_kind == TENZZA_JOIN_FULL ||
-             plan->join_kind == TENZZA_JOIN_ANTI || plan->join_kind == TENZZA_JOIN_SINGLE);
-        if (zero_mat && emits_inact) {
-            const bool check_gfmask =
-                (pm.agg.global_fmask != nullptr && pm.probe_fmask != nullptr &&
-                 pm.probe_fmask != pm.agg.global_fmask);
-            const bool keys_build_only = (h_inact_mode & kJ3InactKeysBuildOnly) != 0u;
-            const bool aggs_build_only = (h_inact_mode & kJ3InactAggsBuildOnly) != 0u;
-            const bool aggs_fast_only = (h_inact_mode & kJ3InactAggsFastOnly) != 0u;
-            if (keys_build_only && aggs_build_only) {
-                TENZZA_HJ_CHK(!ZeroAsync(d_has_inact, 4u, st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-                auto *d_tot_cnt = reinterpret_cast<U64 *>(d_has_inact);
-                auto *d_rep_p1 = d_has_inact + 2u;
-                const uint32_t inact_grid = std::min<uint32_t>(
-                    GridFor(prows), std::max<uint32_t>(1u, prof.multiprocessor_count * 8u));
-                J3CountInactiveRowsKernel<<<inact_grid, kBlockThreads, 0, st>>>(
-                    d_ps, prows, check_gfmask ? pm.agg.global_fmask : nullptr, d_tot_cnt, d_rep_p1);
-                J3FinishBuildOnlyInactiveKernel<<<1u, 1u, 0, st>>>(pm, d_tot_cnt, d_rep_p1);
-            } else if (keys_build_only && aggs_fast_only && !check_gfmask &&
-                       za.na <= kZeroMatMaxRegAggs) {
-                const int32_t rep_p = static_cast<int32_t>(h_has_inact - 1u);
-                uint32_t *d_const_gid = d_has_inact;
-                J3ResolveConstGroupOnceKernel<<<1u, 1u, 0, st>>>(pm.agg, rep_p, d_const_gid);
-                const uint32_t inact_grid = std::min<uint32_t>(
-                    GridFor(prows), std::max<uint32_t>(1u, prof.multiprocessor_count * 8u));
-                if (za.na <= 4u) {
-                    J3InactiveZeroMatConstKeyFastAggKernel<4u><<<inact_grid, kBlockThreads, 0, st>>>(
-                        d_ps, pm, d_const_gid);
-                } else {
-                    J3InactiveZeroMatConstKeyFastAggKernel<kZeroMatMaxRegAggs>
-                        <<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm, d_const_gid);
-                }
-            } else if (keys_build_only && za.na <= kZeroMatMaxRegAggs) {
-                const uint32_t inact_grid = std::min<uint32_t>(
-                    GridFor(prows), std::max<uint32_t>(1u, prof.multiprocessor_count * 4u));
-                J3InactiveZeroMatConstKeyGenAggKernel<<<inact_grid, kBlockThreads, 0, st>>>(
-                    d_ps, pm, check_gfmask);
-            } else {
-                const uint32_t inact_grid = std::min<uint32_t>(
-                    GridFor(prows), std::max<uint32_t>(1u, prof.multiprocessor_count * 4u));
-                J3InactiveProbesKernel<false, true><<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm);
-            }
-        } else {
-            const uint32_t inact_max_blks = zero_mat
-                ? std::max<uint32_t>(1u, prof.multiprocessor_count * 4u)
-                : std::max<uint32_t>(1u, prof.multiprocessor_count * 8u);
-            const uint32_t inact_grid = std::min<uint32_t>(GridFor(prows), inact_max_blks);
-            if (zero_mat) J3InactiveProbesKernel<false, true><<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm);
-            else if (bitmask_out) J3InactiveProbesKernel<true, false><<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm);
-            else J3InactiveProbesKernel<false, false><<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm);
-        }
+        const uint32_t inact_max_blks = std::max<uint32_t>(1u, prof.multiprocessor_count * 8u);
+        const uint32_t inact_grid = std::min<uint32_t>(GridFor(prows), inact_max_blks);
+        if (bitmask_out) J3InactiveProbesKernel<true><<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm);
+        else J3InactiveProbesKernel<false><<<inact_grid, kBlockThreads, 0, st>>>(d_ps, pm);
         TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     }
 
@@ -1892,20 +1277,17 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
             }
         }
         if (j3_key_mode == 1u) {
-            LaunchJ3WaveByKeyMode<1u>(dedup_build, bitmask_out, zero_mat, wl.build_blks,
-                                      wl.probe_blks, d_wp, wl.num_parts, d_b_entries, nullptr,
-                                      d_p_entries, nullptr, d_batch_ht, d_batch_dup, pm,
-                                      d_u32 + 1u, st);
+            LaunchJ3WaveByKeyMode<1u>(dedup_build, bitmask_out, wl.build_blks, wl.probe_blks, d_wp,
+                                      wl.num_parts, d_b_entries, nullptr, d_p_entries, nullptr,
+                                      d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
         } else if (j3_key_mode == 2u) {
-            LaunchJ3WaveByKeyMode<2u>(dedup_build, bitmask_out, zero_mat, wl.build_blks,
-                                      wl.probe_blks, d_wp, wl.num_parts, d_b_entries, d_b_keys64,
-                                      d_p_entries, d_p_keys64, d_batch_ht, d_batch_dup, pm,
-                                      d_u32 + 1u, st);
+            LaunchJ3WaveByKeyMode<2u>(dedup_build, bitmask_out, wl.build_blks, wl.probe_blks, d_wp,
+                                      wl.num_parts, d_b_entries, d_b_keys64, d_p_entries,
+                                      d_p_keys64, d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
         } else {
-            LaunchJ3WaveByKeyMode<0u>(dedup_build, bitmask_out, zero_mat, wl.build_blks,
-                                      wl.probe_blks, d_wp, wl.num_parts, d_b_entries, nullptr,
-                                      d_p_entries, nullptr, d_batch_ht, d_batch_dup, pm,
-                                      d_u32 + 1u, st);
+            LaunchJ3WaveByKeyMode<0u>(dedup_build, bitmask_out, wl.build_blks, wl.probe_blks, d_wp,
+                                      wl.num_parts, d_b_entries, nullptr, d_p_entries, nullptr,
+                                      d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
         }
         TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     }

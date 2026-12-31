@@ -977,6 +977,13 @@ _SC09_RETIRED_PHASE3_FILES = frozenset(
         "engine/expr/jit_codegen/cuda_hip_emitter.cpp",
         "engine/expr/jit_codegen/jit_lane_refill.hpp",
         "engine/tests/jit_structural_ir_test.cpp",
+        "engine/expr/tiny_alu_device.hpp",
+        "engine/ops/join/join_probe_fast_grouped.hip",
+        "engine/ops/join/join_probe_fast_ungrouped.hip",
+        "engine/ops/join/join_probe_fast_kernels.hpp",
+        "engine/ops/join/join_zeromat_agg.hpp",
+        "engine/ops/join/join_zeromat_finalize.hpp",
+        "engine/ops/join/join_probe_reduce.hpp",
     }
 )
 _SC09_RETIRED_PHASE3_BASENAMES = frozenset(Path(p).name for p in _SC09_RETIRED_PHASE3_FILES)

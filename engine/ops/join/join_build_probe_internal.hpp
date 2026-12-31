@@ -122,8 +122,7 @@ inline int32_t SelectCoreVariant(const TenzzaJoinPlanDesc *p, uint64_t brows, bo
         (brows > kJ1OpenAddrMaxRows) ? static_cast<uint64_t>(kJ1SmemSlots) : NextPow2(brows * 2ULL);
     const size_t shared = AlignUp(
         static_cast<size_t>(j1_cap) * sizeof(JoinHashSlot16) +
-        kBlockScanSmemLen * sizeof(uint32_t) + kBlockThreads * sizeof(uint64_t) + 64u +
-        (p->enable_zero_mat_agg_sink ? kZeroMatSmemCacheBytesJ1 : 16u),
+        kBlockScanSmemLen * sizeof(uint32_t) + kBlockThreads * sizeof(uint64_t) + 64u + 16u,
         alignof(JoinHashSlot16));
     const bool broadcast = brows <= kJ1MaxBuildRows && shared <= limits.shared_per_block;
     switch (p->variant_hint) {
