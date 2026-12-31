@@ -4,6 +4,7 @@
 // portable wave32/wave64 bitmask packing.
 
 #include "expr/jit_codegen/stage_emitter.hpp"
+#include "expr/jit_codegen/metal_dialect.hpp"
 #include "expr/jit_codegen/stage_bricks_probe.hpp"
 #include "expr/jit_codegen/stage_bricks_string_pred.hpp"
 #include "expr/jit_codegen/stage_bricks_topk_scatter_sink.hpp"
@@ -78,6 +79,8 @@ void EmitTypedValueStore(const DialectOps &dialect,
 StageEmitter::StageEmitter(const DialectOps &dialect) : dialect_(dialect) {
     if (dialect_.Kind() == DialectKind::CUDA_HIP) {
         RegisterAllStageSinkEmitters(*this);
+    } else if (dynamic_cast<const MetalDialect *>(&dialect_) != nullptr) {
+        RegisterMetalStageSinkEmitters(*this);
     }
 }
 
@@ -425,7 +428,7 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
             sec.tile_setup += "        if (cached_all_const) {\n            bool active = !local_aborted;\n            do {\n                if (!active) break;\n" + cbody + "            } while (false);\n"
                               "            if (tid < uint32_t(we - w0)) {\n                const Word wi = w0 + tid, rem = block_end - (wi << 6u), tm = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);\n"
                               "                const Word mw = " + string(ir.has_input_filter_bitmask != 0u ? "active ? (d_in_filter[wi] & tm) : 0ULL" : "active ? tm : 0ULL") + ";\n"
-                              "                d_dst_bits[wi] = mw; if (mw != 0ULL) local_pop += Word(__popcll(mw));\n            }\n            continue;\n        }\n";
+                              "                d_dst_bits[wi] = mw; if (mw != 0ULL) local_pop += Word(" + string(dialect_.Kind() == DialectKind::METAL ? "popcount(mw)" : "__popcll(mw)") + ");\n            }\n            continue;\n        }\n";
         } else {
             sec.tile_setup += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
         }

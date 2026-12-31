@@ -11,7 +11,17 @@ set(embedded ${CMAKE_CURRENT_BINARY_DIR}/metal_source.hpp)
 add_custom_command(OUTPUT ${embedded}
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/metal/embed_shaders.py ${embedded} ${shaders}
     DEPENDS metal/embed_shaders.py ${shaders} VERBATIM)
-add_library(tenzza_engine SHARED ${sources} "${tzdb_cpu_ref}" ${embedded})
+set(_tenzza_metal_jit_host_sources
+    expr/jit_codegen/stage_ir.cpp
+    expr/jit_codegen/cuda_hip_dialect.cpp
+    expr/jit_codegen/metal_dialect.cpp
+    expr/jit_codegen/stage_bricks_core.cpp
+    expr/jit_codegen/stage_bricks_string_pred.cpp
+    expr/jit_codegen/stage_bricks_probe.cpp
+    expr/jit_codegen/stage_bricks_agg_sink.cpp
+    expr/jit_codegen/stage_bricks_topk_scatter_sink.cpp
+    expr/jit_codegen/stage_emitter.cpp)
+add_library(tenzza_engine SHARED ${sources} ${_tenzza_metal_jit_host_sources} "${tzdb_cpu_ref}" ${embedded})
 target_include_directories(tenzza_engine PRIVATE include common metal ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(tenzza_engine PRIVATE -std=c++20 -Wall -Wextra -Werror
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)

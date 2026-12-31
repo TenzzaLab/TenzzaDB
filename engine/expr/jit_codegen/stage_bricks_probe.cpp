@@ -3,6 +3,7 @@
 // SEMI/ANTI/MARK/INNER/LEFT, bounded 1:N micro-chains, VarcharDictPreprobeDesc LUT, residuals.
 
 #include "expr/jit_codegen/stage_bricks_probe.hpp"
+#include "expr/jit_codegen/metal_dialect.hpp"
 
 #include <algorithm>
 #include <array>
@@ -122,7 +123,7 @@ bool EmitProbeRec(BrickEmitContext &ctx, std::size_t pi, bool allow_multi, bool 
                                 : ("stageProbeLookupUnique(" + hte + ", " + ps + "_k)");
     const string cap = "(" + hte + ".max_chain_inline ? " + hte + ".max_chain_inline : " + to_string(p.max_chain_inline ? p.max_chain_inline : 16u) + "u)";
     const string nxt = "(" + ps + "_cur == " + ps + "_hd) ? " + ps + "_sn : (" + hte + ".d_dup_next ? " + hte + ".d_dup_next[" + ps + "_cur] : 0xFFFFFFFFu)";
-    const string fb = "if (d_flags) atomicOr(&d_flags[1], 2u); local_fb = true; local_aborted = true; break;";
+    const string fb = "if (d_flags) " + ctx.dialect.AtomicOrU32("&d_flags[1]", "2u") + "; local_fb = true; local_aborted = true; break;";
     out += ind + "const bool " + ps + "_kn = !" + kr + ".valid; const Word " + ps + "_k = " + ps + "_kn ? 0ULL : " + k64 + ";\n";
 
     // 1. SEMI / ANTI / MARK
@@ -241,7 +242,8 @@ bool EmitProbeRec(BrickEmitContext &ctx, std::size_t pi, bool allow_multi, bool 
 void ProbeBrick::EmitHelpersIfNeeded(BrickEmitContext &ctx, std::string &helpers_out) {
     if (ctx.ir.probes.empty()) return;
     ctx.flags.hash64 = true;
-    EmitCudaHipProbeDeviceHelpers(helpers_out);
+    if (ctx.dialect.Kind() == DialectKind::METAL) EmitMetalProbeDeviceHelpers(helpers_out);
+    else EmitCudaHipProbeDeviceHelpers(helpers_out);
 }
 
 void ProbeBrick::AppendKernelParamIfNeeded(const BrickEmitContext &ctx, std::vector<std::string> &params_out) {

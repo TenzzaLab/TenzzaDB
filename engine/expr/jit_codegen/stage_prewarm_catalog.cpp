@@ -1,666 +1,415 @@
 // SPDX-License-Identifier: Apache-2.0
-// General, query-agnostic core StageIR skeleton catalog for self-prewarmed seed cache.
-// Constructs StageIR shapes matching stage_runtime.cpp canonicalization bit-for-bit so
-// cold queries hit prewarmed read-only seed binaries with zero runtime JIT compilation.
+// General, query-agnostic table-driven StageIR skeleton catalog for self-prewarmed seed cache.
+// Matches stage_runtime.cpp canonicalization bit-for-bit across EXPR_PROJECT, FILTER_BITMASK,
+// AGG_UNGROUPED, AGG_GROUPED, TOPN_BLOCK, RADIX_SCATTER, ProbeBrick, and inline string preds.
 
 #include "expr/jit_codegen/stage_prewarm_catalog.hpp"
 
+#include <initializer_list>
 #include <unordered_set>
 #include <utility>
 
 namespace tenzza::jit {
 namespace {
 
+constexpr auto kF = StageSourceKind::FLAT, kC = StageSourceKind::FIXED_COMP_REF;
+constexpr auto kD = StageSourceKind::VARCHAR_DICT_REF, kS = StageSourceKind::VARCHAR_SHORT_STR128;
+constexpr auto kG = StageSourceKind::INDEXED_GATHER;
+constexpr int32_t I32 = TENZZA_DTYPE_I32, I64 = TENZZA_DTYPE_I64, U32 = TENZZA_DTYPE_U32;
+constexpr int32_t F64 = TENZZA_DTYPE_F64, BL = TENZZA_DTYPE_BOOL, I128 = TENZZA_DTYPE_I128, VCH = TENZZA_DTYPE_VARCHAR;
+
+struct AggItemDesc { int32_t op, vdt, odt; uint8_t slot, chk = 0u; };
+constexpr AggItemDesc aCnt{TENZZA_AGG_OP_COUNT_STAR, I64, I64, 0xFFu}, aCntC{TENZZA_AGG_OP_COUNT, I64, I64, 0u};
+constexpr AggItemDesc aSum64{TENZZA_AGG_OP_SUM_I128, I64, I128, 0u}, aSum32{TENZZA_AGG_OP_SUM_I128, I32, I128, 0u};
+constexpr AggItemDesc aSumF{TENZZA_AGG_OP_SUM_F64, F64, F64, 0u}, aSumF1{TENZZA_AGG_OP_SUM_F64, F64, F64, 1u};
+constexpr AggItemDesc aAvg64{TENZZA_AGG_OP_AVG, I64, F64, 0u}, aAvgF{TENZZA_AGG_OP_AVG, F64, F64, 0u}, aAvgF1{TENZZA_AGG_OP_AVG, F64, F64, 1u};
+constexpr AggItemDesc aMin64{TENZZA_AGG_OP_MIN, I64, I64, 0u}, aMax64{TENZZA_AGG_OP_MAX, I64, I64, 0u};
+constexpr AggItemDesc aMinF{TENZZA_AGG_OP_MIN, F64, F64, 0u}, aMinF1{TENZZA_AGG_OP_MIN, F64, F64, 1u}, aMaxF{TENZZA_AGG_OP_MAX, F64, F64, 0u};
+constexpr AggItemDesc aDist32{TENZZA_AGG_OP_COUNT_DISTINCT, I32, I64, 0u};
+constexpr AggItemDesc aDecS{TENZZA_AGG_OP_SUM_CHECKED_I128, I128, I128, 0u, 1u}, aDecA{TENZZA_AGG_OP_AVG_CHECKED_I128, I128, F64, 0u, 1u};
+
 class StageIrBuilder {
 public:
-    explicit StageIrBuilder(StageKind kind, bool has_input_filter = false) {
-        ir_.kind = kind;
-        ir_.target_cap_flags = kStageTargetCapNone;
-        ir_.has_input_filter_bitmask = has_input_filter ? 1u : 0u;
-        ir_.num_string_preds = 0u;
-        ir_.sink.kind = kind;
+    explicit StageIrBuilder(StageKind kind, bool in_f = false) {
+        ir_.kind = kind; ir_.has_input_filter_bitmask = in_f ? 1u : 0u; ir_.sink.kind = kind;
     }
-
-    uint16_t AddCol(int32_t dtype,
-                    StageSourceKind source_kind = StageSourceKind::FLAT,
-                    bool has_nulls = false) {
-        StageColumnInput col{};
-        col.dtype = dtype;
-        col.source_kind = source_kind;
-        col.has_nulls = has_nulls ? 1u : 0u;
-        col.source_table_id = 0u;
-        col.orig_col_idx = static_cast<uint16_t>(ir_.columns.size());
-        col.canonical_slot = 0u;
-        col.index_reg = kStageNoReg;
-        ir_.columns.push_back(col);
-        return col.orig_col_idx;
+    uint16_t AddCol(int32_t dt, StageSourceKind sk = kF, bool nl = false, uint8_t tid = 0u, uint8_t ireg = kStageNoReg, StageSourceKind gt = kF) {
+        const uint16_t id = static_cast<uint16_t>(ir_.columns.size());
+        ir_.columns.push_back({dt, sk, static_cast<uint8_t>(nl), tid, id, 0u, ireg, 0u, 0u, static_cast<uint8_t>(gt)});
+        return id;
     }
-
-    uint8_t EmitCol(uint16_t col_idx, int32_t result_dtype) {
-        StageExprInstr ins{};
-        ins.opcode = TENZZA_EOP_COLUMN;
-        ins.dst_reg = next_reg_++;
-        ins.result_dtype = static_cast<uint8_t>(result_dtype);
-        ins.load_id = col_idx;
-        ir_.instrs.push_back(ins);
-        return ins.dst_reg;
+    uint8_t EmitCol(uint16_t cid, int32_t dt) {
+        StageExprInstr i{}; i.opcode = TENZZA_EOP_COLUMN; i.dst_reg = reg_++; i.result_dtype = static_cast<uint8_t>(dt); i.load_id = cid;
+        ir_.instrs.push_back(i); return i.dst_reg;
     }
-
-    uint8_t EmitConst(int32_t dtype, int64_t imm = 0LL) {
-        StageExprInstr ins{};
-        ins.opcode = TENZZA_EOP_CONSTANT;
-        ins.dst_reg = next_reg_++;
-        ins.result_dtype = static_cast<uint8_t>(dtype);
-        ins.imm_i64 = imm;
-        ir_.instrs.push_back(ins);
-        return ins.dst_reg;
+    uint8_t EmitConst(int32_t dt, int64_t imm = 0LL) {
+        StageExprInstr i{}; i.opcode = TENZZA_EOP_CONSTANT; i.dst_reg = reg_++; i.result_dtype = static_cast<uint8_t>(dt); i.imm_i64 = imm;
+        ir_.instrs.push_back(i); return i.dst_reg;
     }
-
-    uint8_t EmitBin(uint8_t opcode,
-                    int32_t result_dtype,
-                    uint8_t src0,
-                    uint8_t src1,
-                    uint8_t flags = 0u) {
-        StageExprInstr ins{};
-        ins.opcode = opcode;
-        ins.dst_reg = next_reg_++;
-        ins.src0_reg = src0;
-        ins.src1_reg = src1;
-        ins.result_dtype = static_cast<uint8_t>(result_dtype);
-        ins.flags = flags;
-        ir_.instrs.push_back(ins);
-        return ins.dst_reg;
+    uint8_t EmitUnary(uint8_t op, int32_t dt, uint8_t s0, uint8_t fl = 0u, uint8_t aux = 0u) {
+        StageExprInstr i{}; i.opcode = op; i.dst_reg = reg_++; i.src0_reg = s0; i.result_dtype = static_cast<uint8_t>(dt); i.flags = fl; i.aux_u8 = aux;
+        ir_.instrs.push_back(i); return i.dst_reg;
     }
-
-    uint8_t EmitCast(int32_t src_dtype,
-                     int32_t dst_dtype,
-                     uint8_t src0,
-                     uint8_t flags = 0u) {
-        StageExprInstr ins{};
-        ins.opcode = TENZZA_EOP_CAST;
-        ins.dst_reg = next_reg_++;
-        ins.src0_reg = src0;
-        ins.result_dtype = static_cast<uint8_t>(dst_dtype);
-        ins.flags = flags;
-        ins.aux_u8 = static_cast<uint8_t>(src_dtype);
-        ins.imm_u64 = 0ULL;
-        ir_.instrs.push_back(ins);
-        return ins.dst_reg;
+    uint8_t EmitBin(uint8_t op, int32_t dt, uint8_t s0, uint8_t s1, uint8_t fl = 0u, uint8_t aux = 0u, int64_t imm = 0LL) {
+        StageExprInstr i{}; i.opcode = op; i.dst_reg = reg_++; i.src0_reg = s0; i.src1_reg = s1;
+        i.result_dtype = static_cast<uint8_t>(dt); i.flags = fl; i.aux_u8 = aux; i.imm_i64 = imm;
+        ir_.instrs.push_back(i); return i.dst_reg;
     }
-
-    uint8_t EmitCase(int32_t result_dtype, uint8_t cond_r, uint8_t then_r, uint8_t else_r) {
-        StageExprInstr ins{};
-        ins.opcode = TENZZA_EOP_CASE_WHEN;
-        ins.dst_reg = next_reg_++;
-        ins.src0_reg = cond_r;
-        ins.src1_reg = then_r;
-        ins.src2_reg = else_r;
-        ins.result_dtype = static_cast<uint8_t>(result_dtype);
-        ir_.instrs.push_back(ins);
-        return ins.dst_reg;
+    uint8_t EmitCmpConst(uint16_t cid, int32_t dt, uint8_t op, int64_t imm) {
+        const uint8_t r0 = EmitCol(cid, dt), r1 = EmitConst(dt, imm);
+        return EmitBin(op, BL, r0, r1);
     }
-
-    void AddExprFilter(uint8_t pred_reg) {
-        StageFilterClause clause{};
-        clause.kind = static_cast<uint8_t>(StageFilterKind::EXPR_PRED);
-        clause.may_throw = 0u;
-        clause.pred_reg = pred_reg;
-        clause.in_list_idx = kStageNoSlot;
-        ir_.filters.push_back(clause);
+    uint8_t EmitCase(int32_t dt, uint8_t c, uint8_t t, uint8_t e) {
+        StageExprInstr i{}; i.opcode = TENZZA_EOP_CASE_WHEN; i.dst_reg = reg_++; i.src0_reg = c; i.src1_reg = t; i.src2_reg = e;
+        i.result_dtype = static_cast<uint8_t>(dt); ir_.instrs.push_back(i); return i.dst_reg;
     }
-
-    void AddInListBitsetFilter(uint16_t col_idx,
-                               int32_t dtype,
-                               uint16_t num_values,
-                               bool negated = false) {
-        StageInListSpec spec{};
-        spec.load_id = col_idx;
-        spec.dtype = dtype;
-        spec.negated = negated ? 1u : 0u;
-        spec.has_null_entry = 0u;
-        spec.use_bitset = 1u;
-        spec.num_values = num_values;
-        spec.raw_values.reserve(num_values);
-        for (uint16_t i = 0u; i < num_values; ++i) {
-            spec.raw_values.push_back(static_cast<uint64_t>(i + 1u));
+    void AddExprFilter(uint8_t r) { ir_.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, r, kStageNoSlot, 0u, 0u}); }
+    void AddSipBloom(uint16_t cid, bool zm = false) {
+        ir_.sip_bloom = {1u, static_cast<uint8_t>(zm), cid};
+        ir_.filters.push_back({static_cast<uint8_t>(StageFilterKind::SIP_BLOOM), 0u, kStageNoReg, kStageNoSlot, 0u, 0u});
+    }
+    void AddInBitset(uint16_t cid, int32_t dt, uint16_t nv = 4u, bool neg = false) {
+        StageInListSpec sp{}; sp.load_id = cid; sp.dtype = dt; sp.negated = static_cast<uint8_t>(neg); sp.use_bitset = 1u; sp.num_values = nv;
+        for (uint16_t j = 0u; j < nv; ++j) sp.raw_values.push_back(static_cast<uint64_t>(j + 1u));
+        const uint16_t idx = static_cast<uint16_t>(ir_.in_lists.size()); ir_.in_lists.push_back(std::move(sp));
+        ir_.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, idx, 0u, 0u});
+    }
+    void AddInlineStr(uint16_t cid, StageInlineStrPredKind pk, uint8_t op = 0u, uint8_t pl = 0u) {
+        const uint16_t idx = static_cast<uint16_t>(ir_.inline_str_preds.size());
+        ir_.inline_str_preds.push_back({pk, op, 0u, pl, cid, 0u});
+        ir_.filters.push_back({static_cast<uint8_t>(StageFilterKind::INLINE_STR_PRED), 0u, kStageNoReg, idx, 0u, 0u});
+    }
+    uint8_t AddProbe(StageProbeKind k, uint8_t btid, uint8_t kr, int32_t kdt) {
+        StageProbeStep st{}; st.kind = k; st.build_table_id = btid; st.num_keys = 1u; st.key_regs[0] = kr; st.key_dtypes[0] = kdt;
+        st.is_build_key_unique = 1u; st.is_signed_key = (kdt >= TENZZA_DTYPE_I8 && kdt <= I64) ? 1u : 0u;
+        if (k == StageProbeKind::UNIQUE_INNER || k == StageProbeKind::UNIQUE_LEFT || k == StageProbeKind::MARK) st.out_build_rid_reg = reg_++;
+        ir_.probes.push_back(st); return st.out_build_rid_reg;
+    }
+    void SetProject(uint8_t r, int32_t dt) { ir_.sink.num_project_cols = 1u; ir_.sink.project_regs[0] = r; ir_.sink.project_dtypes[0] = dt; }
+    void InitAgg(StageAggMode m, bool gf = false) { ir_.sink.agg_mode = m; ir_.sink.has_global_filter_bitmask = gf ? 1u : 0u; ir_.sink.track_overflow_flag = 1u; }
+    void AddAggKey(uint16_t cid, int32_t dt, bool is_d = false, bool is_s = false) {
+        const int32_t ldt = is_d ? U32 : dt; const uint8_t r = EmitCol(cid, ldt), k = ir_.sink.num_keys++;
+        ir_.sink.key_regs[k] = r; ir_.sink.key_dtypes[k] = ldt; ir_.sink.key_is_dict_u32[k] = is_d ? 1u : 0u; ir_.sink.key_is_short_str128[k] = is_s ? 1u : 0u;
+    }
+    void AddAggKeyReg(uint8_t r, int32_t dt) { const uint8_t k = ir_.sink.num_keys++; ir_.sink.key_regs[k] = r; ir_.sink.key_dtypes[k] = dt; }
+    void AddAggReg(int32_t op, uint8_t vr, int32_t vdt, int32_t odt, uint8_t chk = 0u) {
+        const uint8_t a = ir_.sink.num_aggs++; const bool cs = (op == TENZZA_AGG_OP_COUNT_STAR);
+        ir_.sink.aggs[a] = {op, vdt, odt, cs ? kStageNoReg : vr, static_cast<uint8_t>(!cs), 0u, a, chk, TENZZA_AGG_VAL_IDENTITY, {}};
+    }
+    void AddAggs(const uint16_t *vc, std::initializer_list<AggItemDesc> items) {
+        for (const auto &it : items) {
+            if (it.slot == 0xFFu) AddAggReg(TENZZA_AGG_OP_COUNT_STAR, kStageNoReg, I64, I64);
+            else AddAggReg(it.op, EmitCol(vc[it.slot], it.vdt), it.vdt, it.odt, it.chk);
         }
-        const uint16_t idx = static_cast<uint16_t>(ir_.in_lists.size());
-        ir_.in_lists.push_back(std::move(spec));
-
-        StageFilterClause clause{};
-        clause.kind = static_cast<uint8_t>(StageFilterKind::IN_LIST);
-        clause.may_throw = 0u;
-        clause.pred_reg = kStageNoReg;
-        clause.in_list_idx = idx;
-        ir_.filters.push_back(clause);
     }
-
-    void SetProjectSink(uint8_t reg, int32_t dtype) {
-        ir_.sink.kind = StageKind::EXPR_PROJECT;
-        ir_.sink.num_project_cols = 1u;
-        ir_.sink.dual_scalar_sum = 0u;
-        ir_.sink.project_regs[0] = reg;
-        ir_.sink.project_dtypes[0] = dtype;
+    void InitTopK() { ir_.sink.limit_k = 10u; ir_.sink.stable_tiebreak = 1u; }
+    void AddOrderKey(uint16_t cid, int32_t dt, bool desc, bool nf = false) {
+        ir_.sink.order_keys[ir_.sink.num_order_keys++] = {EmitCol(cid, dt), static_cast<uint8_t>(desc), static_cast<uint8_t>(nf), 0u, dt};
     }
-
-    void InitAggSink(StageAggMode mode, bool has_global_filter = false) {
-        ir_.sink.kind = ir_.kind;
-        ir_.sink.agg_mode = mode;
-        ir_.sink.has_global_filter_bitmask = has_global_filter ? 1u : 0u;
-        ir_.sink.track_overflow_flag = 1u;
-    }
-
-    void AddAggKey(uint16_t col_idx, int32_t key_dtype, bool is_dict_u32 = false) {
-        const int32_t load_dt = is_dict_u32 ? TENZZA_DTYPE_U32 : key_dtype;
-        const uint8_t kreg = EmitCol(col_idx, load_dt);
-        const uint8_t k = ir_.sink.num_keys++;
-        ir_.sink.key_regs[k] = kreg;
-        ir_.sink.key_dtypes[k] = load_dt;
-        ir_.sink.key_is_dict_u32[k] = is_dict_u32 ? 1u : 0u;
-    }
-
-    void AddAggCountStar() {
-        const uint8_t a = ir_.sink.num_aggs++;
-        StageAggItemSpec item{};
-        item.agg_op = TENZZA_AGG_OP_COUNT_STAR;
-        item.val_dtype = TENZZA_DTYPE_I64;
-        item.out_dtype = TENZZA_DTYPE_I64;
-        item.val_reg = kStageNoReg;
-        item.has_val = 0u;
-        item.has_filter_mask = 0u;
-        item.filter_mask_idx = a;
-        item.checked_i128 = 0u;
-        item.val_transform = TENZZA_AGG_VAL_IDENTITY;
-        ir_.sink.aggs[a] = item;
-    }
-
-    void AddAggCol(int32_t agg_op, uint16_t col_idx, int32_t val_dtype, int32_t out_dtype) {
-        const uint8_t vreg = EmitCol(col_idx, val_dtype);
-        const uint8_t a = ir_.sink.num_aggs++;
-        StageAggItemSpec item{};
-        item.agg_op = agg_op;
-        item.val_dtype = val_dtype;
-        item.out_dtype = out_dtype;
-        item.val_reg = vreg;
-        item.has_val = 1u;
-        item.has_filter_mask = 0u;
-        item.filter_mask_idx = a;
-        item.checked_i128 = 0u;
-        item.val_transform = TENZZA_AGG_VAL_IDENTITY;
-        ir_.sink.aggs[a] = item;
-    }
-
-    void InitTopKSink(uint32_t limit_k, uint32_t offset_m = 0u, bool stable_tiebreak = true) {
-        ir_.sink.kind = StageKind::TOPN_BLOCK;
-        ir_.sink.limit_k = limit_k;
-        ir_.sink.offset_m = offset_m;
-        ir_.sink.stable_tiebreak = stable_tiebreak ? 1u : 0u;
-    }
-
-    void AddOrderKey(uint16_t col_idx, int32_t dtype, bool desc, bool nulls_first = false) {
-        const uint8_t kreg = EmitCol(col_idx, dtype);
-        const uint8_t k = ir_.sink.num_order_keys++;
-        StageOrderKeySpec spec{};
-        spec.key_reg = kreg;
-        spec.dtype = dtype;
-        spec.desc = desc ? 1u : 0u;
-        spec.nulls_first = nulls_first ? 1u : 0u;
-        ir_.sink.order_keys[k] = spec;
-    }
-
+    void InitRadix(uint8_t bits, bool gf = false) { ir_.sink.num_radix_bits = bits; ir_.sink.has_global_filter_bitmask = gf ? 1u : 0u; }
+    void AddHashKey(uint16_t cid, int32_t dt) { ir_.sink.hash_key_regs[ir_.sink.num_hash_keys++] = EmitCol(cid, dt); }
     StageIR Finish() { return std::move(ir_); }
-
 private:
-    StageIR ir_{};
-    uint8_t next_reg_ = 0u;
+    StageIR ir_{}; uint8_t reg_ = 0u;
 };
 
-void Push(std::vector<StagePrewarmSkeleton> &out, std::string name, StageIR ir) {
-    out.push_back(StagePrewarmSkeleton{std::move(name), std::move(ir)});
-}
+void Push(std::vector<StagePrewarmSkeleton> &o, std::string n, StageIR ir) { o.push_back({std::move(n), std::move(ir)}); }
 
-void AppendExprProjectSkeletons(std::vector<StagePrewarmSkeleton> &out) {
-    // 1. I64 col + const (checked SQL arithmetic)
-    {
+void AppendExprAndFilterSkeletons(std::vector<StagePrewarmSkeleton> &out) {
+    struct BinSpec { const char *n; StageSourceKind sk; int32_t dt; uint8_t op, fl; bool rc; int64_t im; uint8_t aux; };
+    static constexpr BinSpec kBins[] = {
+        {"expr_i64_add_const_checked_nn", kF, I64, TENZZA_EOP_ADD, kStageInstrFlagChecked, false, 1LL, 0u},
+        {"expr_i64_add_col_checked_nn", kF, I64, TENZZA_EOP_ADD, kStageInstrFlagChecked, true, 0LL, 0u},
+        {"expr_i32_sub_col_checked_nn", kF, I32, TENZZA_EOP_SUBTRACT, kStageInstrFlagChecked, true, 0LL, 0u},
+        {"expr_f64_mul_col_nn", kF, F64, TENZZA_EOP_MULTIPLY, 0u, true, 0LL, 0u},
+        {"expr_comp_i64_add_const_checked_nn", kC, I64, TENZZA_EOP_ADD, kStageInstrFlagChecked, false, 1LL, 0u},
+        {"expr_i64_fastdiv_const_nn", kF, I64, TENZZA_EOP_INT_DIV, 0u, false, 10LL, 0u},
+        {"expr_comp_i32_fastdiv_const_nn", kC, I32, TENZZA_EOP_INT_DIV, 0u, false, 10LL, 0u},
+        {"expr_dec128_mul_scale_nn", kF, I128, TENZZA_EOP_DECIMAL128_MUL, 0u, true, 0LL, 38u},
+        {"expr_dec128_div_const_nn", kF, I128, TENZZA_EOP_DECIMAL128_DIV, 0u, false, 100LL, 38u},
+    };
+    for (const auto &s : kBins) {
         StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I64, 1LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, r0, r1, kStageInstrFlagChecked);
-        b.SetProjectSink(r2, TENZZA_DTYPE_I64);
-        Push(out, "expr_i64_add_const_checked_nn", b.Finish());
+        const uint16_t c0 = b.AddCol(s.dt, s.sk), c1 = s.rc ? b.AddCol(s.dt, s.sk) : 0u;
+        const uint8_t r0 = b.EmitCol(c0, s.dt), r1 = s.rc ? b.EmitCol(c1, s.dt) : b.EmitConst(s.dt, s.im);
+        b.SetProject(b.EmitBin(s.op, s.dt, r0, r1, s.fl, s.aux, (s.op == TENZZA_EOP_DECIMAL128_DIV) ? 2LL : 0LL), s.dt);
+        Push(out, s.n, b.Finish());
     }
-    // 2. I64 col0 + col1 (checked SQL arithmetic)
-    {
+    struct AffSpec { const char *n; StageSourceKind sk; bool nl; uint8_t fl; };
+    for (const AffSpec s : {AffSpec{"expr_i64_affine_checked_nn", kF, false, kStageInstrFlagChecked},
+                            {"expr_i64_affine_unchecked_null", kF, true, 0u},
+                            {"expr_comp_i64_affine_checked_nn", kC, false, kStageInstrFlagChecked}}) {
         StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitCol(c1, TENZZA_DTYPE_I64);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, r0, r1, kStageInstrFlagChecked);
-        b.SetProjectSink(r2, TENZZA_DTYPE_I64);
-        Push(out, "expr_i64_add_col_checked_nn", b.Finish());
+        const uint8_t r0 = b.EmitCol(b.AddCol(I64, s.sk, s.nl), I64), r1 = b.EmitConst(I64, 3LL);
+        const uint8_t r2 = b.EmitBin(TENZZA_EOP_MULTIPLY, I64, r0, r1, s.fl), r3 = b.EmitConst(I64, 7LL);
+        b.SetProject(b.EmitBin(TENZZA_EOP_ADD, I64, r2, r3, s.fl), I64); Push(out, s.n, b.Finish());
     }
-    // 3. I64 affine (col * c1 + c2, checked SQL arithmetic, non-null)
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I64, 3LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, r0, r1, kStageInstrFlagChecked);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_I64, 7LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, r2, r3, kStageInstrFlagChecked);
-        b.SetProjectSink(r4, TENZZA_DTYPE_I64);
-        Push(out, "expr_i64_affine_checked_nn", b.Finish());
-    }
-    // 4. I64 affine (col * c1 + c2, unchecked C ABI arithmetic, nullable)
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64, StageSourceKind::FLAT, /*has_nulls=*/true);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I64, 3LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, r0, r1, 0u);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_I64, 7LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, r2, r3, 0u);
-        b.SetProjectSink(r4, TENZZA_DTYPE_I64);
-        Push(out, "expr_i64_affine_unchecked_null", b.Finish());
-    }
-    // 5. I32 col0 - col1 (checked SQL arithmetic)
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitCol(c1, TENZZA_DTYPE_I32);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I32, r0, r1, kStageInstrFlagChecked);
-        b.SetProjectSink(r2, TENZZA_DTYPE_I32);
-        Push(out, "expr_i32_sub_col_checked_nn", b.Finish());
-    }
-    // 6. F64 col0 * col1
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_F64);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_F64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_F64);
-        const uint8_t r1 = b.EmitCol(c1, TENZZA_DTYPE_F64);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, r0, r1, 0u);
-        b.SetProjectSink(r2, TENZZA_DTYPE_F64);
-        Push(out, "expr_f64_mul_col_nn", b.Finish());
-    }
-    // 7. F64 col0 * (const - col1)
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_F64);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_F64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_F64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_F64, 0LL);
-        const uint8_t r2 = b.EmitCol(c1, TENZZA_DTYPE_F64);
-        const uint8_t r3 = b.EmitBin(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_F64, r1, r2, 0u);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, r0, r3, 0u);
-        b.SetProjectSink(r4, TENZZA_DTYPE_F64);
-        Push(out, "expr_f64_mul_sub_const_nn", b.Finish());
-    }
-    // 8. I64 range comparison: (col0 >= c1) AND (col0 <= c2) -> BOOL
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I64, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_I64, 100LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, r0, r3);
-        const uint8_t r5 = b.EmitBin(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, r2, r4);
-        b.SetProjectSink(r5, TENZZA_DTYPE_BOOL);
-        Push(out, "expr_i64_ge_and_le_const_nn", b.Finish());
-    }
-    // 9. CASE WHEN col0 > const THEN col1 ELSE const END
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I64, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitCol(c1, TENZZA_DTYPE_I64);
-        const uint8_t r4 = b.EmitConst(TENZZA_DTYPE_I64, 0LL);
-        const uint8_t r5 = b.EmitCase(TENZZA_DTYPE_I64, r2, r3, r4);
-        b.SetProjectSink(r5, TENZZA_DTYPE_I64);
-        Push(out, "expr_i64_case_gt_const_nn", b.Finish());
-    }
-    // 10. CAST(I32 -> I64) (checked SQL cast)
-    {
-        StageIrBuilder b(StageKind::EXPR_PROJECT);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitCast(TENZZA_DTYPE_I32, TENZZA_DTYPE_I64, r0, kStageInstrFlagChecked);
-        b.SetProjectSink(r1, TENZZA_DTYPE_I64);
-        Push(out, "expr_cast_i32_to_i64_checked_nn", b.Finish());
-    }
-}
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint16_t c0 = b.AddCol(F64), c1 = b.AddCol(F64);
+      const uint8_t r0 = b.EmitCol(c0, F64), r1 = b.EmitConst(F64, 0LL), r2 = b.EmitCol(c1, F64), r3 = b.EmitBin(TENZZA_EOP_SUBTRACT, F64, r1, r2);
+      b.SetProject(b.EmitBin(TENZZA_EOP_MULTIPLY, F64, r0, r3), F64); Push(out, "expr_f64_mul_sub_const_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint8_t r0 = b.EmitCol(b.AddCol(I64), I64), r1 = b.EmitConst(I64, 0LL);
+      const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, BL, r0, r1), r3 = b.EmitConst(I64, 100LL);
+      const uint8_t r4 = b.EmitBin(TENZZA_EOP_LESS_THAN_OR_EQUAL, BL, r0, r3);
+      b.SetProject(b.EmitBin(TENZZA_EOP_AND, BL, r2, r4), BL); Push(out, "expr_i64_ge_and_le_const_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint16_t c0 = b.AddCol(I64), c1 = b.AddCol(I64);
+      const uint8_t r2 = b.EmitCmpConst(c0, I64, TENZZA_EOP_GREATER_THAN, 0LL), r3 = b.EmitCol(c1, I64), r4 = b.EmitConst(I64, 0LL);
+      b.SetProject(b.EmitCase(I64, r2, r3, r4), I64); Push(out, "expr_i64_case_gt_const_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint16_t c0 = b.AddCol(I32, kC), c1 = b.AddCol(I64, kC);
+      const uint8_t r2 = b.EmitCmpConst(c0, I32, TENZZA_EOP_GREATER_THAN, 0LL), r3 = b.EmitCol(c1, I64), r4 = b.EmitConst(I64, 0LL);
+      b.SetProject(b.EmitCase(I64, r2, r3, r4), I64); Push(out, "expr_comp_i64_case_i32_gt_const_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint8_t r0 = b.EmitCol(b.AddCol(I32), I32);
+      b.SetProject(b.EmitUnary(TENZZA_EOP_CAST, I64, r0, kStageInstrFlagChecked, I32), I64); Push(out, "expr_cast_i32_to_i64_checked_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint8_t r0 = b.EmitCol(b.AddCol(I64, kF, true), I64), r1 = b.EmitConst(I64, 0LL);
+      b.SetProject(b.EmitBin(TENZZA_EOP_COALESCE, I64, r0, r1), I64); Push(out, "expr_i64_coalesce_const_null", b.Finish()); }
+    { StageIrBuilder b(StageKind::EXPR_PROJECT); const uint8_t r0 = b.EmitCol(b.AddCol(I32, kC), I32);
+      b.SetProject(b.EmitUnary(TENZZA_EOP_EXTRACT_YEAR, I64, r0, 0u, static_cast<uint8_t>(I32)), I64); Push(out, "expr_comp_date_extract_year_nn", b.Finish()); }
 
-void AppendFilterBitmaskSkeletons(std::vector<StagePrewarmSkeleton> &out) {
-    // 12. FLAT I32 col = const (non-null)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 1LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        b.AddExprFilter(r2);
-        Push(out, "filt_flat_i32_eq_const_nn", b.Finish());
+    struct Cmp1 { const char *n; StageSourceKind sk; int32_t dt; uint8_t op; bool in_f, sip; };
+    for (const Cmp1 s : {
+        Cmp1{"filt_flat_i32_eq_const_nn", kF, I32, TENZZA_EOP_EQUAL, false, false},
+        {"filt_comp_i32_eq_const_nn", kC, I32, TENZZA_EOP_EQUAL, false, false},
+        {"filt_flat_i32_ne_const_nn", kF, I32, TENZZA_EOP_NOT_EQUAL, false, false},
+        {"filt_comp_i32_ne_const_nn", kC, I32, TENZZA_EOP_NOT_EQUAL, false, false},
+        {"filt_comp_i32_gt_const_nn", kC, I32, TENZZA_EOP_GREATER_THAN, false, false},
+        {"filt_comp_i64_eq_const_nn", kC, I64, TENZZA_EOP_EQUAL, false, false},
+        {"filt_comp_i64_gt_const_nn", kC, I64, TENZZA_EOP_GREATER_THAN, false, false},
+        {"filt_flat_dec128_gt_const_nn", kF, I128, TENZZA_EOP_GREATER_THAN, false, false},
+        {"filt_comp_i64_sip_infilt_gt_nn", kC, I64, TENZZA_EOP_GREATER_THAN, true, true}}) {
+        StageIrBuilder b(StageKind::FILTER_BITMASK, s.in_f); const uint16_t c0 = b.AddCol(s.dt, s.sk);
+        if (s.sip) b.AddSipBloom(c0, true);
+        b.AddExprFilter(b.EmitCmpConst(c0, s.dt, s.op, 1LL)); Push(out, s.n, b.Finish());
     }
-    // FIXED_COMP_REF I32 col = const (resident compressed table scan)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, false);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 1LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        b.AddExprFilter(r2);
-        Push(out, "filt_comp_i32_eq_const_nn", b.Finish());
+    struct Rng1 { const char *n; StageSourceKind sk; int32_t dt; uint8_t o0, o1; };
+    for (const Rng1 s : {
+        Rng1{"filt_flat_i32_ge_and_lt_nn", kF, I32, TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_EOP_LESS_THAN},
+        {"filt_comp_i32_ge_and_lt_nn", kC, I32, TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_EOP_LESS_THAN},
+        {"filt_comp_i32_ge_and_le_nn", kC, I32, TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_EOP_LESS_THAN_OR_EQUAL},
+        {"filt_flat_i64_ge_and_le_nn", kF, I64, TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_EOP_LESS_THAN_OR_EQUAL},
+        {"filt_comp_i64_ge_and_le_nn", kC, I64, TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_EOP_LESS_THAN_OR_EQUAL},
+        {"filt_flat_f64_gt_and_lt_nn", kF, F64, TENZZA_EOP_GREATER_THAN, TENZZA_EOP_LESS_THAN},
+        {"filt_comp_f64_gt_and_lt_nn", kC, F64, TENZZA_EOP_GREATER_THAN, TENZZA_EOP_LESS_THAN}}) {
+        StageIrBuilder b(StageKind::FILTER_BITMASK); const uint8_t r0 = b.EmitCol(b.AddCol(s.dt, s.sk), s.dt);
+        const uint8_t r1 = b.EmitConst(s.dt, 0LL), r2 = b.EmitBin(s.o0, BL, r0, r1);
+        const uint8_t r3 = b.EmitConst(s.dt, 365LL), r4 = b.EmitBin(s.o1, BL, r0, r3);
+        b.AddExprFilter(r2); b.AddExprFilter(r4); Push(out, s.n, b.Finish());
     }
-    // 13. FLAT I32 col <> const (non-null)
-    {
+    struct Cmp2 { const char *n; StageSourceKind sk; bool nl, is_or; };
+    for (const Cmp2 s : {Cmp2{"filt_flat_2col_i32_gt_and_lt_null", kF, true, false},
+                         {"filt_comp_2col_i32_gt_and_lt_nn", kC, false, false},
+                         {"filt_comp_2col_i32_eq_or_eq_nn", kC, false, true}}) {
         StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_NOT_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        b.AddExprFilter(r2);
-        Push(out, "filt_flat_i32_ne_const_nn", b.Finish());
+        const uint16_t c0 = b.AddCol(I32, s.sk, s.nl), c1 = b.AddCol(I32, s.sk, s.nl);
+        const uint8_t p0 = b.EmitCmpConst(c0, I32, s.is_or ? TENZZA_EOP_EQUAL : TENZZA_EOP_GREATER_THAN, 10LL);
+        const uint8_t p1 = b.EmitCmpConst(c1, I32, s.is_or ? TENZZA_EOP_EQUAL : TENZZA_EOP_LESS_THAN, 90LL);
+        if (s.is_or) b.AddExprFilter(b.EmitBin(TENZZA_EOP_OR, BL, p0, p1)); else { b.AddExprFilter(p0); b.AddExprFilter(p1); }
+        Push(out, s.n, b.Finish());
     }
-    // 14. FLAT I32/DATE half-open range: col >= c1 AND col < c2 (non-null)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_I32, 365LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, r0, r3);
-        b.AddExprFilter(r2);
-        b.AddExprFilter(r4);
-        Push(out, "filt_flat_i32_ge_and_lt_nn", b.Finish());
+    { StageIrBuilder b(StageKind::FILTER_BITMASK);
+      const uint16_t c0 = b.AddCol(I32, kC), c1 = b.AddCol(I32, kC), c2 = b.AddCol(I32, kC);
+      const uint8_t r0 = b.EmitCol(c0, I32), k1 = b.EmitConst(I32, 0LL), p0 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, BL, r0, k1);
+      const uint8_t k2 = b.EmitConst(I32, 365LL), p1 = b.EmitBin(TENZZA_EOP_LESS_THAN, BL, r0, k2);
+      b.AddExprFilter(p0); b.AddExprFilter(p1);
+      b.AddExprFilter(b.EmitCmpConst(c1, I32, TENZZA_EOP_GREATER_THAN, 5LL));
+      b.AddExprFilter(b.EmitCmpConst(c2, I32, TENZZA_EOP_EQUAL, 1LL)); Push(out, "filt_comp_3col_i32_range_and_eq_nn", b.Finish()); }
+    struct InSpec { const char *n; StageSourceKind sk; int32_t dt; bool neg; };
+    for (const InSpec s : {InSpec{"filt_comp_i32_in_bitset4_nn", kC, I32, false}, {"filt_flat_i32_in_bitset4_nn", kF, I32, false},
+                           {"filt_comp_i32_not_in_bitset4_nn", kC, I32, true}, {"filt_comp_u32_in_bitset4_nn", kC, U32, false}}) {
+        StageIrBuilder b(StageKind::FILTER_BITMASK); b.AddInBitset(b.AddCol(s.dt, s.sk), s.dt, 4u, s.neg); Push(out, s.n, b.Finish());
     }
-    // 15. FIXED_COMP_REF I32/DATE half-open range: col >= c1 AND col < c2 (non-null)
-    {
+    for (bool is_n : {false, true}) {
         StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, false);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_I32, 365LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, r0, r3);
-        b.AddExprFilter(r2);
-        b.AddExprFilter(r4);
-        Push(out, "filt_comp_i32_ge_and_lt_nn", b.Finish());
+        b.AddExprFilter(b.EmitUnary(is_n ? TENZZA_EOP_IS_NULL : TENZZA_EOP_IS_NOT_NULL, BL, b.EmitCol(b.AddCol(I32, kC, true), I32)));
+        Push(out, is_n ? "filt_comp_i32_is_null" : "filt_comp_i32_is_not_null", b.Finish());
     }
-    // 16. FLAT I64 closed range: col >= c1 AND col <= c2 (non-null)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I64, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_I64, 1000LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, r0, r3);
-        b.AddExprFilter(r2);
-        b.AddExprFilter(r4);
-        Push(out, "filt_flat_i64_ge_and_le_nn", b.Finish());
-    }
-    // 17. FLAT F64 open range: col > c1 AND col < c2 (non-null)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_F64);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_F64);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_F64, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitConst(TENZZA_DTYPE_F64, 0LL);
-        const uint8_t r4 = b.EmitBin(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, r0, r3);
-        b.AddExprFilter(r2);
-        b.AddExprFilter(r4);
-        Push(out, "filt_flat_f64_gt_and_lt_nn", b.Finish());
-    }
-    // 18. FLAT 2-col nullable filter: col0 > c1 AND col1 < c2
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FLAT, /*has_nulls=*/true);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FLAT, /*has_nulls=*/true);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 10LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, r0, r1);
-        const uint8_t r3 = b.EmitCol(c1, TENZZA_DTYPE_I32);
-        const uint8_t r4 = b.EmitConst(TENZZA_DTYPE_I32, 90LL);
-        const uint8_t r5 = b.EmitBin(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, r3, r4);
-        b.AddExprFilter(r2);
-        b.AddExprFilter(r5);
-        Push(out, "filt_flat_2col_i32_gt_and_lt_null", b.Finish());
-    }
-    // FIXED_COMP_REF I32 IN-list bitset (4 values, resident compressed table scan)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, false);
-        b.AddInListBitsetFilter(c0, TENZZA_DTYPE_I32, /*num_values=*/4u, /*negated=*/false);
-        Push(out, "filt_comp_i32_in_bitset4_nn", b.Finish());
-    }
-    // 20. FLAT I32 IN-list bitset (4 values, non-null)
-    {
-        StageIrBuilder b(StageKind::FILTER_BITMASK);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32);
-        b.AddInListBitsetFilter(c0, TENZZA_DTYPE_I32, /*num_values=*/4u, /*negated=*/false);
-        Push(out, "filt_flat_i32_in_bitset4_nn", b.Finish());
+    { StageIrBuilder b(StageKind::FILTER_BITMASK);
+      const uint8_t yr = b.EmitUnary(TENZZA_EOP_EXTRACT_YEAR, I64, b.EmitCol(b.AddCol(I32, kC), I32), 0u, static_cast<uint8_t>(I32)), c = b.EmitConst(I64, 2024LL);
+      b.AddExprFilter(b.EmitBin(TENZZA_EOP_EQUAL, BL, yr, c)); Push(out, "filt_comp_date_extract_year_eq_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::FILTER_BITMASK); const uint16_t ds = b.AddCol(VCH, kD, true), ci = b.AddCol(I32, kC);
+      b.AddInlineStr(ds, StageInlineStrPredKind::DICT_BITMAP);
+      b.AddExprFilter(b.EmitCmpConst(ci, I32, TENZZA_EOP_GREATER_THAN, 0LL)); Push(out, "filt_dict_str_bitmap_and_comp_i32_gt_nn", b.Finish()); }
+    static constexpr const char *kStrN[3] = {"filt_flat_short_str_eq_nn", "filt_flat_short_str_neq_nn", "filt_flat_short_str_like_prefix_nn"};
+    for (uint8_t op = 0u; op < 3u; ++op) {
+        StageIrBuilder b(StageKind::FILTER_BITMASK); b.AddInlineStr(b.AddCol(VCH, kF, true), StageInlineStrPredKind::FLAT_SHORT_STR, op, 4u);
+        Push(out, kStrN[op], b.Finish());
     }
 }
 
-void AppendAggUngroupedSkeletons(std::vector<StagePrewarmSkeleton> &out) {
-    // 21. COUNT(*)
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCountStar();
-        Push(out, "agg_u_count_star", b.Finish());
+void AppendAggSkeletons(std::vector<StagePrewarmSkeleton> &out) {
+    struct USpec { const char *n; StageSourceKind sk; int32_t v0, v1; bool nl, fgt, inf; std::initializer_list<AggItemDesc> ag; };
+    for (const USpec s : {
+        USpec{"agg_u_count_star", kF, -1, -1, false, false, false, {aCnt}},
+        {"agg_u_count_star_filt_comp_i32_gt_nn", kC, -1, -1, false, true, false, {aCnt}},
+        {"agg_u_sum_i64_nn", kF, I64, -1, false, false, false, {aSum64}},
+        {"agg_u_sum_f64_nn", kF, F64, -1, false, false, false, {aSumF}},
+        {"agg_u_minmax_i64_nn", kF, I64, -1, false, false, false, {aMin64, aMax64}},
+        {"agg_u_cnt_sum_avg_i64_nn", kF, I64, -1, false, false, false, {aCnt, aSum64, aAvg64}},
+        {"agg_u_cnt_sum_minmax_i64_filt_null", kF, I64, -1, true, true, false, {aCnt, aSum64, aMin64, aMax64}},
+        {"agg_u_comp_sum_i64_nn", kC, I64, -1, false, false, false, {aSum64}},
+        {"agg_u_comp_sum_i64_filt_gt_nn", kC, I64, -1, false, true, false, {aSum64}},
+        {"agg_u_comp_sum_i32_nn", kC, I32, -1, false, false, false, {aSum32}},
+        {"agg_u_comp_sum_f64_filt_gt_nn", kC, F64, -1, false, true, false, {aSumF}},
+        {"agg_u_comp_cnt_col_null", kC, I64, -1, true, false, false, {aCntC}},
+        {"agg_u_comp_minmax_i64_nn", kC, I64, -1, false, false, false, {aMin64, aMax64}},
+        {"agg_u_comp_minmax_i64_filt_gt_nn", kC, I64, -1, false, true, false, {aMin64, aMax64}},
+        {"agg_u_comp_cnt_sum_avg_i64_nn", kC, I64, -1, false, false, false, {aCnt, aSum64, aAvg64}},
+        {"agg_u_comp_cnt_sum_avg_i64_filt_gt_nn", kC, I64, -1, false, true, false, {aCnt, aSum64, aAvg64}},
+        {"agg_u_comp_6agg_i64_f64_nn", kC, I64, F64, false, false, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1}},
+        {"agg_u_comp_6agg_i64_f64_filt_gt_nn", kC, I64, F64, false, true, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1}},
+        {"agg_u_flat_dec128_sum_avg_nn", kF, I128, -1, false, false, false, {aDecS, aDecA}},
+        {"agg_u_comp_count_distinct_i32_nn", kC, I32, -1, false, false, false, {aDist32}},
+        {"agg_u_comp_cnt_sum_infilt_nn", kC, I64, -1, false, false, true, {aCnt, aSum64}}}) {
+        StageIrBuilder b(StageKind::AGG_UNGROUPED, s.inf); uint16_t fc = 0u, vc[2]{};
+        if (s.fgt) fc = b.AddCol(I32, s.sk, s.nl);
+        if (s.v0 >= 0) vc[0] = b.AddCol(s.v0, (s.v0 == F64) ? kF : s.sk, s.nl);
+        if (s.v1 >= 0) vc[1] = b.AddCol(s.v1, (s.v1 == F64) ? kF : s.sk, s.nl);
+        if (s.fgt) b.AddExprFilter(b.EmitCmpConst(fc, I32, TENZZA_EOP_GREATER_THAN, 0LL));
+        b.InitAgg(StageAggMode::UNGROUPED_A0, s.inf); b.AddAggs(vc, s.ag); Push(out, s.n, b.Finish());
     }
-    // COUNT(*) WHERE col0(I32, FIXED_COMP_REF) > const (resident compressed table scan)
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, false);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, r0, r1);
-        b.AddExprFilter(r2);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCountStar();
-        Push(out, "agg_u_count_star_filt_comp_i32_gt_nn", b.Finish());
+    { StageIrBuilder b(StageKind::AGG_UNGROUPED);
+      const uint16_t cd = b.AddCol(I32, kC), cf0 = b.AddCol(F64, kF), cf1 = b.AddCol(F64, kF);
+      const uint8_t rd = b.EmitCol(cd, I32), c1 = b.EmitConst(I32, 0LL), p0 = b.EmitBin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, BL, rd, c1);
+      const uint8_t c2 = b.EmitConst(I32, 365LL), p1 = b.EmitBin(TENZZA_EOP_LESS_THAN, BL, rd, c2);
+      b.AddExprFilter(p0); b.AddExprFilter(p1);
+      const uint8_t rf0 = b.EmitCol(cf0, F64), r1 = b.EmitConst(F64, 0LL), rf1 = b.EmitCol(cf1, F64);
+      const uint8_t sub = b.EmitBin(TENZZA_EOP_SUBTRACT, F64, r1, rf1), prod = b.EmitBin(TENZZA_EOP_MULTIPLY, F64, rf0, sub);
+      b.InitAgg(StageAggMode::UNGROUPED_A0); b.AddAggReg(TENZZA_AGG_OP_SUM_F64, prod, F64, F64);
+      Push(out, "agg_u_comp_f64_mulsub_filt_nn", b.Finish()); }
+
+    const auto SM = StageAggMode::SMEM_HASH, GL = StageAggMode::GLOBAL_HASH, DA = StageAggMode::DIRECT_ARRAY;
+    struct GSpec { const char *n; StageAggMode m; StageSourceKind ksk, vsk; uint8_t nk; int32_t kd[4]; bool dk, ss; int32_t v0, v1; bool nl, inf, fgt, sip; std::initializer_list<AggItemDesc> ag; };
+    for (const GSpec s : {
+        GSpec{"agg_g_smem_1k_comp_i32_cnt_sum_nn", SM, kC, kC, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_1k_i64_cnt_nn", SM, kF, kF, 1, {I64}, false, false, -1, -1, false, false, false, false, {aCnt}},
+        {"agg_g_smem_1k_i32_cnt_sum_nn", SM, kF, kF, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_1k_i64_cnt_sum_minmax_nn", SM, kF, kF, 1, {I64}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64, aMin64, aMax64}},
+        {"agg_g_global_1k_i32_cnt_sum_nn", GL, kF, kF, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_global_1k_i64_cnt_sum_nn", GL, kF, kF, 1, {I64}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_i32_cnt_sum_nn", DA, kF, kF, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_1k_dict_cnt_nn", SM, kD, kF, 1, {VCH}, true, false, -1, -1, false, false, false, false, {aCnt}},
+        {"agg_g_smem_2k_i32_i32_cnt_sum_nn", SM, kF, kF, 2, {I32, I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_comp_i32_cnt_nn", DA, kC, kC, 1, {I32}, false, false, -1, -1, false, false, false, false, {aCnt}},
+        {"agg_g_direct_1k_comp_i32_cnt_sum_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_comp_i32_cnt_sum_avg_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64, aAvg64}},
+        {"agg_g_direct_1k_comp_i32_cnt_sum_minmax_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64, aMin64, aMax64}},
+        {"agg_g_direct_1k_comp_i32_f64_4agg_nn", DA, kC, kC, 1, {I32}, false, false, F64, -1, false, false, false, false, {aSumF, aAvgF, aMinF, aMaxF}},
+        {"agg_g_direct_1k_comp_i32_cnt_sum_null", DA, kC, kC, 1, {I32}, false, false, I64, -1, true, false, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_comp_i32_infilt_cnt_sum_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, true, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_comp_i32_filt_gt_cnt_nn", DA, kC, kC, 1, {I32}, false, false, -1, -1, false, false, true, false, {aCnt}},
+        {"agg_g_direct_1k_comp_i32_filt_gt_cnt_sum_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, false, true, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_comp_i32_filt_gt_cnt_sum_avg_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, false, true, false, {aCnt, aSum64, aAvg64}},
+        {"agg_g_direct_1k_comp_i32_filt_gt_cnt_sum_mm_nn", DA, kC, kC, 1, {I32}, false, false, I64, -1, false, false, true, false, {aCnt, aSum64, aMin64, aMax64}},
+        {"agg_g_direct_1k_comp_i32_filt_gt_f64_4agg_nn", DA, kC, kF, 1, {I32}, false, false, F64, -1, false, false, true, false, {aSumF, aAvgF, aMinF, aMaxF}},
+        {"agg_g_direct_1k_comp_i32_filt_gt_6agg_nn", DA, kC, kC, 1, {I32}, false, false, I64, F64, false, false, true, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1}},
+        {"agg_g_direct_1k_comp_i32_6agg_nn", DA, kC, kC, 1, {I32}, false, false, I64, F64, false, false, false, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1}},
+        {"agg_g_direct_1k_comp_i32_8agg_nn", DA, kC, kC, 1, {I32}, false, false, I64, F64, false, false, false, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1, aAvgF1, aMinF1}},
+        {"agg_g_direct_1k_comp_i64_cnt_sum_nn", DA, kC, kC, 1, {I64}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_dict_cnt_sum_nn", DA, kD, kC, 1, {VCH}, true, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_direct_1k_comp_i32_dec128_sum_avg_nn", DA, kC, kF, 1, {I32}, false, false, I128, -1, false, false, false, false, {aDecS, aDecA}},
+        {"agg_g_smem_1k_comp_i32_cnt_nn", SM, kC, kC, 1, {I32}, false, false, -1, -1, false, false, false, false, {aCnt}},
+        {"agg_g_smem_1k_comp_i32_sip_cnt_sum_nn", SM, kC, kC, 1, {I32}, false, false, I64, -1, false, false, false, true, {aCnt, aSum64}},
+        {"agg_g_smem_1k_shortstr128_cnt_sum_nn", SM, kS, kF, 1, {VCH}, false, true, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_2k_comp_i32_i32_cnt_sum_nn", SM, kC, kC, 2, {I32, I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_2k_comp_i32_i32_filt_gt_cnt_sum_nn", SM, kC, kC, 2, {I32, I32}, false, false, I64, -1, false, false, true, false, {aCnt, aSum64}},
+        {"agg_g_smem_2k_comp_i32_i32_infilt_cnt_sum_nn", SM, kC, kC, 2, {I32, I32}, false, false, I64, -1, false, true, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_2k_comp_i32_i32_6agg_nn", SM, kC, kC, 2, {I32, I32}, false, false, I64, F64, false, false, false, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1}},
+        {"agg_g_smem_2k_comp_i32_i32_8agg_nn", SM, kC, kC, 2, {I32, I32}, false, false, I64, F64, false, false, false, false, {aCnt, aSum64, aAvg64, aMin64, aMax64, aSumF1, aAvgF1, aMinF1}},
+        {"agg_g_smem_3k_comp_i32_cnt_sum_nn", SM, kC, kC, 3, {I32, I32, I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_3k_comp_i32_filt_gt_cnt_sum_nn", SM, kC, kC, 3, {I32, I32, I32}, false, false, I64, -1, false, false, true, false, {aCnt, aSum64}},
+        {"agg_g_smem_3k_comp_i32_infilt_cnt_sum_nn", SM, kC, kC, 3, {I32, I32, I32}, false, false, I64, -1, false, true, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_4k_comp_i32_cnt_sum_nn", SM, kC, kC, 4, {I32, I32, I32, I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_smem_4k_comp_i32_filt_gt_cnt_sum_nn", SM, kC, kC, 4, {I32, I32, I32, I32}, false, false, I64, -1, false, false, true, false, {aCnt, aSum64}},
+        {"agg_g_smem_4k_comp_i32_infilt_cnt_sum_nn", SM, kC, kC, 4, {I32, I32, I32, I32}, false, false, I64, -1, false, true, false, false, {aCnt, aSum64}},
+        {"agg_g_global_1k_comp_i32_cnt_sum_nn", GL, kC, kC, 1, {I32}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}},
+        {"agg_g_global_1k_comp_i32_cnt_distinct_nn", GL, kC, kC, 1, {I32}, false, false, I32, -1, false, false, false, false, {aCnt, aDist32}},
+        {"agg_g_global_2k_comp_i32_i64_cnt_sum_nn", GL, kC, kC, 2, {I32, I64}, false, false, I64, -1, false, false, false, false, {aCnt, aSum64}}}) {
+        StageIrBuilder b(StageKind::AGG_GROUPED, s.inf); uint16_t kc[4]{}, vc[2]{};
+        for (uint8_t k = 0u; k < s.nk; ++k) kc[k] = b.AddCol(s.kd[k], s.ksk);
+        if (s.v0 >= 0) vc[0] = b.AddCol(s.v0, (s.v0 == F64) ? kF : s.vsk, s.nl);
+        if (s.v1 >= 0) vc[1] = b.AddCol(s.v1, (s.v1 == F64) ? kF : s.vsk, s.nl);
+        if (s.fgt) b.AddExprFilter(b.EmitCmpConst(b.AddCol(I32, s.ksk), I32, TENZZA_EOP_GREATER_THAN, 0LL));
+        if (s.sip) b.AddSipBloom(kc[0], true);
+        b.InitAgg(s.m, s.inf);
+        for (uint8_t k = 0u; k < s.nk; ++k) b.AddAggKey(kc[k], s.kd[k], s.dk && k == 0u, s.ss && k == 0u);
+        b.AddAggs(vc, s.ag); Push(out, s.n, b.Finish());
     }
-    // 23. SUM(I64) -> I128
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, c0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_u_sum_i64_nn", b.Finish());
-    }
-    // 24. SUM(F64) -> F64
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_F64);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCol(TENZZA_AGG_OP_SUM_F64, c0, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64);
-        Push(out, "agg_u_sum_f64_nn", b.Finish());
-    }
-    // 25. MIN(I64), MAX(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCol(TENZZA_AGG_OP_MIN, c0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64);
-        b.AddAggCol(TENZZA_AGG_OP_MAX, c0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64);
-        Push(out, "agg_u_minmax_i64_nn", b.Finish());
-    }
-    // 26. COUNT(*), SUM(I64), AVG(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, c0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        b.AddAggCol(TENZZA_AGG_OP_AVG, c0, TENZZA_DTYPE_I64, TENZZA_DTYPE_F64);
-        Push(out, "agg_u_cnt_sum_avg_i64_nn", b.Finish());
-    }
-    // 27. COUNT(*), SUM(I64), MIN(I64), MAX(I64) WHERE col0(I32) > const (nullable)
-    {
-        StageIrBuilder b(StageKind::AGG_UNGROUPED);
-        const uint16_t c0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FLAT, /*has_nulls=*/true);
-        const uint16_t c1 = b.AddCol(TENZZA_DTYPE_I64, StageSourceKind::FLAT, /*has_nulls=*/true);
-        const uint8_t r0 = b.EmitCol(c0, TENZZA_DTYPE_I32);
-        const uint8_t r1 = b.EmitConst(TENZZA_DTYPE_I32, 0LL);
-        const uint8_t r2 = b.EmitBin(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, r0, r1);
-        b.AddExprFilter(r2);
-        b.InitAggSink(StageAggMode::UNGROUPED_A0);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, c1, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        b.AddAggCol(TENZZA_AGG_OP_MIN, c1, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64);
-        b.AddAggCol(TENZZA_AGG_OP_MAX, c1, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64);
-        Push(out, "agg_u_cnt_sum_minmax_i64_filt_null", b.Finish());
-    }
+    { StageIrBuilder b(StageKind::AGG_GROUPED); const uint16_t k0 = b.AddCol(I32, kC), f0 = b.AddCol(F64, kF), f1 = b.AddCol(F64, kF);
+      b.InitAgg(DA); b.AddAggKey(k0, I32); const uint8_t rf0 = b.EmitCol(f0, F64), r1 = b.EmitConst(F64, 0LL), rf1 = b.EmitCol(f1, F64);
+      const uint8_t sub = b.EmitBin(TENZZA_EOP_SUBTRACT, F64, r1, rf1);
+      b.AddAggReg(TENZZA_AGG_OP_SUM_F64, b.EmitBin(TENZZA_EOP_MULTIPLY, F64, rf0, sub), F64, F64); Push(out, "agg_g_direct_1k_comp_i32_expr_mulsub_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::AGG_GROUPED); const uint16_t k0 = b.AddCol(I32, kC), v0 = b.AddCol(I64, kC), ds = b.AddCol(VCH, kD, true);
+      b.AddInlineStr(ds, StageInlineStrPredKind::DICT_BITMAP); b.InitAgg(DA); b.AddAggKey(k0, I32); b.AddAggs(&v0, {aCnt, aSum64});
+      Push(out, "agg_g_direct_1k_comp_i32_dict_str_pred_nn", b.Finish()); }
+    { StageIrBuilder b(StageKind::AGG_GROUPED); const uint16_t k0 = b.AddCol(I32, kC), fs = b.AddCol(VCH, kF, true);
+      b.AddInlineStr(fs, StageInlineStrPredKind::FLAT_SHORT_STR, 0u, 4u); b.InitAgg(DA); b.AddAggKey(k0, I32); b.AddAggs(nullptr, {aCnt});
+      Push(out, "agg_g_direct_1k_comp_i32_flat_str_pred_nn", b.Finish()); }
 }
 
-void AppendAggGroupedSkeletons(std::vector<StagePrewarmSkeleton> &out) {
-    // SMEM_HASH 1-key I32 (FIXED_COMP_REF): COUNT(*), SUM(I64 FIXED_COMP_REF)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I32, StageSourceKind::FIXED_COMP_REF, false);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64, StageSourceKind::FIXED_COMP_REF, false);
-        b.InitAggSink(StageAggMode::SMEM_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I32);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_g_smem_1k_comp_i32_cnt_sum_nn", b.Finish());
+void AppendTopKRadixProbeSkeletons(std::vector<StagePrewarmSkeleton> &out) {
+    struct TopSpec { const char *n; StageSourceKind sk; uint8_t nk; int32_t dt[4]; bool desc[4], nf[4], nl, inf; };
+    for (const TopSpec s : {
+        TopSpec{"topn_1k_i64_desc_k10_nn", kF, 1, {I64}, {true}, {false}, false, false},
+        {"topn_1k_i64_asc_k10_nn", kF, 1, {I64}, {false}, {false}, false, false},
+        {"topn_1k_f64_desc_k10_nn", kF, 1, {F64}, {true}, {false}, false, false},
+        {"topn_2k_i64_desc_i64_asc_k10_nn", kF, 2, {I64, I64}, {true, false}, {false, false}, false, false},
+        {"topn_1k_comp_i64_desc_nn", kC, 1, {I64}, {true}, {false}, false, false},
+        {"topn_1k_comp_i64_asc_nn", kC, 1, {I64}, {false}, {false}, false, false},
+        {"topn_1k_comp_i32_desc_nn", kC, 1, {I32}, {true}, {false}, false, false},
+        {"topn_1k_comp_f64_desc_nn", kC, 1, {F64}, {true}, {false}, false, false},
+        {"topn_1k_comp_i64_desc_nf_null", kC, 1, {I64}, {true}, {true}, true, false},
+        {"topn_1k_comp_i64_desc_infilt_nn", kC, 1, {I64}, {true}, {false}, false, true},
+        {"topn_1k_comp_i64_asc_infilt_nn", kC, 1, {I64}, {false}, {false}, false, true},
+        {"topn_2k_comp_i64_desc_i64_asc_nn", kC, 2, {I64, I64}, {true, false}, {false, false}, false, false},
+        {"topn_2k_comp_i32_desc_i64_asc_nn", kC, 2, {I32, I64}, {true, false}, {false, false}, false, false},
+        {"topn_3k_comp_i32_i64_f64_nn", kC, 3, {I32, I64, F64}, {false, true, true}, {false, false, false}, false, false},
+        {"topn_4k_flat_i32_i64_f64_i32_nn", kF, 4, {I32, I64, F64, I32}, {true, false, true, false}, {false, false, false, false}, false, false}}) {
+        StageIrBuilder b(StageKind::TOPN_BLOCK, s.inf); uint16_t kc[4]{};
+        for (uint8_t k = 0u; k < s.nk; ++k) kc[k] = b.AddCol(s.dt[k], s.sk, s.nl);
+        b.InitTopK(); for (uint8_t k = 0u; k < s.nk; ++k) b.AddOrderKey(kc[k], s.dt[k], s.desc[k], s.nf[k]);
+        Push(out, s.n, b.Finish());
     }
-    // 29. SMEM_HASH 1-key I64: COUNT(*)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::SMEM_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I64);
-        b.AddAggCountStar();
-        Push(out, "agg_g_smem_1k_i64_cnt_nn", b.Finish());
+    struct ScatSpec { const char *n; StageSourceKind sk; uint8_t nk, bits; int32_t dt[2]; bool dk, inf; };
+    for (const ScatSpec s : {
+        ScatSpec{"scat_1k_flat_i64_b6_nn", kF, 1, 6, {I64}, false, false}, {"scat_1k_comp_i64_b6_nn", kC, 1, 6, {I64}, false, false},
+        {"scat_1k_comp_i32_b6_infilt_nn", kC, 1, 6, {I32}, false, true}, {"scat_1k_dict_u32_b6_nn", kD, 1, 6, {VCH}, true, false},
+        {"scat_2k_flat_i32_i64_b6_nn", kF, 2, 6, {I32, I64}, false, false}, {"scat_2k_comp_i32_i32_b8_infilt_nn", kC, 2, 8, {I32, I32}, false, true}}) {
+        StageIrBuilder b(StageKind::RADIX_SCATTER, s.inf); uint16_t kc[2]{};
+        for (uint8_t k = 0u; k < s.nk; ++k) kc[k] = b.AddCol(s.dt[k], s.sk);
+        b.InitRadix(s.bits, s.inf); for (uint8_t k = 0u; k < s.nk; ++k) b.AddHashKey(kc[k], s.dk ? U32 : s.dt[k]);
+        Push(out, s.n, b.Finish());
     }
-    // 30. SMEM_HASH 1-key I32: COUNT(*), SUM(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::SMEM_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I32);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_g_smem_1k_i32_cnt_sum_nn", b.Finish());
-    }
-    // 31. SMEM_HASH 1-key I64: COUNT(*), SUM(I64), MIN(I64), MAX(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::SMEM_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I64);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        b.AddAggCol(TENZZA_AGG_OP_MIN, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64);
-        b.AddAggCol(TENZZA_AGG_OP_MAX, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64);
-        Push(out, "agg_g_smem_1k_i64_cnt_sum_minmax_nn", b.Finish());
-    }
-    // 32. GLOBAL_HASH 1-key I32: COUNT(*), SUM(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::GLOBAL_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I32);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_g_global_1k_i32_cnt_sum_nn", b.Finish());
-    }
-    // 33. GLOBAL_HASH 1-key I64: COUNT(*), SUM(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::GLOBAL_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I64);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_g_global_1k_i64_cnt_sum_nn", b.Finish());
-    }
-    // 34. DIRECT_ARRAY 1-key I32: COUNT(*), SUM(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::DIRECT_ARRAY);
-        b.AddAggKey(k0, TENZZA_DTYPE_I32);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_g_direct_1k_i32_cnt_sum_nn", b.Finish());
-    }
-    // 35. SMEM_HASH 1-key DictCodeU32 (VARCHAR_DICT_REF): COUNT(*)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_VARCHAR, StageSourceKind::VARCHAR_DICT_REF, false);
-        b.InitAggSink(StageAggMode::SMEM_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_U32, /*is_dict_u32=*/true);
-        b.AddAggCountStar();
-        Push(out, "agg_g_smem_1k_dict_cnt_nn", b.Finish());
-    }
-    // 36. SMEM_HASH 2-key (I32, I32): COUNT(*), SUM(I64)
-    {
-        StageIrBuilder b(StageKind::AGG_GROUPED);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint16_t k1 = b.AddCol(TENZZA_DTYPE_I32);
-        const uint16_t v0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitAggSink(StageAggMode::SMEM_HASH);
-        b.AddAggKey(k0, TENZZA_DTYPE_I32);
-        b.AddAggKey(k1, TENZZA_DTYPE_I32);
-        b.AddAggCountStar();
-        b.AddAggCol(TENZZA_AGG_OP_SUM_I128, v0, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128);
-        Push(out, "agg_g_smem_2k_i32_i32_cnt_sum_nn", b.Finish());
-    }
-}
-
-void AppendTopKSkeletons(std::vector<StagePrewarmSkeleton> &out) {
-    // 37. TOPN_BLOCK 1-key I64 DESC NULLS LAST, LIMIT 10
-    {
-        StageIrBuilder b(StageKind::TOPN_BLOCK);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitTopKSink(/*limit_k=*/10u, /*offset_m=*/0u, /*stable_tiebreak=*/true);
-        b.AddOrderKey(k0, TENZZA_DTYPE_I64, /*desc=*/true, /*nulls_first=*/false);
-        Push(out, "topn_1k_i64_desc_k10_nn", b.Finish());
-    }
-    // 38. TOPN_BLOCK 1-key I64 ASC NULLS LAST, LIMIT 10
-    {
-        StageIrBuilder b(StageKind::TOPN_BLOCK);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitTopKSink(/*limit_k=*/10u, /*offset_m=*/0u, /*stable_tiebreak=*/true);
-        b.AddOrderKey(k0, TENZZA_DTYPE_I64, /*desc=*/false, /*nulls_first=*/false);
-        Push(out, "topn_1k_i64_asc_k10_nn", b.Finish());
-    }
-    // 39. TOPN_BLOCK 1-key F64 DESC NULLS LAST, LIMIT 10
-    {
-        StageIrBuilder b(StageKind::TOPN_BLOCK);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_F64);
-        b.InitTopKSink(/*limit_k=*/10u, /*offset_m=*/0u, /*stable_tiebreak=*/true);
-        b.AddOrderKey(k0, TENZZA_DTYPE_F64, /*desc=*/true, /*nulls_first=*/false);
-        Push(out, "topn_1k_f64_desc_k10_nn", b.Finish());
-    }
-    // 40. TOPN_BLOCK 2-key (I64 DESC, I64 ASC) NULLS LAST, LIMIT 10
-    {
-        StageIrBuilder b(StageKind::TOPN_BLOCK);
-        const uint16_t k0 = b.AddCol(TENZZA_DTYPE_I64);
-        const uint16_t k1 = b.AddCol(TENZZA_DTYPE_I64);
-        b.InitTopKSink(/*limit_k=*/10u, /*offset_m=*/0u, /*stable_tiebreak=*/true);
-        b.AddOrderKey(k0, TENZZA_DTYPE_I64, /*desc=*/true, /*nulls_first=*/false);
-        b.AddOrderKey(k1, TENZZA_DTYPE_I64, /*desc=*/false, /*nulls_first=*/false);
-        Push(out, "topn_2k_i64_desc_i64_asc_k10_nn", b.Finish());
+    struct ProbeSpec { const char *n; StageKind sk; StageAggMode m; StageProbeKind pk; uint8_t nd; bool lc; StageSourceKind gt; };
+    for (const ProbeSpec s : {
+        ProbeSpec{"probe_1d_inner_u_cnt_sum_nn", StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0, StageProbeKind::UNIQUE_INNER, 1, false, kF},
+        {"probe_1d_inner_u_compdim_cnt_sum_nn", StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0, StageProbeKind::UNIQUE_INNER, 1, false, kC},
+        {"probe_1d_inner_g_direct_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::DIRECT_ARRAY, StageProbeKind::UNIQUE_INNER, 1, false, kC},
+        {"probe_1d_inner_g_direct_flatdim_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::DIRECT_ARRAY, StageProbeKind::UNIQUE_INNER, 1, false, kF},
+        {"probe_1d_inner_g_smem_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::SMEM_HASH, StageProbeKind::UNIQUE_INNER, 1, false, kC},
+        {"probe_1d_inner_g_smem_flatdim_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::SMEM_HASH, StageProbeKind::UNIQUE_INNER, 1, false, kF},
+        {"probe_1d_left_coalesce_g_smem_nn", StageKind::AGG_GROUPED, StageAggMode::SMEM_HASH, StageProbeKind::UNIQUE_LEFT, 1, true, kC},
+        {"probe_1d_semi_u_cnt_sum_nn", StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0, StageProbeKind::SEMI, 1, false, kC},
+        {"probe_1d_anti_u_cnt_nn", StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0, StageProbeKind::ANTI, 1, false, kC},
+        {"probe_1d_mark_u_cnt_sum_nn", StageKind::AGG_UNGROUPED, StageAggMode::UNGROUPED_A0, StageProbeKind::MARK, 1, false, kC},
+        {"probe_2d_inner_g_smem_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::SMEM_HASH, StageProbeKind::UNIQUE_INNER, 2, false, kC},
+        {"probe_3d_inner_g_smem_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::SMEM_HASH, StageProbeKind::UNIQUE_INNER, 3, false, kC},
+        {"probe_4d_inner_g_smem_cnt_sum_nn", StageKind::AGG_GROUPED, StageAggMode::SMEM_HASH, StageProbeKind::UNIQUE_INNER, 4, false, kC}}) {
+        StageIrBuilder b(s.sk); uint16_t fk[4]{}; uint8_t rid[4]{};
+        for (uint8_t d = 0u; d < s.nd; ++d) fk[d] = b.AddCol(I64, kC);
+        const uint16_t fv = b.AddCol(I64, kC);
+        for (uint8_t d = 0u; d < s.nd; ++d) rid[d] = b.AddProbe(s.pk, static_cast<uint8_t>(d + 1u), b.EmitCol(fk[d], I64), I64);
+        b.InitAgg(s.m);
+        if (s.sk == StageKind::AGG_GROUPED) {
+            for (uint8_t d = 0u; d < s.nd; ++d) {
+                uint8_t kr = b.EmitCol(b.AddCol(I32, kG, s.lc, static_cast<uint8_t>(d + 1u), rid[d], s.gt), I32);
+                if (s.lc) { const uint8_t z = b.EmitConst(I32, 0LL); kr = b.EmitBin(TENZZA_EOP_COALESCE, I32, kr, z); }
+                b.AddAggKeyReg(kr, I32);
+            }
+            b.AddAggs(&fv, {aCnt, aSum64});
+        } else if (s.pk == StageProbeKind::UNIQUE_INNER) {
+            const uint16_t dv = b.AddCol(I64, kG, false, 1u, rid[0], s.gt); b.AddAggs(&dv, {aCnt, aSum64});
+        } else if (s.pk == StageProbeKind::MARK) {
+            b.AddAggs(nullptr, {aCnt}); b.AddAggReg(TENZZA_AGG_OP_SUM_I128, b.EmitUnary(TENZZA_EOP_CAST, I64, rid[0], 0u, BL), I64, I128);
+        } else if (s.pk == StageProbeKind::SEMI) { b.AddAggs(&fv, {aCnt, aSum64}); } else { b.AddAggs(nullptr, {aCnt}); }
+        Push(out, s.n, b.Finish());
     }
 }
 
@@ -668,55 +417,24 @@ void AppendTopKSkeletons(std::vector<StagePrewarmSkeleton> &out) {
 
 std::vector<StagePrewarmSkeleton> BuildCoreStagePrewarmCatalog() {
     std::vector<StagePrewarmSkeleton> catalog;
-    catalog.reserve(40u);
-    AppendExprProjectSkeletons(catalog);
-    AppendFilterBitmaskSkeletons(catalog);
-    AppendAggUngroupedSkeletons(catalog);
-    AppendAggGroupedSkeletons(catalog);
-    AppendTopKSkeletons(catalog);
+    catalog.reserve(136u);
+    AppendExprAndFilterSkeletons(catalog);
+    AppendAggSkeletons(catalog);
+    AppendTopKRadixProbeSkeletons(catalog);
     return catalog;
 }
 
-bool BuildCanonicalStagePrewarmCatalog(std::vector<StageCanonicalSkeleton> &out,
-                                       std::string &error_out) {
-    out.clear();
-    error_out.clear();
-    const std::vector<StagePrewarmSkeleton> raw_catalog = BuildCoreStagePrewarmCatalog();
-    out.reserve(raw_catalog.size());
-
-    std::unordered_set<std::string> seen_hashes;
-    seen_hashes.reserve(raw_catalog.size());
-
-    for (const auto &entry : raw_catalog) {
-        StageIR canon{};
-        StageLiteralBindings bindings{};
-        StageSignature sig{};
-        std::string err;
-        if (!CanonicalizeStageIR(entry.raw_ir, canon, bindings, sig, err)) {
-            error_out = "catalog skeleton '" + entry.name + "' canonicalization failed: " + err;
-            out.clear();
-            return false;
-        }
-        if (!ValidateStageIR(canon, err)) {
-            error_out = "catalog skeleton '" + entry.name + "' validation failed: " + err;
-            out.clear();
-            return false;
-        }
-        const std::string hex = sig.FormatHex();
-        const std::string ir_hash = std::string(StageCachePrefix(canon.kind)) + hex;
-        const std::string kernel_name = "tenzza_stage_k_" + hex;
-        if (!seen_hashes.insert(ir_hash).second) {
-            error_out = "duplicate catalog ir_hash detected on '" + entry.name + "': " + ir_hash;
-            out.clear();
-            return false;
-        }
-        out.push_back(StageCanonicalSkeleton{
-            entry.name,
-            std::move(canon),
-            sig,
-            ir_hash,
-            kernel_name,
-        });
+bool BuildCanonicalStagePrewarmCatalog(std::vector<StageCanonicalSkeleton> &out, std::string &error_out) {
+    out.clear(); error_out.clear();
+    const auto raw = BuildCoreStagePrewarmCatalog(); out.reserve(raw.size());
+    std::unordered_set<std::string> seen; seen.reserve(raw.size());
+    for (const auto &e : raw) {
+        StageIR canon{}; StageLiteralBindings bind{}; StageSignature sig{}; std::string err;
+        if (!CanonicalizeStageIR(e.raw_ir, canon, bind, sig, err)) { error_out = "catalog '" + e.name + "' canon: " + err; out.clear(); return false; }
+        if (!ValidateStageIR(canon, err)) { error_out = "catalog '" + e.name + "' valid: " + err; out.clear(); return false; }
+        const std::string hex = sig.FormatHex(), hash = std::string(StageCachePrefix(canon.kind)) + hex;
+        if (!seen.insert(hash).second) { error_out = "duplicate ir_hash on '" + e.name + "': " + hash; out.clear(); return false; }
+        out.push_back({e.name, std::move(canon), sig, hash, "tenzza_stage_k_" + hex});
     }
     return true;
 }

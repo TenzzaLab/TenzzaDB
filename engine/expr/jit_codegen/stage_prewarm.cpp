@@ -62,7 +62,7 @@ void PrintUsage(const char *prog) {
     std::cout << "Usage: " << prog << " [options]\n"
               << "  --arch <sm_XX|compute_XX|gfxXXX[:feat...]|auto>  Target GPU architecture (default: auto)\n"
               << "  --out-dir <path>                                 Seed output root (default: share/tenzza/jit_seed)\n"
-              << "  --jobs <N>                                       Parallel compile threads (default: min(4, hw))\n"
+              << "  --jobs <N>                                       Parallel compile threads (default: min(8, hw))\n"
               << "  --dry-run                                        Validate & emit all StageIR skeletons without compiling\n"
               << "  --verbose                                        Print per-skeleton diagnostics\n"
               << "  -h, --help                                       Show this help message\n";
@@ -265,7 +265,7 @@ bool ParseArgs(int argc, char **argv, PrewarmOptions &opts, std::string &err) {
     }
     if (opts.jobs == 0u) {
         const unsigned hw = std::max<unsigned>(1u, std::thread::hardware_concurrency());
-        opts.jobs = std::min<unsigned>(4u, hw);
+        opts.jobs = std::min<unsigned>(8u, hw);
     }
     return true;
 }
