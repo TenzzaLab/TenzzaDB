@@ -75,7 +75,36 @@ private:
     int32_t device_id_;
 };
 
-// Device-resident column (flat materialized or zero-copy GpuColumnStore compressed ref)
+struct DeviceTable;
+
+// Ref-counted immutable base-column snapshot backing DeferredLineage columns
+// (flat/computed/in-memory DuckDB columns gathered lazily across JOIN/FILTER/PROJ).
+// Stores ONLY projected/referenced flat columns from one source frame so unreferenced
+// parent columns are freed immediately and lineage chains stay flattened to depth 1.
+struct TableLineageSource {
+    uint64_t lineage_id;
+    std::shared_ptr<DeviceTable> base_table;
+
+    TableLineageSource() : lineage_id(0ULL), base_table() {}
+    TableLineageSource(uint64_t id, std::shared_ptr<DeviceTable> tbl)
+        : lineage_id(id), base_table(std::move(tbl)) {}
+};
+
+// Optional table-level ref-counted lineage carrier recording deferred source frames
+// referenced by one or more columns of a DeviceTable.
+struct TableLineage {
+    struct Frame {
+        std::shared_ptr<const TableLineageSource> source;
+        DeviceBuffer row_ids;
+        bool allow_null_sentinel;
+
+        Frame() : source(), row_ids(), allow_null_sentinel(false) {}
+    };
+    std::vector<Frame> frames;
+};
+
+// Device-resident column (flat materialized, zero-copy GpuColumnStore compressed ref,
+// or depth-1 DeferredLineage over an immutable flat base TableLineageSource)
 // preserving exact DuckDB LogicalType (e.g., DECIMAL(w,s), DATE).
 struct DeviceColumn {
     LogicalType logical_type;
@@ -98,8 +127,12 @@ struct DeviceColumn {
     DeviceBuffer offsets;    // VARCHAR: uint32_t[row_count + 1]
     DeviceBuffer lengths;    // VARCHAR: uint32_t[row_count]
     DeviceBuffer valid_bits; // LSB-first uint64_t[(row_count + 63) / 64]
-    DeviceBuffer indexed_row_ids; // Optional deferred gather int32_t[row_count] over StoreRef
+    DeviceBuffer indexed_row_ids; // Shared deferred gather int32_t[row_count] over StoreRef or DeferredLineage
     bool indexed_allow_null_sentinel;
+
+    // Optional deferred lineage over a flat base DeviceTable column (shares `indexed_row_ids`).
+    std::shared_ptr<const TableLineageSource> deferred_source;
+    uint32_t deferred_col_idx;
 
     // M2 VARCHAR_DICT_TRANSIENT fields:
     // - `dict_codes` holds owned/shared uint32_t[row_count] codes.
@@ -128,30 +161,40 @@ struct DeviceColumn {
     DeviceColumn(const DeviceColumn &) = delete;
     DeviceColumn &operator=(const DeviceColumn &) = delete;
 
-    bool IsFlat() const { return !host_source && storage_kind == TENZZA_STORAGE_FLAT; }
+    bool IsDeferredLineage() const {
+        return static_cast<bool>(deferred_source) && indexed_row_ids.SizeBytes() > 0ULL;
+    }
+    bool IsFlat() const {
+        return !host_source && !IsDeferredLineage() && storage_kind == TENZZA_STORAGE_FLAT;
+    }
     bool IsTransientDict() const {
-        return storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+        return !IsDeferredLineage() && storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
     }
     bool IsNativeNested() const {
-        return storage_kind == TENZZA_STORAGE_NESTED_LIST ||
-               storage_kind == TENZZA_STORAGE_NESTED_STRUCT ||
-               storage_kind == TENZZA_STORAGE_NESTED_MAP ||
-               storage_kind == TENZZA_STORAGE_FIXED_VECTOR;
+        return !IsDeferredLineage() &&
+               (storage_kind == TENZZA_STORAGE_NESTED_LIST ||
+                storage_kind == TENZZA_STORAGE_NESTED_STRUCT ||
+                storage_kind == TENZZA_STORAGE_NESTED_MAP ||
+                storage_kind == TENZZA_STORAGE_FIXED_VECTOR);
     }
     bool IsGpuColumnStoreRef() const {
-        return storage_kind == TENZZA_STORAGE_FIXED_COMP_REF ||
-               storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
-               storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF;
+        return !IsDeferredLineage() &&
+               (storage_kind == TENZZA_STORAGE_FIXED_COMP_REF ||
+                storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+                storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF);
     }
-    bool IsStoreRef() const { return IsGpuColumnStoreRef() || IsTransientDict(); }
+    bool IsStoreRef() const {
+        return IsGpuColumnStoreRef() || IsTransientDict() || IsDeferredLineage();
+    }
     bool IsIndexedStoreRef() const {
-        return IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() > 0ULL;
+        return (IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() > 0ULL) || IsDeferredLineage();
     }
     bool IsDirectStoreRef() const {
         return IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() == 0ULL;
     }
     bool CanUseIndexedFlexStr() const {
-        return IsIndexedStoreRef() && storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF;
+        return IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() > 0ULL &&
+               storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF;
     }
     const uint32_t *DictCodesPtr() const {
         return !dict_codes.Empty() ? dict_codes.As<uint32_t>() : borrowed_dict_codes;
@@ -179,6 +222,7 @@ struct DeviceTable {
     bool has_filter_surviving_count;
     uint64_t filter_surviving_count;
     DeviceBuffer filter_surviving_row_ids;
+    std::shared_ptr<TableLineage> lineage;
 
     DeviceTable();
     DeviceTable(DeviceTable &&other) noexcept;
@@ -319,16 +363,39 @@ struct GatherBridgeTelemetry {
     uint64_t table_batch_syncs;
     uint64_t varchar_flat_single_pass_gathers;
     uint64_t varchar_store_ref_gathers;
+    uint64_t late_mat_deferred_cols;
+    uint64_t late_mat_row_id_shares;
+    uint64_t late_mat_row_id_composes;
+    uint64_t late_mat_payload_gather_cols;
+    uint64_t late_mat_payload_gather_rows;
+    uint64_t late_mat_single_col_materializes;
+    uint64_t late_mat_single_col_materialize_rows;
 };
 
 GatherBridgeTelemetry GetGatherBridgeTelemetry();
 void ResetGatherBridgeTelemetry();
+bool IsLateMatLineageEnabled();
 
 DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
                                 uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
 
 DeviceTable GatherTable(const DeviceTable &src, const int32_t *d_row_ids,
                               uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
+
+DeviceTable GatherTableProjected(const DeviceTable &src,
+                                 const vector<idx_t> &proj_map,
+                                 const DeviceBuffer *d_row_ids_buf_or_null,
+                                 const int32_t *d_row_ids,
+                                 uint64_t out_rows,
+                                 bool allow_null_sentinel,
+                                 int32_t device_id,
+                                 bool force_materialize = false);
+
+DeviceTable MaterializeTableSliceOnGpu(const DeviceTable &src,
+                                       uint64_t row_offset,
+                                       uint64_t count,
+                                       int32_t device_id,
+                                       std::vector<uint8_t> *materialized_mask_out = nullptr);
 
 // Zero-copy ref-counted column / table views (shares immutable device buffers).
 DeviceColumn ShareColumn(const DeviceColumn &src);

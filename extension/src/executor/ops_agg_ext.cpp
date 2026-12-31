@@ -128,7 +128,16 @@ const DeviceColumn *DirectFilterInput(const DeviceTable &in, const Expression &e
 bool SameFilterInput(const DeviceColumn *a, const DeviceColumn *b) {
     if (!a || !b || a->row_count != b->row_count || a->device_id != b->device_id ||
         a->storage_kind != b->storage_kind || a->has_nulls != b->has_nulls) return false;
-    return a->IsStoreRef() ? (a->ref_table_hash == b->ref_table_hash && a->ref_col_idx == b->ref_col_idx && a->ref_table_rows == b->ref_table_rows)
+    if (a->IsDeferredLineage() || b->IsDeferredLineage()) {
+        return a->IsDeferredLineage() && b->IsDeferredLineage() &&
+               a->deferred_source == b->deferred_source && a->deferred_col_idx == b->deferred_col_idx &&
+               a->indexed_row_ids.AllocId() == b->indexed_row_ids.AllocId() &&
+               a->indexed_allow_null_sentinel == b->indexed_allow_null_sentinel;
+    }
+    return a->IsStoreRef() ? (a->ref_table_hash == b->ref_table_hash && a->ref_col_idx == b->ref_col_idx &&
+                              a->ref_table_rows == b->ref_table_rows &&
+                              a->indexed_row_ids.AllocId() == b->indexed_row_ids.AllocId() &&
+                              a->indexed_allow_null_sentinel == b->indexed_allow_null_sentinel)
                            : (!a->data.Empty() && a->data.Data() == b->data.Data() && a->valid_bits.Data() == b->valid_bits.Data());
 }
 void BuildActiveGroupMap(const GroupingSet &gs, std::vector<idx_t> &act, std::unordered_map<idx_t, size_t> &pos) {

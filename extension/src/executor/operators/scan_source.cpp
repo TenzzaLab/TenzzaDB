@@ -276,7 +276,8 @@ uint64_t ComputeTableScopeKey(const DeviceTable &t) {
     if (t.has_filter_bitmask) { mix(t.filter_bitmask.AllocId()); mix(t.has_filter_surviving_count ? t.filter_surviving_count : 0ULL); }
     for (size_t c = 0u; c < t.columns.size(); ++c) {
         const DeviceColumn &col = t.columns[c]; mix(static_cast<uint64_t>(col.storage_kind));
-        if (col.IsStoreRef()) { mix(col.ref_table_hash); mix(col.ref_col_idx); mix(col.indexed_row_ids.AllocId()); }
+        if (col.IsDeferredLineage()) { mix(col.deferred_source->lineage_id); mix(col.deferred_col_idx); mix(col.indexed_row_ids.AllocId()); mix(col.indexed_allow_null_sentinel ? 1ULL : 0ULL); }
+        else if (col.IsStoreRef()) { mix(col.ref_table_hash); mix(col.ref_col_idx); mix(col.indexed_row_ids.AllocId()); mix(col.indexed_allow_null_sentinel ? 1ULL : 0ULL); }
         else { mix(col.data.AllocId()); mix(col.offsets.AllocId()); mix(col.lengths.AllocId()); }
         mix(col.dict_codes.AllocId()); mix(col.valid_bits.AllocId());
         if (col.valid_bits.Empty() && col.borrowed_valid_bits) mix(reinterpret_cast<uintptr_t>(col.borrowed_valid_bits));
@@ -1380,9 +1381,8 @@ DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode 
     }
     if (!hids) surv = hcb ? SelectNonzeroU32OnGpu(state, nullptr, cbits.As<uint64_t>(), in.row_count, surv, d_ids, "ExecuteFilterNode:select_compact")
                           : SelectBoolPredU32OnGpu(state, pred, in.row_count, surv, d_ids, "ExecuteFilterNode:select_compact");
-    DeviceTable out; out.row_count = surv; out.device_id = state.device_id; out.bindings = node.output_bindings;
-    const size_t on = node.projection_map.empty() ? in.columns.size() : node.projection_map.size(); out.columns.reserve(on);
-    for (size_t i = 0u; i < on; ++i) out.columns.push_back(GatherColumn(in.columns[node.projection_map.empty() ? static_cast<idx_t>(i) : node.projection_map[i]], d_ids.As<int32_t>(), surv, false, state.device_id));
+    DeviceTable out = GatherTableProjected(in, node.projection_map, &d_ids, d_ids.As<int32_t>(), surv, false, state.device_id, false);
+    out.bindings = node.output_bindings;
     return out;
 }
 

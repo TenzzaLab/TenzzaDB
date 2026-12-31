@@ -68,7 +68,9 @@ private:
         api = NativeEngineBackend::FastGpuColumnStoreAPI();
         if (!api || !api->set_table_pinned || !api->pinned_bytes) { api = nullptr; return; }
         for (size_t c = 0u; c < tbl.columns.size(); ++c) {
-            if ((u && c < u->size() && !(*u)[c]) || !tbl.columns[c].IsStoreRef()) continue;
+            const bool pinnable = tbl.columns[c].IsGpuColumnStoreRef() ||
+                                  (tbl.columns[c].IsTransientDict() && tbl.columns[c].ref_table_hash != 0ULL);
+            if ((u && c < u->size() && !(*u)[c]) || !pinnable) continue;
             const uint64_t before = api->pinned_bytes(); uint64_t after = before; const uint32_t cid = tbl.columns[c].ref_col_idx;
             if (api->set_table_pinned(tbl.columns[c].ref_table_hash, &cid, 1u, 1, &after) == 0 && after > before)
                 pinned_cols.push_back(std::make_pair(tbl.columns[c].ref_table_hash, cid));

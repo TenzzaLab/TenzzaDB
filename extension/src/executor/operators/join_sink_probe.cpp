@@ -843,8 +843,11 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
                 ? (flipped_sides ? opts.late_override->rhs_compacted_rows : opts.late_override->lhs_compacted_rows) : 0ULL;
         if (ov_tbl != nullptr && ov_ids != nullptr) {
             DeviceBuffer d_mapped = MapCompactedJoinRowIdsOnGpu(state_, *ov_ids, ov_rows, d_probe_ids.As<int32_t>(), out_n, false);
-            AppendProjectedGatheredCols(*ov_tbl, pmap, d_mapped.As<int32_t>(), out_n, false, state_.device_id, out);
-        } else { AppendProjectedGatheredCols(base_side, pmap, d_probe_ids.As<int32_t>(), out_n, false, state_.device_id, out); }
+            out = GatherTableProjected(*ov_tbl, pmap, d_mapped.Empty() ? nullptr : &d_mapped, d_mapped.As<int32_t>(), out_n, false, state_.device_id, false);
+        } else {
+            out = GatherTableProjected(base_side, pmap, d_probe_ids.Empty() ? nullptr : &d_probe_ids, d_probe_ids.As<int32_t>(), out_n, false, state_.device_id, false);
+        }
+        out.bindings = node_.output_bindings;
         return out;
     }
     const int32_t *d_lhs_ids = swapped ? d_build_ids.As<int32_t>() : d_probe_ids.As<int32_t>();

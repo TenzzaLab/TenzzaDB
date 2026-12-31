@@ -256,14 +256,16 @@ inline DeviceTable ConcatDeviceTablesOnGpu(int32_t device_id,
         out.columns.reserve(ncols);
         for (size_t c = 0u; c < ncols; ++c) {
             const DeviceColumn &c0 = ne[0].columns[c];
-            bool all_idx = c0.IsIndexedStoreRef() && !c0.indexed_row_ids.Empty() &&
-                           !c0.indexed_allow_null_sentinel && c0.logical_type == output_types[c];
+            bool all_idx = c0.IsGpuColumnStoreRef() && c0.IsIndexedStoreRef() &&
+                           !c0.indexed_row_ids.Empty() && !c0.indexed_allow_null_sentinel &&
+                           c0.logical_type == output_types[c];
             bool all_fnn = c0.IsFlat() && !c0.IsNativeNested() && c0.dtype != TENZZA_DTYPE_VARCHAR &&
                            (!c0.has_nulls || c0.valid_bits.Empty()) && c0.logical_type == output_types[c];
             for (size_t i = 1u; i < ne.size(); ++i) {
                 const DeviceColumn &ci = ne[i].columns[c];
-                if (all_idx && (!ci.IsIndexedStoreRef() || ci.indexed_row_ids.Empty() ||
-                                ci.indexed_allow_null_sentinel || ci.logical_type != output_types[c] ||
+                if (all_idx && (!ci.IsGpuColumnStoreRef() || !ci.IsIndexedStoreRef() ||
+                                ci.indexed_row_ids.Empty() || ci.indexed_allow_null_sentinel ||
+                                ci.logical_type != output_types[c] ||
                                 ci.storage_kind != c0.storage_kind || ci.ref_table_hash != c0.ref_table_hash ||
                                 ci.ref_table_rows != c0.ref_table_rows || ci.ref_col_idx != c0.ref_col_idx)) {
                     all_idx = false;

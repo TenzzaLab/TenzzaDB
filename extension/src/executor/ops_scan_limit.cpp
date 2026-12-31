@@ -257,7 +257,11 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
         DeviceTable projected;
         {
             window_sort_setop_detail::ScopedWssActivePlanGuard pg(state, &peeled_proj_or_null->phys_plan);
-            projected = ExecuteProjectionNodeWithInput(state, *peeled_proj_or_null, GatherTable(base_table, d_out_ids.As<int32_t>(), out_count, false, state.device_id));
+            const vector<idx_t> empty_pm;
+            projected = ExecuteProjectionNodeWithInput(
+                state, *peeled_proj_or_null,
+                GatherTableProjected(base_table, empty_pm, &d_out_ids, d_out_ids.As<int32_t>(),
+                                     out_count, false, state.device_id, out_count <= 4096ULL));
         }
         if (!node.projection_map.empty()) {
             DeviceTable mapped; mapped.row_count = projected.row_count; mapped.device_id = state.device_id; mapped.bindings = node.output_bindings;
@@ -268,13 +272,10 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
         finish_slice(std::move(projected), true); return true;
     }
 
-    DeviceTable sorted; sorted.row_count = out_count; sorted.device_id = state.device_id; sorted.bindings = node.output_bindings;
-    const size_t n_out = node.projection_map.empty() ? base_table.columns.size() : node.projection_map.size();
-    sorted.columns.reserve(n_out);
-    for (size_t i = 0u; i < n_out; ++i) {
-        const idx_t src_c = node.projection_map.empty() ? static_cast<idx_t>(i) : node.projection_map[i];
-        sorted.columns.push_back(GatherColumn(base_table.columns[src_c], d_out_ids.As<int32_t>(), out_count, false, state.device_id));
-    }
+    DeviceTable sorted = GatherTableProjected(base_table, node.projection_map, &d_out_ids,
+                                              d_out_ids.As<int32_t>(), out_count, false,
+                                              state.device_id, out_count <= 4096ULL);
+    sorted.bindings = node.output_bindings;
     finish_slice(std::move(sorted), false); return true;
 }
 

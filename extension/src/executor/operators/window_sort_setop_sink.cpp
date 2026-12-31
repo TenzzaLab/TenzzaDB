@@ -53,9 +53,8 @@ namespace window_sort_setop_detail {
 
 DeviceTable GatherProjectedTable(const DeviceTable &in, const int32_t *gids, uint64_t cnt, const vector<idx_t> &pm,
                                  const vector<ColumnBinding> &ob, int32_t dev) {
-    DeviceTable out; out.row_count = cnt; out.device_id = dev; out.bindings = ob;
-    const size_t n = pm.empty() ? in.columns.size() : pm.size(); out.columns.reserve(n);
-    for (size_t i = 0u; i < n; ++i) out.columns.push_back(GatherColumn(in.columns[pm.empty() ? static_cast<idx_t>(i) : pm[i]], gids, cnt, false, dev));
+    DeviceTable out = GatherTableProjected(in, pm, nullptr, gids, cnt, false, dev, cnt <= 4096ULL);
+    out.bindings = ob;
     return out;
 }
 
@@ -230,7 +229,11 @@ DeviceTable FinishSortGatherOutput(ExecRuntimeState &state, const ExecNode &node
     const uint64_t goff = (is_topn && !use_topn) ? off : 0ULL;
     if (!ocnt || goff >= ocnt) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
     const uint64_t gcnt = (is_topn && !use_topn) ? std::min<uint64_t>(lim, ocnt - goff) : ocnt;
-    return !gcnt ? MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id) : GatherProjectedTable(in, d_ids.As<int32_t>() + goff, gcnt, node.projection_map, node.output_bindings, state.device_id);
+    if (!gcnt) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    DeviceTable out = GatherTableProjected(in, node.projection_map, (goff == 0ULL && !d_ids.Empty()) ? &d_ids : nullptr,
+                                           d_ids.As<int32_t>() + goff, gcnt, false, state.device_id, gcnt <= 4096ULL);
+    out.bindings = node.output_bindings;
+    return out;
 }
 
 bool ExecuteLimitOverOrderBy(ExecRuntimeState &state, const ExecNode &ln, const PhysicalNodePlan &plan,
@@ -462,7 +465,10 @@ bool ExecuteStageBlockTopKOnTable(ExecRuntimeState &st, const ExecNode &node, co
     ThrowOnSortStatus(rc); st.RecordVariant("sort.tiny_alu_topn", "sort_tiny_alu_topn"); st.RecordKernelLaunch(1ULL);
     if (!ocnt) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, st.device_id); return true; }
     if (pproj) {
-        DeviceTable po = ExecuteWssProjWithInput(st, *pproj, GatherTable(base, d_ids.As<int32_t>(), ocnt, false, st.device_id));
+        const vector<idx_t> empty_pm;
+        DeviceTable po = ExecuteWssProjWithInput(
+            st, *pproj,
+            GatherTableProjected(base, empty_pm, &d_ids, d_ids.As<int32_t>(), ocnt, false, st.device_id, ocnt <= 4096ULL));
         if (!node.projection_map.empty()) {
             out_table = DeviceTable(); out_table.row_count = po.row_count; out_table.device_id = st.device_id; out_table.bindings = node.output_bindings;
             for (size_t i = 0u; i < node.projection_map.size(); ++i) out_table.columns.push_back(ShareColumn(po.columns[node.projection_map[i]]));

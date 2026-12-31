@@ -200,8 +200,16 @@ DeviceBuffer GatherI32BufferOnGpu(ExecRuntimeState &st, const int32_t *d_src, ui
     st.RecordKernelLaunch(1ULL); return out;
 }
 void AppendProjectedGatheredCols(const DeviceTable &src, const vector<idx_t> &pm, const int32_t *ids, uint64_t nr, bool an, int32_t dev, DeviceTable &dst) {
-    const size_t n = pm.empty() ? src.columns.size() : pm.size();
-    for (size_t i = 0u; i < n; ++i) dst.columns.push_back(GatherColumn(src.columns[pm.empty() ? i : pm[i]], ids, nr, an, dev));
+    DeviceTable part = GatherTableProjected(src, pm, nullptr, ids, nr, an, dev, false);
+    dst.columns.reserve(dst.columns.size() + part.columns.size());
+    for (size_t i = 0u; i < part.columns.size(); ++i) dst.columns.push_back(std::move(part.columns[i]));
+    if (part.lineage) {
+        if (!dst.lineage) dst.lineage = std::move(part.lineage);
+        else {
+            for (size_t i = 0u; i < part.lineage->frames.size(); ++i)
+                dst.lineage->frames.push_back(std::move(part.lineage->frames[i]));
+        }
+    }
 }
 DeviceBuffer MapCompactedJoinRowIdsOnGpu(ExecRuntimeState &st, const DeviceBuffer &oids, uint64_t oc, const int32_t *mids, uint64_t mc, bool an) {
     DeviceBuffer dm; if (!mc) return dm;
@@ -215,11 +223,25 @@ DeviceBuffer MapCompactedJoinRowIdsOnGpu(ExecRuntimeState &st, const DeviceBuffe
     tmp.data = std::move(dm); tmp.valid_bits = std::move(dv_bits);
     return std::move(EvalColConstOpOnGpu(st, tmp, TENZZA_EOP_COALESCE, -1LL, TENZZA_DTYPE_I32, TENZZA_DTYPE_I32, LogicalType::INTEGER).data);
 }
-DeviceTable AssembleJoinOutputWithLateMat(ExecRuntimeState &st, const ExecNode &node, JoinLateMatContext *, const DeviceTable &ls, const DeviceTable &rs,
-                                          const DeviceBuffer &, const int32_t *li, const DeviceBuffer &, const int32_t *ri, uint64_t on, bool ln, bool rn) {
+DeviceTable AssembleJoinOutputWithLateMat(ExecRuntimeState &st, const ExecNode &node, JoinLateMatContext *lmo, const DeviceTable &ls, const DeviceTable &rs,
+                                          const DeviceBuffer &lhs_ids_buf, const int32_t *li, const DeviceBuffer &rhs_ids_buf, const int32_t *ri, uint64_t on, bool ln, bool rn) {
+    if (lmo != nullptr && lmo->target_join_node == &node && on > 0ULL) {
+        lmo->captured = true; lmo->out_n = on; lmo->lhs_nullable = ln; lmo->rhs_nullable = rn;
+        lmo->lhs_src = ShareTable(ls); lmo->rhs_src = ShareTable(rs);
+        lmo->d_lhs_ids = (!lhs_ids_buf.Empty() && lhs_ids_buf.Data() == static_cast<const void *>(li)) ? lhs_ids_buf.Share() : DeviceBuffer();
+        lmo->d_rhs_ids = (!rhs_ids_buf.Empty() && rhs_ids_buf.Data() == static_cast<const void *>(ri)) ? rhs_ids_buf.Share() : DeviceBuffer();
+    }
     DeviceTable out; out.row_count = on; out.device_id = st.device_id; out.bindings = node.output_bindings;
-    AppendProjectedGatheredCols(ls, node.left_projection_map, li, on, ln, st.device_id, out);
-    AppendProjectedGatheredCols(rs, node.right_projection_map, ri, on, rn, st.device_id, out);
+    DeviceTable lpart = GatherTableProjected(ls, node.left_projection_map, lhs_ids_buf.Empty() ? nullptr : &lhs_ids_buf, li, on, ln, st.device_id, false);
+    DeviceTable rpart = GatherTableProjected(rs, node.right_projection_map, rhs_ids_buf.Empty() ? nullptr : &rhs_ids_buf, ri, on, rn, st.device_id, false);
+    out.columns.reserve(lpart.columns.size() + rpart.columns.size());
+    for (size_t i = 0u; i < lpart.columns.size(); ++i) out.columns.push_back(std::move(lpart.columns[i]));
+    for (size_t i = 0u; i < rpart.columns.size(); ++i) out.columns.push_back(std::move(rpart.columns[i]));
+    if (lpart.lineage || rpart.lineage) {
+        out.lineage.reset(new TableLineage());
+        if (lpart.lineage) for (size_t i = 0u; i < lpart.lineage->frames.size(); ++i) out.lineage->frames.push_back(std::move(lpart.lineage->frames[i]));
+        if (rpart.lineage) for (size_t i = 0u; i < rpart.lineage->frames.size(); ++i) out.lineage->frames.push_back(std::move(rpart.lineage->frames[i]));
+    }
     return out;
 }
 DeviceTable FinishPostFilterNonInnerJoinOnGpu(ExecRuntimeState &st, const ExecNode &node, TenzzaJoinKind jk, bool flipped,
@@ -270,11 +292,13 @@ DeviceTable FinishPostFilterNonInnerJoinOnGpu(ExecRuntimeState &st, const ExecNo
         DeviceColumn mp = BuildPresenceFlagsOnGpu(st, d_tp.As<int32_t>(), tn, pr); DeviceBuffer d_sp; uint64_t sn = 0ULL;
         SelectRowsByBoolAndMaskOnGpu(st, mp, jk == TENZZA_JOIN_ANTI, pfm, pr, d_sp, sn);
         if (!sn) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, st.device_id);
-        DeviceTable out; out.row_count = sn; out.device_id = st.device_id; out.bindings = node.output_bindings;
         const DeviceTable *base = &(flipped ? rt : lt); const vector<idx_t> &pm = flipped ? node.right_projection_map : node.left_projection_map;
         const int32_t *sp_ids = d_sp.As<int32_t>(); DeviceBuffer dm;
         if (lo) RemapSideOverrideIds(st, flipped ? lo->orig_rhs : lo->orig_lhs, flipped ? lo->d_rhs_orig_ids : lo->d_lhs_orig_ids, flipped ? lo->rhs_compacted_rows : lo->lhs_compacted_rows, false, false, base, dm, sp_ids, sn);
-        AppendProjectedGatheredCols(*base, pm, sp_ids, sn, false, st.device_id, out); return out;
+        const DeviceBuffer &own = !dm.Empty() ? dm : d_sp;
+        DeviceTable out = GatherTableProjected(*base, pm, own.Empty() ? nullptr : &own, sp_ids, sn, false, st.device_id, false);
+        out.bindings = node.output_bindings;
+        return out;
     }
     if (jk == TENZZA_JOIN_SINGLE && tn) {
         DeviceColumn cnt = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, pr, 0ULL, false, st.device_id);
@@ -483,7 +507,7 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
             const bool is_ref = (c < t.bindings.size() && ref_b.count(PackBindingKey(t.bindings[c])) != 0u);
             if (c < t.bindings.size()) cmap[PackBindingKey(t.bindings[c])] = boff + static_cast<uint32_t>(c);
             if (is_ref) { if (t.columns[c].IsNativeNested()) return false; flat_noncomp(t.columns[c]); vs.push_back(t.columns[c].MakeView()); }
-            else { TenzzaColumnView v{}; if (!t.columns[c].IsNativeNested()) v = t.columns[c].MakeViewAllowIndexed(); else v.row_count = t.row_count; vs.push_back(v); }
+            else { TenzzaColumnView v{}; if (!t.columns[c].IsNativeNested() && !t.columns[c].IsDeferredLineage()) v = t.columns[c].MakeViewAllowIndexed(); else v.row_count = t.row_count; vs.push_back(v); }
         }
         td = TenzzaTableDesc{}; td.num_cols = static_cast<uint32_t>(vs.size()); td.row_count = t.row_count; td.cols = vs.empty() ? nullptr : &vs[0]; return true;
     };

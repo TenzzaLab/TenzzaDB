@@ -149,9 +149,12 @@ void ApplyGpuFilterCompactSip(ExecRuntimeState &state, DeviceTable &tbl, const v
     if (tbl.row_count == 0ULL || preds.empty()) return;
     DeviceColumn pred_col = EvaluateConjunctionOnGpu(state, tbl, preds, ExprLoweringSite::WHERE_FILTER);
     if (pred_col.dtype != TENZZA_DTYPE_BOOL) pred_col = CastColumnOnGpu(state, pred_col, LogicalType::BOOLEAN);
-    tbl.has_filter_bitmask = true; tbl.filter_bitmask = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
+    DeviceBuffer new_bits = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
+    if (tbl.has_filter_bitmask && !tbl.filter_bitmask.Empty()) {
+        new_bits = IntersectBitmasksOnGpu(tbl.filter_bitmask, new_bits, tbl.row_count, state.device_id);
+    }
+    tbl.has_filter_bitmask = true; tbl.filter_bitmask = std::move(new_bits);
     tbl.has_filter_surviving_count = false; tbl.filter_surviving_count = 0ULL; tbl.filter_surviving_row_ids.Reset();
-    EnsureCompactedOnGpu(tbl, state.device_id);
 }
 void RecordPrunedAllTzdbRgs(const SipProbeTzdbPlan *active_tz) {
     if (active_tz == nullptr) return;
@@ -368,6 +371,14 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
     for (size_t i = 0u; i < n_scan_out; ++i) {
         const size_t bslot = plan.rel_to_batch_slot.at(plan.scan_out_rel_cols[i]); DeviceColumn c = ShareColumn(batch_raw.columns[bslot]);
         if (i < scan_node.output_types.size() && c.logical_type != scan_node.output_types[i]) {
+            if (stage.has_filter_bitmask && c.dtype == TENZZA_DTYPE_VARCHAR && scan_node.output_types[i].id() != LogicalTypeId::VARCHAR) {
+                EnsureCompactedOnGpu(batch_raw, state.device_id);
+                stage.row_count = batch_raw.row_count;
+                ShareFilterBitmaskMeta(batch_raw, stage);
+                stage.columns.clear();
+                i = static_cast<size_t>(-1);
+                continue;
+            }
             c = CastColumnOnGpu(state, c, scan_node.output_types[i]);
         }
         stage.columns.push_back(std::move(c));
@@ -377,6 +388,7 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
         const ExecNode &flt = *plan.filter_chain[f - 1u]; ApplyGpuFilterCompactSip(state, stage, flt.expressions);
         if (!flt.projection_map.empty()) {
             DeviceTable mapped; mapped.row_count = stage.row_count; mapped.device_id = state.device_id; mapped.bindings = flt.output_bindings;
+            ShareFilterBitmaskMeta(stage, mapped);
             AppendProjectedClonedCols(stage, flt.projection_map, state.device_id, mapped); stage = std::move(mapped);
         } else { stage.bindings = flt.output_bindings; }
     }
@@ -555,18 +567,28 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         out_table = std::move(res);
         return true;
     };
+    DeviceTable thin_build; DeviceBuffer d_build_orig_ids; uint64_t build_surv = 0ULL; bool use_thin_build = false;
     auto finish_no_probe_matches = [&](const DeviceTable &btbl, bool prune_all) -> bool {
         if (!is_right_join) return finish_empty_sip(prune_all);
         if (prune_all) RecordPrunedAllTzdbRgs(active_tz);
-        if (btbl.row_count == 0ULL) return finish_empty_sip(false);
-        DeviceTable res; res.row_count = btbl.row_count; res.device_id = state.device_id; res.bindings = node.output_bindings;
+        const uint64_t b_out_rows = use_thin_build ? build_surv : btbl.row_count;
+        if (b_out_rows == 0ULL) return finish_empty_sip(false);
+        DeviceTable res; res.row_count = b_out_rows; res.device_id = state.device_id; res.bindings = node.output_bindings;
         const vector<LogicalType> &ltypes = node.children[0]->output_types;
         const size_t cnt = node.left_projection_map.empty() ? ltypes.size() : node.left_projection_map.size();
         for (size_t i = 0u; i < cnt; ++i) {
             const size_t c = node.left_projection_map.empty() ? i : node.left_projection_map[i];
-            res.columns.push_back(MakeAllNullColumnOnGpu(ltypes[c], btbl.row_count, state.device_id));
+            res.columns.push_back(MakeAllNullColumnOnGpu(ltypes[c], b_out_rows, state.device_id));
         }
-        AppendSideProjectedCols(btbl, node.right_projection_map, res); out_table = std::move(res);
+        if (use_thin_build) {
+            DeviceTable rpart = GatherTableProjected(btbl, node.right_projection_map, &d_build_orig_ids,
+                                                     d_build_orig_ids.As<int32_t>(), build_surv, false, state.device_id, false);
+            for (size_t i = 0u; i < rpart.columns.size(); ++i) res.columns.push_back(std::move(rpart.columns[i]));
+            res.lineage = std::move(rpart.lineage);
+        } else {
+            AppendSideProjectedCols(btbl, node.right_projection_map, res);
+        }
+        out_table = std::move(res);
         return true;
     };
     // 1. Materialize build side FIRST (measuring exact actual_build_rows -> DataFeatureTrust::BuildSideMeasured).
@@ -594,17 +616,25 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
     }
     ScopedStoreRefPinGuard build_pin(build_table, nullptr);
-    EnsureCompactedOnGpu(build_table, state.device_id);
+    if (build_table.has_filter_bitmask) {
+        if (build_table.columns.size() >= 2u &&
+            LateCompactMaskedJoinSide(state, node, build_side, build_table, thin_build, d_build_orig_ids, build_surv)) {
+            use_thin_build = true;
+        } else {
+            EnsureCompactedOnGpu(build_table, state.device_id);
+        }
+    }
+    const DeviceTable &eff_build_table = use_thin_build ? thin_build : build_table;
     JoinAqeBreakerDecision sip_breaker_dec; bool has_sip_breaker_dec = false;
     if (opts_opt != nullptr) {
-        if (opts_opt->observed_build_rows_out != nullptr) *opts_opt->observed_build_rows_out = build_table.row_count;
+        if (opts_opt->observed_build_rows_out != nullptr) *opts_opt->observed_build_rows_out = eff_build_table.row_count;
         if (opts_opt->aqe_driver_opt != nullptr || opts_opt->stats_sink_opt != nullptr) {
             JoinSinkProbeOperator op(state, node);
-            sip_breaker_dec = op.SelectNextMode(build_table, 0ULL, 16u, false, opts_opt->aqe_driver_opt, opts_opt->stats_sink_opt);
+            sip_breaker_dec = op.SelectNextMode(eff_build_table, 0ULL, 16u, false, opts_opt->aqe_driver_opt, opts_opt->stats_sink_opt);
             has_sip_breaker_dec = true;
         }
     }
-    if (build_table.row_count == 0ULL) return can_prune_probe_rows ? finish_empty_sip(true) : finish_unmatched_probe_all(build_table);
+    if (eff_build_table.row_count == 0ULL) return can_prune_probe_rows ? finish_empty_sip(true) : finish_unmatched_probe_all(build_table);
     // 2. Build equi-key columns + L2-bounded Blocked Bloom + ZoneMap ONLY when Bloom or multi-RG ZoneMap is active.
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
     const bool base_direct_probe_mask = CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
@@ -624,8 +654,8 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     }
     const bool build_is_filtered = !IsUnfilteredBaseScanSubtreeAst(node.children[build_side].get());
     const bool build_exceeds_l2 = ExceedsHardwareL2JoinBuildThreshold(
-        hw, build_table.row_count, static_cast<uint32_t>(equi_cond_idxs.size()));
-    const bool sip_bloom_eligible = (build_table.row_count > 4096ULL) &&
+        hw, eff_build_table.row_count, static_cast<uint32_t>(equi_cond_idxs.size()));
+    const bool sip_bloom_eligible = (eff_build_table.row_count > 4096ULL) &&
         (build_exceeds_l2 || (build_is_filtered && can_push_live_sip));
     const bool build_bloom_filter = sip_bloom_eligible && (can_prune_probe_rows || is_anti_join || can_push_live_sip);
     std::vector<DeviceColumn> build_key_cols; std::vector<TenzzaColumnView> build_key_views; std::vector<TenzzaJoinKeySpec> bloom_keys;
@@ -636,7 +666,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
             const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
             const Expression &bexpr = (build_side == 0u) ? *cond.left : *cond.right;
-            DeviceColumn bk = EvaluateExprOnGpu(state, build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+            DeviceColumn bk = EvaluateExprOnGpu(state, eff_build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
             if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
             if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
             TenzzaJoinKeySpec ks{};
@@ -647,7 +677,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
         TenzzaTableDesc build_key_desc{};
         build_key_desc.num_cols = static_cast<uint32_t>(build_key_views.size());
-        build_key_desc.row_count = build_table.row_count; build_key_desc.cols = &build_key_views[0];
+        build_key_desc.row_count = eff_build_table.row_count; build_key_desc.cols = &build_key_views[0];
         if (build_bloom_filter && api.join_bloom_build(&build_key_desc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()),
                                  &bloom.handle, state.device_id) == TENZZA_JOIN_OK) { bloom.active = true; state.RecordKernelLaunch(1ULL); }
         // 3. Extract build [min, max] bounds & check 0-non-null short-circuit on `=` keys.
@@ -721,7 +751,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
             break;
         }
     }
-    const uint64_t obs_build_rows = EffectiveObservedRows(build_table), obs_probe_rows = EffectiveObservedRows(probe_table);
+    const uint64_t obs_build_rows = EffectiveObservedRows(eff_build_table), obs_probe_rows = EffectiveObservedRows(probe_table);
     const bool allow_sip_side_swap = !node.phys_plan.cost_selected || node.phys_plan.aqe_fallback.allow_side_swap;
     const bool drop_bloom_for_runtime_swap = (node.join_type == JoinType::INNER) && allow_sip_side_swap && !live_sip_applied && (obs_build_rows > obs_probe_rows);
     const bool small_branch_direct = ShouldBypassHeavyJoinSetupForSmallBranch(
@@ -772,10 +802,21 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     exec_opts.sip_bloom = pass_bloom; exec_opts.sip_bloom_on_lhs = (build_side == 0u);
     if (has_sip_breaker_dec) exec_opts.breaker_decision_opt = &sip_breaker_dec;
     auto dispatch_probe = [&](const DeviceTable &pt, const LateProbePayloadOverride *ov) {
-        exec_opts.late_override = ov;
+        LateProbePayloadOverride merged_ov;
+        bool has_ov = (ov != nullptr);
+        if (ov != nullptr) merged_ov = *ov;
+        if (use_thin_build && !is_semi_join && !is_anti_join) {
+            if (build_side == 0u) {
+                merged_ov.orig_lhs = &build_table; merged_ov.d_lhs_orig_ids = &d_build_orig_ids; merged_ov.lhs_compacted_rows = build_surv;
+            } else {
+                merged_ov.orig_rhs = &build_table; merged_ov.d_rhs_orig_ids = &d_build_orig_ids; merged_ov.rhs_compacted_rows = build_surv;
+            }
+            has_ov = true;
+        }
+        exec_opts.late_override = has_ov ? &merged_ov : nullptr;
         if (probe_side == 0u) {
-            out_table = GpuJoinProbeOp::ExecuteJoinOnTables(state, node, pt, build_table, exec_opts);
-        } else { out_table = GpuJoinProbeOp::ExecuteJoinOnTables(state, node, build_table, pt, exec_opts); }
+            out_table = GpuJoinProbeOp::ExecuteJoinOnTables(state, node, pt, eff_build_table, exec_opts);
+        } else { out_table = GpuJoinProbeOp::ExecuteJoinOnTables(state, node, eff_build_table, pt, exec_opts); }
     };
     if (direct_probe_mask) { dispatch_probe(probe_table, nullptr); return true; }
     // 7. Late-probe payload materialization avoids compacting unreferenced wide payloads.

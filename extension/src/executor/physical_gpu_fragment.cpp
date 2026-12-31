@@ -128,7 +128,7 @@ TenzzaClientContextState *ResolveEffectiveHookState(ClientContext &ctx, const sh
     return nullptr;
 }
 
-void PublishSc18cTelemetryToProfile(TenzzaClientContextState *hs, const DictVectorEmitTelemetry &dt, bool pskip, uint64_t pus,
+void PublishSc18cTelemetryToProfile(TenzzaClientContextState *hs, const DictVectorEmitTelemetry &dt, const GatherBridgeTelemetry &gt, bool pskip, uint64_t pus,
                                     double ms, uint64_t rout, bool ofb, const char *fbr, const string &cj, const string &ct, string &cout) {
     if (!hs) return;
     string pj = cj, pt = ct;
@@ -143,6 +143,15 @@ void PublishSc18cTelemetryToProfile(TenzzaClientContextState *hs, const DictVect
         if (pj.find("\"dict_vector_cols_emitted\"") == string::npos) ex += ",\"dict_vector_cols_emitted\":" + std::to_string(dt.dict_vector_cols_emitted) + ",\"dict_vector_overcap_fallbacks\":" + std::to_string(dt.dict_vector_overcap_fallbacks);
         if (pj.find("\"vram_precheck_skipped\"") == string::npos) ex += ",\"vram_precheck_skipped\":" + string(pskip ? "true" : "false");
         if (pj.find("\"planning_us\"") == string::npos) ex += ",\"planning_us\":" + std::to_string(pus);
+        if (pj.find("\"late_mat_deferred_cols\"") == string::npos) {
+            ex += ",\"late_mat_deferred_cols\":" + std::to_string(gt.late_mat_deferred_cols) +
+                  ",\"late_mat_row_id_shares\":" + std::to_string(gt.late_mat_row_id_shares) +
+                  ",\"late_mat_row_id_composes\":" + std::to_string(gt.late_mat_row_id_composes) +
+                  ",\"late_mat_payload_gather_cols\":" + std::to_string(gt.late_mat_payload_gather_cols) +
+                  ",\"late_mat_payload_gather_rows\":" + std::to_string(gt.late_mat_payload_gather_rows) +
+                  ",\"late_mat_single_col_materializes\":" + std::to_string(gt.late_mat_single_col_materializes) +
+                  ",\"late_mat_single_col_materialize_rows\":" + std::to_string(gt.late_mat_single_col_materialize_rows);
+        }
         if (!ex.empty()) pj.insert(cpos, ex);
         hs->SetLastProfile(std::move(pj), std::move(pt));
     }
@@ -432,7 +441,7 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                 const auto t0 = std::chrono::steady_clock::now();
                 if (fragment_plan && fragment_plan->exec_root) {
                     shared_ptr<TenzzaClientContextState> hs_pin; TenzzaClientContextState *eff_hs = ResolveEffectiveHookState(context.client, hook_state, hs_pin);
-                    ExecutionStats exec_stats; DictVectorEmitTelemetry dict_tel; bool oom_fb = false, pre_skip = false; uint64_t planning_us = 0ULL; string fb_tag;
+                    ExecutionStats exec_stats; DictVectorEmitTelemetry dict_tel; GatherBridgeTelemetry gather_tel_before{}, gather_tel_delta{}; bool oom_fb = false, pre_skip = false; uint64_t planning_us = 0ULL; string fb_tag;
                     const TenzzaExecutionMode cur_mode = GetTenzzaExecutionMode(context.client);
                     const bool allow_fb = (cur_mode == TenzzaExecutionMode::AUTO && !IsTenzzaRequired(context.client) && fragment_plan->forced_variant_id.empty());
                     auto handle_vram = [&](const GpuVramBudgetExceeded &vex, bool from_pre) {
@@ -460,8 +469,18 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         auto run_once = [&]() {
                             gstate.output.Reset(); gstate.direct_emit_cursor.Reset(); gstate.use_direct_emit_cursor = false;
                             exec_stats = ExecutionStats(); dict_tel = DictVectorEmitTelemetry();
+                            gather_tel_before = GetGatherBridgeTelemetry();
                             ScopedDirectEmitCursorTarget cursor_target(&gstate.direct_emit_cursor, &gstate.use_direct_emit_cursor);
                             ExecuteExecTreeOnGpu(context, *fragment_plan->exec_root, fragment_plan->forced_variant_id, fragment_plan->gpu_device_id, gstate.output, exec_stats, eff_hs);
+                            const GatherBridgeTelemetry gather_tel_after = GetGatherBridgeTelemetry();
+                            auto sub_sat = [](uint64_t a, uint64_t b) { return (a >= b) ? (a - b) : 0ULL; };
+                            gather_tel_delta.late_mat_deferred_cols = sub_sat(gather_tel_after.late_mat_deferred_cols, gather_tel_before.late_mat_deferred_cols);
+                            gather_tel_delta.late_mat_row_id_shares = sub_sat(gather_tel_after.late_mat_row_id_shares, gather_tel_before.late_mat_row_id_shares);
+                            gather_tel_delta.late_mat_row_id_composes = sub_sat(gather_tel_after.late_mat_row_id_composes, gather_tel_before.late_mat_row_id_composes);
+                            gather_tel_delta.late_mat_payload_gather_cols = sub_sat(gather_tel_after.late_mat_payload_gather_cols, gather_tel_before.late_mat_payload_gather_cols);
+                            gather_tel_delta.late_mat_payload_gather_rows = sub_sat(gather_tel_after.late_mat_payload_gather_rows, gather_tel_before.late_mat_payload_gather_rows);
+                            gather_tel_delta.late_mat_single_col_materializes = sub_sat(gather_tel_after.late_mat_single_col_materializes, gather_tel_before.late_mat_single_col_materializes);
+                            gather_tel_delta.late_mat_single_col_materialize_rows = sub_sat(gather_tel_after.late_mat_single_col_materialize_rows, gather_tel_before.late_mat_single_col_materialize_rows);
                         };
                         try {
                             try { run_once(); }
@@ -487,7 +506,7 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     }
                     string ctree = exec_stats.profile_compact_tree;
                     const uint64_t rout = gstate.use_direct_emit_cursor ? gstate.direct_emit_cursor.total_rows : static_cast<uint64_t>(gstate.output.Count());
-                    PublishSc18cTelemetryToProfile(eff_hs, dict_tel, pre_skip, planning_us, ms, rout, oom_fb, fb_tag.empty() ? nullptr : fb_tag.c_str(), exec_stats.profile_json, exec_stats.profile_text, ctree);
+                    PublishSc18cTelemetryToProfile(eff_hs, dict_tel, gather_tel_delta, pre_skip, planning_us, ms, rout, oom_fb, fb_tag.empty() ? nullptr : fb_tag.c_str(), exec_stats.profile_json, exec_stats.profile_text, ctree);
                     std::lock_guard<std::mutex> tlk(telemetry_mu);
                     runtime_telemetry.executed = true; runtime_telemetry.oom_cpu_fallback = runtime_telemetry.used_cpu_fallback = oom_fb;
                     runtime_telemetry.gpu_kernels = oom_fb ? 0ULL : exec_stats.gpu_kernel_launches; runtime_telemetry.gpu_time_ms = ms;

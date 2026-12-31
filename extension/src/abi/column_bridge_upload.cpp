@@ -339,6 +339,8 @@ static void ResetMovedFromDeviceColumn(DeviceColumn &other) noexcept {
     other.ref_table_rows = 0;
     other.ref_col_idx = 0;
     other.indexed_allow_null_sentinel = false;
+    other.deferred_source.reset();
+    other.deferred_col_idx = 0u;
     other.borrowed_dict_codes = nullptr;
     other.borrowed_valid_bits = nullptr;
     other.dict_cardinality = 0u;
@@ -354,6 +356,7 @@ DeviceColumn::DeviceColumn()
     : logical_type(LogicalType::INVALID), dtype(TENZZA_DTYPE_I64), row_count(0), byte_count(0),
       has_nulls(false), device_id(0), storage_kind(TENZZA_STORAGE_FLAT), ref_table_hash(0),
       ref_table_rows(0), ref_col_idx(0), indexed_allow_null_sentinel(false),
+      deferred_source(), deferred_col_idx(0u),
       borrowed_dict_codes(nullptr), borrowed_valid_bits(nullptr), dict_cardinality(0u),
       dict_is_canonical(false), dict_is_sorted_lex(false), fixed_vec_dim(0u),
       fixed_vec_elem_dtype(TENZZA_DTYPE_I64), nested_schema_hash(0ULL) {}
@@ -367,6 +370,7 @@ DeviceColumn::DeviceColumn(DeviceColumn &&other) noexcept
       offsets(std::move(other.offsets)), lengths(std::move(other.lengths)),
       valid_bits(std::move(other.valid_bits)), indexed_row_ids(std::move(other.indexed_row_ids)),
       indexed_allow_null_sentinel(other.indexed_allow_null_sentinel),
+      deferred_source(std::move(other.deferred_source)), deferred_col_idx(other.deferred_col_idx),
       dict_codes(std::move(other.dict_codes)), borrowed_dict_codes(other.borrowed_dict_codes),
       borrowed_valid_bits(other.borrowed_valid_bits),
       dict_valid_bits(std::move(other.dict_valid_bits)), dict_cardinality(other.dict_cardinality),
@@ -397,6 +401,8 @@ DeviceColumn &DeviceColumn::operator=(DeviceColumn &&other) noexcept {
         valid_bits = std::move(other.valid_bits);
         indexed_row_ids = std::move(other.indexed_row_ids);
         indexed_allow_null_sentinel = other.indexed_allow_null_sentinel;
+        deferred_source = std::move(other.deferred_source);
+        deferred_col_idx = other.deferred_col_idx;
         dict_codes = std::move(other.dict_codes);
         borrowed_dict_codes = other.borrowed_dict_codes;
         borrowed_valid_bits = other.borrowed_valid_bits;
@@ -437,6 +443,9 @@ TenzzaColumnView DeviceColumn::MakeBaseStoreView() const {
 
 TenzzaColumnView DeviceColumn::MakeViewAllowIndexed() const {
     if (host_source) throw InternalException("Host column must be materialized before GPU dispatch");
+    if (IsDeferredLineage()) {
+        throw InternalException("MakeViewAllowIndexed called on unmaterialized DeferredLineage");
+    }
     TenzzaColumnView v;
     std::memset(&v, 0, sizeof(v));
     v.d_data = data.Data();
@@ -509,7 +518,8 @@ DeviceTable::DeviceTable(DeviceTable &&other) noexcept
       filter_bitmask(std::move(other.filter_bitmask)),
       has_filter_surviving_count(other.has_filter_surviving_count),
       filter_surviving_count(other.filter_surviving_count),
-      filter_surviving_row_ids(std::move(other.filter_surviving_row_ids)) {
+      filter_surviving_row_ids(std::move(other.filter_surviving_row_ids)),
+      lineage(std::move(other.lineage)) {
     other.row_count = 0;
     other.has_filter_bitmask = false;
     other.has_filter_surviving_count = false;
@@ -527,6 +537,7 @@ DeviceTable &DeviceTable::operator=(DeviceTable &&other) noexcept {
         has_filter_surviving_count = other.has_filter_surviving_count;
         filter_surviving_count = other.filter_surviving_count;
         filter_surviving_row_ids = std::move(other.filter_surviving_row_ids);
+        lineage = std::move(other.lineage);
         other.row_count = 0;
         other.has_filter_bitmask = false;
         other.has_filter_surviving_count = false;
@@ -1111,6 +1122,8 @@ DeviceColumn ShareColumn(const DeviceColumn &src) {
     dst.valid_bits = src.valid_bits.Share();
     dst.indexed_row_ids = src.indexed_row_ids.Share();
     dst.indexed_allow_null_sentinel = src.indexed_allow_null_sentinel;
+    dst.deferred_source = src.deferred_source;
+    dst.deferred_col_idx = src.deferred_col_idx;
     dst.dict_codes = src.dict_codes.Share();
     dst.borrowed_dict_codes = src.borrowed_dict_codes;
     dst.borrowed_valid_bits = src.borrowed_valid_bits;
@@ -1135,6 +1148,7 @@ DeviceTable ShareTable(const DeviceTable &src) {
     dst.device_id = src.device_id;
     dst.bindings = src.bindings;
     dst.has_filter_bitmask = src.has_filter_bitmask;
+    dst.lineage = src.lineage;
     if (src.has_filter_bitmask) {
         dst.filter_bitmask = src.filter_bitmask.Share();
         dst.has_filter_surviving_count = src.has_filter_surviving_count;
