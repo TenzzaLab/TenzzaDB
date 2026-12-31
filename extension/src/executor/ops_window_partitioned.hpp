@@ -713,7 +713,7 @@ inline bool ExecutePartitionedQualifyFilter(ExecRuntimeState &state, const ExecN
             eval_stage = DeviceTable();
             DeviceColumn bk_col; const int32_t *bk_ptr = d_keep.As<int32_t>(); const DeviceBuffer *bk_buf = &d_keep;
             if (num_parts > 1u) { bk_col = GatherColumn(gpu_micro::WrapI32Buf(d_rids.Share(), part_n, state.device_id), d_keep.As<int32_t>(), keep_n, false, state.device_id); bk_ptr = bk_col.data.As<int32_t>(); bk_buf = &bk_col.data; }
-            const bool dpm = (np == 0u && !filter_node.projection_map.empty()), fmat = (keep_n <= 4096ULL) || (num_parts > 1u);
+            const bool dpm = (np == 0u && !filter_node.projection_map.empty()), fmat = (keep_n <= 4096ULL) || (num_parts > 1u) || use_cold_store || (hr_known && headroom < (256ULL << 20));
             const size_t tout = dpm ? filter_node.projection_map.size() : (bc + nw);
             vector<idx_t> lpm, epm; std::vector<size_t> lpos, epos, lslots;
             for (size_t oi = 0u; oi < tout; ++oi) {

@@ -25,7 +25,9 @@ Verifies in BOTH DS=0 (Tier2Spec) and DS=1 (Tier1Base):
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,24 +44,35 @@ import tenzza  # noqa: E402
 from tenzza._probe import detect_gpu_device  # noqa: E402
 
 _TIER2_LEAK_TOKENS = (
-    "sort.tiny_alu_topn",
+    "agg.a0_tree_rle",
+    "agg.a1_smem_direct",
+    "agg.a2_smem_spill",
+    "agg.a3_compressed_preagg",
     "agg.a7_bloom_topk",
     "agg.a8_unordered_limit",
-    "expr.e4_microtile",
-    "expr.e0",
-    "expr.e1_lift",
-    "expr.e2_tilelang_aot",
+    "agg.u1_storage_minmax",
+    "res_fixed",
+    "local_dict",
     "join.j1_broadcast",
     "join.j1_smem_broadcast",
     "join.j4_semi_bloom",
     "join.j7_sort_merge_range",
     "join.partitioned_zeromat",
+    "zeromat",
     "str.s1_compressed",
     "str.s4_lex_dict_lut",
     "str.s5_bloom_topk",
     "str.fused_chain",
-    "res_fixed",
-    "local_dict",
+    "str.fused_regexp_replace",
+    "str.short_key128",
+    "expr.e0",
+    "expr.e1_lift",
+    "expr.e2_tilelang_aot",
+    "expr.e4_microtile",
+    "expr.e5_jit",
+    "expr.tiny_alu",
+    "sort.tiny_alu_topn",
+    "sort.radix_topn",
 )
 
 _N_ROWS = 100_000
@@ -932,3 +945,245 @@ def test_cold_tzdb_rowid_point_lookup_clean_fallback_parity(
         )
     finally:
         con.close()
+
+
+@pytest.fixture(scope="module")
+def p2_2_tight_vram_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    device = detect_gpu_device()
+    if device is None:
+        pytest.skip("AC-4.2 tight-VRAM cold-store regression test requires a GPU")
+    base = tmp_path_factory.mktemp("p2_2_tight_vram")
+    duck_db = base / "big300k.db"
+    con = duckdb.connect(str(duck_db), config={"threads": "4"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE t300k AS
+            SELECT
+                i::BIGINT AS id,
+                (i % 20)::INT AS grp,
+                ((i * 131) % 1000000)::BIGINT AS score,
+                (i * 3)::BIGINT AS p0,
+                (i * 5)::BIGINT AS p1,
+                (i * 7)::BIGINT AS p2,
+                (i * 11)::BIGINT AS p3,
+                'wide_payload_a_' || CAST(i % 100000 AS VARCHAR)
+                    || '_0123456789abcdef0123456789abcdef' AS s0,
+                'wide_payload_b_' || CAST(i % 100000 AS VARCHAR)
+                    || '_0123456789abcdef0123456789abcdef' AS s1
+            FROM range(300000) r(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        topn_ref = con.execute(
+            "SELECT id, score, p0, p1, p2, p3, s0, s1 "
+            "FROM t300k ORDER BY score DESC, id ASC LIMIT 200000"
+        ).fetchall()
+        qual_ref = con.execute(
+            "SELECT id, grp, score, p0, p1, p2, p3, s0, s1 FROM t300k "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC, id ASC) <= 15000 "
+            "ORDER BY id ASC"
+        ).fetchall()
+    finally:
+        con.close()
+
+    tzdb_dir = base / "tz300k"
+    shell_db = _export_companion_tzdb(device, duck_db, tzdb_dir, ["t300k"], ["t300k"])
+
+    def _sig(rows: list[tuple]) -> tuple[int, Any, Any, Any, int]:
+        n = len(rows)
+        return (n, rows[0], rows[n // 2], rows[-1], sum(int(r[0]) for r in rows))
+
+    return {
+        "device": device,
+        "duck_db": duck_db,
+        "shell_db": shell_db,
+        "topn_sig": _sig(topn_ref),
+        "qual_sig": _sig(qual_ref),
+    }
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_tight_vram_cold_store_topn_and_qualify_no_eviction_crash(
+    p2_2_tight_vram_fixture: dict[str, Any],
+    disable_spec: bool,
+) -> None:
+    """P0-1 regression: 300K-row cold .tzdb & DuckDB TOP_N LIMIT 200000 and QUALIFY <= 15000
+    under TENZZA_VRAM_BUDGET_MB=16 & 24 must NEVER hit unpinned IndexedStoreRef self-eviction
+    (status -6) or DB invalidation; must succeed with exact parity & query_live_bytes == 0
+    whenever within budget, or raise clean recoverable OutOfMemoryException otherwise."""
+    dev = p2_2_tight_vram_fixture["device"]
+    topn_sql = (
+        "SELECT id, score, p0, p1, p2, p3, s0, s1 "
+        "FROM t300k ORDER BY score DESC, id ASC LIMIT 200000"
+    )
+    qual_sql = (
+        "SELECT id, grp, score, p0, p1, p2, p3, s0, s1 FROM t300k "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC, id ASC) <= 15000"
+    )
+    cases = [
+        ("24", "tzdb_topn_200k", p2_2_tight_vram_fixture["shell_db"], topn_sql, p2_2_tight_vram_fixture["topn_sig"], False, True),
+        ("24", "duck_topn_200k", p2_2_tight_vram_fixture["duck_db"], topn_sql, p2_2_tight_vram_fixture["topn_sig"], False, True),
+        ("24", "tzdb_qual_15k", p2_2_tight_vram_fixture["shell_db"], qual_sql, p2_2_tight_vram_fixture["qual_sig"], True, True),
+        ("24", "duck_qual_15k", p2_2_tight_vram_fixture["duck_db"], qual_sql, p2_2_tight_vram_fixture["qual_sig"], True, True),
+        ("16", "tzdb_qual_15k", p2_2_tight_vram_fixture["shell_db"], qual_sql, p2_2_tight_vram_fixture["qual_sig"], True, True),
+        ("16", "duck_qual_15k", p2_2_tight_vram_fixture["duck_db"], qual_sql, p2_2_tight_vram_fixture["qual_sig"], True, True),
+        ("16", "tzdb_topn_200k", p2_2_tight_vram_fixture["shell_db"], topn_sql, p2_2_tight_vram_fixture["topn_sig"], False, False),
+    ]
+    worker = f"""
+import json, sys
+sys.path.insert(0, {str(PROJECT_ROOT)!r})
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import tenzza
+dbp, sql, dev_s, ds_s, sort_id_s = sys.argv[1:6]
+ds = (ds_s == "1")
+sort_id = (sort_id_s == "1")
+con = tenzza.connect(dbp, read_only=True, mode="gpu", device=dev_s)
+con.execute("SET disabled_optimizers = 'late_materialization'")
+con.execute("SET tenzza_disable_specializations = " + ("true" if ds else "false"))
+con.execute("SET tenzza_profile = true")
+try:
+    rows = con.execute(sql).fetchall()
+    if sort_id:
+        rows.sort(key=lambda r: r[0])
+    st = tenzza.status(con)
+    live = int(con.execute("SELECT query_live_bytes FROM tenzza_memory_stats()").fetchone()[0])
+    raw_prof = con.execute("SELECT tenzza_last_profile_json()").fetchone()[0] or ""
+    n = len(rows)
+    sig = [n, list(rows[0]), list(rows[n // 2]), list(rows[-1]), sum(int(r[0]) for r in rows)]
+    print(json.dumps({{"ok": True, "sig": sig, "fb": int(st["cpu_fallback_executions"]), "live": live, "prof": raw_prof}}))
+except Exception as exc:
+    chk = con.execute("SELECT 1").fetchall()
+    print(json.dumps({{"ok": False, "etype": type(exc).__name__, "msg": str(exc), "chk": chk}}))
+finally:
+    con.close()
+"""
+    for bud, label, dbp, sql, exp_sig, sort_id, must_succeed in cases:
+        env = os.environ.copy()
+        env["TENZZA_VRAM_BUDGET_MB"] = bud
+        if disable_spec:
+            env["TENZZA_DISABLE_SPECIALIZATIONS"] = "1"
+        else:
+            env.pop("TENZZA_DISABLE_SPECIALIZATIONS", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(dbp), sql, str(dev), str(int(disable_spec)), str(int(sort_id))],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"[{label} BUD={bud}MB DS={int(disable_spec)}] crashed:\n{proc.stdout}\n{proc.stderr}"
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        if payload["ok"]:
+            got_sig = (payload["sig"][0], tuple(payload["sig"][1]), tuple(payload["sig"][2]), tuple(payload["sig"][3]), payload["sig"][4])
+            assert got_sig == exp_sig, f"[{label} BUD={bud}MB DS={int(disable_spec)}] parity mismatch"
+            assert payload["fb"] == 0, f"[{label} BUD={bud}MB] unexpected CPU fallback: {payload}"
+            assert payload["live"] == 0, f"[{label} BUD={bud}MB] VRAM leak: {payload['live']}"
+            if disable_spec:
+                for tok in _TIER2_LEAK_TOKENS:
+                    assert tok not in payload["prof"], f"[{label} BUD={bud}MB] Tier-2 leak {tok!r}"
+        else:
+            assert not must_succeed, f"[{label} BUD={bud}MB DS={int(disable_spec)}] unexpected error: {payload}"
+            assert payload["etype"] == "OutOfMemoryException", f"[{label} BUD={bud}MB] non-OOM error: {payload}"
+            assert "status -6" not in payload["msg"] and "invalidated" not in payload["msg"].lower(), payload
+            assert payload["chk"] == [[1]], f"[{label} BUD={bud}MB] DB invalidated after OOM: {payload}"
+
+
+@pytest.fixture(scope="module")
+def p2_2_err_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    device = detect_gpu_device()
+    if device is None:
+        pytest.skip("AC-4.2 throwing ORDER BY semantics test requires a GPU")
+    base = tmp_path_factory.mktemp("p2_2_err_sem")
+    duck_db = base / "err12k.db"
+    con = duckdb.connect(str(duck_db), config={"threads": "4"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE t_err AS
+            SELECT
+                i::BIGINT AS id,
+                CASE WHEN i = 500 THEN 9223372036854775807::BIGINT ELSE i::BIGINT END AS ov_col,
+                CASE WHEN i = 500 THEN 'not_an_int' ELSE CAST(i AS VARCHAR) END AS bad_str,
+                (i * 7)::BIGINT AS p0,
+                'payload_' || CAST(i AS VARCHAR) || '_abcdef0123456789' AS p1
+            FROM range(12000) r(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        filtered_ok = con.execute(
+            "SELECT id, ov_col, p0, p1 FROM t_err WHERE id < 10 ORDER BY id ASC, ov_col + 1 LIMIT 5"
+        ).fetchall()
+    finally:
+        con.close()
+    tzdb_dir = base / "tzerr"
+    _export_companion_tzdb(device, duck_db, tzdb_dir, ["t_err"], ["t_err"])
+    return {
+        "device": device,
+        "base_dir": base,
+        "duck_db": duck_db,
+        "tzdb_dir": tzdb_dir,
+        "filtered_ok": filtered_ok,
+    }
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+@pytest.mark.parametrize("backend", ["duckdb", "tzdb_cold"])
+def test_throwing_order_expr_offset_and_multikey_semantics(
+    p2_2_err_fixture: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    disable_spec: bool,
+    backend: str,
+) -> None:
+    """P0-2 & P1-1 regression:
+    - P0-2: Throwing ORDER BY expressions must NOT be swallowed when OFFSET >= row_count
+      (must throw matching OutOfRangeException / ConversionException on flat & cold .tzdb).
+    - P1-1: Multi-key ORDER BY plain_k0, throwing_expr_k1 LIMIT K on 12K rows (use_topn_mode=true)
+      must evaluate throwing secondary order keys instead of pruning them away."""
+    dev = p2_2_err_fixture["device"]
+    if backend == "tzdb_cold":
+        cdir = p2_2_err_fixture["base_dir"] / f"cold_err_{int(disable_spec)}"
+        db_path = _clone_cold_tzdb_dir(p2_2_err_fixture["tzdb_dir"], cdir, ["t_err"])
+    else:
+        db_path = p2_2_err_fixture["duck_db"]
+
+    throwing_cases = [
+        ("p0_2_alias_off", "SELECT id, ov_col + 1 AS k, p0, p1 FROM t_err ORDER BY k LIMIT 5 OFFSET 20000", duckdb.OutOfRangeException),
+        ("p0_2_direct_off", "SELECT id, p0, p1 FROM t_err ORDER BY ov_col + 1 LIMIT 5 OFFSET 20000", duckdb.OutOfRangeException),
+        ("p0_2_cast_off", "SELECT id, p0, p1 FROM t_err ORDER BY CAST(bad_str AS INT) LIMIT 5 OFFSET 20000", duckdb.ConversionException),
+        ("p0_2_filt_surv_off", "SELECT id, p0, p1 FROM t_err WHERE id <= 600 ORDER BY ov_col + 1 LIMIT 5 OFFSET 20000", duckdb.OutOfRangeException),
+        ("p1_1_sec_asc", "SELECT id, ov_col, p0, p1 FROM t_err ORDER BY id ASC, ov_col + 1 LIMIT 5", duckdb.OutOfRangeException),
+        ("p1_1_sec_desc", "SELECT id, ov_col, p0, p1 FROM t_err ORDER BY id DESC, ov_col + 1 LIMIT 5", duckdb.OutOfRangeException),
+        ("p1_1_sec_cast", "SELECT id, p0, p1 FROM t_err ORDER BY id ASC, CAST(bad_str AS INT) LIMIT 5", duckdb.ConversionException),
+    ]
+    con = tenzza.connect(str(db_path), read_only=True, mode="gpu", device=dev)
+    try:
+        _configure_ds(con, monkeypatch, disable_spec)
+        for opt_off in (False, True):
+            con.execute(
+                "SET disabled_optimizers = 'late_materialization'"
+                if opt_off
+                else "RESET disabled_optimizers"
+            )
+            for label, sql, exc_cls in throwing_cases:
+                with pytest.raises(exc_cls):
+                    con.execute(sql).fetchall()
+            # Filtered-out overflow (id=500 excluded by WHERE id < 10) must NOT false-throw
+            ev_before = int(tenzza.storage_stats(con)["eviction_count"])
+            assert (
+                con.execute(
+                    "SELECT id, p0, p1 FROM t_err WHERE id < 10 ORDER BY ov_col + 1 LIMIT 5 OFFSET 20000"
+                ).fetchall()
+                == []
+            )
+            _assert_clean_gpu_query(con, ev_before, disable_spec)
+
+            ev_before = int(tenzza.storage_stats(con)["eviction_count"])
+            got = con.execute(
+                "SELECT id, ov_col, p0, p1 FROM t_err WHERE id < 10 ORDER BY id ASC, ov_col + 1 LIMIT 5"
+            ).fetchall()
+            assert got == p2_2_err_fixture["filtered_ok"]
+            _assert_clean_gpu_query(con, ev_before, disable_spec)
+    finally:
+        con.close()
+

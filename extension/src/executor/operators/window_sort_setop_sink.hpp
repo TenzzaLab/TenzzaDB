@@ -95,11 +95,7 @@ DeviceTable GatherProjectedTable(const DeviceTable &in, const int32_t *gids, uin
 uint64_t SelectNonZeroRowIds(ExecRuntimeState &state, DeviceColumn &pred, uint64_t rows, DeviceBuffer &d_ids, const char *tag);
 DeviceColumn MuxColumnsOnBoolOnGpu(ExecRuntimeState &state, const DeviceColumn &cond, const DeviceColumn &tc, const DeviceColumn &fc, const LogicalType &ot);
 #ifdef TENZZA_PACKED_VARCHAR_130
-struct ColdStoreDeferredState {
-    StoreScanSource src; std::vector<StoreColSpec> base_specs; vector<ColumnBinding> base_binds;
-    std::unordered_map<uint32_t, DeviceColumn> rrefs; std::unique_ptr<ScopedScanStorePinGuard> pin_guard;
-    bool has_surv_map = false; DeviceBuffer d_surv_ids;
-};
+struct ColdStoreDeferredState { StoreScanSource src; std::vector<StoreColSpec> base_specs; vector<ColumnBinding> base_binds; std::unordered_map<uint32_t, DeviceColumn> rrefs; std::unique_ptr<ScopedScanStorePinGuard> pin_guard; bool has_surv_map = false; DeviceBuffer d_surv_ids; };
 bool PrepareColdStoreKeyTable(ExecRuntimeState &s, const ExecNode &ch, const std::vector<uint8_t> &em, const std::vector<uint8_t> *on, ColdStoreDeferredState &cs, DeviceTable &kt, bool &emp);
 bool MaterializeColdStoreSelectedCols(ExecRuntimeState &s, ColdStoreDeferredState &cs, const std::vector<size_t> &slots, const DeviceBuffer *db, const int32_t *dp, uint64_t nr, bool map_s, std::vector<DeviceColumn> &out);
 bool ExecuteColdStoreDeferredTopN(ExecRuntimeState &s, const ExecNode &n, const PhysicalNodePlan &p, DeviceTable &out);

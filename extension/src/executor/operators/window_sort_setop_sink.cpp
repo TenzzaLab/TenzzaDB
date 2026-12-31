@@ -435,6 +435,7 @@ bool ExecuteStageBlockTopKOnTable(ExecRuntimeState &st, const ExecNode &node, co
             if (it != b2c.end()) ci = it->second; else { if (cslots.size() >= 255u) return false; ci = static_cast<uint32_t>(cslots.size()); cslots.push_back(static_cast<idx_t>(sl)); b2c[static_cast<idx_t>(sl)] = ci; }
             ksp[k].col_idx = ci;
         } else {
+            if (k >= 1u && !ast_analysis::IsNonThrowingExpr(*oe, ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) return false;
             if (!ast_analysis::TryLowerOrderExprToCompactProgram(*oe, base.bindings, bdts, bnest, true, cslots, b2c, nullptr, lprogs[k]) ||
                 !IsFixed64TopKDType(static_cast<TenzzaDType>(lprogs[k].program.output_dtype))) return false;
             is_ek[k] = 1u; any_ek = true;
@@ -589,7 +590,8 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
         for (size_t k = 0u; k < node_.orders.size(); ++k) if (node_.orders[k].expression) op.push_back(node_.orders[k].expression.get());
         DeviceTable bs; if (op.size() == node_.orders.size() && ExecuteStageBlockTopKOnTable(state_, node_, phys_plan_, in, op, nullptr, bs)) return bs;
     }
-    if (!HasTemporalOrderKey(node_)) { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es, &phys_plan_)) return es; }
+    if (!HasTemporalOrderKey(node_) && (state_.forced_variant.empty() || state_.forced_variant == "sort.v2_multi_key_gpu" || state_.forced_variant == "sort.v2_topn_gpu")) { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es, &phys_plan_)) return es; }
+    auto all_ord_nt = [&]() { for (size_t k = 0u; k < node_.orders.size(); ++k) if (node_.orders[k].expression && (ExprContainsErrorFunction(*node_.orders[k].expression) || !ast_analysis::IsNonThrowingExpr(*node_.orders[k].expression, ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ))) return false; return true; };
     auto rec_emp = [&]() {
         if (!state_.forced_variant.empty()) {
             if (state_.forced_variant == "sort.v2_topn_gpu" && is_topn) state_.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
@@ -604,22 +606,24 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
         if (fapi.Available() && !any_err) {
             const uint64_t off = (is_topn && node_.has_offset && node_.offset_val > 0LL) ? static_cast<uint64_t>(node_.offset_val) : 0ULL;
             const uint64_t lim = (is_topn && node_.has_limit && node_.limit_val >= 0LL) ? static_cast<uint64_t>(node_.limit_val) : in.row_count;
-            if (is_topn && (off >= in.row_count || !lim)) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
-            DeviceTable ktbl; std::vector<TenzzaSortKeySpec> ksp; bool kok = true;
-            try { EvalSortKeysIntoTable(state_, node_, in, ktbl, ksp); } catch (const OutOfRangeException &) { kok = false; } catch (const ConversionException &) { kok = false; }
-            if (kok) {
-                for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict() && !(ktbl.columns[c].dict_is_canonical && ktbl.columns[c].dict_is_sorted_lex)) EnsureLexSortedTransientDictOnGpu(ktbl.columns[c], state_.device_id);
-                std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv);
-                const uint64_t ocap = use_topn ? std::min<uint64_t>(lim, in.row_count - off) : in.row_count;
-                TenzzaSortPlanDesc pl{}; pl.num_keys = static_cast<uint32_t>(ksp.size()); pl.stable_tiebreak = 1u; pl.has_limit = use_topn ? 1u : 0u; pl.limit_k = use_topn ? ocap : 0ULL; pl.offset_m = use_topn ? off : 0ULL; pl.keys = &ksp[0];
-                DeviceBuffer d_ids(ocap * sizeof(uint32_t), state_.device_id); uint64_t ocnt = 0ULL;
-                int32_t rc = fapi.multi_key_filtered(&kd, &pl, in.filter_bitmask.As<uint64_t>(), d_ids.As<uint32_t>(), &ocnt, state_.device_id);
-                if (rc == TENZZA_SORT_ERR_UNSUPPORTED) {
-                    bool had_td = false; for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict()) { EnsureFlatOnGpu(ktbl.columns[c], state_.device_id); had_td = true; }
-                    if (had_td) { const TenzzaTableDesc fd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv); rc = fapi.multi_key_filtered(&fd, &pl, in.filter_bitmask.As<uint64_t>(), d_ids.As<uint32_t>(), &ocnt, state_.device_id); }
+            if (is_topn && (off >= in.row_count || !lim)) { if (all_ord_nt()) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); } }
+            else {
+                DeviceTable ktbl; std::vector<TenzzaSortKeySpec> ksp; bool kok = true;
+                try { EvalSortKeysIntoTable(state_, node_, in, ktbl, ksp); } catch (const OutOfRangeException &) { kok = false; } catch (const ConversionException &) { kok = false; }
+                if (kok) {
+                    for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict() && !(ktbl.columns[c].dict_is_canonical && ktbl.columns[c].dict_is_sorted_lex)) EnsureLexSortedTransientDictOnGpu(ktbl.columns[c], state_.device_id);
+                    std::vector<TenzzaColumnView> kv; const TenzzaTableDesc kd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv);
+                    const uint64_t ocap = use_topn ? std::min<uint64_t>(lim, in.row_count - off) : in.row_count;
+                    TenzzaSortPlanDesc pl{}; pl.num_keys = static_cast<uint32_t>(ksp.size()); pl.stable_tiebreak = 1u; pl.has_limit = use_topn ? 1u : 0u; pl.limit_k = use_topn ? ocap : 0ULL; pl.offset_m = use_topn ? off : 0ULL; pl.keys = &ksp[0];
+                    DeviceBuffer d_ids(ocap * sizeof(uint32_t), state_.device_id); uint64_t ocnt = 0ULL;
+                    int32_t rc = fapi.multi_key_filtered(&kd, &pl, in.filter_bitmask.As<uint64_t>(), d_ids.As<uint32_t>(), &ocnt, state_.device_id);
+                    if (rc == TENZZA_SORT_ERR_UNSUPPORTED) {
+                        bool had_td = false; for (size_t c = 0u; c < ktbl.columns.size(); ++c) if (ktbl.columns[c].IsTransientDict()) { EnsureFlatOnGpu(ktbl.columns[c], state_.device_id); had_td = true; }
+                        if (had_td) { const TenzzaTableDesc fd = BuildSortOrKeyTableDescFlexSafe(ktbl, state_.device_id, kv); rc = fapi.multi_key_filtered(&fd, &pl, in.filter_bitmask.As<uint64_t>(), d_ids.As<uint32_t>(), &ocnt, state_.device_id); }
+                    }
+                    if (rc == TENZZA_ERR_CANCELLED) throw InterruptException();
+                    if (rc == TENZZA_SORT_OK) return FinishSortGatherOutput(state_, node_, in, d_ids, ocnt, is_topn, use_topn, off, lim);
                 }
-                if (rc == TENZZA_ERR_CANCELLED) throw InterruptException();
-                if (rc == TENZZA_SORT_OK) return FinishSortGatherOutput(state_, node_, in, d_ids, ocnt, is_topn, use_topn, off, lim);
             }
         }
     }
@@ -640,7 +644,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     if (!work_in.row_count) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
     const uint64_t off = (is_topn && node_.has_offset && node_.offset_val > 0LL) ? static_cast<uint64_t>(node_.offset_val) : 0ULL;
     const uint64_t lim = (is_topn && node_.has_limit && node_.limit_val >= 0LL) ? static_cast<uint64_t>(node_.limit_val) : work_in.row_count;
-    if (is_topn && (off >= work_in.row_count || !lim)) { rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
+    if (is_topn && (off >= work_in.row_count || !lim)) { if (!all_ord_nt()) { DeviceTable kt; std::vector<TenzzaSortKeySpec> ks; EvalSortKeysIntoTable(state_, node_, work_in, kt, ks); } else for (size_t k = 0u; k < node_.orders.size(); ++k) if (node_.orders[k].expression) CheckNonBinaryCollationOrThrow(*node_.orders[k].expression); rec_emp(); return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
     if (node_.orders.empty()) { if (is_topn) return SliceTable(in, off, lim, state_.device_id); return in; }
     auto finish_mapped = [&](const DeviceBuffer &d_ids, uint64_t ocnt, bool used_topn) -> DeviceTable {
         if (!has_key_surv_map) return FinishSortGatherOutput(state_, node_, in, d_ids, ocnt, is_topn, used_topn, off, lim);

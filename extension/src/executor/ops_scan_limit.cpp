@@ -110,9 +110,16 @@ void ApplyProjectedOutputMap(ExecRuntimeState &state, const ExecNode &node, Devi
 
 ExecNode MakeSynthTopNNode(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &plan, const std::vector<const Expression *> &ord_ptrs) {
     ExecNode sy; sy.kind = ExecNodeKind::TOP_N; sy.has_limit = node.has_limit; sy.limit_val = node.limit_val; sy.has_offset = node.has_offset; sy.offset_val = node.offset_val;
-    sy.phys_plan.execution_tier = window_sort_setop_detail::EffectiveWssTier(state, &plan);
+    sy.phys_plan.execution_tier = window_sort_setop_detail::EffectiveWssTier(state, &plan); sy.phys_plan.set_disable_spec_expr_flag = plan.set_disable_spec_expr_flag;
     for (size_t k = 0u; k < ord_ptrs.size(); ++k) { ExecOrderSpec os; os.type = node.orders[k].type; os.null_order = node.orders[k].null_order; os.expression = ord_ptrs[k]->Copy(); sy.orders.push_back(std::move(os)); }
     return sy;
+}
+
+bool AllOrderExprsNonThrowing(const std::vector<const Expression *> &ord_ptrs) {
+    for (size_t k = 0u; k < ord_ptrs.size(); ++k)
+        if (!ord_ptrs[k] || ExprContainsErrorFunction(*ord_ptrs[k]) ||
+            !ast_analysis::IsNonThrowingExpr(*ord_ptrs[k], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) return false;
+    return true;
 }
 
 bool PeelTopNProjAndInlineOrders(ExecRuntimeState &state, const ExecNode &node, const ExecNode &proj,
@@ -140,10 +147,8 @@ bool PeelTopNProjAndInlineOrders(ExecRuntimeState &state, const ExecNode &node, 
     return true;
 }
 
-bool HasTemporalOrderExpr(const std::vector<const Expression *> &order_exprs) {
-    for (size_t k = 0u; k < order_exprs.size(); ++k)
-        if (order_exprs[k] && (order_exprs[k]->return_type.id() == LogicalTypeId::INTERVAL ||
-                               order_exprs[k]->return_type.id() == LogicalTypeId::TIME_TZ)) return true;
+bool HasTemporalOrderExpr(const std::vector<const Expression *> &os) {
+    for (size_t k = 0u; k < os.size(); ++k) if (os[k] && (os[k]->return_type.id() == LogicalTypeId::INTERVAL || os[k]->return_type.id() == LogicalTypeId::TIME_TZ)) return true;
     return false;
 }
 
@@ -151,23 +156,20 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
                               const std::vector<const Expression *> &order_exprs, const ExecNode *peeled_proj_or_null,
                               DeviceTable &out_table, const PhysicalNodePlan *plan_opt, bool allow_all_plain_topn = false) {
     if (order_exprs.empty() || order_exprs.size() != node.orders.size() || order_exprs.size() > TENZZA_SORT_MAX_KEYS ||
-        HasTemporalOrderExpr(order_exprs) || !GetNativeAnalyticalApi().HasSortMultiKeyExprFiltered() ||
-        IsHostBackedTable(base_table)) return false;
-
+        HasTemporalOrderExpr(order_exprs) || !GetNativeAnalyticalApi().HasSortMultiKeyExprFiltered() || IsHostBackedTable(base_table)) return false;
     const bool is_topn = (node.kind == ExecNodeKind::TOP_N);
     const uint64_t offset_m = (is_topn && node.has_offset && node.offset_val > 0LL) ? static_cast<uint64_t>(node.offset_val) : 0ULL;
     const uint64_t limit_k = (is_topn && node.has_limit && node.limit_val >= 0LL) ? static_cast<uint64_t>(node.limit_val) : base_table.row_count;
     const uint64_t tk_win = window_sort_setop_detail::SaturatingAddU64(offset_m, limit_k);
-    const bool use_topn_mode = is_topn && (state.forced_variant != "sort.v2_multi_key_gpu") &&
-                               (state.forced_variant == "sort.v2_topn_gpu" || tk_win <= 65536ULL);
-    auto record_sort_variant = [&]() {
-        if (use_topn_mode) state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
-        else state.RecordVariant("sort.v2_multi_key_gpu", "sort_multi_key");
-    };
-    if (base_table.row_count == 0ULL || (is_topn && (limit_k == 0ULL || offset_m >= base_table.row_count))) {
+    const bool use_topn_mode = is_topn && (state.forced_variant != "sort.v2_multi_key_gpu") && (state.forced_variant == "sort.v2_topn_gpu" || tk_win <= 65536ULL);
+    auto record_sort_variant = [&]() { state.RecordVariant(use_topn_mode ? "sort.v2_topn_gpu" : "sort.v2_multi_key_gpu", use_topn_mode ? "sort_v2_topn" : "sort_multi_key"); };
+    if (base_table.row_count == 0ULL) { record_sort_variant(); out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+    const bool all_ord_non_throwing = AllOrderExprsNonThrowing(order_exprs);
+    if (is_topn && (limit_k == 0ULL || offset_m >= base_table.row_count)) {
+        if (!all_ord_non_throwing) return false;
+        for (size_t k = 0u; k < order_exprs.size(); ++k) CheckNonBinaryCollationOrThrow(*order_exprs[k]);
         record_sort_variant(); out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true;
     }
-
     std::vector<TenzzaDType> base_dtypes(base_table.columns.size()); std::vector<uint8_t> base_nested(base_table.columns.size(), 0u);
     for (size_t c = 0u; c < base_table.columns.size(); ++c) { base_dtypes[c] = base_table.columns[c].dtype; base_nested[c] = base_table.columns[c].IsNativeNested() ? 1u : 0u; }
     std::vector<idx_t> compact_base_slots; std::unordered_map<idx_t, uint32_t> base_to_compact;
@@ -176,8 +178,7 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
     for (size_t k = 0u; k < order_exprs.size(); ++k) {
         const Expression *oe = order_exprs[k]; if (!oe || ExprContainsErrorFunction(*oe)) return false;
         CheckNonBinaryCollationOrThrow(*oe); std::memset(&key_specs[k], 0, sizeof(TenzzaSortKeySpec));
-        key_specs[k].order_flags = gpu_micro::EncodeOrderFlags(node.orders[k].type, node.orders[k].null_order);
-        idx_t direct_slot = 0;
+        key_specs[k].order_flags = gpu_micro::EncodeOrderFlags(node.orders[k].type, node.orders[k].null_order); idx_t direct_slot = 0;
         if (ast_analysis::IsBareColOrBoundRef(*oe) && ResolveDirectSlotInTable(*oe, base_table, direct_slot)) {
             auto it = base_to_compact.find(direct_slot); uint32_t cidx = 0u;
             if (it != base_to_compact.end()) cidx = it->second;
@@ -189,7 +190,9 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
         }
     }
     if ((!any_expr_key && !(allow_all_plain_topn && is_topn)) || (compact_base_slots.empty() && !any_expr_key)) return false;
-
+    if (use_topn_mode && order_exprs.size() > 1u && !all_ord_non_throwing)
+        for (size_t k = 1u; k < order_exprs.size(); ++k)
+            if (is_expr_key[k] && !ast_analysis::IsNonThrowingExpr(*order_exprs[k], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) return false;
     bool used_compacted_filter = false; DeviceBuffer d_surv_ids; uint64_t eff_rows = base_table.row_count;
     const uint64_t *d_filter = base_table.has_filter_bitmask ? base_table.filter_bitmask.As<uint64_t>() : nullptr;
     if (base_table.has_filter_bitmask && base_table.row_count > 0ULL) {
@@ -209,59 +212,39 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
             eff_rows = actual_surv; d_filter = nullptr; used_compacted_filter = true;
         }
     }
-
+    if (is_topn && !all_ord_non_throwing && (limit_k == 0ULL || offset_m >= eff_rows)) return false;
     DeviceTable compact_table; compact_table.row_count = eff_rows; compact_table.device_id = state.device_id; compact_table.columns.reserve(compact_base_slots.size());
     for (size_t i = 0u; i < compact_base_slots.size(); ++i)
-        compact_table.columns.push_back(used_compacted_filter ? GatherColumn(base_table.columns[compact_base_slots[i]], d_surv_ids.As<int32_t>(), eff_rows, false, state.device_id)
-                                                              : ShareColumn(base_table.columns[compact_base_slots[i]]));
-
-    const bool disable_expr_spec = window_sort_setop_detail::IsWssTier1Base(state, plan_opt) ||
-                                   (plan_opt != nullptr && plan_opt->set_disable_spec_expr_flag);
-    std::vector<uint8_t> compact_used_by_expr(compact_table.columns.size(), 0u);
-    std::vector<const TenzzaExprProgramDesc *> prog_ptrs(order_exprs.size(), nullptr);
+        compact_table.columns.push_back(used_compacted_filter ? GatherColumn(base_table.columns[compact_base_slots[i]], d_surv_ids.As<int32_t>(), eff_rows, false, state.device_id) : ShareColumn(base_table.columns[compact_base_slots[i]]));
+    const bool disable_expr_spec = window_sort_setop_detail::IsWssTier1Base(state, plan_opt) || (plan_opt != nullptr && plan_opt->set_disable_spec_expr_flag);
+    std::vector<uint8_t> compact_used_by_expr(compact_table.columns.size(), 0u); std::vector<const TenzzaExprProgramDesc *> prog_ptrs(order_exprs.size(), nullptr);
     for (size_t k = 0u; k < order_exprs.size(); ++k) {
-        if (is_expr_key[k] == 0u) continue;
+        if (!is_expr_key[k]) continue;
         lowered_progs[k].program.num_inputs = static_cast<uint8_t>(compact_table.columns.size());
         if (disable_expr_spec) lowered_progs[k].program.flags |= TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS;
         prog_ptrs[k] = &lowered_progs[k].program;
-        for (uint16_t pc = 0u; pc < lowered_progs[k].program.num_instructions; ++pc) {
-            const TenzzaExprInstr &ins = lowered_progs[k].program.instructions[pc];
-            if (ins.opcode == TENZZA_EOP_COLUMN && ins.src0_reg < compact_used_by_expr.size()) compact_used_by_expr[ins.src0_reg] = 1u;
-        }
+        for (uint16_t pc = 0u; pc < lowered_progs[k].program.num_instructions; ++pc) { const TenzzaExprInstr &ins = lowered_progs[k].program.instructions[pc]; if (ins.opcode == TENZZA_EOP_COLUMN && ins.src0_reg < compact_used_by_expr.size()) compact_used_by_expr[ins.src0_reg] = 1u; }
     }
-    for (size_t c = 0u; c < compact_table.columns.size(); ++c) {
-        DeviceColumn &col = compact_table.columns[c];
-        if (col.IsNativeNested()) return false;
-        if (col.IsTransientDict() || (col.IsIndexedStoreRef() && (compact_used_by_expr[c] != 0u || !col.CanUseIndexedFlexStr()))) EnsureFlatOnGpu(col, state.device_id);
-    }
-
     std::vector<TenzzaColumnView> compact_views; compact_views.reserve(compact_table.columns.size());
-    for (size_t c = 0u; c < compact_table.columns.size(); ++c) compact_views.push_back(compact_table.columns[c].MakeViewAllowIndexed());
-    TenzzaTableDesc compact_desc{}; compact_desc.num_cols = static_cast<uint32_t>(compact_views.size()); compact_desc.row_count = compact_table.row_count;
-    compact_desc.cols = compact_views.empty() ? nullptr : &compact_views[0];
-
+    for (size_t c = 0u; c < compact_table.columns.size(); ++c) {
+        DeviceColumn &col = compact_table.columns[c]; if (col.IsNativeNested()) return false;
+        if (col.IsTransientDict() || (col.IsIndexedStoreRef() && (compact_used_by_expr[c] || !col.CanUseIndexedFlexStr()))) EnsureFlatOnGpu(col, state.device_id);
+        compact_views.push_back(col.MakeViewAllowIndexed());
+    }
+    TenzzaTableDesc compact_desc{}; compact_desc.num_cols = static_cast<uint32_t>(compact_views.size()); compact_desc.row_count = compact_table.row_count; compact_desc.cols = compact_views.empty() ? nullptr : &compact_views[0];
     const uint64_t out_cap = use_topn_mode ? ((offset_m >= eff_rows) ? 0ULL : std::min<uint64_t>(limit_k, eff_rows - offset_m)) : eff_rows;
-    TenzzaSortPlanDesc plan{}; plan.num_keys = static_cast<uint32_t>(key_specs.size()); plan.stable_tiebreak = 1u;
-    plan.has_limit = use_topn_mode ? 1u : 0u; plan.limit_k = use_topn_mode ? out_cap : 0ULL; plan.offset_m = use_topn_mode ? offset_m : 0ULL; plan.keys = &key_specs[0];
-
+    TenzzaSortPlanDesc plan{}; plan.num_keys = static_cast<uint32_t>(key_specs.size()); plan.stable_tiebreak = 1u; plan.has_limit = use_topn_mode ? 1u : 0u; plan.limit_k = use_topn_mode ? out_cap : 0ULL; plan.offset_m = use_topn_mode ? offset_m : 0ULL; plan.keys = &key_specs[0];
     DeviceBuffer d_out_ids(SaturatingMulU64(std::max<uint64_t>(1ULL, out_cap), sizeof(uint32_t)), state.device_id); uint64_t out_count = 0ULL;
     const int32_t rc = TryDispatchSortMultiKeyExprFiltered(compact_desc, plan, &prog_ptrs[0], d_filter, d_out_ids.As<uint32_t>(), &out_count, state.device_id);
     if (rc == TENZZA_SORT_ERR_UNSUPPORTED) return false;
     ThrowOnSortStatus(rc); record_sort_variant(); state.RecordKernelLaunch(1ULL);
-    if (out_count == 0ULL) { out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
-
-    const uint64_t goff = (is_topn && !use_topn_mode) ? offset_m : 0ULL;
-    const uint64_t gcnt = (is_topn && !use_topn_mode) ? ((goff >= out_count) ? 0ULL : std::min<uint64_t>(limit_k, out_count - goff)) : out_count;
-    if (gcnt == 0ULL) { out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+    const uint64_t goff = (is_topn && !use_topn_mode) ? offset_m : 0ULL, gcnt = (is_topn && !use_topn_mode) ? ((goff >= out_count) ? 0ULL : std::min<uint64_t>(limit_k, out_count - goff)) : out_count;
+    if (!out_count || !gcnt) { out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     if (used_compacted_filter) { d_out_ids = std::move(GatherColumn(gpu_micro::WrapI32Buf(d_surv_ids.Share(), eff_rows, state.device_id), d_out_ids.As<int32_t>() + goff, gcnt, false, state.device_id).data); state.RecordKernelLaunch(1ULL); }
     else if (goff > 0ULL || gcnt < out_count) { DeviceBuffer sl(gcnt * sizeof(uint32_t), state.device_id); CheckPrimStatus(DeviceMemcpyD2D(GetPrimitivesApi(), sl.Data(), d_out_ids.As<uint32_t>() + goff, gcnt * sizeof(uint32_t), state.device_id), "FusedSort:slice_ids"); d_out_ids = std::move(sl); }
     out_count = gcnt;
-    if (peeled_proj_or_null != nullptr) {
-        ApplyProjectedOutputMap(state, node, window_sort_setop_detail::ExecuteWssProjWithInput(state, *peeled_proj_or_null, GatherTableProjected(base_table, vector<idx_t>(), &d_out_ids, d_out_ids.As<int32_t>(), out_count, false, state.device_id, out_count <= 4096ULL)), out_table);
-        record_sort_variant(); return true;
-    }
-    out_table = GatherTableProjected(base_table, node.projection_map, &d_out_ids, d_out_ids.As<int32_t>(), out_count, false, state.device_id, out_count <= 4096ULL);
-    out_table.bindings = node.output_bindings; return true;
+    if (peeled_proj_or_null != nullptr) { ApplyProjectedOutputMap(state, node, window_sort_setop_detail::ExecuteWssProjWithInput(state, *peeled_proj_or_null, GatherTableProjected(base_table, vector<idx_t>(), &d_out_ids, d_out_ids.As<int32_t>(), out_count, false, state.device_id, out_count <= 4096ULL)), out_table); record_sort_variant(); return true; }
+    out_table = GatherTableProjected(base_table, node.projection_map, &d_out_ids, d_out_ids.As<int32_t>(), out_count, false, state.device_id, out_count <= 4096ULL); out_table.bindings = node.output_bindings; return true;
 }
 
 } // namespace
@@ -270,8 +253,7 @@ namespace window_sort_setop_detail {
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 
-bool PrepareColdStoreKeyTable(ExecRuntimeState &state, const ExecNode &ch, const std::vector<uint8_t> &early_mask,
-                              const std::vector<uint8_t> *out_need, ColdStoreDeferredState &cs, DeviceTable &kt, bool &empty_out) {
+bool PrepareColdStoreKeyTable(ExecRuntimeState &state, const ExecNode &ch, const std::vector<uint8_t> &early_mask, const std::vector<uint8_t> *out_need, ColdStoreDeferredState &cs, DeviceTable &kt, bool &empty_out) {
     empty_out = false;
     if (state.device_id != 0 || scan_source_detail::ReadConfiguredMorselRows(state.exec_ctx.client) > 0ULL) return false;
     const ExecNode *flt = nullptr, *sn = &ch;
@@ -282,26 +264,25 @@ bool PrepareColdStoreKeyTable(ExecRuntimeState &state, const ExecNode &ch, const
     }
     if (!sn || sn->kind != ExecNodeKind::SEQ_SCAN || (state.dag_cte_cache && (state.dag_cte_cache->FindBinding(*sn) || (flt && state.dag_cte_cache->FindBinding(*flt))))) return false;
     std::vector<StoreColSpec> sspecs;
-    if (!scan_source_detail::ResolveStoreScanSourceCore(state, *sn, cs.src) || !cs.src.total_rows ||
-        cs.src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || !ResolveScanOutputSpecsStorage(cs.src, *sn, sspecs)) return false;
-    if (flt && !flt->projection_map.empty()) { for (size_t i = 0u; i < flt->projection_map.size(); ++i) { if (flt->projection_map[i] >= sspecs.size()) return false; cs.base_specs.push_back(sspecs[flt->projection_map[i]]); } }
-    else cs.base_specs = sspecs;
+    if (!scan_source_detail::ResolveStoreScanSourceCore(state, *sn, cs.src) || !cs.src.total_rows || cs.src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || !ResolveScanOutputSpecsStorage(cs.src, *sn, sspecs)) return false;
+    if (flt && !flt->projection_map.empty()) { for (size_t i = 0u; i < flt->projection_map.size(); ++i) { if (flt->projection_map[i] >= sspecs.size()) return false; cs.base_specs.push_back(sspecs[flt->projection_map[i]]); } } else cs.base_specs = sspecs;
     cs.base_binds = flt ? flt->output_bindings : sn->output_bindings;
     if (cs.base_specs.size() != early_mask.size() || cs.base_binds.size() != cs.base_specs.size()) return false;
     bool any_cold = false;
-    for (size_t c = 0u; !any_cold && c < cs.base_specs.size(); ++c)
-        any_cold = (!out_need || (*out_need)[c]) && !early_mask[c] && !cs.base_specs[c].is_row_id && !IsStoreColResident(cs.src, cs.base_specs[c], nullptr);
+    for (size_t c = 0u; !any_cold && c < cs.base_specs.size(); ++c) any_cold = (!out_need || (*out_need)[c]) && !early_mask[c] && !cs.base_specs[c].is_row_id && !IsStoreColResident(cs.src, cs.base_specs[c], nullptr);
     if (!any_cold) return false;
     cs.pin_guard.reset(new ScopedScanStorePinGuard(cs.src.store));
     bool hsel = false; DeviceBuffer d_surv; uint64_t surv = cs.src.total_rows;
     if (!scan_source_detail::EvalStoreScanFiltersToSelectionCore(state, cs.src, *sn, flt, sspecs, cs.rrefs, hsel, d_surv, surv, nullptr, false, false, false, nullptr, &sn->phys_plan)) return false;
     if (hsel && !surv) { if (cs.src.tz) SetTzdbStorageStatsMeta(*cs.src.tz); empty_out = true; return true; }
-    std::vector<TzdbGpuColSpec> ks; std::unordered_set<uint32_t> sk;
-    for (size_t c = 0u; c < cs.base_specs.size(); ++c)
-        if (early_mask[c] && !cs.base_specs[c].is_row_id && sk.insert(cs.base_specs[c].cidx).second)
-            ks.emplace_back(cs.base_specs[c].storage_idx, cs.base_specs[c].cidx, cs.base_specs[c].logical_type, cs.base_specs[c].dtype, cs.base_specs[c].is_varchar, false);
-    if (!ks.empty() && !EnsureStoreBaseColumnRefsStorage(state.exec_ctx.client, state.device_id, cs.src.tz.get(), cs.src.dt, cs.src.store, cs.src.table_hash, cs.src.total_rows, ks, cs.rrefs)) return false;
-    for (auto it = cs.rrefs.begin(); it != cs.rrefs.end(); ++it) if (!cs.pin_guard->PinStoreRefColumn(cs.src, it->second)) return false;
+    cs.rrefs.clear(); std::unordered_set<uint32_t> sk;
+    for (size_t c = 0u; c < cs.base_specs.size(); ++c) {
+        const StoreColSpec &sp = cs.base_specs[c];
+        if (!early_mask[c] || sp.is_row_id || !sk.insert(sp.cidx).second) continue;
+        std::vector<TzdbGpuColSpec> one(1u, TzdbGpuColSpec(sp.storage_idx, sp.cidx, sp.logical_type, sp.dtype, sp.is_varchar, false));
+        if (!EnsureStoreBaseColumnRefsStorage(state.exec_ctx.client, state.device_id, cs.src.tz.get(), cs.src.dt, cs.src.store, cs.src.table_hash, cs.src.total_rows, one, cs.rrefs)) return false;
+        auto rit = cs.rrefs.find(sp.cidx); if (rit == cs.rrefs.end() || !cs.pin_guard->PinStoreRefColumn(cs.src, rit->second)) return false;
+    }
     const bool cmp = hsel && !d_surv.Empty(); const uint64_t on = cmp ? surv : cs.src.total_rows;
     auto cfn = [&](const DeviceColumn &c, const LogicalType &t) { return CastColumnOnGpu(state, c, t); };
     kt = DeviceTable(); kt.row_count = on; kt.device_id = state.device_id; kt.bindings = cs.base_binds; kt.columns.reserve(cs.base_specs.size());
@@ -309,46 +290,59 @@ bool PrepareColdStoreKeyTable(ExecRuntimeState &state, const ExecNode &ch, const
         const StoreColSpec &sp = cs.base_specs[c];
         if (!early_mask[c]) { kt.columns.push_back(AllocateDeviceColumn(sp.logical_type, sp.dtype, 0ULL, 0ULL, false, state.device_id)); continue; }
         if (sp.is_row_id) { uint64_t kl = 0ULL; DeviceColumn rc = BuildStoreRowIdColumnOnGpuStorage(state.device_id, cmp ? &d_surv : nullptr, on, cfn, &kl); if (kl) state.RecordKernelLaunch(kl); kt.columns.push_back(rc.logical_type != sp.logical_type ? CastColumnOnGpu(state, rc, sp.logical_type) : std::move(rc)); continue; }
-        DeviceColumn col = ShareColumn(cs.rrefs[sp.cidx]); col.logical_type = sp.logical_type;
-        kt.columns.push_back(cmp ? GatherColumn(col, d_surv.As<int32_t>(), on, false, state.device_id) : std::move(col));
+        DeviceColumn col = ShareColumn(cs.rrefs[sp.cidx]); col.logical_type = sp.logical_type; kt.columns.push_back(cmp ? GatherColumn(col, d_surv.As<int32_t>(), on, false, state.device_id) : std::move(col));
     }
     if (cmp) { cs.has_surv_map = true; cs.d_surv_ids = std::move(d_surv); }
     if (cs.src.tz) SetTzdbStorageStatsMeta(*cs.src.tz);
     return true;
 }
 
-bool MaterializeColdStoreSelectedCols(ExecRuntimeState &state, ColdStoreDeferredState &cs, const std::vector<size_t> &slots,
-                                      const DeviceBuffer *db, const int32_t *dp, uint64_t nr, bool map_s, std::vector<DeviceColumn> &out) {
+bool MaterializeColdStoreSelectedCols(ExecRuntimeState &state, ColdStoreDeferredState &cs, const std::vector<size_t> &slots, const DeviceBuffer *db, const int32_t *dp, uint64_t nr, bool map_s, std::vector<DeviceColumn> &out) {
+    out.clear(); out.resize(slots.size());
+    if (!nr) { for (size_t i = 0u; i < slots.size(); ++i) out[i] = AllocateDeviceColumn(cs.base_specs[slots[i]].logical_type, cs.base_specs[slots[i]].dtype, 0ULL, 0ULL, false, state.device_id); return true; }
     DeviceColumn mp; const DeviceBuffer *eb = db; const int32_t *ep = dp;
-    if (map_s && cs.has_surv_map && nr) { mp = GatherColumn(gpu_micro::WrapI32Buf(cs.d_surv_ids.Share(), cs.d_surv_ids.SizeBytes() / sizeof(int32_t), state.device_id), dp, nr, false, state.device_id); state.RecordKernelLaunch(1ULL); eb = &mp.data; ep = mp.data.As<int32_t>(); }
-    std::vector<StoreColSpec> specs; specs.reserve(slots.size()); for (size_t i = 0u; i < slots.size(); ++i) specs.push_back(cs.base_specs[slots[i]]);
-    uint64_t kl = 0ULL;
-    if (!MaterializeSelectedStoreColsOnGpuStorage(state.exec_ctx.client, state.device_id, cs.src, specs, ep, nr, cs.rrefs, out, eb, [&](const DeviceColumn &c, const LogicalType &t) { return CastColumnOnGpu(state, c, t); }, &kl)) return false;
-    if (kl) state.RecordKernelLaunch(kl);
-    bool any_i = false;
-    for (size_t i = 0u; i < out.size(); ++i) { if (out[i].logical_type != specs[i].logical_type || out[i].dtype != specs[i].dtype) out[i] = CastColumnOnGpu(state, out[i], specs[i].logical_type); any_i = any_i || out[i].IsIndexedStoreRef(); }
-    if (any_i && nr && nr <= 4096ULL) { DeviceTable t; t.row_count = nr; t.device_id = state.device_id; t.columns = std::move(out); out = std::move(MaterializeTableSliceOnGpu(t, 0ULL, nr, state.device_id).columns); }
+    if (map_s && cs.has_surv_map) { mp = GatherColumn(gpu_micro::WrapI32Buf(cs.d_surv_ids.Share(), cs.d_surv_ids.SizeBytes() / sizeof(int32_t), state.device_id), dp, nr, false, state.device_id); state.RecordKernelLaunch(1ULL); eb = &mp.data; ep = mp.data.As<int32_t>(); }
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id); const bool tight = (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && hr < (256ULL << 20));
+    auto cfn = [&](const DeviceColumn &c, const LogicalType &t) { return CastColumnOnGpu(state, c, t); };
+    auto fin = [&](DeviceColumn &c, const StoreColSpec &sp) { if (c.logical_type != sp.logical_type || c.dtype != sp.dtype) c = CastColumnOnGpu(state, c, sp.logical_type); if (c.IsStoreRef()) EnsureFlatOnGpu(c, state.device_id); };
+    std::vector<size_t> cpos; std::vector<TzdbGpuColSpec> ctz; std::unordered_set<uint32_t> sc;
+    for (size_t i = 0u; i < slots.size(); ++i) {
+        const StoreColSpec &sp = cs.base_specs[slots[i]]; auto rit = cs.rrefs.find(sp.cidx);
+        if (sp.is_row_id) { uint64_t kl = 0ULL; out[i] = BuildStoreRowIdColumnOnGpuStorage(state.device_id, eb, nr, cfn, &kl); if (kl) state.RecordKernelLaunch(kl); fin(out[i], sp); }
+        else if (rit != cs.rrefs.end()) { out[i] = GatherColumn(rit->second, ep, nr, false, state.device_id); state.RecordKernelLaunch(1ULL); fin(out[i], sp); }
+        else { cpos.push_back(i); if (cs.src.tz && sc.insert(sp.cidx).second) ctz.emplace_back(sp.storage_idx, sp.cidx, sp.logical_type, sp.dtype, sp.is_varchar, false); }
+    }
+    if (!map_s) { cs.rrefs.clear(); if (cs.pin_guard) cs.pin_guard->ReleaseOwnedPins(); }
+    std::unordered_map<uint32_t, DeviceColumn> sf; std::vector<uint32_t> rc;
+    if (cs.src.tz && !ctz.empty()) (void)SelectiveFetchColdTzdbColsOnGpu(state.exec_ctx.client, state.device_id, *cs.src.tz, cs.src.store, cs.src.total_rows, ctz, ep, nr, sf, rc);
+    for (size_t k = 0u; k < cpos.size(); ++k) {
+        const size_t i = cpos[k]; const StoreColSpec &sp = cs.base_specs[slots[i]]; auto fit = sf.find(sp.cidx);
+        if (fit != sf.end()) { out[i] = ShareColumn(fit->second); fin(out[i], sp); continue; }
+        std::vector<TzdbGpuColSpec> one(1u, TzdbGpuColSpec(sp.storage_idx, sp.cidx, sp.logical_type, sp.dtype, sp.is_varchar, false)); std::unordered_map<uint32_t, DeviceColumn> oref;
+        if (!EnsureStoreBaseColumnRefsStorage(state.exec_ctx.client, state.device_id, cs.src.tz.get(), cs.src.dt, cs.src.store, cs.src.table_hash, cs.src.total_rows, one, oref)) { if (tight) throw OutOfMemoryException("Cold-store payload exceeds VRAM budget"); return false; }
+        ScopedScanStorePinGuard cp(cs.src.store); auto rit = oref.find(sp.cidx);
+        if (rit == oref.end() || !cp.PinStoreRefColumn(cs.src, rit->second)) { if (tight) throw OutOfMemoryException("Cold-store payload pin exceeds VRAM budget"); return false; }
+        out[i] = GatherColumn(rit->second, ep, nr, false, state.device_id); state.RecordKernelLaunch(1ULL); fin(out[i], sp); sf[sp.cidx] = ShareColumn(out[i]);
+    }
+    if (cs.src.tz) SetTzdbStorageStatsMeta(*cs.src.tz);
     return true;
 }
 
 bool ExecuteColdStoreDeferredTopN(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &plan, DeviceTable &out) {
     if (node.kind != ExecNodeKind::TOP_N || !node.has_limit || node.limit_val <= 0LL || (node.has_offset && node.offset_val < 0LL) || node.orders.empty() || node.children.size() != 1u || !node.children[0]) return false;
-    const ExecNode *proj = nullptr, *under = node.children[0].get();
-    std::vector<unique_ptr<Expression>> ost; std::vector<const Expression *> ops; bool a1 = false, a2 = false, a3 = false;
+    const ExecNode *proj = nullptr, *under = node.children[0].get(); std::vector<unique_ptr<Expression>> ost; std::vector<const Expression *> ops; bool a1 = false, a2 = false, a3 = false;
     if (under->kind == ExecNodeKind::PROJECTION) { if (!PeelTopNProjAndInlineOrders(state, node, *under, ost, ops, a1, a2, a3)) return false; proj = under; under = under->children[0].get(); }
     else for (size_t k = 0u; k < node.orders.size(); ++k) { if (!node.orders[k].expression || node.orders[k].expression->IsVolatile() || node.orders[k].expression->HasSubquery() || ExprContainsErrorFunction(*node.orders[k].expression)) return false; ops.push_back(node.orders[k].expression.get()); }
     const size_t nb = under->output_bindings.size(); std::vector<uint8_t> km(nb, 0u), on(nb, 0u);
     for (size_t k = 0u; k < ops.size(); ++k) { std::unordered_set<size_t> sl; if (!ast_analysis::CollectExprReferencedSlots(under->output_bindings, nb, *ops[k], true, sl)) return false; for (auto s : sl) km[s] = 1u; }
     if (proj) { for (size_t p = 0u; p < proj->expressions.size(); ++p) { std::unordered_set<size_t> sl; if (!ast_analysis::CollectExprReferencedSlots(under->output_bindings, nb, *proj->expressions[p], true, sl)) { on.assign(nb, 1u); break; } for (auto s : sl) on[s] = 1u; } }
-    else if (!node.projection_map.empty()) { for (size_t i = 0u; i < node.projection_map.size(); ++i) if (node.projection_map[i] < nb) on[node.projection_map[i]] = 1u; }
-    else on.assign(nb, 1u);
+    else if (!node.projection_map.empty()) { for (size_t i = 0u; i < node.projection_map.size(); ++i) if (node.projection_map[i] < nb) on[node.projection_map[i]] = 1u; } else on.assign(nb, 1u);
     ColdStoreDeferredState cs; DeviceTable kt; bool emp = false;
     if (!PrepareColdStoreKeyTable(state, *under, km, &on, cs, kt, emp)) return false;
     if (emp) { const bool mk = (state.forced_variant == "sort.v2_multi_key_gpu"); state.RecordVariant(mk ? "sort.v2_multi_key_gpu" : "sort.v2_topn_gpu", mk ? "sort_multi_key" : "sort_v2_topn"); out = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     const ColumnBinding rb(std::numeric_limits<idx_t>::max(), 0u);
     kt.columns.push_back(cs.has_surv_map ? gpu_micro::WrapI32Buf(cs.d_surv_ids.Share(), kt.row_count, state.device_id) : gpu_micro::MakeArangeI32(state, kt.row_count)); kt.bindings.push_back(rb);
-    ExecNode sy = MakeSynthTopNNode(state, node, plan, ops);
-    sy.projection_map.push_back(kt.columns.size() - 1u); sy.output_types.push_back(LogicalType::INTEGER); sy.output_bindings.push_back(rb);
+    ExecNode sy = MakeSynthTopNNode(state, node, plan, ops); sy.projection_map.push_back(kt.columns.size() - 1u); sy.output_types.push_back(LogicalType::INTEGER); sy.output_bindings.push_back(rb);
     DeviceTable wt = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, sy, std::move(kt), &sy.phys_plan);
     const std::string sv = state.stats.executed_variants.empty() ? std::string() : state.stats.executed_variants.back();
     if (!wt.row_count) { out = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
@@ -356,11 +350,13 @@ bool ExecuteColdStoreDeferredTopN(ExecRuntimeState &state, const ExecNode &node,
     std::vector<size_t> slots; if (!proj && !node.projection_map.empty()) for (auto m : node.projection_map) slots.push_back(static_cast<size_t>(m)); else for (size_t c = 0u; c < nb; ++c) if (on[c]) slots.push_back(c);
     std::vector<DeviceColumn> wcols;
     if (!MaterializeColdStoreSelectedCols(state, cs, slots, &wids.data, wids.data.As<int32_t>(), wids.row_count, false, wcols)) throw NotImplementedException("Cold-store Top-N payload materialization failed");
-    if (!proj) { out = DeviceTable(); out.row_count = wids.row_count; out.device_id = state.device_id; out.bindings = node.output_bindings; out.columns = std::move(wcols); return true; }
-    DeviceTable wb; wb.row_count = wids.row_count; wb.device_id = state.device_id; wb.bindings = cs.base_binds; wb.columns.resize(nb);
-    for (size_t c = 0u; c < nb; ++c) if (!on[c]) wb.columns[c] = AllocateDeviceColumn(cs.base_specs[c].logical_type, cs.base_specs[c].dtype, 0ULL, 0ULL, false, state.device_id);
-    for (size_t i = 0u; i < slots.size(); ++i) wb.columns[slots[i]] = std::move(wcols[i]);
-    ApplyProjectedOutputMap(state, node, ExecuteWssProjWithInput(state, *proj, std::move(wb)), out);
+    if (!proj) { out = DeviceTable(); out.row_count = wids.row_count; out.device_id = state.device_id; out.bindings = node.output_bindings; out.columns = std::move(wcols); }
+    else {
+        DeviceTable wb; wb.row_count = wids.row_count; wb.device_id = state.device_id; wb.bindings = cs.base_binds; wb.columns.resize(nb);
+        for (size_t c = 0u; c < nb; ++c) if (!on[c]) wb.columns[c] = AllocateDeviceColumn(cs.base_specs[c].logical_type, cs.base_specs[c].dtype, 0ULL, 0ULL, false, state.device_id);
+        for (size_t i = 0u; i < slots.size(); ++i) wb.columns[slots[i]] = std::move(wcols[i]);
+        ApplyProjectedOutputMap(state, node, ExecuteWssProjWithInput(state, *proj, std::move(wb)), out);
+    }
     if (state.profiler && !sv.empty()) state.profiler->RecordVariantOnActiveNode(sv);
     return true;
 }
