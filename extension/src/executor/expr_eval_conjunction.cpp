@@ -11,6 +11,7 @@
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_internal.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
+#include "storage/tzdb_store_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -29,146 +30,18 @@ namespace tenzza {
 
 namespace dyn_dispatch {
 
-bool IsLowCardFlagTypeId(LogicalTypeId tid) {
-    return tid == LogicalTypeId::BOOLEAN || tid == LogicalTypeId::TINYINT || tid == LogicalTypeId::UTINYINT;
-}
-
-bool IsTrivialFlagScalarConst(const Expression &expr) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
-    const Value &v = expr.Cast<BoundConstantExpression>().value;
-    if (v.IsNull()) return false;
-    switch (v.type().id()) {
-    case LogicalTypeId::BOOLEAN:   return true;
-    case LogicalTypeId::TINYINT:   return TinyIntValue::Get(v) == 0 || TinyIntValue::Get(v) == 1;
-    case LogicalTypeId::SMALLINT:  return SmallIntValue::Get(v) == 0 || SmallIntValue::Get(v) == 1;
-    case LogicalTypeId::INTEGER:   return IntegerValue::Get(v) == 0 || IntegerValue::Get(v) == 1;
-    case LogicalTypeId::BIGINT:    return BigIntValue::Get(v) == 0LL || BigIntValue::Get(v) == 1LL;
-    case LogicalTypeId::UTINYINT:  return UTinyIntValue::Get(v) <= 1u;
-    case LogicalTypeId::USMALLINT: return USmallIntValue::Get(v) <= 1u;
-    case LogicalTypeId::UINTEGER:  return UIntegerValue::Get(v) <= 1u;
-    case LogicalTypeId::UBIGINT:   return UBigIntValue::Get(v) <= 1ULL;
-    default: return false;
-    }
-}
-
-bool IsNonNullBoundConst(const Expression &expr) {
-    return expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-           !expr.Cast<BoundConstantExpression>().value.IsNull();
-}
-
+bool IsLowCardFlagTypeId(LogicalTypeId tid) { return IsLowCardFlagTypeIdStorage(tid); }
+bool IsTrivialFlagScalarConst(const Expression &expr) { return IsTrivialFlagScalarConstStorage(expr); }
+bool IsNonNullBoundConst(const Expression &expr) { return IsNonNullBoundConstStorage(expr); }
 bool IsLosslessWideningCast(const LogicalType &src, const LogicalType &dst, bool int_only) {
-    if (src == dst) return true;
-    const LogicalTypeId s = src.id(), d = dst.id();
-    if (d == LogicalTypeId::BIGINT) {
-        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT || s == LogicalTypeId::INTEGER ||
-               s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER;
-    }
-    if (d == LogicalTypeId::INTEGER) {
-        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
-               s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
-    }
-    if (d == LogicalTypeId::SMALLINT) return s == LogicalTypeId::TINYINT || s == LogicalTypeId::UTINYINT;
-    if (d == LogicalTypeId::UBIGINT) return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER;
-    if (d == LogicalTypeId::UINTEGER) return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
-    if (d == LogicalTypeId::USMALLINT) return s == LogicalTypeId::UTINYINT;
-    if (int_only) return false;
-    if (d == LogicalTypeId::DOUBLE) {
-        return s == LogicalTypeId::FLOAT || s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
-               s == LogicalTypeId::INTEGER || s == LogicalTypeId::BIGINT || s == LogicalTypeId::UTINYINT ||
-               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER || s == LogicalTypeId::UBIGINT;
-    }
-    return d == LogicalTypeId::TIMESTAMP && s == LogicalTypeId::DATE;
+    return IsLosslessWideningCastStorage(src, dst, int_only);
 }
-
-bool ExtractSimpleFixedColType(const Expression &expr, LogicalType &col_type_out, bool require_safe_widening) {
-    const Expression *cur = &expr;
-    for (int depth = 0; cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++depth) {
-        if (require_safe_widening && depth >= 4) return false;
-        const BoundCastExpression &bc = cur->Cast<BoundCastExpression>();
-        if (bc.try_cast || !bc.child || bc.child->return_type.id() == LogicalTypeId::VARCHAR ||
-            (require_safe_widening && !IsLosslessWideningCast(bc.child->return_type, bc.return_type, true))) return false;
-        cur = bc.child.get();
-    }
-    if (!cur || (cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
-                 cur->GetExpressionClass() != ExpressionClass::BOUND_REF) ||
-        cur->return_type.id() == LogicalTypeId::VARCHAR) return false;
-    col_type_out = cur->return_type;
-    return true;
-}
-
-bool ExprTouchesVarcharType(const Expression &expr) {
-    if (expr.return_type.id() == LogicalTypeId::VARCHAR) return true;
-    bool found = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) { if (!found && ExprTouchesVarcharType(c)) found = true; });
-    return found;
-}
-
+bool ExprTouchesVarcharType(const Expression &expr) { return ExprTouchesVarcharTypeStorage(expr); }
 void ClassifyFixedPredTierAndRank(const Expression &expr, bool require_safe_widening, int &tier_out, int &sub_rank_out) {
-    const ExpressionClass cls = expr.GetExpressionClass();
-    tier_out = 2; sub_rank_out = 0;
-    if (cls == ExpressionClass::BOUND_COMPARISON) {
-        const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
-        const ExpressionType et = cmp.GetExpressionType();
-        LogicalType col_t; const Expression *const_side = nullptr; bool is_cc = false;
-        if (cmp.left && cmp.right) {
-            if (ExtractSimpleFixedColType(*cmp.left, col_t, require_safe_widening) && IsNonNullBoundConst(*cmp.right)) {
-                is_cc = true; const_side = cmp.right.get();
-            } else if (ExtractSimpleFixedColType(*cmp.right, col_t, require_safe_widening) && IsNonNullBoundConst(*cmp.left)) {
-                is_cc = true; const_side = cmp.left.get();
-            }
-        }
-        if (is_cc && et == ExpressionType::COMPARE_EQUAL) {
-            const LogicalTypeId cid = col_t.id();
-            if (!IsLowCardFlagTypeId(cid) && !(const_side && IsTrivialFlagScalarConst(*const_side))) {
-                tier_out = 0;
-                sub_rank_out = (cid == LogicalTypeId::BIGINT || cid == LogicalTypeId::UBIGINT ||
-                                cid == LogicalTypeId::TIMESTAMP || cid == LogicalTypeId::TIMESTAMP_TZ || cid == LogicalTypeId::DOUBLE)
-                                   ? 0 : ((cid == LogicalTypeId::INTEGER || cid == LogicalTypeId::UINTEGER ||
-                                           cid == LogicalTypeId::DATE || cid == LogicalTypeId::FLOAT) ? 1 : 2);
-            } else { tier_out = 1; sub_rank_out = 1; }
-            return;
-        }
-        if (is_cc && (et == ExpressionType::COMPARE_LESSTHAN || et == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
-                      et == ExpressionType::COMPARE_GREATERTHAN || et == ExpressionType::COMPARE_GREATERTHANOREQUALTO)) {
-            tier_out = 1; return;
-        }
-        if (is_cc && et == ExpressionType::COMPARE_NOTEQUAL && !require_safe_widening) { tier_out = 1; sub_rank_out = 2; }
-        return;
-    }
-    if (cls == ExpressionClass::BOUND_BETWEEN) { tier_out = 1; return; }
-    if (cls == ExpressionClass::BOUND_OPERATOR) {
-        const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
-        const ExpressionType et = op.GetExpressionType();
-        if (et == ExpressionType::COMPARE_IN && op.children.size() >= 2u && op.children.size() <= 9u && op.children[0]) {
-            LogicalType col_t;
-            if (ExtractSimpleFixedColType(*op.children[0], col_t, require_safe_widening) && !IsLowCardFlagTypeId(col_t.id())) {
-                bool all_c = true, any_nf = false;
-                for (size_t i = 1u; i < op.children.size(); ++i) {
-                    if (!op.children[i] || !IsNonNullBoundConst(*op.children[i])) { all_c = false; break; }
-                    if (!IsTrivialFlagScalarConst(*op.children[i])) any_nf = true;
-                }
-                if (all_c) { tier_out = any_nf ? 0 : 1; sub_rank_out = any_nf ? 3 : (require_safe_widening ? 1 : 2); return; }
-            }
-        }
-        if (!require_safe_widening && (et == ExpressionType::OPERATOR_IS_NULL || et == ExpressionType::OPERATOR_IS_NOT_NULL ||
-                                       et == ExpressionType::COMPARE_NOT_IN)) { tier_out = 1; sub_rank_out = 2; }
-        return;
-    }
-    sub_rank_out = require_safe_widening ? 1 : 0;
+    ClassifyFixedPredTierAndRankStorage(expr, require_safe_widening, tier_out, sub_rank_out);
 }
-
 DeviceTable MakeMaskedTableViewOnGpu(const DeviceTable &input, DeviceColumn &bool_mask, int32_t device_id) {
-    if (bool_mask.IsStoreRef()) EnsureFlatOnGpu(bool_mask, device_id);
-    DeviceBuffer bits = PackBoolColumnToBitmaskOnGpu(bool_mask, device_id);
-    if (input.has_filter_bitmask && !input.filter_bitmask.Empty()) {
-        bits = IntersectBitmasksOnGpu(bits, input.filter_bitmask, input.row_count, device_id);
-    }
-    DeviceTable sub;
-    sub.row_count = input.row_count; sub.device_id = input.device_id; sub.bindings = input.bindings;
-    sub.columns.reserve(input.columns.size());
-    for (size_t c = 0u; c < input.columns.size(); ++c) sub.columns.push_back(ShareColumn(input.columns[c]));
-    sub.has_filter_bitmask = true; sub.filter_bitmask = std::move(bits);
-    return sub;
+    return MakeMaskedTableViewOnGpuStorage(input, bool_mask, device_id);
 }
 
 void RemapRowIdsOnGpu(ExecRuntimeState &state, DeviceBuffer &cur_ids, uint64_t &cur_surv,

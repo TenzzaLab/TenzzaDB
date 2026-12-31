@@ -14,27 +14,15 @@
 #include "executor/operators/scan_source.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_pruner_helpers.hpp"
-#include "plan/func_alias_canonical.hpp"
 #include "planner/expr_ast_analysis.hpp"
+#include "storage/tzdb_store_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_operator_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <limits>
-#include <mutex>
-#include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -47,159 +35,7 @@ using namespace ops_detail;
 
 namespace {
 
-using fused_stage_op::SaturatingAddU64;
 using fused_stage_op::SaturatingMulU64;
-
-bool IsPositiveStringPatternFn(const std::string &n) {
-    return n == "~~" || n == "~~*" || n == "like_escape" || n == "ilike_escape" ||
-           n == "contains" || n == "prefix" || n == "suffix" || n == "regexp_matches" || n == "regexp_full_match";
-}
-bool IsNegatedStringPatternFn(const std::string &n) {
-    return n == "!~~" || n == "!~~*" || n == "not_like_escape" || n == "not_ilike_escape";
-}
-
-bool ExprHasRegexOrUnicodeCaseOrIlike(const Expression &expr) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-        const std::string n = CanonicalFuncName(expr.Cast<BoundFunctionExpression>());
-        static const char *const kH[] = {
-            "~~*", "!~~*", "ilike_escape", "not_ilike_escape", "regexp_matches", "regexp_full_match",
-            "regexp_extract", "regexp_extract_all", "regexp_replace", "regexp_split_to_array",
-            "lower", "upper", "nfc_normalize", "strip_accents"};
-        for (size_t i = 0u; i < sizeof(kH) / sizeof(kH[0]); ++i) if (n == kH[i]) return true;
-    }
-    bool found = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) {
-        if (!found && ExprHasRegexOrUnicodeCaseOrIlike(c)) found = true;
-    });
-    return found;
-}
-
-std::atomic<uint32_t> g_enc_hints_active(0u);
-std::mutex g_enc_hints_mu;
-std::vector<std::pair<std::thread::id, const std::vector<uint8_t> *>> g_enc_hints_slots;
-
-const std::vector<uint8_t> *GetFilterColEncHintsCurrent() {
-    if (g_enc_hints_active.load(std::memory_order_acquire) == 0u) return nullptr;
-    const std::thread::id tid = std::this_thread::get_id();
-    std::lock_guard<std::mutex> lk(g_enc_hints_mu);
-    for (size_t i = 0u; i < g_enc_hints_slots.size(); ++i) {
-        if (g_enc_hints_slots[i].first == tid) return g_enc_hints_slots[i].second;
-    }
-    return nullptr;
-}
-
-enum FilterColEncLocal : uint8_t {
-    FENC_UNKNOWN = 0u, FENC_FIXED_CONST_RLE = 1u, FENC_FIXED_BITPACKED = 2u,
-    FENC_FIXED_FLAT = 3u, FENC_VARCHAR_DICT = 4u, FENC_VARCHAR_RAW_FSST = 5u
-};
-
-uint8_t ResolveFilterSlotEncoding(size_t slot, const DeviceTable &input, const std::vector<uint64_t> &col_est_bytes) {
-    const std::vector<uint8_t> *hints = GetFilterColEncHintsCurrent();
-    if (hints && slot < hints->size() && (*hints)[slot] != FENC_UNKNOWN) return (*hints)[slot];
-    if (slot >= input.columns.size()) return FENC_UNKNOWN;
-    const DeviceColumn &col = input.columns[slot];
-    const uint64_t sb = (slot < col_est_bytes.size()) ? col_est_bytes[slot] : 0ULL;
-    if (col.dtype == TENZZA_DTYPE_VARCHAR) {
-        return (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
-                col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT ||
-                (col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF && col.IsDirectStoreRef() &&
-                 sb > 0ULL && input.row_count > 0ULL && sb <= SaturatingMulU64(input.row_count, 4ULL)))
-                   ? FENC_VARCHAR_DICT : FENC_VARCHAR_RAW_FSST;
-    }
-    if (col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
-        const uint64_t flat_b = SaturatingMulU64(input.row_count, DTypeElementBytes(col.dtype));
-        return (sb > 0ULL && flat_b > 0ULL && SaturatingMulU64(sb, 16ULL) <= flat_b) ? FENC_FIXED_CONST_RLE : FENC_FIXED_BITPACKED;
-    }
-    return FENC_FIXED_FLAT;
-}
-
-struct CostOrderedPred {
-    int hw_cost_x10, tier, sub_rank;
-    uint64_t est_bytes;
-    size_t orig_idx, seg_id;
-    bool touches_varchar, has_compressed_varchar, may_throw;
-    const Expression *expr;
-    std::vector<size_t> ref_slots;
-    CostOrderedPred()
-        : hw_cost_x10(12), tier(2), sub_rank(0), est_bytes(0ULL), orig_idx(0u), seg_id(0u),
-          touches_varchar(false), has_compressed_varchar(false), may_throw(false), expr(nullptr) {}
-};
-
-CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx, const DeviceTable &input,
-                                        const std::vector<uint64_t> &col_est_bytes,
-                                        const std::vector<size_t> &ref_slots) {
-    CostOrderedPred r;
-    r.orig_idx = orig_idx; r.expr = &expr; r.ref_slots = ref_slots;
-    r.may_throw = ast_analysis::ExprMayThrowAtRuntimeAst(expr);
-    bool touches_vc = dyn_dispatch::ExprTouchesVarcharType(expr), has_comp_vc = false;
-    uint64_t vc_b = 0ULL, fx_b = 0ULL;
-    uint8_t worst_fx = FENC_FIXED_CONST_RLE;
-    bool any_fx = false, all_vc_dict = true, any_vc = false;
-    for (size_t i = 0u; i < ref_slots.size(); ++i) {
-        const size_t s = ref_slots[i];
-        const uint64_t sb = (s < col_est_bytes.size()) ? col_est_bytes[s] : 0ULL;
-        const uint8_t enc = ResolveFilterSlotEncoding(s, input, col_est_bytes);
-        if (s < input.columns.size() && input.columns[s].dtype == TENZZA_DTYPE_VARCHAR) {
-            touches_vc = any_vc = true;
-            const TenzzaColumnStorageKind sk = input.columns[s].storage_kind;
-            if (input.columns[s].IsDirectStoreRef() &&
-                (sk == TENZZA_STORAGE_VARCHAR_NATIVE_REF || sk == TENZZA_STORAGE_VARCHAR_DICT_REF)) has_comp_vc = true;
-            if (enc != FENC_VARCHAR_DICT) all_vc_dict = false;
-            vc_b = SaturatingAddU64(vc_b, sb);
-        } else {
-            any_fx = true;
-            if (enc == FENC_FIXED_FLAT) worst_fx = FENC_FIXED_FLAT;
-            else if (enc == FENC_FIXED_BITPACKED && worst_fx < FENC_FIXED_BITPACKED) worst_fx = FENC_FIXED_BITPACKED;
-            fx_b = SaturatingAddU64(fx_b, sb);
-        }
-    }
-    if (!any_fx) worst_fx = FENC_FIXED_FLAT;
-    if (!any_vc) all_vc_dict = false;
-    r.touches_varchar = touches_vc; r.has_compressed_varchar = has_comp_vc;
-    r.est_bytes = touches_vc ? vc_b : fx_b;
-
-    const ExpressionClass cls = expr.GetExpressionClass();
-    if (touches_vc) {
-        const bool heavy = ExprHasRegexOrUnicodeCaseOrIlike(expr);
-        if (!heavy && cls == ExpressionClass::BOUND_COMPARISON) {
-            const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
-            if (cmp.left && cmp.right &&
-                ((UnwrapStrictColArg(*cmp.left) && dyn_dispatch::IsNonNullBoundConst(*cmp.right)) ||
-                 (UnwrapStrictColArg(*cmp.right) && dyn_dispatch::IsNonNullBoundConst(*cmp.left)))) {
-                r.tier = 3; r.hw_cost_x10 = all_vc_dict ? 20 : 60;
-                const ExpressionType et = cmp.GetExpressionType();
-                r.sub_rank = (et == ExpressionType::COMPARE_EQUAL) ? 0 : ((et == ExpressionType::COMPARE_NOTEQUAL) ? 1 : 2);
-                return r;
-            }
-        }
-        if (!heavy && cls == ExpressionClass::BOUND_OPERATOR &&
-            (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
-             expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL)) {
-            const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
-            if (op.children.size() == 1u && op.children[0] && UnwrapStrictColArg(*op.children[0])) {
-                r.tier = 3; r.hw_cost_x10 = all_vc_dict ? 20 : 50; r.sub_rank = 2; return r;
-            }
-        }
-        r.tier = heavy ? 5 : 4;
-        r.hw_cost_x10 = heavy ? (all_vc_dict ? 140 : 150) : (all_vc_dict ? 25 : 80);
-        r.sub_rank = 2;
-        if (cls == ExpressionClass::BOUND_FUNCTION) {
-            const std::string n = CanonicalFuncName(expr.Cast<BoundFunctionExpression>());
-            r.sub_rank = IsPositiveStringPatternFn(n) ? 0 : (IsNegatedStringPatternFn(n) ? 1 : 2);
-        } else if (cls == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
-            const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
-            if (op.children.size() == 1u && op.children[0] && op.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-                const std::string n = CanonicalFuncName(op.children[0]->Cast<BoundFunctionExpression>());
-                r.sub_rank = IsPositiveStringPatternFn(n) ? 1 : (IsNegatedStringPatternFn(n) ? 0 : 2);
-            }
-        }
-        return r;
-    }
-    const int base_fx = (worst_fx == FENC_FIXED_CONST_RLE) ? 5 : ((worst_fx == FENC_FIXED_BITPACKED) ? 10 : 12);
-    dyn_dispatch::ClassifyFixedPredTierAndRank(expr, false, r.tier, r.sub_rank);
-    r.hw_cost_x10 = (r.tier == 2) ? (base_fx + 2) : base_fx;
-    return r;
-}
 
 template <typename Fn>
 bool RunCatchingOverflowOrConv(Fn &&fn) {
@@ -215,23 +51,7 @@ namespace ops_detail {
 bool PredMayThrowAtRuntime(const Expression &expr) { return ast_analysis::ExprMayThrowAtRuntimeAst(expr); }
 
 const std::vector<uint8_t> *SwapFilterColEncHintsTls(const std::vector<uint8_t> *next) {
-    const std::thread::id tid = std::this_thread::get_id();
-    std::lock_guard<std::mutex> lk(g_enc_hints_mu);
-    for (size_t i = 0u; i < g_enc_hints_slots.size(); ++i) {
-        if (g_enc_hints_slots[i].first == tid) {
-            const std::vector<uint8_t> *prev = g_enc_hints_slots[i].second;
-            if (!next) {
-                g_enc_hints_slots[i] = g_enc_hints_slots.back(); g_enc_hints_slots.pop_back();
-                g_enc_hints_active.fetch_sub(1u, std::memory_order_release);
-            } else g_enc_hints_slots[i].second = next;
-            return prev;
-        }
-    }
-    if (next) {
-        g_enc_hints_slots.push_back(std::make_pair(tid, next));
-        g_enc_hints_active.fetch_add(1u, std::memory_order_release);
-    }
-    return nullptr;
+    return SwapFilterColEncHintsTlsStorage(next);
 }
 
 CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
@@ -260,8 +80,6 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
     }
 
     std::vector<CostOrderedPred> ranked; ranked.reserve(flat_preds.size());
-    size_t cur_seg = 0u;
-    bool seg_has_nonthrowing = false;
     for (size_t i = 0u; i < flat_preds.size(); ++i) {
         const Expression *pe = flat_preds[i];
         if (!pe) return result;
@@ -281,27 +99,10 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         }
         std::vector<size_t> ref_slots(ss.begin(), ss.end());
         std::sort(ref_slots.begin(), ref_slots.end());
-        CostOrderedPred cp = ClassifyCostOrderedPred(*pe, i, input, col_est_bytes, ref_slots);
-        if (cp.may_throw) {
-            if (seg_has_nonthrowing) { ++cur_seg; seg_has_nonthrowing = false; }
-            cp.seg_id = cur_seg;
-            ++cur_seg;
-        } else {
-            cp.seg_id = cur_seg;
-            seg_has_nonthrowing = true;
-        }
-        ranked.push_back(std::move(cp));
+        ranked.push_back(ClassifyCostOrderedPredStorage(
+            *pe, i, ast_analysis::ExprMayThrowAtRuntimeAst(*pe), input, col_est_bytes, ref_slots));
     }
-    std::stable_sort(ranked.begin(), ranked.end(), [](const CostOrderedPred &a, const CostOrderedPred &b) {
-        if (a.seg_id != b.seg_id) return a.seg_id < b.seg_id;
-        if (a.may_throw != b.may_throw) return !a.may_throw;
-        if (a.may_throw) return a.orig_idx < b.orig_idx;
-        if (a.hw_cost_x10 != b.hw_cost_x10) return a.hw_cost_x10 < b.hw_cost_x10;
-        if (a.tier != b.tier) return a.tier < b.tier;
-        if (a.tier == 3 && a.est_bytes != b.est_bytes) return a.est_bytes < b.est_bytes;
-        if (a.sub_rank != b.sub_rank) return a.sub_rank < b.sub_rank;
-        return (a.est_bytes != b.est_bytes) ? (a.est_bytes < b.est_bytes) : (a.orig_idx < b.orig_idx);
-    });
+    AssignSegmentsAndSortCostOrderedPredsStorage(ranked);
 
     struct StageUnit {
         int tier, sub_rank;

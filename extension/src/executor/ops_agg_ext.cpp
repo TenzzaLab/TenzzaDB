@@ -13,7 +13,7 @@
 #include "executor/ops_m4_general.hpp"
 #include "executor/agg_temporal_quantile.hpp"
 #include "executor/gpu_micro_ops.hpp"
-#include "executor/ops_table_concat_detail.hpp"
+#include "abi/table_concat_bridge.hpp"
 #include "executor/ops_window_partitioned.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
@@ -1181,74 +1181,17 @@ void AlignAndAppendDenseGidBatch(ExecRuntimeState &state, const DeviceColumn &ba
 
 DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state, std::vector<DeviceTable> &tables,
                                     const vector<LogicalType> &output_types, const vector<ColumnBinding> &output_bindings) {
-    std::vector<DeviceTable> ne; ne.reserve(tables.size()); uint64_t total_n = 0ULL;
     for (auto &t : tables) {
-        if (!t.row_count) continue;
-        EnsureHostTableUploadedToGpu(state, t); EnsureCompactedOnGpu(t, state.device_id);
-        if (t.row_count > 0ULL) { total_n += t.row_count; ne.push_back(std::move(t)); }
+        if (t.row_count > 0ULL) EnsureHostTableUploadedToGpu(state, t);
     }
-    if (ne.empty() || !total_n) return ops_detail::MakeEmptyTableFromSchema(output_types, output_bindings, state.device_id);
-    if (ne.size() == 1u) {
-        DeviceTable s = std::move(ne[0]);
-        for (size_t c = 0u; c < output_types.size() && c < s.columns.size(); ++c)
-            if (s.columns[c].logical_type != output_types[c]) s.columns[c] = CastColumnOnGpu(state, s.columns[c], output_types[c]);
-        s.bindings = output_bindings; return s;
-    }
-    const size_t ncols = output_types.size();
-    if (!ncols) { DeviceTable z; z.row_count = total_n; z.device_id = state.device_id; z.bindings = output_bindings; return z; }
-    auto pairwise_concat = [&](std::vector<DeviceTable> &cur, const vector<LogicalType> &ot, const vector<ColumnBinding> &ob) -> DeviceTable {
-        while (cur.size() > 1u) {
-            std::vector<DeviceTable> nxt; nxt.reserve((cur.size() + 1u) / 2u);
-            for (size_t i = 0u; i < cur.size(); i += 2u) {
-                if (i + 1u < cur.size()) { nxt.push_back(agg_ext_concat_detail::ConcatTwoTablesOnGpu(state, cur[i], cur[i + 1u], ot, ob)); cur[i] = DeviceTable(); cur[i + 1u] = DeviceTable(); }
-                else nxt.push_back(std::move(cur[i]));
-            }
-            cur = std::move(nxt);
-        }
-        cur[0].bindings = ob; return std::move(cur[0]);
+    uint64_t launches = 0ULL;
+    auto cast_fn = [&](const DeviceColumn &col, const LogicalType &dst_type) {
+        return CastColumnOnGpu(state, col, dst_type);
     };
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (total_n <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && papi.library_loaded) {
-        DeviceTable out; out.row_count = total_n; out.device_id = state.device_id; out.bindings = output_bindings; out.columns.reserve(ncols);
-        for (size_t c = 0u; c < ncols; ++c) {
-            const DeviceColumn &c0 = ne[0].columns[c];
-            bool all_idx = c0.IsIndexedStoreRef() && !c0.indexed_row_ids.Empty() && !c0.indexed_allow_null_sentinel && c0.logical_type == output_types[c];
-            bool all_fnn = c0.IsFlat() && !c0.IsNativeNested() && c0.dtype != TENZZA_DTYPE_VARCHAR && (!c0.has_nulls || c0.valid_bits.Empty()) && c0.logical_type == output_types[c];
-            for (size_t i = 1u; i < ne.size(); ++i) {
-                const DeviceColumn &ci = ne[i].columns[c];
-                if (all_idx && (!ci.IsIndexedStoreRef() || ci.indexed_row_ids.Empty() || ci.indexed_allow_null_sentinel || ci.logical_type != output_types[c] ||
-                    ci.storage_kind != c0.storage_kind || ci.ref_table_hash != c0.ref_table_hash || ci.ref_table_rows != c0.ref_table_rows || ci.ref_col_idx != c0.ref_col_idx)) all_idx = false;
-                if (all_fnn && (!ci.IsFlat() || ci.IsNativeNested() || ci.dtype != c0.dtype || (ci.has_nulls && !ci.valid_bits.Empty()) || ci.logical_type != output_types[c])) all_fnn = false;
-            }
-            if (all_idx) {
-                DeviceColumn dst = MakeStoreRefColumn(c0.logical_type, c0.dtype, c0.storage_kind, c0.ref_table_hash, c0.ref_table_rows, c0.ref_col_idx, c0.has_nulls, state.device_id);
-                dst.row_count = total_n; dst.indexed_allow_null_sentinel = false; dst.indexed_row_ids.Allocate(total_n * sizeof(int32_t), state.device_id);
-                uint64_t off = 0ULL;
-                for (size_t i = 0u; i < ne.size(); ++i) {
-                    dst.has_nulls = dst.has_nulls || ne[i].columns[c].has_nulls;
-                    CheckPrimStatus(DeviceMemcpyD2D(papi, dst.indexed_row_ids.As<int32_t>() + off, ne[i].columns[c].indexed_row_ids.Data(), ne[i].row_count * sizeof(int32_t), state.device_id), "ConcatDeviceTablesOnGpu:idx_d2d");
-                    off += ne[i].row_count; ne[i].columns[c] = DeviceColumn();
-                }
-                out.columns.push_back(std::move(dst));
-            } else if (all_fnn) {
-                const uint64_t eb = DTypeElementBytes(c0.dtype);
-                DeviceColumn dst = AllocateDeviceColumn(output_types[c], c0.dtype, total_n, 0ULL, false, state.device_id); dst.row_count = total_n; dst.has_nulls = false;
-                uint64_t off = 0ULL;
-                for (size_t i = 0u; i < ne.size(); ++i) {
-                    CheckPrimStatus(DeviceMemcpyD2D(papi, static_cast<uint8_t *>(dst.data.Data()) + off * eb, ne[i].columns[c].data.Data(), ne[i].row_count * eb, state.device_id), "ConcatDeviceTablesOnGpu:flat_d2d");
-                    off += ne[i].row_count; ne[i].columns[c] = DeviceColumn();
-                }
-                out.columns.push_back(std::move(dst));
-            } else {
-                std::vector<DeviceTable> cur; cur.reserve(ne.size());
-                const vector<LogicalType> st(1u, output_types[c]); const vector<ColumnBinding> sb(1u, ColumnBinding(0, 0));
-                for (size_t i = 0u; i < ne.size(); ++i) { DeviceTable t; t.row_count = ne[i].row_count; t.device_id = state.device_id; t.columns.push_back(std::move(ne[i].columns[c])); cur.push_back(std::move(t)); }
-                out.columns.push_back(std::move(pairwise_concat(cur, st, sb).columns[0]));
-            }
-        }
-        return out;
-    }
-    return pairwise_concat(ne, output_types, output_bindings);
+    DeviceTable out = table_concat_bridge::ConcatDeviceTablesOnGpu(
+        state.device_id, tables, output_types, output_bindings, cast_fn, &launches);
+    if (launches > 0ULL) state.RecordKernelLaunch(launches);
+    return out;
 }
 
 static bool HasExplicitCustomOrNormalizedAgg(const ExecNode &node) {
