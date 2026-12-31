@@ -107,6 +107,8 @@ struct StageCacheAux {
     StageCacheStats snap_stats{};
     uint32_t snap_current_gen_pending = 0u;
     std::function<bool(const StageCacheKey &, StageModuleHandle &)> try_lookup_mem;
+    std::function<StageCacheStatus(const StageCacheKey &, bool, StageModuleHandle &)>
+        try_lookup_hit_only;
 };
 
 struct StageCacheAuxRegistry {
@@ -245,6 +247,16 @@ bool TryStageCacheMemLookup(StageModuleCache &cache,
     }
 }
 
+// Single-read RAM -> disk/seed hit-only lookup (never enqueues async compilation).
+StageCacheStatus TryStageCacheHitOnlyLookup(StageModuleCache &cache, const StageCacheKey &key,
+                                            bool allow_seed, StageModuleHandle &module_out) noexcept {
+    module_out.reset();
+    auto aux = FindAux(&cache);
+    if (!aux || !aux->try_lookup_hit_only) return StageCacheStatus::STOPPED;
+    try { return aux->try_lookup_hit_only(key, allow_seed, module_out); }
+    catch (...) { module_out.reset(); return StageCacheStatus::STOPPED; }
+}
+
 void PopulateDefaultDiskCallbacks(StageCompileCallbacks &callbacks) {
     callbacks.load_disk_or_seed = [](const StageCacheKey &key,
                                      bool allow_seed,
@@ -289,6 +301,57 @@ StageModuleCache::StageModuleCache(std::size_t capacity,
             }
         }
         return false;
+    };
+    aux->try_lookup_hit_only = [this, aux_ptr = aux.get()](const StageCacheKey &key, bool allow_seed,
+                                                           StageModuleHandle &mod_out) -> StageCacheStatus {
+        mod_out.reset();
+        uint64_t gen = 0ULL; bool eff_seed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) return StageCacheStatus::STOPPED;
+            if (auto cached = completed_.Get(key)) {
+                if (cached->state == EntryState::Ready && cached->module) {
+                    ++stats_.hits; UpdateAuxSnapshotLocked(*aux_ptr, stats_, pending_.size(), worker_active_, generation_, stop_);
+                    mod_out = cached->module; return StageCacheStatus::HIT_MEM;
+                }
+                if (cached->state == EntryState::Failed) return StageCacheStatus::COMPILE_FAILED;
+            }
+            gen = generation_; eff_seed = allow_seed && !seed_bypassed_.load(std::memory_order_acquire);
+        }
+        if (!callbacks_.load_disk_or_seed || !callbacks_.load_binary || stopping_.load(std::memory_order_acquire)) return StageCacheStatus::STOPPED;
+        StageModuleHandle disk_mod; bool from_seed = false;
+        try {
+            std::vector<uint8_t> bytes;
+            if (callbacks_.load_disk_or_seed(key, eff_seed, bytes, from_seed) && !bytes.empty() && !stopping_.load(std::memory_order_acquire))
+                disk_mod = callbacks_.load_binary(key, bytes, stopping_);
+        } catch (...) { disk_mod.reset(); }
+        if (!disk_mod) return StageCacheStatus::STOPPED;
+        const StageCacheStatus hit_st = from_seed ? StageCacheStatus::HIT_SEED : StageCacheStatus::HIT_DISK;
+        std::shared_ptr<Entry> retired; StageModuleHandle discard_mod;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool is_stopping = stop_ || stopping_.load(std::memory_order_acquire);
+            if (is_stopping || gen != generation_) {
+                discard_mod = std::move(disk_mod);
+                if (is_stopping && aux_ptr->exiting_for_process_exit.load(std::memory_order_acquire) && discard_mod) aux_ptr->leaked_on_process_exit.push_back(std::move(discard_mod));
+                return StageCacheStatus::STOPPED;
+            }
+            if (auto cached = completed_.Get(key); cached && cached->state == EntryState::Ready && cached->module) {
+                ++stats_.hits; UpdateAuxSnapshotLocked(*aux_ptr, stats_, pending_.size(), worker_active_, generation_, stop_);
+                discard_mod = std::move(disk_mod); mod_out = cached->module; return StageCacheStatus::HIT_MEM;
+            }
+            auto entry = std::make_shared<Entry>(); entry->module = disk_mod; entry->state = EntryState::Ready; entry->resolved_status = hit_st;
+            if (from_seed) ++stats_.seed_hits; else ++stats_.disk_hits;
+            if (capacity_ > 0u) {
+                try {
+                    retired = completed_.Put(key, entry);
+                    if (retired) { ++stats_.evictions; if (retired->module && stats_.resident_modules > 0u) --stats_.resident_modules; }
+                    ++stats_.resident_modules;
+                } catch (...) {}
+            }
+            mod_out = std::move(disk_mod); UpdateAuxSnapshotLocked(*aux_ptr, stats_, pending_.size(), worker_active_, generation_, stop_);
+        }
+        retired.reset(); discard_mod.reset(); return hit_st;
     };
     UpdateAuxSnapshotLocked(*aux, stats_, 0u, false, generation_, stop_);
 }

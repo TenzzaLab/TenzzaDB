@@ -441,7 +441,8 @@ bool ExecuteStageBlockTopKOnTable(ExecRuntimeState &st, const ExecNode &node, co
     std::vector<TenzzaColumnView> cviews; cviews.reserve(cslots.size());
     for (size_t i = 0u; i < cslots.size(); ++i) {
         DeviceColumn col = ShareColumn(base.columns[cslots[i]]); if (col.IsNativeNested() || !IsFixed64TopKDType(col.dtype)) return false;
-        if (col.IsStoreRef() || col.IsTransientDict()) EnsureFlatOnGpu(col, st.device_id);
+        if ((col.IsStoreRef() || col.IsTransientDict()) &&
+            !(col.IsDirectStoreRef() && col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF)) EnsureFlatOnGpu(col, st.device_id);
         cviews.push_back(col.MakeView()); ctbl.columns.push_back(std::move(col));
     }
     std::vector<const TenzzaExprProgramDesc *> pptrs(oexprs.size(), nullptr);
@@ -482,6 +483,7 @@ bool ExecuteStageBlockTopKChildRoute(ExecRuntimeState &st, const ExecNode &node,
         if (!ord_slot[p] && !ast_analysis::IsNonThrowingExpr(*ch.expressions[p], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) return false;
     }
     DeviceTable btbl = ExecuteWssChildNode(st, *ch.children[0], ccb); EnsureHostTableUploadedToGpu(st, btbl);
+    ScopedStoreRefPinGuard base_pin_guard(btbl, nullptr);
     if (ExecuteStageBlockTopKOnTable(st, node, plan, btbl, iptrs, &ch, out_table)) return true;
     fb_child = ExecuteWssProjWithInput(st, ch, std::move(btbl)); has_fb = true; return false;
 }

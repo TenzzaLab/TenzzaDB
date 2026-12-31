@@ -402,6 +402,7 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
         uint32_t bk_col = 0u;
         uint8_t inline_mode = 0u;
         uint8_t is_signed = 0u;
+        bool is_ndf = false;
         bool dedup_build = false;
         tenzza::jit::StageProbeKind probe_kind = tenzza::jit::StageProbeKind::UNIQUE_INNER;
     };
@@ -411,10 +412,11 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
         if (sp.num_keys != 1u || !sp.keys) return TENZZA_JOIN_OK;
         const auto &ks = sp.keys[0];
         if (ks.cmp_op != TENZZA_JOIN_CMP_EQ || ks.collation_is_non_binary != 0u ||
-            ks.is_not_distinct_from != 0u || sp.is_not_distinct_from_mask != 0u ||
             ks.has_expr_key != 0u) {
             return TENZZA_JOIN_OK;
         }
+        const bool is_ndf =
+            (ks.is_not_distinct_from != 0u) || ((sp.is_not_distinct_from_mask & 1u) != 0u);
         if (ks.build_col_idx >= build_tables[s].num_cols || !build_tables[s].cols) {
             return TENZZA_JOIN_OK;
         }
@@ -452,6 +454,7 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
         bd.bk_col = ks.build_col_idx;
         bd.inline_mode = imode;
         bd.is_signed = IsSignedIntKeyDType(bcol.dtype) ? 1u : 0u;
+        bd.is_ndf = is_ndf;
         switch (sp.join_kind) {
         case TENZZA_JOIN_INNER: bd.probe_kind = tenzza::jit::StageProbeKind::UNIQUE_INNER; break;
         case TENZZA_JOIN_LEFT:  bd.probe_kind = tenzza::jit::StageProbeKind::UNIQUE_LEFT; break;
@@ -638,6 +641,9 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
         const uint32_t max_chain = h_meta[static_cast<size_t>(s) * 2u + 1u];
         max_observed_chain = std::max(max_observed_chain, max_chain);
 
+        if (bindings[s].is_ndf && b_has_null != 0u) {
+            return TENZZA_JOIN_OK;
+        }
         if (brows > 0ULL && !bindings[s].dedup_build && max_chain > 64u) {
             return TENZZA_JOIN_OK;
         }
@@ -712,7 +718,7 @@ int32_t TryExecuteStageProbeAgg(const TenzzaTableDesc *build_tables,
     probe_agg_desc.probes = probe_inputs.data();
     probe_agg_desc.agg_plan = &stage_agg_plan;
     probe_agg_desc.fused_expr_or_null = nullptr;
-    probe_agg_desc.ignore_min_rows = true;
+    probe_agg_desc.ignore_min_rows = tenzza::jit::ShouldBlockStageCompile();
 
     bool stage_handled = false;
     const TenzzaAggStatus stage_rc =

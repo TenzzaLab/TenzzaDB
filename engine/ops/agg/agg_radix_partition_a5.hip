@@ -1780,9 +1780,12 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
         !tenzza::runtime::IsSpecializationsDisabledEffective(nullptr)) {
         const uint64_t max_rows_bytes =
             static_cast<uint64_t>(AlignUp(static_cast<size_t>(n) * sizeof(uint32_t)));
+        const uint64_t rids64_bytes =
+            static_cast<uint64_t>(AlignUp(static_cast<size_t>(n) * sizeof(uint64_t)));
+        const uint64_t stage_total_bytes = max_rows_bytes + rids64_bytes + (256ULL << 10);
         TenzzaColumnView sc_views[tenzza::jit::kStageMaxKeys]{};
-        bool all_sc_ok = (max_rows_bytes <= eff_budget / 2ULL &&
-                          tracker.CanReserve(max_rows_bytes + 65536ULL));
+        bool all_sc_ok = (stage_total_bytes <= eff_budget / 2ULL &&
+                          tracker.CanReserve(stage_total_bytes));
         for (uint32_t k = 0u; all_sc_ok && k < ctx.keys.num_keys; ++k) {
             const TenzzaColumnView &kv = ctx.key_views[k];
             const GaggDeviceCol &gc = ctx.keys.cols[k];
@@ -1800,11 +1803,17 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                     if (gc.dtype == TENZZA_DTYPE_F32 || gc.dtype == TENZZA_DTYPE_F64) {
                         const uint8_t fw = (gc.dtype == TENZZA_DTYPE_F32) ? 4u : 8u;
                         if (gc.fixed_width != fw) { all_sc_ok = false; continue; }
-                    } else if (gc.fixed_width == 1u) { eff_dt = TENZZA_DTYPE_I8; }
-                    else if (gc.fixed_width == 2u) { eff_dt = TENZZA_DTYPE_I16; }
-                    else if (gc.fixed_width == 4u) { eff_dt = TENZZA_DTYPE_I32; }
-                    else if (gc.fixed_width == 8u) { eff_dt = TENZZA_DTYPE_I64; }
-                    else { all_sc_ok = false; continue; }
+                    } else if (gc.dtype == TENZZA_DTYPE_BOOL) {
+                        if (gc.fixed_width != 1u) { all_sc_ok = false; continue; }
+                        eff_dt = TENZZA_DTYPE_BOOL;
+                    } else {
+                        const bool is_u = (gc.dtype >= TENZZA_DTYPE_U8 && gc.dtype <= TENZZA_DTYPE_U64);
+                        if (gc.fixed_width == 1u) eff_dt = is_u ? TENZZA_DTYPE_U8 : TENZZA_DTYPE_I8;
+                        else if (gc.fixed_width == 2u) eff_dt = is_u ? TENZZA_DTYPE_U16 : TENZZA_DTYPE_I16;
+                        else if (gc.fixed_width == 4u) eff_dt = is_u ? TENZZA_DTYPE_U32 : TENZZA_DTYPE_I32;
+                        else if (gc.fixed_width == 8u) eff_dt = is_u ? TENZZA_DTYPE_U64 : TENZZA_DTYPE_I64;
+                        else { all_sc_ok = false; continue; }
+                    }
                 }
                 TenzzaColumnView v{};
                 v.d_data = const_cast<void *>(gc.data);

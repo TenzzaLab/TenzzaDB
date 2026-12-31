@@ -93,7 +93,8 @@ int32_t TryRunStageExprProject(const TenzzaExprProgramDesc *program,
                                uint32_t num_string_preds,
                                bool block_for_compile,
                                TenzzaColumnView *dst_out,
-                               int32_t device_id);
+                               int32_t device_id,
+                               bool enforce_row_floors = true);
 
 // Executes a StageIR FILTER_BITMASK kernel over FLAT and/or FIXED_COMP_REF columns with
 // conjunctive AND splitting, IN_LIST bitset/scan, and optional SIP Bloom + ZoneMap pushdown.

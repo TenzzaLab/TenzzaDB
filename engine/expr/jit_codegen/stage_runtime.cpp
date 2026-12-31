@@ -1016,6 +1016,10 @@ void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache,
 bool TryStageCacheMemLookup(StageModuleCache &cache,
                             const StageCacheKey &key,
                             StageModuleHandle &module_out) noexcept;
+StageCacheStatus TryStageCacheHitOnlyLookup(StageModuleCache &cache,
+                                            const StageCacheKey &key,
+                                            bool allow_seed,
+                                            StageModuleHandle &module_out) noexcept;
 
 StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                     const StageSignature &sig,
@@ -1078,14 +1082,15 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
             }
         }
     }
-    // 3. Cache-hit-only mode (!block && !allow_async_enqueue): serve RAM/disk/seed hits at
-    //    >= 4K rows while avoiding cold NVRTC enqueue on tiny/medium cold misses (< 64K rows).
+    // 3. Single-read cache-hit-only mode (!block && !allow_async_enqueue): serves RAM/disk/seed
+    //    hits at >= 4K rows with at most one disk/seed read and zero async compile enqueue.
     if (!block && !allow_async_enqueue) {
-        std::vector<uint8_t> pb; bool ps = false;
-        const bool disk_hit = !bypass_disk &&
-            (allow_seed ? LoadJitBinaryFromDiskOrSeed(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb, &ps)
-                        : LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb));
-        if (!disk_hit) return StageCacheStatus::STOPPED;
+        if (bypass_disk) return StageCacheStatus::STOPPED;
+        const StageCacheStatus hst = TryStageCacheHitOnlyLookup(cache, req.key, allow_seed, raw_handle);
+        if (StageCacheStatusHasModule(hst) && raw_handle) {
+            module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
+        }
+        return hst;
     }
     // 4. On RAM miss, warm libnvrtc/libhiprtc once before first genuine compile miss so
     //    StopStageCacheWorkerAtExit() sits above lazy RTC __cxa_atexit destructors (0 ms on seed/disk hits).
@@ -1342,7 +1347,7 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
     uint8_t next_reg = 0u;
     if (spec.filter_prog) {
         uint8_t pred_reg = kStageNoReg; int32_t pred_dt = -1;
-        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, true, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
         if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "TopK filter program must output BOOL");
         if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
     }
@@ -1351,7 +1356,7 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
     for (uint32_t k = 0u; k < spec.num_keys; ++k) {
         uint8_t kreg = kStageNoReg; int32_t kdt = spec.key_dtypes[k];
         if (spec.key_progs[k]) {
-            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], true, raw, next_reg, kreg, kdt, error_out)) return false;
+            if (!AppendBytecodeProgramToSSA(*spec.key_progs[k], resolved_cols, spec.key_col_maps[k], false, raw, next_reg, kreg, kdt, error_out)) return false;
         } else {
             if (spec.key_resolved_idx[k] >= resolved_cols.size()) return FailBuild(error_out, "TOPN_BLOCK key resolved index out of range");
             if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) return FailBuild(error_out, "StageIR SSA budget exceeded");

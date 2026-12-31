@@ -316,6 +316,9 @@ int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
         return TENZZA_SORT_OK;
     }
 
+    const bool block = ShouldBlockStageCompile() || IsStageTopNForced();
+    if (!block && rows < StageMinRowsThreshold()) return TENZZA_SORT_OK;
+
     StageGpuColTable col_tbl{};
     col_tbl.row_count = rows;
     col_tbl.device_id = device_id;
@@ -369,6 +372,7 @@ int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
     StageBuiltPlan built{};
     std::string err;
     if (!BuildTopKStage(tspec, col_tbl.host_inputs, built, err)) return TENZZA_SORT_OK;
+    if (built.canonical_ir.num_string_preds != 0u) return TENZZA_SORT_OK;
 
     int prev_dev = -1;
     (void)hipGetDevice(&prev_dev);
@@ -382,10 +386,10 @@ int32_t TryRunStageBlockTopKWithFilter(const TenzzaTableDesc *input_table,
     arch = prop.gcnArchName;
 #endif
 
-    const bool block = ShouldBlockStageCompile() || IsStageTopNForced();
+    const bool allow_enqueue = block || (rows >= StageColdCompileMinRowsThreshold());
     std::shared_ptr<CompiledJitModule> module;
-    const StageCacheStatus cst =
-        AcquireStageModule(built.canonical_ir, built.signature, device_id, arch, block, module);
+    const StageCacheStatus cst = AcquireStageModule(
+        built.canonical_ir, built.signature, device_id, arch, block, module, true, allow_enqueue);
     if (!StageCacheStatusHasModule(cst) || !module) return TENZZA_SORT_OK;
 
     StageKernelColsHost h_kcols{};

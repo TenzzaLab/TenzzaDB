@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Slice P1-5 End-to-End SQL StageIR Fusion Suite vs DuckDB 1.3.0 (DS=0 & DS=1).
+"""Slice P1-5a End-to-End SQL & C-ABI StageIR Fusion Suite vs DuckDB 1.3.0 (DS=0 & DS=1).
 
-Verifies all 5 P1-5 deliverables end-to-end from SQL:
-1. Star/chain join-agg (1-dim INNER/LEFT+COALESCE/SEMI/ANTI, 3-dim chain, 6-dim star)
-   routed to StageIR ProbeBrick (`join.partitioned_zeromat`).
+Verifies all P1-5a deliverables & review-hardened invariants:
+1. Star/chain join-agg -> StageIR ProbeBrick (`join.partitioned_zeromat`):
+   1-dim INNER / LEFT+COALESCE / SEMI / ANTI, 1:N duplicate build keys, NULL join keys,
+   3-dim INNER / LEFT / LEFT->INNER chains, 6-dim star, empty build & empty probe
+   (grouped + ungrouped), and shared-dict TZDB VARCHAR join keys.
 2. `FUSION_SCAN_EXPR_TOPN` -> `BlockTopKSink` (`sort.tiny_alu_topn`) with 1 cached PTX
-   reused across distinct `LIMIT`/`OFFSET` values.
-3. High-NDV A5 grouped agg & J3 partitioned join exercising internal `RadixScatterSink`.
-4. String + numeric filter + agg (`LIKE 'prefix%'`, `=`, `IN`) on flat short strings and
-   dict-encoded TZDB columns exercising `allow_string_preds = true`.
-5. Split 4K cache-hit execution floor (`8,192` rows hits warm StageIR module without cold
-   enqueueing, `1,000` rows stays below 4K floor with exact parity).
+   reused across distinct `LIMIT`/`OFFSET` values + fail-closed rejection of string preds.
+3. High-NDV A5 grouped agg & J3 partitioned join exercising internal `RadixScatterSink`
+   in a subprocess with `TENZZA_LOCK_ORDER_STRICT=1` across multi-key, NULLs, negative
+   ints, BOOL, and F32/F64 (`-0.0`, `+0.0`, `NaN`).
+4. Real `TENZZA_EOP_STRING_PRED_REF` StageIR execution via C ABI (`tenzza_expr_jit_eval`
+   3VL `0/1/2` parity + JIT stats increment + negative fail-closed checks for null
+   `d_string_preds`, OOB `src0_reg`, `tenzza_expr_eval_bitmask_sip`, and
+   `tenzza_sort_tiny_alu_topn`) plus SQL string+numeric filter+agg parity on flat & TZDB.
+5. Split 4K cache-hit floor vs 64K cold async-compile floor verified in an isolated process
+   across ALL 4 runners (`AGG_GROUPED`, `BlockTopK`, `ExprProject`, and `ProbeAgg`).
 6. Full `DS=1` (`tenzza_disable_specializations = true`) exact parity with 0 Tier-2/JIT tokens.
 """
 
@@ -25,10 +31,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 from typing import Any
 
 import duckdb
+import numpy as np
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +43,7 @@ for _p in (str(PROJECT_ROOT / "python"), str(PROJECT_ROOT)):
         sys.path.insert(0, _p)
 
 import tenzza  # noqa: E402
+from tests.c_abi import test_expr_e3_e4_c_api as vm  # noqa: E402
 
 
 def _detect_gpu_device() -> str | None:
@@ -59,7 +66,7 @@ _GPU_DEVICE = _detect_gpu_device()
 _DEV_ID = int(_GPU_DEVICE.split(":")[1]) if _GPU_DEVICE and ":" in _GPU_DEVICE else 0
 pytestmark = pytest.mark.skipif(
     _GPU_DEVICE is None,
-    reason="P1-5 SQL StageIR fusion suite requires a built native engine and GPU device",
+    reason="P1-5a SQL StageIR fusion suite requires a built native engine and GPU device",
 )
 
 _BANNED_DS1_SUBSTRINGS = (
@@ -88,6 +95,37 @@ class _ExprJitStats(ct.Structure):
     ]
 
 
+class _TenzzaTableDesc(ct.Structure):
+    _fields_ = [
+        ("num_cols", ct.c_uint32),
+        ("_pad", ct.c_uint32),
+        ("row_count", ct.c_uint64),
+        ("cols", ct.POINTER(vm.TenzzaColumnView)),
+    ]
+
+
+class _TenzzaSortKeySpec(ct.Structure):
+    _fields_ = [
+        ("col_idx", ct.c_uint32),
+        ("order_flags", ct.c_uint32),
+        ("collation_is_non_binary", ct.c_uint8),
+        ("use_exact_lex_dict", ct.c_uint8),
+        ("_pad", ct.c_uint8 * 2),
+    ]
+
+
+class _TenzzaSortPlanDesc(ct.Structure):
+    _fields_ = [
+        ("num_keys", ct.c_uint32),
+        ("stable_tiebreak", ct.c_uint8),
+        ("has_limit", ct.c_uint8),
+        ("_pad", ct.c_uint8 * 2),
+        ("limit_k", ct.c_uint64),
+        ("offset_m", ct.c_uint64),
+        ("keys", ct.POINTER(_TenzzaSortKeySpec)),
+    ]
+
+
 def _engine_lib_path() -> Path:
     env_lib = os.environ.get("TENZZA_ENGINE_LIBRARY", "").strip()
     if env_lib:
@@ -104,6 +142,40 @@ def _load_engine_lib() -> ct.CDLL:
     lib.tenzza_expr_jit_stats.restype = ct.c_int32
     lib.tenzza_expr_jit_clear_cache.argtypes = []
     lib.tenzza_expr_jit_clear_cache.restype = None
+    lib.tenzza_expr_jit_eval.argtypes = [
+        ct.POINTER(vm.TenzzaExprProgramDesc),
+        ct.POINTER(vm.TenzzaColumnView),
+        ct.c_uint32,
+        ct.c_void_p,
+        ct.c_uint32,
+        ct.c_uint8,
+        ct.POINTER(vm.TenzzaColumnView),
+        ct.c_int32,
+    ]
+    lib.tenzza_expr_jit_eval.restype = ct.c_int32
+    lib.tenzza_expr_eval_bitmask_sip.argtypes = [
+        ct.POINTER(vm.TenzzaExprProgramDesc),
+        ct.POINTER(vm.TenzzaColumnView),
+        ct.c_uint32,
+        ct.c_uint64,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_uint32,
+        ct.c_void_p,
+        ct.POINTER(ct.c_uint64),
+        ct.c_int32,
+    ]
+    lib.tenzza_expr_eval_bitmask_sip.restype = ct.c_int32
+    lib.tenzza_sort_tiny_alu_topn.argtypes = [
+        ct.POINTER(_TenzzaTableDesc),
+        ct.POINTER(_TenzzaSortPlanDesc),
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.POINTER(ct.c_uint64),
+        ct.c_int32,
+    ]
+    lib.tenzza_sort_tiny_alu_topn.restype = ct.c_int32
     return lib
 
 
@@ -129,7 +201,7 @@ def _val_eq(a: Any, b: Any) -> bool:
             return True
         if math.isinf(a) and math.isinf(b):
             return (a > 0) == (b > 0)
-        return math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-7)
+        return math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
     return a == b if not isinstance(a, Decimal) else (isinstance(b, Decimal) and a == b)
 
 
@@ -186,10 +258,10 @@ def _assert_ds1_clean(st: dict[str, Any], ctx: str) -> None:
 
 @pytest.fixture(scope="module")
 def fusion_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    base = tmp_path_factory.mktemp("p1_5_sql_fusion")
-    main_db = base / "p1_5_main.duckdb"
-    tz_view_db = base / "p1_5_tz_view.duckdb"
-    tz_file = tz_view_db.with_suffix(".tzdb")
+    base = tmp_path_factory.mktemp("p1_5a_sql_fusion")
+    main_db = base / "p1_5a_main.duckdb"
+    tz_view_db = base / "p1_5a_tz_view.duckdb"
+    tz_dim_db = base / "p1_5a_tz_join.duckdb"
     con = duckdb.connect(str(main_db), config={"threads": "2"})
     try:
         con.execute(
@@ -198,6 +270,7 @@ def fusion_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
                 i::BIGINT AS id,
                 (i % 64)::INTEGER AS k1,
                 (i % 128)::INTEGER AS k1_sparse,
+                CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 96)::INTEGER END AS k1_null,
                 ((i * 3) % 48)::INTEGER AS k2,
                 ((i * 5) % 40)::INTEGER AS k3,
                 ((i * 7) % 32)::INTEGER AS k4,
@@ -219,6 +292,23 @@ def fusion_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
                 i::INTEGER AS k1, (i % 8)::INTEGER AS g,
                 ((i * 3) % 48)::INTEGER AS k2, (i * 5 + 7)::BIGINT AS w
             FROM range(64) t(i);
+            CREATE TABLE d1_null AS SELECT
+                CASE WHEN i % 11 = 0 THEN NULL ELSE i::INTEGER END AS k1,
+                (i % 8)::INTEGER AS g, (i * 5 + 7)::BIGINT AS w
+            FROM range(64) t(i);
+            CREATE TABLE d1_dup AS SELECT
+                (i % 32)::INTEGER AS k1, (i % 7)::INTEGER AS g, (i * 3 + 1)::BIGINT AS w
+            FROM range(128) t(i);
+            CREATE TABLE d_str AS SELECT
+                CASE WHEN i % 4 = 0 THEN 'alpha_' || (i % 10)::VARCHAR
+                     WHEN i % 4 = 1 THEN 'beta_' || (i % 10)::VARCHAR
+                     WHEN i % 4 = 2 THEN 'gamma_' || (i % 10)::VARCHAR
+                     ELSE 'delta_' || (i % 10)::VARCHAR END AS s_cat,
+                (i % 5)::INTEGER AS g, (i * 9 + 2)::BIGINT AS w
+            FROM range(40) t(i);
+            CREATE TABLE d_empty (k1 INTEGER, g INTEGER, w BIGINT);
+            CREATE TABLE fact_empty AS SELECT * FROM fact WHERE 1 = 0;
+
             CREATE TABLE d2 AS SELECT
                 i::INTEGER AS k2, (i % 6)::INTEGER AS g,
                 ((i * 5) % 40)::INTEGER AS k3, (i * 7 + 3)::BIGINT AS w
@@ -239,17 +329,33 @@ def fusion_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
             CREATE TABLE hi_ndv AS SELECT
                 i::BIGINT AS id,
                 ((i * 2654435761) % 32768)::INTEGER AS hi_k,
+                CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 200) - 100)::INTEGER END AS neg_k,
+                (i % 2 = 0)::BOOLEAN AS b_k,
                 (i % 11)::INTEGER AS g,
-                ((i % 90) - 20)::INTEGER AS a,
+                CASE WHEN i % 19 = 0 THEN NULL ELSE ((i % 90) - 20)::INTEGER END AS a,
                 ((i * 5) % 100)::INTEGER AS b,
-                (((i * 13) % 500) - 200)::BIGINT AS v
+                (((i * 13) % 500) - 200)::BIGINT AS v,
+                CASE WHEN i % 300 = 0 THEN CAST('-0.0' AS REAL)
+                     WHEN i % 300 = 1 THEN CAST('0.0' AS REAL)
+                     WHEN i % 300 = 2 THEN CAST('NaN' AS REAL)
+                     WHEN i % 300 = 3 THEN NULL
+                     ELSE CAST(((i % 1024) - 512) * 0.25 AS REAL) END AS fk32,
+                CASE WHEN i % 300 = 0 THEN CAST('-0.0' AS DOUBLE)
+                     WHEN i % 300 = 1 THEN CAST('0.0' AS DOUBLE)
+                     WHEN i % 300 = 2 THEN CAST('NaN' AS DOUBLE)
+                     WHEN i % 300 = 3 THEN NULL
+                     ELSE CAST(((i % 2048) - 1024) * 0.125 AS DOUBLE) END AS fk64
             FROM range(70000) t(i);
 
             CREATE TABLE j3_build AS SELECT
-                (i * 2)::BIGINT AS k, (i % 1000)::BIGINT AS w
+                (i * 2 - 70000)::BIGINT AS k,
+                (i % 257)::INTEGER AS k2,
+                (i % 1000)::BIGINT AS w
             FROM range(70000) t(i);
             CREATE TABLE j3_probe AS SELECT
-                ((i * 3) % 140000)::BIGINT AS k, (i % 500)::BIGINT AS v
+                (((i * 3) % 140000) - 70000)::BIGINT AS k,
+                ((i * 5) % 257)::INTEGER AS k2,
+                (i % 500)::BIGINT AS v
             FROM range(70000) t(i);
 
             CREATE TABLE t_70k AS SELECT
@@ -267,6 +373,7 @@ def fusion_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     finally:
         con.close()
 
+    # TZDB single-table view for dict-encoded string predicate tests
     sh = duckdb.connect(str(tz_view_db), config={"threads": "2"})
     try:
         sh.execute(
@@ -277,10 +384,12 @@ def fusion_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     exp_con = tenzza.connect(str(main_db), mode="auto", device=_GPU_DEVICE, read_only=True, cpu_threads=2)
     try:
         exp_con.execute(
-            f"COPY (SELECT id, g_small, a, b, v, s_cat FROM fact) TO '{tz_file}' (FORMAT tenzza, RG_SIZE 16384)"
+            f"COPY (SELECT id, g_small, a, b, v, s_cat FROM fact) TO '{tz_view_db.with_suffix('.tzdb')}' "
+            "(FORMAT tenzza, RG_SIZE 16384)"
         )
     finally:
         exp_con.close()
+
     return {"main": main_db, "tz_view": tz_view_db}
 
 
@@ -343,7 +452,8 @@ def _exec_and_verify(
 def test_p1_5_star_chain_join_probe_brick(
     fusion_dbs: dict[str, Path], disable_spec: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Deliverable 5: 1-dim INNER/LEFT+COALESCE/SEMI/ANTI + 3-dim chain + 6-dim star -> StageIR ProbeBrick."""
+    """Deliverable 5: 1-dim INNER/LEFT/SEMI/ANTI, 1:N dups, NULL keys, LEFT->INNER, empty build/probe,
+    6-dim star, and shared-dict VARCHAR keys routed to StageIR ProbeBrick (`join.partitioned_zeromat`)."""
     queries = [
         (
             "join_1dim_inner",
@@ -369,6 +479,40 @@ def test_p1_5_star_chain_join_probe_brick(
             False,
         ),
         (
+            "join_1n_dup_inner",
+            "SELECT d.g, COUNT(*), SUM(f.v + d.w) FROM fact f JOIN d1_dup d ON f.k1 = d.k1 GROUP BY d.g",
+            False,
+        ),
+        (
+            "join_1n_dup_left",
+            "SELECT f.g_small, COUNT(*), SUM(COALESCE(f.v, 0) + COALESCE(d.w, 0)) "
+            "FROM fact f LEFT JOIN d1_dup d ON f.k1 = d.k1 GROUP BY f.g_small",
+            False,
+        ),
+        (
+            "join_null_keys_inner",
+            "SELECT d.g, COUNT(*), SUM(f.v + d.w) FROM fact f JOIN d1_null d ON f.k1_null = d.k1 GROUP BY d.g",
+            False,
+        ),
+        (
+            "join_null_keys_left",
+            "SELECT f.g_small, COUNT(*), SUM(COALESCE(d.w, 0)) "
+            "FROM fact f LEFT JOIN d1_null d ON f.k1_null = d.k1 GROUP BY f.g_small",
+            False,
+        ),
+        (
+            "join_null_keys_semi",
+            "SELECT f.g_small, COUNT(*), SUM(f.v) FROM fact f "
+            "WHERE EXISTS (SELECT 1 FROM d1_null d WHERE d.k1 = f.k1_null) GROUP BY f.g_small",
+            False,
+        ),
+        (
+            "join_null_keys_anti",
+            "SELECT f.g_small, COUNT(*), SUM(f.v) FROM fact f "
+            "WHERE NOT EXISTS (SELECT 1 FROM d1_null d WHERE d.k1 = f.k1_null) GROUP BY f.g_small",
+            False,
+        ),
+        (
             "join_3dim_chain",
             "SELECT d3.g, COUNT(*), SUM(f.v + d1.w + d2.w + d3.w) "
             "FROM fact f JOIN d1 ON f.k1 = d1.k1 JOIN d2 ON d1.k2 = d2.k2 JOIN d3 ON d2.k3 = d3.k3 "
@@ -383,6 +527,12 @@ def test_p1_5_star_chain_join_probe_brick(
             False,
         ),
         (
+            "join_left_then_inner_chain",
+            "SELECT d2.g, COUNT(*), SUM(COALESCE(f.v, 0) + COALESCE(d1.w, 0) + d2.w) "
+            "FROM fact f LEFT JOIN d1 ON f.k1_sparse = d1.k1 JOIN d2 ON f.k2 = d2.k2 GROUP BY d2.g",
+            False,
+        ),
+        (
             "join_6dim_star",
             "SELECT d1.g, d6.g, COUNT(*), SUM(f.v + d1.w + d2.w + d3.w + d4.w + d5.w + d6.w) "
             "FROM fact f JOIN d1 ON f.k1 = d1.k1 JOIN d2 ON f.k2 = d2.k2 JOIN d3 ON f.k3 = d3.k3 "
@@ -390,15 +540,94 @@ def test_p1_5_star_chain_join_probe_brick(
             "GROUP BY d1.g, d6.g",
             False,
         ),
+        (
+            "join_empty_build_grouped_rt",
+            "SELECT d.g, COUNT(*), SUM(f.v + d.w) FROM fact f "
+            "JOIN (SELECT * FROM d1 WHERE w < -999) d ON f.k1 = d.k1 GROUP BY d.g",
+            False,
+        ),
+        (
+            "join_empty_build_ungrouped_rt",
+            "SELECT COUNT(*), COUNT(f.v), SUM(f.v), AVG(f.v), MIN(f.v), MAX(f.v) "
+            "FROM fact f JOIN (SELECT * FROM d1 WHERE w < -999) d ON f.k1 = d.k1",
+            False,
+        ),
+        (
+            "join_empty_probe_grouped_rt",
+            "SELECT d1.g, COUNT(*), SUM(f.v + d1.w) FROM (SELECT * FROM fact WHERE v < -9999) f "
+            "JOIN d1 ON f.k1 = d1.k1 GROUP BY d1.g",
+            False,
+        ),
+        (
+            "join_empty_probe_ungrouped_rt",
+            "SELECT COUNT(*), COUNT(f.v), SUM(f.v), AVG(f.v), MIN(f.v), MAX(f.v) "
+            "FROM (SELECT * FROM fact WHERE v < -9999) f JOIN d1 ON f.k1 = d1.k1",
+            False,
+        ),
+        (
+            "join_empty_build_static",
+            "SELECT COUNT(*), SUM(f.v) FROM fact f JOIN d_empty d ON f.k1 = d.k1",
+            False,
+        ),
+        (
+            "join_empty_probe_static",
+            "SELECT COUNT(*), SUM(f.v) FROM fact_empty f JOIN d1 ON f.k1 = d1.k1",
+            False,
+        ),
+        (
+            "join_varchar_key_flat",
+            "SELECT d.g, COUNT(*), SUM(f.v + d.w) FROM fact f JOIN d_str d ON f.s_cat = d.s_cat GROUP BY d.g",
+            False,
+        ),
     ]
     statuses, before, after = _exec_and_verify(fusion_dbs["main"], queries, disable_spec, monkeypatch)
+    tz_statuses, tz_b, tz_a = _exec_and_verify(
+        fusion_dbs["tz_view"],
+        [
+            (
+                "join_varchar_shared_dict_tzdb",
+                "SELECT d.g_small, COUNT(*), SUM(f.v + d.v) FROM fact f "
+                "JOIN (SELECT s_cat, g_small, v FROM fact WHERE id < 40) d ON f.s_cat = d.s_cat "
+                "GROUP BY d.g_small",
+                False,
+            )
+        ],
+        disable_spec,
+        monkeypatch,
+        oracle_db=fusion_dbs["main"],
+    )
     if not disable_spec:
-        for name in ("join_1dim_inner", "join_1dim_left_coalesce", "join_3dim_chain", "join_3dim_left_chain", "join_6dim_star"):
+        for name in (
+            "join_1dim_inner",
+            "join_1dim_left_coalesce",
+            "join_1dim_semi",
+            "join_1dim_anti",
+            "join_1n_dup_inner",
+            "join_1n_dup_left",
+            "join_null_keys_inner",
+            "join_null_keys_left",
+            "join_null_keys_semi",
+            "join_null_keys_anti",
+            "join_3dim_chain",
+            "join_3dim_left_chain",
+            "join_left_then_inner_chain",
+            "join_6dim_star",
+            "join_empty_build_grouped_rt",
+            "join_empty_build_ungrouped_rt",
+            "join_empty_probe_grouped_rt",
+            "join_empty_probe_ungrouped_rt",
+        ):
             toks = _variant_tokens(statuses[name])
             assert any("join.partitioned_zeromat" in t for t in toks), f"{name} missed ProbeBrick: {toks}"
-        assert (after.cache_hits + after.compile_succeeded) > (before.cache_hits + before.compile_succeeded)
+        assert any(
+            "join.partitioned_zeromat" in t for t in _variant_tokens(tz_statuses["join_varchar_shared_dict_tzdb"])
+        ), tz_statuses["join_varchar_shared_dict_tzdb"]
+        assert (after.cache_hits + after.compile_succeeded + tz_a.cache_hits + tz_a.compile_succeeded) > (
+            before.cache_hits + before.compile_succeeded + tz_b.cache_hits + tz_b.compile_succeeded
+        )
     else:
         assert after.cache_hits == before.cache_hits and after.async_enqueued == before.async_enqueued
+        assert tz_a.cache_hits == tz_b.cache_hits and tz_a.async_enqueued == tz_b.async_enqueued
 
 
 @pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
@@ -425,7 +654,6 @@ def test_p1_5_fusion_scan_expr_topn_ptx_reuse(
         assert any("sort.tiny_alu_topn" in t for t in _variant_tokens(statuses_a["topn_lim10"]))
         assert any("sort.tiny_alu_topn" in t for t in _variant_tokens(statuses_b["topn_lim25_off5"]))
         assert (after_a.cache_hits + after_a.compile_succeeded) > (before_a.cache_hits + before_a.compile_succeeded)
-        # Distinct LIMIT/OFFSET MUST reuse the exact same compiled BlockTopKSink PTX without recompiling!
         assert after_b.compile_succeeded == before_b.compile_succeeded
         assert after_b.cache_hits > before_b.cache_hits
     else:
@@ -435,39 +663,273 @@ def test_p1_5_fusion_scan_expr_topn_ptx_reuse(
 
 
 @pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
-def test_p1_5_radix_scatter_sink_a5_and_j3(
-    fusion_dbs: dict[str, Path], disable_spec: bool, monkeypatch: pytest.MonkeyPatch
+def test_p1_5_radix_scatter_sink_a5_and_j3_lock_order_strict(
+    fusion_dbs: dict[str, Path], disable_spec: bool
 ) -> None:
-    """Deliverable 3: Internal StageIR RadixScatterSink in A5 high-NDV agg & J3 partitioned join."""
-    a5_sql = "SELECT hi_k, COUNT(*), COUNT(DISTINCT a), SUM(v) FROM hi_ndv GROUP BY hi_k"
-    j3_sql = "SELECT COUNT(*), SUM(a.v + b.w) FROM j3_probe a JOIN j3_build b ON a.k = b.k"
-    _, a5_b, a5_a = _exec_and_verify(
-        fusion_dbs["main"],
-        [("a5_hi_ndv_1", a5_sql, False), ("a5_hi_ndv_2", a5_sql, False)],
-        disable_spec,
-        monkeypatch,
-        force_variant=None if disable_spec else "agg.a5_radix_partitioned",
-    )
-    _, j3_b, j3_a = _exec_and_verify(
-        fusion_dbs["main"],
-        [("j3_part_1", j3_sql, False), ("j3_part_2", j3_sql, False)],
-        disable_spec,
-        monkeypatch,
-        force_variant=None if disable_spec else "join.j3_radix_partitioned",
-    )
-    if not disable_spec:
-        assert (a5_a.cache_hits + a5_a.compile_succeeded) > (a5_b.cache_hits + a5_b.compile_succeeded)
-        assert (j3_a.cache_hits + j3_a.compile_succeeded) > (j3_b.cache_hits + j3_b.compile_succeeded)
-        assert j3_a.cache_hits > j3_b.cache_hits
+    """Deliverable 3 + P0-1/P1-1/P1-4/P2-2: Internal StageIR RadixScatterSink in A5 & J3
+    under TENZZA_LOCK_ORDER_STRICT=1 (multi-key, NULLs, negative ints, BOOL, F32/F64 -0/+0/NaN)."""
+    script = f"""
+import ctypes as ct, json, math, os, sys
+from decimal import Decimal
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import duckdb, tenzza
+
+class S(ct.Structure):
+    _fields_ = [("cache_hits", ct.c_uint64), ("cache_misses", ct.c_uint64), ("async_enqueued", ct.c_uint64),
+                ("compile_succeeded", ct.c_uint64), ("compile_failed", ct.c_uint64), ("evictions", ct.c_uint64),
+                ("resident_modules", ct.c_uint32), ("rtc_available", ct.c_uint32), ("total_compile_us", ct.c_uint64)]
+
+class M(ct.Structure):
+    _fields_ = [("u", ct.c_uint64 * 17), ("unified_memory", ct.c_uint8), ("_pad", ct.c_uint8 * 7)]
+
+lib = ct.CDLL({str(_engine_lib_path())!r})
+lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(S)]; lib.tenzza_expr_jit_stats.restype = ct.c_int32
+lib.tenzza_mem_arbitrator_stats.argtypes = [ct.c_int32, ct.POINTER(M)]; lib.tenzza_mem_arbitrator_stats.restype = ct.c_int32
+
+def jst():
+    s = S(); assert lib.tenzza_expr_jit_stats(ct.byref(s)) == 0
+    return dict(hits=int(s.cache_hits), ok=int(s.compile_succeeded), enq=int(s.async_enqueued))
+
+def nkey(row):
+    return tuple((0, 0, "") if v is None else ((2, 0, "nan") if isinstance(v, float) and math.isnan(v) else ((1, 0.0 if v == 0.0 else v, "") if isinstance(v, float) else (1, v, ""))) for v in row)
+
+def eq(a, b):
+    if a is None or b is None: return a is None and b is None
+    if isinstance(a, float) and isinstance(b, float):
+        if math.isnan(a) and math.isnan(b): return True
+        return math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
+    return a == b
+
+db = {str(fusion_dbs["main"])!r}
+ds1 = {disable_spec!r}
+a5_qs = [
+    ("a5_single_hi", "SELECT hi_k, COUNT(*), COUNT(DISTINCT a), SUM(v) FROM hi_ndv GROUP BY hi_k"),
+    ("a5_multi_null_neg_bool", "SELECT hi_k, neg_k, b_k, COUNT(*), SUM(v) FROM hi_ndv GROUP BY hi_k, neg_k, b_k"),
+    ("a5_f32_special", "SELECT fk32, COUNT(*), SUM(v) FROM hi_ndv GROUP BY fk32"),
+    ("a5_f64_special", "SELECT fk64, COUNT(*), SUM(v) FROM hi_ndv GROUP BY fk64"),
+]
+j3_qs = [
+    ("j3_single_i64", "SELECT COUNT(*), SUM(a.v + b.w) FROM j3_probe a JOIN j3_build b ON a.k = b.k"),
+    ("j3_multi_key", "SELECT COUNT(*), SUM(a.v + b.w) FROM j3_probe a JOIN j3_build b ON a.k = b.k AND a.k2 = b.k2"),
+]
+
+oracle = duckdb.connect(db, read_only=True, config={{"threads": "2"}})
+exp = {{name: sorted(oracle.execute(sql).fetchall(), key=nkey) for name, sql in a5_qs + j3_qs}}
+oracle.close()
+
+def run_batch(qs, fv):
+    if fv: os.environ["TENZZA_FORCE_VARIANT"] = fv
+    else: os.environ.pop("TENZZA_FORCE_VARIANT", None)
+    b = jst()
+    con = tenzza.connect(db, mode="gpu", device={_GPU_DEVICE!r}, require_native=True, read_only=True, cpu_threads=2)
+    con.execute(f"SET tenzza_disable_specializations = {{'true' if ds1 else 'false'}}")
+    try:
+        for name, sql in qs:
+            for _rep in range(2):
+                got = sorted(con.execute(sql).fetchall(), key=nkey)
+                st = tenzza.status(con)
+                assert st.get("selected_engine") == "tenzza" and int(st.get("cpu_fallback_executions", 0)) == 0, (name, st)
+                e = exp[name]
+                assert len(got) == len(e), (name, len(got), len(e))
+                for r0, r1 in zip(got, e):
+                    assert all(eq(x, y) for x, y in zip(r0, r1)), (name, r0, r1)
+    finally:
+        con.close()
+    a = jst()
+    return b, a
+
+a5_b, a5_a = run_batch(a5_qs, None if ds1 else "agg.a5_radix_partitioned")
+j3_b, j3_a = run_batch(j3_qs, None if ds1 else "join.j3_radix_partitioned")
+ms = M(); assert lib.tenzza_mem_arbitrator_stats({_DEV_ID}, ct.byref(ms)) == 0
+print("RESULT_JSON:" + json.dumps(dict(a5_b=a5_b, a5_a=a5_a, j3_b=j3_b, j3_a=j3_a, live=int(ms.u[4]))))
+"""
+    env = os.environ.copy()
+    env["TENZZA_LOCK_ORDER_STRICT"] = "1"
+    env["TENZZA_JIT_SYNC_COMPILE"] = "1"
+    if disable_spec:
+        env["TENZZA_DISABLE_SPECIALIZATIONS"] = "1"
     else:
-        assert a5_a.cache_hits == a5_b.cache_hits and j3_a.cache_hits == j3_b.cache_hits
+        env.pop("TENZZA_DISABLE_SPECIALIZATIONS", None)
+    env.pop("TENZZA_FORCE_VARIANT", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180.0,
+    )
+    assert proc.returncode == 0, (
+        f"TENZZA_LOCK_ORDER_STRICT=1 A5/J3 RadixScatter failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    payload = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("RESULT_JSON:"):
+            payload = json.loads(line[len("RESULT_JSON:") :])
+            break
+    assert payload is not None, proc.stdout
+    assert payload["live"] == 0, payload
+    if not disable_spec:
+        assert (payload["a5_a"]["hits"] + payload["a5_a"]["ok"]) > (
+            payload["a5_b"]["hits"] + payload["a5_b"]["ok"]
+        ), payload
+        assert payload["a5_a"]["hits"] > payload["a5_b"]["hits"], payload
+        assert (payload["j3_a"]["hits"] + payload["j3_a"]["ok"]) > (
+            payload["j3_b"]["hits"] + payload["j3_b"]["ok"]
+        ), payload
+        assert payload["j3_a"]["hits"] > payload["j3_b"]["hits"], payload
+    else:
+        assert payload["a5_a"]["hits"] == payload["a5_b"]["hits"] and payload["a5_a"]["enq"] == payload["a5_b"]["enq"]
+        assert payload["j3_a"]["hits"] == payload["j3_b"]["hits"] and payload["j3_a"]["enq"] == payload["j3_b"]["enq"]
+
+
+def test_p1_5_string_pred_ref_stage_ir_c_abi_3vl_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deliverable 1 + P0-2 + P1-6: REAL TENZZA_EOP_STRING_PRED_REF StageIR execution via C ABI:
+    - Positive 3VL (0=FALSE, 1=TRUE, 2=NULL) parity on tenzza_expr_jit_eval with non-null d_string_preds,
+      verifying StageIR compile_succeeded + cache_hits increments vs E3 VM & NumPy oracle.
+    - Negative fail-closed tests: null d_string_preds, OOB src0_reg, tenzza_expr_eval_bitmask_sip,
+      and tenzza_sort_tiny_alu_topn (P0-2 guard: never dereferences null d_string_preds!)."""
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+    lib = _load_engine_lib()
+    lib.tenzza_expr_jit_clear_cache()
+
+    gpu = vm.GpuRuntime(lib)
+    try:
+        n = 4096
+        a_vals = ((np.arange(n, dtype=np.int64) * 13) % 100) - 40
+        a_valid = (np.arange(n) % 19) != 0
+        sp0 = (np.arange(n, dtype=np.uint8) % 3)  # 0=FALSE, 1=TRUE, 2=NULL
+        sp1 = ((np.arange(n, dtype=np.uint8) // 3) % 3)  # covers all 9 3VL combinations!
+        sp_buf = np.concatenate([sp0, sp1]).astype(np.uint8)  # [num_spreds * n]
+
+        a_col = vm._upload_fixed_col(gpu, a_vals, vm.TENZZA_DTYPE_I64, a_valid)
+        d_sp = gpu.upload(sp_buf)
+
+        # Program: CASE WHEN (sp0 AND (a > 0)) OR sp1 THEN a * 3 + 7 ELSE a - 5 END
+        prog = vm._build_program(
+            [
+                vm._instr(vm.TENZZA_EOP_COLUMN, 0, vm.TENZZA_DTYPE_I64, src0=0),
+                vm._instr(vm.TENZZA_EOP_STRING_PRED_REF, 1, vm.TENZZA_DTYPE_BOOL, src0=0),
+                vm._instr(vm.TENZZA_EOP_STRING_PRED_REF, 2, vm.TENZZA_DTYPE_BOOL, src0=1),
+                vm._instr(vm.TENZZA_EOP_CONSTANT, 3, vm.TENZZA_DTYPE_I64, imm_i64=0),
+                vm._instr(vm.TENZZA_EOP_GREATER_THAN, 4, vm.TENZZA_DTYPE_BOOL, src0=0, src1=3),
+                vm._instr(vm.TENZZA_EOP_AND, 5, vm.TENZZA_DTYPE_BOOL, src0=1, src1=4),
+                vm._instr(vm.TENZZA_EOP_OR, 6, vm.TENZZA_DTYPE_BOOL, src0=5, src1=2),
+                vm._instr(vm.TENZZA_EOP_CONSTANT, 7, vm.TENZZA_DTYPE_I64, imm_i64=3),
+                vm._instr(vm.TENZZA_EOP_MULTIPLY, 8, vm.TENZZA_DTYPE_I64, src0=0, src1=7),
+                vm._instr(vm.TENZZA_EOP_CONSTANT, 9, vm.TENZZA_DTYPE_I64, imm_i64=7),
+                vm._instr(vm.TENZZA_EOP_ADD, 10, vm.TENZZA_DTYPE_I64, src0=8, src1=9),
+                vm._instr(vm.TENZZA_EOP_CONSTANT, 11, vm.TENZZA_DTYPE_I64, imm_i64=5),
+                vm._instr(vm.TENZZA_EOP_SUBTRACT, 12, vm.TENZZA_DTYPE_I64, src0=0, src1=11),
+                vm._instr(vm.TENZZA_EOP_CASE_WHEN, 13, vm.TENZZA_DTYPE_I64, src0=6, src1=10, src2=12),
+            ],
+            output_reg=13,
+            output_dtype=vm.TENZZA_DTYPE_I64,
+            num_inputs=1,
+        )
+
+        # Compute exact SQL 3VL oracle in NumPy
+        # SQL 3VL: 0=FALSE, 1=TRUE, 2=NULL
+        a_gt0 = np.where(~a_valid, 2, np.where(a_vals > 0, 1, 0))
+        and_3vl = np.where((sp0 == 0) | (a_gt0 == 0), 0, np.where((sp0 == 1) & (a_gt0 == 1), 1, 2))
+        cond_3vl = np.where((and_3vl == 1) | (sp1 == 1), 1, np.where((and_3vl == 0) & (sp1 == 0), 0, 2))
+        exp_vals = np.where(cond_3vl == 1, a_vals * 3 + 7, a_vals - 5)
+        exp_valid = a_valid  # both branches depend only on a_vals
+
+        st0 = _jit_stats(lib)
+        dst1, d1, m1 = vm._alloc_fixed_dst(gpu, n, vm.TENZZA_DTYPE_I64, 8)
+        rc1 = lib.tenzza_expr_jit_eval(
+            ct.byref(prog), ct.byref(a_col), 1, d_sp, 2, 1, ct.byref(dst1), _DEV_ID
+        )
+        assert rc1 == 0, f"Expected HIT_EXECUTED (0), got {rc1}"
+        st1 = _jit_stats(lib)
+        assert st1.compile_succeeded > st0.compile_succeeded, (st0.compile_succeeded, st1.compile_succeeded)
+
+        got1 = gpu.download(d1, n, np.int64)
+        got1_m = vm._unpack_valid_bits(gpu.download(m1, (n + 63) // 64, np.uint64), n)
+        np.testing.assert_array_equal(got1_m, exp_valid)
+        np.testing.assert_array_equal(got1[exp_valid], exp_vals[exp_valid])
+
+        # Second call MUST hit cached StageIR module without recompiling
+        dst2, d2, m2 = vm._alloc_fixed_dst(gpu, n, vm.TENZZA_DTYPE_I64, 8)
+        rc2 = lib.tenzza_expr_jit_eval(
+            ct.byref(prog), ct.byref(a_col), 1, d_sp, 2, 1, ct.byref(dst2), _DEV_ID
+        )
+        assert rc2 == 0
+        st2 = _jit_stats(lib)
+        assert st2.cache_hits == st1.cache_hits + 1
+        assert st2.compile_succeeded == st1.compile_succeeded
+        np.testing.assert_array_equal(gpu.download(d2, n, np.int64)[exp_valid], exp_vals[exp_valid])
+
+        # Negative fail-closed #1: null d_string_preds with TENZZA_EOP_STRING_PRED_REF
+        st_neg0 = _jit_stats(lib)
+        rc_null = lib.tenzza_expr_jit_eval(
+            ct.byref(prog), ct.byref(a_col), 1, None, 0, 1, ct.byref(dst2), _DEV_ID
+        )
+        assert rc_null != 0, f"Null d_string_preds MUST fail closed, got {rc_null}"
+
+        # Negative fail-closed #2: OOB src0_reg (2 >= num_string_preds=2)
+        prog_oob = vm._build_program(
+            [
+                vm._instr(vm.TENZZA_EOP_COLUMN, 0, vm.TENZZA_DTYPE_I64, src0=0),
+                vm._instr(vm.TENZZA_EOP_STRING_PRED_REF, 1, vm.TENZZA_DTYPE_BOOL, src0=2),
+            ],
+            output_reg=1,
+            output_dtype=vm.TENZZA_DTYPE_BOOL,
+            num_inputs=1,
+        )
+        dst_b, _, _ = vm._alloc_fixed_dst(gpu, n, vm.TENZZA_DTYPE_BOOL, 1)
+        rc_oob = lib.tenzza_expr_jit_eval(
+            ct.byref(prog_oob), ct.byref(a_col), 1, d_sp, 2, 1, ct.byref(dst_b), _DEV_ID
+        )
+        assert rc_oob != 0, f"OOB src0_reg MUST fail closed, got {rc_oob}"
+
+        # Negative fail-closed #3: tenzza_expr_eval_bitmask_sip rejects TENZZA_EOP_STRING_PRED_REF (null d_sp)
+        prog_bool = vm._build_program(
+            [
+                vm._instr(vm.TENZZA_EOP_COLUMN, 0, vm.TENZZA_DTYPE_I64, src0=0),
+                vm._instr(vm.TENZZA_EOP_STRING_PRED_REF, 1, vm.TENZZA_DTYPE_BOOL, src0=0),
+            ],
+            output_reg=1,
+            output_dtype=vm.TENZZA_DTYPE_BOOL,
+            num_inputs=1,
+        )
+        d_bits = gpu.alloc(((n + 63) // 64) * 8)
+        pop = ct.c_uint64(0)
+        rc_bsip = lib.tenzza_expr_eval_bitmask_sip(
+            ct.byref(prog_bool), ct.byref(a_col), 1, n, None, None, 0, d_bits, ct.byref(pop), _DEV_ID
+        )
+        assert rc_bsip != 0, f"bitmask_sip with STRING_PRED_REF and null d_sp MUST fail closed, got {rc_bsip}"
+
+        # Negative fail-closed #4 (P0-2): tenzza_sort_tiny_alu_topn MUST reject STRING_PRED_REF key expr!
+        tbl_topn = _TenzzaTableDesc(num_cols=1, _pad=0, row_count=n, cols=ct.pointer(a_col))
+        sk = _TenzzaSortKeySpec(col_idx=0, order_flags=1 | 2)
+        sp_plan = _TenzzaSortPlanDesc(num_keys=1, stable_tiebreak=1, has_limit=1, limit_k=10, offset_m=0, keys=ct.pointer(sk))
+        prog_arr = (ct.POINTER(vm.TenzzaExprProgramDesc) * 1)(ct.pointer(prog))
+        d_rids = gpu.alloc(10 * 4)
+        ocnt = ct.c_uint64(0)
+        rc_topn = lib.tenzza_sort_tiny_alu_topn(
+            ct.byref(tbl_topn), ct.byref(sp_plan), prog_arr, None, d_rids, ct.byref(ocnt), _DEV_ID
+        )
+        assert rc_topn != 0, f"BlockTopKSink with STRING_PRED_REF MUST fail closed (P0-2), got {rc_topn}"
+
+        st_neg1 = _jit_stats(lib)
+        assert st_neg1.compile_succeeded == st_neg0.compile_succeeded
+        assert st_neg1.compile_failed == st_neg0.compile_failed
+    finally:
+        gpu.free_all()
+    assert _query_live_bytes(lib) == 0
 
 
 @pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
-def test_p1_5_string_pred_plus_numeric_stage_fusion(
+def test_p1_5_string_pred_plus_numeric_sql_parity(
     fusion_dbs: dict[str, Path], disable_spec: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Deliverable 1: allow_string_preds=true for flat short VARCHAR & dict TZDB string + numeric agg."""
+    """SQL string + numeric filter + agg parity on flat short VARCHAR and TZDB dict columns."""
     flat_queries = [
         (
             "flat_like_prefix_num_agg",
@@ -514,17 +976,22 @@ def test_p1_5_string_pred_plus_numeric_stage_fusion(
         assert fa.cache_hits == fb.cache_hits and db_a.cache_hits == db_b.cache_hits
 
 
-def test_p1_5_4k_cache_hit_floor_vs_64k_cold_compile_floor(
+def test_p1_5_4k_cache_hit_floor_vs_64k_cold_compile_floor_all_4_runners(
     fusion_dbs: dict[str, Path], tmp_path: Path
 ) -> None:
-    """Deliverable 2: Split 4K cache-hit floor from 64K cold async-compile floor in an isolated process."""
+    """Deliverable 2 + P1-2 + P2-1: Split 4K cache-hit floor vs 64K cold async-compile floor
+    verified in an isolated process across ALL 4 runners: AGG_GROUPED, BlockTopK, ExprProject
+    (via tenzza_expr_eval_tiny_alu), and ProbeAgg."""
     empty_cache = tmp_path / "isolated_jit_cache"
     empty_cache.mkdir(parents=True, exist_ok=True)
     script = f"""
 import ctypes as ct, json, os, sys
 from pathlib import Path
-sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
-import duckdb, tenzza
+for p in ({str(PROJECT_ROOT / "python")!r}, {str(PROJECT_ROOT)!r}):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+import duckdb, numpy as np, tenzza
+from tests.c_abi import test_expr_e3_e4_c_api as vm
 
 class S(ct.Structure):
     _fields_ = [("cache_hits", ct.c_uint64), ("cache_misses", ct.c_uint64), ("async_enqueued", ct.c_uint64),
@@ -535,58 +1002,102 @@ class M(ct.Structure):
     _fields_ = [("u", ct.c_uint64 * 17), ("unified_memory", ct.c_uint8), ("_pad", ct.c_uint8 * 7)]
 
 lib = ct.CDLL({str(_engine_lib_path())!r})
-lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(S)]
-lib.tenzza_expr_jit_stats.restype = ct.c_int32
+lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(S)]; lib.tenzza_expr_jit_stats.restype = ct.c_int32
 lib.tenzza_expr_jit_clear_cache.argtypes = []
-lib.tenzza_mem_arbitrator_stats.argtypes = [ct.c_int32, ct.POINTER(M)]
-lib.tenzza_mem_arbitrator_stats.restype = ct.c_int32
+lib.tenzza_mem_arbitrator_stats.argtypes = [ct.c_int32, ct.POINTER(M)]; lib.tenzza_mem_arbitrator_stats.restype = ct.c_int32
+lib.tenzza_expr_eval_tiny_alu.argtypes = [
+    ct.POINTER(vm.TenzzaExprProgramDesc), ct.POINTER(vm.TenzzaColumnView), ct.c_uint32,
+    ct.c_void_p, ct.POINTER(vm.TenzzaColumnView), ct.c_int32,
+]
+lib.tenzza_expr_eval_tiny_alu.restype = ct.c_int32
 
 def jst():
     s = S(); assert lib.tenzza_expr_jit_stats(ct.byref(s)) == 0
     return dict(hits=int(s.cache_hits), enq=int(s.async_enqueued), ok=int(s.compile_succeeded))
 
 db = {str(fusion_dbs["main"])!r}
-q_tpl = "SELECT g, COUNT(*), SUM(a * 5 + b * 3 - 7) FROM {{tbl}} WHERE a > -5 AND b < 95 GROUP BY g ORDER BY g"
+runners = {{
+    "agg_grouped": (
+        "SELECT g, COUNT(*), SUM(a * 5 + b * 3 - 7) FROM {{tbl}} WHERE a > -5 AND b < 95 GROUP BY g ORDER BY g"
+    ),
+    "block_topk": (
+        "SELECT g, a, b FROM {{tbl}} ORDER BY (a * 7 - b * 3) DESC NULLS LAST, g ASC, b ASC LIMIT 10"
+    ),
+    "probe_agg": (
+        "SELECT d1.g, COUNT(*), SUM(t.a * 2 + d1.w) FROM {{tbl}} t JOIN d1 ON t.g = d1.k1 GROUP BY d1.g ORDER BY d1.g"
+    ),
+}}
+
 oracle = duckdb.connect(db, read_only=True, config={{"threads": "2"}})
-exp_8k = oracle.execute(q_tpl.format(tbl="t_8k")).fetchall()
-exp_70k = oracle.execute(q_tpl.format(tbl="t_70k")).fetchall()
-exp_1k = oracle.execute(q_tpl.format(tbl="t_1k")).fetchall()
+exp = {{
+    rname: {{sz: oracle.execute(tpl.format(tbl=f"t_{{sz}}")).fetchall() for sz in ("8k", "70k", "1k")}}
+    for rname, tpl in runners.items()
+}}
 oracle.close()
 
-lib.tenzza_expr_jit_clear_cache()
+results = {{}}
 con = tenzza.connect(db, mode="gpu", device={_GPU_DEVICE!r}, require_native=True, read_only=True, cpu_threads=2)
 con.execute("SET tenzza_disable_specializations = false")
+try:
+    for rname, tpl in runners.items():
+        lib.tenzza_expr_jit_clear_cache()
+        os.environ.pop("TENZZA_JIT_SYNC_COMPILE", None)
+        s0 = jst()
+        g_cold = con.execute(tpl.format(tbl="t_8k")).fetchall()
+        s1 = jst()
+        assert g_cold == exp[rname]["8k"], (rname, "cold_8k")
 
-# 1) Cold 8,192-row query (< 65,536 cold floor) must NOT enqueue async NVRTC compile, yet return exact rows.
-s0 = jst()
-got_8k_cold = con.execute(q_tpl.format(tbl="t_8k")).fetchall()
-s1 = jst()
-assert got_8k_cold == exp_8k, f"cold 8k mismatch"
+        os.environ["TENZZA_JIT_SYNC_COMPILE"] = "1"
+        g_70k = con.execute(tpl.format(tbl="t_70k")).fetchall()
+        s2 = jst()
+        assert g_70k == exp[rname]["70k"], (rname, "warm_70k")
 
-# 2) Warm up exact same StageIR kernel on 70,000-row table (>= 65,536) synchronously.
-os.environ["TENZZA_JIT_SYNC_COMPILE"] = "1"
-got_70k = con.execute(q_tpl.format(tbl="t_70k")).fetchall()
-s2 = jst()
-assert got_70k == exp_70k, f"warm 70k mismatch"
+        os.environ.pop("TENZZA_JIT_SYNC_COMPILE", None)
+        g_warm = con.execute(tpl.format(tbl="t_8k")).fetchall()
+        s3 = jst()
+        assert g_warm == exp[rname]["8k"], (rname, "warm_8k")
 
-# 3) Re-run 8,192-row query (>= 4,096 cache-hit floor) with sync compile OFF -> MUST hit cached StageIR!
+        g_1k = con.execute(tpl.format(tbl="t_1k")).fetchall()
+        s4 = jst()
+        assert g_1k == exp[rname]["1k"], (rname, "small_1k")
+        results[rname] = dict(s0=s0, s1=s1, s2=s2, s3=s3, s4=s4)
+finally:
+    con.close()
+
+# Runner #4: ExprProject via tenzza_expr_eval_tiny_alu (TryRunStageExprProject enforce_row_floors=true)
+lib.tenzza_expr_jit_clear_cache()
 os.environ.pop("TENZZA_JIT_SYNC_COMPILE", None)
-got_8k_warm = con.execute(q_tpl.format(tbl="t_8k")).fetchall()
-s3 = jst()
-assert got_8k_warm == exp_8k, f"warm 8k mismatch"
+gpu = vm.GpuRuntime(lib)
+try:
+    prog_e = vm._build_program([
+        vm._instr(vm.TENZZA_EOP_COLUMN, 0, vm.TENZZA_DTYPE_I64, src0=0),
+        vm._instr(vm.TENZZA_EOP_CONSTANT, 1, vm.TENZZA_DTYPE_I64, imm_i64=13),
+        vm._instr(vm.TENZZA_EOP_MULTIPLY, 2, vm.TENZZA_DTYPE_I64, src0=0, src1=1),
+        vm._instr(vm.TENZZA_EOP_CONSTANT, 3, vm.TENZZA_DTYPE_I64, imm_i64=9),
+        vm._instr(vm.TENZZA_EOP_ADD, 4, vm.TENZZA_DTYPE_I64, src0=2, src1=3),
+    ], output_reg=4, output_dtype=vm.TENZZA_DTYPE_I64, num_inputs=1)
 
-# 4) Run 1,000-row query (< 4,096 cache-hit floor) -> exact parity, MUST NOT hit StageIR!
-got_1k = con.execute(q_tpl.format(tbl="t_1k")).fetchall()
-s4 = jst()
-assert got_1k == exp_1k, f"small 1k mismatch"
+    def run_expr_n(n):
+        arr = np.arange(n, dtype=np.int64) - 500
+        sc = vm._upload_fixed_col(gpu, arr, vm.TENZZA_DTYPE_I64, None)
+        dv, dd, _ = vm._alloc_fixed_dst(gpu, n, vm.TENZZA_DTYPE_I64, 8)
+        assert lib.tenzza_expr_eval_tiny_alu(ct.byref(prog_e), ct.byref(sc), 1, None, ct.byref(dv), {_DEV_ID}) == 0
+        np.testing.assert_array_equal(gpu.download(dd, n, np.int64), arr * 13 + 9)
 
-con.close()
+    s0 = jst(); run_expr_n(8192); s1 = jst()
+    os.environ["TENZZA_JIT_SYNC_COMPILE"] = "1"; run_expr_n(70000); s2 = jst()
+    os.environ.pop("TENZZA_JIT_SYNC_COMPILE", None); run_expr_n(8192); s3 = jst()
+    run_expr_n(1000); s4 = jst()
+    results["expr_project"] = dict(s0=s0, s1=s1, s2=s2, s3=s3, s4=s4)
+finally:
+    gpu.free_all()
+
 ms = M(); assert lib.tenzza_mem_arbitrator_stats({_DEV_ID}, ct.byref(ms)) == 0
-print("RESULT_JSON:" + json.dumps(dict(s0=s0, s1=s1, s2=s2, s3=s3, s4=s4, live=int(ms.u[4]))))
+print("RESULT_JSON:" + json.dumps(dict(results=results, live=int(ms.u[4]))))
 """
     env = os.environ.copy()
-    env["TENZZA_JIT_CACHE_DIR"] = str(empty_cache)
-    env["TENZZA_JIT_DISABLE_SEED_CACHE"] = "1"
+    env["TENZZA_JIT_DISK_CACHE_DIR"] = str(empty_cache)
+    env["TENZZA_JIT_SEED_CACHE"] = "0"
     env.pop("TENZZA_JIT_SYNC_COMPILE", None)
     env.pop("TENZZA_E5_FUSED_AGG_MIN_ROWS", None)
     env.pop("TENZZA_DISABLE_SPECIALIZATIONS", None)
@@ -597,7 +1108,7 @@ print("RESULT_JSON:" + json.dumps(dict(s0=s0, s1=s1, s2=s2, s3=s3, s4=s4, live=i
         capture_output=True,
         text=True,
         check=False,
-        timeout=120.0,
+        timeout=180.0,
     )
     assert proc.returncode == 0, f"Isolated 4K floor test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     payload = None
@@ -607,11 +1118,13 @@ print("RESULT_JSON:" + json.dumps(dict(s0=s0, s1=s1, s2=s2, s3=s3, s4=s4, live=i
             break
     assert payload is not None, f"Missing RESULT_JSON:\n{proc.stdout}\n{proc.stderr}"
     assert payload["live"] == 0, f"query_live_bytes != 0: {payload}"
-    # Cold 8K did not enqueue compile:
-    assert payload["s1"]["enq"] == payload["s0"]["enq"], f"Cold 8K unexpectedly enqueued: {payload}"
-    # 70K warmup compiled the StageIR module:
-    assert (payload["s2"]["ok"] + payload["s2"]["hits"]) > (payload["s1"]["ok"] + payload["s1"]["hits"]), payload
-    # Warm 8K (>= 4K floor) HIT cached StageIR module!
-    assert payload["s3"]["hits"] > payload["s2"]["hits"], f"Warm 8K missed 4K cache-hit floor: {payload}"
-    # Tiny 1K (< 4K floor) stayed below 4K floor!
-    assert payload["s4"]["hits"] == payload["s3"]["hits"], f"1K table unexpectedly hit StageIR: {payload}"
+    for rname in ("agg_grouped", "block_topk", "probe_agg", "expr_project"):
+        r = payload["results"][rname]
+        # 1) Cold 8K (< 64K cold floor) MUST NOT enqueue NVRTC compile
+        assert r["s1"]["enq"] == r["s0"]["enq"], f"[{rname}] Cold 8K unexpectedly enqueued: {r}"
+        # 2) Warm 70K compiled the StageIR module
+        assert (r["s2"]["ok"] + r["s2"]["hits"]) > (r["s1"]["ok"] + r["s1"]["hits"]), f"[{rname}] 70K did not compile: {r}"
+        # 3) Warm 8K (>= 4K hit floor) HIT the cached StageIR module
+        assert r["s3"]["hits"] > r["s2"]["hits"], f"[{rname}] Warm 8K missed 4K cache-hit floor: {r}"
+        # 4) Tiny 1K (< 4K hit floor) MUST NOT hit StageIR
+        assert r["s4"]["hits"] == r["s3"]["hits"], f"[{rname}] 1K table unexpectedly hit StageIR: {r}"

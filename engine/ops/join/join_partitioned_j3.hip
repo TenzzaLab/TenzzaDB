@@ -1002,7 +1002,9 @@ __global__ void J3PackStageScatterKernel(const uint32_t *d_rids, const uint64_t 
         if (j3_key_mode == 1u) {
             d_entries[i] = {static_cast<uint32_t>(LoadCanonicalFixedKey64Fast(k0, r)), r};
         } else {
-            d_entries[i] = {J3Hash32FromHash64(d_hashes[i]), r};
+            // RadixScatter buckets by the low pbits of d_hashes[i]; use the independent
+            // upper 32 bits for Phase-2 open-addressing partition hash probes.
+            d_entries[i] = {J3Hash32FromHash64(d_hashes[i] >> 32u), r};
             if (j3_key_mode == 2u) d_keys64_out[i] = LoadCanonicalFixedKey64Fast(k0, r);
         }
     }
@@ -1090,9 +1092,15 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
             }
             if (keys_ok) {
                 const uint64_t tmp_n = std::max<uint64_t>(1ULL, std::max(brows, prows));
-                tenzza::runtime::StreamScopedDeviceBuf r_buf(dev, st), h_buf(dev, st);
                 const bool need_h = (j3_key_mode != 1u);
-                if (r_buf.Alloc(tmp_n * sizeof(uint32_t), dev, st) &&
+                const uint64_t stage_bytes =
+                    tmp_n * (need_h ? 20ULL : 12ULL) + (256ULL << 10);
+                const uint64_t j3_free = tenzza::runtime::QueryEffectiveFreeVramBytes(dev);
+                const bool budget_ok =
+                    (plan->vram_budget_bytes == 0ULL || stage_bytes <= plan->vram_budget_bytes / 2ULL) &&
+                    (j3_free == 0ULL || stage_bytes <= j3_free / 3ULL);
+                tenzza::runtime::StreamScopedDeviceBuf r_buf(dev, st), h_buf(dev, st);
+                if (budget_ok && r_buf.Alloc(tmp_n * sizeof(uint32_t), dev, st) &&
                     (!need_h || h_buf.Alloc(tmp_n * sizeof(uint64_t), dev, st))) {
                     tenzza::jit::StageRadixScatterPlanDesc bd{bviews, pm.nk, brows, nullptr, pbits, static_cast<void *>(st), false};
                     tenzza::jit::StageRadixScatterPlanDesc pd{pviews, pm.nk, prows, eff_probe_fmask, pbits, static_cast<void *>(st), false};

@@ -66,7 +66,8 @@ int32_t TryRunStageExprProject(const TenzzaExprProgramDesc *program,
                                uint32_t num_string_preds,
                                bool block_for_compile,
                                TenzzaColumnView *dst_out,
-                               int32_t device_id) {
+                               int32_t device_id,
+                               bool enforce_row_floors) {
     if (!program || !dst_out || (num_inputs > 0u && !inputs) || device_id < 0) {
         return TENZZA_EXPR_ERR_INVALID_ARG;
     }
@@ -92,6 +93,10 @@ int32_t TryRunStageExprProject(const TenzzaExprProgramDesc *program,
     if (status == TENZZA_EXPR_ERR_UNSUPPORTED) return TENZZA_EXPR_JIT_UNAVAILABLE;
     if (status != TENZZA_EXPR_OK) return status;
     if (rows > 0ULL && !dst_out->d_data) return TENZZA_EXPR_JIT_UNAVAILABLE;
+    const bool effective_block = block_for_compile || ShouldBlockStageCompile();
+    if (enforce_row_floors && !effective_block && rows < StageMinRowsThreshold()) {
+        return TENZZA_EXPR_JIT_UNAVAILABLE;
+    }
 
     for (uint32_t i = 0u; i < num_inputs; ++i) {
         if (dst_out->d_valid_bits != nullptr && dst_out->d_valid_bits == inputs[i].d_valid_bits) {
@@ -122,9 +127,11 @@ int32_t TryRunStageExprProject(const TenzzaExprProgramDesc *program,
 #endif
 
     std::shared_ptr<CompiledJitModule> module;
-    const bool effective_block = block_for_compile || ShouldBlockStageCompile();
+    const bool allow_enqueue =
+        !enforce_row_floors || effective_block || (rows >= StageColdCompileMinRowsThreshold());
     const StageCacheStatus cst = AcquireStageModule(
-        built.canonical_ir, built.signature, device_id, arch, effective_block, module);
+        built.canonical_ir, built.signature, device_id, arch, effective_block, module,
+        true, allow_enqueue);
     if (cst == StageCacheStatus::MISS_ENQUEUED) return TENZZA_EXPR_JIT_MISS_ENQUEUED;
     if (cst == StageCacheStatus::COMPILE_FAILED) return TENZZA_EXPR_JIT_COMPILE_FAILED;
     if (!StageCacheStatusHasModule(cst) || !module) return TENZZA_EXPR_JIT_UNAVAILABLE;
@@ -302,8 +309,12 @@ extern "C" int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
                                         uint8_t block,
                                         TenzzaColumnView *output,
                                         int32_t device) try {
+    // Explicit C ABI E5 entrypoint preserves frozen contract (block=0 -> MISS_ENQUEUED at
+    // any row count; automatic SQL fast-path callers in tiny_alu.hip use default
+    // enforce_row_floors=true for the 4K hit / 64K cold async-compile floor).
     return tenzza::jit::TryRunStageExprProject(program, inputs, count, nullptr, predicates,
-                                               num_preds, block != 0u, output, device);
+                                               num_preds, block != 0u, output, device,
+                                               /*enforce_row_floors=*/false);
 } catch (...) {
     return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 }

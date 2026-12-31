@@ -1345,9 +1345,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
     }
 
     col_tbl.PopulateKernelColsHost(built, h_kcols);
-    for (const auto &ins : built.canonical_ir.instrs) {
-        if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) return TENZZA_AGG_OK;
-    }
+    if (built.canonical_ir.num_string_preds != 0u) return TENZZA_AGG_OK;
     std::string arch;
     if (!ResolveArchHint(device_id, arch)) return TENZZA_AGG_OK;
     const bool force_sync = ShouldBlockStageCompile();
@@ -2060,12 +2058,31 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc, int32_t devi
     const size_t kcols_b = StageKernelColsStageBytes(h_kcols), const_b = std::max<size_t>(1u, built.bindings.words.size()) * sizeof(uint64_t);
     const size_t stage_b = kcols_b + AlignUp(const_b) + 3u * AlignUp((hist_n + 1u) * sizeof(uint32_t)) + AlignUp((nb + 1u) * sizeof(uint32_t)) + AlignUp(scan_tb) + kAlign * 2u;
     const size_t host_b = std::max<size_t>(4096u, kcols_b + AlignUp(const_b) + AlignUp((nb + 1u) * sizeof(uint32_t)) + kAlign);
-    DefaultStreamFence fence;
-    auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, stage_b, device_id);
-    if (!lease || !lease.Ensure(stage_b, host_b, device_id)) return true;
-    hipStream_t stream = lease.stream();
-    if (!fence.Wait(stream, static_cast<hipStream_t>(desc.caller_stream_or_null), device_id)) return true;
-    BumpAlloc ba(lease.d_base(), lease.d_cap()); uint8_t *h_stage = lease.h_meta(); size_t h_off = 0u; StageKernelCols *d_kcols = nullptr;
+    // Never re-acquire an ExecContextSlot when caller already owns a stream (prevents
+    // recursive ExecContextSlot abort/deadlock under TENZZA_LOCK_ORDER_STRICT=1).
+    std::vector<uint8_t> h_stage_vec;
+    tenzza::runtime::arena_pool::ExecSlotLease lease;
+    StreamScopedDeviceBuf stage_dev(device_id, nullptr);
+    StreamScopedDeviceBuf rids64_buf(device_id, nullptr);
+    hipStream_t stream = static_cast<hipStream_t>(desc.caller_stream_or_null);
+    uint8_t *d_base = nullptr, *h_stage = nullptr;
+    size_t d_cap = 0u;
+    if (stream != nullptr) {
+        size_t sd_b = 0u;
+        if (!AllocAlignedDeviceBuf(stage_dev, sd_b, stage_b, device_id, stream)) return true;
+        h_stage_vec.assign(host_b, 0u);
+        d_base = stage_dev.As<uint8_t>(); d_cap = sd_b; h_stage = h_stage_vec.data();
+    } else {
+        DefaultStreamFence fence;
+        lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, stage_b, device_id);
+        if (!lease || !lease.Ensure(stage_b, host_b, device_id)) return true;
+        stream = lease.stream();
+        if (!fence.Wait(stream, device_id)) return true;
+        d_base = lease.d_base(); d_cap = lease.d_cap(); h_stage = lease.h_meta();
+    }
+    StreamSyncGuard sg(stream);
+    BumpAlloc ba(d_base, d_cap); size_t h_off = 0u; StageKernelCols *d_kcols = nullptr;
     if (!StageKernelColsIntoBump(h_kcols, ba, h_stage, h_off, stream, d_kcols)) return true;
     auto *d_consts = ba.Alloc<uint64_t>(std::max<size_t>(1u, built.bindings.words.size()));
     auto *d_bhist = ba.Alloc<uint32_t>(hist_n + 1u), *d_chist = ba.Alloc<uint32_t>(hist_n + 1u), *d_boff = ba.Alloc<uint32_t>(hist_n + 1u), *d_poff = ba.Alloc<uint32_t>(nb + 1u), *d_flags = ba.Alloc<uint32_t>(4u);
@@ -2073,7 +2090,6 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc, int32_t devi
     if (!d_consts || !d_bhist || !d_chist || !d_boff || !d_poff || !d_flags || !d_stmp) return true;
     if (!built.bindings.words.empty()) std::memcpy(h_stage + h_off, built.bindings.words.data(), built.bindings.words.size() * sizeof(uint64_t));
     else std::memset(h_stage + h_off, 0, sizeof(uint64_t));
-    StreamSyncGuard sg(stream);
     if (HipFail(hipMemcpyAsync(d_consts, h_stage + h_off, const_b, hipMemcpyHostToDevice, stream)) || HipFail(hipMemsetAsync(d_flags, 0, 4u * sizeof(uint32_t), stream))) return true;
     const size_t off_poff = h_off + AlignUp(const_b), off_flags = off_poff + AlignUp((nb + 1u) * sizeof(uint32_t));
     const uint64_t *d_in_filt = desc.d_in_filter_bitmask_or_null; uint64_t nrows = desc.row_count, *d_rids64 = nullptr, *d_hashes64 = d_out_hashes_u64_or_null;
@@ -2091,7 +2107,7 @@ bool TryRunStageRadixScatter(const StageRadixScatterPlanDesc &desc, int32_t devi
     h_part_offsets_out.resize(nb + 1u); std::memcpy(h_part_offsets_out.data(), h_stage + off_poff, (nb + 1u) * sizeof(uint32_t));
     const uint32_t total_pass = h_part_offsets_out[nb];
     if (!total_pass) { *out_handled = true; return true; }
-    StreamScopedDeviceBuf rids64_buf(device_id, stream); size_t r64_b = 0u;
+    size_t r64_b = 0u;
     if (!AllocAlignedDeviceBuf(rids64_buf, r64_b, static_cast<size_t>(total_pass) * sizeof(uint64_t), device_id, stream)) return true;
     sg.Arm(stream); d_rids64 = rids64_buf.As<uint64_t>(); pmode = 1u;
     if (!module->Launch(grid, kStageBlockThreads, stream, kargs)) return true;
