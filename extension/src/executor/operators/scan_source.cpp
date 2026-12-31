@@ -820,19 +820,18 @@ bool GpuScanSource::NextDuckDbMvccMorsel(DeviceId dev_id, uint64_t target_rows, 
     InitDuckDbMvccStream(); const auto &papi = GetPrimitivesApi();
     const uint64_t lim = target_rows ? target_rows : std::numeric_limits<uint64_t>::max();
     TableFunctionInput ti(node_.bind_data.get(), mvcc_local_state_.get(), mvcc_global_state_.get());
-    uint64_t acc = 0ULL; uint32_t it = 0u; unique_ptr<ColumnDataCollection> batch; ColumnDataAppendState as;
-    if (!mvcc_scan_types_.empty()) { batch = make_uniq<ColumnDataCollection>(state_.exec_ctx.client, mvcc_scan_types_); batch->InitializeAppend(as); }
+    uint64_t acc = 0ULL; uint32_t it = 0u; unique_ptr<DataChunkTableUploader> uploader;
     while (acc < lim) {
         if ((it++ & 15u) == 0u) CheckScanCancelled(state_, papi);
         mvcc_scan_chunk_.Reset(); node_.table_function.function(state_.exec_ctx.client, ti, mvcc_scan_chunk_);
         if (!mvcc_scan_chunk_.size()) { eof_ = true; break; }
-        if (batch) batch->Append(as, mvcc_scan_chunk_);
+        if (!mvcc_scan_types_.empty()) { if (!uploader) uploader = make_uniq<DataChunkTableUploader>(state_.exec_ctx.client, mvcc_scan_types_); uploader->AppendChunk(mvcc_scan_chunk_); }
         acc += static_cast<uint64_t>(mvcc_scan_chunk_.size());
     }
     if (!acc) return false;
     const int32_t dev = static_cast<int32_t>(dev_id);
-    if (!batch) { tout = DeviceTable(); tout.row_count = acc; tout.device_id = dev; tout.bindings = node_.output_bindings; return true; }
-    DeviceTable tbl; { ScopedGpuProfileSpan hs(state_.profiler, TENZZA_PROF_SPAN_H2D); tbl = UploadCollectionToTable(*batch, mvcc_scan_bindings_, dev); }
+    if (!uploader) { tout = DeviceTable(); tout.row_count = acc; tout.device_id = dev; tout.bindings = node_.output_bindings; return true; }
+    DeviceTable tbl; { ScopedGpuProfileSpan hs(state_.profiler, TENZZA_PROF_SPAN_H2D); tbl = uploader->Finalize(mvcc_scan_bindings_, dev); }
     if (!node_.expressions.empty() && tbl.row_count > 0ULL) {
         ScopedActivePlanGuard pg(state_, &phys_plan_);
         DeviceColumn pr = EvaluateConjunctionOnGpu(state_, tbl, node_.expressions, ExprLoweringSite::WHERE_FILTER);
@@ -884,16 +883,16 @@ bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool
             if (!IsHostBackedTable(ch)) EnsureCompactedOnGpu(ch, dev);
             if (!(reps = ch.row_count)) { tout = MakeEmptyNodeTable(node_, dev); is_res = true; return true; }
         }
-        ColumnDataCollection coll(state_.exec_ctx.client, node_.output_types); ColumnDataAppendState as; coll.InitializeAppend(as);
+        DataChunkTableUploader uploader(state_.exec_ctx.client, node_.output_types);
         DataChunk din, rout; din.SetCardinality(1); rout.Initialize(Allocator::Get(state_.exec_ctx.client), node_.output_types);
         for (uint64_t rep = 0ULL; rep < reps; ++rep) {
             for (size_t r = 0u; r < node_.expression_rows.size(); ++r) {
                 ExpressionExecutor ex(state_.exec_ctx.client);
                 for (size_t c = 0u; c < node_.expression_rows[r].size(); ++c) { CheckNonBinaryCollationOrThrow(*node_.expression_rows[r][c]); ex.AddExpression(*node_.expression_rows[r][c]); }
-                rout.Reset(); ex.Execute(din, rout); coll.Append(as, rout);
+                rout.Reset(); ex.Execute(din, rout); uploader.AppendChunk(rout);
             }
         }
-        { ScopedGpuProfileSpan hs(state_.profiler, TENZZA_PROF_SPAN_H2D); tout = UploadCollectionToTable(coll, node_.output_bindings, dev); }
+        { ScopedGpuProfileSpan hs(state_.profiler, TENZZA_PROF_SPAN_H2D); tout = uploader.Finalize(node_.output_bindings, dev); }
         is_res = true; return true;
     }
     case GpuScanSourceKind::DIRECT_LAKEHOUSE: {

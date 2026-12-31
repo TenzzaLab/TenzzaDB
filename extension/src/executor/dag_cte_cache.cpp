@@ -40,7 +40,7 @@ DagCteCache::DagCteCache(DagCtePlanSummary summary) : summary_(std::move(summary
         // Keep verified full-superset groups where `tpl` computes all projected slots with exact types.
         if (!same_tpl || tpl == nullptr) continue;
         auto tit = summary_.bindings.find(tpl);
-        if (tit == summary_.bindings.end() || tit->second.group_key != git->first) continue;
+        if (tit == summary_.bindings.end() || tit->second.group_key != git->first || tit->second.is_rollup_consumer) continue;
         const DagSubtreeBinding &tb = tit->second; const size_t tc = tpl->output_types.size();
         bool ok = (tpl->output_bindings.size() == tc && tb.output_col_map.size() == tc);
         for (size_t i = 0u; i < ms.size() && ok; ++i) {

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -66,15 +67,33 @@ struct DirectDictColumnCache {
     DirectDictColumnCache &operator=(const DirectDictColumnCache &) = delete;
 };
 
+// Move-only RAII guard pinning resident GpuColumnStore StoreRef columns across lazy
+// 64K-slab DirectResultEmitCursor pulls (unpins deterministically on EOF, Reset, or destruction).
+class DirectEmitStorePinGuard {
+public:
+    DirectEmitStorePinGuard();
+    ~DirectEmitStorePinGuard() noexcept;
+    DirectEmitStorePinGuard(DirectEmitStorePinGuard &&other) noexcept;
+    DirectEmitStorePinGuard &operator=(DirectEmitStorePinGuard &&other) noexcept;
+    DirectEmitStorePinGuard(const DirectEmitStorePinGuard &) = delete;
+    DirectEmitStorePinGuard &operator=(const DirectEmitStorePinGuard &) = delete;
+
+    void PinTableStoreRefs(const DeviceTable &table);
+    void Reset() noexcept;
+
+private:
+    std::vector<std::pair<uint64_t, uint32_t>> pinned_cols_;
+};
+
 struct DirectResultEmitCursor {
     bool active, use_fast_pinned, has_filter_ids;
     DeviceId device_id;
     uint64_t cancel_token_handle, total_rows, slab_base_row, slab_row_count, slab_local_pos, fallback_row_pos;
     uint32_t chunk_counter;
+    // Declared BEFORE table/dict_caches so destruction releases GPU buffers prior to unpinning StoreRefs.
+    DirectEmitStorePinGuard store_pin_guard;
     DeviceTable table;
     DeviceBuffer filter_row_ids;
-    std::vector<DeviceColumn> materialized_overrides;
-    std::vector<uint8_t> has_override;
     std::vector<ResultEmitColumnMode> col_modes;
     vector<idx_t> slab_mat_cols;
     vector<LogicalType> out_types;
@@ -88,7 +107,27 @@ struct DirectResultEmitCursor {
     DirectResultEmitCursor &operator=(DirectResultEmitCursor &&) noexcept = default;
     DirectResultEmitCursor(const DirectResultEmitCursor &) = delete;
     DirectResultEmitCursor &operator=(const DirectResultEmitCursor &) = delete;
-    void Reset() { *this = DirectResultEmitCursor(); }
+    void Reset() {
+        active = false;
+        use_fast_pinned = false;
+        has_filter_ids = false;
+        device_id = kDefaultDeviceId;
+        cancel_token_handle = 0ULL;
+        total_rows = 0ULL;
+        slab_base_row = 0ULL;
+        slab_row_count = 0ULL;
+        slab_local_pos = 0ULL;
+        fallback_row_pos = 0ULL;
+        chunk_counter = 0u;
+        slabs.clear();
+        dict_caches.clear();
+        out_types.clear();
+        slab_mat_cols.clear();
+        col_modes.clear();
+        filter_row_ids.Reset();
+        table = DeviceTable();
+        store_pin_guard.Reset();
+    }
 };
 
 void InitializeDirectResultEmitCursor(ClientContext &ctx, DeviceTable &&table, DeviceId device_id,

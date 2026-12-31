@@ -169,6 +169,14 @@ void UploadSingleVarcharChunk(Vector &vec, uint64_t count, uint64_t row_offset,
 static const uint32_t kMaxIngressDictEntries = 65536u;
 static const uint64_t kMaxIngressDictBytes = 4ULL << 20; // 4 MiB
 static const uint32_t kIngressNullDictCode = 0xFFFFFFFFu;
+static const uint32_t kIngressUnseenDictCode = 0xFFFFFFFEu;
+
+void ClearValidBitRange(std::vector<uint64_t> &valid_buf, uint64_t row_offset, uint64_t cnt) {
+    for (uint64_t i = 0ULL; i < cnt; ++i) {
+        const uint64_t r = row_offset + i;
+        valid_buf[static_cast<size_t>(r >> 6u)] &= ~(1ULL << (r & 63ULL));
+    }
+}
 
 DeviceColumn BuildConstantVarcharTransientDictOnGpu(const LogicalType &logical_type,
                                                     const std::string &val, uint64_t row_count,
@@ -201,13 +209,16 @@ DeviceColumn BuildConstantVarcharTransientDictOnGpu(const LogicalType &logical_t
 }
 
 DeviceColumn BuildTransientDictFromHostOnGpu(const LogicalType &logical_type, uint32_t dict_card,
-                                             const std::vector<uint32_t> &dict_offs,
+                                             std::vector<uint32_t> &dict_offs,
                                              const std::vector<uint32_t> &dict_lens,
                                              const std::vector<uint8_t> &dict_chars,
                                              const std::vector<uint32_t> &row_codes,
                                              const std::vector<uint64_t> &valid_bits,
                                              bool has_nulls, uint64_t total_rows,
                                              int32_t device_id) {
+    if (dict_offs.size() == static_cast<size_t>(dict_card)) {
+        dict_offs.push_back(static_cast<uint32_t>(dict_chars.size()));
+    }
     DeviceColumn col;
     col.logical_type = logical_type;
     col.dtype = TENZZA_DTYPE_VARCHAR;
@@ -246,7 +257,10 @@ bool ExtractDuckDbDictionaryPayload(Vector &vec, uint32_t &orig_dict_size_out, u
                                     std::vector<uint32_t> &dict_remap) {
     if (vec.GetVectorType() != VectorType::DICTIONARY_VECTOR) return false;
     Vector &child = DictionaryVector::Child(vec);
-    if (child.GetVectorType() != VectorType::FLAT_VECTOR) return false;
+    if (child.GetVectorType() != VectorType::FLAT_VECTOR || !child.GetBuffer() ||
+        child.GetBuffer()->GetBufferType() == VectorBufferType::OPAQUE_BUFFER) {
+        return false;
+    }
     const optional_idx dict_sz_opt = DictionaryVector::DictionarySize(vec);
     if (!dict_sz_opt.IsValid()) return false;
     const idx_t dict_sz = dict_sz_opt.GetIndex();
@@ -285,7 +299,6 @@ bool ExtractDuckDbDictionaryPayload(Vector &vec, uint32_t &orig_dict_size_out, u
             dict_chars.insert(dict_chars.end(), raw, raw + slen);
         }
     }
-    dict_offs.push_back(static_cast<uint32_t>(dict_chars.size()));
     orig_dict_size_out = dsz;
     out_card = card;
     return true;
@@ -319,11 +332,16 @@ struct VarcharIngressState {
     enum Mode { INIT = 0, CONSTANT_NULL = 1, CONSTANT_STR = 2, DICTIONARY = 3, FLAT = 4 };
     Mode mode;
     bool allow_dict_preserve;
+    bool dict_has_explicit_size;
     std::string const_str;
-    buffer_ptr<VectorBuffer> pinned_dict_aux;
-    const VectorBuffer *dict_aux_ptr;
+    buffer_ptr<VectorBuffer> pinned_child_buf;
+    buffer_ptr<VectorBuffer> pinned_child_aux;
+    ValidityMask pinned_child_valid;
     const VectorBuffer *dict_child_buf_ptr;
+    const VectorAuxiliaryData *dict_child_aux_data_ptr;
     const string_t *dict_child_data_ptr;
+    const validity_t *dict_child_valid_ptr;
+    std::string dict_id;
     uint32_t dict_orig_size;
     uint32_t dict_card;
     std::vector<uint32_t> dict_offs;
@@ -335,18 +353,25 @@ struct VarcharIngressState {
     VarcharIngressState()
         : mode(INIT),
           allow_dict_preserve(false),
-          dict_aux_ptr(nullptr),
+          dict_has_explicit_size(false),
           dict_child_buf_ptr(nullptr),
+          dict_child_aux_data_ptr(nullptr),
           dict_child_data_ptr(nullptr),
+          dict_child_valid_ptr(nullptr),
           dict_orig_size(0u),
           dict_card(0u) {}
 
     void ClearDictState() {
+        dict_has_explicit_size = false;
         const_str.clear();
-        pinned_dict_aux.reset();
-        dict_aux_ptr = nullptr;
+        pinned_child_buf.reset();
+        pinned_child_aux.reset();
+        pinned_child_valid.Reset();
         dict_child_buf_ptr = nullptr;
+        dict_child_aux_data_ptr = nullptr;
         dict_child_data_ptr = nullptr;
+        dict_child_valid_ptr = nullptr;
+        dict_id.clear();
         dict_orig_size = 0u;
         dict_card = 0u;
         dict_offs.clear();
@@ -356,15 +381,121 @@ struct VarcharIngressState {
         dict_codes.clear();
     }
 
-    void TransitionToFlat(uint64_t total_rows, uint64_t ingested_rows,
+    static bool IsImmutableArrowDictChild(Vector &child) {
+        auto buf = child.GetBuffer();
+        if (!buf || buf->GetBufferType() != VectorBufferType::STANDARD_BUFFER) return false;
+        VectorAuxiliaryData *aux = buf->GetAuxiliaryData();
+        return aux != nullptr && aux->type == VectorAuxiliaryDataType::ARROW_AUXILIARY;
+    }
+
+    void PinChildIdentity(Vector &vec, Vector &child, bool explicit_size) {
+        dict_has_explicit_size = explicit_size;
+        pinned_child_buf = child.GetBuffer();
+        pinned_child_aux = child.GetAuxiliary();
+        pinned_child_valid = FlatVector::Validity(child);
+        dict_child_buf_ptr = pinned_child_buf.get();
+        dict_child_aux_data_ptr = pinned_child_buf ? pinned_child_buf->GetAuxiliaryData() : nullptr;
+        dict_child_data_ptr = FlatVector::GetData<string_t>(child);
+        dict_child_valid_ptr = pinned_child_valid.GetData();
+        dict_id = explicit_size ? DictionaryVector::DictionaryId(vec) : std::string();
+    }
+
+    bool MatchesPinnedChild(Vector &vec) const {
+        if (vec.GetVectorType() != VectorType::DICTIONARY_VECTOR) return false;
+        Vector &child = DictionaryVector::Child(vec);
+        if (child.GetVectorType() != VectorType::FLAT_VECTOR || !child.GetBuffer() ||
+            child.GetBuffer()->GetBufferType() == VectorBufferType::OPAQUE_BUFFER) {
+            return false;
+        }
+        if (child.GetBuffer().get() != dict_child_buf_ptr ||
+            FlatVector::GetData<string_t>(child) != dict_child_data_ptr ||
+            FlatVector::Validity(child).GetData() != dict_child_valid_ptr) {
+            return false;
+        }
+        const optional_idx dsz_opt = DictionaryVector::DictionarySize(vec);
+        if (dict_has_explicit_size) {
+            if (!dsz_opt.IsValid() || dsz_opt.GetIndex() != static_cast<idx_t>(dict_orig_size)) {
+                return false;
+            }
+            if (!dict_id.empty() && DictionaryVector::DictionaryId(vec) != dict_id) {
+                return false;
+            }
+            return true;
+        }
+        if (dsz_opt.IsValid() || !IsImmutableArrowDictChild(child)) return false;
+        return child.GetBuffer()->GetAuxiliaryData() == dict_child_aux_data_ptr;
+    }
+
+    bool AppendLazyDictChunkCodes(Vector &vec, uint64_t cnt, uint64_t row_offset,
+                                  std::vector<uint64_t> &valid_buf, bool &has_nulls) {
+        Vector &child = DictionaryVector::Child(vec);
+        const SelectionVector &sel = DictionaryVector::SelVector(vec);
+        const string_t *strs = FlatVector::GetData<string_t>(child);
+        const ValidityMask &vm = FlatVector::Validity(child);
+        const bool prev_nulls = has_nulls;
+        for (uint64_t i = 0ULL; i < cnt; ++i) {
+            const idx_t sidx_raw = sel.get_index(static_cast<idx_t>(i));
+            // Allow sidx_raw == kMaxIngressDictEntries for Arrow's synthetic trailing NULL slot.
+            if (sidx_raw > static_cast<idx_t>(kMaxIngressDictEntries)) {
+                ClearValidBitRange(valid_buf, row_offset, i);
+                has_nulls = prev_nulls;
+                return false;
+            }
+            const size_t sidx = static_cast<size_t>(sidx_raw);
+            if (sidx >= dict_remap.size()) {
+                dict_remap.resize(sidx + 1u, kIngressUnseenDictCode);
+            }
+            uint32_t code = dict_remap[sidx];
+            if (code == kIngressUnseenDictCode) {
+                if (!vm.RowIsValid(sidx_raw)) {
+                    code = kIngressNullDictCode;
+                    dict_remap[sidx] = code;
+                } else {
+                    const uint32_t slen = static_cast<uint32_t>(strs[sidx].GetSize());
+                    if (dict_card >= kMaxIngressDictEntries ||
+                        dict_chars.size() + slen > kMaxIngressDictBytes) {
+                        ClearValidBitRange(valid_buf, row_offset, i);
+                        has_nulls = prev_nulls;
+                        return false;
+                    }
+                    code = dict_card++;
+                    dict_offs.push_back(static_cast<uint32_t>(dict_chars.size()));
+                    dict_lens.push_back(slen);
+                    if (slen > 0u) {
+                        const uint8_t *raw = reinterpret_cast<const uint8_t *>(strs[sidx].GetData());
+                        dict_chars.insert(dict_chars.end(), raw, raw + slen);
+                    }
+                    dict_remap[sidx] = code;
+                }
+            }
+            const uint64_t r = row_offset + i;
+            dict_codes[static_cast<size_t>(r)] = code;
+            if (code != kIngressNullDictCode) {
+                valid_buf[static_cast<size_t>(r >> 6u)] |= (1ULL << (r & 63ULL));
+            } else {
+                has_nulls = true;
+            }
+        }
+        return true;
+    }
+
+    void TransitionToFlat(uint64_t req_rows, uint64_t ingested_rows,
                           std::vector<uint32_t> &str_offsets, std::vector<uint32_t> &str_lengths,
                           std::vector<uint8_t> &str_chars, std::vector<uint64_t> &valid_buf,
                           bool &has_nulls) {
-        if (mode == FLAT) return;
-        str_offsets.assign(static_cast<size_t>(total_rows + 1ULL), 0u);
-        str_lengths.assign(static_cast<size_t>(total_rows), 0u);
+        if (mode == FLAT) {
+            if (str_offsets.size() < static_cast<size_t>(req_rows + 1ULL)) {
+                str_offsets.resize(static_cast<size_t>(req_rows + 1ULL), 0u);
+            }
+            if (str_lengths.size() < static_cast<size_t>(req_rows)) {
+                str_lengths.resize(static_cast<size_t>(req_rows), 0u);
+            }
+            return;
+        }
+        str_offsets.assign(static_cast<size_t>(req_rows + 1ULL), 0u);
+        str_lengths.assign(static_cast<size_t>(req_rows), 0u);
         if (mode == INIT) {
-            str_chars.reserve(static_cast<size_t>(std::min<uint64_t>(total_rows * 16ULL, 64ULL << 20)));
+            str_chars.reserve(static_cast<size_t>(std::min<uint64_t>(req_rows * 16ULL, 64ULL << 20)));
         } else if (mode == CONSTANT_NULL) {
             has_nulls = true;
         } else if (mode == CONSTANT_STR) {
@@ -411,12 +542,13 @@ struct VarcharIngressState {
         mode = FLAT;
     }
 
-    void IngestChunk(Vector &vec, uint64_t cnt, uint64_t row_offset, uint64_t total_rows,
+    void IngestChunk(Vector &vec, uint64_t cnt, uint64_t row_offset, uint64_t capacity_rows,
                      std::vector<uint32_t> &str_offsets, std::vector<uint32_t> &str_lengths,
                      std::vector<uint8_t> &str_chars, std::vector<uint64_t> &valid_buf,
                      bool &has_nulls) {
+        const uint64_t req_rows = std::max<uint64_t>(capacity_rows, row_offset + cnt);
         if (!allow_dict_preserve) {
-            TransitionToFlat(total_rows, row_offset, str_offsets, str_lengths, str_chars,
+            TransitionToFlat(req_rows, row_offset, str_offsets, str_lengths, str_chars,
                              valid_buf, has_nulls);
         }
         const VectorType vt = vec.GetVectorType();
@@ -434,32 +566,48 @@ struct VarcharIngressState {
                     return;
                 }
             } else if (vt == VectorType::DICTIONARY_VECTOR) {
-                if (ExtractDuckDbDictionaryPayload(vec, dict_orig_size, dict_card, dict_offs,
-                                                   dict_lens, dict_chars, dict_remap)) {
-                    if (dict_card == 0u) {
+                Vector &child = DictionaryVector::Child(vec);
+                if (child.GetVectorType() == VectorType::FLAT_VECTOR && child.GetBuffer() &&
+                    child.GetBuffer()->GetBufferType() != VectorBufferType::OPAQUE_BUFFER) {
+                    const optional_idx dsz_opt = DictionaryVector::DictionarySize(vec);
+                    if (dsz_opt.IsValid()) {
+                        if (ExtractDuckDbDictionaryPayload(vec, dict_orig_size, dict_card,
+                                                           dict_offs, dict_lens, dict_chars,
+                                                           dict_remap)) {
+                            if (dict_card == 0u) {
+                                ClearDictState();
+                                mode = CONSTANT_NULL;
+                                has_nulls = true;
+                                return;
+                            }
+                            dict_codes.resize(static_cast<size_t>(req_rows), kIngressNullDictCode);
+                            bool dict_nulls = false;
+                            if (AppendDictChunkCodes(vec, cnt, row_offset, dict_orig_size,
+                                                     dict_remap, dict_codes, valid_buf,
+                                                     dict_nulls)) {
+                                PinChildIdentity(vec, child, true);
+                                has_nulls = dict_nulls;
+                                mode = DICTIONARY;
+                                return;
+                            }
+                            ClearDictState();
+                            ClearValidBitRange(valid_buf, row_offset, cnt);
+                        }
+                    } else if (IsImmutableArrowDictChild(child)) {
+                        dict_codes.resize(static_cast<size_t>(req_rows), kIngressNullDictCode);
+                        bool dict_nulls = false;
+                        if (AppendLazyDictChunkCodes(vec, cnt, row_offset, valid_buf, dict_nulls)) {
+                            PinChildIdentity(vec, child, false);
+                            has_nulls = dict_nulls;
+                            mode = DICTIONARY;
+                            return;
+                        }
                         ClearDictState();
-                        mode = CONSTANT_NULL;
-                        has_nulls = true;
-                        return;
+                        ClearValidBitRange(valid_buf, row_offset, cnt);
                     }
-                    dict_codes.assign(static_cast<size_t>(total_rows), kIngressNullDictCode);
-                    bool dict_nulls = false;
-                    if (AppendDictChunkCodes(vec, cnt, row_offset, dict_orig_size, dict_remap,
-                                             dict_codes, valid_buf, dict_nulls)) {
-                        Vector &child = DictionaryVector::Child(vec);
-                        pinned_dict_aux = vec.GetAuxiliary();
-                        dict_aux_ptr = pinned_dict_aux.get();
-                        dict_child_buf_ptr = child.GetBuffer().get();
-                        dict_child_data_ptr = FlatVector::GetData<string_t>(child);
-                        has_nulls = dict_nulls;
-                        mode = DICTIONARY;
-                        return;
-                    }
-                    ClearDictState();
-                    std::fill(valid_buf.begin(), valid_buf.end(), 0ULL);
                 }
             }
-            TransitionToFlat(total_rows, row_offset, str_offsets, str_lengths, str_chars,
+            TransitionToFlat(req_rows, row_offset, str_offsets, str_lengths, str_chars,
                              valid_buf, has_nulls);
             UploadSingleVarcharChunk(vec, cnt, row_offset, str_offsets, str_lengths, str_chars,
                                      valid_buf, has_nulls);
@@ -469,7 +617,7 @@ struct VarcharIngressState {
             if (vt == VectorType::CONSTANT_VECTOR && ConstantVector::IsNull(vec)) {
                 return;
             }
-            TransitionToFlat(total_rows, row_offset, str_offsets, str_lengths, str_chars,
+            TransitionToFlat(req_rows, row_offset, str_offsets, str_lengths, str_chars,
                              valid_buf, has_nulls);
             UploadSingleVarcharChunk(vec, cnt, row_offset, str_offsets, str_lengths, str_chars,
                                      valid_buf, has_nulls);
@@ -484,39 +632,80 @@ struct VarcharIngressState {
                     return;
                 }
             }
-            TransitionToFlat(total_rows, row_offset, str_offsets, str_lengths, str_chars,
+            TransitionToFlat(req_rows, row_offset, str_offsets, str_lengths, str_chars,
                              valid_buf, has_nulls);
             UploadSingleVarcharChunk(vec, cnt, row_offset, str_offsets, str_lengths, str_chars,
                                      valid_buf, has_nulls);
             return;
         }
         if (mode == DICTIONARY) {
-            bool same_dict = false;
-            if (vt == VectorType::DICTIONARY_VECTOR &&
-                vec.GetAuxiliary().get() == dict_aux_ptr &&
-                DictionaryVector::Child(vec).GetVectorType() == VectorType::FLAT_VECTOR) {
-                Vector &child = DictionaryVector::Child(vec);
-                const optional_idx dsz_opt = DictionaryVector::DictionarySize(vec);
-                same_dict = (child.GetBuffer().get() == dict_child_buf_ptr &&
-                             FlatVector::GetData<string_t>(child) == dict_child_data_ptr &&
-                             dsz_opt.IsValid() &&
-                             dsz_opt.GetIndex() == static_cast<idx_t>(dict_orig_size));
+            if (MatchesPinnedChild(vec)) {
+                if (dict_codes.size() < static_cast<size_t>(req_rows)) {
+                    dict_codes.resize(static_cast<size_t>(req_rows), kIngressNullDictCode);
+                }
+                const bool ok =
+                    dict_has_explicit_size
+                        ? AppendDictChunkCodes(vec, cnt, row_offset, dict_orig_size, dict_remap,
+                                               dict_codes, valid_buf, has_nulls)
+                        : AppendLazyDictChunkCodes(vec, cnt, row_offset, valid_buf, has_nulls);
+                if (ok) return;
             }
-            if (same_dict &&
-                AppendDictChunkCodes(vec, cnt, row_offset, dict_orig_size, dict_remap, dict_codes,
-                                     valid_buf, has_nulls)) {
-                return;
-            }
-            TransitionToFlat(total_rows, row_offset, str_offsets, str_lengths, str_chars,
+            TransitionToFlat(req_rows, row_offset, str_offsets, str_lengths, str_chars,
                              valid_buf, has_nulls);
             UploadSingleVarcharChunk(vec, cnt, row_offset, str_offsets, str_lengths, str_chars,
                                      valid_buf, has_nulls);
             return;
         }
+        if (str_offsets.size() < static_cast<size_t>(req_rows + 1ULL)) {
+            str_offsets.resize(static_cast<size_t>(req_rows + 1ULL), 0u);
+        }
+        if (str_lengths.size() < static_cast<size_t>(req_rows)) {
+            str_lengths.resize(static_cast<size_t>(req_rows), 0u);
+        }
         UploadSingleVarcharChunk(vec, cnt, row_offset, str_offsets, str_lengths, str_chars,
                                  valid_buf, has_nulls);
     }
 };
+
+DeviceColumn FinalizeVarcharColumnOnGpu(VarcharIngressState &vs, const LogicalType &logical_type,
+                                        uint64_t total_rows, std::vector<uint32_t> &str_offsets,
+                                        std::vector<uint32_t> &str_lengths,
+                                        std::vector<uint8_t> &str_chars,
+                                        const std::vector<uint64_t> &valid_buf, bool has_nulls,
+                                        int32_t device_id) {
+    DeviceColumn col;
+    if (vs.mode == VarcharIngressState::CONSTANT_NULL ||
+        (vs.mode == VarcharIngressState::DICTIONARY && vs.dict_card == 0u)) {
+        col = MakeAllNullColumnOnGpu(logical_type, total_rows, device_id);
+    } else if (vs.mode == VarcharIngressState::CONSTANT_STR) {
+        col = BuildConstantVarcharTransientDictOnGpu(logical_type, vs.const_str, total_rows,
+                                                     device_id);
+    } else if (vs.mode == VarcharIngressState::DICTIONARY) {
+        col = BuildTransientDictFromHostOnGpu(logical_type, vs.dict_card, vs.dict_offs,
+                                              vs.dict_lens, vs.dict_chars, vs.dict_codes,
+                                              valid_buf, has_nulls, total_rows, device_id);
+    } else {
+        if (str_offsets.size() < static_cast<size_t>(total_rows + 1ULL)) {
+            str_offsets.resize(static_cast<size_t>(total_rows + 1ULL), 0u);
+        }
+        str_offsets[static_cast<size_t>(total_rows)] = static_cast<uint32_t>(str_chars.size());
+        col = AllocateDeviceColumn(logical_type, TENZZA_DTYPE_VARCHAR, total_rows, str_chars.size(),
+                                   has_nulls, device_id);
+        if (!str_chars.empty()) {
+            col.data.CopyFromHost(str_chars.data(), str_chars.size());
+        }
+        col.offsets.CopyFromHost(str_offsets.data(), (total_rows + 1ULL) * sizeof(uint32_t));
+        col.lengths.CopyFromHost(str_lengths.data(), total_rows * sizeof(uint32_t));
+        if (has_nulls) {
+            const uint64_t words = BitmaskWordCount(total_rows);
+            col.valid_bits.CopyFromHost(valid_buf.data(), words * sizeof(uint64_t));
+        }
+        col.byte_count = str_chars.size();
+        col.has_nulls = has_nulls;
+    }
+    vs.ClearDictState();
+    return col;
+}
 
 } // namespace
 
@@ -1277,57 +1466,15 @@ DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
     bool has_nulls = false;
 
     if (dtype == TENZZA_DTYPE_VARCHAR) {
-        if (logical_type.id() == LogicalTypeId::VARCHAR) {
-            const VectorType vt = src_vec.GetVectorType();
-            if (vt == VectorType::CONSTANT_VECTOR) {
-                if (ConstantVector::IsNull(src_vec)) {
-                    return MakeAllNullColumnOnGpu(logical_type, count, device_id);
-                }
-                const string_t &s = *ConstantVector::GetData<string_t>(src_vec);
-                if (s.GetSize() <= kMaxIngressDictBytes) {
-                    return BuildConstantVarcharTransientDictOnGpu(
-                        logical_type, std::string(s.GetData(), s.GetSize()), count, device_id);
-                }
-            } else if (vt == VectorType::DICTIONARY_VECTOR) {
-                uint32_t orig_dict_size = 0u, dict_card = 0u;
-                std::vector<uint32_t> dict_offs, dict_lens, dict_remap;
-                std::vector<uint8_t> dict_chars;
-                if (ExtractDuckDbDictionaryPayload(src_vec, orig_dict_size, dict_card, dict_offs,
-                                                   dict_lens, dict_chars, dict_remap)) {
-                    if (dict_card == 0u) {
-                        return MakeAllNullColumnOnGpu(logical_type, count, device_id);
-                    }
-                    std::vector<uint32_t> row_codes(static_cast<size_t>(count),
-                                                    kIngressNullDictCode);
-                    bool dict_nulls = false;
-                    if (AppendDictChunkCodes(src_vec, count, 0ULL, orig_dict_size, dict_remap,
-                                             row_codes, host_valid, dict_nulls)) {
-                        return BuildTransientDictFromHostOnGpu(
-                            logical_type, dict_card, dict_offs, dict_lens, dict_chars, row_codes,
-                            host_valid, dict_nulls, count, device_id);
-                    }
-                    std::fill(host_valid.begin(), host_valid.end(), 0ULL);
-                }
-            }
-        }
-        std::vector<uint32_t> host_offsets(static_cast<size_t>(count + 1ULL), 0u);
-        std::vector<uint32_t> host_lengths(static_cast<size_t>(count), 0u);
+        VarcharIngressState vs;
+        vs.allow_dict_preserve = (logical_type.id() == LogicalTypeId::VARCHAR);
+        std::vector<uint32_t> host_offsets;
+        std::vector<uint32_t> host_lengths;
         std::vector<uint8_t> host_chars;
-        UploadSingleVarcharChunk(src_vec, count, 0ULL, host_offsets, host_lengths, host_chars,
-                                 host_valid, has_nulls);
-        host_offsets[static_cast<size_t>(count)] = static_cast<uint32_t>(host_chars.size());
-
-        DeviceColumn col = AllocateDeviceColumn(logical_type, TENZZA_DTYPE_VARCHAR, count,
-                                                   host_chars.size(), has_nulls, device_id);
-        if (!host_chars.empty()) {
-            col.data.CopyFromHost(host_chars.data(), host_chars.size());
-        }
-        col.offsets.CopyFromHost(host_offsets.data(), (count + 1ULL) * sizeof(uint32_t));
-        col.lengths.CopyFromHost(host_lengths.data(), count * sizeof(uint32_t));
-        if (has_nulls) col.valid_bits.CopyFromHost(host_valid.data(), words * sizeof(uint64_t));
-        col.byte_count = host_chars.size();
-        col.has_nulls = has_nulls;
-        return col;
+        vs.IngestChunk(src_vec, count, 0ULL, count, host_offsets, host_lengths, host_chars,
+                       host_valid, has_nulls);
+        return FinalizeVarcharColumnOnGpu(vs, logical_type, count, host_offsets, host_lengths,
+                                          host_chars, host_valid, has_nulls, device_id);
     }
 
     const uint64_t elem_sz = DTypeElementBytes(dtype);
@@ -1445,36 +1592,9 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
             table.columns.push_back(
                 UploadNativeNestedColumnFromCollection(src, static_cast<idx_t>(c), types[c], device_id));
         } else if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
-            VarcharIngressState &vs = varchar_states[c];
-            if (vs.mode == VarcharIngressState::CONSTANT_NULL) {
-                table.columns.push_back(MakeAllNullColumnOnGpu(types[c], total_rows, device_id));
-            } else if (vs.mode == VarcharIngressState::CONSTANT_STR) {
-                table.columns.push_back(BuildConstantVarcharTransientDictOnGpu(
-                    types[c], vs.const_str, total_rows, device_id));
-            } else if (vs.mode == VarcharIngressState::DICTIONARY) {
-                table.columns.push_back(BuildTransientDictFromHostOnGpu(
-                    types[c], vs.dict_card, vs.dict_offs, vs.dict_lens, vs.dict_chars,
-                    vs.dict_codes, valid_bufs[c], has_nulls[c] != 0u, total_rows, device_id));
-            } else {
-                str_offsets[c][static_cast<size_t>(total_rows)] =
-                    static_cast<uint32_t>(str_chars[c].size());
-                DeviceColumn col = AllocateDeviceColumn(types[c], TENZZA_DTYPE_VARCHAR, total_rows,
-                                                        str_chars[c].size(), has_nulls[c] != 0u,
-                                                        device_id);
-                if (!str_chars[c].empty()) {
-                    col.data.CopyFromHost(str_chars[c].data(), str_chars[c].size());
-                }
-                col.offsets.CopyFromHost(str_offsets[c].data(),
-                                         (total_rows + 1ULL) * sizeof(uint32_t));
-                col.lengths.CopyFromHost(str_lengths[c].data(), total_rows * sizeof(uint32_t));
-                if (has_nulls[c]) {
-                    col.valid_bits.CopyFromHost(valid_bufs[c].data(), words * sizeof(uint64_t));
-                }
-                col.byte_count = str_chars[c].size();
-                col.has_nulls = (has_nulls[c] != 0u);
-                table.columns.push_back(std::move(col));
-            }
-            vs.ClearDictState();
+            table.columns.push_back(FinalizeVarcharColumnOnGpu(
+                varchar_states[c], types[c], total_rows, str_offsets[c], str_lengths[c],
+                str_chars[c], valid_bufs[c], has_nulls[c] != 0u, device_id));
         } else {
             const uint64_t elem_sz = DTypeElementBytes(dtypes[c]);
             DeviceColumn col =
@@ -1482,6 +1602,158 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
             col.data.CopyFromHost(fixed_bufs[c].data(), total_rows * elem_sz);
             if (has_nulls[c]) col.valid_bits.CopyFromHost(valid_bufs[c].data(), words * sizeof(uint64_t));
             col.has_nulls = (has_nulls[c] != 0u);
+            table.columns.push_back(std::move(col));
+        }
+    }
+    return table;
+}
+
+struct DataChunkTableUploader::Impl {
+    vector<LogicalType> types;
+    std::vector<TenzzaDType> dtypes;
+    uint64_t total_rows;
+    std::vector<std::vector<uint8_t>> fixed_bufs;
+    std::vector<std::vector<uint32_t>> str_offsets;
+    std::vector<std::vector<uint32_t>> str_lengths;
+    std::vector<std::vector<uint8_t>> str_chars;
+    std::vector<VarcharIngressState> varchar_states;
+    std::vector<std::vector<uint64_t>> valid_bufs;
+    std::vector<uint8_t> has_nulls;
+    std::vector<size_t> nested_col_indices;
+    std::vector<int32_t> col_to_nested_slot;
+    unique_ptr<ColumnDataCollection> nested_coll;
+    ColumnDataAppendState nested_append_state;
+    DataChunk nested_view_chunk;
+
+    Impl(ClientContext &client, const vector<LogicalType> &in_types)
+        : types(in_types),
+          dtypes(in_types.size(), TENZZA_DTYPE_I64),
+          total_rows(0ULL),
+          fixed_bufs(in_types.size()),
+          str_offsets(in_types.size()),
+          str_lengths(in_types.size()),
+          str_chars(in_types.size()),
+          varchar_states(in_types.size()),
+          valid_bufs(in_types.size()),
+          has_nulls(in_types.size(), 0u),
+          col_to_nested_slot(in_types.size(), -1) {
+        vector<LogicalType> nested_types;
+        for (size_t c = 0u; c < types.size(); ++c) {
+            if (!TryMapLogicalTypeToBridgeDType(types[c], dtypes[c])) {
+                throw NotImplementedException("Unsupported column type in GPU table upload: " +
+                                              types[c].ToString());
+            }
+            if (IsNativeNestedDType(dtypes[c])) {
+                col_to_nested_slot[c] = static_cast<int32_t>(nested_col_indices.size());
+                nested_col_indices.push_back(c);
+                nested_types.push_back(types[c]);
+            } else if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
+                varchar_states[c].allow_dict_preserve = (types[c].id() == LogicalTypeId::VARCHAR);
+            }
+        }
+        if (!nested_types.empty()) {
+            nested_coll = make_uniq<ColumnDataCollection>(client, nested_types);
+            nested_coll->InitializeAppend(nested_append_state);
+            nested_view_chunk.InitializeEmpty(nested_types);
+        }
+    }
+};
+
+DataChunkTableUploader::DataChunkTableUploader(ClientContext &client,
+                                               const vector<LogicalType> &types)
+    : impl_(new Impl(client, types)) {}
+
+DataChunkTableUploader::~DataChunkTableUploader() = default;
+DataChunkTableUploader::DataChunkTableUploader(DataChunkTableUploader &&other) noexcept = default;
+DataChunkTableUploader &DataChunkTableUploader::operator=(DataChunkTableUploader &&other) noexcept = default;
+
+void DataChunkTableUploader::AppendChunk(DataChunk &chunk) {
+    const uint64_t cnt = static_cast<uint64_t>(chunk.size());
+    if (!impl_ || cnt == 0ULL) return;
+    Impl &st = *impl_;
+    const size_t ncols = st.types.size();
+    if (chunk.ColumnCount() < ncols) {
+        throw InternalException("DataChunkTableUploader::AppendChunk column count mismatch");
+    }
+    if (st.nested_coll) {
+        for (size_t k = 0u; k < st.nested_col_indices.size(); ++k) {
+            st.nested_view_chunk.data[k].Reference(chunk.data[st.nested_col_indices[k]]);
+        }
+        st.nested_view_chunk.SetCardinality(chunk.size());
+        st.nested_coll->Append(st.nested_append_state, st.nested_view_chunk);
+    }
+    const uint64_t row_offset = st.total_rows;
+    const uint64_t new_total = row_offset + cnt;
+    const uint64_t new_words = BitmaskWordCount(new_total);
+    for (size_t c = 0u; c < ncols; ++c) {
+        if (st.col_to_nested_slot[c] >= 0) continue;
+        if (st.valid_bufs[c].size() < static_cast<size_t>(new_words)) {
+            st.valid_bufs[c].resize(static_cast<size_t>(new_words), 0ULL);
+        }
+        bool col_null = (st.has_nulls[c] != 0u);
+        if (st.dtypes[c] == TENZZA_DTYPE_VARCHAR) {
+            st.varchar_states[c].IngestChunk(chunk.data[c], cnt, row_offset, new_total,
+                                             st.str_offsets[c], st.str_lengths[c], st.str_chars[c],
+                                             st.valid_bufs[c], col_null);
+        } else {
+            const uint64_t elem_sz = DTypeElementBytes(st.dtypes[c]);
+            st.fixed_bufs[c].resize(static_cast<size_t>(new_total * elem_sz), 0u);
+            UploadSingleFixedChunk(chunk.data[c], cnt, row_offset, st.types[c], st.dtypes[c],
+                                   st.fixed_bufs[c], st.valid_bufs[c], col_null);
+        }
+        st.has_nulls[c] = col_null ? 1u : 0u;
+    }
+    st.total_rows = new_total;
+}
+
+uint64_t DataChunkTableUploader::RowCount() const {
+    return impl_ ? impl_->total_rows : 0ULL;
+}
+
+DeviceTable DataChunkTableUploader::Finalize(const vector<ColumnBinding> &bindings,
+                                             int32_t device_id) {
+    Impl &st = *impl_;
+    const size_t ncols = st.types.size();
+    const uint64_t total_rows = st.total_rows;
+
+    DeviceTable table;
+    table.row_count = total_rows;
+    table.device_id = device_id;
+    table.bindings = bindings;
+    if (!table.bindings.empty() && table.bindings.size() != ncols) {
+        throw InternalException("GPU upload requires one binding per projected column");
+    }
+    if (table.bindings.empty()) {
+        table.bindings.resize(ncols);
+        for (size_t c = 0u; c < ncols; ++c) table.bindings[c] = ColumnBinding(0, c);
+    }
+    table.columns.reserve(ncols);
+    if (total_rows == 0ULL) {
+        for (size_t c = 0u; c < ncols; ++c) {
+            table.columns.push_back(
+                AllocateDeviceColumn(st.types[c], st.dtypes[c], 0ULL, 0ULL, true, device_id));
+        }
+        return table;
+    }
+    const uint64_t words = BitmaskWordCount(total_rows);
+    for (size_t c = 0u; c < ncols; ++c) {
+        if (st.col_to_nested_slot[c] >= 0) {
+            table.columns.push_back(UploadNativeNestedColumnFromCollection(
+                *st.nested_coll, static_cast<idx_t>(st.col_to_nested_slot[c]), st.types[c],
+                device_id));
+        } else if (st.dtypes[c] == TENZZA_DTYPE_VARCHAR) {
+            table.columns.push_back(FinalizeVarcharColumnOnGpu(
+                st.varchar_states[c], st.types[c], total_rows, st.str_offsets[c], st.str_lengths[c],
+                st.str_chars[c], st.valid_bufs[c], st.has_nulls[c] != 0u, device_id));
+        } else {
+            const uint64_t elem_sz = DTypeElementBytes(st.dtypes[c]);
+            DeviceColumn col = AllocateDeviceColumn(st.types[c], st.dtypes[c], total_rows, 0ULL,
+                                                    st.has_nulls[c] != 0u, device_id);
+            col.data.CopyFromHost(st.fixed_bufs[c].data(), total_rows * elem_sz);
+            if (st.has_nulls[c]) {
+                col.valid_bits.CopyFromHost(st.valid_bufs[c].data(), words * sizeof(uint64_t));
+            }
+            col.has_nulls = (st.has_nulls[c] != 0u);
             table.columns.push_back(std::move(col));
         }
     }

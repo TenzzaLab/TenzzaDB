@@ -6,6 +6,7 @@
 
 #include "abi/result_emit.hpp"
 
+#include "abi/native_backend.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -157,7 +158,8 @@ const int32_t *ResolveStoreRefRowIdsForSlab(const PrimitivesApiTable &papi, cons
                                             uint64_t slab_off, uint64_t slab_rows,
                                             bool has_filter_ids, const int32_t *slab_filter_ids,
                                             DeviceBuffer &shared_arange, SlabComposeCache &compose_cache,
-                                            int32_t dev_i32, bool &allow_sentinel_out) {
+                                            int32_t dev_i32, bool &allow_sentinel_out, bool &ok_out) {
+    ok_out = true;
     if (!has_filter_ids) {
         if (col.IsIndexedStoreRef()) {
             allow_sentinel_out = col.indexed_allow_null_sentinel;
@@ -183,7 +185,10 @@ const int32_t *ResolveStoreRefRowIdsForSlab(const PrimitivesApiTable &papi, cons
     if (it != compose_cache.end()) {
         return it->second.As<int32_t>();
     }
-    if (papi.compose_row_ids == nullptr) return nullptr;
+    if (papi.compose_row_ids == nullptr) {
+        ok_out = false;
+        return nullptr;
+    }
     DeviceBuffer composed(slab_rows * sizeof(int32_t), dev_i32);
     CheckPrimStatus(
         papi.compose_row_ids(col.indexed_row_ids.As<int32_t>(), col.row_count, slab_filter_ids,
@@ -208,10 +213,17 @@ TenzzaEmitTransientDictFn ResolveEmitTransientDictFn() {
     if (cached_path != papi.library_path) {
         cached_path = papi.library_path;
         cached_fn = nullptr;
-        void *h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        void *h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
         if (h != nullptr) {
             void *raw = dlsym(h, "tenzza_expr_eval_transient_dict_string");
             if (raw != nullptr) std::memcpy(&cached_fn, &raw, sizeof(cached_fn));
+            (void)dlclose(h);
+        } else {
+            h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (h != nullptr) {
+                void *raw = dlsym(h, "tenzza_expr_eval_transient_dict_string");
+                if (raw != nullptr) std::memcpy(&cached_fn, &raw, sizeof(cached_fn));
+            }
         }
     }
     return cached_fn;
@@ -222,7 +234,9 @@ TenzzaEmitTransientDictFn ResolveEmitTransientDictFn() {
 
 bool LiftStoreRefSlabToTransientDict(const DeviceColumn &col, const int32_t *d_ids,
                                      uint64_t slab_rows, bool allow_sentinel, int32_t dev_i32,
-                                     DeviceColumn &out_td, int32_t &rc_out) {
+                                     DeviceColumn &out_td, int32_t &rc_out,
+                                     bool &api_available_out) {
+    api_available_out = false;
     rc_out = TENZZA_EXPR_ERR_UNSUPPORTED;
     if (dev_i32 != 0 || col.device_id != 0 || slab_rows == 0ULL || col.IsDeferredLineage() ||
         col.dtype != TENZZA_DTYPE_VARCHAR) {
@@ -234,6 +248,7 @@ bool LiftStoreRefSlabToTransientDict(const DeviceColumn &col, const int32_t *d_i
 
     const TenzzaEmitTransientDictFn eval_td_fn = ResolveEmitTransientDictFn();
     if (eval_td_fn == nullptr) return false;
+    api_available_out = true;
 
     TenzzaColumnView src_view = col.MakeBaseStoreView();
     src_view.row_count = slab_rows;
@@ -252,6 +267,16 @@ bool LiftStoreRefSlabToTransientDict(const DeviceColumn &col, const int32_t *d_i
     if (rc_out != TENZZA_EXPR_OK) return false;
     return AdoptIdentityTransientDictView(col, src_view, dst_view, owns_codes, slab_rows, dev_i32,
                                           out_td);
+}
+
+void CollectStoreRefColsRecursive(const DeviceColumn &col,
+                                  std::vector<std::pair<uint64_t, uint32_t>> &out) {
+    if (col.IsGpuColumnStoreRef() && col.ref_table_hash != 0ULL) {
+        out.push_back(std::make_pair(col.ref_table_hash, col.ref_col_idx));
+    }
+    for (size_t i = 0u; i < col.nested_children.size(); ++i) {
+        CollectStoreRefColsRecursive(col.nested_children[i], out);
+    }
 }
 
 void PopulateDictVectorCache(const PrimitivesApiTable &papi, int32_t device_id, uint64_t cancel_tok,
@@ -450,12 +475,19 @@ void RefillPinnedEmitSlab(ClientContext &ctx, DirectResultEmitCursor &cur) {
                 dc.prelifted_slab0 = DeviceColumn();
             } else {
                 bool allow_sent = false;
+                bool row_ids_ok = false;
                 const int32_t *d_ids = ResolveStoreRefRowIdsForSlab(
                     papi, orig_col, slab_off, slab_rows, cur.has_filter_ids, slab_filter_ids,
-                    shared_arange, compose_cache, dev_i32, allow_sent);
+                    shared_arange, compose_cache, dev_i32, allow_sent, row_ids_ok);
+                if (!row_ids_ok) {
+                    throw InternalException(
+                        "DirectResultEmitCursor: compose_row_ids unavailable for filtered indexed DICT_STORE_REF slab");
+                }
                 int32_t lift_rc = 0;
+                bool lift_api_avail = false;
                 if (!LiftStoreRefSlabToTransientDict(orig_col, d_ids, slab_rows, allow_sent,
-                                                     dev_i32, dict_slab_tmps[c], lift_rc) ||
+                                                     dev_i32, dict_slab_tmps[c], lift_rc,
+                                                     lift_api_avail) ||
                     dict_slab_tmps[c].dict_cardinality != dc.dict_cardinality) {
                     throw InternalException(
                         "DirectResultEmitCursor: DICT_STORE_REF slab lift failed (rc=" +
@@ -537,6 +569,64 @@ void RefillPinnedEmitSlab(ClientContext &ctx, DirectResultEmitCursor &cur) {
 
 } // namespace
 
+DirectEmitStorePinGuard::DirectEmitStorePinGuard() : pinned_cols_() {}
+
+DirectEmitStorePinGuard::~DirectEmitStorePinGuard() noexcept {
+    Reset();
+}
+
+DirectEmitStorePinGuard::DirectEmitStorePinGuard(DirectEmitStorePinGuard &&other) noexcept
+    : pinned_cols_(std::move(other.pinned_cols_)) {
+    other.pinned_cols_.clear();
+}
+
+DirectEmitStorePinGuard &DirectEmitStorePinGuard::operator=(
+    DirectEmitStorePinGuard &&other) noexcept {
+    if (this != &other) {
+        Reset();
+        pinned_cols_ = std::move(other.pinned_cols_);
+        other.pinned_cols_.clear();
+    }
+    return *this;
+}
+
+void DirectEmitStorePinGuard::PinTableStoreRefs(const DeviceTable &table) {
+    Reset();
+    std::vector<std::pair<uint64_t, uint32_t>> refs;
+    refs.reserve(table.columns.size());
+    for (size_t c = 0u; c < table.columns.size(); ++c) {
+        CollectStoreRefColsRecursive(table.columns[c], refs);
+    }
+    if (refs.empty()) return;
+    std::sort(refs.begin(), refs.end());
+    refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+
+    const TenzzaColumnStoreAPI *api = NativeEngineBackend::FastGpuColumnStoreAPI();
+    if (!api || !api->set_table_pinned || !api->pinned_bytes) return;
+    pinned_cols_.reserve(refs.size());
+    for (size_t i = 0u; i < refs.size(); ++i) {
+        const uint64_t before = api->pinned_bytes();
+        uint64_t after = before;
+        const uint32_t cid = refs[i].second;
+        if (api->set_table_pinned(refs[i].first, &cid, 1u, 1, &after) == 0 && after > before) {
+            pinned_cols_.push_back(refs[i]);
+        }
+    }
+}
+
+void DirectEmitStorePinGuard::Reset() noexcept {
+    if (!pinned_cols_.empty()) {
+        const TenzzaColumnStoreAPI *api = NativeEngineBackend::FastGpuColumnStoreAPI();
+        if (api != nullptr && api->set_table_pinned != nullptr) {
+            for (size_t i = pinned_cols_.size(); i > 0u; --i) {
+                const uint32_t cid = pinned_cols_[i - 1u].second;
+                (void)api->set_table_pinned(pinned_cols_[i - 1u].first, &cid, 1u, 0, nullptr);
+            }
+        }
+        pinned_cols_.clear();
+    }
+}
+
 ScopedDictVectorEmitObserver::ScopedDictVectorEmitObserver(DictVectorEmitTelemetry *target)
     : prev_(g_tl_dict_emit_observer) { g_tl_dict_emit_observer = target; }
 ScopedDictVectorEmitObserver::~ScopedDictVectorEmitObserver() { g_tl_dict_emit_observer = prev_; }
@@ -616,6 +706,9 @@ void InitializeDirectResultEmitCursor(ClientContext &ctx, DeviceTable &&table, D
 
     cur.total_rows = visible_rows;
     cur.table = std::move(table);
+    // Pin all resident StoreRef columns before any slab-0 lift / compaction allocation, and keep
+    // them pinned across lazy 64K-slab GetData pulls until EOF, Reset(), or cursor destruction.
+    cur.store_pin_guard.PinTableStoreRefs(cur.table);
     const size_t ncols = cur.table.columns.size();
     if (!IsTableEligibleForDirectCursor(cur.table, out_types)) {
         if (cur.has_filter_ids) {
@@ -672,13 +765,21 @@ void InitializeDirectResultEmitCursor(ClientContext &ctx, DeviceTable &&table, D
              col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) &&
             dev_i32 == 0) {
             bool allow_sent = false;
+            bool row_ids_ok = false;
             const int32_t *d_ids = ResolveStoreRefRowIdsForSlab(
                 papi, col, 0ULL, first_slab_rows, cur.has_filter_ids, slab0_filter_ids,
-                slab0_arange, slab0_compose_cache, dev_i32, allow_sent);
+                slab0_arange, slab0_compose_cache, dev_i32, allow_sent, row_ids_ok);
+            if (!row_ids_ok) {
+                cur.col_modes[c] = ResultEmitColumnMode::SLAB_MATERIALIZE;
+                cur.slab_mat_cols.push_back(static_cast<idx_t>(c));
+                continue;
+            }
             DeviceColumn lifted;
             int32_t lift_rc = 0;
+            bool lift_api_avail = false;
             const bool lifted_ok = LiftStoreRefSlabToTransientDict(
-                col, d_ids, first_slab_rows, allow_sent, dev_i32, lifted, lift_rc);
+                col, d_ids, first_slab_rows, allow_sent, dev_i32, lifted, lift_rc,
+                lift_api_avail);
             if (lifted_ok && IsTransientDictEligibleUnderCap(lifted, dst_type)) {
                 ThrowIfD2HCancelled(ctx, cancel_tok, papi);
                 PopulateDictVectorCache(papi, dev_i32, cancel_tok, c, lifted, cur.dict_caches[c]);
@@ -693,18 +794,20 @@ void InitializeDirectResultEmitCursor(ClientContext &ctx, DeviceTable &&table, D
                 cur.col_modes[c] = ResultEmitColumnMode::DICT_STORE_REF;
                 continue;
             }
-            if (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
-                const bool overcap_ok =
-                    lifted_ok && (lifted.dict_cardinality > kMaxDictVectorEntries ||
-                                  lifted.byte_count > kMaxDictVectorBytes);
-                if (overcap_ok || lift_rc == TENZZA_EXPR_ERR_UNSUPPORTED ||
-                    lift_rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+            if (lift_api_avail) {
+                if (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
+                    const bool overcap_ok =
+                        lifted_ok && (lifted.dict_cardinality > kMaxDictVectorEntries ||
+                                      lifted.byte_count > kMaxDictVectorBytes);
+                    if (overcap_ok || lift_rc == TENZZA_EXPR_ERR_UNSUPPORTED ||
+                        lift_rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+                        RecordDictMetric(tel_opt, true);
+                    }
+                } else if (lifted_ok && lifted.dict_cardinality > 0u &&
+                           (lifted.dict_cardinality > kMaxDictVectorEntries ||
+                            lifted.byte_count > kMaxDictVectorBytes)) {
                     RecordDictMetric(tel_opt, true);
                 }
-            } else if (lifted_ok && lifted.dict_cardinality > 0u &&
-                       (lifted.dict_cardinality > kMaxDictVectorEntries ||
-                        lifted.byte_count > kMaxDictVectorBytes)) {
-                RecordDictMetric(tel_opt, true);
             }
             cur.col_modes[c] = ResultEmitColumnMode::SLAB_MATERIALIZE;
             cur.slab_mat_cols.push_back(static_cast<idx_t>(c));
@@ -740,6 +843,7 @@ bool EmitDeviceTableMorselToDataChunk(ClientContext &ctx, DirectResultEmitCursor
 
     if (!cur.use_fast_pinned) {
         if (cur.fallback_row_pos >= cur.total_rows) {
+            cur.Reset();
             out_chunk.SetCardinality(0);
             return false;
         }
@@ -758,6 +862,7 @@ bool EmitDeviceTableMorselToDataChunk(ClientContext &ctx, DirectResultEmitCursor
     if (cur.slab_local_pos >= cur.slab_row_count) {
         RefillPinnedEmitSlab(ctx, cur);
         if (cur.slab_row_count == 0ULL) {
+            cur.Reset();
             out_chunk.SetCardinality(0);
             return false;
         }

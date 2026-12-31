@@ -129,6 +129,9 @@ def _assert_clean_gpu_query(con, evictions_before: int, disable_spec: bool) -> d
     )
     mem = _memory_stats(con)
     assert mem["query_live_bytes"] == 0, f"VRAM leak: query_live_bytes={mem['query_live_bytes']}"
+    assert mem["store_pinned_bytes"] == 0, (
+        f"StoreRef pin leak: store_pinned_bytes={mem['store_pinned_bytes']}"
+    )
     raw_prof = con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]
     prof = json.loads(raw_prof) if raw_prof else {}
     if disable_spec and raw_prof and (prof.get("nodes") or prof.get("stages")):
@@ -476,7 +479,7 @@ def test_polymorphic_dict_overcap_and_early_close(
         assert int(prof_bytes.get("dict_vector_overcap_fallbacks", 0)) >= 1, prof_bytes
         assert int(prof_bytes.get("dict_vector_cols_emitted", 0)) == 0, prof_bytes
 
-        # Partial cursor fetch + close mid-stream -> 0 VRAM leaks.
+        # Partial cursor fetch + close mid-stream -> 0 VRAM leaks & 0 pinned bytes.
         sub = con.cursor()
         sub.execute(f"SELECT id, s, id * 3 AS calc FROM read_parquet('{pq_under}')")
         partial = sub.fetchmany(25)
@@ -484,6 +487,7 @@ def test_polymorphic_dict_overcap_and_early_close(
         _assert_rows_equal(partial, exp_under[:25], "pq_under_partial")
         mem = _memory_stats(con)
         assert mem["query_live_bytes"] == 0, f"VRAM leak after early close: {mem}"
+        assert mem["store_pinned_bytes"] == 0, f"Store pin leak after early close: {mem}"
     finally:
         con.close()
 
@@ -548,7 +552,7 @@ def test_lazy_64k_slab_streaming_boundary_row_counts(
                 f"{storage_kind}:{label}",
             )
 
-        # Early cursor close over >200K filtered result -> 0 leaks.
+        # Early cursor close over >200K filtered result -> 0 leaks & 0 pinned bytes.
         sql_210k, exp_210k = expected["rows_210000"]
         exp_by_id = {r[0]: r for r in exp_210k}
         sub = con.cursor()
@@ -561,6 +565,45 @@ def test_lazy_64k_slab_streaming_boundary_row_counts(
         )
         mem = _memory_stats(con)
         assert mem["query_live_bytes"] == 0, f"VRAM leak after early close: {mem}"
+        assert mem["store_pinned_bytes"] == 0, f"Store pin leak after early close: {mem}"
+
+        # Resident StoreRef streaming pin + deterministic early-close unpin verification.
+        sql_pin_210k = (
+            "SELECT id, s_dict, s_native, flag, dec_v, dbl_v "
+            "FROM poly_tbl WHERE id >= 10000 AND id < 220000"
+        )
+        # If pyarrow is installed, stream a single 2048-row batch via DuckDB's StreamQueryResult
+        # (`fetch_record_batch`) and close early before slab 1 so DirectEmitStorePinGuard is
+        # exercised live mid-stream (`store_pinned_bytes > 0`) and on early cursor destruction.
+        try:
+            import pyarrow  # noqa: F401
+            has_pyarrow = True
+        except ImportError:
+            has_pyarrow = False
+        if has_pyarrow:
+            sub_stream = con.cursor()
+            sub_stream.execute(sql_pin_210k)
+            reader = sub_stream.fetch_record_batch(2048)
+            first_batch = next(iter(reader))
+            assert first_batch.num_rows > 0
+            del reader
+            sub_stream.close()
+            post_mem = _memory_stats(con)
+            assert post_mem["query_live_bytes"] == 0, f"VRAM leak after stream early close: {post_mem}"
+            assert post_mem["store_pinned_bytes"] == 0, (
+                f"StoreRef pin leak after stream early close: {post_mem}"
+            )
+        else:
+            sub_pin = con.cursor()
+            sub_pin.execute(sql_pin_210k)
+            pin_head = sub_pin.fetchmany(50)
+            assert len(pin_head) == 50
+            sub_pin.close()
+            post_mem = _memory_stats(con)
+            assert post_mem["query_live_bytes"] == 0, f"VRAM leak after StoreRef early close: {post_mem}"
+            assert post_mem["store_pinned_bytes"] == 0, (
+                f"StoreRef pin leak after early close: {post_mem}"
+            )
     finally:
         con.close()
 
@@ -573,41 +616,151 @@ def test_lazy_64k_slab_streaming_boundary_row_counts(
 @pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
 def test_duckdb_ingress_dict_and_constant_vector_preservation(
     p2_3_fixture: dict[str, Any],
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     disable_spec: bool,
 ) -> None:
-    """Verify ingress preservation of ConstantVector & DictionaryVector (single/mixed dicts, NULLs, selection)."""
+    """Verify live DataChunk ingress preservation of ConstantVector & DictionaryVector -> VARCHAR_DICT_TRANSIENT."""
     device = p2_3_fixture["device"]
     pq_under = p2_3_fixture["pq_under"]
     pq_multi_rg = p2_3_fixture["pq_multi_rg"]
 
-    con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
+    # 3a. Checkpointed DuckDB table with uncommitted MVCC delete: forces live DuckDB MVCC scan
+    #     (GpuScanSource::NextDuckDbMvccMorsel -> DataChunkTableUploader) with real DictionaryVectors
+    #     and SelectionVector deletes on `c_str` & `s_low`.
+    mvcc_db = tmp_path / f"mem_ingress_mvcc_{'ds1' if disable_spec else 'ds0'}.db"
+    seed = duckdb.connect(str(mvcc_db), config={"threads": "2"})
+    try:
+        seed.execute(
+            """
+            CREATE TABLE mem_ingress AS
+            SELECT
+                CAST(i AS INTEGER) AS id,
+                'const_lbl' AS c_str,
+                CAST(NULL AS VARCHAR) AS c_null,
+                CASE
+                    WHEN i % 13 = 0 THEN NULL
+                    WHEN i % 19 = 0 THEN ''
+                    ELSE 'dict_val_' || CAST(i % 25 AS VARCHAR)
+                END AS s_low
+            FROM range(12288) t(i)
+            """
+        )
+        seed.execute("CHECKPOINT")
+    finally:
+        seed.close()
+
+    con = tenzza.connect(str(mvcc_db), mode="gpu", device=device, require_native=True, cpu_threads=2)
     ref = duckdb.connect(":memory:", config={"threads": "2"})
     try:
-        for c in (con, ref):
-            c.execute(
-                """
-                CREATE TABLE mem_ingress AS
-                SELECT
-                    CAST(i AS INTEGER) AS id,
-                    'const_lbl' AS c_str,
-                    CAST(NULL AS VARCHAR) AS c_null,
-                    CASE
-                        WHEN i % 13 = 0 THEN NULL
-                        WHEN i % 19 = 0 THEN ''
-                        ELSE 'dict_val_' || CAST(i % 25 AS VARCHAR)
-                    END AS s_low
-                FROM range(12000) t(i)
-                """
-            )
+        ref.execute(
+            """
+            CREATE TABLE mem_ingress AS
+            SELECT
+                CAST(i AS INTEGER) AS id,
+                'const_lbl' AS c_str,
+                CAST(NULL AS VARCHAR) AS c_null,
+                CASE
+                    WHEN i % 13 = 0 THEN NULL
+                    WHEN i % 19 = 0 THEN ''
+                    ELSE 'dict_val_' || CAST(i % 25 AS VARCHAR)
+                END AS s_low
+            FROM range(12288) t(i)
+            """
+        )
+        # Apply an uncommitted MVCC delete on both connections so DuckDB's seq_scan streams live
+        # DictionaryVectors + SelectionVector through NextDuckDbMvccMorsel (not resident store).
+        con.execute("DELETE FROM mem_ingress WHERE id = 12287")
+        ref.execute("DELETE FROM mem_ingress WHERE id = 12287")
 
         _configure_ds(con, monkeypatch, disable_spec)
         ev_before = int(tenzza.storage_stats(con)["eviction_count"])
 
-        queries = [
-            # In-memory table with constant VARCHAR, all-NULL VARCHAR, low-card VARCHAR + filter/selection.
+        # Live MVCC DictionaryVector & ConstantVector preservation -> VARCHAR_DICT_TRANSIENT -> DictionaryVector egress.
+        for label, sql, min_dict_cols in (
             (
-                "mem_const_and_low",
+                "mem_ingress_c_str_dict_emit",
+                "SELECT id, c_str FROM mem_ingress WHERE id % 3 <> 0",
+                1,
+            ),
+            (
+                "mem_ingress_c_str_and_s_low_dict_emit",
+                "SELECT id, c_str, c_null, s_low, 'lit_out' AS lit_col FROM mem_ingress WHERE id % 3 <> 0",
+                1,
+            ),
+            # Live DuckDB ConstantVector ingress via EXPRESSION_GET (`VALUES` with constant VARCHAR + NULL).
+            (
+                "expr_get_constant_vector_varchar",
+                "SELECT id, cv, cnull FROM (VALUES (1, 'const_v', CAST(NULL AS VARCHAR)), (2, 'const_v', CAST(NULL AS VARCHAR)), (3, 'const_v', CAST(NULL AS VARCHAR))) t(id, cv, cnull)",
+                1,
+            ),
+        ):
+            exp = ref.execute(sql).fetchall()
+            got = con.execute(sql).fetchall()
+            prof = _assert_clean_gpu_query(con, ev_before, disable_spec)
+            _assert_rows_equal(
+                sorted(got, key=lambda r: r[0]),
+                sorted(exp, key=lambda r: r[0]),
+                label,
+            )
+            assert int(prof.get("dict_vector_cols_emitted", 0)) >= min_dict_cols, (
+                f"{label}: expected dict_vector_cols_emitted >= {min_dict_cols}, got {prof}"
+            )
+
+        # Live fail-closed ConstantVector mismatch (`VALUES` with changing strings -> TransitionToFlat).
+        sql_const_mismatch = (
+            "SELECT id, cv FROM (VALUES (1, 'const_a'), (2, 'const_b'), (3, 'const_a')) t(id, cv)"
+        )
+        exp_cm = ref.execute(sql_const_mismatch).fetchall()
+        got_cm = con.execute(sql_const_mismatch).fetchall()
+        prof_cm = _assert_clean_gpu_query(con, ev_before, disable_spec)
+        _assert_rows_equal(sorted(got_cm, key=lambda r: r[0]), sorted(exp_cm, key=lambda r: r[0]), "expr_get_const_mismatch")
+        assert int(prof_cm.get("dict_vector_cols_emitted", 0)) == 0, prof_cm
+
+        # Multi-row-group checkpointed DuckDB table (> 122880 rows = 2 RGs with disjoint Dictionary
+        # segments) + uncommitted MVCC delete: exercises LIVE multi-chunk mixed-dictionary
+        # TransitionToFlat inside DataChunkTableUploader with exact parity & 0 corruption.
+        con.execute(
+            """
+            CREATE TABLE mvcc_multi_rg_dict AS
+            SELECT
+                CAST(i AS INTEGER) AS id,
+                CASE
+                    WHEN i < 122880 THEN 'rg0_str_' || CAST(i % 32 AS VARCHAR)
+                    ELSE 'rg1_str_' || CAST(i % 48 AS VARCHAR)
+                END AS s_rg_mixed
+            FROM range(130000) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        con.execute("DELETE FROM mvcc_multi_rg_dict WHERE id = 129999")
+        ref.execute(
+            """
+            CREATE TABLE mvcc_multi_rg_dict AS
+            SELECT
+                CAST(i AS INTEGER) AS id,
+                CASE
+                    WHEN i < 122880 THEN 'rg0_str_' || CAST(i % 32 AS VARCHAR)
+                    ELSE 'rg1_str_' || CAST(i % 48 AS VARCHAR)
+                END AS s_rg_mixed
+            FROM range(129999) t(i)
+            """
+        )
+        sql_mvcc_mixed = "SELECT id, s_rg_mixed FROM mvcc_multi_rg_dict WHERE id % 5 = 0"
+        exp_mm = ref.execute(sql_mvcc_mixed).fetchall()
+        got_mm = con.execute(sql_mvcc_mixed).fetchall()
+        prof_mm = _assert_clean_gpu_query(con, ev_before, disable_spec)
+        _assert_rows_equal(
+            sorted(got_mm, key=lambda r: r[0]),
+            sorted(exp_mm, key=lambda r: r[0]),
+            "mvcc_multi_rg_mixed_dict_fail_closed",
+        )
+        assert int(prof_mm.get("dict_vector_cols_emitted", 0)) == 0, prof_mm
+
+        # Ordered & grouped downstream queries over MVCC / Parquet multi-RG inputs.
+        for label, sql in (
+            (
+                "mem_const_and_low_ordered",
                 """
                 SELECT id, c_str, c_null, s_low, 'lit_out' AS lit_col
                 FROM mem_ingress
@@ -615,7 +768,6 @@ def test_duckdb_ingress_dict_and_constant_vector_preservation(
                 ORDER BY id ASC
                 """,
             ),
-            # Downstream GROUP BY over constant + dictionary VARCHAR columns.
             (
                 "mem_const_dict_groupby",
                 """
@@ -626,7 +778,6 @@ def test_duckdb_ingress_dict_and_constant_vector_preservation(
                 ORDER BY s_low NULLS LAST
                 """,
             ),
-            # Multi-RG Parquet with DISTINCT dictionaries across row groups + NULLs + selection predicate.
             (
                 "pq_multi_rg_distinct_dicts",
                 f"""
@@ -636,7 +787,6 @@ def test_duckdb_ingress_dict_and_constant_vector_preservation(
                 ORDER BY id ASC
                 """,
             ),
-            # Parquet dict ingress feeding GROUP BY + filter.
             (
                 "pq_dict_groupby",
                 f"""
@@ -647,38 +797,57 @@ def test_duckdb_ingress_dict_and_constant_vector_preservation(
                 ORDER BY s NULLS LAST
                 """,
             ),
-        ]
-
-        for label, sql in queries:
+        ):
             exp = ref.execute(sql).fetchall()
             got = con.execute(sql).fetchall()
             _assert_clean_gpu_query(con, ev_before, disable_spec)
             _assert_rows_equal(got, exp, label)
 
-        # Optional Arrow DictionaryArray ingress (single-chunk & multi-chunk mixed-dictionary with NULLs).
-        pa = pytest.importorskip("pyarrow", reason="pyarrow optional") if False else None
+        # Live Arrow DictionaryArray ingress:
+        # - `s_same`: single 8000-row Arrow DictionaryArray spanning 4 DuckDB 2048-row chunks sharing
+        #   one Arrow dictionary buffer -> preserved as VARCHAR_DICT_TRANSIENT (dict_vector_cols_emitted >= 1).
+        # - `s_mixed`: 2-chunk Arrow chunked_array with distinct dictionaries -> fail-closed flat upload.
         try:
             import pyarrow as pa  # type: ignore[no-redef]
         except ImportError:
             pa = None
         if pa is not None:
             d0 = pa.array(["alpha", "beta", "gamma", "", "delta"], type=pa.string())
-            i0 = pa.array([0, 1, None, 2, 3, 4, 0, None] * 500, type=pa.int32())
-            arr_same = pa.chunked_array(
-                [pa.DictionaryArray.from_arrays(i0, d0), pa.DictionaryArray.from_arrays(i0, d0)]
-            )
+            i0_4k = pa.array([0, 1, None, 2, 3, 4, 0, None] * 500, type=pa.int32())
+            i0_8k = pa.array([0, 1, None, 2, 3, 4, 0, None] * 1000, type=pa.int32())
+            arr_same = pa.DictionaryArray.from_arrays(i0_8k, d0)
             d1 = pa.array(["omega", "psi", "chi"], type=pa.string())
-            i1 = pa.array([0, None, 1, 2] * 1000, type=pa.int32())
+            i1_4k = pa.array([0, None, 1, 2] * 1000, type=pa.int32())
             arr_mixed = pa.chunked_array(
-                [pa.DictionaryArray.from_arrays(i0, d0), pa.DictionaryArray.from_arrays(i1, d1)]
+                [pa.DictionaryArray.from_arrays(i0_4k, d0), pa.DictionaryArray.from_arrays(i1_4k, d1)]
             )
             ids = pa.array(list(range(8000)), type=pa.int32())
             arrow_tbl = pa.table({"id": ids, "s_same": arr_same, "s_mixed": arr_mixed})
             con.register("arrow_dict_tbl", arrow_tbl)
             ref.register("arrow_dict_tbl", arrow_tbl)
+
+            # Unordered projection preserves VARCHAR_DICT_TRANSIENT on `s_same` end-to-end
+            # (ORDER BY triggers DuckDB compressed_materialization string packing), while
+            # `s_mixed` cleanly falls back to flat with exact parity.
+            sql_arrow_preserve = (
+                "SELECT id, s_same, s_mixed, 'arrow_const' AS c "
+                "FROM arrow_dict_tbl WHERE id % 5 <> 0"
+            )
+            exp_ap = ref.execute(sql_arrow_preserve).fetchall()
+            got_ap = con.execute(sql_arrow_preserve).fetchall()
+            prof_ap = _assert_clean_gpu_query(con, ev_before, disable_spec)
+            _assert_rows_equal(
+                sorted(got_ap, key=lambda r: r[0]),
+                sorted(exp_ap, key=lambda r: r[0]),
+                "arrow_dict_preserve",
+            )
+            assert int(prof_ap.get("dict_vector_cols_emitted", 0)) >= 1, (
+                f"arrow_dict_preserve: expected dict_vector_cols_emitted >= 1 for s_same, got {prof_ap}"
+            )
+
             for label, sql in (
                 (
-                    "arrow_dict_select",
+                    "arrow_dict_select_ordered",
                     "SELECT id, s_same, s_mixed, 'arrow_const' AS c FROM arrow_dict_tbl WHERE id % 5 <> 0 ORDER BY id",
                 ),
                 (

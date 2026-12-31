@@ -23,6 +23,7 @@
 namespace duckdb {
 
 class ClientContext;
+class DataChunk;
 class DuckTableEntry;
 
 namespace tenzza {
@@ -283,6 +284,26 @@ shared_ptr<ColumnDataCollection> ProjectHostCollectionByMap(
 DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
                                           const vector<ColumnBinding> &bindings,
                                           int32_t device_id);
+
+// Incremental live-DataChunk -> GPU DeviceTable uploader preserving DuckDB
+// DictionaryVector & ConstantVector VARCHAR encodings prior to ColumnDataCollection flattening.
+class DataChunkTableUploader {
+public:
+    DataChunkTableUploader(ClientContext &client, const vector<LogicalType> &types);
+    ~DataChunkTableUploader();
+    DataChunkTableUploader(DataChunkTableUploader &&other) noexcept;
+    DataChunkTableUploader &operator=(DataChunkTableUploader &&other) noexcept;
+    DataChunkTableUploader(const DataChunkTableUploader &) = delete;
+    DataChunkTableUploader &operator=(const DataChunkTableUploader &) = delete;
+
+    void AppendChunk(DataChunk &chunk);
+    uint64_t RowCount() const;
+    DeviceTable Finalize(const vector<ColumnBinding> &bindings, int32_t device_id);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
                                         const LogicalType &logical_type, int32_t device_id);
