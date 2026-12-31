@@ -399,7 +399,7 @@ def test_cold_seed_hit_rate_ge_85_percent(tmp_path: Path) -> None:
     assert fj["failed"] == 0, f"Unexpected JIT compile failures: {fj}"
     assert data["query_live_vram_bytes"] == 0, f"VRAM leak detected: {data['query_live_vram_bytes']}"
 
-    # 3. Cold seed hit rate >= 85% (both stage-level unique seed hits and query-level lookup hits).
+    # 3. Cold seed hit rate >= 85% (stage-level, lookup-level, and query-level).
     stage_queries = [q for q in data["per_q"] if (q["dhits"] > 0 or q["denq"] > 0)]
     assert len(stage_queries) >= 20, f"Expected >= 20 StageIR-dispatched queries, got {len(stage_queries)}: {data['per_q']}"
     q_seed_hits = sum(1 for q in stage_queries if q["dhits"] > 0 and q["denq"] == 0)
@@ -407,20 +407,26 @@ def test_cold_seed_hit_rate_ge_85_percent(tmp_path: Path) -> None:
 
     unique_seed_hits = max(0, fj["resident"] - fj["compiled"])
     unique_cold_misses = fj["enqueued"]
-    stage_hit_rate = unique_seed_hits / max(1, unique_seed_hits + unique_cold_misses)
+    stage_denom = max(1, max(fj["misses"], unique_seed_hits + unique_cold_misses))
+    stage_hit_rate = unique_seed_hits / stage_denom
     lookup_hit_rate = fj["hits"] / max(1, fj["hits"] + fj["enqueued"])
 
     print(
-        f"[cold_seed_hit_rate] stage={stage_hit_rate:.1%} ({unique_seed_hits}/{unique_seed_hits + unique_cold_misses}), "
+        f"[cold_seed_hit_rate] stage={stage_hit_rate:.1%} ({unique_seed_hits}/{stage_denom}), "
         f"lookup={lookup_hit_rate:.1%} ({fj['hits']}/{fj['hits'] + fj['enqueued']}), "
-        f"query={query_hit_rate:.1%} ({q_seed_hits}/{len(stage_queries)})"
+        f"query={query_hit_rate:.1%} ({q_seed_hits}/{len(stage_queries)}), "
+        f"misses={fj['misses']}, compiled={fj['compiled']}"
     )
     assert stage_hit_rate >= 0.85, (
         f"Stage cold seed hit rate {stage_hit_rate:.1%} < 85% "
-        f"(seed_hits={unique_seed_hits}, cold_misses={unique_cold_misses}); per_q={data['per_q']}"
+        f"(seed_hits={unique_seed_hits}, denom={stage_denom}, cold_misses={unique_cold_misses}); per_q={data['per_q']}"
     )
     assert lookup_hit_rate >= 0.85, (
         f"Lookup cold seed hit rate {lookup_hit_rate:.1%} < 85%; final_jit={fj}"
+    )
+    assert query_hit_rate >= 0.85, (
+        f"Query cold seed hit rate {query_hit_rate:.1%} < 85% "
+        f"({q_seed_hits}/{len(stage_queries)}); per_q={data['per_q']}"
     )
 
 
@@ -455,24 +461,25 @@ def test_30_consecutive_rapid_exit_subprocesses(tmp_path: Path) -> None:
         pytest.skip(f"Missing {EXTENSION_BIN}; build extension first")
 
     seed_dir = tmp_path / "seed"
-    user_dir = tmp_path / "user_cache"
-    user_dir.mkdir()
     db_path = tmp_path / "rapid_exit.duckdb"
     _prewarm_into(seed_dir)
     _build_analytical_db(db_path, n_rows=20_480)
 
-    env = _base_subproc_env(
-        {
-            "TENZZA_JIT_DISK_CACHE": "1",
-            "TENZZA_JIT_SEED_CACHE": "1",
-            "TENZZA_JIT_DISK_CACHE_DIR": str(user_dir),
-            "TENZZA_JIT_SEED_DIR": str(seed_dir),
-            "TENZZA_JIT_SYNC_COMPILE": "0",
-            "TENZZA_E5_FUSED_AGG_MIN_ROWS": "4096",
-        }
-    )
-
     for trial in range(30):
+        # Fresh empty per-trial user cache dir ensures every single trial exercises live
+        # cold async compile enqueue + immediate mid-compile teardown on sys.exit(0).
+        trial_user_dir = tmp_path / f"rapid_user_{trial}"
+        trial_user_dir.mkdir()
+        env = _base_subproc_env(
+            {
+                "TENZZA_JIT_DISK_CACHE": "1",
+                "TENZZA_JIT_SEED_CACHE": "1",
+                "TENZZA_JIT_DISK_CACHE_DIR": str(trial_user_dir),
+                "TENZZA_JIT_SEED_DIR": str(seed_dir),
+                "TENZZA_JIT_SYNC_COMPILE": "0",
+                "TENZZA_E5_FUSED_AGG_MIN_ROWS": "4096",
+            }
+        )
         proc = subprocess.run(
             [sys.executable, "-c", _RAPID_EXIT_SCRIPT, str(db_path), str(_GPU_DEVICE), str(trial)],
             env=env,

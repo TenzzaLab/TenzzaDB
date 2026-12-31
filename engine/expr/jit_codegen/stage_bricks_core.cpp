@@ -61,7 +61,8 @@ void EmitSsaBitsetInit(const DialectOps &dialect, const StageSsaBitsetPlan &plan
     const string id = to_string(pc), n = to_string(plan.const_slots.size());
     string arr = "{";
     for (std::size_t i = 0u; i < plan.const_slots.size(); ++i) { if (i) arr += ", "; arr += to_string(plan.const_slots[i]) + "u"; }
-    out += indent + "constexpr uint16_t sbs" + id + "_slots[" + n + "] = " + arr + "};\n";
+    const char *q = (dialect.Kind() == DialectKind::METAL) ? "const " : "constexpr ";
+    out += indent + q + "uint16_t sbs" + id + "_slots[" + n + "] = " + arr + "};\n";
     out += indent + "const InBitset64 sbs" + id + " = buildInBitset<" + dialect.ScalarTypeName(plan.lhs_dtype) +
            ">(d_consts, sbs" + id + "_slots, " + n + "u);\n";
 }
@@ -85,6 +86,10 @@ void EmitCompRawDecode(BrickEmitContext &ctx, int32_t dtype, const string &type,
     else out += indent + "const " + type + " c" + id + "_v = static_cast<" + type + ">(c" + id + "_raw);\n";
 }
 
+inline string ConstDevPtr(const DialectOps &d, const string &t) {
+    return (d.Kind() == DialectKind::METAL) ? ("const device " + t + "*") : ("const " + t + "*");
+}
+
 void EmitFlatTypedValue(BrickEmitContext &ctx, int32_t dtype, const string &type, const string &id,
                         const string &row_expr, bool guarded, const string &indent, string &out) {
     if (dtype == TENZZA_DTYPE_I128) {
@@ -92,10 +97,10 @@ void EmitFlatTypedValue(BrickEmitContext &ctx, int32_t dtype, const string &type
         const string le = "loadWideRaw(d_cols->d_flat[" + id + "u].data, " + row_expr + ")";
         out += indent + "const Wide c" + id + "_v = " + (guarded ? ("c" + id + "_ok ? " + le + " : Wide(0)") : le) + ";\n";
     } else if (dtype == TENZZA_DTYPE_BOOL) {
-        const string le = "static_cast<Byte>(static_cast<const Byte*>(d_cols->d_flat[" + id + "u].data)[" + row_expr + "] != 0u)";
+        const string le = "static_cast<Byte>(static_cast<" + ConstDevPtr(ctx.dialect, "Byte") + ">(d_cols->d_flat[" + id + "u].data)[" + row_expr + "] != 0u)";
         out += indent + "const Byte c" + id + "_v = " + (guarded ? ("c" + id + "_ok ? " + le + " : Byte(0)") : le) + ";\n";
     } else {
-        const string le = "static_cast<const " + type + "*>(d_cols->d_flat[" + id + "u].data)[" + row_expr + "]";
+        const string le = "static_cast<" + ConstDevPtr(ctx.dialect, type) + ">(d_cols->d_flat[" + id + "u].data)[" + row_expr + "]";
         out += indent + "const " + type + " c" + id + "_v = " + (guarded ? ("c" + id + "_ok ? " + le + " : static_cast<" + type + ">(0)") : le) + ";\n";
     }
 }
@@ -422,7 +427,7 @@ bool SourceBrick::EmitColumnLoadIfNeeded(BrickEmitContext &ctx,
         if (type.empty()) return FailCtx(ctx, "SourceBrick: unsupported FLAT dtype");
         if (col.has_nulls != 0u) {
             ctx.flags.bit_valid = true;
-            out += indent + "const bool c" + id + "_ok = bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "u].valid), " + row + "); (void)c" + id + "_ok;\n";
+            out += indent + "const bool c" + id + "_ok = bitValid(static_cast<" + ConstDevPtr(ctx.dialect, "Word") + ">(d_cols->d_flat[" + id + "u].valid), " + row + "); (void)c" + id + "_ok;\n";
         } else {
             out += indent + "const bool c" + id + "_ok = true; (void)c" + id + "_ok;\n";
         }
@@ -463,10 +468,10 @@ bool SourceBrick::EmitColumnLoadIfNeeded(BrickEmitContext &ctx,
     }
     case StageSourceKind::VARCHAR_DICT_REF:
     case StageSourceKind::VARCHAR_DICT_TRANSIENT: {
-        out += indent + "const uint32_t c" + id + "_raw = static_cast<const uint32_t*>(d_cols->d_flat[" + id + "u].data)[" + row + "];\n";
+        out += indent + "const uint32_t c" + id + "_raw = static_cast<" + ConstDevPtr(ctx.dialect, "uint32_t") + ">(d_cols->d_flat[" + id + "u].data)[" + row + "];\n";
         if (col.has_nulls != 0u) ctx.flags.bit_valid = true;
         out += indent + "const bool c" + id + "_ok = " +
-               (col.has_nulls != 0u ? ("(c" + id + "_raw != 0xFFFFFFFFu) && bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "u].valid), " + row + ")") : string("true")) +
+               (col.has_nulls != 0u ? ("(c" + id + "_raw != 0xFFFFFFFFu) && bitValid(static_cast<" + ConstDevPtr(ctx.dialect, "Word") + ">(d_cols->d_flat[" + id + "u].valid), " + row + ")") : string("true")) +
                "; (void)c" + id + "_ok;\n" + indent + "const uint32_t c" + id + "_v = c" + id + "_ok ? c" + id + "_raw : 0u;\n";
         ctx.col_loaded[load_id] = true;
         return true;
@@ -475,12 +480,12 @@ bool SourceBrick::EmitColumnLoadIfNeeded(BrickEmitContext &ctx,
         ctx.flags.short_str128 = true;
         if (col.has_nulls != 0u) {
             ctx.flags.bit_valid = true;
-            out += indent + "const bool c" + id + "_ok = bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "u].valid), " + row + "); (void)c" + id + "_ok;\n";
+            out += indent + "const bool c" + id + "_ok = bitValid(static_cast<" + ConstDevPtr(ctx.dialect, "Word") + ">(d_cols->d_flat[" + id + "u].valid), " + row + "); (void)c" + id + "_ok;\n";
         } else {
             out += indent + "const bool c" + id + "_ok = true; (void)c" + id + "_ok;\n";
         }
         out += indent + "StageShortStr128 c" + id + "_v{0ULL, 0ULL};\n" + indent +
-               "if (!packShortStrKey128(static_cast<const StageVarcharFlatDesc*>(d_cols->d_flat[" + id + "u].data), " + row + ", c" + id + "_ok, c" + id + "_v)) { local_fb = true; local_aborted = true;" +
+               "if (!packShortStrKey128(static_cast<" + ConstDevPtr(ctx.dialect, "StageVarcharFlatDesc") + ">(d_cols->d_flat[" + id + "u].data), " + row + ", c" + id + "_ok, c" + id + "_v)) { local_fb = true; local_aborted = true;" +
                (ctx.in_row_do_loop ? " active = false; break;" : "") + " }\n";
         ctx.col_loaded[load_id] = true;
         return true;
@@ -523,15 +528,15 @@ bool SourceBrick::EmitColumnLoadIfNeeded(BrickEmitContext &ctx,
             out += indent + "const Word c" + id + "_raw = c" + id + "_lr.val;\n";
             EmitCompRawDecode(ctx, col.dtype, type, id, indent, out);
         } else if (is_dict) {
-            out += indent + "const uint32_t c" + id + "_raw = (c" + id + "_idx_ok && d_cols->d_flat[" + id + "u].data) ? static_cast<const uint32_t*>(d_cols->d_flat[" + id + "u].data)[c" + id + "_grow] : 0xFFFFFFFFu;\n";
+            out += indent + "const uint32_t c" + id + "_raw = (c" + id + "_idx_ok && d_cols->d_flat[" + id + "u].data) ? static_cast<" + ConstDevPtr(ctx.dialect, "uint32_t") + ">(d_cols->d_flat[" + id + "u].data)[c" + id + "_grow] : 0xFFFFFFFFu;\n";
             if (col.has_nulls != 0u) ctx.flags.bit_valid = true;
             out += indent + "const bool c" + id + "_ok = c" + id + "_idx_ok && (c" + id + "_raw != 0xFFFFFFFFu)" +
-                   (col.has_nulls != 0u ? (" && bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "u].valid), c" + id + "_grow)") : string()) + "; (void)c" + id + "_ok;\n";
+                   (col.has_nulls != 0u ? (" && bitValid(static_cast<" + ConstDevPtr(ctx.dialect, "Word") + ">(d_cols->d_flat[" + id + "u].valid), c" + id + "_grow)") : string()) + "; (void)c" + id + "_ok;\n";
             out += indent + "const uint32_t c" + id + "_v = c" + id + "_ok ? c" + id + "_raw : 0u;\n";
         } else {
             if (col.has_nulls != 0u) ctx.flags.bit_valid = true;
             out += indent + "const bool c" + id + "_ok = c" + id + "_idx_ok && (d_cols->d_flat[" + id + "u].data != nullptr)" +
-                   (col.has_nulls != 0u ? (" && bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "u].valid), c" + id + "_grow)") : string()) + "; (void)c" + id + "_ok;\n";
+                   (col.has_nulls != 0u ? (" && bitValid(static_cast<" + ConstDevPtr(ctx.dialect, "Word") + ">(d_cols->d_flat[" + id + "u].valid), c" + id + "_grow)") : string()) + "; (void)c" + id + "_ok;\n";
             EmitFlatTypedValue(ctx, col.dtype, type, id, "c" + id + "_grow", true, indent, out);
         }
         ctx.col_loaded[load_id] = true;
@@ -1117,8 +1122,9 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
             if (op == TENZZA_EOP_DIVIDE) {
                 ctx.flags.canonical_nan = true;
                 ctx.flags.float_bits = true;
-                const string l_dbl = (sdts[0] == TENZZA_DTYPE_I128) ? ("wideToDouble(" + left + ")") : ("double(" + left + ")");
-                const string r_dbl = (sdts[1] == TENZZA_DTYPE_I128) ? ("wideToDouble(" + right + ")") : ("double(" + right + ")");
+                const string fcast = (ctx.dialect.Kind() == DialectKind::METAL) ? "float(" : "double(";
+                const string l_dbl = (sdts[0] == TENZZA_DTYPE_I128) ? ("wideToDouble(" + left + ")") : (fcast + left + ")");
+                const string r_dbl = (sdts[1] == TENZZA_DTYPE_I128) ? ("wideToDouble(" + right + ")") : (fcast + right + ")");
                 rhs = mk_good(ctx.dialect.CanonicalizeNaNExpr(
                     dt, type + "(" + l_dbl + ") / " + type + "(" + r_dbl + ")"));
             } else if (op == TENZZA_EOP_MOD) {
@@ -1126,7 +1132,7 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
                     return FailCtx(ctx, "ComputeBrick: float MOD requires matching operand dtypes");
                 }
                 rhs = "(" + right + " == 0) ? " + null_v + " : " +
-                      mk_good(string(dt == TENZZA_DTYPE_F32 ? "fmodf(" : "fmod(") + left + ", " + right + ")");
+                      mk_good(string((dt == TENZZA_DTYPE_F32 && ctx.dialect.Kind() != DialectKind::METAL) ? "fmodf(" : "fmod(") + left + ", " + right + ")");
             } else {
                 if (sdts[0] != dt || sdts[1] != dt) {
                     return FailCtx(ctx, "ComputeBrick: float arithmetic requires matching operand dtypes");
@@ -1288,7 +1294,7 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         if (is_flt) {
             rhs = mk_good(op == TENZZA_EOP_NEG
                               ? ("-" + left)
-                              : (string(dt == TENZZA_DTYPE_F32 ? "fabsf(" : "fabs(") + left + ")"));
+                              : (string((dt == TENZZA_DTYPE_F32 && ctx.dialect.Kind() != DialectKind::METAL) ? "fabsf(" : "fabs(") + left + ")"));
         } else if (IsUnsignedIntDType(dt)) {
             if (op == TENZZA_EOP_NEG) {
                 return FailCtx(ctx, "ComputeBrick: NEG unsupported on unsigned integer");
@@ -1329,7 +1335,7 @@ bool ComputeBrick::EmitExprInstr(BrickEmitContext &ctx,
         static constexpr const char *kFns[10] = {
             "floor", "ceil", "trunc", "", "", "sqrt", "pow", "log", "log10", "exp"};
         string fn = kFns[op - TENZZA_EOP_FLOOR];
-        if (dt == TENZZA_DTYPE_F32) fn += "f";
+        if (dt == TENZZA_DTYPE_F32 && ctx.dialect.Kind() != DialectKind::METAL) fn += "f";
         rhs = is_flt ? mk_good(fn + "(" + left + (op == TENZZA_EOP_POW ? (", " + right) : "") + ")")
                      : first;
         if (op == TENZZA_EOP_SQRT) rhs = "(" + left + " < 0) ? " + fail_v + " : (" + rhs + ")";

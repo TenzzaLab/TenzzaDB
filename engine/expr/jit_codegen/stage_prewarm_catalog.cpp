@@ -417,7 +417,7 @@ void AppendTopKRadixProbeSkeletons(std::vector<StagePrewarmSkeleton> &out) {
 
 std::vector<StagePrewarmSkeleton> BuildCoreStagePrewarmCatalog() {
     std::vector<StagePrewarmSkeleton> catalog;
-    catalog.reserve(136u);
+    catalog.reserve(160u);
     AppendExprAndFilterSkeletons(catalog);
     AppendAggSkeletons(catalog);
     AppendTopKRadixProbeSkeletons(catalog);

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -264,8 +265,12 @@ bool ParseArgs(int argc, char **argv, PrewarmOptions &opts, std::string &err) {
         return false;
     }
     if (opts.jobs == 0u) {
+#ifdef TENZZA_GPU_BACKEND_ROCM
+        opts.jobs = 1u;
+#else
         const unsigned hw = std::max<unsigned>(1u, std::thread::hardware_concurrency());
         opts.jobs = std::min<unsigned>(8u, hw);
+#endif
     }
     return true;
 }
@@ -327,6 +332,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    std::error_code dir_ec;
+    std::filesystem::create_directories(std::filesystem::path(opts.out_dir) / arch / abi_ver, dir_ec);
+    if (dir_ec) { std::cerr << "[tenzza_jit_prewarm] error: mkdir failed: " << dir_ec.message() << "\n"; return 1; }
     const auto t_start = SteadyClock::now();
     std::vector<PrewarmItemResult> results(items.size());
     std::atomic<std::size_t> next_idx{0u};

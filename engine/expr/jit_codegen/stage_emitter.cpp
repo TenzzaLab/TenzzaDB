@@ -52,7 +52,8 @@ void EmitTypedZeroStore(const DialectOps &dialect,
         out += indent + "storeWideRaw(d_outs[" + out_idx + "u].data, " + row_expr + ", Wide(0));\n";
     } else {
         const string type = dialect.ScalarTypeName(dtype);
-        out += indent + "static_cast<" + type + "*>(d_outs[" + out_idx + "u].data)[" + row_expr +
+        const string ptr_t = (dialect.Kind() == DialectKind::METAL) ? ("device " + type + "*") : (type + "*");
+        out += indent + "static_cast<" + ptr_t + ">(d_outs[" + out_idx + "u].data)[" + row_expr +
                "] = static_cast<" + type + ">(0);\n";
     }
 }
@@ -69,7 +70,8 @@ void EmitTypedValueStore(const DialectOps &dialect,
                val_expr + ");\n";
     } else {
         const string type = dialect.ScalarTypeName(dtype);
-        out += indent + "static_cast<" + type + "*>(d_outs[" + out_idx + "u].data)[" + row_expr +
+        const string ptr_t = (dialect.Kind() == DialectKind::METAL) ? ("device " + type + "*") : (type + "*");
+        out += indent + "static_cast<" + ptr_t + ">(d_outs[" + out_idx + "u].data)[" + row_expr +
                "] = " + val_expr + ";\n";
     }
 }
@@ -130,8 +132,9 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     if (has_comp_smem && dual_sum) {
         sec.decls += "    union SharedArena { CompCache comp; double dsum[256]; };\n";
         sec.decls += "    " + dialect_.SharedDecl("SharedArena", "s_arena") + "\n";
-        sec.decls += "    CompCache& s_comp = s_arena.comp;\n";
-        sec.decls += "    double* s_dsum = s_arena.dsum;\n";
+        const string tq = (dialect_.Kind() == DialectKind::METAL) ? "threadgroup " : "";
+        sec.decls += "    " + tq + "CompCache& s_comp = s_arena.comp;\n";
+        sec.decls += "    " + tq + "double* s_dsum = s_arena.dsum;\n";
         const uint32_t comp_b = EstimateCompCacheSmemBytes(ctx.flags.comp_cfg);
         smem_bytes += (comp_b > 2048u) ? comp_b : 2048u;
     } else if (has_comp_smem) {
@@ -161,11 +164,9 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     sec.block_setup += "    uint32_t pack_phase = 0u;\n";
 
     // Structured per-tile setup (block-uniform!)
-    sec.tile_setup += "        if ((tile_iter & 15u) == 0u) {\n";
-    sec.tile_setup += "            " + dialect_.BlockBarrier() + "\n";
-    sec.tile_setup += "            if (tid == 0u) {\n";
-    sec.tile_setup += "                uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n";
-    sec.tile_setup += "                if (d_flags) ab |= *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]);\n";
+    const bool is_metal = (dialect_.Kind() == DialectKind::METAL);
+    auto vload = [&](const char *p) { return is_metal ? (string("volatileLoadU32(") + p + ")") : (string("*reinterpret_cast<const volatile uint32_t*>(") + p + ")"); };
+    sec.tile_setup += "        if ((tile_iter & 15u) == 0u) {\n            " + dialect_.BlockBarrier() + "\n            if (tid == 0u) {\n                uint32_t ab = (d_abort_flag && " + vload("d_abort_flag") + ") ? 1u : 0u;\n                if (d_flags) ab |= " + vload("&d_flags[0]") + " | " + vload("&d_flags[1]") + ";\n";
     sec.tile_setup += "                if (ab != 0u) s_stop = 1u;\n";
     sec.tile_setup += "            }\n";
     sec.tile_setup += "            " + dialect_.BlockBarrier() + "\n";
@@ -295,13 +296,13 @@ bool StageEmitter::EmitExprProject(BrickEmitContext &ctx,
     std::vector<string> params = {
         dialect_.ConstPtr("StageKernelCols") + " d_cols",
         dialect_.ConstPtr("Word") + " d_consts",
-        dialect_.ConstPtr("Word") + " d_in_filter",
+        (is_metal ? dialect_.GlobalPtr("Word", true) : dialect_.ConstPtr("Word")) + " d_in_filter",
         "Word num_rows",
         dialect_.ConstPtr("ProjectOutArg") + " d_outs",
-        dialect_.GlobalPtr("double") + " d_dual_sum",
+        dialect_.GlobalPtr(is_metal ? "Word" : "double") + " d_dual_sum",
         dialect_.GlobalPtr("uint32_t") + " d_flags",
-        dialect_.ConstPtr("uint32_t") + " d_abort_flag",
-        dialect_.ConstPtr("Byte") + " d_string_preds"
+        (is_metal ? dialect_.GlobalPtr("uint32_t", true) : dialect_.ConstPtr("uint32_t")) + " d_abort_flag",
+        (is_metal ? dialect_.GlobalPtr("Byte", true) : dialect_.ConstPtr("Byte")) + " d_string_preds"
     };
 
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
@@ -362,8 +363,9 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     if (has_comp_smem) {
         sec.decls += "    union SharedArena { CompCache comp; Word pop[256]; };\n";
         sec.decls += "    " + dialect_.SharedDecl("SharedArena", "s_arena") + "\n";
-        sec.decls += "    CompCache& s_comp = s_arena.comp;\n";
-        sec.decls += "    Word* s_pop = s_arena.pop;\n";
+        const string tq = (dialect_.Kind() == DialectKind::METAL) ? "threadgroup " : "";
+        sec.decls += "    " + tq + "CompCache& s_comp = s_arena.comp;\n";
+        sec.decls += "    " + tq + "Word* s_pop = s_arena.pop;\n";
         const uint32_t comp_b = EstimateCompCacheSmemBytes(ctx.flags.comp_cfg);
         smem_bytes += (comp_b > 2048u) ? comp_b : 2048u;
     } else {
@@ -391,11 +393,9 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     }
 
     // Block-uniform tile setup (1024-row when num_dfor == 0, 256-row when num_dfor > 0)
-    sec.tile_setup += "        if ((tile_iter & 15u) == 0u) {\n";
-    sec.tile_setup += "            " + dialect_.BlockBarrier() + "\n";
-    sec.tile_setup += "            if (tid == 0u) {\n";
-    sec.tile_setup += "                uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n";
-    sec.tile_setup += "                if (d_flags) ab |= *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]);\n";
+    const bool is_metal = (dialect_.Kind() == DialectKind::METAL);
+    auto vload = [&](const char *p) { return is_metal ? (string("volatileLoadU32(") + p + ")") : (string("*reinterpret_cast<const volatile uint32_t*>(") + p + ")"); };
+    sec.tile_setup += "        if ((tile_iter & 15u) == 0u) {\n            " + dialect_.BlockBarrier() + "\n            if (tid == 0u) {\n                uint32_t ab = (d_abort_flag && " + vload("d_abort_flag") + ") ? 1u : 0u;\n                if (d_flags) ab |= " + vload("&d_flags[0]") + " | " + vload("&d_flags[1]") + ";\n";
     sec.tile_setup += "                if (ab != 0u) s_stop = 1u;\n";
     sec.tile_setup += "            }\n";
     sec.tile_setup += "            " + dialect_.BlockBarrier() + "\n";
@@ -489,13 +489,13 @@ bool StageEmitter::EmitFilterBitmask(BrickEmitContext &ctx,
     std::vector<string> params = {
         dialect_.ConstPtr("StageKernelCols") + " d_cols",
         dialect_.ConstPtr("Word") + " d_consts",
-        dialect_.ConstPtr("Word") + " d_in_filter",
+        (is_metal ? dialect_.GlobalPtr("Word", true) : dialect_.ConstPtr("Word")) + " d_in_filter",
         "Word num_rows",
         dialect_.GlobalPtr("Word") + " d_dst_bits",
         dialect_.GlobalPtr("Word") + " d_popcount",
         dialect_.GlobalPtr("uint32_t") + " d_flags",
-        dialect_.ConstPtr("uint32_t") + " d_abort_flag",
-        dialect_.ConstPtr("Byte") + " d_string_preds"
+        (is_metal ? dialect_.GlobalPtr("uint32_t", true) : dialect_.ConstPtr("uint32_t")) + " d_abort_flag",
+        (is_metal ? dialect_.GlobalPtr("Byte", true) : dialect_.ConstPtr("Byte")) + " d_string_preds"
     };
 
     ProbeBrick::AppendKernelParamIfNeeded(ctx, params);
@@ -530,6 +530,10 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
     }
     if (canonical_ir.col_loads.entries.empty() && !canonical_ir.columns.empty()) {
         res.error = "StageEmitter: StageIR must be canonicalized (col_loads is empty)";
+        return res;
+    }
+    if (dynamic_cast<const MetalDialect *>(&dialect_) != nullptr &&
+        !ValidateMetalStageSupport(canonical_ir, res.error)) {
         return res;
     }
     const uint32_t block_threads = (opts.block_threads != 0u) ? opts.block_threads : 256u;
@@ -632,6 +636,7 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
     full_src += "\n";
     full_src += kernel_body;
     dialect_.EmitEpilogue(full_src);
+    if (dialect_.Kind() == DialectKind::METAL) NormalizeMslIntSuffixes(full_src);
 
     res.source = std::move(full_src);
     res.ok = true;
