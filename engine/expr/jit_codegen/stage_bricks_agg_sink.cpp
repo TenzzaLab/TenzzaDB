@@ -736,7 +736,7 @@ bool EmitDirectArrayAggSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_o
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
     if (ga.any_distinct) EmitDistinctTileDecls(sink, true, row_body);
     row_body += "        do {\n            if (!active) break;\n";
-    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_distinct, "active", "            ", row_body, error_out,
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_distinct && !ga.any_checked_i128, "active", "            ", row_body, error_out,
             [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
         if (!ComputeBrick::EmitExprCone(bctx, sink.key_regs[0], ind, rb)) { err = bctx.error; return false; }
         const string kr = "r" + to_string(sink.key_regs[0]);
@@ -875,7 +875,7 @@ bool EmitHashAggSink(BrickEmitContext &ctx, bool use_smem, uint32_t &approx_smem
     const string gprobe = (plan.key_words == 1u) ? ("probeGlobal64(d_ht_k0, d_ht_rep, ht_cap, extra_slots, key64, key_null, uint32_t(r), " + fb_ptr + ")")
         : (plan.key_words == 2u ? ("probeGlobal128(d_ht_k0, d_ht_k1, d_ht_k2, ht_cap, k0_enc, k1_enc, nmask, uint32_t(r), " + fb_ptr + ")")
                                 : ("probeGlobal192(d_ht_k0, d_ht_k1, d_ht_k2, d_ht_rep, ht_cap, k0_enc, k1_enc, k2_enc, uint32_t(r), " + fb_ptr + ")"));
-    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_distinct, "active", "            ", row_body, error_out,
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_distinct && !ga.any_checked_i128, "active", "            ", row_body, error_out,
             [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
         for (uint32_t k = 0u; k < plan.num_keys; ++k) {
             if (!ComputeBrick::EmitExprCone(bctx, sink.key_regs[k], ind, rb)) { err = bctx.error; return false; }
@@ -1114,7 +1114,7 @@ bool EmitUngroupedReduceSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n";
     if (any_cd) EmitDistinctTileDecls(sink, false, row_body);
     row_body += "        do {\n            if (!active) break;\n";
-    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !any_cd, "active", "            ", row_body, error_out,
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !any_cd && !any_chk, "active", "            ", row_body, error_out,
             [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
         if (!EmitNonFilteredAggCones(bctx, false, ind, rb, err)) return false;
         for (uint32_t a = 0u; a < sink.num_aggs; ++a) {
@@ -1274,7 +1274,7 @@ bool EmitMultiSink(BrickEmitContext &ctx, uint32_t &approx_smem_bytes_out, std::
 
     ctx.row_var = "r"; ctx.in_row_do_loop = true;
     row_body += "        const Word r = block_row + tid; bool active = (r < row_end) && !local_aborted;\n        do {\n            if (!active) break;\n";
-    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, true, "active", "            ", row_body, error_out,
+    if (!ProbeBrick::EmitFiltersAndProbes(ctx, has_in_filt, !ga.any_checked_i128, "active", "            ", row_body, error_out,
             [&](BrickEmitContext &bctx, const string &, const string &ind, string &rb, string &err) -> bool {
         for (uint8_t k = 0u; k < sink.num_keys; ++k) if (union_k & (1u << k)) {
             if (!ComputeBrick::EmitExprCone(bctx, sink.key_regs[k], ind, rb)) { err = bctx.error; return false; }

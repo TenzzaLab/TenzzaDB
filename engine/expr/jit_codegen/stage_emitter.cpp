@@ -550,6 +550,12 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
     }
 
     const std::size_t kind_idx = static_cast<std::size_t>(canonical_ir.kind);
+    if (!canonical_ir.probes.empty() &&
+        (canonical_ir.kind == StageKind::TOPN_BLOCK || canonical_ir.kind == StageKind::RADIX_SCATTER ||
+         canonical_ir.kind == StageKind::POST_AGG_FINALIZE)) {
+        res.error = "StageEmitter: ProbeBrick unsupported on TOPN_BLOCK/RADIX_SCATTER/POST_AGG_FINALIZE";
+        return res;
+    }
     const StageSinkEmitterFn *hook = nullptr;
     if (opts.custom_sink_emitter) {
         hook = &opts.custom_sink_emitter;

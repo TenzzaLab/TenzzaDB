@@ -809,6 +809,9 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
     }
 
     // Validate probe static metadata before SSA dependency walk.
+    if (!ir.probes.empty() && (ir.kind == StageKind::TOPN_BLOCK || ir.kind == StageKind::RADIX_SCATTER ||
+                               ir.kind == StageKind::POST_AGG_FINALIZE))
+        return Fail(error_out, "ProbeBrick unsupported on TOPN_BLOCK/RADIX_SCATTER/POST_AGG_FINALIZE");
     for (const auto &p : ir.probes) {
         if (!IsValidProbeKind(p.kind) || p.build_table_id == 0u || p.build_table_id > kStageMaxProbes ||
             p.num_keys == 0u || p.num_keys > kStageMaxKeys ||
@@ -819,7 +822,8 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                 return Fail(error_out, "probe key_reg/key_dtype invalid");
         if (p.is_dict_preprobe != 0u && (p.num_keys != 1u || p.key_dtypes[0] != TENZZA_DTYPE_U32))
             return Fail(error_out, "probe is_dict_preprobe requires 1 U32 key");
-        if (p.is_build_key_unique == 0u && (p.max_chain_inline == 0u || p.max_chain_inline > 64u))
+        if ((p.is_build_key_unique == 0u || p.residual_pred_reg != kStageNoReg) &&
+            (p.max_chain_inline == 0u || p.max_chain_inline > 64u))
             return Fail(error_out, "probe max_chain_inline must be in 1..64");
         if (p.residual_pred_reg != kStageNoReg && p.residual_pred_reg >= kStageMaxRegs)
             return Fail(error_out, "probe residual_pred_reg out of range");
@@ -838,32 +842,34 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
     std::array<bool, kStageMaxRegs> reg_defined{}, reg_is_short_str{};
     std::array<int32_t, kStageMaxRegs> reg_dtype{};
     std::array<uint8_t, kStageMaxRegs> reg_probe_table{};
-    reg_dtype.fill(-1);
-    std::vector<bool> probe_fired(ir.probes.size(), false);
+    std::array<int8_t, kStageMaxRegs> reg_probe_dep{}, reg_cand_owner{};
+    reg_dtype.fill(-1); reg_probe_dep.fill(-1); reg_cand_owner.fill(-1);
+    std::size_t next_probe_pi = 0u;
     auto fire_ready_probes = [&]() -> bool {
-        for (bool progress = true; progress;) {
-            progress = false;
-            for (std::size_t pi = 0u; pi < ir.probes.size(); ++pi) {
-                if (probe_fired[pi]) continue;
-                const auto &p = ir.probes[pi];
-                bool ready = true;
-                for (uint8_t k = 0u; k < p.num_keys; ++k) if (!reg_defined[p.key_regs[k]]) { ready = false; break; }
-                if (!ready) continue;
-                for (uint8_t k = 0u; k < p.num_keys; ++k)
-                    if (reg_dtype[p.key_regs[k]] != p.key_dtypes[k]) return Fail(error_out, "probe key dtype mismatch");
-                if (p.out_build_rid_reg != kStageNoReg) {
-                    if (reg_defined[p.out_build_rid_reg]) return Fail(error_out, "duplicate SSA def for probe out_build_rid_reg");
-                    reg_defined[p.out_build_rid_reg] = true;
-                    reg_dtype[p.out_build_rid_reg] = (p.kind == StageProbeKind::MARK) ? TENZZA_DTYPE_BOOL : TENZZA_DTYPE_I32;
-                    if (p.kind != StageProbeKind::MARK) reg_probe_table[p.out_build_rid_reg] = p.build_table_id;
-                }
-                if (p.cand_rid_reg != kStageNoReg) {
-                    if (reg_defined[p.cand_rid_reg]) return Fail(error_out, "duplicate SSA def for probe cand_rid_reg");
-                    reg_defined[p.cand_rid_reg] = true; reg_dtype[p.cand_rid_reg] = TENZZA_DTYPE_I32;
-                    reg_probe_table[p.cand_rid_reg] = p.build_table_id;
-                }
-                probe_fired[pi] = true; progress = true;
+        while (next_probe_pi < ir.probes.size()) {
+            const auto &p = ir.probes[next_probe_pi];
+            bool ready = true;
+            for (uint8_t k = 0u; k < p.num_keys; ++k) if (!reg_defined[p.key_regs[k]]) { ready = false; break; }
+            if (!ready) break;
+            for (uint8_t k = 0u; k < p.num_keys; ++k) {
+                if (reg_dtype[p.key_regs[k]] != p.key_dtypes[k]) return Fail(error_out, "probe key dtype mismatch");
+                if (reg_cand_owner[p.key_regs[k]] >= 0) return Fail(error_out, "probe key cannot reference cand_rid_reg");
             }
+            if (p.out_build_rid_reg != kStageNoReg) {
+                if (reg_defined[p.out_build_rid_reg]) return Fail(error_out, "duplicate SSA def for probe out_build_rid_reg");
+                reg_defined[p.out_build_rid_reg] = true;
+                reg_dtype[p.out_build_rid_reg] = (p.kind == StageProbeKind::MARK) ? TENZZA_DTYPE_BOOL : TENZZA_DTYPE_I32;
+                reg_probe_dep[p.out_build_rid_reg] = static_cast<int8_t>(next_probe_pi);
+                if (p.kind != StageProbeKind::MARK) reg_probe_table[p.out_build_rid_reg] = p.build_table_id;
+            }
+            if (p.cand_rid_reg != kStageNoReg) {
+                if (reg_defined[p.cand_rid_reg]) return Fail(error_out, "duplicate SSA def for probe cand_rid_reg");
+                reg_defined[p.cand_rid_reg] = true; reg_dtype[p.cand_rid_reg] = TENZZA_DTYPE_I32;
+                reg_probe_dep[p.cand_rid_reg] = static_cast<int8_t>(next_probe_pi);
+                reg_cand_owner[p.cand_rid_reg] = static_cast<int8_t>(next_probe_pi);
+                reg_probe_table[p.cand_rid_reg] = p.build_table_id;
+            }
+            ++next_probe_pi;
         }
         return true;
     };
@@ -887,6 +893,16 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
             return Fail(error_out, "unsupported instruction result_dtype");
         }
 
+        int8_t dst_dep = -1, dst_cand = -1;
+        auto merge_dep = [&](uint8_t r) -> bool {
+            if (reg_probe_dep[r] > dst_dep) dst_dep = reg_probe_dep[r];
+            if (reg_cand_owner[r] >= 0) {
+                if (dst_cand >= 0 && dst_cand != reg_cand_owner[r])
+                    return Fail(error_out, "expression mixes cand_rid_reg from distinct probes");
+                dst_cand = reg_cand_owner[r];
+            }
+            return true;
+        };
         if (ins.opcode == TENZZA_EOP_COLUMN) {
             if (ins.load_id >= col_count) return Fail(error_out, "COLUMN instruction load_id out of range");
             const StageColumnInput col = GetActiveColInput(ir, ins.load_id);
@@ -906,6 +922,7 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                     return Fail(error_out, "INDEXED_GATHER index_reg undefined or non-integer");
                 if (reg_probe_table[col.index_reg] != 0u && col.source_table_id != reg_probe_table[col.index_reg])
                     return Fail(error_out, "INDEXED_GATHER source_table_id mismatches probe build_table_id");
+                if (!merge_dep(col.index_reg)) return false;
             }
         } else if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) {
             if (ir.num_string_preds == 0u || ins.src0_reg >= ir.num_string_preds)
@@ -923,6 +940,7 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                 return Fail(error_out, "SSA violation: operand register used before definition");
             if (reg_dtype[srcs[pos]] == TENZZA_DTYPE_VARCHAR && !allows_varchar_operand)
                 return Fail(error_out, "VARCHAR register operand unsupported by scalar opcode");
+            if (!merge_dep(srcs[pos])) return false;
         }
         if (ins.opcode == TENZZA_EOP_REFERENCE &&
             reg_dtype[ins.src0_reg] != static_cast<int32_t>(ins.result_dtype)) {
@@ -931,6 +949,8 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
 
         reg_defined[ins.dst_reg] = true;
         reg_dtype[ins.dst_reg] = static_cast<int32_t>(ins.result_dtype);
+        reg_probe_dep[ins.dst_reg] = dst_dep;
+        reg_cand_owner[ins.dst_reg] = dst_cand;
         if (ins.opcode == TENZZA_EOP_COLUMN) {
             reg_is_short_str[ins.dst_reg] =
                 (GetActiveColInput(ir, ins.load_id).source_kind == StageSourceKind::VARCHAR_SHORT_STR128);
@@ -940,13 +960,17 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
     }
 
     if (!fire_ready_probes()) return false;
-    for (bool fired : probe_fired) {
-        if (!fired) return Fail(error_out, "probe step has undefined or cyclic key register dependency");
-    }
-    for (const auto &p : ir.probes) {
-        if (p.residual_pred_reg != kStageNoReg &&
-            (!reg_defined[p.residual_pred_reg] || reg_dtype[p.residual_pred_reg] != TENZZA_DTYPE_BOOL))
+    if (next_probe_pi != ir.probes.size())
+        return Fail(error_out, "probe step has undefined, cyclic, or out-of-order key dependency");
+    for (std::size_t pi = 0u; pi < ir.probes.size(); ++pi) {
+        const auto &p = ir.probes[pi];
+        if (p.residual_pred_reg == kStageNoReg) continue;
+        if (!reg_defined[p.residual_pred_reg] || reg_dtype[p.residual_pred_reg] != TENZZA_DTYPE_BOOL)
             return Fail(error_out, "probe residual_pred_reg undefined or non-BOOL");
+        if (reg_probe_dep[p.residual_pred_reg] > static_cast<int8_t>(pi))
+            return Fail(error_out, "probe residual_pred_reg depends on a later probe");
+        if (reg_cand_owner[p.residual_pred_reg] >= 0 && reg_cand_owner[p.residual_pred_reg] != static_cast<int8_t>(pi))
+            return Fail(error_out, "probe residual_pred_reg uses another probe's cand_rid_reg");
     }
 
     // Validate INDEXED_GATHER index_reg definitions & integer dtypes for sip_bloom and in_lists.
@@ -957,6 +981,7 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
             return Fail(error_out, msg);
         if (reg_probe_table[gc.index_reg] != 0u && gc.source_table_id != reg_probe_table[gc.index_reg])
             return Fail(error_out, "INDEXED_GATHER source_table_id mismatches probe build_table_id");
+        if (reg_cand_owner[gc.index_reg] >= 0) return Fail(error_out, "cand_rid_reg cannot escape probe residual");
         return true;
     };
     if (ir.sip_bloom.enabled != 0u &&
@@ -978,6 +1003,9 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
             }
             if (reg_dtype[f.pred_reg] != TENZZA_DTYPE_BOOL) {
                 return Fail(error_out, "filter EXPR_PRED pred_reg must have BOOL dtype");
+            }
+            if (reg_cand_owner[f.pred_reg] >= 0) {
+                return Fail(error_out, "filter EXPR_PRED cannot reference cand_rid_reg");
             }
             if (f.instr_begin > f.instr_end || f.instr_end > ir.instrs.size()) {
                 return Fail(error_out, "filter EXPR_PRED instruction span out of range");
@@ -1068,7 +1096,7 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
         if (!validate_project_cols()) return false;
         break;
     case StageKind::FILTER_BITMASK:
-        if (ir.filters.empty() && ir.sip_bloom.enabled == 0u && ir.has_input_filter_bitmask == 0u)
+        if (ir.filters.empty() && ir.probes.empty() && ir.sip_bloom.enabled == 0u && ir.has_input_filter_bitmask == 0u)
             return Fail(error_out, "FILTER_BITMASK stage requires at least one filter source");
         break;
     case StageKind::AGG_UNGROUPED:
@@ -1133,6 +1161,12 @@ bool ValidateStageIR(const StageIR &ir, std::string &error_out) {
                 return Fail(error_out, "MULTI_SINK grouped sub_sink cannot use UNGROUPED_A0 mode");
         }
         break;
+    }
+    if (!ir.probes.empty()) {
+        auto reject_cand = [&](uint8_t r) { return r < kStageMaxRegs && reg_cand_owner[r] >= 0; };
+        for (uint8_t i = 0u; i < s.num_project_cols; ++i) if (reject_cand(s.project_regs[i])) return Fail(error_out, "sink project_reg cannot reference cand_rid_reg");
+        for (uint8_t k = 0u; k < s.num_keys; ++k) if (reject_cand(s.key_regs[k])) return Fail(error_out, "sink key_reg cannot reference cand_rid_reg");
+        for (uint8_t a = 0u; a < s.num_aggs; ++a) if (s.aggs[a].has_val != 0u && reject_cand(s.aggs[a].val_reg)) return Fail(error_out, "sink agg val_reg cannot reference cand_rid_reg");
     }
 
     return true;
@@ -1199,7 +1233,7 @@ bool CanonicalizeStageIR(const StageIR &raw,
             cp.kind = rp.kind; cp.build_table_id = rp.build_table_id; cp.num_keys = rp.num_keys; cp.null_eq_mask = rp.null_eq_mask;
             cp.is_build_key_unique = (rp.is_build_key_unique != 0u) ? 1u : 0u;
             cp.is_dict_preprobe = (rp.is_dict_preprobe != 0u) ? 1u : 0u;
-            cp.is_signed_key = (rp.is_signed_key != 0u) ? 1u : 0u;
+            cp.is_signed_key = (rp.key_dtypes[0] >= TENZZA_DTYPE_I8 && rp.key_dtypes[0] <= TENZZA_DTYPE_I64) ? 1u : 0u;
             cp.max_chain_inline = (cp.is_build_key_unique != 0u && rp.residual_pred_reg == kStageNoReg) ? 0u : rp.max_chain_inline;
             cp.null_aware_anti = (rp.null_aware_anti != 0u) ? 1u : 0u;
             for (uint8_t k = 0u; k < rp.num_keys; ++k) { cp.key_regs[k] = reg_map[rp.key_regs[k]]; cp.key_dtypes[k] = rp.key_dtypes[k]; }

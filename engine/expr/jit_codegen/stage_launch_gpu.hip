@@ -955,7 +955,7 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
     tbl_col_base[0] = 0u;
     for (uint32_t t = 0u; t <= num_probes; ++t) {
         const TenzzaTableDesc &td = probe_desc_or_null ? probe_desc_or_null->tables[t] : *input_table;
-        if (td.num_cols > 0u && !td.cols) return TENZZA_AGG_OK;
+        if ((td.num_cols > 0u && !td.cols) || td.num_cols > UINT32_MAX - tbl_col_base[t] - kStageMaxProbes) return TENZZA_AGG_OK;
         tbl_col_base[t + 1u] = tbl_col_base[t] + td.num_cols;
     }
     const uint32_t total_comb_cols = tbl_col_base[num_probes + 1u];
@@ -1000,6 +1000,8 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
         return ok;
     };
     auto resolve_prog = [&](const TenzzaExprProgramDesc &prog, const TenzzaColumnView *views, uint32_t nv, std::vector<uint32_t> &cmap) -> bool {
+        if (prog.num_instructions == 0u || prog.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS ||
+            prog.collation_is_non_binary != 0u) return false;
         if (!probe_desc_or_null) return col_tbl.ResolveProgramInputs(prog, views, nv, cmap);
         uint32_t max_ci = 0u;
         for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc)
@@ -1019,20 +1021,36 @@ TenzzaAggStatus RunSingleBatchStageAgg(const StageAggPlanDesc &ap,
         pbuild.probes.resize(num_probes);
         for (uint32_t pi = 0u; pi < num_probes; ++pi) {
             const auto &pin = probe_desc_or_null->probes[pi]; auto &po = pbuild.probes[pi];
+            if (pin.ht.dir_bkt > 2u || pin.max_chain_inline > 64u || pin.ht.max_chain_inline > 64u) return TENZZA_AGG_OK;
             po.kind = pin.kind; po.build_table_id = static_cast<uint8_t>(pi + 1u);
             po.is_build_key_unique = pin.is_build_key_unique; po.is_dict_preprobe = pin.is_dict_preprobe;
-            po.is_signed_key = pin.is_signed_key; po.max_chain_inline = pin.max_chain_inline; po.null_aware_anti = pin.null_aware_anti;
+            po.max_chain_inline = pin.max_chain_inline ? pin.max_chain_inline : static_cast<uint8_t>(pin.ht.max_chain_inline);
+            po.null_aware_anti = pin.null_aware_anti;
             h_probes[pi] = pin.ht;
+            if (pin.max_chain_inline > 0u) h_probes[pi].max_chain_inline = pin.max_chain_inline;
             if (pin.probe_key_expr_or_null) {
                 if (!resolve_prog(*pin.probe_key_expr_or_null, nullptr, 0u, po.key_col_map)) return TENZZA_AGG_OK;
                 po.key_prog = pin.probe_key_expr_or_null; po.key_dtype = static_cast<int32_t>(pin.probe_key_expr_or_null->output_dtype);
             } else {
-                if (pin.probe_key_table_id > pi) return TENZZA_AGG_OK;
+                if (pin.probe_key_table_id > pi || pin.probe_key_col_idx >= probe_desc_or_null->tables[pin.probe_key_table_id].num_cols) return TENZZA_AGG_OK;
                 const uint32_t comb_k = tbl_col_base[pin.probe_key_table_id] + pin.probe_key_col_idx;
-                if (comb_k >= tbl_col_base[pin.probe_key_table_id + 1u] ||
-                    !resolve_comb_col(comb_k, pin.is_dict_preprobe ? TENZZA_DTYPE_U32 : -1, pin.is_dict_preprobe != 0u, po.key_resolved_idx, nullptr))
+                if (!resolve_comb_col(comb_k, pin.is_dict_preprobe ? TENZZA_DTYPE_U32 : -1, pin.is_dict_preprobe != 0u, po.key_resolved_idx, nullptr))
                     return TENZZA_AGG_OK;
                 po.key_dtype = pin.is_dict_preprobe ? TENZZA_DTYPE_U32 : col_tbl.host_inputs[po.key_resolved_idx].col.dtype;
+            }
+            const uint8_t eff_sgn = IsSignedIntDType(po.key_dtype) ? 1u : 0u;
+            if (pin.ht.dir_bkt == 1u && pin.is_signed_key != eff_sgn) return TENZZA_AGG_OK;
+            po.is_signed_key = eff_sgn; h_probes[pi].key_is_signed = eff_sgn;
+            if (pin.is_dict_preprobe != 0u) {
+                if (pin.ht.dir_bkt != 0u || pin.ht.d_dup_key != nullptr || (pin.ht.build_rows > 0ULL && !pin.ht.d_dict_remap)) return TENZZA_AGG_OK;
+            } else if (pin.ht.build_rows > 0ULL) {
+                if (!pin.ht.d_slots) return TENZZA_AGG_OK;
+                if (pin.ht.dir_bkt == 0u || pin.ht.dir_bkt == 2u) {
+                    const uint8_t kw = tenzza::expr::FixedDTypeByteWidth(static_cast<uint8_t>(po.key_dtype));
+                    const bool inl_ok = (pin.ht.inline_key_mode == 2u) || (pin.ht.inline_key_mode == 1u && kw > 0u && kw <= 4u);
+                    if (pin.ht.ht_mask == ~0ULL || ((pin.ht.ht_mask + 1ULL) & pin.ht.ht_mask) != 0ULL || !inl_ok ||
+                        (pin.ht.dir_bkt == 2u && !pin.ht.d_dup_key)) return TENZZA_AGG_OK;
+                }
             }
             if (pin.residual_expr_or_null) {
                 if (!resolve_prog(*pin.residual_expr_or_null, nullptr, 0u, po.residual_col_map)) return TENZZA_AGG_OK;

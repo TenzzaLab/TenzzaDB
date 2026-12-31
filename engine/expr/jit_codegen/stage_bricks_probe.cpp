@@ -65,15 +65,17 @@ void ComputeFilterProbeDeps(const StageIR &ir, std::vector<int8_t> &fdep, int8_t
     };
     sdep = (ir.sip_bloom.enabled != 0u) ? ldep(ir.sip_bloom.key_load_id) : int8_t{-1};
     fdep.assign(ir.filters.size(), -1);
-    int8_t bar = -1;
+    const int8_t np_last = static_cast<int8_t>(np - 1);
+    int8_t bar = -1, max_seen = -1;
     for (std::size_t fi = 0u; fi < ir.filters.size(); ++fi) {
         const auto &f = ir.filters[fi];
         const auto fk = static_cast<StageFilterKind>(f.kind);
         int8_t d = (fk == StageFilterKind::EXPR_PRED && f.pred_reg < kStageMaxRegs) ? rdep[f.pred_reg]
                  : (fk == StageFilterKind::IN_LIST && f.in_list_idx < ir.in_lists.size()) ? ldep(ir.in_lists[f.in_list_idx].load_id)
                  : (fk == StageFilterKind::SIP_BLOOM ? sdep : int8_t{-1});
-        fdep[fi] = std::max(d, bar);
-        if (f.may_throw != 0u) bar = fdep[fi];
+        if (f.may_throw != 0u) { fdep[fi] = std::max({d, bar, max_seen, np_last}); bar = fdep[fi]; }
+        else fdep[fi] = std::max(d, bar);
+        max_seen = std::max(max_seen, fdep[fi]);
     }
 }
 
@@ -136,7 +138,7 @@ bool EmitProbeRec(BrickEmitContext &ctx, std::size_t pi, bool allow_multi, bool 
                    ind + "    #pragma unroll 1\n" +
                    ind + "    for (uint32_t " + ps + "_cur = " + ps + "_hd; " + ps + "_cur != 0xFFFFFFFFu; " + ps + "_cur = " + nxt + ") {\n" +
                    ind + "        if (++" + ps + "_st > " + ps + "_cap) { " + fb + " }\n" +
-                   ind + "        if (!stageProbeCandMatch(" + hte + ", " + ps + "_cur, " + ps + "_k)) continue;\n";
+                   (is_dict ? string() : (ind + "        if (!stageProbeCandMatch(" + hte + ", " + ps + "_cur, " + ps + "_k)) continue;\n"));
             auto sc = ctx.col_loaded, sr = ctx.reg_emitted;
             if (p.cand_rid_reg != kStageNoReg) {
                 out += ind + "        const Cell<int32_t> r" + to_string(p.cand_rid_reg) + " = good<int32_t>(static_cast<int32_t>(" + ps + "_cur));\n";
@@ -198,7 +200,7 @@ bool EmitProbeRec(BrickEmitContext &ctx, std::size_t pi, bool allow_multi, bool 
         out += ind + "#pragma unroll 1\n" +
                ind + "for (uint32_t " + ps + "_cur = " + ps + "_hd; " + ps + "_cur != 0xFFFFFFFFu; " + ps + "_cur = " + nxt + ") {\n" +
                ind + "    if (++" + ps + "_st > " + ps + "_cap) { " + fb + " }\n" +
-               ind + "    if (!stageProbeCandMatch(" + hte + ", " + ps + "_cur, " + ps + "_k)) continue;\n" +
+               (is_dict ? string() : (ind + "    if (!stageProbeCandMatch(" + hte + ", " + ps + "_cur, " + ps + "_k)) continue;\n")) +
                ind + "    const Cell<int32_t> " + rr + " = good<int32_t>(static_cast<int32_t>(" + ps + "_cur));\n" +
                ind + "    bool " + act_in + " = true;\n" + ind + "    do {\n";
         ctx.reg_emitted[p.out_build_rid_reg] = true;
@@ -210,7 +212,7 @@ bool EmitProbeRec(BrickEmitContext &ctx, std::size_t pi, bool allow_multi, bool 
                ind + "    if (" + ps + "_cur != 0xFFFFFFFFu) {\n" +
                ind + "        if (++" + ps + "_st > " + ps + "_cap) { " + fb + " }\n" +
                ind + "        const uint32_t " + ps + "_t = " + ps + "_cur; " + ps + "_cur = " + nxt + ";\n" +
-               ind + "        if (!stageProbeCandMatch(" + hte + ", " + ps + "_t, " + ps + "_k)) continue;\n" +
+               (is_dict ? string() : (ind + "        if (!stageProbeCandMatch(" + hte + ", " + ps + "_t, " + ps + "_k)) continue;\n")) +
                ind + "        " + ps + "_rid = static_cast<int32_t>(" + ps + "_t);\n" +
                ind + "    } else { " + ps + "_done = true; if (" + ps + "_m) break; " + ps + "_unm = true; }\n" +
                ind + "    const Cell<int32_t> " + rr + " = " + ps + "_unm ? missing<int32_t>() : good<int32_t>(" + ps + "_rid);\n" +

@@ -1681,7 +1681,7 @@ void CudaHipDialect::EmitEpilogue(std::string &out) const {
 }
 
 void EmitCudaHipProbeDeviceHelpers(std::string &out) {
-    out += R"rtc(struct StageHashSlot16 { Word key_or_hash; uint32_t row_id; uint32_t next; };
+    out += R"rtc(struct alignas(16) StageHashSlot16 { Word key_or_hash; uint32_t row_id; uint32_t next; };
 struct StageProbeHT {
     const StageHashSlot16* d_slots; const uint32_t* d_dup_next; const Word* d_dup_key;
     Word ht_mask; Word build_rows; const uint32_t* d_dict_remap; const uint32_t* d_build_has_null;
@@ -1690,7 +1690,7 @@ struct StageProbeHT {
 };
 __device__ __forceinline__ Word stageProbeHashKey64(Word k) { const Word h = combineHash64(0x243F6A8885A308D3ULL, splitMix64(k)); return h ? h : 1ULL; }
 __device__ __forceinline__ bool stageProbeBuildHasNull(const StageProbeHT& ht) { return ht.build_has_null || (ht.d_build_has_null && *ht.d_build_has_null); }
-__device__ __forceinline__ uint32_t stageProbeDictLutUnique(const StageProbeHT& ht, uint32_t code) { return (ht.d_dict_remap && code < ht.dict_remap_len) ? ht.d_dict_remap[code] : 0xFFFFFFFFu; }
+__device__ __forceinline__ uint32_t stageProbeDictLutUnique(const StageProbeHT& ht, uint32_t code) { return (ht.build_rows && ht.d_dict_remap && code < ht.dict_remap_len) ? ht.d_dict_remap[code] : 0xFFFFFFFFu; }
 __device__ __forceinline__ uint32_t stageProbeDictLut(const StageProbeHT& ht, uint32_t code, uint32_t& snext) {
     snext = 0xFFFFFFFFu; const uint32_t h = stageProbeDictLutUnique(ht, code);
     if (h != 0xFFFFFFFFu && ht.d_dup_next) snext = ht.d_dup_next[h]; return h;
@@ -1702,14 +1702,16 @@ __device__ __forceinline__ uint32_t stageProbeLookup(const StageProbeHT& ht, Wor
         const Word idx = k - Word(ht.min_key); if (idx > ht.ht_mask) return 0xFFFFFFFFu;
         const StageHashSlot16 s = ht.d_slots[idx]; snext = s.next; return s.row_id;
     }
+    if (ht.inline_key_mode != 1u && ht.inline_key_mode != 2u) return 0xFFFFFFFFu;
     const Word h = stageProbeHashKey64(k);
     if (ht.dir_bkt == 2u) {
+        if (!ht.d_dup_key) return 0xFFFFFFFFu;
         const StageHashSlot16 s = ht.d_slots[h & ht.ht_mask]; snext = s.next;
-        const Word cmp = ht.inline_key_mode ? k : h;
-        return (s.row_id != 0xFFFFFFFFu && s.next == 0xFFFFFFFFu && s.key_or_hash != cmp) ? 0xFFFFFFFFu : s.row_id;
+        return (s.row_id != 0xFFFFFFFFu && s.next == 0xFFFFFFFFu && s.key_or_hash != k) ? 0xFFFFFFFFu : s.row_id;
     }
+    if (ht.dir_bkt != 0u) return 0xFFFFFFFFu;
     if (ht.inline_key_mode == 2u && k == 0ULL) { const StageHashSlot16 z = ht.d_slots[ht.ht_mask + 1ULL]; snext = z.next; return z.row_id; }
-    const Word tag = (ht.inline_key_mode == 1u) ? (0x100000000ULL | (k & 0xFFFFFFFFULL)) : (ht.inline_key_mode == 2u ? k : h);
+    const Word tag = (ht.inline_key_mode == 1u) ? (0x100000000ULL | (k & 0xFFFFFFFFULL)) : k;
     #pragma unroll 1
     for (Word pos = h & ht.ht_mask;; pos = (pos + 1ULL) & ht.ht_mask) {
         const StageHashSlot16 s = ht.d_slots[pos];
@@ -1718,16 +1720,16 @@ __device__ __forceinline__ uint32_t stageProbeLookup(const StageProbeHT& ht, Wor
     }
 }
 __device__ __forceinline__ bool stageProbeCandMatch(const StageProbeHT& ht, uint32_t cur, Word k) {
-    if (ht.dir_bkt == 2u && ht.d_dup_key) return ht.d_dup_key[cur] == (ht.inline_key_mode ? k : stageProbeHashKey64(k));
+    if (ht.dir_bkt == 2u) return ht.d_dup_key && (ht.inline_key_mode == 1u || ht.inline_key_mode == 2u) && ht.d_dup_key[cur] == k;
     return (ht.dir_bkt == 1u && ht.d_dup_key) ? (ht.d_dup_key[cur] == k) : true;
 }
 __device__ __forceinline__ uint32_t stageProbeLookupUnique(const StageProbeHT& ht, Word k) {
     uint32_t sn = 0xFFFFFFFFu; const uint32_t hd = stageProbeLookup(ht, k, sn);
-    if (hd == 0xFFFFFFFFu || ht.dir_bkt != 2u || !ht.d_dup_key) return hd;
-    const Word cmp = ht.inline_key_mode ? k : stageProbeHashKey64(k);
+    if (hd == 0xFFFFFFFFu || ht.dir_bkt != 2u) return hd;
+    if (!ht.d_dup_key || (ht.inline_key_mode != 1u && ht.inline_key_mode != 2u)) return 0xFFFFFFFFu;
     #pragma unroll 1
     for (uint32_t cur = hd; cur != 0xFFFFFFFFu; cur = (cur == hd) ? sn : (ht.d_dup_next ? ht.d_dup_next[cur] : 0xFFFFFFFFu))
-        if (ht.d_dup_key[cur] == cmp) return cur;
+        if (ht.d_dup_key[cur] == k) return cur;
     return 0xFFFFFFFFu;
 }
 )rtc";

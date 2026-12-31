@@ -9,6 +9,7 @@
 #include "expr/jit_codegen/stage_ir.hpp"
 #include "expr/jit_codegen/stage_runtime.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -489,6 +490,186 @@ void TestBuildProbeAggStageRuntime() {
     std::cout << "[PASS] TestBuildProbeAggStageRuntime\n";
 }
 
+// 7. Regression tests for all Independent Code Review hardening fixes (P0-1..4, P1-1..4, P2-1..4).
+void TestReviewHardeningP0P1P2() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+    std::string err;
+
+    // P0-1: may_throw WHERE filter stays AFTER probes & build-side guard filter, while no-throw probe filter pushes before probe 0.
+    {
+        StageIR ir = MakeBaseUngroupedAgg();
+        ir.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 1u));                      // fact val
+        ir.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 2u, 2u));       // dim guard col
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        ir.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 1u, 0u, TENZZA_DTYPE_I64, 2u));
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 3u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 2u));
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_CONSTANT, 4u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, kStageInvalidLoadId, 0LL));
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_NOT_EQUAL, 5u, 3u, 4u, kStageNoReg, TENZZA_DTYPE_BOOL));        // build guard: dim != 0
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_DIVIDE, 6u, 1u, 0u, kStageNoReg, TENZZA_DTYPE_I64));             // dynamic may_throw on fact cols!
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 7u, 6u, 4u, kStageNoReg, TENZZA_DTYPE_BOOL));      // may_throw pred
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 8u, 1u, 4u, kStageNoReg, TENZZA_DTYPE_BOOL));      // pure no-throw fact filter
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 8u, kStageNoSlot, 0u, 0u}); // pushes before probe 0
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 5u, kStageNoSlot, 0u, 0u}); // stays after probe 0
+        ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 1u, 7u, kStageNoSlot, 0u, 0u}); // may_throw stays after probe 0 & guard!
+        StageIR c; StageLiteralBindings b; StageSignature s;
+        assert(CanonicalizeStageIR(ir, c, b, s, err));
+        const StageEmitResult r = emitter.Emit(c, s);
+        assert(r.ok); AssertPortable(r.source);
+        const std::size_t k_pos = r.source.find("tenzza_stage_k_");
+        const std::size_t pre_pos = r.source.find("d_flat[1u]", k_pos);
+        const std::size_t p_pos = r.source.find("d_probes[0u]", k_pos);
+        const std::size_t g_pos = r.source.find("INDEXED_GATHER table=1", k_pos);
+        const std::size_t div_pos = r.source.find("arithmetic<Int,", k_pos);
+        assert(k_pos != std::string::npos && pre_pos != std::string::npos && p_pos != std::string::npos &&
+               g_pos != std::string::npos && div_pos != std::string::npos);
+        assert(pre_pos < p_pos && p_pos < g_pos && g_pos < div_pos);
+    }
+
+    // P0-2: BuildProbeAggStage rejects forward/self MARK reference and invalid mark_col_resolved_idx.
+    {
+        std::vector<StageResolvedInput> cols(2);
+        cols[0].col = MakeCol(TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u);
+        cols[1].col = MakeCol(TENZZA_DTYPE_BOOL, StageSourceKind::FLAT, 1u, 0u, 1u); // MARK slot
+        StageProbeBuildInput pin{};
+        pin.agg.kind = StageKind::AGG_UNGROUPED; pin.agg.agg_mode = StageAggMode::UNGROUPED_A0;
+        pin.agg.num_aggs = 1u; pin.agg.agg_ops[0] = TENZZA_AGG_OP_COUNT_STAR; pin.agg.agg_out_dtypes[0] = TENZZA_DTYPE_I64;
+        // (a) Invalid mark_col_resolved_idx on non-MARK probe
+        StageProbeBuildStep ps{}; ps.kind = StageProbeKind::SEMI; ps.build_table_id = 1u; ps.key_resolved_idx = 0u; ps.key_dtype = TENZZA_DTYPE_I64;
+        pin.probes.push_back(ps); pin.mark_col_resolved_idx[0] = 1u;
+        StageBuiltPlan plan{};
+        assert(!BuildProbeAggStage(pin, cols, plan, err));
+        // (b) Probe 0 key referencing probe 1's MARK column (forward reference)
+        pin.probes.clear(); std::fill_n(pin.mark_col_resolved_idx, kStageMaxProbes, UINT32_MAX);
+        StageProbeBuildStep p0{}; p0.kind = StageProbeKind::SEMI; p0.build_table_id = 1u; p0.key_resolved_idx = 1u; p0.key_dtype = TENZZA_DTYPE_BOOL;
+        StageProbeBuildStep p1{}; p1.kind = StageProbeKind::MARK; p1.build_table_id = 2u; p1.key_resolved_idx = 0u; p1.key_dtype = TENZZA_DTYPE_I64;
+        pin.probes = {p0, p1}; pin.mark_col_resolved_idx[1] = 1u;
+        assert(!BuildProbeAggStage(pin, cols, plan, err));
+        // (c) MARK probe residual self-referencing its own MARK output
+        pin.probes = {p1}; pin.probes[0].build_table_id = 1u;
+        std::fill_n(pin.mark_col_resolved_idx, kStageMaxProbes, UINT32_MAX); pin.mark_col_resolved_idx[0] = 1u;
+        TenzzaExprProgramDesc self_res{};
+        self_res.instructions[0] = {TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL, 0u, 0u, 0LL, 0ULL};
+        self_res.num_instructions = 1u; self_res.output_reg = 0u; self_res.output_dtype = TENZZA_DTYPE_BOOL;
+        pin.probes[0].residual_prog = &self_res; pin.probes[0].residual_col_map = {1u};
+        assert(!BuildProbeAggStage(pin, cols, plan, err));
+    }
+
+    // P0-3: TOPN_BLOCK, RADIX_SCATTER, POST_AGG_FINALIZE reject probes at ValidateStageIR, CanEmitStageIR, and StageEmitter::Emit.
+    for (StageKind k : {StageKind::TOPN_BLOCK, StageKind::RADIX_SCATTER, StageKind::POST_AGG_FINALIZE}) {
+        StageIR ir{};
+        ir.kind = k; ir.sink.kind = k;
+        ir.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u));
+        ir.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u));
+        ir.probes.push_back(MakeProbe(StageProbeKind::SEMI, 1u, 0u, TENZZA_DTYPE_I64, kStageNoReg));
+        if (k == StageKind::TOPN_BLOCK) { ir.sink.limit_k = 10u; ir.sink.num_order_keys = 1u; ir.sink.order_keys[0] = {0u, 0u, 0u, 0u, TENZZA_DTYPE_I64}; }
+        else if (k == StageKind::RADIX_SCATTER) { ir.sink.num_hash_keys = 1u; ir.sink.num_radix_bits = 4u; ir.sink.hash_key_regs[0] = 0u; }
+        else { ir.sink.num_project_cols = 1u; ir.sink.project_regs[0] = 0u; ir.sink.project_dtypes[0] = TENZZA_DTYPE_I64; }
+        assert(!ValidateStageIR(ir, err));
+        assert(!CanEmitStageIR(ir, err));
+        StageColLoadEntry ce{}; ce.dtype = TENZZA_DTYPE_I64; ce.source_kind = StageSourceKind::FLAT;
+        ir.col_loads.entries.push_back(ce);
+        const StageEmitResult r = emitter.Emit(ir, StageSignature{});
+        assert(!r.ok);
+    }
+
+    // P0-4 & P2-1: is_dict_preprobe 1:N skips stageProbeCandMatch; StageHashSlot16 has alignas(16); dict LUT checks build_rows; inline_key_mode validated.
+    {
+        StageIR ir = MakeBaseUngroupedAgg(TENZZA_DTYPE_U32);
+        ir.columns[0].dtype = TENZZA_DTYPE_VARCHAR; ir.columns[0].source_kind = StageSourceKind::VARCHAR_DICT_TRANSIENT;
+        ir.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 1u, 0u, TENZZA_DTYPE_U32, 1u, 0u, 1u, 8u));
+        StageIR c; StageLiteralBindings b; StageSignature s;
+        assert(CanonicalizeStageIR(ir, c, b, s, err));
+        const StageEmitResult r = emitter.Emit(c, s);
+        assert(r.ok); AssertPortable(r.source);
+        const std::size_t dk_pos = r.source.find("tenzza_stage_k_");
+        assert(dk_pos != std::string::npos);
+        assert(r.source.find("struct alignas(16) StageHashSlot16") != std::string::npos);
+        assert(r.source.find("stageProbeCandMatch(", dk_pos) == std::string::npos); // skipped in kernel body for is_dict_preprobe!
+        assert(r.source.find("ht.build_rows && ht.d_dict_remap") != std::string::npos);
+        assert(r.source.find("ht.inline_key_mode != 1u && ht.inline_key_mode != 2u") != std::string::npos);
+    }
+
+    // P1-2: ValidateStageIR rejects out-of-order probes, forward-probe residual_pred_reg, cand_rid_reg scope escape, and unique+residual max_chain_inline==0.
+    {
+        // (a) Out-of-order probes (probe 0 key depends on probe 1 output)
+        StageIR oo = MakeBaseUngroupedAgg();
+        oo.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 2u, 1u, 2u));
+        oo.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 3u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        oo.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 1u, 3u, TENZZA_DTYPE_I64, 1u));
+        oo.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 2u, 0u, TENZZA_DTYPE_I64, 2u));
+        assert(!ValidateStageIR(oo, err));
+
+        // (b) residual_pred_reg depending on later probe 1
+        StageIR fr = MakeBaseUngroupedAgg();
+        fr.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 2u, 1u, 2u));
+        fr.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 1u, 0u, TENZZA_DTYPE_I64, 1u, 1u, 0u, 16u, 5u));
+        fr.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 2u, 0u, TENZZA_DTYPE_I64, 2u));
+        fr.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 3u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        fr.instrs.push_back(MakeIns(TENZZA_EOP_CONSTANT, 4u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, kStageInvalidLoadId, 0LL));
+        fr.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 5u, 3u, 4u, kStageNoReg, TENZZA_DTYPE_BOOL));
+        assert(!ValidateStageIR(fr, err));
+
+        // (c) cand_rid_reg leaking into sink aggregate or filter
+        StageIR cl = MakeBaseUngroupedAgg();
+        cl.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::INDEXED_GATHER, 0u, 1u, 1u, 1u));
+        cl.probes.push_back(MakeProbe(StageProbeKind::SEMI, 1u, 0u, TENZZA_DTYPE_I64, kStageNoReg, 1u, 0u, 16u, 4u, 1u));
+        cl.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 2u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 1u));
+        cl.instrs.push_back(MakeIns(TENZZA_EOP_CONSTANT, 3u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, kStageInvalidLoadId, 0LL));
+        cl.instrs.push_back(MakeIns(TENZZA_EOP_GREATER_THAN, 4u, 2u, 3u, kStageNoReg, TENZZA_DTYPE_BOOL));
+        cl.sink.aggs[0] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I64, TENZZA_DTYPE_I128, 2u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        assert(!ValidateStageIR(cl, err));
+
+        // (d) unique+residual with max_chain_inline == 0 rejected
+        cl.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        assert(ValidateStageIR(cl, err));
+        cl.probes[0].max_chain_inline = 0u;
+        assert(!ValidateStageIR(cl, err));
+    }
+
+    // P1-3: bounded 1:N rejected with SUM_CHECKED_I128 / AVG_CHECKED_I128 at CanEmitStageIR & StageEmitter.
+    {
+        StageIR chk = MakeBaseUngroupedAgg();
+        chk.columns.push_back(MakeCol(TENZZA_DTYPE_I128, StageSourceKind::FLAT, 0u, 0u, 1u));
+        chk.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I128, 0u, 1u));
+        chk.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 1u, 0u, TENZZA_DTYPE_I64, 2u, 0u, 0u, 8u));
+        chk.sink.aggs[0] = {TENZZA_AGG_OP_SUM_CHECKED_I128, TENZZA_DTYPE_I128, TENZZA_DTYPE_I128, 1u, 1u, 0u, 0u, 1u, TENZZA_AGG_VAL_IDENTITY, {}};
+        StageIR c; StageLiteralBindings b; StageSignature s;
+        assert(CanonicalizeStageIR(chk, c, b, s, err));
+        assert(!CanEmitStageIR(c, err));
+        assert(!emitter.Emit(c, s).ok);
+    }
+
+    // P2-2 & P2-3 & 2-level nested 1:N INNER/LEFT codegen.
+    {
+        // Probe-only FILTER_BITMASK (empty filters!) validates & emits cleanly
+        StageIR fb{}; fb.kind = StageKind::FILTER_BITMASK; fb.sink.kind = StageKind::FILTER_BITMASK;
+        fb.columns.push_back(MakeCol(TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u));
+        fb.instrs.push_back(MakeIns(TENZZA_EOP_COLUMN, 0u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u));
+        fb.probes.push_back(MakeProbe(StageProbeKind::SEMI, 1u, 0u, TENZZA_DTYPE_I64, kStageNoReg));
+        StageIR c0, c1; StageLiteralBindings b0, b1; StageSignature s0, s1;
+        assert(CanonicalizeStageIR(fb, c0, b0, s0, err));
+        assert(CanEmitStageIR(c0, err));
+        const StageEmitResult rf = emitter.Emit(c0, s0);
+        assert(rf.ok); AssertPortable(rf.source);
+        // P2-3: is_signed_key normalized from key_dtypes[0] (0 vs 1 on I64 -> identical canonical sig!)
+        fb.probes[0].is_signed_key = 1u;
+        assert(CanonicalizeStageIR(fb, c1, b1, s1, err));
+        assert(s0 == s1 && c0.probes[0].is_signed_key == 1u);
+
+        // 2-level nested 1:N INNER -> 1:N LEFT codegen
+        StageIR n2 = MakeBaseUngroupedAgg();
+        n2.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_INNER, 1u, 0u, TENZZA_DTYPE_I64, 1u, 0u, 0u, 8u));
+        n2.probes.push_back(MakeProbe(StageProbeKind::UNIQUE_LEFT, 2u, 0u, TENZZA_DTYPE_I64, 2u, 0u, 0u, 8u));
+        assert(CanonicalizeStageIR(n2, c0, b0, s0, err));
+        const StageEmitResult rn2 = emitter.Emit(c0, s0);
+        assert(rn2.ok); AssertPortable(rn2.source);
+        assert(rn2.source.find("p0_act") != std::string::npos && rn2.source.find("p1_act") != std::string::npos);
+    }
+
+    std::cout << "[PASS] TestReviewHardeningP0P1P2\n";
+}
+
 } // namespace
 
 int main() {
@@ -498,6 +679,7 @@ int main() {
     TestSixDimChainedSnowflakeJoin();
     TestBoundedOneToNAndResiduals();
     TestBuildProbeAggStageRuntime();
+    TestReviewHardeningP0P1P2();
     std::cout << "ALL stage_probe_test PASSED\n";
     return 0;
 }
