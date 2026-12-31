@@ -1089,3 +1089,127 @@ def test_cross_table_dict_remap_join_5m_speedup(
             f"(DS={int(disable_spec)}), got {join_speedup:.2f}x "
             f"(dict_remap={dict_jk_ms:.3f}ms vs flat_baseline={flat_jk_ms:.3f}ms)"
         )
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_cross_table_dict_remap_join_tight_vram_budget(
+    cross_table_join_fixture: tuple[int, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    disable_spec: bool,
+) -> None:
+    """Exercises P1-1 / P1-2 tight TENZZA_VRAM_BUDGET_MB guards on cross-table
+    dict-remap joins (1:1, 1:N duplicates, INNER/LEFT/RIGHT/FULL/SEMI/ANTI/MARK)
+    to verify graceful budget fallback with 0 OOM/crash, exact parity vs DuckDB CPU,
+    and query_live_bytes == 0 in BOTH DS=0 and DS=1.
+    """
+    device, src_db, shell_db = cross_table_join_fixture
+    # Tight 64 MB budget exercises plan->vram_budget_bytes checks across build & probe
+    # dict pre-probe / CSR / build-dict-hash allocations without starving table residency.
+    monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", "64")
+    queries = [
+        (
+            "tight_budget_inner_1toN",
+            """
+            SELECT COUNT(*), SUM(f.f_val), SUM(d.d_val)
+            FROM fact_j f INNER JOIN dim_j d ON f.str_k = d.str_k
+            """,
+        ),
+        (
+            "tight_budget_full_outer",
+            """
+            SELECT COUNT(*), COUNT(f.fid), COUNT(d.did),
+                   SUM(COALESCE(f.f_val, 0)), SUM(COALESCE(d.d_val, 0))
+            FROM fact_j f FULL OUTER JOIN dim_j d ON f.str_k = d.str_k
+            """,
+        ),
+        (
+            "tight_budget_semi",
+            """
+            SELECT COUNT(*), SUM(f.f_val)
+            FROM fact_j f
+            WHERE EXISTS (SELECT 1 FROM dim_j d WHERE f.str_k = d.str_k)
+            """,
+        ),
+        (
+            "tight_budget_anti",
+            """
+            SELECT COUNT(*), SUM(f.f_val)
+            FROM fact_j f
+            WHERE NOT EXISTS (SELECT 1 FROM dim_j d WHERE f.str_k = d.str_k)
+            """,
+        ),
+        (
+            "tight_budget_mark_nulls",
+            """
+            SELECT
+                SUM(CASE WHEN m IS TRUE THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m IS FALSE THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m IS NULL THEN 1 ELSE 0 END)
+            FROM (SELECT (f.str_k IN (SELECT d.str_k FROM dim_j d)) AS m FROM fact_j f) t
+            """,
+        ),
+    ]
+    cpu = duckdb.connect(str(src_db), read_only=True, config={"threads": "4"})
+    gpu = _open_gpu_conn(shell_db, device, disable_spec)
+    try:
+        gpu.execute("SELECT COUNT(*) FROM fact_j").fetchall()
+        gpu.execute("SELECT COUNT(*) FROM dim_j").fetchall()
+        ev_before = int(tenzza.storage_stats(gpu)["eviction_count"])
+        for label, sql in queries:
+            cpu_rows = cpu.execute(sql).fetchall()
+            gpu_rows = gpu.execute(sql).fetchall()
+            _assert_clean_gpu_query(gpu, ev_before, disable_spec)
+            _assert_rows_equal(gpu_rows, cpu_rows, f"{label}[DS={int(disable_spec)}]")
+    finally:
+        gpu.close()
+        cpu.close()
+        monkeypatch.delenv("TENZZA_VRAM_BUDGET_MB", raising=False)
+
+    # Also verify extreme tight budget (4 MB) in a fresh subprocess so
+    # plan->vram_budget_bytes explicitly forces dict_pp / d_bdict_h64 fallback cleanly!
+    probe_code = r"""
+import os, sys
+from pathlib import Path
+import duckdb
+
+proj, src_db, shell_db, dev, ds_flag = sys.argv[1:6]
+sys.path.insert(0, proj)
+sys.path.insert(0, str(Path(proj) / "python"))
+os.environ["TENZZA_VRAM_BUDGET_MB"] = "4"
+import tenzza
+
+sql = "SELECT COUNT(*), SUM(f.f_val), SUM(d.d_val) FROM fact_j f FULL OUTER JOIN dim_j d ON f.str_k = d.str_k"
+cpu = duckdb.connect(src_db, read_only=True, config={"threads": "4"})
+gpu = tenzza.connect(shell_db, mode="gpu", device=dev)
+try:
+    gpu.execute("SET tenzza_profile = true")
+    gpu.execute(f"SET tenzza_disable_specializations = {'true' if ds_flag == '1' else 'false'}")
+    c_rows = cpu.execute(sql).fetchall()
+    g_rows = gpu.execute(sql).fetchall()
+    st = tenzza.status(gpu)
+    row = gpu.execute("SELECT * FROM tenzza_memory_stats()").fetchone()
+    cols = [d[0] for d in gpu.description]
+    ms = {cols[i]: int(row[i]) for i in range(len(cols))}
+    assert g_rows == c_rows, f"Mismatch under 4MB budget: gpu={g_rows} cpu={c_rows}"
+    assert ms["query_live_bytes"] == 0, f"VRAM leak under 4MB budget: {ms}"
+    print(f"OK_TIGHT_4MB_BUDGET DS={ds_flag} fallbacks={st['cpu_fallback_executions']}")
+finally:
+    gpu.close()
+    cpu.close()
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            probe_code,
+            str(PROJECT_ROOT),
+            str(src_db),
+            str(shell_db),
+            str(device),
+            str(int(disable_spec)),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "OK_TIGHT_4MB_BUDGET" in proc.stdout

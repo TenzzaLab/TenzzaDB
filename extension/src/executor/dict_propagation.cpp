@@ -401,7 +401,8 @@ bool BindCrossTableDictRemapJoinKeyAsU32(ExecRuntimeState &state, const DeviceCo
     bool b_has_nulls_out = false;
     if (b_work.IsTransientDict()) {
         if (!b_work.dict_is_canonical) b_work = CanonicalizeTransientDictOnGpu(b_work, state.device_id);
-        if (b_work.has_nulls || b_work.ValidBitsPtr() != nullptr || !b_work.dict_valid_bits.Empty()) {
+        if (b_work.has_nulls || b_work.ValidBitsPtr() != nullptr || !b_work.dict_valid_bits.Empty() ||
+            b_work.dict_cardinality == 0u) {
             DeviceColumn b_tmp_u32;
             if (!WrapTransientDictAsExactNullU32OnGpu(state, b_work, b_tmp_u32)) return false;
             b_valid_out = std::move(b_tmp_u32.valid_bits);
@@ -447,8 +448,6 @@ bool BindCrossTableDictRemapJoinKeyAsU32(ExecRuntimeState &state, const DeviceCo
     std::vector<const DeviceColumn *> mins(1u, &raw_c);
     DeviceColumn mapped_c = RunCompiledProgramOnGpu(state, mp, mins, LogicalType::INTEGER);
     DeviceColumn b_u32 = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, n_dim, 0ULL, false, state.device_id);
-    CheckPrimStatus(papi.device_memset(b_u32.data.Data(), 0, n_dim * sizeof(uint32_t), state.device_id),
-                    "DictRemapJoin:zero_build_codes");
     TenzzaColumnView wv{}; wv.d_data = mapped_c.data.Data(); wv.row_count = n_dim;
     wv.dtype = TENZZA_DTYPE_U32; wv.storage_kind = TENZZA_STORAGE_FLAT;
     TenzzaColumnView dst_v = b_u32.MakeMutableView();

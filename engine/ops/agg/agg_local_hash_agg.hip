@@ -1323,10 +1323,16 @@ __global__ void LocalDictRgDirectSmemTwoLevelKernel(
     LocalDictInitPool(aggs, s_agg_off, s_pool, d_rg);
     __syncthreads();
 
-    const uint32_t rows_per_chunk = (seg.row_count + chunks_per_seg - 1u) / chunks_per_seg;
-    const uint32_t r_beg = blockIdx.x * rows_per_chunk;
+    const uint64_t rows_per_chunk =
+        (static_cast<uint64_t>(seg.row_count) + static_cast<uint64_t>(chunks_per_seg) - 1ULL) /
+        static_cast<uint64_t>(chunks_per_seg);
+    const uint64_t r_beg64 = static_cast<uint64_t>(blockIdx.x) * rows_per_chunk;
+    const uint64_t seg_rows64 = static_cast<uint64_t>(seg.row_count);
+    const uint32_t r_beg =
+        (r_beg64 < seg_rows64) ? static_cast<uint32_t>(r_beg64) : seg.row_count;
     const uint32_t r_end =
-        (r_beg + rows_per_chunk < seg.row_count) ? (r_beg + rows_per_chunk) : seg.row_count;
+        (r_beg64 + rows_per_chunk < seg_rows64) ? static_cast<uint32_t>(r_beg64 + rows_per_chunk)
+                                                : seg.row_count;
     const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
     const uint64_t seg_row_start = seg.row_start;
     for (uint32_t r_in = r_beg + tid; r_in < r_end; r_in += kBlockThreads) {
@@ -1381,10 +1387,16 @@ __global__ void LocalDictRgSmemCombLevel1Kernel(
     __syncthreads();
 
     const uint32_t smem_mask = smem_cap - 1u;
-    const uint32_t rows_per_chunk = (seg.row_count + chunks_per_seg - 1u) / chunks_per_seg;
-    const uint32_t r_beg = blockIdx.x * rows_per_chunk;
+    const uint64_t rows_per_chunk =
+        (static_cast<uint64_t>(seg.row_count) + static_cast<uint64_t>(chunks_per_seg) - 1ULL) /
+        static_cast<uint64_t>(chunks_per_seg);
+    const uint64_t r_beg64 = static_cast<uint64_t>(blockIdx.x) * rows_per_chunk;
+    const uint64_t seg_rows64 = static_cast<uint64_t>(seg.row_count);
+    const uint32_t r_beg =
+        (r_beg64 < seg_rows64) ? static_cast<uint32_t>(r_beg64) : seg.row_count;
     const uint32_t r_end =
-        (r_beg + rows_per_chunk < seg.row_count) ? (r_beg + rows_per_chunk) : seg.row_count;
+        (r_beg64 + rows_per_chunk < seg_rows64) ? static_cast<uint32_t>(r_beg64 + rows_per_chunk)
+                                                : seg.row_count;
     const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
     const uint64_t seg_row_start = seg.row_start;
     for (uint32_t r_in = r_beg + tid; r_in < r_end; r_in += kBlockThreads) {

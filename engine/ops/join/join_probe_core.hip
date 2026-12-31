@@ -564,7 +564,7 @@ __global__ void PreprobeDictRemapCountKernel(
     uint32_t dict_len, const uint32_t *d_ld_prefix, const JoinHashSlot16 *d_slots,
     uint64_t cap_mask, const uint32_t *d_dup_next, const uint64_t *d_dir_hashes,
     const SmallVarcharBuildFilter *d_svf_or_null, uint32_t *d_cnt, int32_t *d_first_b,
-    uint32_t *d_multi_tot, int32_t *d_dict_head_opt, uint32_t *d_dict_snext_opt,
+    U64 *d_multi_tot, int32_t *d_dict_head_opt, uint32_t *d_dict_snext_opt,
     uint64_t *d_dict_h64_opt) {
     __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint32_t s_same_seg, s_seg_idx, s_seg_pfx;
@@ -631,7 +631,9 @@ __global__ void PreprobeDictRemapCountKernel(
                 }
             }
             d_cnt[e] = mcnt; d_first_b[e] = (mcnt == 1u) ? first_b : -1;
-            if (mcnt >= 2u && d_multi_tot != nullptr) atomicAdd(d_multi_tot, mcnt);
+            if (mcnt >= 2u && d_multi_tot != nullptr) {
+                atomicAdd(d_multi_tot, static_cast<U64>(mcnt));
+            }
             if (d_dict_head_opt) {
                 d_dict_head_opt[e] = (mcnt > 0u) ? static_cast<int32_t>(head) : -1;
                 if (mcnt > 0u) { d_dict_snext_opt[e] = snext; d_dict_h64_opt[e] = h64; }
@@ -1920,7 +1922,12 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         auto *d_dn = dedup_build ? nullptr : ba.Alloc<uint32_t>(brows);
         auto *d_dh = dir_bkt ? ba.Alloc<uint64_t>(brows) : nullptr;
         TENZZA_HJ_CHK(!d_sl || (!dedup_build && !d_dn) || (dir_bkt && !d_dh), TENZZA_JOIN_ERR_DEVICE_ALLOC);
-        uint64_t *d_bdict_h64 = (b_dict_mode != 0u && b_dict_len > 0u) ? fb.Alloc<uint64_t>(b_dict_len) : nullptr;
+        const uint64_t bdict_bytes = static_cast<uint64_t>(b_dict_len) * sizeof(uint64_t);
+        const bool bdict_budget_ok =
+            (b_dict_mode != 0u && b_dict_len > 0u && eff_free > 0ULL &&
+             bdict_bytes * 4ULL <= eff_free &&
+             (plan->vram_budget_bytes == 0ULL || bdict_bytes * 4ULL <= plan->vram_budget_bytes));
+        uint64_t *d_bdict_h64 = bdict_budget_ok ? fb.Alloc<uint64_t>(b_dict_len) : nullptr;
         const int32_t brc = (eff_inline_mode != 0u)
             ? LaunchBuildHashTableInlineKeyAsync(
                   MakeJoinFixedKeyView(hb[0]), brows, ht_cap, dedup_build, dir_bkt,
@@ -1977,19 +1984,33 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
             }
             if (dict_pp_mode != 0u && dict_pp_len > 0u &&
                 (eff_free == 0ULL ||
-                 static_cast<uint64_t>(dict_pp_len) * pp_entry_bytes * 4ULL > eff_free)) {
+                 static_cast<uint64_t>(dict_pp_len) * pp_entry_bytes * 4ULL > eff_free ||
+                 (plan->vram_budget_bytes != 0ULL &&
+                  static_cast<uint64_t>(dict_pp_len) * pp_entry_bytes * 4ULL >
+                      plan->vram_budget_bytes))) {
                 dict_pp_mode = 0u;
             }
             if (dict_pp_mode != 0u && dict_pp_len > 0u) {
-                const bool want_fast_remap = (!hres && (dict_pp_mode != 4u || vn_all_dict));
+                bool want_fast_remap = (!hres && (dict_pp_mode != 4u || vn_all_dict));
                 auto *d_rm_cnt = fb.Alloc<uint32_t>(dict_pp_len);
                 auto *d_rm_fb = fb.Alloc<int32_t>(dict_pp_len);
-                auto *d_multi = (!dedup_build && want_fast_remap) ? fb.Alloc<uint32_t>(2u) : nullptr;
+                auto *d_multi_tot = (!dedup_build && want_fast_remap) ? fb.Alloc<U64>(1u) : nullptr;
+                auto *d_csr_cursor = (!dedup_build && want_fast_remap) ? fb.Alloc<uint32_t>(1u) : nullptr;
+                if (!dedup_build && want_fast_remap && (!d_multi_tot || !d_csr_cursor)) {
+                    want_fast_remap = false;
+                }
                 auto *d_dh_out = (!want_fast_remap || !dedup_build) ? fb.Alloc<int32_t>(dict_pp_len) : nullptr;
                 auto *d_ds_out = (!dedup_build && d_dh_out) ? fb.Alloc<uint32_t>(dict_pp_len) : nullptr;
                 auto *d_d64_out = (!dedup_build && d_dh_out) ? fb.Alloc<uint64_t>(dict_pp_len) : nullptr;
-                if (d_rm_cnt && d_rm_fb && (!d_multi || ZeroAsync(d_multi, 2u, st))) {
+                if (!dedup_build && (!d_ds_out || !d_d64_out)) {
+                    d_dh_out = nullptr; d_ds_out = nullptr; d_d64_out = nullptr;
+                }
+                const bool multi_zero_ok =
+                    dedup_build || !want_fast_remap ||
+                    (ZeroAsync(d_multi_tot, 1u, st) && ZeroAsync(d_csr_cursor, 1u, st));
+                if (d_rm_cnt && d_rm_fb && multi_zero_ok) {
                     const uint32_t dg = GridFor(dict_pp_len);
+                    U64 *d_multi_arg = (want_fast_remap && !dedup_build) ? d_multi_tot : nullptr;
                     if (dedup_build) {
                         PreprobeDictRemapCountKernel<false, true><<<dg, kBlockThreads, 0, st>>>(
                             d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl, pm.cap_mask,
@@ -1997,39 +2018,39 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                     } else if (dir_bkt) {
                         PreprobeDictRemapCountKernel<true, false><<<dg, kBlockThreads, 0, st>>>(
                             d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl, pm.cap_mask,
-                            d_dn, d_dh, d_svf, d_rm_cnt, d_rm_fb, d_multi, d_dh_out, d_ds_out, d_d64_out);
+                            d_dn, d_dh, d_svf, d_rm_cnt, d_rm_fb, d_multi_arg, d_dh_out, d_ds_out, d_d64_out);
                     } else {
                         PreprobeDictRemapCountKernel<false, false><<<dg, kBlockThreads, 0, st>>>(
                             d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl, pm.cap_mask,
-                            d_dn, d_dh, d_svf, d_rm_cnt, d_rm_fb, d_multi, d_dh_out, d_ds_out, d_d64_out);
+                            d_dn, d_dh, d_svf, d_rm_cnt, d_rm_fb, d_multi_arg, d_dh_out, d_ds_out, d_d64_out);
                     }
                     TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-                    bool csr_ok = true;
+                    bool csr_ok = dedup_build || (d_multi_tot != nullptr && d_csr_cursor != nullptr);
                     int32_t *d_csr_brows = nullptr;
-                    if (want_fast_remap && !dedup_build && d_multi != nullptr) {
-                        uint32_t h_multi_tot = 0u;
+                    if (want_fast_remap && !dedup_build && csr_ok) {
+                        uint64_t h_multi_tot = 0ULL;
                         TENZZA_HJ_CHK(
-                            HipFail(hipMemcpyAsync(&h_multi_tot, d_multi, sizeof(uint32_t),
+                            HipFail(hipMemcpyAsync(&h_multi_tot, d_multi_tot, sizeof(uint64_t),
                                                    hipMemcpyDeviceToHost, st)) ||
                             HipFail(hipStreamSynchronize(st)),
                             TENZZA_JOIN_ERR_KERNEL_LAUNCH);
-                        if (h_multi_tot > 0u) {
-                            const uint64_t csr_bytes = static_cast<uint64_t>(h_multi_tot) * sizeof(int32_t);
-                            if (h_multi_tot <= 16777216u && csr_bytes * 4ULL <= eff_free &&
+                        if (h_multi_tot > 0ULL) {
+                            const uint64_t csr_bytes = h_multi_tot * sizeof(int32_t);
+                            if (h_multi_tot <= 16777216ULL && csr_bytes * 4ULL <= eff_free &&
                                 (plan->vram_budget_bytes == 0ULL || csr_bytes * 4ULL <= plan->vram_budget_bytes)) {
-                                d_csr_brows = fb.Alloc<int32_t>(h_multi_tot);
+                                d_csr_brows = fb.Alloc<int32_t>(static_cast<size_t>(h_multi_tot));
                             }
                             if (d_csr_brows != nullptr) {
                                 if (dir_bkt) {
                                     PreprobeDictRemapFillCsrKernel<true><<<dg, kBlockThreads, 0, st>>>(
                                         d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl,
                                         pm.cap_mask, d_dn, d_dh, d_rm_cnt, d_rm_fb, d_csr_brows,
-                                        d_multi + 1u);
+                                        d_csr_cursor);
                                 } else {
                                     PreprobeDictRemapFillCsrKernel<false><<<dg, kBlockThreads, 0, st>>>(
                                         d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl,
                                         pm.cap_mask, d_dn, d_dh, d_rm_cnt, d_rm_fb, d_csr_brows,
-                                        d_multi + 1u);
+                                        d_csr_cursor);
                                 }
                                 TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
                             } else {
