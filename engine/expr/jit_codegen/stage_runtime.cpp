@@ -126,49 +126,56 @@ std::atomic<bool> g_clear_bypass_disk{false};
 std::atomic<bool> g_stage_runtime_exiting{false};
 std::atomic<StageModuleCache *> g_stage_cache_ptr{nullptr};
 std::atomic<uint32_t> g_atexit_rearm_count{0u};
-constexpr uint32_t kMaxAtExitRearms = 64u;
-constexpr std::chrono::milliseconds kProcessExitWorkerJoinTimeout{15000};
+std::atomic<uint64_t> g_atexit_hint_calls{0u};
+constexpr uint32_t kMaxAtExitRearms = 256u;
+constexpr std::chrono::milliseconds kProcessExitWorkerJoinTimeout{2000};
 
 void StopStageCacheWorkerAtExit() {
-    if (g_stage_runtime_exiting.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    if (auto *inst = g_stage_cache_ptr.load(std::memory_order_acquire)) {
-        inst->StopWorkerForExit(/*bounded_for_process_exit=*/true,
-                                kProcessExitWorkerJoinTimeout);
-    }
+    if (g_stage_runtime_exiting.exchange(true, std::memory_order_acq_rel)) return;
+    if (auto *inst = g_stage_cache_ptr.load(std::memory_order_acquire))
+        inst->StopWorkerForExit(/*bounded_for_process_exit=*/true, kProcessExitWorkerJoinTimeout);
 }
 
-// Re-registers the idempotent exit handler on top of glibc's LIFO atexit stack after
-// runtime compiler / driver initialization so StopStageCacheWorkerAtExit() strictly
-// precedes any lazy __cxa_atexit destructors registered inside libnvrtc/libhiprtc/libcuda.
-void EnsureStopStageCacheAtExitOnTop() noexcept {
-    if (g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-        return;
+// Re-registers the idempotent exit handler on top of glibc's LIFO atexit stack so
+// StopStageCacheWorkerAtExit() precedes lazy libnvrtc/libhiprtc/libcuda __cxa_atexit destructors.
+void EnsureStopStageCacheAtExitOnTop(bool force = false) noexcept {
+    if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
+    if (!force) {
+        const uint64_t n = g_atexit_hint_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n > 8u && (n & (n - 1u)) != 0u) return;
     }
-    if (g_atexit_rearm_count.fetch_add(1u, std::memory_order_relaxed) < kMaxAtExitRearms) {
+    if (g_atexit_rearm_count.fetch_add(1u, std::memory_order_relaxed) < kMaxAtExitRearms)
         (void)std::atexit(&StopStageCacheWorkerAtExit);
-    }
 }
 
 void WarmRtcOnceAndArmAtExit(int device_id, const std::string &gpu_arch) noexcept {
     static std::once_flag g_rtc_warm_once;
     std::call_once(g_rtc_warm_once, [&] {
         if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
+        // Per-process nonce ensures a guaranteed backend (ptxas/LLVM) compile miss in
+        // ~/.nv/ComputeCache so ALL lazy libnvrtc/libhiprtc & cuModuleLoadDataEx __cxa_atexit
+        // destructors register strictly before StopStageCacheWorkerAtExit on every run.
+        const uint64_t nonce =
+            (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+             (reinterpret_cast<std::uintptr_t>(&g_rtc_warm_once) * 0x9E3779B97F4A7C15ULL)) | 1ULL;
+        const std::string warm_src =
+            "extern \"C\" __global__ void __tenzza_rtc_warm(unsigned long long *p, unsigned long long x) {"
+            " if (p) p[0] = (x ^ " + std::to_string(nonce) + "ULL) / 3ULL; }\n";
         std::vector<uint8_t> wb;
-        (void)CompileToBinaryBytes(device_id, gpu_arch, "extern \"C\" __global__ void __tenzza_rtc_warm() {}\n", wb);
-        EnsureStopStageCacheAtExitOnTop();
+        if (CompileToBinaryBytes(device_id, gpu_arch, warm_src, wb) &&
+            !wb.empty() && device_id >= 0 && !g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+            auto warm_mod = LoadFromBinaryBytes(wb, "__tenzza_rtc_warm", device_id);
+            warm_mod.reset();
+        }
+        EnsureStopStageCacheAtExitOnTop(/*force=*/true);
     });
 }
 
 StageModuleCache &GlobalStageCache(int init_device_id = 0) {
     static StageModuleCache *const inst = [init_device_id] {
         // Initialize GPU runtime primary context and dlopen libnvrtc/libcuda strictly BEFORE
-        // registering our LIFO std::atexit handler so StopStageCacheWorkerAtExit() always runs
-        // before libcudart/libcuda/libnvrtc teardown.
-        if (init_device_id >= 0) {
-            (void)BindDevice(init_device_id);
-        }
+        // registering our LIFO std::atexit handler.
+        if (init_device_id >= 0) (void)BindDevice(init_device_id);
         (void)RtcAvailable();
         StageCompileCallbacks cbs{};
         PopulateDefaultDiskCallbacks(cbs);
@@ -176,69 +183,54 @@ StageModuleCache &GlobalStageCache(int init_device_id = 0) {
         // Wrap disk/seed load callback to respect B5 explicit Clear() cold-miss contract.
         auto base_load = std::move(cbs.load_disk_or_seed);
         cbs.load_disk_or_seed = [base_load = std::move(base_load)](
-                                    const StageCacheKey &key,
-                                    bool allow_seed,
-                                    std::vector<uint8_t> &bytes_out,
-                                    bool &from_seed_out) -> bool {
+                                    const StageCacheKey &key, bool allow_seed,
+                                    std::vector<uint8_t> &bytes_out, bool &from_seed_out) -> bool {
             from_seed_out = false;
-            if (g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-                return false;
-            }
-            if (g_clear_bypass_disk.load(std::memory_order_acquire)) {
-                return false;
-            }
-            if (auto *cache = g_stage_cache_ptr.load(std::memory_order_acquire)) {
-                if (cache->IsSeedBypassed()) return false;
-            }
+            if (g_stage_runtime_exiting.load(std::memory_order_acquire) ||
+                g_clear_bypass_disk.load(std::memory_order_acquire)) return false;
+            if (auto *cache = g_stage_cache_ptr.load(std::memory_order_acquire);
+                cache && cache->IsSeedBypassed()) return false;
             return base_load ? base_load(key, allow_seed, bytes_out, from_seed_out) : false;
         };
 
-        cbs.compile_to_binary = [](const StageCompileRequest &req,
-                                   std::vector<uint8_t> &bytes_out,
+        cbs.compile_to_binary = [](const StageCompileRequest &req, std::vector<uint8_t> &bytes_out,
                                    const std::atomic<bool> &stopping) -> bool {
+            auto is_stopping = [&] {
+                return stopping.load(std::memory_order_acquire) ||
+                       g_stage_runtime_exiting.load(std::memory_order_acquire);
+            };
             bytes_out.clear();
-            if (stopping.load(std::memory_order_acquire) ||
-                g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-                return false;
-            }
+            if (is_stopping()) return false;
             string source = req.source_code;
             if (source.empty()) {
-                const auto *payload =
-                    static_cast<const StageCompilePayload *>(req.payload.get());
+                const auto *payload = static_cast<const StageCompilePayload *>(req.payload.get());
                 if (!payload) return false;
                 CudaHipDialect dialect;
                 StageEmitter emitter(dialect);
-                const StageEmitResult emitted =
-                    emitter.Emit(payload->canonical_ir, payload->signature);
-                if (!emitted.ok || emitted.entry_name != req.key.kernel_name) {
-                    return false;
-                }
+                const StageEmitResult emitted = emitter.Emit(payload->canonical_ir, payload->signature);
+                if (!emitted.ok || emitted.entry_name != req.key.kernel_name) return false;
                 source = emitted.source;
             }
-            if (stopping.load(std::memory_order_acquire) ||
-                g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-                return false;
-            }
+            if (is_stopping()) return false;
             WarmRtcOnceAndArmAtExit(req.key.device_id, req.key.gpu_arch);
-            if (stopping.load(std::memory_order_acquire) ||
-                g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-                return false;
+            if (is_stopping()) return false;
+            const bool compiled = CompileToBinaryBytes(req.key.device_id, req.key.gpu_arch, source, bytes_out);
+            if (!stopping.load(std::memory_order_acquire)) {
+                static std::atomic<bool> g_first_compile_armed{false};
+                EnsureStopStageCacheAtExitOnTop(!g_first_compile_armed.exchange(true, std::memory_order_relaxed));
             }
-            const bool compiled =
-                CompileToBinaryBytes(req.key.device_id, req.key.gpu_arch, source, bytes_out);
-            EnsureStopStageCacheAtExitOnTop();
             return compiled;
         };
 
-        cbs.load_binary = [](const StageCacheKey &key,
-                             const std::vector<uint8_t> &bytes,
+        cbs.load_binary = [](const StageCacheKey &key, const std::vector<uint8_t> &bytes,
                              const std::atomic<bool> &stopping) -> StageModuleHandle {
             if (stopping.load(std::memory_order_acquire) ||
-                g_stage_runtime_exiting.load(std::memory_order_acquire) || bytes.empty()) {
-                return {};
-            }
+                g_stage_runtime_exiting.load(std::memory_order_acquire) || bytes.empty()) return {};
             auto mod = LoadFromBinaryBytes(bytes, key.kernel_name, key.device_id);
-            EnsureStopStageCacheAtExitOnTop();
+            if (!stopping.load(std::memory_order_acquire)) {
+                static std::atomic<bool> g_first_load_armed{false};
+                EnsureStopStageCacheAtExitOnTop(!g_first_load_armed.exchange(true, std::memory_order_relaxed));
+            }
             return std::static_pointer_cast<void>(std::move(mod));
         };
 

@@ -1199,6 +1199,7 @@ sys.exit(0)
         env.pop(k, None)
 
     for trial in range(10):
+        t0 = time.perf_counter()
         proc = subprocess.run(
             [
                 sys.executable,
@@ -1215,7 +1216,11 @@ sys.exit(0)
             check=False,
             timeout=30,
         )
+        elapsed_s = time.perf_counter() - t0
         assert proc.returncode == 0, (
             f"Rapid exit teardown trial {trial} failed with rc={proc.returncode}\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+        assert elapsed_s < 5.0, (
+            f"Rapid exit teardown trial {trial} stalled during exit: {elapsed_s:.3f}s >= 5.0s"
         )

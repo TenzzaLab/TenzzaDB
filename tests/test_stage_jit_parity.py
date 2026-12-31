@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 import duckdb
@@ -432,8 +433,13 @@ sys.exit(0)
     env_async = {**base_env, "TENZZA_JIT_DISK_CACHE": "0", "TENZZA_JIT_SEED_CACHE": "0",
                  "TENZZA_JIT_DISK_CACHE_DIR": str(user_async_dir), "TENZZA_E5_FUSED_AGG_MIN_ROWS": "500"}
     for trial in range(6):
+        t0 = time.perf_counter()
         pr = subprocess.run(
             [sys.executable, "-c", rapid_code, str(db_path), _GPU_DEVICE, str(trial)],
             env=env_async, capture_output=True, text=True, timeout=30, check=False,
         )
+        elapsed_s = time.perf_counter() - t0
         assert pr.returncode == 0, f"rapid-exit trial {trial} rc={pr.returncode}\n{pr.stderr}\n{pr.stdout}"
+        assert elapsed_s < 5.0, (
+            f"rapid-exit trial {trial} stalled during exit: {elapsed_s:.3f}s >= 5.0s"
+        )

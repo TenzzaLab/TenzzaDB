@@ -13,6 +13,7 @@ import re
 import struct
 import subprocess
 import sys
+import time
 from typing import Any
 
 import duckdb
@@ -480,6 +481,7 @@ def test_30_consecutive_rapid_exit_subprocesses(tmp_path: Path) -> None:
                 "TENZZA_E5_FUSED_AGG_MIN_ROWS": "4096",
             }
         )
+        t0 = time.perf_counter()
         proc = subprocess.run(
             [sys.executable, "-c", _RAPID_EXIT_SCRIPT, str(db_path), str(_GPU_DEVICE), str(trial)],
             env=env,
@@ -488,7 +490,11 @@ def test_30_consecutive_rapid_exit_subprocesses(tmp_path: Path) -> None:
             timeout=30,
             check=False,
         )
+        elapsed_s = time.perf_counter() - t0
         assert proc.returncode == 0, (
             f"Rapid-exit trial {trial + 1}/30 failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+        assert elapsed_s < 5.0, (
+            f"Rapid-exit trial {trial + 1}/30 stalled during exit: {elapsed_s:.3f}s >= 5.0s"
         )
