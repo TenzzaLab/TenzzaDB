@@ -797,3 +797,241 @@ def test_in_memory_flat_table_lineage_parity_and_telemetry(
     finally:
         con.close()
         ref.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_tzdb_sip_probe_masked_overflow_and_cast_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disable_spec: bool
+) -> None:
+    """P1-1: .tzdb SIP probe must never throw on masked-out overflowing arithmetic or casts."""
+    device = detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    monkeypatch.delenv("TENZZA_LATE_MAT_LINEAGE", raising=False)
+    if disable_spec:
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+    else:
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+    src_db = tmp_path / f"p1_1_sip_src_ds{int(disable_spec)}.db"
+    tzdb_dir = tmp_path / f"p1_1_sip_tzdb_ds{int(disable_spec)}"
+    con_mk = duckdb.connect(str(src_db), config={"threads": "4"})
+    try:
+        # 300K rows spans multiple .tzdb row groups so SIP RG pruning + LoadPrunedTzdbProbeTable fires.
+        # Dead rows (flag = 0) intentionally hold INT32_MAX (overflows x * 1000) and non-numeric strings.
+        con_mk.execute(
+            """
+            CREATE TABLE sip_probe AS
+            SELECT
+                CAST(i AS BIGINT) AS pid,
+                CAST(i % 60000 AS INTEGER) AS pk,
+                CAST(CASE WHEN i % 4 = 0 THEN 1 ELSE 0 END AS INTEGER) AS flag,
+                CAST(CASE WHEN i % 4 = 0 THEN (i % 500) + 1 ELSE 2147483647 END AS INTEGER) AS x_i32,
+                CASE WHEN i % 4 = 0 THEN CAST((i % 200) + 1 AS VARCHAR) ELSE 'NOT_AN_INT' END AS s_num,
+                'probe_dict_' || CAST(i % 41 AS VARCHAR) AS p_dict,
+                'probe_nat_' || CAST(i AS VARCHAR) || '_tail' AS p_nat
+            FROM range(300000) t(i)
+            """
+        )
+        con_mk.execute(
+            """
+            CREATE TABLE sip_build AS
+            SELECT
+                CAST(i AS INTEGER) AS bk,
+                CAST(i * 10 AS BIGINT) AS bval,
+                'build_label_' || CAST(i % 33 AS VARCHAR) AS b_str
+            FROM range(5000) t(i)
+            """
+        )
+        con_mk.execute("CHECKPOINT")
+    finally:
+        con_mk.close()
+
+    shell_db = _export_companion_tzdb(device, src_db, tzdb_dir, ["sip_probe", "sip_build"])
+    queries = [
+        """
+        SELECT p.pid, p.x_i32 * 1000 AS scaled, p.p_dict, p.p_nat, b.bval, b.b_str
+        FROM sip_probe p
+        INNER JOIN sip_build b ON p.pk = b.bk
+        WHERE p.flag = 1 AND (p.x_i32 * 1000) > 50000
+        ORDER BY p.pid ASC
+        LIMIT 50
+        """,
+        """
+        SELECT p.pid, CAST(p.s_num AS INTEGER) AS parsed, p.p_dict, b.bval
+        FROM sip_probe p
+        INNER JOIN sip_build b ON p.pk = b.bk
+        WHERE p.flag = 1 AND CAST(p.s_num AS INTEGER) > 100
+        ORDER BY p.pid ASC
+        LIMIT 50
+        """,
+    ]
+
+    ref = duckdb.connect(str(src_db), read_only=True, config={"threads": "4"})
+    try:
+        expected = [ref.execute(q).fetchall() for q in queries]
+    finally:
+        ref.close()
+
+    con = tenzza.connect(str(shell_db), read_only=True, mode="gpu", device=device)
+    try:
+        con.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
+        con.execute("SET tenzza_profile = true")
+        ev_before = int(tenzza.storage_stats(con)["eviction_count"])
+        for q, exp in zip(queries, expected):
+            got = con.execute(q).fetchall()
+            assert got == exp
+            _assert_clean_gpu_query(con, ev_before, disable_spec)
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_deferred_lineage_tzdb_temporal_ops_zero_fallback(
+    monkeypatch: pytest.MonkeyPatch, disable_spec: bool
+) -> None:
+    """P1-3: TZDB date_trunc / timezone / extract / strftime on DeferredLineage TIMESTAMPTZ columns."""
+    device = detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    monkeypatch.delenv("TENZZA_LATE_MAT_LINEAGE", raising=False)
+    if disable_spec:
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+    else:
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+    queries = [
+        """
+        SELECT
+            f.fid,
+            date_trunc('hour', f.ts) AS hr,
+            timezone('America/New_York', f.ts) AS ny_ts,
+            extract('hour' FROM f.ts) AS hr_num,
+            strftime(f.ts, '%Y-%m-%d %H') AS fmt_ts,
+            d.dlabel
+        FROM tz_fact f
+        INNER JOIN tz_dim d ON f.fk = d.dk
+        WHERE f.fid < 12000
+        ORDER BY f.fid ASC
+        LIMIT 50
+        """,
+        """
+        SELECT
+            f.fid,
+            date_trunc('day', d.d_ts) AS d_day,
+            strftime(d.d_ts, '%Y-%m-%d') AS d_fmt,
+            f.flabel
+        FROM tz_fact f
+        LEFT JOIN tz_dim d ON f.fk = d.dk
+        WHERE f.fid < 8000
+        ORDER BY f.fid ASC
+        LIMIT 60
+        """,
+    ]
+
+    con = tenzza.connect(":memory:", mode="gpu", device=device)
+    ref = duckdb.connect(":memory:", config={"threads": "4"})
+    try:
+        for c_conn in (con, ref):
+            c_conn.execute("SET TimeZone = 'UTC'")
+            c_conn.execute(
+                """
+                CREATE TABLE tz_fact AS
+                SELECT
+                    CAST(i AS BIGINT) AS fid,
+                    CAST(i % 4000 AS INTEGER) AS fk,
+                    CASE WHEN i % 13 = 0 THEN NULL
+                         ELSE TIMESTAMPTZ '2024-01-01 00:00:00+00' + to_minutes(CAST((i * 17) % 500000 AS BIGINT))
+                    END AS ts,
+                    'flab_' || CAST(i % 50 AS VARCHAR) AS flabel
+                FROM range(20000) t(i)
+                """
+            )
+            c_conn.execute(
+                """
+                CREATE TABLE tz_dim AS
+                SELECT
+                    CAST(i * 2 AS INTEGER) AS dk,
+                    TIMESTAMPTZ '2024-06-01 00:00:00+00' + to_hours(CAST(i % 1000 AS BIGINT)) AS d_ts,
+                    'dlab_' || CAST(i % 30 AS VARCHAR) AS dlabel
+                FROM range(2000) t(i)
+                """
+            )
+        expected = [ref.execute(q).fetchall() for q in queries]
+        con.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
+        con.execute("SET tenzza_profile = true")
+        ev_before = int(tenzza.storage_stats(con)["eviction_count"])
+        for q, exp in zip(queries, expected):
+            got = con.execute(q).fetchall()
+            assert got == exp
+            _assert_clean_gpu_query(con, ev_before, disable_spec)
+    finally:
+        con.close()
+        ref.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_mixed_storeref_and_deferred_lineage_tiny_slice_gather(
+    edge_matrix_fixture: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    disable_spec: bool,
+) -> None:
+    """P1-4: Mixed .tzdb StoreRef + flat DeferredLineage tiny selective filter & LIMIT 10."""
+    device = edge_matrix_fixture["device"]
+    duck_db = edge_matrix_fixture["duck_db"]
+    shell_db = edge_matrix_fixture["tzdb_shell"]
+
+    monkeypatch.delenv("TENZZA_LATE_MAT_LINEAGE", raising=False)
+    if disable_spec:
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+    else:
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+    # CTE produces flat columns (DeferredLineage after join), joined against .tzdb StoreRef t_fact;
+    # non-pushable post-join filter referencing BOTH sides narrows 20K -> ~40 rows
+    # (directly exercising tiny_flat_cutoff inside the mixed StoreRef + DeferredLineage path).
+    sql = """
+        WITH flat_dim AS (
+            SELECT
+                d1k,
+                d1_val + 7 AS d1_calc_i64,
+                d1_val * 2 AS d1_calc2_i64,
+                d1_sdict || '_flat' AS d1_calc_str
+            FROM t_dim1
+        ),
+        joined AS (
+            SELECT
+                f.fid, f.f_val, f.f_null_i, f.f_sdict, f.f_snat,
+                fd.d1_calc_i64, fd.d1_calc2_i64, fd.d1_calc_str
+            FROM t_fact f
+            LEFT JOIN flat_dim fd ON f.k1 = fd.d1k
+        )
+        SELECT *
+        FROM joined
+        WHERE (fid + COALESCE(d1_calc_i64, 0)) % 500 = 17
+        ORDER BY fid ASC
+        LIMIT 10
+    """
+
+    ref = duckdb.connect(str(duck_db), read_only=True, config={"threads": "4"})
+    try:
+        expected = ref.execute(sql).fetchall()
+    finally:
+        ref.close()
+    assert len(expected) == 10
+
+    con = tenzza.connect(str(shell_db), read_only=True, mode="gpu", device=device)
+    try:
+        con.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
+        con.execute("SET tenzza_profile = true")
+        for t in ("t_fact", "t_dim1"):
+            con.execute(f"SELECT COUNT(*) FROM {t}").fetchall()
+        ev_before = int(tenzza.storage_stats(con)["eviction_count"])
+        got = con.execute(sql).fetchall()
+        assert got == expected
+        prof = _assert_clean_gpu_query(con, ev_before, disable_spec)
+        assert int(prof.get("late_mat_row_id_composes", 0)) <= 6, prof
+    finally:
+        con.close()

@@ -598,7 +598,10 @@ const DeviceColumn &ResolveDeferredBaseCol(const DeviceColumn &col) {
 }
 
 inline bool CanDeferStoreRefColumn(const DeviceColumn &col) {
-    if (!col.IsGpuColumnStoreRef() || col.row_count == 0ULL) return false;
+    if (!col.IsGpuColumnStoreRef() || col.row_count == 0ULL ||
+        col.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
     if (col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && col.dtype == TENZZA_DTYPE_I128) {
         return false;
     }
@@ -609,7 +612,8 @@ inline bool CanDeferStoreRefColumn(const DeviceColumn &col) {
 
 inline bool CanDeferFlatColumn(const DeviceColumn &col) {
     return col.IsFlat() && !col.IsNativeNested() &&
-           col.logical_type.id() != LogicalTypeId::SQLNULL && col.row_count > 0ULL;
+           col.logical_type.id() != LogicalTypeId::SQLNULL && col.row_count > 0ULL &&
+           col.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
 }
 
 inline bool QueryStoreRefViewHasNulls(const TenzzaColumnView &src_view, int32_t device_id) {
@@ -1620,6 +1624,18 @@ DeviceTable GatherTableProjected(const DeviceTable &src,
                 dst.columns.push_back(std::move(out));
                 continue;
             }
+            if (scol.IsDeferredLineage()) {
+                bool reused = false;
+                const DeviceBuffer &cids = get_composed_ids(scol, reused);
+                (void)reused;
+                const DeviceColumn &base = ResolveDeferredBaseCol(scol);
+                dst.columns.push_back(GatherBaseColumnEagerOnGpu(
+                    base, scol.logical_type, cids.As<int32_t>(), out_rows,
+                    scol.indexed_allow_null_sentinel || allow_null_sentinel, device_id));
+                st.late_mat_payload_gather_cols.fetch_add(1ULL, std::memory_order_relaxed);
+                st.late_mat_payload_gather_rows.fetch_add(out_rows, std::memory_order_relaxed);
+                continue;
+            }
             if (CanDeferStoreRefColumn(scol)) {
                 DeviceColumn out;
                 out.logical_type = scol.logical_type;
@@ -1802,12 +1818,26 @@ DeviceTable MaterializeTableSliceOnGpu(const DeviceTable &src,
         if (scol.IsFlat() || scol.IsNativeNested() ||
             scol.logical_type.id() == LogicalTypeId::SQLNULL) {
             p.root_col = &scol;
-            p.is_passthrough_flat = true;
+            if (materialized_mask_out != nullptr || full_table) {
+                p.is_passthrough_flat = true;
+            } else {
+                p.d_ids = get_arange();
+                p.allow_null_sentinel = false;
+                p.use_base_store_view = false;
+                p.is_batch_fixed = IsFixedBatchRootCandidate(scol, count);
+            }
             continue;
         }
         if (scol.IsTransientDict()) {
             p.root_col = &scol;
-            p.is_passthrough_flat = true;
+            if (materialized_mask_out != nullptr || full_table) {
+                p.is_passthrough_flat = true;
+            } else {
+                p.d_ids = get_arange();
+                p.allow_null_sentinel = false;
+                p.use_base_store_view = false;
+                p.is_batch_fixed = false;
+            }
             continue;
         }
         if (materialized_mask_out != nullptr) {
@@ -1853,7 +1883,7 @@ DeviceTable GatherTable(const DeviceTable &src, const int32_t *d_row_ids,
                               uint64_t out_rows, bool allow_null_sentinel, int32_t device_id) {
     const vector<idx_t> empty_pm;
     return GatherTableProjected(src, empty_pm, nullptr, d_row_ids, out_rows, allow_null_sentinel,
-                                device_id, false);
+                                device_id, true);
 }
 
 DeviceColumn CloneDeviceColumn(const DeviceColumn &src, int32_t device_id) {
@@ -2018,6 +2048,8 @@ DeviceTable SliceTable(const DeviceTable &src, uint64_t offset, uint64_t count,
         auto ins = sliced_ids_cache.emplace(aid, std::move(buf));
         return ins.first->second.Share();
     };
+    bool direct_arange_shared = false;
+    const bool late_mat_on = IsLateMatLineageEnabled();
     for (size_t c = 0; c < src.columns.size(); ++c) {
         const DeviceColumn &scol = src.columns[c];
         if ((scol.IsDeferredLineage() || scol.IsIndexedStoreRef()) && scol.device_id == device_id) {
@@ -2042,6 +2074,30 @@ DeviceTable SliceTable(const DeviceTable &src, uint64_t offset, uint64_t count,
         if (!have_arange) {
             arange = MakeArangeI32OnGpu(static_cast<int64_t>(offset), clamped, device_id);
             have_arange = true;
+        }
+        if (late_mat_on && scol.IsDirectStoreRef() && CanDeferStoreRefColumn(scol) &&
+            scol.device_id == device_id) {
+            DeviceColumn out;
+            out.logical_type = scol.logical_type;
+            out.dtype = scol.dtype;
+            out.row_count = clamped;
+            out.byte_count = 0ULL;
+            out.has_nulls = scol.has_nulls;
+            out.device_id = device_id;
+            out.storage_kind = scol.storage_kind;
+            out.ref_table_hash = scol.ref_table_hash;
+            out.ref_table_rows = scol.ref_table_rows;
+            out.ref_col_idx = scol.ref_col_idx;
+            out.indexed_row_ids = arange.Share();
+            out.indexed_allow_null_sentinel = false;
+            auto &st = GetGatherBridgeTelemetryAtomics();
+            st.late_mat_deferred_cols.fetch_add(1ULL, std::memory_order_relaxed);
+            if (direct_arange_shared) {
+                st.late_mat_row_id_shares.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            direct_arange_shared = true;
+            dst.columns.push_back(std::move(out));
+            continue;
         }
         dst.columns.push_back(
             GatherColumn(scol, arange.As<int32_t>(), clamped, false, device_id));

@@ -25,6 +25,7 @@
 #include "tenzza_tzdb_format.h"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -147,8 +148,21 @@ std::vector<TzdbGpuColSpec> ToGpuColSpecs(const std::vector<SipTzdbColSpec> &col
 void ApplyGpuFilterCompactSip(ExecRuntimeState &state, DeviceTable &tbl, const vector<unique_ptr<Expression>> &preds) {
     ScopedJoinActivePlanGuard flt_plan(state, nullptr);
     if (tbl.row_count == 0ULL || preds.empty()) return;
-    DeviceColumn pred_col = EvaluateConjunctionOnGpu(state, tbl, preds, ExprLoweringSite::WHERE_FILTER);
-    if (pred_col.dtype != TENZZA_DTYPE_BOOL) pred_col = CastColumnOnGpu(state, pred_col, LogicalType::BOOLEAN);
+    auto eval_pred = [&]() {
+        DeviceColumn pc = EvaluateConjunctionOnGpu(state, tbl, preds, ExprLoweringSite::WHERE_FILTER);
+        if (pc.dtype != TENZZA_DTYPE_BOOL) pc = CastColumnOnGpu(state, pc, LogicalType::BOOLEAN);
+        return pc;
+    };
+    DeviceColumn pred_col;
+    if (tbl.has_filter_bitmask) {
+        try { pred_col = eval_pred(); }
+        catch (const OutOfRangeException &) { EnsureCompactedOnGpu(tbl, state.device_id); if (tbl.row_count == 0ULL) return; pred_col = eval_pred(); }
+        catch (const ConversionException &) { EnsureCompactedOnGpu(tbl, state.device_id); if (tbl.row_count == 0ULL) return; pred_col = eval_pred(); }
+        catch (const InvalidInputException &) { EnsureCompactedOnGpu(tbl, state.device_id); if (tbl.row_count == 0ULL) return; pred_col = eval_pred(); }
+        catch (const FlatVarcharOverflowException &) { EnsureCompactedOnGpu(tbl, state.device_id); if (tbl.row_count == 0ULL) return; pred_col = eval_pred(); }
+    } else {
+        pred_col = eval_pred();
+    }
     DeviceBuffer new_bits = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
     if (tbl.has_filter_bitmask && !tbl.filter_bitmask.Empty()) {
         new_bits = IntersectBitmasksOnGpu(tbl.filter_bitmask, new_bits, tbl.row_count, state.device_id);
@@ -365,23 +379,29 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
         }
         ApplyGpuFilterCompactSip(state, batch_raw, tf_exprs);
     }
-    DeviceTable stage; stage.row_count = batch_raw.row_count; stage.device_id = state.device_id; stage.bindings = scan_node.output_bindings;
-    ShareFilterBitmaskMeta(batch_raw, stage);
-    const size_t n_scan_out = plan.scan_out_rel_cols.size(); stage.columns.reserve(n_scan_out);
-    for (size_t i = 0u; i < n_scan_out; ++i) {
-        const size_t bslot = plan.rel_to_batch_slot.at(plan.scan_out_rel_cols[i]); DeviceColumn c = ShareColumn(batch_raw.columns[bslot]);
-        if (i < scan_node.output_types.size() && c.logical_type != scan_node.output_types[i]) {
-            if (stage.has_filter_bitmask && c.dtype == TENZZA_DTYPE_VARCHAR && scan_node.output_types[i].id() != LogicalTypeId::VARCHAR) {
-                EnsureCompactedOnGpu(batch_raw, state.device_id);
-                stage.row_count = batch_raw.row_count;
-                ShareFilterBitmaskMeta(batch_raw, stage);
-                stage.columns.clear();
-                i = static_cast<size_t>(-1);
-                continue;
+    DeviceTable stage;
+    const size_t n_scan_out = plan.scan_out_rel_cols.size();
+    auto build_stage_cols = [&]() {
+        stage = DeviceTable(); stage.row_count = batch_raw.row_count; stage.device_id = state.device_id; stage.bindings = scan_node.output_bindings;
+        ShareFilterBitmaskMeta(batch_raw, stage);
+        stage.columns.reserve(n_scan_out);
+        for (size_t i = 0u; i < n_scan_out; ++i) {
+            const size_t bslot = plan.rel_to_batch_slot.at(plan.scan_out_rel_cols[i]);
+            DeviceColumn c = ShareColumn(batch_raw.columns[bslot]);
+            if (i < scan_node.output_types.size() && c.logical_type != scan_node.output_types[i]) {
+                c = CastColumnOnGpu(state, c, scan_node.output_types[i]);
             }
-            c = CastColumnOnGpu(state, c, scan_node.output_types[i]);
+            stage.columns.push_back(std::move(c));
         }
-        stage.columns.push_back(std::move(c));
+    };
+    if (batch_raw.has_filter_bitmask) {
+        try { build_stage_cols(); }
+        catch (const OutOfRangeException &) { EnsureCompactedOnGpu(batch_raw, state.device_id); build_stage_cols(); }
+        catch (const ConversionException &) { EnsureCompactedOnGpu(batch_raw, state.device_id); build_stage_cols(); }
+        catch (const InvalidInputException &) { EnsureCompactedOnGpu(batch_raw, state.device_id); build_stage_cols(); }
+        catch (const FlatVarcharOverflowException &) { EnsureCompactedOnGpu(batch_raw, state.device_id); build_stage_cols(); }
+    } else {
+        build_stage_cols();
     }
     if (!scan_node.expressions.empty()) ApplyGpuFilterCompactSip(state, stage, scan_node.expressions);
     for (size_t f = plan.filter_chain.size(); f > 0u; --f) {
@@ -717,7 +737,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
             }
             if ((all_pruned || loaded_via_pruned_tzdb) && node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
                 EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
-                                   "HashJoinMaterialized", "HashJoinSipPushdown", build_table.row_count,
+                                   "HashJoinMaterialized", "HashJoinSipPushdown", eff_build_table.row_count,
                                    "build_side_measured_tzdb_zonemap_pruning");
             }
             if (all_pruned) return finish_no_probe_matches(build_table, false);
@@ -735,7 +755,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         probe_pin.reset(new ScopedStoreRefPinGuard(probe_table, nullptr));
         if (live_sip_applied && node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
             EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
-                               "HashJoinMaterialized", "HashJoinSipPushdown", build_table.row_count,
+                               "HashJoinMaterialized", "HashJoinSipPushdown", eff_build_table.row_count,
                                "build_side_measured_live_mode_f0_sip");
         }
     }

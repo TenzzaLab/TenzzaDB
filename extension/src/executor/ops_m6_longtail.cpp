@@ -310,7 +310,7 @@ bool EvalM6TzdbOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     spec.tz_name_len = static_cast<uint32_t>(zone.size());
     auto source = EvaluateExprOnGpu(state, input, *args[source_idx], site);
     if (source.host_source || source.dtype != TENZZA_DTYPE_I64) return false;
-    if (source.IsGpuColumnStoreRef()) source = MaterializeStoreRefToFlatOnGpu(source, state.device_id);
+    if (source.IsStoreRef()) source = MaterializeStoreRefToFlatOnGpu(source, state.device_id);
     if (!source.IsFlat() || source.row_count != input.row_count) return false;
     const auto view = source.MakeView();
     const bool text = spec.op_kind == TENZZA_TZ_STRFTIME;
