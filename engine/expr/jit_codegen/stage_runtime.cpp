@@ -128,7 +128,7 @@ std::atomic<StageModuleCache *> g_stage_cache_ptr{nullptr};
 std::atomic<uint32_t> g_atexit_rearm_count{0u};
 std::atomic<uint64_t> g_atexit_hint_calls{0u};
 constexpr uint32_t kMaxAtExitRearms = 256u;
-constexpr std::chrono::milliseconds kProcessExitWorkerJoinTimeout{2000};
+constexpr std::chrono::milliseconds kProcessExitWorkerJoinTimeout{15000};
 
 void StopStageCacheWorkerAtExit() {
     if (g_stage_runtime_exiting.exchange(true, std::memory_order_acq_rel)) return;
@@ -149,26 +149,34 @@ void EnsureStopStageCacheAtExitOnTop(bool force = false) noexcept {
 }
 
 void WarmRtcOnceAndArmAtExit(int device_id, const std::string &gpu_arch) noexcept {
-    static std::once_flag g_rtc_warm_once;
-    std::call_once(g_rtc_warm_once, [&] {
-        if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
-        // Per-process nonce ensures a guaranteed backend (ptxas/LLVM) compile miss in
-        // ~/.nv/ComputeCache so ALL lazy libnvrtc/libhiprtc & cuModuleLoadDataEx __cxa_atexit
-        // destructors register strictly before StopStageCacheWorkerAtExit on every run.
-        const uint64_t nonce =
-            (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-             (reinterpret_cast<std::uintptr_t>(&g_rtc_warm_once) * 0x9E3779B97F4A7C15ULL)) | 1ULL;
-        const std::string warm_src =
-            "extern \"C\" __global__ void __tenzza_rtc_warm(unsigned long long *p, unsigned long long x) {"
-            " if (p) p[0] = (x ^ " + std::to_string(nonce) + "ULL) / 3ULL; }\n";
-        std::vector<uint8_t> wb;
-        if (CompileToBinaryBytes(device_id, gpu_arch, warm_src, wb) &&
-            !wb.empty() && device_id >= 0 && !g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-            auto warm_mod = LoadFromBinaryBytes(wb, "__tenzza_rtc_warm", device_id);
-            warm_mod.reset();
-        }
-        EnsureStopStageCacheAtExitOnTop(/*force=*/true);
-    });
+    try {
+        static std::once_flag g_rtc_warm_once;
+        std::call_once(g_rtc_warm_once, [&] {
+            if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
+            // Per-process nonce ensures a guaranteed backend (ptxas/LLVM) compile miss in
+            // ~/.nv/ComputeCache so ALL lazy libnvrtc/libhiprtc & cuModuleLoadDataEx __cxa_atexit
+            // destructors register strictly before StopStageCacheWorkerAtExit on every run.
+            const uint64_t nonce =
+                (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                 (reinterpret_cast<std::uintptr_t>(&g_rtc_warm_once) * 0x9E3779B97F4A7C15ULL)) | 1ULL;
+            const std::string warm_src =
+                "extern \"C\" __global__ void __tenzza_rtc_warm(unsigned long long *p, unsigned long long x) {"
+                " if (p) p[0] = (x ^ " + std::to_string(nonce) + "ULL) / 3ULL; }\n";
+            std::vector<uint8_t> wb;
+            if (CompileToBinaryBytes(device_id, gpu_arch, warm_src, wb) &&
+                !wb.empty() && device_id >= 0 && !g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+                auto warm_mod = LoadFromBinaryBytes(wb, "__tenzza_rtc_warm", device_id);
+                if (warm_mod && g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+                    (void)new std::shared_ptr<CompiledJitModule>(std::move(warm_mod));
+                } else {
+                    warm_mod.reset();
+                }
+            }
+            EnsureStopStageCacheAtExitOnTop(/*force=*/true);
+        });
+    } catch (...) {
+        return;
+    }
 }
 
 StageModuleCache &GlobalStageCache(int init_device_id = 0) {
