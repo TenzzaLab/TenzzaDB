@@ -687,10 +687,22 @@ def test_r2_hardening_invariants_p0_p1_p2() -> None:
     stage_ir_body = _extract_function_body(sched_src, "ExecuteScanAggStageIRWaves")
     assert "ScopedRingCancelGuard" in stage_ir_body
     spill_body = _extract_function_body(sched_src, "ExecuteSpillAggMetalWaves")
-    assert "bool io_fail = false;" in spill_body
-    assert spill_body.find("bool io_fail = false;") < spill_body.find("MetalWaveRing ring(")
-    assert "ring.drainAll(false)" in spill_body
-    assert spill_body.find("ring.drainAll(false)") < spill_body.find("store.closeAll()")
+    pos_store = spill_body.find("UmaSpillStore store(")
+    pos_io_fail = spill_body.find("bool io_fail = false;")
+    pos_ring = spill_body.find("MetalWaveRing ring(")
+    pos_guard = spill_body.find("ScopedRingCancelGuard cancel_guard(ring);")
+    assert pos_store != -1 and pos_io_fail != -1 and pos_ring != -1 and pos_guard != -1
+    assert pos_store < pos_io_fail < pos_ring < pos_guard
+    # Unconditional RAII teardown in ~UmaSpillStore() and NO drainAll inside finish_err
+    # (prevents self-deadlock when finish_err runs while a loop-local ScopedWaveSlot is live).
+    assert "~UmaSpillStore() { closeAll(); }" in sched_code
+    for fn_name in ("ExecuteScanAggMetalWaves", "ExecuteSipProbeMetalWaves", "ExecuteSpillAggMetalWaves"):
+        fn_body = _extract_function_body(sched_src, fn_name)
+        ferr_m = re.search(r"auto\s+finish_err\s*=\s*\[&\]\s*\([^)]*\)\s*\{([^}]*)\}", fn_body, flags=re.S)
+        assert ferr_m is not None, f"finish_err lambda not found in {fn_name}"
+        assert "drainAll" not in ferr_m.group(1), (
+            f"{fn_name}::finish_err must not call drainAll while ScopedWaveSlot may be live"
+        )
 
     # [P0-2] Canonical column mapping via orig_col_idx in ExecuteScanAggStageIRWaves
     assert "plan.canon_ir.col_loads.entries[c].orig_col_idx" in stage_ir_body

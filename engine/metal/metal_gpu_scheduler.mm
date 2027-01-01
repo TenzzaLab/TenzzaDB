@@ -1730,9 +1730,6 @@ int32_t ExecuteSpillAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSp
     MetalWaveRing ring(inst.wave_queue);
     ScopedRingCancelGuard cancel_guard(ring);
     auto finish_err = [&](int32_t c) {
-        cancel_guard.disarm();
-        (void)ring.drainAll(false);
-        store.closeAll();
         inst.last_stats = qstats;
         result_out->stats = qstats;
         return result_out->status = c;
