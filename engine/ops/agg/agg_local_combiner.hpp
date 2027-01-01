@@ -73,6 +73,7 @@ __host__ __device__ inline uint8_t LocalCombModeForAgg(const GaggAggDesc &ad, bo
 
 __host__ __device__ inline uint32_t LocalCombWordsForAgg(const GaggAggDesc &ad, bool narrow_rows_ok,
                                                          int8_t first_cstar) {
+    if (FusedMultiCombBypassAgg(ad)) return 0u;
     const uint8_t mode = LocalCombModeForAgg(ad, narrow_rows_ok, first_cstar);
     if (mode == kLocalCombNarrow2W) return 2u;
     if (mode == kLocalCombNarrowShareCstar || mode == kLocalCombF64ShareCstar) return 1u;
@@ -105,8 +106,7 @@ __device__ inline uint32_t LocalMultiCombSetupDyn(const GaggAggSet &aggs, bool n
             s_agg_mode[a] = mode;
         }
         words_per_slot += w;
-        if (w > 0u && aggs.aggs[a].agg_op == TENZZA_AGG_OP_MIN &&
-            !IsRowIdMinMaxCol(aggs.aggs[a].val_col)) {
+        if (w > 0u && aggs.aggs[a].agg_op == TENZZA_AGG_OP_MIN) {
             has_min_fixed = true;
         }
     }
@@ -121,7 +121,7 @@ __device__ inline uint32_t LocalMultiCombSetupDyn(const GaggAggSet &aggs, bool n
     if (has_min_fixed) {
         for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = aggs.aggs[a];
-            if (ad.agg_op == TENZZA_AGG_OP_MIN && !IsRowIdMinMaxCol(ad.val_col)) {
+            if (!FusedMultiCombBypassAgg(ad) && ad.agg_op == TENZZA_AGG_OP_MIN) {
                 const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
                 for (uint32_t cs = tid; cs < kCombSlots; cs += kBlockThreads) {
                     s_pool[base + cs].u = 0xFFFFFFFFFFFFFFFFULL;
@@ -142,9 +142,9 @@ __device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narr
                                               kPoolWords, s_agg_off, s_agg_mode);
 }
 
-// Replicated 4-step open-addressed SMEM combiner lookup (2x/4x sub-block partitioned,
-// eliminating cross-warp SMEM atomic contention under skew while preserving 256 slots/replica
-// on 512-slot combiners after warp peer-dedup).
+// 4-step open-addressed SMEM combiner lookup: preserves all 512 distinct slots (1x512) on
+// 512-slot combiners to avoid L2 spill on medium-NDV workloads, while using 4x/2x sub-block
+// replication on 32..256-slot tables to absorb low-G heavy-hitter skew.
 template <uint32_t kCombSlots>
 __device__ inline uint32_t LocalMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
     constexpr uint32_t kRawReps =
@@ -443,8 +443,7 @@ __device__ inline void LocalMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
         const uint64_t cstar_cnt = (first_cstar >= 0) ? s_pool[cstar_base + cs].u : 0ULL;
         for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = aggs.aggs[a];
-            if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) continue;
-            if (IsVarcharMinMaxAgg(ad)) continue;
+            if (FusedMultiCombBypassAgg(ad)) continue;
             const AggSoaPtrs &p = slot_soa.ptrs[a];
             const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
             const uint8_t mode = s_agg_mode[a];

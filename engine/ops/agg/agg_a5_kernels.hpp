@@ -382,6 +382,9 @@ inline int32_t A5StreamGatherFixed(hipStream_t stream, const GaggDeviceCol &src,
         if (batch_cap <= 256ULL) return TENZZA_AGG_ERR_DEVICE_ALLOC;
         batch_cap = std::max<uint64_t>(256ULL, ((batch_cap >> 1u) / 256ULL) * 256ULL);
     }
+    uint32_t h_null = 0u;
+    StreamSyncGuard gather_guard;
+    gather_guard.Arm(stream);
     if (HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
@@ -420,12 +423,12 @@ inline int32_t A5StreamGatherFixed(hipStream_t stream, const GaggDeviceCol &src,
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
     }
-    uint32_t h_null = 0u;
     if (HipFail(hipMemcpyAsync(&h_null, d_any_null.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    gather_guard.Disarm();
     dst_out->row_count = n;
     dst_out->has_nulls = (h_null != 0u) ? 1u : 0u;
     return TENZZA_AGG_OK;

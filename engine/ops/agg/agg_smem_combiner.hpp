@@ -1234,7 +1234,8 @@ __device__ inline void AccumulateVarcharMmWithCursor(const GaggAggSet &aggs, con
             const AggWarpMask cand_mask = AggWarpActiveMask();
             bool emit = true;
             if (cand_mask != my_bit) {
-                const AggWarpMask peer = AggWarpMatchAnyU32(cand_mask, dst_idx);
+                const AggWarpMask peer =
+                    AggWarpMatchAnyU32(cand_mask, dst_idx) & AggWarpMatchAnyU32(cand_mask, a);
                 if (peer != my_bit) {
                     const int leader = static_cast<int>(AggWarpFirstLane(peer));
                     uint64_t bp0 = p0;
@@ -1261,6 +1262,19 @@ __device__ inline void AccumulateVarcharMmWithCursor(const GaggAggSet &aggs, con
     }
 }
 
+// Single source-of-truth predicate for aggregates bypassed directly to global SoA
+// (zero SMEM words allocated in Setup, bypassed in DirectMask, skipped in FlushToSoa).
+__host__ __device__ inline bool FusedMultiCombBypassAgg(const GaggAggDesc &ad) {
+    if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) return true;
+    if (IsVarcharMinMaxAgg(ad)) return true;
+    if (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col)) return true;
+    if (ad.agg_op != TENZZA_AGG_OP_COUNT_STAR && ad.val_col.is_flex_varchar == 1u &&
+        ad.val_transform == TENZZA_AGG_VAL_IDENTITY) {
+        return true;
+    }
+    return false;
+}
+
 // 4-step open-addressed SMEM combiner for fused Insert + Multi-Agg (kCombSlots = 32..256,
 // zero barriers in the row loop, wave32/wave64 safe).
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
@@ -1272,10 +1286,12 @@ __device__ inline uint32_t FusedMultiCombSetupDyn(const GaggAggSet &aggs, uint32
     bool has_min_fixed = false;
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         if (tid == 0u) s_agg_off[a] = static_cast<uint16_t>(words_per_slot);
-        const uint32_t w = AggCombWordsPerSlot(aggs.aggs[a], /*bypass_varchar_mm=*/true);
+        const GaggAggDesc &ad = aggs.aggs[a];
+        const uint32_t w = FusedMultiCombBypassAgg(ad)
+                               ? 0u
+                               : AggCombWordsPerSlot(ad, /*bypass_varchar_mm=*/true);
         words_per_slot += w;
-        if (w > 0u && aggs.aggs[a].agg_op == TENZZA_AGG_OP_MIN &&
-            !IsRowIdMinMaxCol(aggs.aggs[a].val_col)) {
+        if (w > 0u && ad.agg_op == TENZZA_AGG_OP_MIN) {
             has_min_fixed = true;
         }
     }
@@ -1290,7 +1306,7 @@ __device__ inline uint32_t FusedMultiCombSetupDyn(const GaggAggSet &aggs, uint32
     if (has_min_fixed) {
         for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = aggs.aggs[a];
-            if (ad.agg_op == TENZZA_AGG_OP_MIN && !IsRowIdMinMaxCol(ad.val_col)) {
+            if (!FusedMultiCombBypassAgg(ad) && ad.agg_op == TENZZA_AGG_OP_MIN) {
                 const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
                 for (uint32_t cs = tid; cs < kCombSlots; cs += kBlockThreads) {
                     s_pool[base + cs].u = 0xFFFFFFFFFFFFFFFFULL;
@@ -1468,9 +1484,10 @@ __device__ inline void FusedMultiCombAccumDirectMask(
         const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
         m &= (m - 1u);
         const GaggAggDesc &ad = aggs.aggs[a];
-        if ((IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col)) ||
-            (ad.val_col.is_flex_varchar == 1u && ad.val_transform == TENZZA_AGG_VAL_IDENTITY)) {
-            AtomicAccumulateSingleAggToSoa(ad, slot_soa.ptrs[a], slot, row);
+        if (FusedMultiCombBypassAgg(ad)) {
+            if (ad.agg_op != TENZZA_AGG_OP_COUNT_DISTINCT && !IsVarcharMinMaxAgg(ad)) {
+                AtomicAccumulateSingleAggToSoa(ad, slot_soa.ptrs[a], slot, row);
+            }
             continue;
         }
         const bool pass_filt = (ad.has_filter == 0u || RowIsValid(ad.filter_bits, row));
@@ -1756,8 +1773,7 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
         if (sl == kEmptyRowId) continue;
         for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = aggs.aggs[a];
-        if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) continue;
-        if (IsVarcharMinMaxAgg(ad)) continue;
+        if (FusedMultiCombBypassAgg(ad)) continue;
         const AggSoaPtrs &p = slot_soa.ptrs[a];
         const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
         switch (ad.agg_op) {

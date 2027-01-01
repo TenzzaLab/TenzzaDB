@@ -693,3 +693,163 @@ def test_skew_latency_ratio_a4_and_a5(
                 f"[DS={disabled}] {label} skew cliff: skew={t_s:.2f}ms vs unif={t_u:.2f}ms "
                 f"(ratio={ratio:.2f}x > 1.5x)"
             )
+
+
+@pytest.mark.parametrize("disabled", [0, 1], ids=["DS0", "DS1"])
+def test_a4_high_ndv_multi_vmm_its_and_i128_minmax_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """P0 regression sentinels for A4AggregateRowsHighNdvKernel & AccumulateVarcharMmWithCursor:
+    1. Multi-agg shared-16B-prefix VARCHAR MIN/MAX SM 8.9 ITS stress (262,208 rows, NDV=4097,
+       warp peers sharing gid=(i//32)%4097, both int and varchar keys, both agg orderings,
+       plus WHERE-filtered multi-VMM) -> 0 diffs vs DuckDB.
+    2. NDV > 4096 I128 (HUGEINT & DECIMAL(38,2)) MIN/MAX + COUNT(*) + multi-agg including
+       16-agg SMEM upper-bound test -> 0 crashes, 0 OOB/null-deref, exact DuckDB parity.
+    """
+    dev = _require_gpu()
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.delenv("TENZZA_VRAM_BUDGET_MB", raising=False)
+
+    create_sql = """
+        CREATE TABLE p0_reg (
+            k_int INTEGER NOT NULL,
+            k_str VARCHAR NOT NULL,
+            s_a VARCHAR,
+            s_z VARCHAR,
+            v_huge HUGEINT,
+            v_dec DECIMAL(38, 2),
+            v_i64 BIGINT,
+            flt INTEGER NOT NULL
+        )
+    """
+    insert_sql = """
+        INSERT INTO p0_reg
+        SELECT
+            CAST((i // 32) % 4097 AS INTEGER) AS k_int,
+            'grp_' || lpad(CAST((i // 32) % 4097 AS VARCHAR), 5, '0') || '_key_payload' AS k_str,
+            CASE WHEN i % 97 = 0 THEN NULL
+                 ELSE 'aaaaaaaaaaaaaaaa_' || lpad(CAST(((i * 2654435761) >> 4) % 999999 AS VARCHAR), 6, '0') END AS s_a,
+            CASE WHEN i % 89 = 0 THEN NULL
+                 ELSE 'zzzzzzzzzzzzzzzz_' || lpad(CAST(((i * 2246822519) >> 4) % 999999 AS VARCHAR), 6, '0') END AS s_z,
+            CASE WHEN i % 41 = 0 THEN NULL
+                 ELSE CAST(170141183460469231731687303715884105 AS HUGEINT)
+                      * (CASE WHEN i % 2 = 0 THEN 1 ELSE -1 END)
+                      + CAST((i * 1664525) % 1000000 AS HUGEINT) END AS v_huge,
+            CASE WHEN i % 43 = 0 THEN NULL
+                 ELSE CAST(999999999999999999999999999.00 AS DECIMAL(38, 2))
+                      * (CASE WHEN i % 3 = 0 THEN -1 ELSE 1 END)
+                      + CAST((i % 100000) AS DECIMAL(38, 2)) / 100 END AS v_dec,
+            CAST((i % 2000) - 1000 AS BIGINT) AS v_i64,
+            CAST(i % 7 AS INTEGER) AS flt
+        FROM range(262208) t(i)
+    """
+    src, shell = _build_tzdb(tmp_path, dev, "p0_reg", create_sql, insert_sql, rg_size=65536)
+
+    queries: list[tuple[str, str]] = [
+        # P0-1a: int key, MAX(s_a), MAX(s_z), MIN(s_a), MIN(s_z), COUNT(*)
+        (
+            "its_int_order1",
+            """
+            SELECT k_int, MAX(s_a), MAX(s_z), MIN(s_a), MIN(s_z), COUNT(*)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        # P0-1b: int key, reversed agg ordering
+        (
+            "its_int_order2",
+            """
+            SELECT k_int, MIN(s_z), MIN(s_a), MAX(s_z), MAX(s_a), COUNT(*)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        # P0-1c: varchar key (forces A4AggregateRowsHighNdvKernel), both orderings
+        (
+            "its_str_order1",
+            """
+            SELECT k_str, MAX(s_a), MAX(s_z), MIN(s_a), MIN(s_z), COUNT(*)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        (
+            "its_str_order2",
+            """
+            SELECT k_str, MIN(s_z), MAX(s_a), MIN(s_a), MAX(s_z), COUNT(*)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        # P0-1d: WHERE-filtered multi-VMM (divergent sl == kEmptyRowId lanes)
+        (
+            "its_str_filtered",
+            """
+            SELECT k_str, MAX(s_a), MAX(s_z), MIN(s_a), MIN(s_z), COUNT(*)
+            FROM p0_reg
+            WHERE flt != 0
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        # P0-2a: NDV > 4096 HUGEINT & DECIMAL(38,2) MIN/MAX + COUNT(*) + COUNT(s_a)
+        (
+            "i128_minmax_basic",
+            """
+            SELECT k_str, COUNT(*), COUNT(s_a), MIN(v_huge), MAX(v_huge), MIN(v_dec), MAX(v_dec)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        # P0-2b: 16-agg SMEM upper-bound (14 COUNT(*)/fixed + bypassed HUGEINT/DECIMAL MIN/MAX)
+        (
+            "i128_minmax_16agg",
+            """
+            SELECT k_str,
+                   COUNT(*), COUNT(*), COUNT(*), COUNT(*),
+                   COUNT(*), COUNT(*), COUNT(*), COUNT(*),
+                   COUNT(*), COUNT(*), COUNT(v_i64), SUM(v_i64),
+                   MIN(v_huge), MAX(v_huge), MIN(v_dec), MAX(v_dec)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+        # P0-2c: 16-agg exceeding kHighNdvPoolWords=1024 (comb_on=false fallback + bypassed I128)
+        (
+            "i128_minmax_16agg_overflow_smem",
+            """
+            SELECT k_str,
+                   SUM(v_i64), SUM(v_i64), SUM(v_i64), SUM(v_i64),
+                   AVG(v_i64), AVG(v_i64), MIN(v_i64), MAX(v_i64),
+                   COUNT(*), COUNT(v_i64), COUNT(s_a), COUNT(s_z),
+                   MIN(v_huge), MAX(v_huge), MIN(v_dec), MAX(v_dec)
+            FROM p0_reg
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+    ]
+
+    expected_map: dict[str, list[tuple[Any, ...]]] = {}
+    with duckdb.connect(str(src), read_only=True, config={"threads": 4}) as cpu:
+        for name, sql in queries:
+            expected_map[name] = cpu.execute(sql).fetchall()
+
+    monkeypatch.setenv("TENZZA_FORCE_VARIANT", "agg.a4_global_hash")
+    with tenzza.connect(
+        str(shell), device=dev, mode="gpu", require_native=True, read_only=True, cpu_threads=4
+    ) as gpu:
+        ev0 = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+        for name, sql in queries:
+            actual = gpu.execute(sql).fetchall()
+            _assert_gpu_clean(gpu, ev0, disabled, "agg.a4_global_hash", f"{name}[DS={disabled}]")
+            _assert_rows_equal(actual, expected_map[name], f"{name}[DS={disabled}]")
+

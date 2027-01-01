@@ -71,6 +71,10 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
     uint32_t any_null_all = 0u;
     bool overflowed = false;
     bool copy_launched = false;
+    VmMeta hm{};
+    uint32_t final_off = 0u;
+    StreamSyncGuard gather_guard;
+    gather_guard.Arm(stream);
     for (uint64_t off = 0ULL; off < n; off += batch_cap) {
         const uint64_t m = std::min<uint64_t>(batch_cap, n - off);
         const uint32_t grid = std::min<uint32_t>(kMaxGridBlocks, std::max<uint32_t>(1u, GridBlocksFor(m)));
@@ -91,7 +95,7 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
                 static_cast<size_t>(m + 1ULL), stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
-        VmMeta hm{};
+        hm = VmMeta{};
         if (HipFail(hipMemcpyAsync(&hm, d_vm.ptr, sizeof(VmMeta), hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
@@ -121,7 +125,7 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
         return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
     }
     if (batch_cap < n) {
-        const uint32_t final_off = static_cast<uint32_t>(running_bytes);
+        final_off = static_cast<uint32_t>(running_bytes);
         if (HipFail(hipMemcpyAsync(dst_out->d_offs + n, &final_off, sizeof(uint32_t),
                                    hipMemcpyHostToDevice, stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
@@ -129,6 +133,7 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
         copy_launched = true;
     }
     if (copy_launched && HipFail(hipStreamSynchronize(stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    gather_guard.Disarm();
     dst_out->row_count = n;
     dst_out->byte_count = running_bytes;
     dst_out->has_nulls = (any_null_all != 0u) ? 1u : 0u;
