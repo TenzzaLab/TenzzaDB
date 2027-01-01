@@ -1515,7 +1515,9 @@ bool fillNumCol(const FlatReader &fr, StrTextNumDesc &o) {
     return fr.isConstNull || (resSpan(fr.view.d_data, o.data) && resSpan(fr.view.d_valid_bits, o.valid) && resSpan(fr.view.d_indexed_row_ids, o.indexedIds));
 }
 
-int32_t tryGpuTextFixed(uint64_t rows, size_t esz, const uint64_t *fb, const StrTextFixedCfg &cfg, TenzzaColumnView *dstOut) {
+template <typename TrackFn>
+int32_t tryGpuTextFixed(uint64_t rows, size_t esz, const uint64_t *fb, const StrTextFixedCfg &cfg,
+                        TenzzaColumnView *dstOut, TrackFn &&retrack) {
     uint64_t fbA = 0ull;
     if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
     const size_t mw = size_t((rows + 63ull) / 64ull);
@@ -1525,18 +1527,22 @@ int32_t tryGpuTextFixed(uint64_t rows, size_t esz, const uint64_t *fb, const Str
     {
         ::m8::BatchScope batch;
         ok = ::m8::fillZero(data.ptr, size_t(rows) * esz) && ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) &&
+             retrack() &&
              ::m8::dispatch("str_text_fixed_eval", mw * 64u, {fb, data.ptr, valid.ptr, anyNull.ptr, errBuf.ptr}, &cfg, sizeof(cfg));
     }
     if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     const uint32_t err = *static_cast<const uint32_t *>(errBuf.ptr);
-    if (err == 100u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
-    if (err != 0u) { dstOut->has_nulls = uint8_t(err); return TENZZA_STRING_ERR_INVALID_ARG; }
+    if (err & 2u) { dstOut->has_nulls = 4u; return TENZZA_STRING_ERR_INVALID_ARG; }
+    if (err & 1u) { dstOut->has_nulls = 3u; return TENZZA_STRING_ERR_INVALID_ARG; }
+    if (err & 4u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     dstOut->d_data = data.release(); dstOut->row_count = rows; dstOut->byte_count = rows * esz;
     if (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) { dstOut->d_valid_bits = static_cast<uint64_t *>(valid.release()); dstOut->has_nulls = 1u; }
     return TENZZA_STRING_OK;
 }
 
-int32_t tryGpuTextVarchar2Pass(uint64_t rows, const uint64_t *fb, bool isSlice, const void *cfg, size_t cfgSz, TenzzaColumnView *dstOut) {
+template <typename TrackFn>
+int32_t tryGpuTextVarchar2Pass(uint64_t rows, const uint64_t *fb, bool isSlice, const void *cfg, size_t cfgSz,
+                               TenzzaColumnView *dstOut, TrackFn &&retrack) {
     uint64_t fbA = 0ull;
     if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
     resetOut(dstOut, TENZZA_DTYPE_VARCHAR);
@@ -1548,7 +1554,7 @@ int32_t tryGpuTextVarchar2Pass(uint64_t rows, const uint64_t *fb, bool isSlice, 
     bool ok = false;
     {
         ::m8::BatchScope batch;
-        ok = ::m8::fillZero(anyNull.ptr, 4u) && (isSlice || ::m8::fillZero(auxBuf.ptr, 4u));
+        ok = ::m8::fillZero(anyNull.ptr, 4u) && (isSlice || ::m8::fillZero(auxBuf.ptr, 4u)) && retrack();
         if (ok) {
             ok = isSlice
                 ? ::m8::dispatch("str_text_slice_pass1", mw * 64u, {fb, sizesBuf.ptr, auxBuf.ptr, validBuf.ptr, anyNull.ptr}, cfg, cfgSz)
@@ -1575,9 +1581,9 @@ int32_t tryGpuTextVarchar2Pass(uint64_t rows, const uint64_t *fb, bool isSlice, 
         ::m8::BatchScope batch;
         ok = ::m8::dispatch("str_offsets", entries, {sizesBuf.ptr, startsBuf.ptr, offsBuf.ptr, lensBuf.ptr}, &rows32, sizeof(rows32));
         if (ok && totalBytes > 0ull) {
-            ok = isSlice
+            ok = retrack() && (isSlice
                 ? ::m8::dispatch("str_text_slice_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, auxBuf.ptr, dataBuf.ptr}, cfg, cfgSz)
-                : ::m8::dispatch("str_text_gen_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, dataBuf.ptr}, cfg, cfgSz);
+                : ::m8::dispatch("str_text_gen_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, dataBuf.ptr}, cfg, cfgSz));
         }
     }
     if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
@@ -1594,9 +1600,12 @@ int32_t tryGpuGen(uint64_t rows, uint32_t op, uint32_t sub, const uint64_t *fb,
                   const FlatReader *n0, const FlatReader *n1, const FlatReader *n2, TenzzaColumnView *dstOut) {
     StrTextGenCfg c{}; c.rows = uint32_t(rows); c.op = op; c.subArg = sub; c.hasFilter = fb ? 1u : 0u;
     c.hasS1 = s1 ? 1u : 0u; c.hasS2 = s2 ? 1u : 0u; c.hasN0 = n0 ? 1u : 0u; c.hasN1 = n1 ? 1u : 0u; c.hasN2 = n2 ? 1u : 0u;
-    if ((s0 && !fillStrCol(*s0, c.s0)) || (s1 && !fillStrCol(*s1, c.s1)) || (s2 && !fillStrCol(*s2, c.s2)) ||
-        (n0 && !fillNumCol(*n0, c.n0)) || (n1 && !fillNumCol(*n1, c.n1)) || (n2 && !fillNumCol(*n2, c.n2))) return 1;
-    return tryGpuTextVarchar2Pass(rows, fb, false, &c, sizeof(c), dstOut);
+    auto retrack = [&]() {
+        return (!s0 || fillStrCol(*s0, c.s0)) && (!s1 || fillStrCol(*s1, c.s1)) && (!s2 || fillStrCol(*s2, c.s2)) &&
+               (!n0 || fillNumCol(*n0, c.n0)) && (!n1 || fillNumCol(*n1, c.n1)) && (!n2 || fillNumCol(*n2, c.n2));
+    };
+    if (!retrack()) return 1;
+    return tryGpuTextVarchar2Pass(rows, fb, false, &c, sizeof(c), dstOut, retrack);
 }
 
 int32_t evalSimilarity(const TenzzaColumnView *inputs, uint32_t opIn, uint32_t simOp,
@@ -1620,8 +1629,9 @@ int32_t evalSimilarity(const TenzzaColumnView *inputs, uint32_t opIn, uint32_t s
         StrTextFixedCfg gcfg{};
         gcfg.rows = uint32_t(rows); gcfg.op = 12u + simOp; gcfg.hasFilter = fb ? 1u : 0u;
         gcfg.hasS1 = 1u; gcfg.hasNum = (opIn == 3u) ? 1u : 0u;
-        if (fillStrCol(s0, gcfg.s0) && fillStrCol(s1, gcfg.s1) && (opIn != 3u || fillNumCol(cutR, gcfg.n0))) {
-            const int32_t grc = tryGpuTextFixed(rows, 8u, fb, gcfg, dstOut);
+        auto retrack = [&]() { return fillStrCol(s0, gcfg.s0) && fillStrCol(s1, gcfg.s1) && (opIn != 3u || fillNumCol(cutR, gcfg.n0)); };
+        if (retrack()) {
+            const int32_t grc = tryGpuTextFixed(rows, 8u, fb, gcfg, dstOut, retrack);
             if (grc <= 0) return grc;
         }
     }
@@ -1977,8 +1987,9 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
                     : (mode == TENZZA_STR_DYN_UNICODE) ? 6u : (mode == TENZZA_STR_DYN_HASH_STR) ? 7u
                     : (mode == TENZZA_STR_DYN_SPLIT_LENGTH) ? 8u : (mode == TENZZA_STR_DYN_SPLIT_CONTAINS) ? 9u
                     : (mode == TENZZA_STR_DYN_SPLIT_POSITION) ? 10u : isPathLen ? 11u : 16u;
-            if (fillStrCol(src, gcfg.s0) && (!hasS1 || fillStrCol(s1, gcfg.s1)) && (!hasS2 || fillStrCol(s2, gcfg.s2))) {
-                const int32_t grc = tryGpuTextFixed(rows, esz, fb, gcfg, dstOut);
+            auto retrack = [&]() { return fillStrCol(src, gcfg.s0) && (!hasS1 || fillStrCol(s1, gcfg.s1)) && (!hasS2 || fillStrCol(s2, gcfg.s2)); };
+            if (retrack()) {
+                const int32_t grc = tryGpuTextFixed(rows, esz, fb, gcfg, dstOut, retrack);
                 if (grc <= 0) return grc;
             }
         }
@@ -2083,9 +2094,12 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
                     : (mode == TENZZA_STR_DYN_SPLIT_PART) ? 3u : (mode == TENZZA_STR_DYN_SPLIT_EXTRACT) ? 4u
                     : (mode == TENZZA_STR_DYN_PARSE_PATH) ? 5u : (mode == TENZZA_STR_DYN_PARSE_PATH_LIST_OP) ? 6u
                     : (mode == TENZZA_STR_DYN_ARRAY_SLICE_STR) ? 7u : 8u;
-            if (fillStrCol(src, gcfg.s0) && (!hasS1 || fillStrCol(str1, gcfg.s1)) &&
-                (!hasI1 || fillNumCol(int1, gcfg.i1)) && (!hasI2 || fillNumCol(int2, gcfg.i2))) {
-                if (const int32_t grc = tryGpuTextVarchar2Pass(rows, fb, true, &gcfg, sizeof(gcfg), dstOut); grc <= 0) return grc;
+            auto retrack = [&]() {
+                return fillStrCol(src, gcfg.s0) && (!hasS1 || fillStrCol(str1, gcfg.s1)) &&
+                       (!hasI1 || fillNumCol(int1, gcfg.i1)) && (!hasI2 || fillNumCol(int2, gcfg.i2));
+            };
+            if (retrack()) {
+                if (const int32_t grc = tryGpuTextVarchar2Pass(rows, fb, true, &gcfg, sizeof(gcfg), dstOut, retrack); grc <= 0) return grc;
             }
         }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;

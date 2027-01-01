@@ -607,9 +607,10 @@ inline uint32_t chooseCsrWorkers(uint64_t G, uint64_t totalRows) {
     return 1u;
 }
 
+template <typename TrackFn>
 bool tryGpuAggCsr(bool isWelford, uint64_t G, uint32_t workers, uint64_t maskWords,
                   const void *dGrpOffsets, const void *dGrpRows, const uint64_t *aggMask,
-                  const AggExtCsrCfg &cfg, TenzzaColumnView &dst, int32_t &rcOut) {
+                  const AggExtCsrCfg &cfg, TenzzaColumnView &dst, int32_t &rcOut, TrackFn &&retrack) {
     uint64_t aA = 0ull, dA = 0ull, vA = 0ull;
     if (!aextResSpan(aggMask, aA) || !aextResSpan(dst.d_data, dA) || !aextResSpan(dst.d_valid_bits, vA)) return false;
     DevBuf anyNull, errBuf;
@@ -619,7 +620,7 @@ bool tryGpuAggCsr(bool isWelford, uint64_t G, uint32_t workers, uint64_t maskWor
     {
         m8::BatchScope batch;
         ok = (!dst.d_valid_bits || !maskWords || m8::fillZero(dst.d_valid_bits, size_t(maskWords) * 8u)) &&
-             m8::fillZero(anyNull.ptr, 4u) && m8::fillZero(errBuf.ptr, 4u);
+             m8::fillZero(anyNull.ptr, 4u) && m8::fillZero(errBuf.ptr, 4u) && retrack();
         if (ok) {
             ok = isWelford
                 ? m8::dispatchGroups("agg_ext_group_welford", nBlocks, 256u,
@@ -1016,13 +1017,17 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 gcfg.hasOrd = isArg ? 1u : 0u;
                 gcfg.allowNullVal = allowNullVal ? 1u : 0u;
                 DevBuf winBuf;
-                if (aextResSpan(aggMask, aA) && fillAggCol(vc, gcfg.valCol) &&
-                    (!isArg || fillAggCol(ordCols[a], gcfg.ordCol)) &&
-                    winBuf.alloc(size_t(G) * sizeof(int32_t))) {
+                auto retrack = [&]() { return fillAggCol(vc, gcfg.valCol) && (!isArg || fillAggCol(ordCols[a], gcfg.ordCol)); };
+                if (aextResSpan(aggMask, aA) && retrack() && winBuf.alloc(size_t(G) * sizeof(int32_t))) {
                     const uint64_t nBlocks = (G * uint64_t(gcfg.workers) + 255ull) / 256ull;
-                    if (m8::dispatchGroups("agg_ext_group_winners", nBlocks, 256u,
-                                           {dGrpOffsets.ptr, dGrpRows.ptr, aggMask, winBuf.ptr},
-                                           &gcfg, sizeof(gcfg)) && m8::flush()) {
+                    bool okWin = false;
+                    {
+                        m8::BatchScope batch;
+                        okWin = retrack() && m8::dispatchGroups("agg_ext_group_winners", nBlocks, 256u,
+                                                                {dGrpOffsets.ptr, dGrpRows.ptr, aggMask, winBuf.ptr},
+                                                                &gcfg, sizeof(gcfg));
+                    }
+                    if (okWin && m8::flush()) {
                         std::memcpy(winners.data(), winBuf.ptr, size_t(G) * sizeof(int32_t));
                         int32_t wrc = copyRowValuesToOut(vc, winners, dst);
                         if (wrc != TENZZA_AGG_OK) return wrc;
@@ -1114,18 +1119,25 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 AggExtCsrCfg gcfg{};
                 gcfg.groups = uint32_t(G); gcfg.workers = 64u; gcfg.hasAggMask = aggMask ? 1u : 0u;
                 DevBuf regsBuf;
-                if (aextResSpan(aggMask, aA) && fillAggCol(vc, gcfg.valCol) && regsBuf.alloc(size_t(G) * kHllM) &&
-                    m8::dispatchGroups("agg_ext_group_hll", G, 64u,
-                                       {dGrpOffsets.ptr, dGrpRows.ptr, aggMask, regsBuf.ptr},
-                                       &gcfg, sizeof(gcfg)) && m8::flush()) {
-                    if (dst.d_valid_bits && maskWords) std::memset(dst.d_valid_bits, 0, maskWords * 8u);
-                    const auto *allRegs = static_cast<const uint8_t *>(regsBuf.ptr);
-                    for (uint64_t g = 0; g < G; ++g) {
-                        writeIntOut(dst.d_data, dst.dtype, g, __int128(duckDbHllEstimate(allRegs + g * kHllM)));
-                        setOutBit(dst.d_valid_bits, g);
+                auto retrack = [&]() { return fillAggCol(vc, gcfg.valCol); };
+                if (aextResSpan(aggMask, aA) && retrack() && regsBuf.alloc(size_t(G) * kHllM)) {
+                    bool okHll = false;
+                    {
+                        m8::BatchScope batch;
+                        okHll = retrack() && m8::dispatchGroups("agg_ext_group_hll", G, 64u,
+                                                                {dGrpOffsets.ptr, dGrpRows.ptr, aggMask, regsBuf.ptr},
+                                                                &gcfg, sizeof(gcfg));
                     }
-                    dst.row_count = G; dst.has_nulls = 0u;
-                    continue;
+                    if (okHll && m8::flush()) {
+                        if (dst.d_valid_bits && maskWords) std::memset(dst.d_valid_bits, 0, maskWords * 8u);
+                        const auto *allRegs = static_cast<const uint8_t *>(regsBuf.ptr);
+                        for (uint64_t g = 0; g < G; ++g) {
+                            writeIntOut(dst.d_data, dst.dtype, g, __int128(duckDbHllEstimate(allRegs + g * kHllM)));
+                            setOutBit(dst.d_valid_bits, g);
+                        }
+                        dst.row_count = G; dst.has_nulls = 0u;
+                        continue;
+                    }
                 }
             } else {
                 uint32_t gOp = 0xFFFFFFFFu;
@@ -1165,10 +1177,13 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                     gcfg.hasAggMask = aggMask ? 1u : 0u;
                     gcfg.hasOrd = needOrd ? 1u : 0u;
                     gcfg.hasValidOut = dst.d_valid_bits ? 1u : 0u;
-                    if ((op == TENZZA_AGG_OP_COUNT_STAR || fillAggCol(vc, gcfg.valCol)) &&
-                        (!needOrd || fillAggCol(ordCols[a], gcfg.ordCol))) {
+                    auto retrack = [&]() {
+                        return (op == TENZZA_AGG_OP_COUNT_STAR || fillAggCol(vc, gcfg.valCol)) &&
+                               (!needOrd || fillAggCol(ordCols[a], gcfg.ordCol));
+                    };
+                    if (retrack()) {
                         int32_t grc = TENZZA_AGG_OK;
-                        if (tryGpuAggCsr(isWelford, G, gcfg.workers, maskWords, dGrpOffsets.ptr, dGrpRows.ptr, aggMask, gcfg, dst, grc)) {
+                        if (tryGpuAggCsr(isWelford, G, gcfg.workers, maskWords, dGrpOffsets.ptr, dGrpRows.ptr, aggMask, gcfg, dst, grc, retrack)) {
                             if (grc != TENZZA_AGG_OK) return grc;
                             continue;
                         }

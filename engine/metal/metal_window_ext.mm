@@ -403,6 +403,7 @@ bool tryGpuWindowExtended(uint32_t count, const Spec *spec, const Ext *ext,
                           bool filtered, bool integerAvg, uint64_t avgScale,
                           const void *idsData, const void *headsData,
                           Column *out, int32_t &rcOut) {
+    if (count >= uint32_t(INT32_MAX)) return false;
     const uint32_t func = uint32_t(spec->func_kind);
     const uint32_t frame = uint32_t(spec->frame_kind);
     const uint32_t excludeKind = ext ? uint32_t(ext->exclude_kind) : 0u;
@@ -443,7 +444,11 @@ bool tryGpuWindowExtended(uint32_t count, const Spec *spec, const Ext *ext,
         std::memcpy(&wcfg.startOffsetF64, &ext->start_offset_f64, 8u);
         std::memcpy(&wcfg.endOffsetF64, &ext->end_offset_f64, 8u);
     }
-    if ((needsVal && !fillWinCol(val, wcfg.valCol)) || (rangeHasOffset && !fillWinCol(ordCol, wcfg.ordCol))) {
+    auto retrackWinCols = [&]() {
+        return (!needsVal || fillWinCol(val, wcfg.valCol)) &&
+               (!rangeHasOffset || fillWinCol(ordCol, wcfg.ordCol));
+    };
+    if (!retrackWinCols()) {
         return false;
     }
 
@@ -487,7 +492,7 @@ bool tryGpuWindowExtended(uint32_t count, const Spec *spec, const Ext *ext,
     bool ok = false;
     {
         BatchScope batch;
-        ok = fillZero(errBuf.data, 4u);
+        ok = fillZero(errBuf.data, 4u) && retrackWinCols();
         if (ok) {
             if (rowParallelOk) {
                 ok = dispatch("win_ext_row_parallel", size_t(count),
@@ -540,7 +545,7 @@ bool tryGpuWindowExtended(uint32_t count, const Spec *spec, const Ext *ext,
     void *lensPtr = out->d_lens ? static_cast<void *>(out->d_lens) : tmpLensBuf.data;
     {
         BatchScope batch;
-        ok = fillZero(missingBuf.data, 4u) &&
+        ok = fillZero(missingBuf.data, 4u) && retrackWinCols() &&
              dispatch("win_ext_varchar_gather_len", size_t(count), {srcRowsBuf.data, flagsBuf.data, sizesBuf.data}, &wcfg, sizeof(wcfg));
         if (ok) {
             TenzzaColumnView inS{}; inS.dtype = TENZZA_DTYPE_U64; inS.row_count = entries; inS.byte_count = entries * 8u; inS.d_data = sizesBuf.data;
@@ -567,9 +572,15 @@ bool tryGpuWindowExtended(uint32_t count, const Spec *spec, const Ext *ext,
         out->byte_count = totalBytes; rcOut = TENZZA_WIN_ERR_BUFFER_TOO_SMALL; return true;
     }
     if (totalBytes > 0ull) {
-        if (!dispatch("win_ext_varchar_gather_copy", size_t(count),
-                      {srcRowsBuf.data, flagsBuf.data, startsBuf.data, lensPtr, out->d_data},
-                      &wcfg, sizeof(wcfg)) || !flush()) {
+        bool okCopy = false;
+        {
+            BatchScope batch;
+            okCopy = retrackWinCols() &&
+                     dispatch("win_ext_varchar_gather_copy", size_t(count),
+                              {srcRowsBuf.data, flagsBuf.data, startsBuf.data, lensPtr, out->d_data},
+                              &wcfg, sizeof(wcfg));
+        }
+        if (!okCopy || (hasPendingWork() && !flush())) {
             rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true;
         }
     }

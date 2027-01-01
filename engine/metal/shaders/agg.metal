@@ -1667,13 +1667,14 @@ inline bool aextResolveRow(AggExtColDesc c, uint r, thread uint &entryOut) {
     return true;
 }
 
-inline bool aextReadStr(AggExtColDesc c, uint r, thread device const uchar *&ptrOut, thread uint &lenOut) {
+inline bool aextReadStr(AggExtColDesc c, uint r, device const uchar * thread &ptrOut, thread uint &lenOut) {
     uint e = 0u;
     if (!aextResolveRow(c, r, e)) return false;
     device const uint *offs = (device const uint *)c.offs;
     uint o = offs[e];
     uint l = c.lens ? ((device const uint *)c.lens)[e] : (offs[e + 1u] - o);
-    ptrOut = (l > 0u && c.data) ? ((device const uchar *)c.data + o) : nullptr;
+    if (l > 0u && !c.data) return false;
+    ptrOut = (l > 0u) ? ((device const uchar *)c.data + o) : nullptr;
     lenOut = l;
     return true;
 }

@@ -617,7 +617,7 @@ inline bool wextIsNull(WinExtColDesc c, uint r) {
     return false;
 }
 
-inline bool wextReadStr(WinExtColDesc c, uint r, thread device const uchar *&ptrOut, thread uint &lenOut) {
+inline bool wextReadStr(WinExtColDesc c, uint r, device const uchar * thread &ptrOut, thread uint &lenOut) {
     uint sr = 0u;
     if (!wextResolveRow(c, r, sr)) return false;
     if (c.valid && !wextBit((device const ulong *)c.valid, sr)) return false;
@@ -630,7 +630,8 @@ inline bool wextReadStr(WinExtColDesc c, uint r, thread device const uchar *&ptr
     device const uint *offs = (device const uint *)c.offs;
     uint off = offs[idx];
     uint len = c.lens ? ((device const uint *)c.lens)[idx] : (offs[idx + 1u] - off);
-    ptrOut = (len > 0u && c.data) ? ((device const uchar *)c.data + off) : nullptr;
+    if (len > 0u && !c.data) return false;
+    ptrOut = (len > 0u) ? ((device const uchar *)c.data + off) : nullptr;
     lenOut = len;
     return true;
 }

@@ -1007,7 +1007,7 @@ inline uchar stxtFold(uchar c) { return (c >= 65u && c <= 90u) ? uchar(c + 32u) 
 inline bool stxtBit(device const ulong *bits, uint r) { return ((bits[r >> 6u] >> (r & 63u)) & 1ul) != 0ul; }
 
 inline bool stxtReadStr(StrTextColDesc c, uint row,
-                        thread device const uchar *&ptrOut, thread uint &lenOut) {
+                        device const uchar * thread &ptrOut, thread uint &lenOut) {
     if (c.isConstNull) return false;
     uint r = c.isScalar ? 0u : row;
     if (c.hasIndexed) {
@@ -1026,7 +1026,8 @@ inline bool stxtReadStr(StrTextColDesc c, uint row,
     device const uint *offs = (device const uint *)c.offs;
     uint off = offs[entry];
     uint len = c.lens ? ((device const uint *)c.lens)[entry] : (offs[entry + 1u] - off);
-    ptrOut = (len > 0u && c.data) ? ((device const uchar *)c.data + off) : nullptr;
+    if (len > 0u && !c.data) return false;
+    ptrOut = (len > 0u) ? ((device const uchar *)c.data + off) : nullptr;
     lenOut = len;
     return true;
 }
@@ -1524,13 +1525,13 @@ kernel void str_text_fixed_eval(device const ulong *filterBits [[buffer(0)]],
             if (argsOk) {
                 ok = true;
                 if (cfg.op <= 3u) {
-                    if (cfg.hasS2 && l2 > 1u) atomic_store_explicit(&errCode[0], 4u, memory_order_relaxed);
+                    if (cfg.hasS2 && l2 > 1u) atomic_fetch_or_explicit(&errCode[0], 2u, memory_order_relaxed);
                     else {
                         bool ci = (cfg.op == 2u || cfg.op == 3u), neg = (cfg.op == 1u || cfg.op == 3u);
                         int mr = stxtMatchSqlLike(p0, l0, p1, l1, cfg.hasS2 != 0u,
                                                   (cfg.hasS2 && l2 == 1u) ? p2[0] : 0u, ci);
-                        if (mr == -1) atomic_store_explicit(&errCode[0], 4u, memory_order_relaxed);
-                        else if (mr == -2) atomic_store_explicit(&errCode[0], 100u, memory_order_relaxed);
+                        if (mr == -1) atomic_fetch_or_explicit(&errCode[0], 2u, memory_order_relaxed);
+                        else if (mr == -2) atomic_fetch_or_explicit(&errCode[0], 4u, memory_order_relaxed);
                         else outData[r] = neg ? uchar(1 - mr) : uchar(mr);
                     }
                 } else if (cfg.op == 4u) {
@@ -1548,14 +1549,14 @@ kernel void str_text_fixed_eval(device const ulong *filterBits [[buffer(0)]],
                 } else if (cfg.op == 11u) {
                     ((device long *)outData)[r] = long(stxtCountPathParts(p0, l0, (cfg.subArg >> 2u) & 3u));
                 } else if (cfg.op == 12u) {
-                    if (l0 == 0u || l0 != l1) atomic_store_explicit(&errCode[0], 3u, memory_order_relaxed);
+                    if (l0 == 0u || l0 != l1) atomic_fetch_or_explicit(&errCode[0], 1u, memory_order_relaxed);
                     else {
                         long diff = 0l;
                         for (uint i = 0u; i < l0; ++i) if (p0[i] != p1[i]) ++diff;
                         ((device long *)outData)[r] = diff;
                     }
                 } else if (cfg.op == 13u) {
-                    if (l0 == 0u || l1 == 0u) atomic_store_explicit(&errCode[0], 3u, memory_order_relaxed);
+                    if (l0 == 0u || l1 == 0u) atomic_fetch_or_explicit(&errCode[0], 1u, memory_order_relaxed);
                     else {
                         ulong ma[4] = {0ul,0ul,0ul,0ul}, mb[4] = {0ul,0ul,0ul,0ul};
                         for (uint i = 0u; i < l0; ++i) ma[p0[i] >> 6u] |= (1ul << (p0[i] & 63u));
@@ -1571,7 +1572,7 @@ kernel void str_text_fixed_eval(device const ulong *filterBits [[buffer(0)]],
                     SoftF64 cut = cfg.hasNum ? SoftF64{((device const ulong *)cfg.n0.data)[numIdx]} : SoftF64{0ul};
                     bool unsup = false;
                     ulong res = stxtJaroBits(p0, l0, p1, l1, cfg.op == 15u, cut, unsup);
-                    if (unsup) atomic_store_explicit(&errCode[0], 100u, memory_order_relaxed);
+                    if (unsup) atomic_fetch_or_explicit(&errCode[0], 4u, memory_order_relaxed);
                     else ((device ulong *)outData)[r] = res;
                 } else if (cfg.op == 16u) {
                     ulong lo = 0ul, hi = 0ul;
@@ -2005,8 +2006,7 @@ struct StrFtParseCfg {
     uint tryMode;
     uint hasFilter;
     StrTextColDesc src;
-    uint pad0;
-    uint pad1;
+    ulong byteCount;
 };
 
 struct StrFtFmtCfg {
@@ -2017,6 +2017,37 @@ struct StrFtFmtCfg {
     StrTextColDesc srcStr;
     StrTextNumDesc srcNum;
 };
+
+inline bool sftReadStrChecked(StrTextColDesc c, uint row, ulong byteCount,
+                              device const uchar * thread &ptrOut, thread uint &lenOut,
+                              thread bool &invalidOut) {
+    invalidOut = false;
+    if (c.isConstNull) return false;
+    uint r = c.isScalar ? 0u : row;
+    if (c.hasIndexed) {
+        int m = ((device const int *)c.indexedIds)[r];
+        if (m < 0) return false;
+        r = uint(m);
+    }
+    if (c.valid && !stxtBit((device const ulong *)c.valid, r)) return false;
+    uint entry = r;
+    if (c.isDict) {
+        uint code = ((device const uint *)c.codes)[r];
+        if (code == 0xFFFFFFFFu || code >= c.dictCard) return false;
+        if (c.dictValid && !stxtBit((device const ulong *)c.dictValid, code)) return false;
+        entry = code;
+    }
+    device const uint *offs = (device const uint *)c.offs;
+    uint off = offs[entry];
+    uint len = c.lens ? ((device const uint *)c.lens)[entry] : (offs[entry + 1u] - off);
+    if (ulong(off) > byteCount || ulong(len) > byteCount - ulong(off) || (len > 0u && !c.data)) {
+        invalidOut = true;
+        return false;
+    }
+    ptrOut = (len > 0u) ? ((device const uchar *)c.data + off) : nullptr;
+    lenOut = len;
+    return true;
+}
 
 kernel void str_ft_parse_scalar(device const ulong *filterBits [[buffer(0)]],
                                 device uchar *outData [[buffer(1)]],
@@ -2031,7 +2062,11 @@ kernel void str_ft_parse_scalar(device const ulong *filterBits [[buffer(0)]],
     bool ok = false;
     uchar boolVal = 0u;
     device const uchar *sp = nullptr; uint sl = 0u;
-    if (act && stxtReadStr(cfg.src, r, sp, sl)) {
+    bool invalid = false;
+    bool present = act && ((cfg.op == 3u) ? sftReadStrChecked(cfg.src, r, cfg.byteCount, sp, sl, invalid)
+                                          : stxtReadStr(cfg.src, r, sp, sl));
+    if (invalid) atomic_fetch_or_explicit(&errCode[0], 1u, memory_order_relaxed);
+    if (present) {
         if (cfg.op == 0u) {
             if (sl > 0u) {
                 uint st = 0u, en = sl;

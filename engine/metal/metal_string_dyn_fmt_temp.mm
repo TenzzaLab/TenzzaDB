@@ -555,7 +555,7 @@ struct StrFtMathCastCfg {
 struct StrFtParseCfg {
     uint32_t rows, op, tryMode, hasFilter;
     StrTextColDesc src;
-    uint32_t pad0, pad1;
+    uint64_t byteCount;
 };
 struct StrFtFmtCfg {
     uint32_t rows, op, tryMode, hasFilter;
@@ -585,8 +585,9 @@ bool fillNumCol(const FlatReader &fr, StrTextNumDesc &o) {
                               resSpan(fr.view.d_indexed_row_ids, o.indexedIds));
 }
 
+template <typename TrackFn>
 int32_t tryGpuFtFixed(uint64_t rows, int32_t outDt, const uint64_t *fb, uint32_t kKind,
-                      const void *cfg, size_t cfgSz, TenzzaColumnView *dstOut) {
+                      const void *cfg, size_t cfgSz, TenzzaColumnView *dstOut, TrackFn &&retrack) {
     uint64_t fbA = 0ull;
     if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
     const size_t mw = size_t((rows + 63ull) / 64ull), esz = dtypeWidth(outDt);
@@ -597,7 +598,7 @@ int32_t tryGpuFtFixed(uint64_t rows, int32_t outDt, const uint64_t *fb, uint32_t
     bool ok = false;
     {
         ::m8::BatchScope batch;
-        ok = ::m8::fillZero(data.ptr, size_t(rows) * esz) && ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u);
+        ok = ::m8::fillZero(data.ptr, size_t(rows) * esz) && ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) && retrack();
         if (ok) {
             if (kKind == 0u) {
                 ok = ::m8::dispatch("str_ft_temporal_eval", mw * 64u, {fb, data.ptr, valid.ptr, anyNull.ptr, errBuf.ptr}, cfg, cfgSz);
@@ -618,7 +619,9 @@ int32_t tryGpuFtFixed(uint64_t rows, int32_t outDt, const uint64_t *fb, uint32_t
     return TENZZA_STRING_OK;
 }
 
-int32_t tryGpuFtFmt2Pass(uint64_t rows, const uint64_t *fb, const StrFtFmtCfg &cfg, TenzzaColumnView *dstOut) {
+template <typename TrackFn>
+int32_t tryGpuFtFmt2Pass(uint64_t rows, const uint64_t *fb, const StrFtFmtCfg &cfg,
+                         TenzzaColumnView *dstOut, TrackFn &&retrack) {
     uint64_t fbA = 0ull;
     if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
     resetOut(dstOut, TENZZA_DTYPE_VARCHAR);
@@ -631,7 +634,7 @@ int32_t tryGpuFtFmt2Pass(uint64_t rows, const uint64_t *fb, const StrFtFmtCfg &c
     bool ok = false;
     {
         ::m8::BatchScope batch;
-        ok = ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) &&
+        ok = ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) && retrack() &&
              ::m8::dispatch("str_ft_fmt_pass1", mw * 64u, {fb, sizesBuf.ptr, validBuf.ptr, anyNull.ptr, errBuf.ptr}, &cfg, sizeof(cfg));
         if (ok) {
             TenzzaColumnView inS{}; inS.dtype = TENZZA_DTYPE_U64; inS.row_count = entries; inS.byte_count = entries * 8u; inS.d_data = sizesBuf.ptr;
@@ -651,7 +654,8 @@ int32_t tryGpuFtFmt2Pass(uint64_t rows, const uint64_t *fb, const StrFtFmtCfg &c
         ::m8::BatchScope batch;
         ok = ::m8::dispatch("str_offsets", entries, {sizesBuf.ptr, startsBuf.ptr, offsBuf.ptr, lensBuf.ptr}, &rows32, sizeof(rows32));
         if (ok && totalBytes > 0ull) {
-            ok = ::m8::dispatch("str_ft_fmt_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, dataBuf.ptr}, &cfg, sizeof(cfg));
+            ok = retrack() &&
+                 ::m8::dispatch("str_ft_fmt_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, dataBuf.ptr}, &cfg, sizeof(cfg));
         }
     }
     if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
@@ -687,8 +691,9 @@ int32_t evalMathF64(const TenzzaColumnView *inputs, uint32_t opIn, bool isBin,
     if (!isBin && (mathOp == 9u || mathOp == 10u)) {
         StrFtMathCastCfg c{}; c.rows = uint32_t(rows); c.mode = (mathOp == 9u) ? 0u : 1u;
         c.hasFilter = fb ? 1u : 0u; c.outDtype = uint32_t(TENZZA_DTYPE_F64);
-        if (fillNumCol(in0, c.in0)) {
-            const int32_t rc = tryGpuFtFixed(rows, TENZZA_DTYPE_F64, fb, 1u, &c, sizeof(c), dstOut);
+        auto retrack = [&]() { return fillNumCol(in0, c.in0); };
+        if (retrack()) {
+            const int32_t rc = tryGpuFtFixed(rows, TENZZA_DTYPE_F64, fb, 1u, &c, sizeof(c), dstOut, retrack);
             if (rc != 1) return rc;
         }
     }
@@ -755,8 +760,9 @@ int32_t evalIntervalEpochOrDiff(const TenzzaColumnView *inputs, uint32_t opIn, u
     {
         StrFtTemporalCfg c{}; c.rows = uint32_t(rows); c.mode = isDiff ? 1u : 0u; c.p0 = sepLen;
         c.hasFilter = fb ? 1u : 0u; c.outDtype = uint32_t(outDt);
-        if (fillNumCol(in0, c.in0)) {
-            const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &c, sizeof(c), dstOut);
+        auto retrack = [&]() { return fillNumCol(in0, c.in0); };
+        if (retrack()) {
+            const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &c, sizeof(c), dstOut, retrack);
             if (rc != 1) return rc;
         }
     }
@@ -870,8 +876,9 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
         if (subop == 27u && dt1g != TENZZA_DTYPE_F64) {
             StrFtTemporalCfg tc{}; tc.rows = uint32_t(rows); tc.mode = 9u; tc.p0 = uint32_t(p0);
             tc.p1 = uint32_t(p1); tc.p2 = uint32_t(p2); tc.hasFilter = fb ? 1u : 0u; tc.hasIn1 = 1u; tc.outDtype = uint32_t(outDt);
-            if (fillNumCol(in0, tc.in0) && fillNumCol(in1, tc.in1)) {
-                const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &tc, sizeof(tc), dstOut);
+            auto retrack = [&]() { return fillNumCol(in0, tc.in0) && fillNumCol(in1, tc.in1); };
+            if (retrack()) {
+                const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &tc, sizeof(tc), dstOut, retrack);
                 if (rc != 1) return rc;
             }
         } else {
@@ -889,8 +896,9 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
                 StrFtMathCastCfg mc{}; mc.rows = uint32_t(rows); mc.mode = gMode; mc.subop = subop;
                 mc.p0 = uint32_t(p0); mc.p1 = p1; mc.p2 = uint32_t(p2);
                 mc.hasFilter = fb ? 1u : 0u; mc.hasIn1 = isBin ? 1u : 0u; mc.outDtype = uint32_t(outDt);
-                if (fillNumCol(in0, mc.in0) && (!isBin || fillNumCol(in1, mc.in1))) {
-                    const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 1u, &mc, sizeof(mc), dstOut);
+                auto retrack = [&]() { return fillNumCol(in0, mc.in0) && (!isBin || fillNumCol(in1, mc.in1)); };
+                if (retrack()) {
+                    const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 1u, &mc, sizeof(mc), dstOut, retrack);
                     if (rc != 1) return rc;
                 }
             }
@@ -1205,9 +1213,12 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
             tc.p0 = uint32_t(p0); tc.p1 = uint32_t(p1); tc.p2 = uint32_t(p2);
             tc.hasFilter = fb ? 1u : 0u; tc.hasIn1 = (opIn >= 2u) ? 1u : 0u; tc.hasIn2 = (opIn >= 3u) ? 1u : 0u;
             tc.outDtype = uint32_t(outDt);
-            if (fillNumCol(ins[0], tc.in0) && (!tc.hasIn1 || fillNumCol(ins[1], tc.in1)) &&
-                (!tc.hasIn2 || fillNumCol(ins[2], tc.in2))) {
-                const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &tc, sizeof(tc), dstOut);
+            auto retrack = [&]() {
+                return fillNumCol(ins[0], tc.in0) && (!tc.hasIn1 || fillNumCol(ins[1], tc.in1)) &&
+                       (!tc.hasIn2 || fillNumCol(ins[2], tc.in2));
+            };
+            if (retrack()) {
+                const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &tc, sizeof(tc), dstOut, retrack);
                 if (rc != 1) return rc;
             }
         }
@@ -1383,8 +1394,11 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         {
             StrFtFmtCfg fc{}; fc.rows = uint32_t(rows); fc.op = (subop == 1u) ? 0u : 1u;
             fc.tryMode = (p0 != 0u) ? 1u : 0u; fc.hasFilter = fb ? 1u : 0u;
-            if ((subop == 1u && fillNumCol(ivIn, fc.srcNum)) || (subop == 4u && fillStrCol(strIn, fc.srcStr))) {
-                const int32_t rc = tryGpuFtFmt2Pass(rows, fb, fc, dstOut);
+            auto retrack = [&]() {
+                return (subop == 1u) ? fillNumCol(ivIn, fc.srcNum) : fillStrCol(strIn, fc.srcStr);
+            };
+            if (retrack()) {
+                const int32_t rc = tryGpuFtFmt2Pass(rows, fb, fc, dstOut, retrack);
                 if (rc != 1) return rc;
             }
         }
@@ -1428,8 +1442,10 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
             StrFtParseCfg pc{}; pc.rows = uint32_t(rows);
             pc.op = (subop == 3u) ? 0u : ((subop == 5u) ? 1u : 2u);
             pc.tryMode = (p0 != 0u) ? 1u : 0u; pc.hasFilter = fb ? 1u : 0u;
-            if (fillStrCol(src, pc.src)) {
-                const int32_t rc = tryGpuFtFixed(rows, dt, fb, 2u, &pc, sizeof(pc), dstOut);
+            pc.byteCount = src.view.byte_count;
+            auto retrack = [&]() { return fillStrCol(src, pc.src); };
+            if (retrack()) {
+                const int32_t rc = tryGpuFtFixed(rows, dt, fb, 2u, &pc, sizeof(pc), dstOut, retrack);
                 if (rc != 1) return rc;
             }
         }
@@ -1476,8 +1492,9 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         mc.mode = (subop == 7u) ? 11u : ((subop == 11u) ? 13u : 12u);
         mc.subop = subop; mc.p0 = p0; mc.p1 = int32_t(p1); mc.p2 = p2;
         mc.hasFilter = fb ? 1u : 0u; mc.hasIn1 = isBin ? 1u : 0u; mc.outDtype = outDt;
-        if (fillNumCol(in0, mc.in0) && (!isBin || fillNumCol(in1, mc.in1))) {
-            const int32_t rc = tryGpuFtFixed(rows, int32_t(outDt), fb, 1u, &mc, sizeof(mc), dstOut);
+        auto retrack = [&]() { return fillNumCol(in0, mc.in0) && (!isBin || fillNumCol(in1, mc.in1)); };
+        if (retrack()) {
+            const int32_t rc = tryGpuFtFixed(rows, int32_t(outDt), fb, 1u, &mc, sizeof(mc), dstOut, retrack);
             if (rc != 1) return rc;
         }
     }
@@ -1629,7 +1646,9 @@ int32_t evalScalarTextTryCast(const TenzzaColumnView &src, int32_t target, Tenzz
     if (target == TENZZA_TRYCAST_BOOL && rows > 0ull && rows < uint64_t(INT32_MAX)) {
         uint64_t dA = 0ull, fA = 0ull, vA = 0ull;
         StrFtParseCfg pc{}; pc.rows = uint32_t(rows); pc.op = 3u; pc.tryMode = 1u; pc.hasFilter = filter ? 1u : 0u;
-        if (resSpan(dst.d_data, dA) && resSpan(filter, fA) && resSpan(dst.d_valid_bits, vA) && fillStrCol(reader, pc.src)) {
+        pc.byteCount = reader.view.byte_count;
+        auto retrack = [&]() { return fillStrCol(reader, pc.src); };
+        if (resSpan(dst.d_data, dA) && resSpan(filter, fA) && resSpan(dst.d_valid_bits, vA) && retrack()) {
             const size_t mw = size_t((rows + 63ull) / 64ull);
             DevBuf tmpValid, anyNull, errBuf;
             if ((!dst.d_valid_bits && !tmpValid.alloc(mw * 8u)) || !anyNull.alloc(4u) || !errBuf.alloc(4u)) {
@@ -1639,10 +1658,11 @@ int32_t evalScalarTextTryCast(const TenzzaColumnView &src, int32_t target, Tenzz
             bool ok = false;
             {
                 ::m8::BatchScope batch;
-                ok = ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) &&
+                ok = ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) && retrack() &&
                      ::m8::dispatch("str_ft_parse_scalar", mw * 64u, {filter, dst.d_data, validPtr, anyNull.ptr, errBuf.ptr}, &pc, sizeof(pc));
             }
             if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            if (*static_cast<const uint32_t *>(errBuf.ptr) != 0u) return TENZZA_EXPR_ERR_INVALID_ARG;
             dst.has_nulls = (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) ? 1u : 0u;
             dst._reserved_m2 = 0ULL;
             dst.row_count = rows;

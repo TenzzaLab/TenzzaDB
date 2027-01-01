@@ -592,3 +592,203 @@ int32_t allocStore(size_t bytes, void **out);
             check=False,
         )
         assert proc.returncode == 0, f"C++20 -Wall -Wextra -Werror check failed for {mm_path.name}:\n{proc.stderr}"
+
+
+def _extract_function_body(src: str, fn_name: str) -> str:
+    code = _strip_comments(src)
+    m = re.search(rf"\b{re.escape(fn_name)}\s*\(", code)
+    assert m is not None, f"Function {fn_name} not found"
+    pos = m.end()
+    pdepth = 1
+    while pos < len(code) and pdepth > 0:
+        if code[pos] == "(":
+            pdepth += 1
+        elif code[pos] == ")":
+            pdepth -= 1
+        pos += 1
+    bstart = code.find("{", pos)
+    assert bstart != -1, f"Body for {fn_name} not found"
+    pos = bstart + 1
+    depth = 1
+    while pos < len(code) and depth > 0:
+        if code[pos] == "{":
+            depth += 1
+        elif code[pos] == "}":
+            depth -= 1
+        pos += 1
+    return code[m.start() : pos]
+
+
+def test_indirect_buffer_retracking_in_multi_dispatch_pipelines() -> None:
+    """Prevent P0-1 regression: every BatchScope reading indirect GPU pointers must re-track before dispatch."""
+    text_mm = (REPO_ROOT / "engine" / "metal" / "metal_string_dyn_text.mm").read_text(encoding="utf-8")
+    fmt_mm = (REPO_ROOT / "engine" / "metal" / "metal_string_dyn_fmt_temp.mm").read_text(encoding="utf-8")
+    agg_mm = (REPO_ROOT / "engine" / "metal" / "metal_agg_ext.mm").read_text(encoding="utf-8")
+    win_mm = (REPO_ROOT / "engine" / "metal" / "metal_window_ext.mm").read_text(encoding="utf-8")
+
+    # 1. metal_string_dyn_text.mm: 2-pass re-tracking before Pass 1 and Pass 2, plus fixed single-pass
+    v2p = _extract_function_body(text_mm, "tryGpuTextVarchar2Pass")
+    assert re.search(r"retrack\(\).*?str_text_slice_pass1", v2p, flags=re.S)
+    assert re.search(r"str_offsets.*?retrack\(\).*?str_text_slice_pass2", v2p, flags=re.S)
+    assert re.search(r"str_offsets.*?retrack\(\).*?str_text_gen_pass2", v2p, flags=re.S)
+    tfx = _extract_function_body(text_mm, "tryGpuTextFixed")
+    assert re.search(r"fillZero\(errBuf\.ptr.*?retrack\(\).*?str_text_fixed_eval", tfx, flags=re.S)
+
+    # 2. metal_string_dyn_fmt_temp.mm: 2-pass re-tracking before Pass 1 and Pass 2, plus fixed & try_cast
+    f2p = _extract_function_body(fmt_mm, "tryGpuFtFmt2Pass")
+    assert re.search(r"fillZero\(errBuf\.ptr.*?retrack\(\).*?str_ft_fmt_pass1", f2p, flags=re.S)
+    assert re.search(r"str_offsets.*?retrack\(\).*?str_ft_fmt_pass2", f2p, flags=re.S)
+    ffx = _extract_function_body(fmt_mm, "tryGpuFtFixed")
+    assert re.search(r"fillZero\(errBuf\.ptr.*?retrack\(\).*?str_ft_temporal_eval", ffx, flags=re.S)
+    stc = _extract_function_body(fmt_mm, "evalScalarTextTryCast")
+    assert re.search(r"fillZero\(errBuf\.ptr.*?retrack\(\).*?str_ft_parse_scalar", stc, flags=re.S)
+    assert "pc.byteCount = reader.view.byte_count;" in stc
+    assert "TENZZA_EXPR_ERR_INVALID_ARG" in stc
+
+    # 3. metal_agg_ext.mm: BatchScope + re-tracking for CSR basic/welford, winners, and HLL
+    acsr = _extract_function_body(agg_mm, "tryGpuAggCsr")
+    assert re.search(r"fillZero\(errBuf\.ptr.*?retrack\(\).*?agg_ext_group_welford", acsr, flags=re.S)
+    assert re.search(r"BatchScope\s+batch;.*?retrack\(\).*?agg_ext_group_winners", agg_mm, flags=re.S)
+    assert re.search(r"BatchScope\s+batch;.*?retrack\(\).*?agg_ext_group_hll", agg_mm, flags=re.S)
+
+    # 4. metal_window_ext.mm: INT32_MAX guard + re-tracking in Step 2, Step 3 len, and Step 3 copy
+    wfn = _extract_function_body(win_mm, "tryGpuWindowExtended")
+    assert "count >= uint32_t(INT32_MAX)" in wfn
+    assert re.search(r"fillZero\(errBuf\.data.*?retrackWinCols\(\).*?win_ext_row_parallel", wfn, flags=re.S)
+    assert re.search(r"fillZero\(missingBuf\.data.*?retrackWinCols\(\).*?win_ext_varchar_gather_len", wfn, flags=re.S)
+    assert re.search(r"BatchScope\s+batch;.*?retrackWinCols\(\).*?win_ext_varchar_gather_copy", wfn, flags=re.S)
+
+
+def test_varchar_safety_pointer_ref_syntax_and_deterministic_err_mask() -> None:
+    """Verify P1-1, P2-1, and P2-3 hardening across modified MSL shaders."""
+    strings_msl = (SHADER_DIR / "strings.metal").read_text(encoding="utf-8")
+    agg_msl = (SHADER_DIR / "agg.metal").read_text(encoding="utf-8")
+    win_msl = (SHADER_DIR / "window.metal").read_text(encoding="utf-8")
+
+    # P2-1: canonical MSL pointer-ref syntax across all modified shaders
+    for shader in MODIFIED_METAL_FILES:
+        code = _strip_comments(shader.read_text(encoding="utf-8"))
+        assert "thread device const uchar *&" not in code, f"Legacy pointer-ref syntax in {shader.name}"
+
+    assert "device const uchar * thread &ptrOut" in strings_msl
+    assert "device const uchar * thread &ptrOut" in agg_msl
+    assert "device const uchar * thread &ptrOut" in win_msl
+
+    # P1-1: null-data guard when len > 0 and fail-closed byteCount bounds check
+    assert "if (len > 0u && !c.data) return false;" in strings_msl
+    assert "if (l > 0u && !c.data) return false;" in agg_msl
+    assert "if (len > 0u && !c.data) return false;" in win_msl
+    assert "ulong(off) > byteCount || ulong(len) > byteCount - ulong(off) || (len > 0u && !c.data)" in strings_msl
+
+    # P2-3: deterministic bitmask error precedence in str_text_fixed_eval
+    fixed_body = _extract_function_body(strings_msl, "str_text_fixed_eval")
+    assert "atomic_fetch_or_explicit(&errCode[0]" in fixed_body
+    assert "atomic_store_explicit(&errCode[0]" not in fixed_body
+
+
+def test_msl_shaders_cpp20_syntax_and_typecheck(tmp_path: pathlib.Path) -> None:
+    gxx = shutil.which("g++")
+    if gxx is None:
+        pytest.skip("g++ not installed")
+
+    shim = r"""
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <cmath>
+#include <algorithm>
+namespace metal {
+using uchar = unsigned char;
+using ushort = unsigned short;
+using uint = unsigned int;
+using ulong = unsigned long;
+using half = float;
+struct uint2 { uint x, y; uint2() = default; constexpr uint2(uint a, uint b) : x(a), y(b) {} };
+struct ulong2 { ulong x, y; ulong2() = default; constexpr ulong2(ulong a, ulong b) : x(a), y(b) {} };
+struct uint4 { uint x, y, z, w; };
+struct atomic_uint { uint v; };
+struct atomic_int { int v; };
+struct atomic_ulong { ulong v; };
+enum memory_order { memory_order_relaxed, memory_order_acquire, memory_order_release, memory_order_acq_rel };
+enum thread_scope { thread_scope_threadgroup, thread_scope_device };
+namespace mem_flags { constexpr int mem_none = 0; constexpr int mem_device = 1; constexpr int mem_threadgroup = 2; }
+inline void threadgroup_barrier(int) {}
+inline void atomic_thread_fence(int, memory_order, thread_scope) {}
+inline uint atomic_load_explicit(const atomic_uint *p, memory_order) { return p->v; }
+inline void atomic_store_explicit(atomic_uint *p, uint v, memory_order) { p->v = v; }
+inline uint atomic_fetch_add_explicit(atomic_uint *p, uint v, memory_order) { return p->v + v; }
+inline uint atomic_fetch_or_explicit(atomic_uint *p, uint v, memory_order) { return p->v | v; }
+inline uint atomic_fetch_max_explicit(atomic_uint *p, uint v, memory_order) { return p->v > v ? p->v : v; }
+inline uint atomic_fetch_min_explicit(atomic_uint *p, uint v, memory_order) { return p->v < v ? p->v : v; }
+inline void atomic_max_explicit(atomic_ulong *p, ulong v, memory_order) { if (v > p->v) p->v = v; }
+inline void atomic_min_explicit(atomic_ulong *p, ulong v, memory_order) { if (v < p->v) p->v = v; }
+inline uint atomic_exchange_explicit(atomic_uint *p, uint v, memory_order) { return p->v = v; }
+inline bool atomic_compare_exchange_weak_explicit(atomic_uint *p, uint *e, uint d, memory_order, memory_order) {
+    if (p->v == *e) { p->v = d; return true; } *e = p->v; return false;
+}
+template <typename To, typename From> inline To as_type(From f) { To t{}; std::memcpy(&t, &f, sizeof(To)); return t; }
+inline uint clz(uint x) { return x ? uint(__builtin_clz(x)) : 32u; }
+inline ulong clz(ulong x) { return x ? ulong(__builtin_clzll(x)) : 64ul; }
+inline uint ctz(uint x) { return x ? uint(__builtin_ctz(x)) : 32u; }
+inline ulong ctz(ulong x) { return x ? ulong(__builtin_ctzll(x)) : 64ul; }
+inline uint popcount(uint x) { return uint(__builtin_popcount(x)); }
+inline ulong popcount(ulong x) { return ulong(__builtin_popcountll(x)); }
+inline ulong mulhi(ulong a, ulong b) { return ulong(((__uint128_t)a * (__uint128_t)b) >> 64); }
+inline long mulhi(long a, long b) { return long(((__int128)a * (__int128)b) >> 64); }
+template <typename T> inline T min(T a, T b) { return a < b ? a : b; }
+template <typename T> inline T max(T a, T b) { return a > b ? a : b; }
+template <typename T> inline T clamp(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
+inline bool isnan(float x) { return std::isnan(x); }
+struct simd_vote { using vote_t = uint; vote_t v; explicit operator uint() const { return v; } };
+inline simd_vote simd_ballot(bool b) { return simd_vote{b ? 1u : 0u}; }
+inline uint simd_prefix_exclusive_sum(uint v) { return v; }
+inline uint simd_sum(uint v) { return v; }
+inline uint simd_shuffle_down(uint v, uint) { return v; }
+inline bool simd_is_first() { return true; }
+template <typename T> inline T simd_broadcast_first(T v) { return v; }
+}
+using namespace metal;
+#define kernel
+#define device
+#define constant const
+#define thread
+#define threadgroup
+"""
+
+    def to_cpp(path: pathlib.Path) -> str:
+        t = path.read_text(encoding="utf-8")
+        t = re.sub(r"#include\s+<metal_stdlib>", "", t)
+        t = re.sub(r"using\s+namespace\s+metal\s*;", "", t)
+        return re.sub(r"\[\[[^\]]+\]\]", "", t)
+
+    soft = to_cpp(SHADER_DIR / "soft_f64.metal") + "\n" + to_cpp(SHADER_DIR / "soft_i128.metal")
+    agg_tu = tmp_path / "agg_msl.cpp"
+    agg_tu.write_text(shim + "\n" + soft + "\n" + to_cpp(SHADER_DIR / "agg.metal"), encoding="utf-8")
+    p1 = subprocess.run(
+        [gxx, "-std=c++20", "-fsyntax-only", "-Wall", "-Wextra",
+         "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-sign-compare", str(agg_tu)],
+        capture_output=True, text=True, check=False,
+    )
+    assert p1.returncode == 0, f"agg.metal C++20 syntax/typecheck failed:\n{p1.stderr}"
+
+    expr_src = (SHADER_DIR / "expr_vm.metal").read_text(encoding="utf-8")
+    pow_u64 = re.search(r"constant\s+ulong\s+kVmPow10U64\s*\[20\]\s*=\s*\{.*?\};", expr_src, flags=re.S)
+    pow_i128 = re.search(r"constant\s+MetalI128\s+kVmPow10I128\s*\[39\]\s*=\s*\{.*?\};", expr_src, flags=re.S)
+    assert pow_u64 is not None and pow_i128 is not None
+    prelude = (
+        shim + "\n" + soft + "\n" + pow_u64.group(0) + "\n" + pow_i128.group(0)
+        + "\ninline bool js_valid(const ulong *bits, uint row) { return !bits || (((bits[row >> 6u] >> (row & 63u)) & 1ul) != 0ul); }\n"
+    )
+    str_win_tu = tmp_path / "str_win_msl.cpp"
+    str_win_tu.write_text(
+        prelude + "\n" + to_cpp(SHADER_DIR / "strings.metal")
+        + "\n" + to_cpp(SHADER_DIR / "strings_fast.metal")
+        + "\n" + to_cpp(SHADER_DIR / "window.metal"),
+        encoding="utf-8",
+    )
+    p2 = subprocess.run(
+        [gxx, "-std=c++20", "-fsyntax-only", "-Wall", "-Wextra",
+         "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-sign-compare", str(str_win_tu)],
+        capture_output=True, text=True, check=False,
+    )
+    assert p2.returncode == 0, f"strings/window MSL C++20 syntax/typecheck failed:\n{p2.stderr}"
