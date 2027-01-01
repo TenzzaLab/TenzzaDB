@@ -9,6 +9,7 @@ from decimal import Decimal
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,18 +30,35 @@ from tests.c_abi.test_gpu_scheduler_c_api import (  # noqa: E402
     TENZZA_GPUSCHED_AGG_MAX_I64,
     TENZZA_GPUSCHED_AGG_MIN_I64,
     TENZZA_GPUSCHED_AGG_SUM_I128,
+    TENZZA_GPUSCHED_PRED_BETWEEN,
+    TENZZA_MORSEL_COLD_SUBPAGE,
+    TENZZA_MORSEL_SPILL_SLAB,
     TENZZA_PRIM_ERR_CANCELLED,
+    TENZZA_PRIM_ERR_INVALID_ARG,
     TENZZA_PRIM_ERR_OVERFLOW,
+    TENZZA_PRIM_ERR_UNSUPPORTED,
     TENZZA_PRIM_OK,
+    TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING,
+    TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG,
+    TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG,
+    TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG,
+    TENZZA_SCHED_STAGE_OP_TOP_N,
+    TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE,
     TENZZA_STORAGE_FLAT,
     TenzzaColumnView,
     TenzzaGpuSchedAggSpec,
+    TenzzaGpuSchedPredSpec,
     TenzzaGpuSchedSpillAggDesc,
     TenzzaGpuSchedSpillAggResult,
     TenzzaGpuSchedulerCaps,
     TenzzaGpuSchedulerConfig,
+    TenzzaGpuSchedulerStageReq,
+    TenzzaGpuSchedulerStageResult,
     TenzzaMemoryArbitratorStats,
     _load_engine,
+    _make_expr_a_mul_one_minus_b,
+    _make_having_count_ge,
+    _pack_wave_stage_blob,
     _upload_dev_buf,
     is_gpu_available,
 )
@@ -1147,4 +1165,263 @@ int main(int argc, char **argv) {
     assert run_res.returncode == 0, f"whitebox run failed:\nstdout={run_res.stdout}\nstderr={run_res.stderr}"
     assert "WHITEBOX_R1_ALL_OK" in run_res.stdout
     assert list(spill_dir.glob("tenzza_gpusched_spill_*")) == []
+
+
+@pytest.mark.skipif(not is_gpu_available(), reason="GPU required for exec_stage SPILL_RADIX_AGG C ABI test")
+def test_exec_stage_spill_radix_agg_where_having_topn_limit_offset_c_api(tmp_path: Path) -> None:
+    """P4-SEAM C ABI test: tenzza_gpu_scheduler_exec_stage with SPILL_RADIX_AGG wired to
+    RunSpillAggWaveSessionEx (WHERE predicates, HAVING, TOP_N LIMIT+OFFSET, fd_stripped,
+    max_groups_hint, and fail-closed validation)."""
+    lib = _load_engine()
+    dev = 0
+    arb = TenzzaMemoryArbitratorStats()
+    assert lib.tenzza_mem_arbitrator_stats(dev, ctypes.byref(arb)) == TENZZA_PRIM_OK
+    live_before = arb.query_live_bytes
+
+    spill_dir = tmp_path / "exec_stage_spill"
+    spill_dir.mkdir(parents=True, exist_ok=True)
+    spill_dir_b = str(spill_dir).encode("utf-8")
+
+    # 96,000 rows, 48 groups with varying per-group selectivity so WHERE + HAVING + TOP_N
+    # produce a non-trivial filtered & ordered slice with exact DuckDB parity.
+    n_rows = 96_000
+    r = np.arange(n_rows, dtype=np.int64)
+    g0 = (r % 48).astype(np.int64)
+    g1 = (g0 * 100 + 7).astype(np.int64)
+    flt = ((r // 48) % (g0 + 50)).astype(np.int64)
+    val = (((r * 17) % 1001) - 300).astype(np.int64)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.register("sp_df", {"g0": g0, "g1": g1, "flt": flt, "val": val})
+        exp_where_having_topn = con.execute(
+            "SELECT g0, g1, COUNT(*) AS c, SUM(val) AS sv "
+            "FROM sp_df WHERE flt BETWEEN 10 AND 59 "
+            "GROUP BY g0, g1 HAVING COUNT(*) >= 1200 "
+            "ORDER BY c ASC, g0 ASC LIMIT 7 OFFSET 3"
+        ).fetchall()
+        exp_having_offset_only = con.execute(
+            "SELECT g0, g1, COUNT(*) AS c, SUM(val) AS sv "
+            "FROM sp_df GROUP BY g0, g1 HAVING COUNT(*) >= 1900 "
+            "ORDER BY c ASC, g0 ASC OFFSET 4"
+        ).fetchall()
+    finally:
+        con.close()
+    assert len(exp_where_having_topn) == 7
+    assert len(exp_having_offset_only) == 44
+
+    d_g0 = _upload_dev_buf(lib, g0, dev)
+    d_g1 = _upload_dev_buf(lib, g1, dev)
+    d_flt = _upload_dev_buf(lib, flt, dev)
+    d_val = _upload_dev_buf(lib, val, dev)
+    handle = ctypes.c_uint64(0)
+    try:
+        cfg = TenzzaGpuSchedulerConfig()
+        cfg.vram_pool_budget_bytes = 512 << 10
+        cfg.host_spill_cap_bytes = 1
+        cfg.sq_ring_capacity = 1024
+        cfg.wave_budget_ms = 2
+        cfg.max_in_flight_ios = 32
+        cfg.enable_coalescing = 1
+        cfg.prefer_o_direct = 1
+        cfg.spill_temp_dir = spill_dir_b
+        assert lib.tenzza_gpu_scheduler_create(dev, ctypes.byref(cfg), ctypes.byref(handle)) == TENZZA_PRIM_OK
+
+        rcols = (TenzzaColumnView * 4)()
+        for idx, dp in enumerate((d_g0, d_g1, d_flt, d_val)):
+            rcols[idx].d_data = dp.value
+            rcols[idx].row_count = n_rows
+            rcols[idx].dtype = TENZZA_DTYPE_I64
+            rcols[idx].storage_kind = TENZZA_STORAGE_FLAT
+
+        gslots = (ctypes.c_uint32 * 2)(0, 1)
+        fd_strip = (ctypes.c_uint32 * 1)(1)
+        aggs = (TenzzaGpuSchedAggSpec * 2)(
+            TenzzaGpuSchedAggSpec(TENZZA_GPUSCHED_AGG_COUNT_STAR, 0, 0, 0),
+            TenzzaGpuSchedAggSpec(TENZZA_GPUSCHED_AGG_SUM_I128, 3, 1, 0),
+        )
+        cap = 64
+        out_g0 = np.zeros(cap, dtype=np.int64)
+        out_g1 = np.zeros(cap, dtype=np.int64)
+        out_cnt = np.zeros(cap, dtype=np.uint64)
+        out_slo = np.zeros(cap, dtype=np.uint64)
+        out_shi = np.zeros(cap, dtype=np.int64)
+        gk_p = (ctypes.POINTER(ctypes.c_int64) * 2)(
+            out_g0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out_g1.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        )
+        lo_p = (ctypes.POINTER(ctypes.c_uint64) * 2)(
+            out_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            out_slo.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+        )
+        hi_p = (ctypes.POINTER(ctypes.c_int64) * 2)(
+            None,
+            out_shi.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        )
+
+        spd = TenzzaGpuSchedSpillAggDesc()
+        spd.vram_budget_bytes = 512 << 10
+        spd.num_rgs, spd.num_input_cols, spd.num_group_keys, spd.num_aggs = 1, 4, 2, 2
+        spd.num_radix_partitions = 8
+        spd.max_groups = 0  # Must inherit req.max_groups_hint!
+        spd.resident_cols = ctypes.addressof(rcols)
+        spd.group_key_col_slots = ctypes.addressof(gslots)
+        spd.aggs = ctypes.addressof(aggs)
+        spd.out_group_keys = ctypes.addressof(gk_p)
+        spd.out_agg_lo = ctypes.addressof(lo_p)
+        spd.out_agg_hi = ctypes.addressof(hi_p)
+
+        pred = (TenzzaGpuSchedPredSpec * 1)(
+            TenzzaGpuSchedPredSpec(col_slot=2, op=TENZZA_GPUSCHED_PRED_BETWEEN, lo_i64=10, hi_i64=59)
+        )
+        hav_1200 = _make_having_count_ge(1200)
+
+        def _i128(lo: int, hi: int) -> int:
+            return (int(hi) << 64) | int(lo)
+
+        # 1. SPILL_RADIX_AGG | POST_AGG_HAVING | TOP_N (+ optional SCAN_FILTER_AGG bit):
+        #    WHERE in stage_ir_blob, HAVING in aux_desc, LIMIT=7, OFFSET=3, fd_stripped=[1], max_groups_hint=64.
+        for op_bits in (
+            TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG
+            | TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+            | TENZZA_SCHED_STAGE_OP_TOP_N,
+            TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG
+            | TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG
+            | TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+            | TENZZA_SCHED_STAGE_OP_TOP_N,
+        ):
+            req = TenzzaGpuSchedulerStageReq()
+            req.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+            req.morsel_kind = TENZZA_MORSEL_SPILL_SLAB
+            req.stage_op_kind = op_bits
+            req.stage_plan_desc = ctypes.addressof(spd)
+            req.stage_plan_bytes = ctypes.sizeof(spd)
+            req.stage_ir_blob = ctypes.addressof(pred)
+            req.stage_ir_blob_bytes = ctypes.sizeof(pred)
+            req.fd_stripped_group_indices = ctypes.addressof(fd_strip)
+            req.num_fd_stripped_groups = 1
+            req.max_groups_hint = cap
+            req.limit_k = 7
+            req.offset_m = 3
+            req.device_id = dev
+            req.aux_desc = ctypes.addressof(hav_1200)
+
+            res = TenzzaGpuSchedulerStageResult()
+            assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(req), ctypes.byref(res)) == TENZZA_PRIM_OK
+            assert res.executed_morsel_kind == TENZZA_MORSEL_SPILL_SLAB
+            assert res.out_num_groups == 7 and res.rows_emitted == 7
+            assert res.stats.spill_bytes > 0 and res.stats.unspill_bytes > 0
+            got = [
+                (int(out_g0[i]), int(out_g1[i]), int(out_cnt[i]), _i128(out_slo[i], out_shi[i]))
+                for i in range(7)
+            ]
+            assert got == exp_where_having_topn
+
+        # 2. HAVING via stage_ir_blob (raw TenzzaExprProgramDesc AND WaveStageBlobHeader),
+        #    aux_desc=None, TOP_N with LIMIT=0 + OFFSET=4 (exact DuckDB parity).
+        hav_1900 = _make_having_count_ge(1900)
+        hdr_having_raw = struct.pack("<IIII", 0x57535A54, 1, 0, 1) + bytes(hav_1900)
+        hdr_having_buf = (ctypes.c_uint8 * len(hdr_having_raw)).from_buffer_copy(hdr_having_raw)
+        for blob_obj in (hav_1900, hdr_having_buf):
+            req = TenzzaGpuSchedulerStageReq()
+            req.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+            req.morsel_kind = TENZZA_MORSEL_SPILL_SLAB
+            req.stage_op_kind = (
+                TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG
+                | TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+                | TENZZA_SCHED_STAGE_OP_TOP_N
+            )
+            req.stage_plan_desc = ctypes.addressof(spd)
+            req.stage_plan_bytes = ctypes.sizeof(spd)
+            req.stage_ir_blob = ctypes.addressof(blob_obj)
+            req.stage_ir_blob_bytes = ctypes.sizeof(blob_obj)
+            req.fd_stripped_group_indices = ctypes.addressof(fd_strip)
+            req.num_fd_stripped_groups = 1
+            req.max_groups_hint = cap
+            req.limit_k = 0
+            req.offset_m = 4
+            req.device_id = dev
+
+            res = TenzzaGpuSchedulerStageResult()
+            assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(req), ctypes.byref(res)) == TENZZA_PRIM_OK
+            assert res.out_num_groups == len(exp_having_offset_only)
+            got = [
+                (int(out_g0[i]), int(out_g1[i]), int(out_cnt[i]), _i128(out_slo[i], out_shi[i]))
+                for i in range(int(res.out_num_groups))
+            ]
+            assert got == exp_having_offset_only
+
+        # 3. Fail-closed validation checks.
+        res_bad = TenzzaGpuSchedulerStageResult()
+
+        def _base_req() -> TenzzaGpuSchedulerStageReq:
+            rq = TenzzaGpuSchedulerStageReq()
+            rq.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+            rq.morsel_kind = TENZZA_MORSEL_SPILL_SLAB
+            rq.stage_op_kind = TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG
+            rq.stage_plan_desc = ctypes.addressof(spd)
+            rq.stage_plan_bytes = ctypes.sizeof(spd)
+            rq.max_groups_hint = cap
+            rq.device_id = dev
+            return rq
+
+        # (a) Malformed stage_ir_blob size (17 bytes) -> INVALID_ARG.
+        bad_bytes = (ctypes.c_uint8 * 17)()
+        rq = _base_req()
+        rq.stage_ir_blob, rq.stage_ir_blob_bytes = ctypes.addressof(bad_bytes), ctypes.sizeof(bad_bytes)
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+
+        # (b) WaveStageBlobHeader with computed_expr -> UNSUPPORTED.
+        comp_blob = _pack_wave_stage_blob(_make_expr_a_mul_one_minus_b(2, 3, 4), hav_1200)
+        rq = _base_req()
+        rq.stage_op_kind |= TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+        rq.stage_ir_blob, rq.stage_ir_blob_bytes = ctypes.addressof(comp_blob), ctypes.sizeof(comp_blob)
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_UNSUPPORTED
+
+        # (c) Duplicate HAVING (both aux_desc and stage_ir_blob) -> INVALID_ARG.
+        rq = _base_req()
+        rq.stage_op_kind |= TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+        rq.aux_desc = ctypes.addressof(hav_1200)
+        rq.stage_ir_blob, rq.stage_ir_blob_bytes = ctypes.addressof(hav_1900), ctypes.sizeof(hav_1900)
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+
+        # (d) Raw HAVING blob without POST_AGG_HAVING op flag -> INVALID_ARG.
+        rq = _base_req()
+        rq.stage_ir_blob, rq.stage_ir_blob_bytes = ctypes.addressof(hav_1200), ctypes.sizeof(hav_1200)
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+
+        # (e) Too many WHERE predicates (>32) & invalid pred op -> INVALID_ARG.
+        too_many_preds = (TenzzaGpuSchedPredSpec * 33)()
+        rq = _base_req()
+        rq.stage_ir_blob, rq.stage_ir_blob_bytes = ctypes.addressof(too_many_preds), ctypes.sizeof(too_many_preds)
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+        bad_pred = (TenzzaGpuSchedPredSpec * 1)(TenzzaGpuSchedPredSpec(col_slot=2, op=99))
+        rq.stage_ir_blob, rq.stage_ir_blob_bytes = ctypes.addressof(bad_pred), ctypes.sizeof(bad_pred)
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+
+        # (f) Conflicting primary op flags, wrong morsel_kind, and stripping all group keys -> INVALID_ARG.
+        for bad_op in (
+            TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG | TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG,
+            TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG | TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE,
+        ):
+            rq = _base_req()
+            rq.stage_op_kind = bad_op
+            assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+        rq = _base_req()
+        rq.morsel_kind = TENZZA_MORSEL_COLD_SUBPAGE
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+        bad_fd = (ctypes.c_uint32 * 2)(0, 1)
+        rq = _base_req()
+        rq.fd_stripped_group_indices, rq.num_fd_stripped_groups = ctypes.addressof(bad_fd), 2
+        assert lib.tenzza_gpu_scheduler_exec_stage(handle, ctypes.byref(rq), ctypes.byref(res_bad)) == TENZZA_PRIM_ERR_INVALID_ARG
+    finally:
+        for dp in (d_g0, d_g1, d_flt, d_val):
+            if dp.value:
+                lib.tenzza_device_free(dp, dev)
+        if handle.value:
+            assert lib.tenzza_gpu_scheduler_destroy(handle) == TENZZA_PRIM_OK
+
+    assert list(spill_dir.glob("tenzza_gpusched_spill_*")) == []
+    assert lib.tenzza_mem_arbitrator_stats(dev, ctypes.byref(arb)) == TENZZA_PRIM_OK
+    assert arb.query_live_bytes == live_before
 

@@ -996,6 +996,28 @@ inline uint32_t ResolveWaveGridBlocks(int32_t device_id, uint32_t desired_blocks
     return (clamped < 2u) ? 2u : clamped;
 }
 
+// Zero-I/O warm wave kernels (WarmMorselAggWaveKernel & EmitWaveKernel) have no
+// persistent Block-0 PCIe poller and exit as soon as ReadyMorselQueue drains, so
+// they safely scale to multi-CTA-per-SM occupancy without risking Block-0 starvation.
+inline uint32_t ResolveWarmWaveGridBlocks(int32_t device_id,
+                                          uint32_t max_blocks,
+                                          uint32_t ctas_per_sm = 2u) noexcept {
+    int sm_count = 0;
+    if (hipDeviceGetAttribute(&sm_count, hipDeviceAttributeMultiprocessorCount, device_id) !=
+            hipSuccess ||
+        sm_count <= 0) {
+        (void)hipGetLastError();
+        return (max_blocks > 0u) ? max_blocks : 2u;
+    }
+    if (sm_count <= 1) return 1u;
+    const uint32_t mult = (ctas_per_sm > 0u) ? ctas_per_sm : 1u;
+    const uint64_t scaled = static_cast<uint64_t>(sm_count) * static_cast<uint64_t>(mult);
+    const uint32_t cap = (scaled > static_cast<uint64_t>(max_blocks))
+                             ? max_blocks
+                             : static_cast<uint32_t>(scaled);
+    return (cap < 2u) ? 2u : cap;
+}
+
 inline uint64_t ComputeWaveMaxCycles(int32_t device_id, uint32_t wave_budget_ms) noexcept {
     uint32_t ms = (wave_budget_ms == 0u) ? kDefaultWaveBudgetMs : wave_budget_ms;
     if (ms < kMinWaveBudgetMs) ms = kMinWaveBudgetMs;
@@ -1571,6 +1593,18 @@ struct ScanAggStageExtOpts {
 struct SipProbeStageExtOpts {
     uint32_t fd_stripped_mask = 0u;
     bool force_whole_rg = false;
+    bool apply_topn_sort = false;
+    uint64_t limit_k = 0ULL;
+    uint64_t offset_m = 0ULL;
+    uint32_t order_agg_slot = 0u;
+    bool order_desc = false;
+    const TenzzaExprProgramDesc *having_expr = nullptr;
+};
+
+struct SpillAggStageExtOpts {
+    uint32_t num_preds = 0u;
+    const TenzzaGpuSchedPredSpec *preds = nullptr;
+    uint32_t fd_stripped_mask = 0u;
     bool apply_topn_sort = false;
     uint64_t limit_k = 0ULL;
     uint64_t offset_m = 0ULL;

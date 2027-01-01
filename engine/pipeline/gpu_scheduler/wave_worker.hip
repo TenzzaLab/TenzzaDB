@@ -79,10 +79,19 @@ int32_t RunSpillAggWaveSession(int32_t device_id,
                                const TenzzaGpuSchedSpillAggDesc *desc,
                                TenzzaGpuSchedSpillAggResult *result_out);
 
+int32_t RunSpillAggWaveSessionEx(int32_t device_id,
+                                 const TenzzaGpuSchedulerConfig &cfg,
+                                 HostIoProxy &proxy,
+                                 hipStream_t s_comp,
+                                 hipEvent_t wave_ev,
+                                 const TenzzaGpuSchedSpillAggDesc *desc,
+                                 const SpillAggStageExtOpts *ext_opts,
+                                 TenzzaGpuSchedSpillAggResult *result_out);
+
 namespace {
 
 constexpr uint32_t kWarmStageBlockThreads = 256u;
-constexpr uint32_t kWarmStageGridBlocks = 32u;
+constexpr uint32_t kWarmStageGridBlocks = 256u;
 constexpr uint32_t kWarmMorselRows = 65536u;
 constexpr uint32_t kWarmSmemAggCap = 128u;
 constexpr uint32_t kWarmSmemMaxAggs = 8u;
@@ -316,6 +325,7 @@ __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
     const uint32_t tid = threadIdx.x;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_use_smem;
+    __shared__ DeviceMorselSlot s_ms;
     __shared__ uint32_t s_gslot[kWarmSmemAggCap];
     __shared__ uint64_t s_agg_lo[kWarmSmemMaxAggs * kWarmSmemAggCap];
     __shared__ int64_t  s_agg_hi[kWarmSmemMaxAggs * kWarmSmemAggCap];
@@ -348,7 +358,14 @@ __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
         const bool use_smem = (s_use_smem != 0u);
         if (slot_idx == kMorselExitSentinel || slot_idx == kQueueEmptySentinel) break;
 
-        const DeviceMorselSlot ms = st->morsels[slot_idx];
+        {
+            const auto *src_u32 = reinterpret_cast<const uint32_t *>(&st->morsels[slot_idx]);
+            auto *dst_u32 = reinterpret_cast<uint32_t *>(&s_ms);
+            constexpr uint32_t kMorselWords = static_cast<uint32_t>(sizeof(DeviceMorselSlot) / sizeof(uint32_t));
+            for (uint32_t i = tid; i < kMorselWords; i += blockDim.x) dst_u32[i] = src_u32[i];
+        }
+        __syncthreads();
+        const DeviceMorselSlot &ms = s_ms;
         const uint64_t r0 = ms.row_offset;
         const uint64_t r_end = r0 + static_cast<uint64_t>(ms.row_count);
 
@@ -711,7 +728,7 @@ int32_t RunStageIrExprProjectWave(int32_t device_id,
         &d_out_arg, &d_dual_sum_null, &d_flags, &d_abort_ptr, &d_spreds_null
     };
     const uint32_t grid = std::min<uint32_t>(std::max<uint32_t>(1u, num_morsels),
-                                             ResolveWaveGridBlocks(device_id, kWarmStageGridBlocks));
+                                             ResolveWarmWaveGridBlocks(device_id, kWarmStageGridBlocks, 2u));
     if (!mod->Launch(grid, 256u, s_comp, args, 0u)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     uint32_t h_flags[3] = {0u, 0u, 0u};
@@ -1034,7 +1051,7 @@ int32_t RunWarmStoreStageWaveSession(int32_t device_id,
     if (!up_ok) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
 
     const uint32_t grid = std::min<uint32_t>(std::max<uint32_t>(1u, num_morsels),
-                                             ResolveWaveGridBlocks(device_id, kWarmStageGridBlocks));
+                                             ResolveWarmWaveGridBlocks(device_id, kWarmStageGridBlocks, 2u));
     WarmMorselAggWaveKernel<<<dim3(grid), dim3(kWarmStageBlockThreads), 0u, s_comp>>>(
         d_state, progress_buf.DevicePtr(), d_cancel_flag);
     if (hipGetLastError() != hipSuccess) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
@@ -1392,9 +1409,9 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
     int32_t rc = TENZZA_PRIM_ERR_UNSUPPORTED;
 
     if (req->morsel_kind == TENZZA_MORSEL_WARM_STORE_REF &&
+        (op & TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG) == 0u &&
         ((op & TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE) != 0u ||
-         ((op & TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG) != 0u &&
-          (op & TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG) == 0u))) {
+         (op & TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG) != 0u)) {
         const TenzzaExprProgramDesc *comp_expr = nullptr;
         const TenzzaExprProgramDesc *having_expr = nullptr;
         const int32_t brc = ParseStageIrBlob(req->stage_ir_blob, req->stage_ir_blob_bytes, op,
@@ -1450,7 +1467,8 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
         } else {
             return fail(TENZZA_PRIM_ERR_INVALID_ARG);
         }
-    } else if ((op & TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG) != 0u) {
+    } else if ((op & TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG) != 0u &&
+               (op & TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG) == 0u) {
         if (req->morsel_kind != TENZZA_MORSEL_COLD_SUBPAGE && req->morsel_kind != TENZZA_MORSEL_COLD_WHOLE_RG) {
             return fail(TENZZA_PRIM_ERR_INVALID_ARG);
         }
@@ -1488,7 +1506,8 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
         out->executed_morsel_kind = req->morsel_kind;
         out->stats = sres.stats;
         out->status = sres.status;
-    } else if ((op & TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG) != 0u) {
+    } else if ((op & TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG) != 0u &&
+               (op & TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG) == 0u) {
         if (req->morsel_kind != TENZZA_MORSEL_COLD_SUBPAGE && req->morsel_kind != TENZZA_MORSEL_COLD_WHOLE_RG) {
             return fail(TENZZA_PRIM_ERR_INVALID_ARG);
         }
@@ -1524,13 +1543,68 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
         out->status = pres.status;
     } else if ((op & TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG) != 0u) {
         if (req->morsel_kind != TENZZA_MORSEL_SPILL_SLAB ||
-            req->stage_plan_bytes != sizeof(TenzzaGpuSchedSpillAggDesc)) {
+            req->stage_plan_bytes != sizeof(TenzzaGpuSchedSpillAggDesc) ||
+            (op & (TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG | TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE)) != 0u) {
             return fail(TENZZA_PRIM_ERR_INVALID_ARG);
         }
         const auto *spdesc = static_cast<const TenzzaGpuSchedSpillAggDesc *>(req->stage_plan_desc);
+        TenzzaGpuSchedSpillAggDesc eff_desc = *spdesc;
+        if (eff_desc.max_groups == 0u && req->max_groups_hint > 0u) {
+            eff_desc.max_groups = req->max_groups_hint;
+        }
+
+        SpillAggStageExtOpts ext{};
+        const int32_t fdc = ValidateFdStrippedGroupIndices(
+            req->fd_stripped_group_indices, req->num_fd_stripped_groups, eff_desc.num_group_keys,
+            ext.fd_stripped_mask);
+        if (fdc != TENZZA_PRIM_OK) return fail(fdc);
+        ext.apply_topn_sort = has_topn_flag || (req->limit_k > 0ULL);
+        ext.limit_k = req->limit_k;
+        ext.offset_m = req->offset_m;
+        if (has_having_flag && req->aux_desc != nullptr) {
+            ext.having_expr = static_cast<const TenzzaExprProgramDesc *>(req->aux_desc);
+        }
+        if (req->stage_ir_blob != nullptr && req->stage_ir_blob_bytes > 0ULL) {
+            bool is_wave_hdr = false;
+            if (req->stage_ir_blob_bytes >= sizeof(WaveStageBlobHeader)) {
+                WaveStageBlobHeader bhdr{};
+                std::memcpy(&bhdr, req->stage_ir_blob, sizeof(bhdr));
+                is_wave_hdr = (bhdr.magic == kWaveStageBlobMagic);
+            }
+            if (is_wave_hdr) {
+                const TenzzaExprProgramDesc *blob_comp = nullptr;
+                const TenzzaExprProgramDesc *blob_having = nullptr;
+                const int32_t brc = ParseStageIrBlob(
+                    req->stage_ir_blob, req->stage_ir_blob_bytes, op,
+                    /*aux_is_having=*/(ext.having_expr != nullptr), blob_comp, blob_having);
+                if (brc != TENZZA_PRIM_OK) return fail(brc);
+                if (blob_comp != nullptr) return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
+                if (blob_having != nullptr) {
+                    if (!has_having_flag || ext.having_expr != nullptr) {
+                        return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+                    }
+                    ext.having_expr = blob_having;
+                }
+            } else if (req->stage_ir_blob_bytes == sizeof(TenzzaExprProgramDesc)) {
+                if (!has_having_flag || ext.having_expr != nullptr) {
+                    return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+                }
+                ext.having_expr = static_cast<const TenzzaExprProgramDesc *>(req->stage_ir_blob);
+            } else if ((req->stage_ir_blob_bytes % sizeof(TenzzaGpuSchedPredSpec)) == 0ULL) {
+                const uint64_t npreds = req->stage_ir_blob_bytes / sizeof(TenzzaGpuSchedPredSpec);
+                if (npreds == 0ULL || npreds > kMaxPreds) {
+                    return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+                }
+                ext.preds = static_cast<const TenzzaGpuSchedPredSpec *>(req->stage_ir_blob);
+                ext.num_preds = static_cast<uint32_t>(npreds);
+            } else {
+                return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+            }
+        }
+
         TenzzaGpuSchedSpillAggResult spres{};
-        rc = RunSpillAggWaveSession(inst->device_id, inst->cfg, inst->proxy, eff_stream,
-                                    inst->wave_ev, spdesc, &spres);
+        rc = RunSpillAggWaveSessionEx(inst->device_id, inst->cfg, inst->proxy, eff_stream,
+                                      inst->wave_ev, &eff_desc, &ext, &spres);
         out->rows_emitted = spres.out_group_count;
         out->out_num_groups = spres.out_group_count;
         out->executed_morsel_kind = req->morsel_kind;

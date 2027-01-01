@@ -34,18 +34,6 @@
 
 namespace tenzza::pipeline::gpu_sched {
 
-struct SpillAggStageExtOpts {
-    uint32_t num_preds = 0u;
-    const TenzzaGpuSchedPredSpec *preds = nullptr;
-    uint32_t fd_stripped_mask = 0u;
-    bool apply_topn_sort = false;
-    uint64_t limit_k = 0ULL;
-    uint64_t offset_m = 0ULL;
-    uint32_t order_agg_slot = 0u;
-    bool order_desc = false;
-    const TenzzaExprProgramDesc *having_expr = nullptr;
-};
-
 namespace {
 
 constexpr uint32_t kSpillBlockThreads = 256u;
@@ -1282,7 +1270,9 @@ int32_t RunSpillAggWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
                 h_e3_progs.push_back(*ps.e3_prog_or_null);
                 h_e3_metas.push_back(em);
             } else {
-                if (ps.col_slot >= C) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+                if (ps.op > TENZZA_GPUSCHED_PRED_IN_SET || ps.col_slot >= C) {
+                    return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+                }
                 if (ps.op == TENZZA_GPUSCHED_PRED_IN_SET) {
                     if (ps.in_set_count == 0u || ps.in_set_vals == nullptr) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
                     dp.in_set_offset = static_cast<uint32_t>(h_in_set.size());
@@ -1679,8 +1669,15 @@ int32_t RunSpillAggWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
 
     const bool ord_col_signed = (h_aggs[order_agg_idx].flags & kSpillAggFlagInputSigned) != 0u;
     const bool ord_col_u64 = (h_aggs[order_agg_idx].flags & kWaveAggFlagInputU64) != 0u;
-    const uint64_t topn_keep_k = (opts.limit_k > 0ULL) ? (opts.limit_k + opts.offset_m)
-                                                       : static_cast<uint64_t>(desc->max_groups);
+    auto sat_add_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (b > std::numeric_limits<uint64_t>::max() - a)
+                   ? std::numeric_limits<uint64_t>::max()
+                   : (a + b);
+    };
+    const uint64_t topn_keep_k =
+        (opts.limit_k > 0ULL)
+            ? sat_add_u64(opts.limit_k, opts.offset_m)
+            : sat_add_u64(sat_add_u64(static_cast<uint64_t>(desc->max_groups), opts.offset_m), 1ULL);
 
     for (uint32_t p = 0u; run_status == TENZZA_PRIM_OK && p < P; ++p) {
         const uint32_t nslabs = h_part_slabs[p];
