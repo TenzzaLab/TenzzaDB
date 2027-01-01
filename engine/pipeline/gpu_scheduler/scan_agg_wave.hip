@@ -1133,10 +1133,10 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
             PublishMappedProgressTail(
                 progress_tail, tenzza_dev_atomic_load_u32(&st->cq_head), rgs_done + sps_done,
                 st->num_rgs + sps_sched, done ? 1u : 0u, errs, sq_in, r_depth,
-                static_cast<uint64_t>(st->stat_waves_executed),
-                static_cast<uint64_t>(st->stat_matched_rows),
-                static_cast<uint64_t>(st->stat_subpages_read),
-                static_cast<uint64_t>(st->stat_subpages_skipped));
+                static_cast<uint64_t>(atomicAdd(&st->stat_waves_executed, 0ULL)),
+                static_cast<uint64_t>(atomicAdd(&st->stat_matched_rows, 0ULL)),
+                static_cast<uint64_t>(atomicAdd(&st->stat_subpages_read, 0ULL)),
+                static_cast<uint64_t>(atomicAdd(&st->stat_subpages_skipped, 0ULL)));
         }
     }
 }
@@ -1178,6 +1178,7 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     // 1. Validate arguments & Top-N parameters.
     const uint64_t eff_limit_k = opts.override_limit ? opts.limit_k : static_cast<uint64_t>(desc->limit_k);
     const uint64_t eff_offset_m = opts.offset_m;
+    const bool apply_topn = opts.apply_topn_sort || (eff_limit_k > 0ULL);
     if (desc->max_groups == 0u || desc->max_groups > (1u << 26) ||
         desc->num_filter_cols > kMaxFilterCols ||
         desc->num_payload_cols > kMaxPayloadCols || desc->num_preds > kMaxPreds ||
@@ -1187,7 +1188,7 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
         result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
-    if (eff_limit_k > 0ULL && desc->order_agg_slot >= desc->num_aggs) {
+    if (apply_topn && desc->order_agg_slot >= desc->num_aggs) {
         result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
@@ -1240,28 +1241,17 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
 
     // Empty input fast path (0 RGs).
     if (desc->num_rgs == 0u) {
-        if (desc->num_group_keys == 0u && opts.having_expr == nullptr && eff_offset_m == 0ULL) {
-            result_out->out_group_count = 1ULL;
-            const uint64_t zero_u64 = 0ULL;
-            const int64_t zero_i64 = 0LL;
-            const uint8_t zero_u8 = 0u;
-            const uint8_t one_u8 = 1u;
-            for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
-                const uint32_t dslot = desc->aggs[a].dst_slot;
-                const bool is_cnt = (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR ||
-                                     desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
-                (void)CopyWaveOutputBuffer(desc->out_agg_lo[dslot], &zero_u64, sizeof(uint64_t),
-                                           desc->dst_is_device != 0u, device_id, s_comp);
-                if (desc->out_agg_hi != nullptr && desc->out_agg_hi[dslot] != nullptr) {
-                    (void)CopyWaveOutputBuffer(desc->out_agg_hi[dslot], &zero_i64, sizeof(int64_t),
-                                               desc->dst_is_device != 0u, device_id, s_comp);
-                }
-                if (desc->out_agg_valid != nullptr && desc->out_agg_valid[dslot] != nullptr) {
-                    const uint8_t v = is_cnt ? one_u8 : zero_u8;
-                    (void)CopyWaveOutputBuffer(desc->out_agg_valid[dslot], &v, sizeof(uint8_t),
-                                               desc->dst_is_device != 0u, device_id, s_comp);
-                }
+        if (desc->num_group_keys == 0u) {
+            uint64_t out_n = 0ULL;
+            const int32_t erc = FinalizeEmptyUngroupedOnGpu(
+                device_id, s_comp, desc->num_aggs, desc->aggs, desc->dst_is_device != 0u,
+                eff_limit_k, eff_offset_m, opts.having_expr, desc->out_agg_lo, desc->out_agg_hi,
+                desc->out_agg_valid, out_n);
+            if (erc != TENZZA_PRIM_OK) {
+                result_out->status = erc;
+                return erc;
             }
+            result_out->out_group_count = out_n;
         }
         result_out->status = TENZZA_PRIM_OK;
         return TENZZA_PRIM_OK;
@@ -2068,6 +2058,7 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     fp.dst_is_device = (desc->dst_is_device != 0u);
     fp.limit_k = eff_limit_k;
     fp.offset_m = eff_offset_m;
+    fp.apply_topn_sort = apply_topn;
     fp.order_agg_idx = order_agg_idx;
     fp.order_desc = (desc->order_desc != 0u);
     fp.having_expr = opts.having_expr;

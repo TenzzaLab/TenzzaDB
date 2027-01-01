@@ -289,7 +289,7 @@ __device__ __forceinline__ void PublishMappedProgressTail(MappedProgressTail *ta
     tail->subpages_read = subpages_read;
     tail->subpages_skipped = subpages_skipped;
     tenzza_sys_threadfence();
-    const uint32_t next_seq = tail->wave_seq + 1u;
+    const uint32_t next_seq = tenzza_sys_atomic_load_u32(&tail->wave_seq) + 1u;
     tenzza_sys_atomic_store_u32(&tail->wave_seq, next_seq);
 }
 
@@ -1058,6 +1058,7 @@ struct GpuHtFinalizeParams {
 
     uint64_t limit_k = 0ULL;
     uint64_t offset_m = 0ULL;
+    bool apply_topn_sort = false;
     uint32_t order_agg_idx = 0u;
     bool order_desc = false;
     bool ord_col_signed = true;
@@ -1347,7 +1348,8 @@ inline int32_t FinalizeGroupHtOnGpu(const GpuHtFinalizeParams &p, uint64_t &out_
 
     // Step 4: Optional GPU TopN / LIMIT K + OFFSET M directly on GPU before transfer!
     uint32_t emit_n = cur_n;
-    if (p.limit_k > 0ULL || p.offset_m > 0ULL) {
+    const bool do_topn_sort = p.apply_topn_sort || (p.limit_k > 0ULL);
+    if (do_topn_sort || p.offset_m > 0ULL) {
         if (p.offset_m >= static_cast<uint64_t>(cur_n)) {
             SyncStreamOnDevice(p.device_id, p.stream);
             sync_guard.MarkSynced();
@@ -1360,7 +1362,7 @@ inline int32_t FinalizeGroupHtOnGpu(const GpuHtFinalizeParams &p, uint64_t &out_
                      ? static_cast<uint32_t>(p.limit_k)
                      : rem;
         const uint32_t *perm_ptr = nullptr;
-        if (p.limit_k > 0ULL && cur_n > 1u) {
+        if (do_topn_sort && cur_n > 1u) {
             GpuTopNConfig tcfg{};
             tcfg.total_groups = cur_n;
             tcfg.order_agg_idx = p.order_agg_idx;
@@ -1477,10 +1479,89 @@ inline int32_t FinalizeGroupHtOnGpu(const GpuHtFinalizeParams &p, uint64_t &out_
     return TENZZA_PRIM_OK;
 }
 
+// Evaluates empty ungrouped aggregation (0 input rows): COUNT=0 valid, other aggs NULL.
+// When having_expr != nullptr, routes a 1-slot empty HT through FinalizeGroupHtOnGpu so
+// DuckDB 1.3.0 HAVING semantics (e.g. HAVING COUNT(*)=0 -> 1 row, HAVING COUNT(*)>0 -> 0 rows)
+// and E3 expression validation/overflow handling match non-empty execution bit-for-bit.
+inline int32_t FinalizeEmptyUngroupedOnGpu(int32_t device_id,
+                                           hipStream_t stream,
+                                           uint32_t num_aggs,
+                                           const TenzzaGpuSchedAggSpec *aggs,
+                                           bool dst_is_device,
+                                           uint64_t limit_k,
+                                           uint64_t offset_m,
+                                           const TenzzaExprProgramDesc *having_expr,
+                                           uint64_t *const *out_agg_lo,
+                                           int64_t *const *out_agg_hi,
+                                           uint8_t *const *out_agg_valid,
+                                           uint64_t &out_group_count) {
+    using namespace tenzza::runtime;
+    out_group_count = 0ULL;
+    if (having_expr == nullptr) {
+        if (offset_m > 0ULL) return TENZZA_PRIM_OK;
+        if (dst_is_device) {
+            ScopedFenceDeviceGuard dg(device_id);
+            if (!dg.ok) return TENZZA_PRIM_ERR_INVALID_ARG;
+        }
+        const uint64_t z64 = 0ULL;
+        const int64_t zi64 = 0LL;
+        for (uint32_t a = 0u; a < num_aggs; ++a) {
+            const uint32_t ds = aggs[a].dst_slot;
+            const uint8_t v = (aggs[a].agg_op <= TENZZA_GPUSCHED_AGG_COUNT_COL) ? 1u : 0u;
+            int32_t crc = CopyWaveOutputBuffer(out_agg_lo[ds], &z64, 8u, dst_is_device, device_id, stream);
+            if (crc != TENZZA_PRIM_OK) return crc;
+            if (out_agg_hi != nullptr && out_agg_hi[ds] != nullptr &&
+                (crc = CopyWaveOutputBuffer(out_agg_hi[ds], &zi64, 8u, dst_is_device, device_id, stream)) != TENZZA_PRIM_OK) {
+                return crc;
+            }
+            if (out_agg_valid != nullptr && out_agg_valid[ds] != nullptr &&
+                (crc = CopyWaveOutputBuffer(out_agg_valid[ds], &v, 1u, dst_is_device, device_id, stream)) != TENZZA_PRIM_OK) {
+                return crc;
+            }
+        }
+        out_group_count = 1ULL;
+        return TENZZA_PRIM_OK;
+    }
+
+    ScopedFenceDeviceGuard dg(device_id);
+    if (!dg.ok) return TENZZA_PRIM_ERR_INVALID_ARG;
+    const size_t ht_b = AlignUpBytes(sizeof(GroupHashSlot), 256ULL);
+    const size_t lo_b = AlignUpBytes(static_cast<size_t>(num_aggs) * sizeof(uint64_t), 256ULL);
+    const size_t hi_b = AlignUpBytes(static_cast<size_t>(num_aggs) * sizeof(int64_t), 256ULL);
+    const size_t nn_b = AlignUpBytes(static_cast<size_t>(num_aggs) * sizeof(uint32_t), 256ULL);
+    StreamScopedDeviceBuf empty_ht;
+    if (!empty_ht.Alloc(ht_b + lo_b + hi_b + nn_b, device_id, stream)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+    StreamSyncGuard sg(stream, device_id);
+    sg.MarkDirty();
+    if (hipMemsetAsync(empty_ht.ptr, 0, ht_b + lo_b + hi_b + nn_b, stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    }
+    uint8_t *base = empty_ht.As<uint8_t>();
+    std::vector<WaveAggSpec> h_aggs(num_aggs);
+    for (uint32_t a = 0u; a < num_aggs; ++a) {
+        h_aggs[a] = {aggs[a].agg_op, aggs[a].payload_col_slot, aggs[a].dst_slot, aggs[a].flags};
+    }
+    GpuHtFinalizeParams fp{};
+    fp.device_id = device_id; fp.stream = stream;
+    fp.d_ht_slots = reinterpret_cast<const GroupHashSlot *>(base);
+    fp.d_agg_lo = reinterpret_cast<const uint64_t *>(base + ht_b);
+    fp.d_agg_hi = reinterpret_cast<const int64_t *>(base + ht_b + lo_b);
+    fp.d_agg_nn = reinterpret_cast<const uint32_t *>(base + ht_b + lo_b + hi_b);
+    fp.ht_cap = 1u; fp.num_group_keys = 0u; fp.num_aggs = num_aggs; fp.max_groups = 1u;
+    fp.h_aggs = h_aggs.data(); fp.dst_is_device = dst_is_device;
+    fp.limit_k = limit_k; fp.offset_m = offset_m; fp.having_expr = having_expr;
+    fp.out_agg_lo = out_agg_lo; fp.out_agg_hi = out_agg_hi; fp.out_agg_valid = out_agg_valid;
+    const int32_t rc = FinalizeGroupHtOnGpu(fp, out_group_count);
+    sg.MarkSynced();
+    return rc;
+}
+
 struct ScanAggStageExtOpts {
     uint32_t fd_stripped_mask = 0u;
     bool force_whole_rg = false;
     bool override_limit = false;
+    bool apply_topn_sort = false;
     uint64_t limit_k = 0ULL;
     uint64_t offset_m = 0ULL;
     const TenzzaExprProgramDesc *computed_agg_expr = nullptr;
@@ -1490,6 +1571,7 @@ struct ScanAggStageExtOpts {
 struct SipProbeStageExtOpts {
     uint32_t fd_stripped_mask = 0u;
     bool force_whole_rg = false;
+    bool apply_topn_sort = false;
     uint64_t limit_k = 0ULL;
     uint64_t offset_m = 0ULL;
     uint32_t order_agg_slot = 0u;

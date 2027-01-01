@@ -551,7 +551,7 @@ StageEmitResult StageEmitter::Emit(const StageIR &canonical_ir,
             const std::size_t p = s.find(from); if (p != string::npos) s.replace(p, from.size(), to);
         };
         rep_one(hdr, " void " + res.entry_name + "(\n", " void " + wave_entry + "(\n"
-            "    const DeviceMorselSlot* __restrict__ d_morsels,\n"
+            "    DeviceMorselSlot* d_morsels,\n"
             "    ReadyMorselQueue* __restrict__ ready_morsel_q,\n"
             "    uint32_t* __restrict__ d_morsels_completed,\n"
             "    Word* __restrict__ d_rows_processed,\n");
@@ -610,6 +610,7 @@ struct alignas(8) ReadyMorselQueue { uint32_t* items; uint32_t head, tail, cap_m
             "        }\n        __syncthreads();\n" + string(has_stop ? "        if (s_stop != 0u) break;\n" : "") + "    }\n";
         kernel_body = wave_structs + hdr + wave_prol + pre + wave_loop_head +
                       kernel_body.substr(tpos, fend - tpos) + wave_loop_tail + kernel_body.substr(fend);
+        res.approx_smem_bytes += 336u;
         res.entry_name = wave_entry;
     }
 

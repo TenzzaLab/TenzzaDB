@@ -743,10 +743,10 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
             PublishMappedProgressTail(
                 progress_tail, tenzza_dev_atomic_load_u32(&st->cq_head), rg_d + sp_d,
                 st->num_rgs + sp_s, done ? 1u : 0u, errs, sq_in, r_d,
-                static_cast<uint64_t>(st->stat_waves_executed),
-                static_cast<uint64_t>(st->stat_matched_rows),
-                static_cast<uint64_t>(st->stat_subpages_read),
-                static_cast<uint64_t>(st->stat_subpages_skipped));
+                static_cast<uint64_t>(atomicAdd(&st->stat_waves_executed, 0ULL)),
+                static_cast<uint64_t>(atomicAdd(&st->stat_matched_rows, 0ULL)),
+                static_cast<uint64_t>(atomicAdd(&st->stat_subpages_read, 0ULL)),
+                static_cast<uint64_t>(atomicAdd(&st->stat_subpages_skipped, 0ULL)));
         }
     }
 }
@@ -815,9 +815,11 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
         return fail(TENZZA_PRIM_ERR_INVALID_ARG);
     }
     uint32_t order_agg_idx = 0u;
+    const bool apply_topn = opts.apply_topn_sort || (opts.limit_k > 0ULL);
     if (!pair_mode) {
         if ((desc->num_group_keys > 0u && (desc->group_key_payload_slots == nullptr || desc->out_group_keys == nullptr)) ||
-            desc->aggs == nullptr || desc->out_agg_lo == nullptr) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+            desc->aggs == nullptr || desc->out_agg_lo == nullptr ||
+            (apply_topn && opts.order_agg_slot >= desc->num_aggs)) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
         for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
             const uint32_t s = desc->group_key_payload_slots[k];
             if ((s >= desc->num_probe_payload_cols && !(s == TENZZA_NO_COL && desc->d_ht_payloads != nullptr)) ||
@@ -846,18 +848,14 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     if (eff_cancel != 0ULL && IsCancelTokenTriggered(eff_cancel)) return fail(TENZZA_PRIM_ERR_CANCELLED);
 
     if (desc->num_rgs == 0u) {
-        if (!pair_mode && desc->num_group_keys == 0u && opts.having_expr == nullptr && opts.offset_m == 0ULL) {
-            if (desc->dst_is_device != 0u) { ScopedFenceDeviceGuard dg(device_id); if (!dg.ok) return fail(TENZZA_PRIM_ERR_INVALID_ARG); }
-            const uint64_t z64 = 0ULL; const int64_t zi64 = 0LL;
-            for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
-                const uint32_t ds = desc->aggs[a].dst_slot;
-                const uint8_t v = (desc->aggs[a].agg_op <= TENZZA_GPUSCHED_AGG_COUNT_COL) ? 1u : 0u;
-                int32_t crc = CopyWaveOutputBuffer(desc->out_agg_lo[ds], &z64, 8u, desc->dst_is_device != 0u, device_id, s_comp);
-                if (crc != TENZZA_PRIM_OK) return fail(crc);
-                if (desc->out_agg_hi && desc->out_agg_hi[ds] && (crc = CopyWaveOutputBuffer(desc->out_agg_hi[ds], &zi64, 8u, desc->dst_is_device != 0u, device_id, s_comp)) != TENZZA_PRIM_OK) return fail(crc);
-                if (desc->out_agg_valid && desc->out_agg_valid[ds] && (crc = CopyWaveOutputBuffer(desc->out_agg_valid[ds], &v, 1u, desc->dst_is_device != 0u, device_id, s_comp)) != TENZZA_PRIM_OK) return fail(crc);
-            }
-            result_out->out_row_or_group_count = 1ULL;
+        if (!pair_mode && desc->num_group_keys == 0u) {
+            uint64_t out_n = 0ULL;
+            const int32_t erc = FinalizeEmptyUngroupedOnGpu(
+                device_id, s_comp, desc->num_aggs, desc->aggs, desc->dst_is_device != 0u,
+                opts.limit_k, opts.offset_m, opts.having_expr, desc->out_agg_lo, desc->out_agg_hi,
+                desc->out_agg_valid, out_n);
+            if (erc != TENZZA_PRIM_OK) return fail(erc);
+            result_out->out_row_or_group_count = out_n;
         }
         return fail(TENZZA_PRIM_OK);
     }
@@ -1309,7 +1307,7 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     fp.ht_cap = ht_cap; fp.num_group_keys = desc->num_group_keys;
     fp.num_aggs = desc->num_aggs; fp.max_groups = desc->max_groups;
     fp.h_aggs = h_aggs.data(); fp.dst_is_device = (desc->dst_is_device != 0u);
-    fp.limit_k = opts.limit_k; fp.offset_m = opts.offset_m;
+    fp.limit_k = opts.limit_k; fp.offset_m = opts.offset_m; fp.apply_topn_sort = apply_topn;
     fp.order_agg_idx = order_agg_idx; fp.order_desc = opts.order_desc;
     fp.having_expr = opts.having_expr;
     fp.out_group_keys = desc->out_group_keys; fp.out_group_key_valid = desc->out_group_key_valid;

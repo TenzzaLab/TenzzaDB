@@ -85,6 +85,8 @@ TENZZA_EOP_COLUMN = 1
 TENZZA_EOP_CONSTANT = 2
 TENZZA_EOP_SUBTRACT = 4
 TENZZA_EOP_MULTIPLY = 5
+TENZZA_EOP_EQUAL = 7
+TENZZA_EOP_GREATER_THAN = 11
 TENZZA_EOP_GREATER_THAN_OR_EQUAL = 12
 
 TENZZA_MORSEL_COLD_SUBPAGE = 0
@@ -1883,7 +1885,7 @@ def _make_expr_a_mul_one_minus_b(col_a: int, col_b: int, num_inputs: int) -> Ten
     return prog
 
 
-def _make_having_count_ge(thr: int) -> TenzzaExprProgramDesc:
+def _make_having_count_cmp(op: int, thr: int) -> TenzzaExprProgramDesc:
     prog = TenzzaExprProgramDesc()
     prog.num_instructions = 3
     prog.output_reg = 2
@@ -1892,8 +1894,12 @@ def _make_having_count_ge(thr: int) -> TenzzaExprProgramDesc:
     prog.max_live_regs = 3
     prog.instructions[0] = TenzzaExprInstr(TENZZA_EOP_COLUMN, 0, 0, 0, 0, TENZZA_DTYPE_I64, 0, 0, 0, 0)
     prog.instructions[1] = TenzzaExprInstr(TENZZA_EOP_CONSTANT, 1, 0, 0, 0, TENZZA_DTYPE_I64, 0, 0, thr, 0)
-    prog.instructions[2] = TenzzaExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, 2, 0, 1, 0, TENZZA_DTYPE_BOOL, 0, 0, 0, 0)
+    prog.instructions[2] = TenzzaExprInstr(op, 2, 0, 1, 0, TENZZA_DTYPE_BOOL, 0, 0, 0, 0)
     return prog
+
+
+def _make_having_count_ge(thr: int) -> TenzzaExprProgramDesc:
+    return _make_having_count_cmp(TENZZA_EOP_GREATER_THAN_OR_EQUAL, thr)
 
 
 def _pack_wave_stage_blob(comp_prog: TenzzaExprProgramDesc, having_prog: TenzzaExprProgramDesc) -> ctypes.Array:
@@ -2179,6 +2185,167 @@ def test_exec_stage_unified_wave_c_api() -> None:
         assert sip_res.out_num_groups == len(expected_sip)
         got_sip = {int(sgk[i]): int(ssum_lo[i]) for i in range(int(sip_res.out_num_groups))}
         assert got_sip == expected_sip
+
+        # 5. P1-1 Regression: Empty ungrouped WARM_STORE_REF (row_count=0) & COLD_SUBPAGE (num_rgs=0) + HAVING
+        hav_eq0 = _make_having_count_cmp(TENZZA_EOP_EQUAL, 0)
+        hav_gt0 = _make_having_count_cmp(TENZZA_EOP_GREATER_THAN, 0)
+        ecnt = np.full(1, 99, dtype=np.uint64)
+        esum = np.full(1, 99, dtype=np.uint64)
+        eval_c = np.zeros(1, dtype=np.uint8)
+        eval_s = np.ones(1, dtype=np.uint8)
+        elo_p = (ctypes.POINTER(ctypes.c_uint64) * 2)(
+            ecnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            esum.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+        )
+        ev_p = (ctypes.POINTER(ctypes.c_uint8) * 2)(
+            eval_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            eval_s.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        eaggs = (TenzzaGpuSchedAggSpec * 2)(
+            TenzzaGpuSchedAggSpec(TENZZA_GPUSCHED_AGG_COUNT_STAR, 0, 0, 0),
+            TenzzaGpuSchedAggSpec(TENZZA_GPUSCHED_AGG_SUM_F64, 0, 1, 0),
+        )
+        # (a) Empty WARM_STORE_REF (row_count=0)
+        eview = (TenzzaColumnView * 1)()
+        eview[0].dtype = TENZZA_DTYPE_F64
+        eview[0].storage_kind = TENZZA_STORAGE_FLAT
+        eview[0].row_count = 0
+        etab = TenzzaTableDesc(num_cols=1, row_count=0, cols=ctypes.addressof(eview))
+        ewdesc = TenzzaGpuSchedScanAggDesc()
+        ewdesc.num_rgs, ewdesc.num_payload_cols, ewdesc.num_aggs, ewdesc.max_groups = 1, 1, 2, 1
+        ewdesc.aggs, ewdesc.out_agg_lo, ewdesc.out_agg_valid = eaggs, elo_p, ev_p
+        for hprog, exp_n in ((hav_eq0, 1), (hav_gt0, 0)):
+            ewreq = TenzzaGpuSchedulerStageReq()
+            ewreq.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+            ewreq.morsel_kind = TENZZA_MORSEL_WARM_STORE_REF
+            ewreq.stage_op_kind = TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE | TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+            ewreq.stage_plan_desc, ewreq.stage_plan_bytes = ctypes.addressof(ewdesc), ctypes.sizeof(ewdesc)
+            ewreq.stage_ir_blob, ewreq.stage_ir_blob_bytes = ctypes.addressof(hprog), ctypes.sizeof(hprog)
+            ewreq.aux_desc, ewreq.device_id = ctypes.addressof(etab), dev
+            ewres = TenzzaGpuSchedulerStageResult()
+            assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(ewreq), ctypes.byref(ewres)) == TENZZA_PRIM_OK
+            assert ewres.out_num_groups == exp_n
+            if exp_n == 1:
+                assert int(ecnt[0]) == 0 and int(eval_c[0]) == 1 and int(eval_s[0]) == 0
+
+        # (b) Empty COLD_SUBPAGE (num_rgs=0)
+        ecdesc = TenzzaGpuSchedScanAggDesc()
+        ecdesc.num_rgs, ecdesc.num_payload_cols, ecdesc.num_aggs, ecdesc.max_groups = 0, 1, 2, 1
+        ecdesc.payload_chunks = ctypes.pointer(c_va)
+        ecdesc.aggs, ecdesc.out_agg_lo, ecdesc.out_agg_valid = eaggs, elo_p, ev_p
+        for hprog, exp_n in ((hav_eq0, 1), (hav_gt0, 0)):
+            ecreq = TenzzaGpuSchedulerStageReq()
+            ecreq.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+            ecreq.morsel_kind = TENZZA_MORSEL_COLD_SUBPAGE
+            ecreq.stage_op_kind = TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG | TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING
+            ecreq.stage_plan_desc, ecreq.stage_plan_bytes = ctypes.addressof(ecdesc), ctypes.sizeof(ecdesc)
+            ecreq.stage_ir_blob, ecreq.stage_ir_blob_bytes = ctypes.addressof(hprog), ctypes.sizeof(hprog)
+            ecreq.device_id = dev
+            ecres = TenzzaGpuSchedulerStageResult()
+            assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(ecreq), ctypes.byref(ecres)) == TENZZA_PRIM_OK
+            assert ecres.out_num_groups == exp_n
+
+        # 6. P1-2 Regression: WARM_STORE_REF RunStageIrExprProjectWave with d_valid_bits != NULL & has_nulls == 0
+        n_null = 4096
+        nr = np.arange(n_null, dtype=np.int64)
+        ng0 = (nr % 4).astype(np.int64)
+        na_valid = (nr % 5 != 0)
+        na = np.where(na_valid, (nr % 23 + 1).astype(np.float64), np.nan)  # Poisoned NaN on NULL lanes!
+        nb = (0.1 * (nr % 4)).astype(np.float64)
+        vwords = np.zeros((n_null + 63) // 64, dtype=np.uint64)
+        for i in range(n_null):
+            if na_valid[i]:
+                vwords[i >> 6] |= np.uint64(1) << np.uint64(i & 63)
+        d_ng0 = _upload_dev_buf(lib, ng0, dev)
+        d_na = _upload_dev_buf(lib, na, dev)
+        d_nb = _upload_dev_buf(lib, nb, dev)
+        d_nv = _upload_dev_buf(lib, vwords, dev)
+        dev_ptrs.extend([d_ng0, d_na, d_nb, d_nv])
+        nviews = (TenzzaColumnView * 3)()
+        for idx, (dptr, dt) in enumerate(((d_ng0, TENZZA_DTYPE_I64), (d_na, TENZZA_DTYPE_F64), (d_nb, TENZZA_DTYPE_F64))):
+            nviews[idx].d_data = dptr.value
+            nviews[idx].row_count = n_null
+            nviews[idx].dtype = dt
+            nviews[idx].storage_kind = TENZZA_STORAGE_FLAT
+        nviews[1].d_valid_bits = d_nv.value
+        nviews[1].has_nulls = 0  # Deliberately 0 despite non-null d_valid_bits (must normalize!)
+        ntab = TenzzaTableDesc(num_cols=3, row_count=n_null, cols=ctypes.addressof(nviews))
+        ngslots = (ctypes.c_uint32 * 1)(0)
+        ndesc = TenzzaGpuSchedScanAggDesc()
+        ndesc.num_rgs, ndesc.num_payload_cols, ndesc.num_group_keys, ndesc.num_aggs, ndesc.max_groups = 1, 3, 1, 2, 16
+        ndesc.group_key_payload_slots, ndesc.aggs = ngslots, aggs
+        ndesc.out_group_keys, ndesc.out_agg_lo = og_ptrs, lo_ptrs
+        nprog = _make_expr_a_mul_one_minus_b(1, 2, 3)
+        nreq = TenzzaGpuSchedulerStageReq()
+        nreq.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+        nreq.morsel_kind = TENZZA_MORSEL_WARM_STORE_REF
+        nreq.stage_op_kind = TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE
+        nreq.stage_plan_desc, nreq.stage_plan_bytes = ctypes.addressof(ndesc), ctypes.sizeof(ndesc)
+        nreq.stage_ir_blob, nreq.stage_ir_blob_bytes = ctypes.addressof(nprog), ctypes.sizeof(nprog)
+        nreq.aux_desc, nreq.device_id = ctypes.addressof(ntab), dev
+        nres = TenzzaGpuSchedulerStageResult()
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(nreq), ctypes.byref(nres)) == TENZZA_PRIM_OK
+        assert nres.out_num_groups == 4
+        nrev_f = orev[:4].view(np.float64)
+        got_null_map = {int(og0[i]): float(nrev_f[i]) for i in range(4)}
+        for g in range(4):
+            m = (ng0 == g) & na_valid
+            exp_s = float(np.sum(na[m] * (1.0 - nb[m])))
+            assert np.isfinite(got_null_map[g]) and got_null_map[g] == pytest.approx(exp_s, rel=1e-11)
+
+        # 7. P1-3 Regressions: TOP_N with limit_k==0, offset_m==2 AND req.limit_k==0 preserving desc.limit_k
+        exp_cold_off2 = con.execute(
+            "SELECT g0, COUNT(*) AS c, SUM(a * (1.0 - b)) AS rev FROM cold_df "
+            "WHERE flt = 1 GROUP BY g0 HAVING COUNT(*) >= 1500 ORDER BY rev DESC, g0 ASC OFFSET 2"
+        ).fetchall()
+        exp_cold_lim3 = exp_cold_off2[:3]
+        sreq.fd_stripped_group_indices, sreq.num_fd_stripped_groups = ctypes.addressof(fd_strip), 1
+        cdesc.limit_k = 0
+        sreq.limit_k, sreq.offset_m = 0, 2
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(sreq), ctypes.byref(sres)) == TENZZA_PRIM_OK
+        assert sres.out_num_groups == len(exp_cold_off2)
+        rev_off2 = orev[: len(exp_cold_off2)].view(np.float64)
+        for i, (eg0, ecnt_v, erev) in enumerate(exp_cold_off2):
+            assert int(og0[i]) == eg0 and int(ocnt[i]) == ecnt_v and float(rev_off2[i]) == pytest.approx(float(erev), rel=1e-11)
+
+        # req.limit_k == 0 must preserve non-zero desc.limit_k == 3 (both COLD and WARM!)
+        cdesc.limit_k = 3
+        sreq.limit_k, sreq.offset_m = 0, 2
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(sreq), ctypes.byref(sres)) == TENZZA_PRIM_OK
+        assert sres.out_num_groups == 3
+        for i, (eg0, ecnt_v, _) in enumerate(exp_cold_lim3):
+            assert int(og0[i]) == eg0 and int(ocnt[i]) == ecnt_v
+
+        exp_warm_off2 = con.execute(
+            "SELECT g0, COUNT(*) AS c, SUM(a * (1.0 - b)) AS rev FROM warm_df "
+            "WHERE flt = 1 GROUP BY g0 HAVING COUNT(*) >= 5000 ORDER BY rev DESC, g0 ASC OFFSET 2"
+        ).fetchall()
+        wdesc.limit_k = 0
+        wreq.limit_k, wreq.offset_m = 0, 2
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(wreq), ctypes.byref(wres)) == TENZZA_PRIM_OK
+        assert wres.out_num_groups == len(exp_warm_off2)
+        for i, (eg0, ecnt_v, _) in enumerate(exp_warm_off2):
+            assert int(og0[i]) == eg0 and int(ocnt[i]) == ecnt_v
+
+        wdesc.limit_k = 3
+        wreq.limit_k, wreq.offset_m = 0, 2
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(wreq), ctypes.byref(wres)) == TENZZA_PRIM_OK
+        assert wres.out_num_groups == 3
+        for i, (eg0, ecnt_v, _) in enumerate(exp_warm_off2[:3]):
+            assert int(og0[i]) == eg0 and int(ocnt[i]) == ecnt_v
+
+        # Bad order_agg_slot with TOP_N + limit_k==0 + P2-5 SPILL_RADIX_AGG wrong morsel_kind -> INVALID_ARG
+        cdesc.limit_k = 0
+        cdesc.order_agg_slot = 9
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(sreq), ctypes.byref(sres)) == TENZZA_PRIM_ERR_INVALID_ARG
+        bad_sp = TenzzaGpuSchedSpillAggDesc()
+        sp_req = TenzzaGpuSchedulerStageReq()
+        sp_req.struct_size = ctypes.sizeof(TenzzaGpuSchedulerStageReq)
+        sp_req.morsel_kind = TENZZA_MORSEL_COLD_SUBPAGE
+        sp_req.stage_op_kind = TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG
+        sp_req.stage_plan_desc, sp_req.stage_plan_bytes = ctypes.addressof(bad_sp), ctypes.sizeof(bad_sp)
+        sp_req.device_id = dev
+        assert lib.tenzza_gpu_scheduler_exec_stage(h, ctypes.byref(sp_req), ctypes.byref(sres)) == TENZZA_PRIM_ERR_INVALID_ARG
     finally:
         con.close()
         for p in dev_ptrs:
