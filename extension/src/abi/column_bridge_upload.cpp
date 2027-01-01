@@ -5,6 +5,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "abi/column_bridge_internal.hpp"
+#include "abi/engine_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
@@ -25,8 +26,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -75,7 +80,7 @@ inline void CopyFlatValidity(const ValidityMask &src, uint64_t rows,
 
 void UploadSingleFixedChunk(Vector &vec, uint64_t count, uint64_t row_offset,
                             const LogicalType &logical_type, TenzzaDType dtype,
-                            std::vector<uint8_t> &host_bytes, std::vector<uint64_t> &host_valid,
+                            uint8_t *host_bytes, uint64_t *host_valid,
                             bool &has_nulls) {
     UnifiedVectorFormat vdata;
     vec.ToUnifiedFormat(static_cast<idx_t>(count), vdata);
@@ -103,9 +108,9 @@ void UploadSingleFixedChunk(Vector &vec, uint64_t count, uint64_t row_offset,
     if (count && !(row_offset & 63u) && !vdata.sel->IsSet() && !widen &&
         info.encoding != ColumnValueEncoding::BIASED_U128 &&
         info.encoding != ColumnValueEncoding::INTERVAL_FIELDS) {
-        uint8_t *dst = host_bytes.data() + row_offset * width;
+        uint8_t *dst = host_bytes + row_offset * width;
         std::memcpy(dst, src, count * width);
-        CopyFlatValidity(vdata.validity, count, host_valid.data() + (row_offset >> 6),
+        CopyFlatValidity(vdata.validity, count, host_valid + (row_offset >> 6),
                          dst, width, has_nulls);
         return;
     }
@@ -117,7 +122,7 @@ void UploadSingleFixedChunk(Vector &vec, uint64_t count, uint64_t row_offset,
             continue;
         }
         host_valid[r >> 6] |= 1ULL << (r & 63u);
-        uint8_t *dst = host_bytes.data() + r * width;
+        uint8_t *dst = host_bytes + r * width;
         if (widen) {
             const int64_t value = src_width == 2u ? UnifiedVectorFormat::GetData<int16_t>(vdata)[idx]
                                                    : UnifiedVectorFormat::GetData<int32_t>(vdata)[idx];
@@ -132,6 +137,177 @@ void UploadSingleFixedChunk(Vector &vec, uint64_t count, uint64_t row_offset,
             std::memcpy(dst, src + idx * width, width);
         }
     }
+}
+
+void UploadSingleFixedChunk(Vector &vec, uint64_t chunk_rows, uint64_t row_offset,
+                            const LogicalType &logical_type, TenzzaDType dtype,
+                            std::vector<uint8_t> &host_bytes, std::vector<uint64_t> &host_valid,
+                            bool &has_nulls) {
+    UploadSingleFixedChunk(vec, chunk_rows, row_offset, logical_type, dtype,
+                           host_bytes.empty() ? nullptr : host_bytes.data(),
+                           host_valid.empty() ? nullptr : host_valid.data(), has_nulls);
+}
+
+size_t HostUmaPageSize() {
+#if defined(_WIN32)
+    return 4096u;
+#else
+    static const size_t s_page_sz = []() -> size_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps <= 0L) return 16384u;
+        const size_t sz = static_cast<size_t>(ps);
+        return ((sz & (sz - 1u)) == 0u && sz >= 4096u) ? sz : 16384u;
+    }();
+    return s_page_sz;
+#endif
+}
+
+// Fast cached unified-memory capability check (zero overhead on discrete CUDA/ROCm GPUs).
+bool IsDeviceUnifiedMemoryCached(int32_t device_id) {
+    if (device_id < 0 || device_id >= 64) {
+        return false;
+    }
+    static std::atomic<uint8_t> s_uma_state[64];
+    const uint8_t cur = s_uma_state[device_id].load(std::memory_order_acquire);
+    if (cur != 0u) {
+        return cur == 2u;
+    }
+    const PrimitivesApiTable &api = GetPrimitivesApi();
+    if (!api.HasDeviceWrapHostUmaApi()) {
+        s_uma_state[device_id].store(1u, std::memory_order_release);
+        return false;
+    }
+    TenzzaDeviceInfo info;
+    std::memset(&info, 0, sizeof(info));
+    if (!NativeEngineBackend::QueryDeviceInfo(device_id, info)) {
+        return false;
+    }
+    const uint8_t next = (info.unified_memory != 0u) ? 2u : 1u;
+    s_uma_state[device_id].store(next, std::memory_order_release);
+    return next == 2u;
+}
+
+struct AlignedUmaHostAlloc {
+    std::shared_ptr<void> owner;
+    uint8_t *ptr;
+    uint64_t logical_bytes;
+    uint64_t aligned_bytes;
+
+    AlignedUmaHostAlloc()
+        : owner(), ptr(nullptr), logical_bytes(0ULL), aligned_bytes(0ULL) {}
+};
+
+bool AllocAlignedUmaHostBuffer(uint64_t logical_bytes, AlignedUmaHostAlloc &out) {
+    out = AlignedUmaHostAlloc();
+    if (logical_bytes == 0ULL) {
+        return false;
+    }
+#if defined(_WIN32)
+    (void)logical_bytes;
+    return false;
+#else
+    const size_t page_sz = HostUmaPageSize();
+    const uint64_t mask = static_cast<uint64_t>(page_sz - 1u);
+    if (logical_bytes > std::numeric_limits<uint64_t>::max() - mask) {
+        return false;
+    }
+    const uint64_t aligned = (logical_bytes + mask) & ~mask;
+    if (aligned > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return false;
+    }
+    void *raw = nullptr;
+    if (::posix_memalign(&raw, page_sz, static_cast<size_t>(aligned)) != 0 || raw == nullptr) {
+        return false;
+    }
+    std::memset(raw, 0, static_cast<size_t>(aligned));
+    out.owner.reset(raw, [](void *p) { std::free(p); });
+    out.ptr = static_cast<uint8_t *>(raw);
+    out.logical_bytes = logical_bytes;
+    out.aligned_bytes = aligned;
+    return true;
+#endif
+}
+
+struct UmaWrappedHostLease {
+    void *device_ptr;
+    int32_t device_id;
+    std::shared_ptr<void> host_owner;
+
+    UmaWrappedHostLease(void *d_ptr, int32_t dev_id, const std::shared_ptr<void> &owner)
+        : device_ptr(d_ptr), device_id(dev_id), host_owner(owner) {}
+
+    ~UmaWrappedHostLease() {
+        if (device_ptr != nullptr) {
+            const PrimitivesApiTable &api = GetPrimitivesApi();
+            if (api.device_free != nullptr) {
+                (void)api.device_free(device_ptr, device_id);
+            }
+            device_ptr = nullptr;
+        }
+        // Release caller-owned page-aligned host buffer strictly AFTER device_free
+        // has flushed any in-flight GPU work referencing this UMA mapping.
+        host_owner.reset();
+    }
+
+    UmaWrappedHostLease(const UmaWrappedHostLease &) = delete;
+    UmaWrappedHostLease &operator=(const UmaWrappedHostLease &) = delete;
+};
+
+bool TryWrapAlignedHostBufferUma(const AlignedUmaHostAlloc &buf, int32_t device_id,
+                                 DeviceBuffer &dst_out) {
+    if (!buf.owner || buf.ptr == nullptr || buf.logical_bytes == 0ULL || buf.aligned_bytes == 0ULL) {
+        return false;
+    }
+    if (!IsDeviceUnifiedMemoryCached(device_id)) {
+        return false;
+    }
+    const PrimitivesApiTable &api = GetPrimitivesApi();
+    if (!api.HasDeviceWrapHostUmaApi()) {
+        return false;
+    }
+    void *wrapped_ptr = nullptr;
+    const int32_t rc =
+        api.device_wrap_host_uma(buf.ptr, buf.aligned_bytes, device_id, &wrapped_ptr);
+    if (rc != TENZZA_PRIM_OK || wrapped_ptr == nullptr) {
+        return false;
+    }
+    std::shared_ptr<void> lease;
+    try {
+        lease = std::make_shared<UmaWrappedHostLease>(wrapped_ptr, device_id, buf.owner);
+    } catch (...) {
+        if (api.device_free != nullptr) {
+            (void)api.device_free(wrapped_ptr, device_id);
+        }
+        throw;
+    }
+    dst_out = DeviceBuffer::Borrow(wrapped_ptr, buf.logical_bytes, device_id, lease);
+    return true;
+}
+
+DeviceColumn BuildFixedColumnFromAlignedUmaOrCopy(const LogicalType &logical_type,
+                                                  TenzzaDType dtype, uint64_t row_count,
+                                                  const AlignedUmaHostAlloc &data_buf,
+                                                  const AlignedUmaHostAlloc &valid_buf,
+                                                  bool has_nulls, int32_t device_id) {
+    DeviceColumn col;
+    col.logical_type = logical_type;
+    col.dtype = dtype;
+    col.row_count = row_count;
+    col.byte_count = 0ULL;
+    col.has_nulls = has_nulls;
+    col.device_id = device_id;
+
+    if (!TryWrapAlignedHostBufferUma(data_buf, device_id, col.data)) {
+        col.data.Allocate(data_buf.logical_bytes, device_id);
+        col.data.CopyFromHost(data_buf.ptr, data_buf.logical_bytes);
+    }
+    if (has_nulls) {
+        if (!TryWrapAlignedHostBufferUma(valid_buf, device_id, col.valid_bits)) {
+            col.valid_bits.Allocate(valid_buf.logical_bytes, device_id);
+            col.valid_bits.CopyFromHost(valid_buf.ptr, valid_buf.logical_bytes);
+        }
+    }
+    return col;
 }
 
 void UploadSingleVarcharChunk(Vector &vec, uint64_t count, uint64_t row_offset,
@@ -1478,13 +1654,27 @@ DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
     }
 
     const uint64_t elem_sz = DTypeElementBytes(dtype);
-    std::vector<uint8_t> host_bytes(static_cast<size_t>(count * elem_sz), 0u);
-    UploadSingleFixedChunk(src_vec, count, 0ULL, logical_type, dtype, host_bytes, host_valid,
-                           has_nulls);
+    const uint64_t data_bytes = count * elem_sz;
+    const uint64_t valid_bytes = words * sizeof(uint64_t);
+    if (IsDeviceUnifiedMemoryCached(device_id) && data_bytes >= HostUmaPageSize()) {
+        AlignedUmaHostAlloc uma_data;
+        AlignedUmaHostAlloc uma_valid;
+        if (AllocAlignedUmaHostBuffer(data_bytes, uma_data) &&
+            AllocAlignedUmaHostBuffer(valid_bytes, uma_valid)) {
+            UploadSingleFixedChunk(src_vec, count, 0ULL, logical_type, dtype, uma_data.ptr,
+                                   reinterpret_cast<uint64_t *>(uma_valid.ptr), has_nulls);
+            return BuildFixedColumnFromAlignedUmaOrCopy(logical_type, dtype, count, uma_data,
+                                                        uma_valid, has_nulls, device_id);
+        }
+    }
+
+    std::vector<uint8_t> host_bytes(static_cast<size_t>(data_bytes), 0u);
+    UploadSingleFixedChunk(src_vec, count, 0ULL, logical_type, dtype, host_bytes.data(),
+                           host_valid.data(), has_nulls);
 
     DeviceColumn col = AllocateDeviceColumn(logical_type, dtype, count, 0ULL, has_nulls, device_id);
-    col.data.CopyFromHost(host_bytes.data(), count * elem_sz);
-    if (has_nulls) col.valid_bits.CopyFromHost(host_valid.data(), words * sizeof(uint64_t));
+    col.data.CopyFromHost(host_bytes.data(), data_bytes);
+    if (has_nulls) col.valid_bits.CopyFromHost(host_valid.data(), valid_bytes);
     col.has_nulls = has_nulls;
     return col;
 }
@@ -1527,7 +1717,13 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
     }
 
     const uint64_t words = BitmaskWordCount(total_rows);
+    const uint64_t valid_bytes = words * sizeof(uint64_t);
+    const bool use_uma = IsDeviceUnifiedMemoryCached(device_id);
+    const uint64_t uma_min_bytes = use_uma ? static_cast<uint64_t>(HostUmaPageSize()) : 0ULL;
     std::vector<std::vector<uint8_t>> fixed_bufs(ncols);
+    std::vector<AlignedUmaHostAlloc> fixed_uma_bufs(ncols);
+    std::vector<AlignedUmaHostAlloc> valid_uma_bufs(ncols);
+    std::vector<uint8_t> col_uses_uma(ncols, 0u);
     std::vector<std::vector<uint32_t>> str_offsets(ncols);
     std::vector<std::vector<uint32_t>> str_lengths(ncols);
     std::vector<std::vector<uint8_t>> str_chars(ncols);
@@ -1541,8 +1737,8 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
             continue;
         }
         has_scalar_cols = true;
-        valid_bufs[c].assign(static_cast<size_t>(words), 0ULL);
         if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
+            valid_bufs[c].assign(static_cast<size_t>(words), 0ULL);
             varchar_states[c].allow_dict_preserve = (types[c].id() == LogicalTypeId::VARCHAR);
             if (!varchar_states[c].allow_dict_preserve) {
                 str_offsets[c].assign(static_cast<size_t>(total_rows + 1ULL), 0u);
@@ -1551,8 +1747,17 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
                 varchar_states[c].mode = VarcharIngressState::FLAT;
             }
         } else {
-            fixed_bufs[c].assign(static_cast<size_t>(total_rows * DTypeElementBytes(dtypes[c])),
-                                 0u);
+            const uint64_t data_bytes = total_rows * DTypeElementBytes(dtypes[c]);
+            if (use_uma && data_bytes >= uma_min_bytes &&
+                AllocAlignedUmaHostBuffer(data_bytes, fixed_uma_bufs[c]) &&
+                AllocAlignedUmaHostBuffer(valid_bytes, valid_uma_bufs[c])) {
+                col_uses_uma[c] = 1u;
+            } else {
+                fixed_uma_bufs[c] = AlignedUmaHostAlloc();
+                valid_uma_bufs[c] = AlignedUmaHostAlloc();
+                valid_bufs[c].assign(static_cast<size_t>(words), 0ULL);
+                fixed_bufs[c].assign(static_cast<size_t>(data_bytes), 0u);
+            }
         }
     }
 
@@ -1576,9 +1781,14 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
                     varchar_states[c].IngestChunk(chunk.data[c], cnt, row_offset, total_rows,
                                                   str_offsets[c], str_lengths[c], str_chars[c],
                                                   valid_bufs[c], col_null);
+                } else if (col_uses_uma[c] != 0u) {
+                    UploadSingleFixedChunk(chunk.data[c], cnt, row_offset, types[c], dtypes[c],
+                                           fixed_uma_bufs[c].ptr,
+                                           reinterpret_cast<uint64_t *>(valid_uma_bufs[c].ptr),
+                                           col_null);
                 } else {
                     UploadSingleFixedChunk(chunk.data[c], cnt, row_offset, types[c], dtypes[c],
-                                           fixed_bufs[c], valid_bufs[c], col_null);
+                                           fixed_bufs[c].data(), valid_bufs[c].data(), col_null);
                 }
                 has_nulls[c] = col_null ? 1u : 0u;
             }
@@ -1595,12 +1805,16 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
             table.columns.push_back(FinalizeVarcharColumnOnGpu(
                 varchar_states[c], types[c], total_rows, str_offsets[c], str_lengths[c],
                 str_chars[c], valid_bufs[c], has_nulls[c] != 0u, device_id));
+        } else if (col_uses_uma[c] != 0u) {
+            table.columns.push_back(BuildFixedColumnFromAlignedUmaOrCopy(
+                types[c], dtypes[c], total_rows, fixed_uma_bufs[c], valid_uma_bufs[c],
+                has_nulls[c] != 0u, device_id));
         } else {
             const uint64_t elem_sz = DTypeElementBytes(dtypes[c]);
             DeviceColumn col =
                 AllocateDeviceColumn(types[c], dtypes[c], total_rows, 0ULL, has_nulls[c] != 0u, device_id);
             col.data.CopyFromHost(fixed_bufs[c].data(), total_rows * elem_sz);
-            if (has_nulls[c]) col.valid_bits.CopyFromHost(valid_bufs[c].data(), words * sizeof(uint64_t));
+            if (has_nulls[c]) col.valid_bits.CopyFromHost(valid_bufs[c].data(), valid_bytes);
             col.has_nulls = (has_nulls[c] != 0u);
             table.columns.push_back(std::move(col));
         }
@@ -1699,7 +1913,7 @@ void DataChunkTableUploader::AppendChunk(DataChunk &chunk) {
             const uint64_t elem_sz = DTypeElementBytes(st.dtypes[c]);
             st.fixed_bufs[c].resize(static_cast<size_t>(new_total * elem_sz), 0u);
             UploadSingleFixedChunk(chunk.data[c], cnt, row_offset, st.types[c], st.dtypes[c],
-                                   st.fixed_bufs[c], st.valid_bufs[c], col_null);
+                                   st.fixed_bufs[c].data(), st.valid_bufs[c].data(), col_null);
         }
         st.has_nulls[c] = col_null ? 1u : 0u;
     }

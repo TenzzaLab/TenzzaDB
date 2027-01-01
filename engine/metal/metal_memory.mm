@@ -16,6 +16,7 @@
 #include <shared_mutex>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -49,7 +50,16 @@ struct Block {
     int32_t slabId = -1;
     uint64_t subOffset = 0;
     uint64_t capacity = 0;
+    bool isExternalUmaWrap = false;
+    bool isExternalBacking = false;
 };
+
+size_t metalUmaPageSize() noexcept {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0L) return 16384u; // Apple Silicon default 16 KiB vm_page_size
+    const size_t sz = static_cast<size_t>(ps);
+    return ((sz & (sz - 1u)) == 0u && sz >= 4096u) ? sz : 16384u;
+}
 
 struct ResidentSlab {
     Buffer buffer = nil;
@@ -760,7 +770,8 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
     }
     if (!ptr) return oom;
     memory.active.emplace(reinterpret_cast<uintptr_t>(ptr),
-                          Block{buffer, bytes, query, pool, nullptr, slabId, subOffset, capacity});
+                          Block{buffer, bytes, query, pool, nullptr, slabId, subOffset, capacity,
+                                false, false});
     if (query) lease->second.live += bytes;
     memory.committed += capacity;
     memory.live += bytes;
@@ -783,11 +794,35 @@ int32_t tenzza_mem_free_for_query(uint64_t query, void *ptr, int32_t dev) { @aut
     const uint64_t gpuStart = block.buffer.gpuAddress + block.subOffset;
     const uint64_t gpuEnd = gpuStart + capacity;
     const bool defer = m8::isRangePending(gpuStart, gpuEnd);
+    memory.active.erase(iter);
+    if (block.isExternalUmaWrap) {
+        lock.unlock();
+        // External caller-owned UMA buffer: flush pending GPU commands BEFORE returning so
+        // the caller can safely free host_ptr without risking GPU use-after-free, and NEVER
+        // recycle the external MTLBuffer into memory.idle or free caller-owned host_ptr.
+        if (defer || m8::hasPendingWork()) {
+            (void)m8::flush();
+        }
+        residencyRemoveLocked(block.buffer);
+        @autoreleasepool { block.buffer = nil; }
+        m8::commitResidencyIfNeeded();
+        return block.average ? tenzza_mem_free_for_query(0, block.average, dev) : 0;
+    }
     auto lease = memory.queries.find(block.query);
     if (lease != memory.queries.end()) lease->second.live -= block.bytes;
-    memory.active.erase(iter);
     memory.live -= block.bytes;
     memory.counter(block.pool) -= block.bytes;
+    if (block.isExternalBacking) {
+        memory.committed = memory.committed >= capacity ? (memory.committed - capacity) : 0;
+        lock.unlock();
+        if (defer || m8::hasPendingWork()) {
+            (void)m8::flush();
+        }
+        residencyRemoveLocked(block.buffer);
+        @autoreleasepool { block.buffer = nil; }
+        m8::commitResidencyIfNeeded();
+        return block.average ? tenzza_mem_free_for_query(0, block.average, dev) : 0;
+    }
     bool needCommit = false;
     if (!defer) {
         const uint64_t b = memory.budget();
@@ -929,7 +964,8 @@ int32_t registerExternalStoreBuffer(id<MTLBuffer> buffer, size_t bytes, void **o
     {
         std::unique_lock lock(memory.mutex);
         memory.active.emplace(reinterpret_cast<uintptr_t>(ptr),
-                              Block{buffer, bytes, 0, TENZZA_MEM_POOL_STORE, nullptr, -1, 0, cap});
+                              Block{buffer, bytes, 0, TENZZA_MEM_POOL_STORE, nullptr, -1, 0, cap,
+                                    false, true});
         memory.committed += cap;
         memory.live += bytes;
         memory.peak = std::max(memory.live, memory.peak);
@@ -1044,7 +1080,7 @@ int32_t tenzza_memcpy_h2d(void *dst, const void *src, uint64_t bytes, int32_t de
     if (dev || !src || !checkedAlloc(dst, bytes, r)) return invalid;
     if (m8::isRangePending(r.gpuStart, r.gpuEnd) && !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     m8::clearValidRowIds(dst);
-    std::memmove(dst, src, bytes);
+    if (dst != src) std::memmove(dst, src, bytes);
     return 0;
 }
 int32_t tenzza_memcpy_d2h(void *dst, const void *src, uint64_t bytes, int32_t dev) {
@@ -1052,7 +1088,7 @@ int32_t tenzza_memcpy_d2h(void *dst, const void *src, uint64_t bytes, int32_t de
     m8::ResolvedAlloc r{};
     if (dev || !dst || !checkedAlloc(src, bytes, r)) return invalid;
     if (m8::isRangePending(r.gpuStart, r.gpuEnd) && !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    std::memmove(dst, src, bytes);
+    if (dst != src) std::memmove(dst, src, bytes);
     return 0;
 }
 int32_t tenzza_device_memset(void *dst, int32_t value, uint64_t bytes, int32_t dev) {
@@ -1508,12 +1544,72 @@ void tenzza_base128_retire(uint64_t catalog) {
 }
 
 int32_t tenzza_device_wrap_host_uma(void *host_ptr, uint64_t bytes,
-                                    int32_t device_id, void **d_ptr_out) {
+                                    int32_t device_id, void **d_ptr_out) try { @autoreleasepool {
     if (d_ptr_out != nullptr) *d_ptr_out = nullptr;
-    if (host_ptr == nullptr || d_ptr_out == nullptr || bytes == 0ULL) {
+    if (host_ptr == nullptr || d_ptr_out == nullptr || bytes == 0ULL || device_id != 0) {
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
-    (void)device_id;
-    return TENZZA_PRIM_ERR_UNSUPPORTED;
-}
+    id<MTLDevice> dev = m8::device();
+    if (!dev || ![dev hasUnifiedMemory]) {
+        return TENZZA_PRIM_ERR_UNSUPPORTED;
+    }
+    if (bytes > dev.maxBufferLength) {
+        return TENZZA_PRIM_ERR_UNSUPPORTED;
+    }
+    const size_t pageSz = metalUmaPageSize();
+    const uintptr_t pageMask = static_cast<uintptr_t>(pageSz - 1u);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+    const uintptr_t alignedBase = addr & ~pageMask;
+    const size_t subOff = static_cast<size_t>(addr - alignedBase);
+    if (bytes > UINT64_MAX - static_cast<uint64_t>(pageSz)) {
+        return TENZZA_PRIM_ERR_OVERFLOW;
+    }
+    const uint64_t alignedLen =
+        (static_cast<uint64_t>(subOff) + bytes + static_cast<uint64_t>(pageMask)) &
+        ~static_cast<uint64_t>(pageMask);
+    // Strict fail-closed alignment gate: Apple Metal newBufferWithBytesNoCopy requires a
+    // vm_page_size-aligned base address and page-multiple byte length. Rounding up an unaligned
+    // host allocation could map an unmapped trailing page and cause SIGBUS / validation fault.
+    if (subOff != 0u || alignedLen != bytes) {
+        return TENZZA_PRIM_ERR_UNSUPPORTED;
+    }
+
+    auto hasOverlapLocked = [&](uintptr_t startAddr, uint64_t len) -> bool {
+        auto it = memory.active.upper_bound(startAddr);
+        if (it != memory.active.begin()) {
+            auto prev = std::prev(it);
+            if (prev->first + prev->second.bytes > startAddr) return true;
+        }
+        return (it != memory.active.end() && it->first < startAddr + len);
+    };
+    {
+        std::shared_lock slock(memory.mutex);
+        if (hasOverlapLocked(addr, bytes)) {
+            return TENZZA_PRIM_ERR_UNSUPPORTED;
+        }
+    }
+
+    Buffer wrapped = [dev newBufferWithBytesNoCopy:host_ptr
+                                            length:static_cast<NSUInteger>(alignedLen)
+                                           options:MTLResourceStorageModeShared
+                                       deallocator:nil];
+    if (!wrapped || bufferContentsNoAutorelease(wrapped) != host_ptr) {
+        return TENZZA_PRIM_ERR_UNSUPPORTED;
+    }
+
+    {
+        std::unique_lock lock(memory.mutex);
+        if (hasOverlapLocked(addr, bytes)) {
+            return TENZZA_PRIM_ERR_UNSUPPORTED;
+        }
+        memory.active.emplace(
+            addr,
+            Block{wrapped, bytes, 0ULL, TENZZA_MEM_POOL_QUERY, nullptr, -1, 0ULL, alignedLen,
+                  true, true});
+    }
+    residencyAddLocked(wrapped);
+    m8::commitResidencyIfNeeded();
+    *d_ptr_out = host_ptr;
+    return TENZZA_PRIM_OK;
+} } catch (...) { return oom; }
 }

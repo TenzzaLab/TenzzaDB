@@ -1086,3 +1086,499 @@ kernel void vnative_local_dict_count_weights(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. GPU-Based Scheduler Async Wave Kernels (Predicates, SIP Probe, Agg, Radix)
+// ---------------------------------------------------------------------------
+struct MetalSchedColGpu {
+    ulong vals_gpu_addr;
+    ulong pfx8_gpu_addr;
+    ulong valid_gpu_addr;
+};
+struct MetalSchedPredGpu {
+    uint col_slot;
+    uint op;
+    uint flags;
+    uint in_set_off;
+    uint in_set_cnt;
+    uint _pad0;
+    long lo_i64;
+    long hi_i64;
+    ulong lo_f64_bits;
+    ulong hi_f64_bits;
+};
+struct MetalSchedPredCfg {
+    uint num_rows;
+    uint num_preds;
+    uint rows_per_sp;
+    uint num_sps;
+    uint keep_existing_mask;
+    uint _pad0;
+};
+struct MetalSchedSipCfg {
+    ulong bloom_mask;
+    ulong bloom_seed;
+    ulong ht_slot_count;
+    ulong row_start;
+    uint num_rows;
+    uint rows_per_sp;
+    uint num_sps;
+    uint join_kind;
+    uint bloom_enabled;
+    uint has_ht_payloads;
+    uint pair_mode;
+    uint max_pairs;
+};
+struct MetalSchedAggSpecGpu {
+    uint agg_op;
+    uint col_slot;
+    uint is_signed;
+    uint is_u64;
+};
+struct MetalSchedAggCfg {
+    uint num_rows;
+    uint num_group_keys;
+    uint num_aggs;
+    uint ht_cap;
+    uint max_groups;
+    uint use_row_pairs;
+    uint key_slots[4];
+    uint fd_strip_mask;
+    uint _pad0;
+};
+struct MetalSchedRadixCfg {
+    uint num_rows;
+    uint num_group_keys;
+    uint num_val_cols;
+    uint num_parts;
+    uint rec_stride_u64;
+    uint phase;
+    uint _pad0;
+    uint _pad1;
+};
+
+inline ulong ms_mix64(ulong x) {
+    x += 0x9E3779B97F4A7C15ul;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ul;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBul;
+    return x ^ (x >> 31u);
+}
+
+inline bool ms_valid_bit(ulong addr, uint row) {
+    if (addr == 0ul) return true;
+    device const ulong *bits = reinterpret_cast<device const ulong *>(addr);
+    return ((bits[row >> 6u] >> (row & 63u)) & 1ul) != 0ul;
+}
+
+inline ulong ms_load_u64(ulong addr, uint row) {
+    if (addr == 0ul) return 0ul;
+    return reinterpret_cast<device const ulong *>(addr)[row];
+}
+
+inline ulong ms_f64_total_key(ulong bits, bool preserveNegZero) {
+    ulong mag = bits & 0x7FFFFFFFFFFFFFFFul;
+    if (mag > 0x7FF0000000000000ul) bits = 0x7FF8000000000000ul;
+    else if (!preserveNegZero && mag == 0ul) bits = 0ul;
+    return (bits & 0x8000000000000000ul) ? (~bits) : (bits ^ 0x8000000000000000ul);
+}
+
+inline ulong ms_i64_order_key(ulong raw, uint isU64) {
+    return (isU64 != 0u) ? raw : (raw ^ 0x8000000000000000ul);
+}
+
+inline void ms_atomic_add_u64(device atomic_uint *dst, ulong v) {
+    uint lo = uint(v);
+    uint hi = uint(v >> 32u);
+    uint oldLo = atomic_fetch_add_explicit(dst, lo, memory_order_relaxed);
+    uint carry = (oldLo + lo < oldLo) ? 1u : 0u;
+    if (hi + carry != 0u) atomic_fetch_add_explicit(dst + 1u, hi + carry, memory_order_relaxed);
+}
+
+inline void ms_atomic_add_i128(device atomic_uint *dst, ulong raw, uint isSigned) {
+    ulong hiFill = (isSigned != 0u && long(raw) < 0l) ? 0xFFFFFFFFFFFFFFFFul : 0ul;
+    uint w[4] = {uint(raw), uint(raw >> 32u), uint(hiFill), uint(hiFill >> 32u)};
+    uint c = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint add = w[i] + c;
+        uint c1 = (add < w[i]) ? 1u : 0u;
+        uint c2 = 0u;
+        if (add != 0u) {
+            uint old = atomic_fetch_add_explicit(dst + i, add, memory_order_relaxed);
+            c2 = (old + add < old) ? 1u : 0u;
+        }
+        c = c1 + c2;
+    }
+}
+
+inline void ms_atomic_add_f64_locked(device atomic_uint *dst, ulong f64Bits) {
+    ulong mag = f64Bits & 0x7FFFFFFFFFFFFFFFul;
+    if (mag > 0x7FF0000000000000ul) f64Bits = 0x7FF8000000000000ul;
+    bool done = false;
+    while (!done) {
+        if (atomic_exchange_explicit(dst + 3u, 1u, memory_order_relaxed) == 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+            ulong cur = ulong(atomic_load_explicit(dst + 0u, memory_order_relaxed)) |
+                        (ulong(atomic_load_explicit(dst + 1u, memory_order_relaxed)) << 32u);
+            ulong next = f64_add(SoftF64{cur}, SoftF64{f64Bits}).bits;
+            ulong nmag = next & 0x7FFFFFFFFFFFFFFFul;
+            if (nmag > 0x7FF0000000000000ul) next = 0x7FF8000000000000ul;
+            atomic_store_explicit(dst + 0u, uint(next), memory_order_relaxed);
+            atomic_store_explicit(dst + 1u, uint(next >> 32u), memory_order_relaxed);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+            atomic_exchange_explicit(dst + 3u, 0u, memory_order_relaxed);
+            done = true;
+        }
+    }
+}
+
+inline void ms_update_agg_slot(device atomic_uint *accW, device atomic_uint *accCnt,
+                               MetalSchedAggSpecGpu sp, bool valid, ulong raw) {
+    if (sp.agg_op == 0u) {
+        ms_atomic_add_u64(accW, 1ul);
+        atomic_fetch_add_explicit(accCnt, 1u, memory_order_relaxed);
+        return;
+    }
+    if (!valid) return;
+    atomic_fetch_add_explicit(accCnt, 1u, memory_order_relaxed);
+    if (sp.agg_op == 1u) ms_atomic_add_u64(accW, 1ul);
+    else if (sp.agg_op == 2u) ms_atomic_add_i128(accW, raw, sp.is_signed);
+    else if (sp.agg_op == 3u) ms_atomic_add_f64_locked(accW, raw);
+    else if (sp.agg_op == 4u)
+        atomic_min_explicit(reinterpret_cast<device atomic_ulong *>(accW),
+                            ms_i64_order_key(raw, sp.is_u64), memory_order_relaxed);
+    else if (sp.agg_op == 5u)
+        atomic_max_explicit(reinterpret_cast<device atomic_ulong *>(accW),
+                            ms_i64_order_key(raw, sp.is_u64), memory_order_relaxed);
+    else if (sp.agg_op == 6u)
+        atomic_min_explicit(reinterpret_cast<device atomic_ulong *>(accW),
+                            ms_f64_total_key(raw, true), memory_order_relaxed);
+    else if (sp.agg_op == 7u)
+        atomic_max_explicit(reinterpret_cast<device atomic_ulong *>(accW),
+                            ms_f64_total_key(raw, true), memory_order_relaxed);
+}
+
+kernel void metal_sched_eval_preds(
+    device const MetalSchedColGpu *cols [[buffer(0)]],
+    device const MetalSchedPredGpu *preds [[buffer(1)]],
+    device const long *inSetVals [[buffer(2)]],
+    device uchar *rowMask [[buffer(3)]],
+    device atomic_uint *spHits [[buffer(4)]],
+    constant MetalSchedPredCfg &cfg [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= cfg.num_rows) return;
+    bool keep = (cfg.keep_existing_mask != 0u) ? (rowMask[gid] != 0u) : true;
+    for (uint p = 0u; p < cfg.num_preds && keep; ++p) {
+        MetalSchedPredGpu pr = preds[p];
+        MetalSchedColGpu col = cols[pr.col_slot];
+        bool valid = ms_valid_bit(col.valid_gpu_addr, gid);
+        if (pr.op == 7u) { keep = !valid; continue; }
+        if (pr.op == 8u) { keep = valid; continue; }
+        if (!valid) { keep = false; break; }
+        bool isFloat = (pr.flags & 1u) != 0u;
+        bool isUns = (pr.flags & 2u) != 0u;
+        bool usePfx8 = (pr.flags & 4u) != 0u;
+        ulong raw = (usePfx8 && col.pfx8_gpu_addr != 0ul)
+                        ? ms_load_u64(col.pfx8_gpu_addr, gid)
+                        : ms_load_u64(col.vals_gpu_addr, gid);
+        if (isFloat && !usePfx8) {
+            ulong vk = ms_f64_total_key(raw, false);
+            ulong lk = ms_f64_total_key(pr.lo_f64_bits, false);
+            ulong hk = ms_f64_total_key(pr.hi_f64_bits, false);
+            if (pr.op == 0u) keep = (vk == lk);
+            else if (pr.op == 1u) keep = (vk != lk);
+            else if (pr.op == 2u) keep = (vk < lk);
+            else if (pr.op == 3u) keep = (vk <= lk);
+            else if (pr.op == 4u) keep = (vk > lk);
+            else if (pr.op == 5u) keep = (vk >= lk);
+            else if (pr.op == 6u) keep = (vk >= lk && vk <= hk);
+            else keep = false;
+        } else if (isUns || usePfx8) {
+            ulong ulo = ulong(pr.lo_i64), uhi = ulong(pr.hi_i64);
+            if (pr.op == 0u) keep = (raw == ulo);
+            else if (pr.op == 1u) keep = (raw != ulo);
+            else if (pr.op == 2u) keep = (raw < ulo);
+            else if (pr.op == 3u) keep = (raw <= ulo);
+            else if (pr.op == 4u) keep = (raw > ulo);
+            else if (pr.op == 5u) keep = (raw >= ulo);
+            else if (pr.op == 6u) keep = (raw >= ulo && raw <= uhi);
+            else if (pr.op == 9u) {
+                bool found = false;
+                for (uint i = 0u; i < pr.in_set_cnt; ++i)
+                    if (raw == ulong(inSetVals[pr.in_set_off + i])) { found = true; break; }
+                keep = found;
+            } else keep = false;
+        } else {
+            long iv = long(raw);
+            if (pr.op == 0u) keep = (iv == pr.lo_i64);
+            else if (pr.op == 1u) keep = (iv != pr.lo_i64);
+            else if (pr.op == 2u) keep = (iv < pr.lo_i64);
+            else if (pr.op == 3u) keep = (iv <= pr.lo_i64);
+            else if (pr.op == 4u) keep = (iv > pr.lo_i64);
+            else if (pr.op == 5u) keep = (iv >= pr.lo_i64);
+            else if (pr.op == 6u) keep = (iv >= pr.lo_i64 && iv <= pr.hi_i64);
+            else if (pr.op == 9u) {
+                bool found = false;
+                for (uint i = 0u; i < pr.in_set_cnt; ++i)
+                    if (iv == inSetVals[pr.in_set_off + i]) { found = true; break; }
+                keep = found;
+            } else keep = false;
+        }
+    }
+    rowMask[gid] = keep ? 1u : 0u;
+    if (keep && cfg.rows_per_sp > 0u) {
+        uint sp = gid / cfg.rows_per_sp;
+        if (sp >= cfg.num_sps) sp = cfg.num_sps - 1u;
+        atomic_fetch_add_explicit(&spHits[sp], 1u, memory_order_relaxed);
+    }
+}
+
+inline bool ms_sip_bloom_test(device const ulong *bloomBits, ulong mask, ulong seed, long key) {
+    ulong h1 = ms_mix64(ulong(key) ^ seed);
+    ulong h2 = ms_mix64(h1 ^ 0x9E3779B97F4A7C15ul);
+    ulong b0 = h1 & mask, b1 = h2 & mask, b2 = (h1 + h2) & mask;
+    return (((bloomBits[b0 >> 6u] >> (b0 & 63u)) & 1ul) != 0ul) &&
+           (((bloomBits[b1 >> 6u] >> (b1 & 63u)) & 1ul) != 0ul) &&
+           (((bloomBits[b2 >> 6u] >> (b2 & 63u)) & 1ul) != 0ul);
+}
+
+inline void ms_emit_sip_pair(device uint *pairRowIdx, device ulong *pairBuildPay,
+                             device uchar *pairBuildValid, device atomic_uint *pairMeta,
+                             uint maxPairs, uint gid, bool bv, ulong bp) {
+    uint pos = atomic_fetch_add_explicit(&pairMeta[0], 1u, memory_order_relaxed);
+    if (pos < maxPairs) {
+        pairRowIdx[pos] = gid;
+        pairBuildPay[pos] = bv ? bp : 0ul;
+        pairBuildValid[pos] = bv ? 1u : 0u;
+    } else {
+        atomic_store_explicit(&pairMeta[1], 1u, memory_order_relaxed);
+    }
+}
+
+kernel void metal_sched_sip_probe(
+    device const MetalSchedColGpu *keyCols [[buffer(0)]],
+    device const ulong *bloomBits [[buffer(1)]],
+    device const long *htKeys [[buffer(2)]],
+    device const uchar *htOcc [[buffer(3)]],
+    device const long *htPayloads [[buffer(4)]],
+    device uchar *rowMask [[buffer(5)]],
+    device atomic_uint *spStats [[buffer(6)]],
+    device uint *pairRowIdx [[buffer(7)]],
+    device ulong *pairBuildPay [[buffer(8)]],
+    device uchar *pairBuildValid [[buffer(9)]],
+    device atomic_uint *pairMeta [[buffer(10)]],
+    constant MetalSchedSipCfg &cfg [[buffer(11)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= cfg.num_rows || rowMask[gid] == 0u) return;
+    uint sp = (cfg.rows_per_sp > 0u) ? (gid / cfg.rows_per_sp) : 0u;
+    if (sp >= cfg.num_sps) sp = cfg.num_sps - 1u;
+    atomic_fetch_add_explicit(&spStats[sp * 3u + 0u], 1u, memory_order_relaxed);
+    MetalSchedColGpu k0 = keyCols[0];
+    bool kv = ms_valid_bit(k0.valid_gpu_addr, gid);
+    long jk = long(ms_load_u64(k0.vals_gpu_addr, gid));
+    bool bloomHit = false;
+    if (kv) {
+        bloomHit = (cfg.bloom_enabled == 0u) ||
+                   ms_sip_bloom_test(bloomBits, cfg.bloom_mask, cfg.bloom_seed, jk);
+        if (bloomHit) atomic_fetch_add_explicit(&spStats[sp * 3u + 1u], 1u, memory_order_relaxed);
+    }
+    uint emitted = 0u;
+    if (cfg.join_kind == 2u) {
+        bool matched = false;
+        if (kv && cfg.ht_slot_count > 0ul && bloomHit) {
+            ulong hmask = cfg.ht_slot_count - 1ul;
+            ulong start = ms_mix64(ulong(jk) ^ cfg.bloom_seed) & hmask;
+            for (ulong p = 0ul; p < cfg.ht_slot_count; ++p) {
+                ulong sl = (start + p) & hmask;
+                if (htOcc[sl] == 0u) break;
+                if (htKeys[sl] == jk) { matched = true; break; }
+            }
+        }
+        if (!matched) {
+            emitted = 1u;
+            ms_emit_sip_pair(pairRowIdx, pairBuildPay, pairBuildValid, pairMeta,
+                             cfg.max_pairs, gid, false, 0ul);
+        }
+    } else {
+        if (kv && cfg.ht_slot_count > 0ul && bloomHit) {
+            ulong hmask = cfg.ht_slot_count - 1ul;
+            ulong start = ms_mix64(ulong(jk) ^ cfg.bloom_seed) & hmask;
+            for (ulong p = 0ul; p < cfg.ht_slot_count; ++p) {
+                ulong sl = (start + p) & hmask;
+                if (htOcc[sl] == 0u) break;
+                if (htKeys[sl] == jk) {
+                    ulong bp = (cfg.has_ht_payloads != 0u) ? ulong(htPayloads[sl]) : 0ul;
+                    ms_emit_sip_pair(pairRowIdx, pairBuildPay, pairBuildValid, pairMeta,
+                                     cfg.max_pairs, gid, true, bp);
+                    ++emitted;
+                    if (cfg.join_kind == 1u) break;
+                }
+            }
+        }
+        if (emitted == 0u && cfg.join_kind == 3u) {
+            emitted = 1u;
+            ms_emit_sip_pair(pairRowIdx, pairBuildPay, pairBuildValid, pairMeta,
+                             cfg.max_pairs, gid, false, 0ul);
+        }
+    }
+    if (emitted > 0u) atomic_fetch_add_explicit(&spStats[sp * 3u + 2u], emitted, memory_order_relaxed);
+    else rowMask[gid] = 0u;
+}
+
+kernel void metal_sched_wave_agg_grouped(
+    device const MetalSchedColGpu *cols [[buffer(0)]],
+    device const MetalSchedAggSpecGpu *aggSpecs [[buffer(1)]],
+    device const uchar *rowMask [[buffer(2)]],
+    device const uint *pairRowIdx [[buffer(3)]],
+    device const ulong *pairBuildPay [[buffer(4)]],
+    device const uchar *pairBuildValid [[buffer(5)]],
+    device atomic_uint *htState [[buffer(6)]],
+    device ulong *htKeys [[buffer(7)]],
+    device atomic_uint *htAggWords [[buffer(8)]],
+    device atomic_uint *htAggCnt [[buffer(9)]],
+    device atomic_uint *htMeta [[buffer(10)]],
+    constant MetalSchedAggCfg &cfg [[buffer(11)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= cfg.num_rows) return;
+    uint srcRow = gid;
+    bool buildValid = false;
+    ulong buildPay = 0ul;
+    if (cfg.use_row_pairs != 0u) {
+        srcRow = pairRowIdx[gid];
+        buildPay = pairBuildPay[gid];
+        buildValid = (pairBuildValid[gid] != 0u);
+    } else if (rowMask[gid] == 0u) {
+        return;
+    }
+    uint slot = 0u;
+    if (cfg.num_group_keys > 0u) {
+        uint gvalid = 0u;
+        ulong gkeys[4] = {0ul, 0ul, 0ul, 0ul};
+        for (uint k = 0u; k < cfg.num_group_keys; ++k) {
+            uint cs = cfg.key_slots[k];
+            if (cs == 0xFFFFFFFFu) {
+                if (buildValid) { gkeys[k] = buildPay; gvalid |= (1u << k); }
+            } else {
+                MetalSchedColGpu kc = cols[cs];
+                if (ms_valid_bit(kc.valid_gpu_addr, srcRow)) {
+                    gkeys[k] = ms_load_u64(kc.vals_gpu_addr, srcRow);
+                    gvalid |= (1u << k);
+                }
+            }
+        }
+        uint activeMask = ((1u << cfg.num_group_keys) - 1u) & (~cfg.fd_strip_mask);
+        ulong h = ms_mix64(ulong(gvalid & activeMask) ^ 0x9E3779B97F4A7C15ul);
+        for (uint k = 0u; k < cfg.num_group_keys; ++k) {
+            if (((cfg.fd_strip_mask >> k) & 1u) != 0u) continue;
+            ulong kv = ((gvalid >> k) & 1u) != 0u ? gkeys[k] : 0ul;
+            h = ms_mix64(h ^ (kv + ulong(k + 1u) * 0xBF58476D1CE4E5B9ul));
+        }
+        uint cap = cfg.ht_cap, mask = cap - 1u, start = uint(h) & mask, chosen = 0xFFFFFFFFu;
+        for (uint probe = 0u; probe < cap && chosen == 0xFFFFFFFFu; ) {
+            uint sl = (start + probe) & mask;
+            uint st = atomic_load_explicit(&htState[sl], memory_order_relaxed);
+            if (st == 0u) {
+                uint exp = 0u;
+                if (atomic_compare_exchange_weak_explicit(&htState[sl], &exp, 1u,
+                                                          memory_order_relaxed, memory_order_relaxed)) {
+                    htKeys[sl * 5u + 0u] = ulong(gvalid);
+                    for (uint k = 0u; k < 4u; ++k) htKeys[sl * 5u + 1u + k] = gkeys[k];
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+                    atomic_store_explicit(&htState[sl], 2u, memory_order_relaxed);
+                    if (atomic_fetch_add_explicit(&htMeta[0], 1u, memory_order_relaxed) >= cfg.max_groups)
+                        atomic_store_explicit(&htMeta[1], 1u, memory_order_relaxed);
+                    chosen = sl;
+                }
+            } else if (st == 2u) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+                bool eq = (uint(htKeys[sl * 5u + 0u]) & activeMask) == (gvalid & activeMask);
+                for (uint k = 0u; k < cfg.num_group_keys && eq; ++k) {
+                    if (((cfg.fd_strip_mask >> k) & 1u) != 0u) continue;
+                    if (((gvalid >> k) & 1u) != 0u && htKeys[sl * 5u + 1u + k] != gkeys[k]) eq = false;
+                }
+                if (eq) chosen = sl;
+                else ++probe;
+            }
+        }
+        if (chosen == 0xFFFFFFFFu) {
+            atomic_store_explicit(&htMeta[1], 1u, memory_order_relaxed);
+            return;
+        }
+        slot = chosen;
+    }
+    for (uint a = 0u; a < cfg.num_aggs; ++a) {
+        MetalSchedAggSpecGpu sp = aggSpecs[a];
+        bool v = false;
+        ulong raw = 0ul;
+        if (sp.agg_op != 0u) {
+            if (sp.col_slot == 0xFFFFFFFFu) { v = buildValid; raw = buildPay; }
+            else {
+                MetalSchedColGpu vc = cols[sp.col_slot];
+                v = ms_valid_bit(vc.valid_gpu_addr, srcRow);
+                if (v) raw = ms_load_u64(vc.vals_gpu_addr, srcRow);
+            }
+        }
+        ulong idx = ulong(slot) * ulong(cfg.num_aggs) + ulong(a);
+        ms_update_agg_slot(&htAggWords[idx * 4ul], &htAggCnt[idx], sp, v, raw);
+    }
+}
+
+kernel void metal_sched_radix_partition(
+    device const MetalSchedColGpu *keyCols [[buffer(0)]],
+    device const MetalSchedColGpu *valCols [[buffer(1)]],
+    device uint *rowPart [[buffer(2)]],
+    device uint *rowPartSlot [[buffer(3)]],
+    device atomic_uint *partCounts [[buffer(4)]],
+    device const uint *partOffsets [[buffer(5)]],
+    device ulong *outRecords [[buffer(6)]],
+    constant MetalSchedRadixCfg &cfg [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= cfg.num_rows) return;
+    uint gvalid = 0u;
+    ulong gkeys[4] = {0ul, 0ul, 0ul, 0ul};
+    for (uint k = 0u; k < cfg.num_group_keys; ++k) {
+        if (ms_valid_bit(keyCols[k].valid_gpu_addr, gid)) {
+            gkeys[k] = ms_load_u64(keyCols[k].vals_gpu_addr, gid);
+            gvalid |= (1u << k);
+        }
+    }
+    if (cfg.phase == 0u) {
+        uint part = 0u;
+        if (cfg.num_group_keys > 0u) {
+            ulong h = ms_mix64(ulong(gvalid) ^ 0x9E3779B97F4A7C15ul);
+            for (uint k = 0u; k < cfg.num_group_keys; ++k)
+                h = ms_mix64(h ^ ms_mix64(gkeys[k] + ulong(k + 1u) * 0xBF58476D1CE4E5B9ul));
+            part = uint(h >> 32u) & (cfg.num_parts - 1u);
+        }
+        rowPart[gid] = part;
+        rowPartSlot[gid] = atomic_fetch_add_explicit(&partCounts[part], 1u, memory_order_relaxed);
+    } else {
+        uint part = rowPart[gid];
+        uint dstIdx = partOffsets[part] + rowPartSlot[gid];
+        uint vvalid = 0u;
+        device ulong *rec = outRecords + ulong(dstIdx) * ulong(cfg.rec_stride_u64);
+        for (uint k = 0u; k < cfg.num_group_keys; ++k) rec[1u + k] = gkeys[k];
+        for (uint u = 0u; u < cfg.num_val_cols; ++u) {
+            ulong vv = 0ul;
+            if (ms_valid_bit(valCols[u].valid_gpu_addr, gid)) {
+                vv = ms_load_u64(valCols[u].vals_gpu_addr, gid);
+                vvalid |= (1u << u);
+            }
+            rec[1u + cfg.num_group_keys + u] = vv;
+        }
+        rec[0] = ulong(gvalid) | (ulong(vvalid) << 32u);
+    }
+}
+
+kernel void metal_sched_radix_prefix(
+    device const uint *partCounts [[buffer(0)]],
+    device uint *partOffsets [[buffer(1)]],
+    constant uint &numParts [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    if (tid != 0u) return;
+    uint acc = 0u;
+    for (uint p = 0u; p < numParts; ++p) {
+        partOffsets[p] = acc;
+        acc += partCounts[p];
+    }
+    partOffsets[numParts] = acc;
+}
