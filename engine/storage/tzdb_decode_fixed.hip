@@ -235,8 +235,8 @@ __global__ void BatchDecodeFixedRawKernel(const FixedBatchJob *jobs, uint32_t nu
 __global__ void BatchFixedRlePrefixSumKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
                                              const uint8_t *inner_base, uint32_t *d_rle_ends,
                                              uint32_t *d_err) {
-    __shared__ uint32_t s_tile[kDecodeTileRows];
-    __shared__ uint32_t s_scan[2][kBlockThreads];
+    __shared__ uint64_t s_tile[kDecodeTileRows];
+    __shared__ uint64_t s_scan[2][kBlockThreads];
     __shared__ uint32_t s_num_runs;
     __shared__ uint32_t s_lens_off;
     __shared__ uint32_t s_bad;
@@ -278,27 +278,35 @@ __global__ void BatchFixedRlePrefixSumKernel(const FixedBatchJob *jobs, uint32_t
         const uint32_t num_runs = s_num_runs;
         const uint8_t *lens_bytes = inner_base + job.in_off + s_lens_off;
         uint32_t *out_ends = d_rle_ends + job.aux0;
-        uint32_t carry = 0u;
+        uint64_t carry = 0ULL;
+        const uint64_t row_count_u64 = static_cast<uint64_t>(job.row_count);
 
         for (uint32_t base = 0u; base < num_runs; base += kDecodeTileRows) {
             #pragma unroll
             for (uint32_t k = 0u; k < 4u; ++k) {
                 const uint32_t local = tid + k * kBlockThreads;
                 const uint32_t idx = base + local;
-                s_tile[local] =
-                    (idx < num_runs) ? DevReadU32Le(lens_bytes + static_cast<size_t>(idx) * 4u) : 0u;
+                uint32_t v = 0u;
+                if (idx < num_runs) {
+                    v = DevReadU32Le(lens_bytes + static_cast<size_t>(idx) * 4u);
+                    if (v == 0u || v > job.row_count) {
+                        (void)atomicExch(d_err, 1u);
+                        v = 0u;
+                    }
+                }
+                s_tile[local] = static_cast<uint64_t>(v);
             }
             __syncthreads();
 
             const uint32_t b4 = tid * 4u;
-            const uint32_t v0 = s_tile[b4 + 0u];
-            const uint32_t v1 = v0 + s_tile[b4 + 1u];
-            const uint32_t v2 = v1 + s_tile[b4 + 2u];
-            const uint32_t v3 = v2 + s_tile[b4 + 3u];
+            const uint64_t v0 = s_tile[b4 + 0u];
+            const uint64_t v1 = v0 + s_tile[b4 + 1u];
+            const uint64_t v2 = v1 + s_tile[b4 + 2u];
+            const uint64_t v3 = v2 + s_tile[b4 + 3u];
 
-            uint32_t tile_total = 0u;
-            const uint32_t t_inc = DevBlockInclusiveScan256<uint32_t>(v3, tid, s_scan, &tile_total);
-            const uint32_t t_exc = carry + (t_inc - v3);
+            uint64_t tile_total = 0ULL;
+            const uint64_t t_inc = DevBlockInclusiveScan256<uint64_t>(v3, tid, s_scan, &tile_total);
+            const uint64_t t_exc = carry + (t_inc - v3);
 
             s_tile[b4 + 0u] = t_exc + v0;
             s_tile[b4 + 1u] = t_exc + v1;
@@ -311,11 +319,20 @@ __global__ void BatchFixedRlePrefixSumKernel(const FixedBatchJob *jobs, uint32_t
                 const uint32_t local = tid + k * kBlockThreads;
                 const uint32_t idx = base + local;
                 if (idx < num_runs) {
-                    out_ends[idx] = s_tile[local];
+                    const uint64_t end64 = s_tile[local];
+                    if (end64 > row_count_u64) {
+                        (void)atomicExch(d_err, 1u);
+                        out_ends[idx] = job.row_count;
+                    } else {
+                        out_ends[idx] = static_cast<uint32_t>(end64);
+                    }
                 }
             }
             __syncthreads();
             carry += tile_total;
+        }
+        if (tid == 0u && carry != row_count_u64) {
+            (void)atomicExch(d_err, 1u);
         }
     }
 }
@@ -883,6 +900,304 @@ __global__ void BatchDecodeFixedDictByteSplitKernel(const FixedBatchJob *jobs, u
     }
 }
 
+
+__device__ __forceinline__ double DevAlpPow10F64(uint32_t e) {
+    constexpr double kPow10[19] = {
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+    };
+    return (e <= TZDB_ALP_MAX_EXP) ? kPow10[e] : 1.0;
+}
+
+__device__ __forceinline__ double DevAlpDecodeF64(int64_t enc, uint32_t exp_e, uint32_t fac_f) {
+    double v = static_cast<double>(enc);
+    if (fac_f > 0u) v = v * DevAlpPow10F64(fac_f);
+    if (exp_e > 0u) v = v / DevAlpPow10F64(exp_e);
+    return v;
+}
+
+__global__ void BatchDecodeFixedAlpKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                          const uint8_t *inner_base, uint8_t *dst_vals,
+                                          uint32_t *d_err) {
+    __shared__ uint64_t s_tile[kDecodeTileRows];
+    __shared__ uint64_t s_scan[2][kBlockThreads];
+    __shared__ TzdbInnerAlpHeader s_hdr;
+    __shared__ uint64_t s_off_exc_pos;
+    __shared__ uint64_t s_off_exc_vals;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t j = static_cast<uint32_t>(blockIdx.x); j < num_jobs;
+         j += static_cast<uint32_t>(gridDim.x)) {
+        if (j != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        const FixedBatchJob job = jobs[j];
+        if (tid == 0u) {
+            s_bad = 0u;
+            if ((job.elem_bytes != 4u && job.elem_bytes != 8u) ||
+                job.in_len < sizeof(TzdbInnerAlpHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerAlpHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint32_t cnt = (hdr.sub_mode == TZDB_ALP_SUBMODE_FOR_BP)
+                                         ? hdr.num_rows
+                                         : ((hdr.num_rows > 1u) ? (hdr.num_rows - 1u) : 0u);
+                const uint64_t off_p = sizeof(hdr);
+                const uint64_t off_ep = off_p + ((static_cast<uint64_t>(hdr.packed_bytes) + 7ULL) & ~7ULL);
+                const uint64_t off_ev =
+                    off_ep + ((static_cast<uint64_t>(hdr.num_exceptions) * 4ULL + 7ULL) & ~7ULL);
+                const uint64_t dend =
+                    off_ev + static_cast<uint64_t>(hdr.num_exceptions) * static_cast<uint64_t>(job.elem_bytes);
+                const uint64_t need = (job.vbytes > 0u) ? (((dend + 7ULL) & ~7ULL) + job.vbytes) : dend;
+                if (hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    hdr.bit_width > 64u || hdr.exp_e > TZDB_ALP_MAX_EXP ||
+                    hdr.fac_f > TZDB_ALP_MAX_EXP || hdr.num_exceptions > hdr.num_rows ||
+                    hdr.sub_mode > TZDB_ALP_SUBMODE_DELTA_FOR_BP ||
+                    hdr.packed_bytes != DevBitpackBytesU64(cnt, hdr.bit_width) ||
+                    need > static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    s_hdr = hdr;
+                    s_off_exc_pos = off_ep;
+                    s_off_exc_vals = off_ev;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad != 0u) continue;
+
+        const TzdbInnerAlpHeader hdr = s_hdr;
+        const uint8_t *d_in = inner_base + job.in_off;
+        const uint8_t *packed = d_in + sizeof(TzdbInnerAlpHeader);
+        const uint32_t eb = job.elem_bytes;
+        uint64_t base_u = 0ULL;
+        __builtin_memcpy(&base_u, &hdr.base_val, 8u);
+
+        if (hdr.sub_mode == TZDB_ALP_SUBMODE_FOR_BP) {
+            for (uint32_t r = tid; r < job.row_count; r += kBlockThreads) {
+                const int64_t enc = static_cast<int64_t>(base_u + DevUnpackU64(packed, r, hdr.bit_width));
+                const double dv = DevAlpDecodeF64(enc, hdr.exp_e, hdr.fac_f);
+                uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                if (eb == 4u) {
+                    const float fv = static_cast<float>(dv);
+                    __builtin_memcpy(dst, &fv, 4u);
+                } else {
+                    __builtin_memcpy(dst, &dv, 8u);
+                }
+            }
+        } else {
+            uint64_t min_d = 0ULL;
+            __builtin_memcpy(&min_d, &hdr.min_delta, 8u);
+            uint64_t carry = base_u;
+            for (uint32_t base = 0u; base < job.row_count; base += kDecodeTileRows) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t r = base + local;
+                    uint64_t dv_step = 0ULL;
+                    if (r > 0u && r < job.row_count) {
+                        dv_step = min_d + DevUnpackU64(packed, r - 1u, hdr.bit_width);
+                    }
+                    s_tile[local] = dv_step;
+                }
+                __syncthreads();
+                const uint32_t b4 = tid * 4u;
+                const uint64_t v0 = s_tile[b4 + 0u];
+                const uint64_t v1 = v0 + s_tile[b4 + 1u];
+                const uint64_t v2 = v1 + s_tile[b4 + 2u];
+                const uint64_t v3 = v2 + s_tile[b4 + 3u];
+                uint64_t tile_total = 0ULL;
+                const uint64_t t_inc = DevBlockInclusiveScan256<uint64_t>(v3, tid, s_scan, &tile_total);
+                const uint64_t t_exc = carry + (t_inc - v3);
+                s_tile[b4 + 0u] = t_exc + v0;
+                s_tile[b4 + 1u] = t_exc + v1;
+                s_tile[b4 + 2u] = t_exc + v2;
+                s_tile[b4 + 3u] = t_exc + v3;
+                __syncthreads();
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t r = base + local;
+                    if (r < job.row_count) {
+                        const double dv = DevAlpDecodeF64(static_cast<int64_t>(s_tile[local]), hdr.exp_e, hdr.fac_f);
+                        uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                        if (eb == 4u) {
+                            const float fv = static_cast<float>(dv);
+                            __builtin_memcpy(dst, &fv, 4u);
+                        } else {
+                            __builtin_memcpy(dst, &dv, 8u);
+                        }
+                    }
+                }
+                __syncthreads();
+                carry += tile_total;
+            }
+        }
+        __syncthreads();
+
+        const uint8_t *exc_pos = d_in + s_off_exc_pos;
+        const uint8_t *exc_vals = d_in + s_off_exc_vals;
+        for (uint32_t e = tid; e < hdr.num_exceptions; e += kBlockThreads) {
+            const uint32_t pos = DevReadU32Le(exc_pos + static_cast<size_t>(e) * 4u);
+            if (pos >= job.row_count) {
+                (void)atomicExch(d_err, 1u);
+            } else {
+                uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(pos)) * eb;
+                const uint8_t *src = exc_vals + static_cast<size_t>(e) * eb;
+                DevCopyElem(dst, src, eb);
+            }
+        }
+    }
+}
+
+__global__ void BatchDecodeFixed128DeltaKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                               const uint8_t *inner_base, uint8_t *dst_vals,
+                                               uint32_t *d_err) {
+    __shared__ uint64_t s_tile[kDecodeTileRows];
+    __shared__ uint64_t s_scan[2][kBlockThreads];
+    __shared__ TzdbInnerFixed128DeltaHeader s_hdr;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t j = static_cast<uint32_t>(blockIdx.x); j < num_jobs;
+         j += static_cast<uint32_t>(gridDim.x)) {
+        if (j != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        const FixedBatchJob job = jobs[j];
+        if (tid == 0u) {
+            s_bad = 0u;
+            if (job.elem_bytes != 16u ||
+                job.in_len < sizeof(TzdbInnerFixed128DeltaHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerFixed128DeltaHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t dend =
+                    static_cast<uint64_t>(sizeof(hdr)) + static_cast<uint64_t>(hdr.payload_bytes);
+                const uint64_t need = (job.vbytes > 0u) ? (((dend + 7ULL) & ~7ULL) + job.vbytes) : dend;
+                bool ok = (hdr.num_rows == job.row_count && hdr.sub_mode <= TZDB_F128_SUBMODE_DICT_BS &&
+                           need <= static_cast<uint64_t>(job.in_len));
+                if (ok && hdr.sub_mode == TZDB_F128_SUBMODE_FOR_BP) {
+                    ok = (hdr.param0 <= 64u &&
+                          DevBitpackBytesU64(hdr.num_rows, hdr.param0) <= hdr.payload_bytes);
+                } else if (ok && hdr.sub_mode == TZDB_F128_SUBMODE_DELTA_FOR_BP) {
+                    const uint32_t nd = (hdr.num_rows > 1u) ? (hdr.num_rows - 1u) : 0u;
+                    ok = (hdr.param0 <= 64u &&
+                          16ULL + static_cast<uint64_t>(DevBitpackBytesU64(nd, hdr.param0)) <=
+                              hdr.payload_bytes);
+                } else if (ok && hdr.sub_mode == TZDB_F128_SUBMODE_BYTE_SPLIT) {
+                    ok = (hdr.param0 >= 1u && hdr.param0 <= 8u &&
+                          static_cast<uint64_t>(hdr.param0) * hdr.num_rows <= hdr.payload_bytes);
+                } else if (ok && hdr.sub_mode == TZDB_F128_SUBMODE_DICT_BS) {
+                    ok = (hdr.param0 >= 1u && hdr.param0 <= 65536u &&
+                          (hdr.param1 == 1u || hdr.param1 == 2u) &&
+                          static_cast<uint64_t>(hdr.param0) * 8ULL +
+                                  static_cast<uint64_t>(hdr.param1) * hdr.num_rows <=
+                              hdr.payload_bytes);
+                }
+                if (!ok) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    s_hdr = hdr;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad != 0u) continue;
+
+        const TzdbInnerFixed128DeltaHeader hdr = s_hdr;
+        const uint8_t *pay = inner_base + job.in_off + sizeof(TzdbInnerFixed128DeltaHeader);
+        const uint64_t scale = (hdr.scale_factor > 1ULL) ? hdr.scale_factor : 1ULL;
+        const uint64_t blo = hdr.base_lo;
+        const uint64_t bhi = hdr.base_hi;
+
+        auto store_u128 = [&](uint32_t r, uint64_t delta) {
+            const uint64_t ds = (scale > 1ULL) ? (delta * scale) : delta;
+            const uint64_t lo = blo + ds;
+            const uint64_t hi = bhi + ((lo < blo) ? 1ULL : 0ULL);
+            uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * 16u;
+            __builtin_memcpy(dst, &lo, 8u);
+            __builtin_memcpy(dst + 8u, &hi, 8u);
+        };
+
+        if (hdr.sub_mode == TZDB_F128_SUBMODE_FOR_BP) {
+            for (uint32_t r = tid; r < job.row_count; r += kBlockThreads) {
+                store_u128(r, DevUnpackU64(pay, r, hdr.param0));
+            }
+        } else if (hdr.sub_mode == TZDB_F128_SUBMODE_BYTE_SPLIT) {
+            const uint32_t ab = hdr.param0;
+            for (uint32_t r = tid; r < job.row_count; r += kBlockThreads) {
+                uint64_t delta = 0ULL;
+                for (uint32_t b = 0u; b < ab; ++b) {
+                    delta |= static_cast<uint64_t>(pay[static_cast<size_t>(b) * job.row_count + r])
+                             << (b * 8u);
+                }
+                store_u128(r, delta);
+            }
+        } else if (hdr.sub_mode == TZDB_F128_SUBMODE_DICT_BS) {
+            const uint32_t nd = hdr.param0;
+            const uint32_t cb = hdr.param1;
+            const uint8_t *cplanes = pay + static_cast<size_t>(nd) * 8u;
+            for (uint32_t r = tid; r < job.row_count; r += kBlockThreads) {
+                uint32_t code = static_cast<uint32_t>(cplanes[r]);
+                if (cb >= 2u) {
+                    code |= static_cast<uint32_t>(cplanes[static_cast<size_t>(job.row_count) + r])
+                            << 8u;
+                }
+                if (code >= nd) {
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    store_u128(r, DevReadU64Le(pay + static_cast<size_t>(code) * 8u));
+                }
+            }
+        } else {
+            const uint64_t first_d = DevReadU64Le(pay);
+            const uint64_t min_step = DevReadU64Le(pay + 8u);
+            const uint8_t *packed = pay + 16u;
+            uint64_t carry = first_d;
+            for (uint32_t base = 0u; base < job.row_count; base += kDecodeTileRows) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t r = base + local;
+                    uint64_t dv = 0ULL;
+                    if (r > 0u && r < job.row_count) {
+                        dv = min_step + DevUnpackU64(packed, r - 1u, hdr.param0);
+                    }
+                    s_tile[local] = dv;
+                }
+                __syncthreads();
+                const uint32_t b4 = tid * 4u;
+                const uint64_t v0 = s_tile[b4 + 0u];
+                const uint64_t v1 = v0 + s_tile[b4 + 1u];
+                const uint64_t v2 = v1 + s_tile[b4 + 2u];
+                const uint64_t v3 = v2 + s_tile[b4 + 3u];
+                uint64_t tile_total = 0ULL;
+                const uint64_t t_inc = DevBlockInclusiveScan256<uint64_t>(v3, tid, s_scan, &tile_total);
+                const uint64_t t_exc = carry + (t_inc - v3);
+                s_tile[b4 + 0u] = t_exc + v0;
+                s_tile[b4 + 1u] = t_exc + v1;
+                s_tile[b4 + 2u] = t_exc + v2;
+                s_tile[b4 + 3u] = t_exc + v3;
+                __syncthreads();
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t r = base + local;
+                    if (r < job.row_count) {
+                        store_u128(r, s_tile[local]);
+                    }
+                }
+                __syncthreads();
+                carry += tile_total;
+            }
+        }
+    }
+}
+
 __global__ void WarmupTzdbDecodeFixedNoopKernel() {}
 
 } // namespace
@@ -1002,6 +1317,8 @@ extern "C" int32_t tenzza_tzdb_decode_fixed_batch(const TzdbFixedDecodeChunkDesc
     std::vector<FixedBatchJob> dict_bp_jobs;
     std::vector<FixedBatchJob> bs_jobs;
     std::vector<FixedBatchJob> dict_bs_jobs;
+    std::vector<FixedBatchJob> alp_jobs;
+    std::vector<FixedBatchJob> f128_jobs;
 
     uint32_t val_tiles = 0u;
     uint32_t const_tiles = 0u;
@@ -1104,6 +1421,12 @@ extern "C" int32_t tenzza_tzdb_decode_fixed_batch(const TzdbFixedDecodeChunkDesc
             dict_bs_tiles += tiles;
             base.tile_end = dict_bs_tiles;
             dict_bs_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_ALP) {
+            base.tile_end = static_cast<uint32_t>(alp_jobs.size() + 1u);
+            alp_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_FIXED_128_DELTA) {
+            base.tile_end = static_cast<uint32_t>(f128_jobs.size() + 1u);
+            f128_jobs.push_back(base);
         } else {
             return TENZZA_CODEC_ERR_UNSUPPORTED;
         }
@@ -1111,7 +1434,8 @@ extern "C" int32_t tenzza_tzdb_decode_fixed_batch(const TzdbFixedDecodeChunkDesc
 
     const size_t total_jobs = val_jobs.size() + const_jobs.size() + raw_jobs.size() +
                               rle_jobs.size() + for_jobs.size() + delta_jobs.size() +
-                              dict_bp_jobs.size() + bs_jobs.size() + dict_bs_jobs.size();
+                              dict_bp_jobs.size() + bs_jobs.size() + dict_bs_jobs.size() +
+                              alp_jobs.size() + f128_jobs.size();
     if (total_jobs == 0u) {
         if (hipStreamSynchronize(stream) != hipSuccess) {
             (void)hipGetLastError();
@@ -1186,6 +1510,8 @@ extern "C" int32_t tenzza_tzdb_decode_fixed_batch(const TzdbFixedDecodeChunkDesc
     const size_t off_dict_bp = append_group(dict_bp_jobs);
     const size_t off_bs = append_group(bs_jobs);
     const size_t off_dict_bs = append_group(dict_bs_jobs);
+    const size_t off_alp = append_group(alp_jobs);
+    const size_t off_f128 = append_group(f128_jobs);
 
     const size_t jobs_bytes = all_jobs.size() * sizeof(FixedBatchJob);
     if (!ws.d_fixed_jobs.Ensure(all_jobs.size()) || !ws.d_err.Ensure(1u) ||
@@ -1265,6 +1591,20 @@ extern "C" int32_t tenzza_tzdb_decode_fixed_batch(const TzdbFixedDecodeChunkDesc
         BatchDecodeFixedDictByteSplitKernel<<<grid, kBlockThreads, 0, stream>>>(
             ws.d_fixed_jobs.ptr + off_dict_bs, static_cast<uint32_t>(dict_bs_jobs.size()),
             dict_bs_tiles, inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!alp_jobs.empty()) {
+        const uint32_t grid =
+            std::min<uint32_t>(static_cast<uint32_t>(alp_jobs.size()), kMaxGridBlocks);
+        BatchDecodeFixedAlpKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_alp, static_cast<uint32_t>(alp_jobs.size()), inner_dev_base,
+            d_dst_vals, ws.d_err.ptr);
+    }
+    if (!f128_jobs.empty()) {
+        const uint32_t grid =
+            std::min<uint32_t>(static_cast<uint32_t>(f128_jobs.size()), kMaxGridBlocks);
+        BatchDecodeFixed128DeltaKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_f128, static_cast<uint32_t>(f128_jobs.size()), inner_dev_base,
+            d_dst_vals, ws.d_err.ptr);
     }
 
     uint32_t h_err = 0u;
@@ -1350,6 +1690,8 @@ struct TzdbFixedAsyncSession {
     std::vector<tenzza::storage::tzdb::FixedBatchJob> dict_bp_jobs;
     std::vector<tenzza::storage::tzdb::FixedBatchJob> bs_jobs;
     std::vector<tenzza::storage::tzdb::FixedBatchJob> dict_bs_jobs;
+    std::vector<tenzza::storage::tzdb::FixedBatchJob> alp_jobs;
+    std::vector<tenzza::storage::tzdb::FixedBatchJob> f128_jobs;
     std::vector<tenzza::storage::tzdb::FixedBatchJob> all_jobs;
 
     ~TzdbFixedAsyncSession() {
@@ -1513,6 +1855,8 @@ int32_t TzdbFixedAsyncEnqueueWave(void *session_opaque, int ring_slot,
     sess->dict_bp_jobs.clear();
     sess->bs_jobs.clear();
     sess->dict_bs_jobs.clear();
+    sess->alp_jobs.clear();
+    sess->f128_jobs.clear();
 
     uint32_t val_tiles = 0u, const_tiles = 0u, raw_tiles = 0u, rle_tiles = 0u;
     uint32_t for_tiles = 0u, dict_bp_tiles = 0u, bs_tiles = 0u, dict_bs_tiles = 0u;
@@ -1609,6 +1953,12 @@ int32_t TzdbFixedAsyncEnqueueWave(void *session_opaque, int ring_slot,
             dict_bs_tiles += tiles;
             base.tile_end = dict_bs_tiles;
             sess->dict_bs_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_ALP) {
+            base.tile_end = static_cast<uint32_t>(sess->alp_jobs.size() + 1u);
+            sess->alp_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_FIXED_128_DELTA) {
+            base.tile_end = static_cast<uint32_t>(sess->f128_jobs.size() + 1u);
+            sess->f128_jobs.push_back(base);
         } else {
             return TENZZA_CODEC_ERR_UNSUPPORTED;
         }
@@ -1618,7 +1968,8 @@ int32_t TzdbFixedAsyncEnqueueWave(void *session_opaque, int ring_slot,
                               sess->raw_jobs.size() + sess->rle_jobs.size() +
                               sess->for_jobs.size() + sess->delta_jobs.size() +
                               sess->dict_bp_jobs.size() + sess->bs_jobs.size() +
-                              sess->dict_bs_jobs.size();
+                              sess->dict_bs_jobs.size() + sess->alp_jobs.size() +
+                              sess->f128_jobs.size();
     if (total_jobs == 0u) return TENZZA_CODEC_OK;
     if (total_jobs > sess->job_stride) return TENZZA_CODEC_ERR_INVALID_ARG;
 
@@ -1642,6 +1993,8 @@ int32_t TzdbFixedAsyncEnqueueWave(void *session_opaque, int ring_slot,
     const size_t off_dict_bp = append_group(sess->dict_bp_jobs);
     const size_t off_bs = append_group(sess->bs_jobs);
     const size_t off_dict_bs = append_group(sess->dict_bs_jobs);
+    const size_t off_alp = append_group(sess->alp_jobs);
+    const size_t off_f128 = append_group(sess->f128_jobs);
 
     FixedBatchJob *d_slot_jobs =
         ws.d_fixed_jobs.ptr + static_cast<size_t>(slot) * sess->job_stride;
@@ -1715,6 +2068,20 @@ int32_t TzdbFixedAsyncEnqueueWave(void *session_opaque, int ring_slot,
         BatchDecodeFixedDictByteSplitKernel<<<grid, kBlockThreads, 0, stream>>>(
             d_slot_jobs + off_dict_bs, static_cast<uint32_t>(sess->dict_bs_jobs.size()),
             dict_bs_tiles, inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!sess->alp_jobs.empty()) {
+        const uint32_t grid =
+            std::min<uint32_t>(static_cast<uint32_t>(sess->alp_jobs.size()), kMaxGridBlocks);
+        BatchDecodeFixedAlpKernel<<<grid, kBlockThreads, 0, stream>>>(
+            d_slot_jobs + off_alp, static_cast<uint32_t>(sess->alp_jobs.size()), inner_dev_base,
+            d_dst_vals, ws.d_err.ptr);
+    }
+    if (!sess->f128_jobs.empty()) {
+        const uint32_t grid =
+            std::min<uint32_t>(static_cast<uint32_t>(sess->f128_jobs.size()), kMaxGridBlocks);
+        BatchDecodeFixed128DeltaKernel<<<grid, kBlockThreads, 0, stream>>>(
+            d_slot_jobs + off_f128, static_cast<uint32_t>(sess->f128_jobs.size()), inner_dev_base,
+            d_dst_vals, ws.d_err.ptr);
     }
     if (hipGetLastError() != hipSuccess ||
         hipEventRecord(sess->slot_done[slot], stream) != hipSuccess) {

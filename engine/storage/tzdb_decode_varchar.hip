@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // GPU `.tzdb` (`TZDB0001`) batched VARCHAR inner decoder (direct to LOCAL_DICT).
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/tzdb_codec_internal.hpp"
 
 namespace tenzza::storage::tzdb {
@@ -1247,6 +1248,287 @@ __global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uin
     }
 }
 
+
+__device__ __forceinline__ uint64_t DevFsstBlockInclusiveScan256(uint64_t val, uint32_t tid,
+                                                                 uint64_t s_scan[2][kBlockThreads],
+                                                                 uint64_t *out_total) {
+    uint32_t src = 0u;
+    uint32_t dst = 1u;
+    s_scan[src][tid] = val;
+    __syncthreads();
+    for (uint32_t off = 1u; off < kBlockThreads; off <<= 1u) {
+        const uint64_t prev = (tid >= off) ? s_scan[src][tid - off] : 0ULL;
+        s_scan[dst][tid] = s_scan[src][tid] + prev;
+        __syncthreads();
+        const uint32_t tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    if (out_total) *out_total = s_scan[src][kBlockThreads - 1u];
+    const uint64_t res = s_scan[src][tid];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ uint32_t DevFsstReadLen(const uint8_t *p, uint32_t idx, uint8_t w) {
+    if (w == 1u) return static_cast<uint32_t>(p[idx]);
+    if (w == 2u) {
+        const size_t off = static_cast<size_t>(idx) * 2u;
+        return static_cast<uint32_t>(p[off]) | (static_cast<uint32_t>(p[off + 1u]) << 8u);
+    }
+    return DevReadU32Le(p + static_cast<size_t>(idx) * 4u);
+}
+
+__global__ void BatchDecodeVarcharFsstKernel(
+    const VarcharBatchJob *jobs, uint32_t num_jobs, const uint8_t *inner_base,
+    uint8_t *d_bytes, uint32_t *d_ends, uint32_t *d_codes, uint32_t *d_weights,
+    uint64_t *d_hash, uint16_t *d_len, VarcharBatchMetaOut *d_vmeta_out, uint32_t *d_err) {
+    __shared__ TzdbInnerVarcharFsstHeader s_hdr;
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint64_t s_rlen[kDecodeTileRows];
+    __shared__ uint64_t s_clen[kDecodeTileRows];
+    __shared__ uint64_t s_scan[2][kBlockThreads];
+    __shared__ uint64_t s_off_sym;
+    __shared__ uint64_t s_off_rlens;
+    __shared__ uint64_t s_off_clens;
+    __shared__ uint64_t s_off_pay;
+    __shared__ uint32_t s_status;
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t j = static_cast<uint32_t>(blockIdx.x); j < num_jobs;
+         j += static_cast<uint32_t>(gridDim.x)) {
+        if (j != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        const VarcharBatchJob job = jobs[j];
+        const uint8_t vmode = static_cast<uint8_t>(job.flags & 0xFFu);
+        const uint32_t vbytes =
+            (vmode == TZDB_VAL_BITMASK) ? (((job.row_count + 63u) / 64u) * 8u) : 0u;
+        const uint8_t *d_in = inner_base + job.in_off;
+
+        if (tx == 0u) {
+            s_status = 0u;
+            if (job.in_len < sizeof(TzdbInnerVarcharFsstHeader) + vbytes) {
+                s_status = 1u;
+                (void)atomicOr(d_err, 1u);
+            } else {
+                TzdbInnerVarcharFsstHeader hdr{};
+                __builtin_memcpy(&hdr, d_in, sizeof(hdr));
+                const bool w_ok =
+                    (hdr.raw_len_bytes == 1u || hdr.raw_len_bytes == 2u || hdr.raw_len_bytes == 4u) &&
+                    (hdr.num_symbols == 0u
+                         ? (hdr.comp_len_bytes == 0u)
+                         : (hdr.comp_len_bytes == 1u || hdr.comp_len_bytes == 2u ||
+                            hdr.comp_len_bytes == 4u));
+                const uint64_t off_p = sizeof(hdr);
+                const uint64_t off_s = off_p + ((static_cast<uint64_t>(hdr.prefix_len) + 7ULL) & ~7ULL);
+                const uint64_t off_rl =
+                    off_s + ((hdr.num_symbols > 0u) ? static_cast<uint64_t>(TZDB_FSST_TABLE_BYTES) : 0ULL);
+                const uint64_t off_cl =
+                    off_rl + ((static_cast<uint64_t>(hdr.num_rows) * hdr.raw_len_bytes + 7ULL) & ~7ULL);
+                const uint64_t off_pay =
+                    off_cl + ((hdr.num_symbols > 0u)
+                                  ? ((static_cast<uint64_t>(hdr.num_rows) * hdr.comp_len_bytes + 7ULL) & ~7ULL)
+                                  : 0ULL);
+                const uint64_t dend = off_pay + static_cast<uint64_t>(hdr.total_comp_bytes);
+                const uint64_t need = (vbytes > 0u) ? (((dend + 7ULL) & ~7ULL) + vbytes) : dend;
+                if (hdr.num_rows != job.row_count || hdr.num_symbols > 255u || !w_ok ||
+                    need > static_cast<uint64_t>(job.in_len)) {
+                    s_status = 1u;
+                    (void)atomicOr(d_err, 1u);
+                } else if ((job.flags & 0x100u) != 0u &&
+                           ((job.row_count + 1u) != job.dict_entries ||
+                            hdr.total_raw_bytes != job.bytes_len)) {
+                    s_status = 2u;
+                    (void)atomicOr(d_err, 2u);
+                } else {
+                    s_hdr = hdr;
+                    s_off_sym = off_s;
+                    s_off_rlens = off_rl;
+                    s_off_clens = off_cl;
+                    s_off_pay = off_pay;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const TzdbInnerVarcharFsstHeader hdr = s_hdr;
+        if (hdr.num_symbols > 0u) {
+            const uint8_t *sym_src = d_in + s_off_sym;
+            uint64_t sw = 0ULL;
+            __builtin_memcpy(&sw, sym_src + 256u + static_cast<size_t>(tx) * 8u, 8u);
+            s_fsst.sym[tx] = sw;
+            s_fsst.slen[tx] = sym_src[tx];
+        }
+        __syncthreads();
+
+        const uint8_t *prefix_ptr = d_in + sizeof(TzdbInnerVarcharFsstHeader);
+        const uint8_t *rlens_ptr = d_in + s_off_rlens;
+        const uint8_t *clens_ptr = (hdr.num_symbols > 0u) ? (d_in + s_off_clens) : nullptr;
+        const uint8_t *pay = d_in + s_off_pay;
+        const uint8_t *vptr = (vmode == TZDB_VAL_BITMASK) ? (d_in + (job.in_len - vbytes)) : nullptr;
+
+        uint8_t *rg_bytes = d_bytes ? (d_bytes + job.bytes_off) : nullptr;
+        uint32_t *rg_ends = d_ends + job.dict_ends_off;
+        uint32_t *rg_codes = d_codes ? (d_codes + job.codes_off) : nullptr;
+        uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
+        uint64_t *rg_hash = d_hash ? (d_hash + job.dict_ends_off) : nullptr;
+        uint16_t *rg_len = d_len ? (d_len + job.dict_ends_off) : nullptr;
+
+        if (tx == 0u) {
+            rg_ends[0] = 0u;
+            if (rg_hash) rg_hash[0] = 0ULL;
+            if (rg_len) rg_len[0] = 0xFFFFu;
+            if (d_vmeta_out != nullptr) {
+                d_vmeta_out[job.orig_idx].empty_code = static_cast<uint32_t>(TZDB_NO_EMPTY_CODE);
+                d_vmeta_out[job.orig_idx].has_null = (vmode == TZDB_VAL_BITMASK) ? 1u : 0u;
+                d_vmeta_out[job.orig_idx].bit_width = DevBitsRequiredU32(job.row_count);
+                d_vmeta_out[job.orig_idx]._pad = 0u;
+            }
+        }
+
+        uint64_t raw_carry = 0ULL;
+        uint64_t comp_carry = 0ULL;
+        const uint64_t tot_raw_u64 = static_cast<uint64_t>(hdr.total_raw_bytes);
+        const uint64_t tot_comp_u64 = static_cast<uint64_t>(hdr.total_comp_bytes);
+        for (uint32_t base = 0u; base < job.row_count; base += kDecodeTileRows) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t local = tx + k * kBlockThreads;
+                const uint32_t r = base + local;
+                uint32_t rl = 0u;
+                uint32_t cl = 0u;
+                if (r < job.row_count) {
+                    const bool valid =
+                        (vmode != TZDB_VAL_ALL_NULL) &&
+                        (vmode != TZDB_VAL_BITMASK || vptr == nullptr || DevValidBitBytes(vptr, r));
+                    rl = DevFsstReadLen(rlens_ptr, r, hdr.raw_len_bytes);
+                    if (hdr.num_symbols > 0u) {
+                        cl = DevFsstReadLen(clens_ptr, r, hdr.comp_len_bytes);
+                    } else if (valid) {
+                        cl = (rl >= hdr.prefix_len) ? (rl - hdr.prefix_len) : 0u;
+                    }
+                    if (rl > hdr.total_raw_bytes || cl > hdr.total_comp_bytes) {
+                        (void)atomicOr(d_err, 1u);
+                        rl = 0u;
+                        cl = 0u;
+                    }
+                }
+                s_rlen[local] = static_cast<uint64_t>(rl);
+                s_clen[local] = static_cast<uint64_t>(cl);
+            }
+            __syncthreads();
+
+            const uint32_t b4 = tx * 4u;
+            const uint64_t r0 = s_rlen[b4 + 0u];
+            const uint64_t r1 = r0 + s_rlen[b4 + 1u];
+            const uint64_t r2 = r1 + s_rlen[b4 + 2u];
+            const uint64_t r3 = r2 + s_rlen[b4 + 3u];
+            uint64_t r_tile_tot = 0ULL;
+            const uint64_t r_inc = DevFsstBlockInclusiveScan256(r3, tx, s_scan, &r_tile_tot);
+            const uint64_t r_exc = raw_carry + (r_inc - r3);
+            s_rlen[b4 + 0u] = r_exc + r0;
+            s_rlen[b4 + 1u] = r_exc + r1;
+            s_rlen[b4 + 2u] = r_exc + r2;
+            s_rlen[b4 + 3u] = r_exc + r3;
+
+            const uint64_t c0 = s_clen[b4 + 0u];
+            const uint64_t c1 = c0 + s_clen[b4 + 1u];
+            const uint64_t c2 = c1 + s_clen[b4 + 2u];
+            const uint64_t c3 = c2 + s_clen[b4 + 3u];
+            uint64_t c_tile_tot = 0ULL;
+            const uint64_t c_inc = DevFsstBlockInclusiveScan256(c3, tx, s_scan, &c_tile_tot);
+            const uint64_t c_exc = comp_carry + (c_inc - c3);
+            s_clen[b4 + 0u] = c_exc + c0;
+            s_clen[b4 + 1u] = c_exc + c1;
+            s_clen[b4 + 2u] = c_exc + c2;
+            s_clen[b4 + 3u] = c_exc + c3;
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t local = tx + k * kBlockThreads;
+                const uint32_t r = base + local;
+                if (r < job.row_count) {
+                    const uint64_t raw_end = s_rlen[local];
+                    const uint64_t raw_beg = (local == 0u) ? raw_carry : s_rlen[local - 1u];
+                    const uint64_t comp_end = s_clen[local];
+                    const uint64_t comp_beg = (local == 0u) ? comp_carry : s_clen[local - 1u];
+                    const bool bounds_ok =
+                        (raw_beg <= raw_end && comp_beg <= comp_end &&
+                         raw_end <= tot_raw_u64 && comp_end <= tot_comp_u64);
+                    const uint32_t rlen = bounds_ok ? static_cast<uint32_t>(raw_end - raw_beg) : 0u;
+                    const uint32_t clen = bounds_ok ? static_cast<uint32_t>(comp_end - comp_beg) : 0u;
+                    const uint32_t e = r + 1u;
+                    const bool valid =
+                        (vmode != TZDB_VAL_ALL_NULL) &&
+                        (vmode != TZDB_VAL_BITMASK || vptr == nullptr || DevValidBitBytes(vptr, r));
+                    rg_ends[e] = bounds_ok ? static_cast<uint32_t>(raw_end) : 0u;
+                    uint8_t *dst_ptr = nullptr;
+                    if (!bounds_ok) {
+                        (void)atomicOr(d_err, 1u);
+                    } else if (!valid) {
+                        if (rlen != 0u) (void)atomicOr(d_err, 1u);
+                    } else if (rlen < hdr.prefix_len) {
+                        (void)atomicOr(d_err, 1u);
+                    } else if (rlen > 0u) {
+                        dst_ptr = rg_bytes + (tot_raw_u64 - raw_end);
+                        for (uint32_t pi = 0u; pi < hdr.prefix_len; ++pi) {
+                            dst_ptr[pi] = prefix_ptr[pi];
+                        }
+                        uint32_t cur = hdr.prefix_len;
+                        if (hdr.num_symbols == 0u) {
+                            const uint32_t cb32 = static_cast<uint32_t>(comp_beg);
+                            for (uint32_t si = 0u; si < clen; ++si) {
+                                dst_ptr[cur++] = pay[cb32 + si];
+                            }
+                        } else {
+                            uint32_t p = static_cast<uint32_t>(comp_beg);
+                            const uint32_t ce32 = static_cast<uint32_t>(comp_end);
+                            while (p < ce32) {
+                                const uint8_t code = pay[p++];
+                                if (code == TZDB_FSST_ESCAPE_CODE) {
+                                    if (p >= ce32 || cur >= rlen) {
+                                        (void)atomicOr(d_err, 1u);
+                                        break;
+                                    }
+                                    dst_ptr[cur++] = pay[p++];
+                                } else {
+                                    if (code >= hdr.num_symbols) {
+                                        (void)atomicOr(d_err, 1u);
+                                        break;
+                                    }
+                                    const uint32_t sl = static_cast<uint32_t>(s_fsst.slen[code]);
+                                    if (sl == 0u || sl > 8u || sl > rlen - cur) {
+                                        (void)atomicOr(d_err, 1u);
+                                        break;
+                                    }
+                                    uint64_t sw = s_fsst.sym[code];
+                                    for (uint32_t si = 0u; si < sl; ++si) {
+                                        dst_ptr[cur++] = static_cast<uint8_t>(sw & 0xFFu);
+                                        sw >>= 8u;
+                                    }
+                                }
+                            }
+                        }
+                        if (cur != rlen) (void)atomicOr(d_err, 1u);
+                    }
+                    if (rg_hash) rg_hash[e] = (dst_ptr != nullptr && rlen > 0u) ? DevHashBytes64(dst_ptr, rlen) : 0ULL;
+                    if (rg_len) rg_len[e] = DevEncodeVNativeLen((bounds_ok && valid && rlen >= hdr.prefix_len) ? rlen : 0u);
+                    const uint32_t code = valid ? e : 0u;
+                    if (rg_codes) rg_codes[r] = code;
+                    if (rg_weights) (void)atomicAdd(&rg_weights[code], 1u);
+                }
+            }
+            __syncthreads();
+            raw_carry += r_tile_tot;
+            comp_carry += c_tile_tot;
+        }
+        if (tx == 0u && (raw_carry != tot_raw_u64 || comp_carry != tot_comp_u64)) {
+            (void)atomicOr(d_err, 1u);
+        }
+    }
+}
+
 __global__ void WarmupTzdbDecodeVarcharNoopKernel() {}
 
 } // namespace
@@ -1416,6 +1698,11 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
                     can_skip_hdr = false;
                     break;
                 }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_FSST) {
+                if (c.dict_entries != c.row_count + 1u) {
+                    can_skip_hdr = false;
+                    break;
+                }
             } else {
                 return TENZZA_CODEC_ERR_UNSUPPORTED;
             }
@@ -1464,6 +1751,7 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
         std::vector<VarcharBatchJob> const_jobs;
         std::vector<VarcharBatchJob> raw_jobs;
         std::vector<VarcharBatchJob> fc_jobs;
+        std::vector<VarcharBatchJob> fsst_jobs;
         uint32_t sub_row_tiles = 0u;
         uint32_t sub_byte_tiles = 0u;
         uint32_t sub_entry_tiles = 0u;
@@ -1592,6 +1880,28 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
                     meta.bit_width = tzdb_bits_required_u64(c.row_count);
                     meta.bytes_len = rh.total_bytes;
                 }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_FSST) {
+                if (skip_hdr) {
+                    meta.dict_entries = c.row_count + 1u;
+                    meta.bytes_len = c.total_dict_bytes;
+                } else {
+                    const uint32_t vbytes = (c.validity_mode == TZDB_VAL_BITMASK)
+                                                ? tzdb_valid_bitmask_bytes(c.row_count)
+                                                : 0u;
+                    if (in_len < sizeof(TzdbInnerVarcharFsstHeader) + vbytes) {
+                        return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    TzdbInnerVarcharFsstHeader fh{};
+                    std::memcpy(&fh, h_hdr, 24u);
+                    if (fh.num_rows != c.row_count || fh.num_symbols > 255u) {
+                        return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    meta.dict_entries = c.row_count + 1u;
+                    meta.empty_code = TZDB_NO_EMPTY_CODE;
+                    meta.has_null = (c.validity_mode == TZDB_VAL_BITMASK) ? 1u : 0u;
+                    meta.bit_width = tzdb_bits_required_u64(c.row_count);
+                    meta.bytes_len = fh.total_raw_bytes;
+                }
             } else if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
                 if (skip_hdr) {
                     meta.dict_entries = c.dict_entries;
@@ -1681,6 +1991,9 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
                 raw_row_tiles += rtiles;
                 job.row_tile_end = raw_row_tiles;
                 raw_jobs.push_back(job);
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_FSST) {
+                job.row_tile_end = static_cast<uint32_t>(fsst_jobs.size() + 1u);
+                fsst_jobs.push_back(job);
             } else {
                 const uint32_t rtiles =
                     (c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows;
@@ -1778,7 +2091,8 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
 
         // Pack all VARCHAR job groups into ONE descriptor array and upload with ONE H2D.
         all_jobs.clear();
-        all_jobs.reserve(sub_jobs.size() + const_jobs.size() + raw_jobs.size() + fc_jobs.size());
+        all_jobs.reserve(sub_jobs.size() + const_jobs.size() + raw_jobs.size() + fc_jobs.size() +
+                         fsst_jobs.size());
         auto append_vgroup = [&](const std::vector<VarcharBatchJob> &g) -> size_t {
             const size_t off = all_jobs.size();
             all_jobs.insert(all_jobs.end(), g.begin(), g.end());
@@ -1788,6 +2102,7 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
         const size_t off_const = append_vgroup(const_jobs);
         const size_t off_raw = append_vgroup(raw_jobs);
         const size_t off_fc = append_vgroup(fc_jobs);
+        const size_t off_fsst = append_vgroup(fsst_jobs);
 
         if (!all_jobs.empty()) {
             const size_t jobs_bytes = all_jobs.size() * sizeof(VarcharBatchJob);
@@ -1856,6 +2171,14 @@ extern "C" int32_t tenzza_tzdb_decode_varchar_batch(const TzdbVarcharDecodeChunk
                     ws.d_varchar_jobs.ptr + off_fc, static_cast<uint32_t>(fc_jobs.size()),
                     fc_row_tiles, inner_dev_base, d_codes, d_weights, d_err);
             }
+        }
+        if (!fsst_jobs.empty()) {
+            const uint32_t fgrid =
+                std::min<uint32_t>(static_cast<uint32_t>(fsst_jobs.size()), kMaxGridBlocks);
+            BatchDecodeVarcharFsstKernel<<<fgrid, kBlockThreads, 0, stream>>>(
+                ws.d_varchar_jobs.ptr + off_fsst, static_cast<uint32_t>(fsst_jobs.size()),
+                inner_dev_base, d_bytes, d_ends, d_codes, d_weights, d_hash, d_len, d_vmeta_out,
+                d_err);
         }
 
         const size_t meta_bytes = meta_u32_count * sizeof(uint32_t);

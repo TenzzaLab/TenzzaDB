@@ -876,7 +876,8 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
                     cap_bytes += static_cast<uint64_t>(c.uncompressed_bytes);
                     all_sizes_exact = false;
                 }
-            } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW ||
+                       c.inner_codec == TZDB_INNER_VARCHAR_FSST) {
                 if (static_cast<uint64_t>(c.row_count) + 1ULL >= kVNativeMaxLocalId) return nullptr;
                 cap_entries += static_cast<uint64_t>(c.row_count) + 1ULL;
                 if (c.dict_entries > 0u) {
@@ -1186,7 +1187,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
         d.valid_off = 0ULL;
         d.valid_bytes = 0u;
 
-        if (c.validity_mode != TZDB_VAL_ALL_NULL && c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+        if (c.validity_mode != TZDB_VAL_ALL_NULL && (c.inner_codec == TZDB_INNER_VARCHAR_RAW || c.inner_codec == TZDB_INNER_VARCHAR_FSST)) {
             h_is_raw[s] = 1u;
         }
         seg_row_cursor += static_cast<uint64_t>(m.row_count);
@@ -1445,6 +1446,15 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         if (hipSetDevice(0) != hipSuccess) return nullptr;
     }
 
+    bool has_fsst_chunks = false;
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        if (chunks[i].validity_mode != TZDB_VAL_ALL_NULL &&
+            chunks[i].inner_codec == TZDB_INNER_VARCHAR_FSST) {
+            has_fsst_chunks = true;
+            break;
+        }
+    }
+
     uint64_t accum_rows = 0ULL;
     uint64_t cap_bytes = 0ULL;
     uint64_t cap_entries = 0ULL;
@@ -1473,7 +1483,8 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
             cap_entries += static_cast<uint64_t>(c.dict_entries);
             cap_bytes += static_cast<uint64_t>(c.total_dict_bytes);
             max_seg_entries = c.dict_entries;
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+        } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW ||
+                   c.inner_codec == TZDB_INNER_VARCHAR_FSST) {
             if (static_cast<uint64_t>(c.row_count) + 1ULL >= kVNativeMaxLocalId) return nullptr;
             cap_entries += static_cast<uint64_t>(c.row_count) + 1ULL;
             cap_bytes += (c.dict_entries > 0u) ? static_cast<uint64_t>(c.total_dict_bytes)
@@ -1482,7 +1493,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         } else {
             return nullptr;
         }
-        const uint8_t bw = ComputeVNativeCodeBitWidth(max_seg_entries);
+        const uint8_t bw = has_fsst_chunks ? 32u : ComputeVNativeCodeBitWidth(max_seg_entries);
         const uint64_t pbytes =
             (bw == 0u) ? 0ULL
                        : (((static_cast<uint64_t>(c.row_count) * static_cast<uint64_t>(bw) + 31ULL) /
@@ -1595,7 +1606,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
 
     // Check whether all chunks provide exact dict_entries/total_dict_bytes metadata so the
     // 4-stage zero-per-wave-sync compressed pipeline can defer VarcharBatchMetaOut readback once.
-    bool all_can_skip_hdr = true;
+    bool all_can_skip_hdr = !has_fsst_chunks;
     for (uint32_t i = 0u; i < num_segs; ++i) {
         const auto &c = chunks[i];
         if (c.validity_mode == TZDB_VAL_ALL_NULL) continue;
@@ -1646,7 +1657,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
             }
         }
     } sess_guard;
-    if (!all_can_skip_hdr) {
+    if (!all_can_skip_hdr && !has_fsst_chunks) {
         sess_guard.sess = TzdbVarcharAsyncBegin(max_wave_segs, static_cast<void *>(lease.stream));
         if (!sess_guard.sess) return nullptr;
     }
@@ -1846,7 +1857,39 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
             }
 
             pipe.MarkDirty();
-            if (sess3_guard.sess != nullptr) {
+            if (has_fsst_chunks) {
+                if (hipStreamSynchronize(lease.stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
+                }
+                for (int k = 0; k < kVNativePipeRingSlots; ++k) slot_compute_pending[k] = false;
+                if (got_bytes > 0u &&
+                    hipMemcpyAsync(d_src[s], ring.buf[s], got_bytes, hipMemcpyHostToDevice,
+                                   lease.stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
+                }
+                ::TzdbVarcharDecodedBatchOut bout{};
+                bout.d_bytes = col->d_bytes + batch_bytes_off;
+                bout.bytes_cap = static_cast<size_t>(cap_bytes - batch_bytes_off);
+                bout.d_dict_ends = col->d_idx + batch_entries_off;
+                bout.dict_ends_cap = static_cast<size_t>(cap_entries - batch_entries_off);
+                bout.d_codes = reinterpret_cast<uint32_t *>(col->d_packed) + batch_rows_off;
+                bout.codes_cap = static_cast<size_t>(total_rows - batch_rows_off);
+                bout.d_dict_weights = col->d_local_weights + batch_entries_off;
+                bout.out_rg_meta = h_rg_meta.data() + wr.c0;
+                const int32_t dec_rc = tenzza_tzdb_decode_varchar_batch(
+                    batch_descs.data(), batch_n, d_src[s], got_bytes, &bout,
+                    TENZZA_CODEC_FLAG_SRC_DEVICE | TENZZA_CODEC_FLAG_DST_DEVICE,
+                    static_cast<void *>(lease.stream));
+                if (dec_rc != TENZZA_CODEC_OK) return nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(rs.mu);
+                    rs.need_h2d_wait[s] = false;
+                    rs.ready[s] = false;
+                    rs.cv.notify_all();
+                }
+            } else if (sess3_guard.sess != nullptr) {
                 // 4-stage zero-sync async pipeline for BOTH uncompressed AND compressed-outer
                 // (LZ4/RANS/LZ4_RANS/Snappy/Zstd) VARCHAR waves:
                 //   NVMe N+2 || H2D N+1 (copy_stream) || GPU outer-decomp + inner-decode +
@@ -2056,7 +2099,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         d.fsst_row_off = 0ULL;
         d.valid_off = 0ULL;
         d.valid_bytes = 0u;
-        if (c.validity_mode != TZDB_VAL_ALL_NULL && c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+        if (c.validity_mode != TZDB_VAL_ALL_NULL && (c.inner_codec == TZDB_INNER_VARCHAR_RAW || c.inner_codec == TZDB_INNER_VARCHAR_FSST)) {
             h_is_raw[s] = 1u;
         }
         seg_row_cursor += static_cast<uint64_t>(m.row_count);

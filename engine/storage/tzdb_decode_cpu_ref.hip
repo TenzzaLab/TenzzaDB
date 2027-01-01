@@ -393,7 +393,8 @@ extern "C" int32_t tenzza_cpu_tzdb_decode_fixed_chunk(const TzdbFixedDecodeChunk
         TzdbInnerRleHeader hdr{};
         if (in_len < sizeof(hdr) + vbytes) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
         std::memcpy(&hdr, in, sizeof(hdr));
-        const uint32_t vals_padded = tzdb_align_up_u32(hdr.num_runs * eb, 4u);
+        const uint64_t vals_padded =
+            tzdb_align_up_u64(static_cast<uint64_t>(hdr.num_runs) * static_cast<uint64_t>(eb), 4u);
         const uint64_t need = sizeof(hdr) + vals_padded + static_cast<uint64_t>(hdr.num_runs) * 4ULL;
         if (hdr.num_runs == 0u || hdr.num_rows != desc->row_count || hdr.elem_bytes != eb ||
             need + vbytes > in_len) {
@@ -404,7 +405,7 @@ extern "C" int32_t tenzza_cpu_tzdb_decode_fixed_chunk(const TzdbFixedDecodeChunk
         uint32_t row = 0u;
         for (uint32_t run = 0u; run < hdr.num_runs; ++run) {
             const uint32_t rlen = tzdb_read_u32_le(lens + static_cast<size_t>(run) * 4u);
-            if (rlen > desc->row_count - row) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            if (rlen == 0u || rlen > desc->row_count - row) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
             const uint8_t *vp = vals + static_cast<size_t>(run) * eb;
             for (uint32_t k = 0u; k < rlen; ++k) {
                 std::memcpy(out + static_cast<size_t>(row + k) * eb, vp, eb);
@@ -546,6 +547,163 @@ extern "C" int32_t tenzza_cpu_tzdb_decode_fixed_chunk(const TzdbFixedDecodeChunk
                         eb);
         }
         return TENZZA_CODEC_OK;
+    }
+    if (desc->inner_codec == TZDB_INNER_ALP) {
+        if (eb != 4u && eb != 8u) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        TzdbInnerAlpHeader hdr{};
+        if (in_len < sizeof(hdr) + vbytes) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        std::memcpy(&hdr, in, sizeof(hdr));
+        if (hdr.num_rows != desc->row_count || hdr.elem_bytes != eb || hdr.bit_width > 64u ||
+            hdr.exp_e > TZDB_ALP_MAX_EXP || hdr.fac_f > TZDB_ALP_MAX_EXP ||
+            hdr.num_exceptions > hdr.num_rows || hdr.sub_mode > TZDB_ALP_SUBMODE_DELTA_FOR_BP) {
+            return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        }
+        const uint32_t count =
+            (hdr.sub_mode == TZDB_ALP_SUBMODE_FOR_BP)
+                ? hdr.num_rows
+                : ((hdr.num_rows > 1u) ? (hdr.num_rows - 1u) : 0u);
+        if (hdr.packed_bytes != tzdb_bitpack_bytes_u64(count, hdr.bit_width)) {
+            return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        }
+        const uint64_t off_packed = sizeof(hdr);
+        const uint64_t off_exc_pos = off_packed + tzdb_align_up_u64(hdr.packed_bytes, 8u);
+        const uint64_t off_exc_vals =
+            off_exc_pos + tzdb_align_up_u64(static_cast<uint64_t>(hdr.num_exceptions) * 4ULL, 8u);
+        const uint64_t data_end =
+            off_exc_vals + static_cast<uint64_t>(hdr.num_exceptions) * static_cast<uint64_t>(eb);
+        const uint64_t need_total =
+            (vbytes > 0u) ? (tzdb_align_up_u64(data_end, 8u) + vbytes) : data_end;
+        if (need_total > in_len) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+
+        const uint8_t *packed = in + off_packed;
+        uint64_t base_u = 0ULL;
+        std::memcpy(&base_u, &hdr.base_val, 8u);
+        auto store_alp = [&](uint32_t r, int64_t enc) {
+            if (eb == 4u) {
+                const float fv = tzdb_alp_decode_f32(enc, hdr.exp_e, hdr.fac_f);
+                std::memcpy(out + static_cast<size_t>(r) * 4u, &fv, 4u);
+            } else {
+                const double dv = tzdb_alp_decode_f64(enc, hdr.exp_e, hdr.fac_f);
+                std::memcpy(out + static_cast<size_t>(r) * 8u, &dv, 8u);
+            }
+        };
+        if (hdr.sub_mode == TZDB_ALP_SUBMODE_FOR_BP) {
+            for (uint32_t r = 0u; r < hdr.num_rows; ++r) {
+                const uint64_t enc_u = base_u + tzdb_unpack_u64(packed, r, hdr.bit_width);
+                store_alp(r, static_cast<int64_t>(enc_u));
+            }
+        } else {
+            uint64_t min_d_u = 0ULL;
+            std::memcpy(&min_d_u, &hdr.min_delta, 8u);
+            uint64_t acc = base_u;
+            store_alp(0u, static_cast<int64_t>(acc));
+            for (uint32_t r = 1u; r < hdr.num_rows; ++r) {
+                acc += min_d_u + tzdb_unpack_u64(packed, r - 1u, hdr.bit_width);
+                store_alp(r, static_cast<int64_t>(acc));
+            }
+        }
+        const uint8_t *exc_pos = in + off_exc_pos;
+        const uint8_t *exc_vals = in + off_exc_vals;
+        for (uint32_t e = 0u; e < hdr.num_exceptions; ++e) {
+            const uint32_t pos = tzdb_read_u32_le(exc_pos + static_cast<size_t>(e) * 4u);
+            if (pos >= hdr.num_rows) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            std::memcpy(out + static_cast<size_t>(pos) * eb,
+                        exc_vals + static_cast<size_t>(e) * eb, eb);
+        }
+        return TENZZA_CODEC_OK;
+    }
+    if (desc->inner_codec == TZDB_INNER_FIXED_128_DELTA) {
+        if (eb != 16u) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        TzdbInnerFixed128DeltaHeader hdr{};
+        if (in_len < sizeof(hdr) + vbytes) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        std::memcpy(&hdr, in, sizeof(hdr));
+        if (hdr.num_rows != desc->row_count || hdr.sub_mode > TZDB_F128_SUBMODE_DICT_BS) {
+            return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        }
+        const uint64_t data_end =
+            static_cast<uint64_t>(sizeof(hdr)) + static_cast<uint64_t>(hdr.payload_bytes);
+        const uint64_t need_total =
+            (vbytes > 0u) ? (tzdb_align_up_u64(data_end, 8u) + vbytes) : data_end;
+        if (need_total > in_len) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+
+        const uint8_t *pay = in + sizeof(hdr);
+        const uint64_t scale = (hdr.scale_factor > 1ULL) ? hdr.scale_factor : 1ULL;
+        auto write_128 = [&](uint32_t r, uint64_t delta) {
+            const uint64_t ds = (scale > 1ULL) ? (delta * scale) : delta;
+            const uint64_t lo = hdr.base_lo + ds;
+            const uint64_t hi = hdr.base_hi + ((lo < hdr.base_lo) ? 1ULL : 0ULL);
+            uint8_t *dst = out + static_cast<size_t>(r) * 16u;
+            std::memcpy(dst, &lo, 8u);
+            std::memcpy(dst + 8u, &hi, 8u);
+        };
+
+        if (hdr.sub_mode == TZDB_F128_SUBMODE_FOR_BP) {
+            if (hdr.param0 > 64u ||
+                tzdb_bitpack_bytes_u64(hdr.num_rows, hdr.param0) > hdr.payload_bytes) {
+                return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            }
+            for (uint32_t r = 0u; r < hdr.num_rows; ++r) {
+                write_128(r, tzdb_unpack_u64(pay, r, hdr.param0));
+            }
+            return TENZZA_CODEC_OK;
+        }
+        if (hdr.sub_mode == TZDB_F128_SUBMODE_DELTA_FOR_BP) {
+            const uint32_t nd = (hdr.num_rows > 1u) ? (hdr.num_rows - 1u) : 0u;
+            if (hdr.param0 > 64u ||
+                16ULL + static_cast<uint64_t>(tzdb_bitpack_bytes_u64(nd, hdr.param0)) >
+                    hdr.payload_bytes) {
+                return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            }
+            uint64_t acc = tzdb_read_u64_le(pay);
+            const uint64_t min_step = tzdb_read_u64_le(pay + 8u);
+            const uint8_t *packed = pay + 16u;
+            write_128(0u, acc);
+            for (uint32_t r = 1u; r < hdr.num_rows; ++r) {
+                acc += min_step + tzdb_unpack_u64(packed, r - 1u, hdr.param0);
+                write_128(r, acc);
+            }
+            return TENZZA_CODEC_OK;
+        }
+        if (hdr.sub_mode == TZDB_F128_SUBMODE_BYTE_SPLIT) {
+            const uint32_t ab = hdr.param0;
+            if (ab == 0u || ab > 8u ||
+                static_cast<uint64_t>(ab) * static_cast<uint64_t>(hdr.num_rows) >
+                    hdr.payload_bytes) {
+                return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            }
+            for (uint32_t r = 0u; r < hdr.num_rows; ++r) {
+                uint64_t delta = 0ULL;
+                for (uint32_t b = 0u; b < ab; ++b) {
+                    delta |= static_cast<uint64_t>(pay[static_cast<size_t>(b) * hdr.num_rows + r])
+                             << (b * 8u);
+                }
+                write_128(r, delta);
+            }
+            return TENZZA_CODEC_OK;
+        }
+        if (hdr.sub_mode == TZDB_F128_SUBMODE_DICT_BS) {
+            const uint32_t nd = hdr.param0;
+            const uint32_t cb = hdr.param1;
+            const uint64_t dict_bytes = static_cast<uint64_t>(nd) * 8ULL;
+            const uint64_t code_bytes =
+                static_cast<uint64_t>(cb) * static_cast<uint64_t>(hdr.num_rows);
+            if (nd == 0u || nd > 65536u || (cb != 1u && cb != 2u) ||
+                dict_bytes + code_bytes > hdr.payload_bytes) {
+                return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            }
+            const uint8_t *cplanes = pay + dict_bytes;
+            for (uint32_t r = 0u; r < hdr.num_rows; ++r) {
+                uint32_t code = static_cast<uint32_t>(cplanes[r]);
+                if (cb >= 2u) {
+                    code |= static_cast<uint32_t>(cplanes[static_cast<size_t>(hdr.num_rows) + r])
+                            << 8u;
+                }
+                if (code >= nd) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                write_128(r, tzdb_read_u64_le(pay + static_cast<size_t>(code) * 8u));
+            }
+            return TENZZA_CODEC_OK;
+        }
+        return TENZZA_CODEC_ERR_CORRUPT_INPUT;
     }
     return TENZZA_CODEC_ERR_UNSUPPORTED;
 }
@@ -894,6 +1052,123 @@ extern "C" int32_t tenzza_cpu_tzdb_decode_varchar_chunk(const TzdbVarcharDecodeC
                 }
             }
             dst_offsets[r + 1u] = pos;
+        }
+        return TENZZA_CODEC_OK;
+    }
+    if (desc->inner_codec == TZDB_INNER_VARCHAR_FSST) {
+        const uint32_t vbytes =
+            (desc->validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(desc->row_count) : 0u;
+        TzdbInnerVarcharFsstHeader hdr{};
+        if (in_len < sizeof(hdr) + vbytes) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        std::memcpy(&hdr, in, sizeof(hdr));
+        if (hdr.num_rows != desc->row_count || hdr.num_symbols > 255u ||
+            (hdr.raw_len_bytes != 1u && hdr.raw_len_bytes != 2u && hdr.raw_len_bytes != 4u) ||
+            (hdr.num_symbols == 0u ? (hdr.comp_len_bytes != 0u)
+                                   : (hdr.comp_len_bytes != 1u && hdr.comp_len_bytes != 2u &&
+                                      hdr.comp_len_bytes != 4u))) {
+            return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+        }
+        const uint64_t off_prefix = sizeof(hdr);
+        const uint64_t off_sym = off_prefix + tzdb_align_up_u64(hdr.prefix_len, 8u);
+        const uint64_t off_rlens =
+            off_sym + ((hdr.num_symbols > 0u) ? static_cast<uint64_t>(TZDB_FSST_TABLE_BYTES) : 0ULL);
+        const uint64_t off_clens =
+            off_rlens +
+            tzdb_align_up_u64(static_cast<uint64_t>(hdr.num_rows) * hdr.raw_len_bytes, 8u);
+        const uint64_t off_pay =
+            off_clens +
+            ((hdr.num_symbols > 0u)
+                 ? tzdb_align_up_u64(static_cast<uint64_t>(hdr.num_rows) * hdr.comp_len_bytes, 8u)
+                 : 0ULL);
+        const uint64_t data_end = off_pay + static_cast<uint64_t>(hdr.total_comp_bytes);
+        const uint64_t need_total =
+            (vbytes > 0u) ? (tzdb_align_up_u64(data_end, 8u) + vbytes) : data_end;
+        if (need_total > in_len) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+
+        *out_total_bytes = hdr.total_raw_bytes;
+        if (hdr.total_raw_bytes > 0u && (!dst_bytes || dst_bytes_cap < hdr.total_raw_bytes)) {
+            return TENZZA_CODEC_ERR_OUTPUT_OVERFLOW;
+        }
+        const uint8_t *vptr =
+            (desc->validity_mode == TZDB_VAL_BITMASK) ? (in + in_len - vbytes) : nullptr;
+        CpuWriteValidMask(dst_valid_bits, desc->row_count, desc->validity_mode, vptr);
+
+        const uint8_t *prefix_ptr = in + off_prefix;
+        const uint8_t *sym_lens = (hdr.num_symbols > 0u) ? (in + off_sym) : nullptr;
+        const uint8_t *sym_bytes = (hdr.num_symbols > 0u) ? (in + off_sym + 256u) : nullptr;
+        const uint8_t *rlens_ptr = in + off_rlens;
+        const uint8_t *clens_ptr = (hdr.num_symbols > 0u) ? (in + off_clens) : nullptr;
+        const uint8_t *pay = in + off_pay;
+        const uint64_t *vwords = reinterpret_cast<const uint64_t *>(vptr);
+
+        auto read_len = [](const uint8_t *p, uint32_t idx, uint8_t w) -> uint32_t {
+            if (w == 1u) return static_cast<uint32_t>(p[idx]);
+            if (w == 2u) return static_cast<uint32_t>(CpuReadU16Le(p + static_cast<size_t>(idx) * 2u));
+            return tzdb_read_u32_le(p + static_cast<size_t>(idx) * 4u);
+        };
+
+        uint32_t out_pos = 0u;
+        uint32_t cpos = 0u;
+        dst_offsets[0] = 0u;
+        for (uint32_t r = 0u; r < hdr.num_rows; ++r) {
+            const uint32_t rlen = read_len(rlens_ptr, r, hdr.raw_len_bytes);
+            const bool valid =
+                (desc->validity_mode != TZDB_VAL_BITMASK) ||
+                (((vwords[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+            if (!valid) {
+                if (rlen != 0u) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                if (hdr.num_symbols > 0u) {
+                    const uint32_t clen = read_len(clens_ptr, r, hdr.comp_len_bytes);
+                    if (clen > hdr.total_comp_bytes - cpos) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                    cpos += clen;
+                }
+                dst_offsets[r + 1u] = out_pos;
+                continue;
+            }
+            if (rlen < hdr.prefix_len || rlen > hdr.total_raw_bytes - out_pos) {
+                return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            }
+            if (hdr.prefix_len > 0u) {
+                std::memcpy(dst_bytes + out_pos, prefix_ptr, hdr.prefix_len);
+            }
+            uint32_t cur = out_pos + hdr.prefix_len;
+            const uint32_t row_end = out_pos + rlen;
+            if (hdr.num_symbols == 0u) {
+                const uint32_t slen = rlen - hdr.prefix_len;
+                if (slen > hdr.total_comp_bytes - cpos) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                if (slen > 0u) {
+                    std::memcpy(dst_bytes + cur, pay + cpos, slen);
+                }
+                cpos += slen;
+                cur += slen;
+            } else {
+                const uint32_t clen = read_len(clens_ptr, r, hdr.comp_len_bytes);
+                if (clen > hdr.total_comp_bytes - cpos) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                const uint32_t cend = cpos + clen;
+                uint32_t p = cpos;
+                while (p < cend) {
+                    const uint8_t code = pay[p++];
+                    if (code == TZDB_FSST_ESCAPE_CODE) {
+                        if (p >= cend || cur >= row_end) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                        dst_bytes[cur++] = pay[p++];
+                    } else {
+                        if (code >= hdr.num_symbols) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                        const uint32_t sl = static_cast<uint32_t>(sym_lens[code]);
+                        if (sl == 0u || sl > 8u || sl > row_end - cur) {
+                            return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+                        }
+                        std::memcpy(dst_bytes + cur, sym_bytes + static_cast<size_t>(code) * 8u, sl);
+                        cur += sl;
+                    }
+                }
+                cpos = cend;
+            }
+            if (cur != row_end) return TENZZA_CODEC_ERR_CORRUPT_INPUT;
+            out_pos = row_end;
+            dst_offsets[r + 1u] = out_pos;
+        }
+        if (out_pos != hdr.total_raw_bytes || cpos != hdr.total_comp_bytes) {
+            return TENZZA_CODEC_ERR_CORRUPT_INPUT;
         }
         return TENZZA_CODEC_OK;
     }

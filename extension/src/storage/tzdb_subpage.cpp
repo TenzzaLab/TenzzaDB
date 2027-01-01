@@ -23,7 +23,7 @@ using namespace tzdb_detail;
 namespace {
 
 static const uint32_t kMaxAlignedRowsPerSp = 65472u; // Largest multiple of 64 fitting in uint16_t
-static const uint32_t kTzdbZstdLargeBlockBytes = 524288u; // Matches CompressOuterSubstreamsCpu
+static const uint32_t kTzdbZstdLargeBlockBytes = 2097152u; // Matches CompressOuterSubstreamsCpu
 
 struct TzdbInnerSubPagePlan {
     bool uncompressed_splittable;
@@ -239,8 +239,11 @@ bool BuildInnerSubPagePlan(const TzdbChunkDesc &desc, const uint8_t *inner, uint
     case TZDB_INNER_CONSTANT:
     case TZDB_INNER_RLE:
     case TZDB_INNER_FIXED_REF_DELTA:
+    case TZDB_INNER_ALP:
+    case TZDB_INNER_FIXED_128_DELTA:
     case TZDB_INNER_VARCHAR_CONSTANT:
     case TZDB_INNER_VARCHAR_REF_MASK:
+    case TZDB_INNER_VARCHAR_FSST:
         return false;
 
     case TZDB_INNER_DELTA_FOR_BP: {
@@ -725,11 +728,16 @@ bool CompressSingleOuterBlockCpu(uint8_t target_codec, const uint8_t *src_p, uin
 
     if (target_codec == TENZZA_CODEC_ZSTD) {
         ThreadLocalZstdCtx &tl = GetThreadLocalZstdCtx();
-        const int base_lvl = GetTzdbZstdLevel();
+        static const bool has_zstd_env = []() {
+            const char *env = std::getenv("BENCH_TENZZA_ZSTD_LEVEL");
+            return (env && env[0] != '\0');
+        }();
+        const int small_lvl = has_zstd_env ? GetTzdbZstdLevel() : 3;
+        const int large_lvl = has_zstd_env ? GetTzdbZstdLevel() : 11;
         duckdb_zstd::ZSTD_CCtx *cctx =
             (allow_large_zstd && rlen > TZDB_MICROBLOCK_BYTES)
-                ? tl.EnsureCCtx(base_lvl, 19)
-                : tl.EnsureSmallCCtx(base_lvl < 1 ? base_lvl : 1);
+                ? tl.EnsureCCtx(large_lvl, 21)
+                : tl.EnsureSmallCCtx(allow_large_zstd ? large_lvl : small_lvl);
         if (!cctx) return false;
         const size_t zrc = duckdb_zstd::ZSTD_compress2(cctx, dst_p, dst_cap, src_p, rlen);
         if (!duckdb_zstd::ZSTD_isError(zrc) && zrc + 8u < static_cast<size_t>(rlen)) {
@@ -1113,8 +1121,11 @@ void BuildOrReframeGpuEncodedChunkSubPage(uint32_t outer_codec_pref, bool emit_s
     }
     if (io_desc.inner_codec == TZDB_INNER_CONSTANT || io_desc.inner_codec == TZDB_INNER_RLE ||
         io_desc.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+        io_desc.inner_codec == TZDB_INNER_ALP ||
+        io_desc.inner_codec == TZDB_INNER_FIXED_128_DELTA ||
         io_desc.inner_codec == TZDB_INNER_VARCHAR_CONSTANT ||
-        io_desc.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+        io_desc.inner_codec == TZDB_INNER_VARCHAR_REF_MASK ||
+        io_desc.inner_codec == TZDB_INNER_VARCHAR_FSST) {
         InitWholeRgSubPageEntry(io_desc.row_count, std_bytes, io_desc.inner_codec, out_subpage);
         return;
     }
@@ -1776,7 +1787,8 @@ void FillStatsFromRgZoneMap(const TzdbChunkDesc &cd, uint32_t sp_rows,
                         cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
                         cd.inner_codec == TZDB_INNER_VARCHAR_RAW ||
                         cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM ||
-                        cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK);
+                        cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK ||
+                        cd.inner_codec == TZDB_INNER_VARCHAR_FSST);
     if (cd.validity_mode == TZDB_VAL_ALL_NULL) {
         out.null_count = sp_rows;
         out.flags = TZDB_SPS_FLAG_ALL_NULL;

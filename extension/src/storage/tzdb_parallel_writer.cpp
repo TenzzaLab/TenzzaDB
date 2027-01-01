@@ -7,6 +7,21 @@
 namespace duckdb {
 namespace tenzza {
 
+namespace tzdb_detail {
+void ResolveRefDagTargets(const std::vector<FlattenedColumn> &cols,
+                          const std::vector<TzdbColSchema> &schemas, uint32_t rg_rows,
+                          const std::vector<uint32_t> &fixed_cols,
+                          const std::vector<uint32_t> &varchar_cols,
+                          std::vector<int> &out_ref_target);
+bool EncodeFixedRefDeltaWithDecodedBase(const std::vector<FlattenedColumn> &cols,
+                                        const std::vector<TzdbColSchema> &schemas, uint32_t c,
+                                        uint32_t ref_idx, const uint8_t *decoded_base_data,
+                                        uint32_t rg_rows, uint32_t outer_codec_pref,
+                                        std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
+                                        TzdbRgAggStats *out_agg = nullptr,
+                                        TzdbRgSubPageEntry *out_subpage = nullptr);
+} // namespace tzdb_detail
+
 using namespace tzdb_detail;
 
 // ============================================================================
@@ -277,6 +292,15 @@ struct TzdbParallelWriter::Impl {
                 EmitConstantFixedChunk(fc, col_schemas[c], 0ULL, rg_rows, rg_encoded[c].bytes,
                                        rg_encoded[c].desc, emit_agg ? &rg_encoded[c].agg : nullptr,
                                        emit_sp ? &rg_encoded[c].subpage : nullptr);
+                if (!fc.all_null && rg_rows > 0u) {
+                    if (!IsTzdbFixedFloating(col_schemas[c].logical_type) ||
+                        rg_encoded[c].desc.zone_map.has_min_max != 0u) {
+                        rg_encoded[c].desc.zone_map.reserved[0] |=
+                            (TZDB_ZM_FLAG_SORTED_ASC | TZDB_ZM_FLAG_SORTED_DESC);
+                    }
+                    if (rg_rows == 1u) rg_encoded[c].desc.zone_map.reserved[0] |= TZDB_ZM_FLAG_UNIQUE;
+                    rg_encoded[c].desc.zone_map.distinct_count = 1ULL;
+                }
             } else {
                 gpu_fixed_cols.push_back(c);
             }
@@ -291,6 +315,12 @@ struct TzdbParallelWriter::Impl {
                 EmitConstantVarcharChunk(fc, 0ULL, rg_rows, rg_encoded[c].bytes, rg_encoded[c].desc,
                                          emit_agg ? &rg_encoded[c].agg : nullptr,
                                          emit_sp ? &rg_encoded[c].subpage : nullptr);
+                if (!fc.all_null && rg_rows > 0u) {
+                    rg_encoded[c].desc.zone_map.reserved[0] |=
+                        (TZDB_ZM_FLAG_SORTED_ASC | TZDB_ZM_FLAG_SORTED_DESC);
+                    if (rg_rows == 1u) rg_encoded[c].desc.zone_map.reserved[0] |= TZDB_ZM_FLAG_UNIQUE;
+                    rg_encoded[c].desc.zone_map.distinct_count = 1ULL;
+                }
                 if (emit_skip) {
                     BuildVarcharConstantRgSkipIndex(fc.all_null, fc.const_str_val,
                                                     rg_encoded[c].skip_idx);
@@ -459,15 +489,27 @@ struct TzdbParallelWriter::Impl {
                 (in_flight.value_after_inc <= 2u && total_col_tasks >= 4u &&
                  max_encode_workers > 1u);
 
+            // Order-independent depth-1 Ref DAG (allows forward refs ref > c & nullable roots).
+            std::vector<int> ref_target(num_cols, -1);
+            ResolveRefDagTargets(cols, col_schemas, rg_rows, gpu_fixed_cols, gpu_varchar_cols,
+                                 ref_target);
+
+            // Decoded base values for nullable fixed root columns referenced by fixed leaves.
+            std::vector<std::vector<uint8_t>> decoded_root_vals(num_cols);
+
             auto encode_one_fixed = [&](uint32_t c, int preselected_ref) {
                 TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
                 TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
-                if (preselected_ref >= 0 &&
-                    EncodeFixedRefDeltaWithTarget(cols, col_schemas, c,
-                                                  static_cast<uint32_t>(preselected_ref), rg_rows,
-                                                  outer_codec_pref, rg_encoded[c].bytes,
-                                                  rg_encoded[c].desc, agg_ptr, sp_ptr)) {
-                    return;
+                if (preselected_ref >= 0) {
+                    const uint32_t ridx = static_cast<uint32_t>(preselected_ref);
+                    const uint8_t *base_ptr =
+                        !decoded_root_vals[ridx].empty() ? decoded_root_vals[ridx].data() : nullptr;
+                    if (EncodeFixedRefDeltaWithDecodedBase(cols, col_schemas, c, ridx, base_ptr,
+                                                           rg_rows, outer_codec_pref,
+                                                           rg_encoded[c].bytes, rg_encoded[c].desc,
+                                                           agg_ptr, sp_ptr)) {
+                        return;
+                    }
                 }
                 const TzdbColSchema &sc = col_schemas[c];
                 const FlattenedColumn &fc = cols[c];
@@ -509,96 +551,96 @@ struct TzdbParallelWriter::Impl {
                                        rg_encoded[c].desc, agg_ptr, sp_ptr, emit_sp);
             };
 
-            std::vector<uint8_t> is_ref_col(num_cols, 0u);
-            std::vector<uint32_t> sorted_vcols = gpu_varchar_cols;
-            std::sort(sorted_vcols.begin(), sorted_vcols.end());
+            struct ColEncodeTask {
+                uint32_t col_idx;
+                bool is_varchar;
+                size_t weight;
+            };
+            std::vector<ColEncodeTask> root_tasks;
+            std::vector<ColEncodeTask> leaf_tasks;
+            root_tasks.reserve(total_col_tasks);
+            for (size_t vi = 0u; vi < gpu_varchar_cols.size(); ++vi) {
+                const uint32_t c = gpu_varchar_cols[vi];
+                ColEncodeTask t{c, true, cols[c].str_bytes.size() + static_cast<size_t>(rg_rows) * 4u + 1u};
+                if (ref_target[c] >= 0) leaf_tasks.push_back(t);
+                else root_tasks.push_back(t);
+            }
+            for (size_t k = 0u; k < gpu_fixed_cols.size(); ++k) {
+                const uint32_t c = gpu_fixed_cols[k];
+                ColEncodeTask t{c, false, static_cast<size_t>(rg_rows) * col_schemas[c].type_width};
+                if (ref_target[c] >= 0) leaf_tasks.push_back(t);
+                else root_tasks.push_back(t);
+            }
+            auto by_weight_desc = [](const ColEncodeTask &a, const ColEncodeTask &b) {
+                if (a.weight != b.weight) return a.weight > b.weight;
+                return a.col_idx < b.col_idx;
+            };
+            std::sort(root_tasks.begin(), root_tasks.end(), by_weight_desc);
+            std::sort(leaf_tasks.begin(), leaf_tasks.end(), by_weight_desc);
 
-            if (!parallel_cols) {
-                for (size_t k = 0u; k < gpu_fixed_cols.size(); ++k) {
-                    const uint32_t c = gpu_fixed_cols[k];
-                    TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
-                    TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
-                    if (TryEncodeFixedRefDeltaFastCpu(cols, col_schemas, c, rg_rows, is_ref_col,
-                                                      outer_codec_pref, rg_encoded[c].bytes,
-                                                      rg_encoded[c].desc, agg_ptr, sp_ptr)) {
-                        is_ref_col[c] = 1u;
-                        continue;
-                    }
-                    encode_one_fixed(c, -1);
-                }
-                for (size_t vi = 0u; vi < sorted_vcols.size(); ++vi) {
-                    const uint32_t c = sorted_vcols[vi];
-                    TzdbRgAggStats *agg_ptr = emit_agg ? &rg_encoded[c].agg : nullptr;
-                    TzdbRgSubPageEntry *sp_ptr = emit_sp ? &rg_encoded[c].subpage : nullptr;
-                    if (TryEncodeVarcharRefMaskFastCpu(cols, col_schemas, c, rg_rows, is_ref_col,
-                                                       outer_codec_pref, rg_encoded[c].bytes,
-                                                       rg_encoded[c].desc, agg_ptr, sp_ptr)) {
-                        is_ref_col[c] = 1u;
-                        continue;
-                    }
-                    encode_one_varchar(c, -1);
-                }
-            } else {
-                std::vector<int> ref_target(num_cols, -1);
-                for (size_t k = 0u; k < gpu_fixed_cols.size(); ++k) {
-                    const uint32_t c = gpu_fixed_cols[k];
-                    const int r = SelectFixedRefDeltaTarget(cols, col_schemas, c, rg_rows,
-                                                            is_ref_col);
-                    if (r >= 0) {
-                        ref_target[c] = r;
-                        is_ref_col[c] = 1u;
+            auto run_phase = [&](const std::vector<ColEncodeTask> &tasks) {
+                if (tasks.empty()) return;
+                if (parallel_cols && tasks.size() >= 2u) {
+                    TzdbDecompPool().ParallelFor(
+                        tasks.size(),
+                        [&](size_t idx) {
+                            const ColEncodeTask &t = tasks[idx];
+                            if (t.is_varchar) encode_one_varchar(t.col_idx, ref_target[t.col_idx]);
+                            else encode_one_fixed(t.col_idx, ref_target[t.col_idx]);
+                        },
+                        max_encode_workers);
+                } else {
+                    for (size_t idx = 0u; idx < tasks.size(); ++idx) {
+                        const ColEncodeTask &t = tasks[idx];
+                        if (t.is_varchar) encode_one_varchar(t.col_idx, ref_target[t.col_idx]);
+                        else encode_one_fixed(t.col_idx, ref_target[t.col_idx]);
                     }
                 }
-                for (size_t vi = 0u; vi < sorted_vcols.size(); ++vi) {
-                    const uint32_t c = sorted_vcols[vi];
-                    const int r = SelectVarcharRefMaskTarget(cols, col_schemas, c, rg_rows,
-                                                             is_ref_col);
-                    if (r >= 0) {
-                        ref_target[c] = r;
-                        is_ref_col[c] = 1u;
-                    }
-                }
+            };
 
-                struct ColEncodeTask {
-                    uint32_t col_idx;
-                    bool is_varchar;
-                    size_t weight;
-                };
-                std::vector<ColEncodeTask> col_tasks;
-                col_tasks.reserve(total_col_tasks);
-                for (size_t vi = 0u; vi < gpu_varchar_cols.size(); ++vi) {
-                    const uint32_t c = gpu_varchar_cols[vi];
-                    ColEncodeTask t;
-                    t.col_idx = c;
-                    t.is_varchar = true;
-                    t.weight = cols[c].str_bytes.size() + static_cast<size_t>(rg_rows) * 4u + 1u;
-                    col_tasks.push_back(t);
-                }
-                for (size_t k = 0u; k < gpu_fixed_cols.size(); ++k) {
-                    const uint32_t c = gpu_fixed_cols[k];
-                    ColEncodeTask t;
-                    t.col_idx = c;
-                    t.is_varchar = false;
-                    t.weight = static_cast<size_t>(rg_rows) * col_schemas[c].type_width;
-                    col_tasks.push_back(t);
-                }
-                std::sort(col_tasks.begin(), col_tasks.end(),
-                          [](const ColEncodeTask &a, const ColEncodeTask &b) {
-                              if (a.weight != b.weight) return a.weight > b.weight;
-                              return a.col_idx < b.col_idx;
-                          });
+            // Phase 1: encode all root / standalone columns.
+            run_phase(root_tasks);
 
-                TzdbDecompPool().ParallelFor(
-                    col_tasks.size(),
-                    [&](size_t idx) {
-                        const ColEncodeTask &t = col_tasks[idx];
-                        if (t.is_varchar) {
-                            encode_one_varchar(t.col_idx, ref_target[t.col_idx]);
-                        } else {
-                            encode_one_fixed(t.col_idx, ref_target[t.col_idx]);
+            // Decode nullable fixed roots ONCE so leaf residuals match every CPU/GPU reader bit-for-bit!
+            if (!leaf_tasks.empty()) {
+                std::vector<uint8_t> need_decode_root(num_cols, 0u);
+                for (size_t i = 0u; i < leaf_tasks.size(); ++i) {
+                    if (!leaf_tasks[i].is_varchar) {
+                        const int r = ref_target[leaf_tasks[i].col_idx];
+                        if (r >= 0 && cols[static_cast<uint32_t>(r)].has_null) {
+                            need_decode_root[static_cast<uint32_t>(r)] = 1u;
                         }
-                    },
-                    max_encode_workers);
+                    }
+                }
+                for (uint32_t r = 0u; r < num_cols; ++r) {
+                    if (!need_decode_root[r]) continue;
+                    const uint32_t eb = col_schemas[r].type_width;
+                    decoded_root_vals[r].assign(static_cast<size_t>(rg_rows) * eb, 0u);
+                    const EncodedChunkItem &item = rg_encoded[r];
+                    TzdbFixedDecodeChunkDesc fd;
+                    std::memset(&fd, 0, sizeof(fd));
+                    fd.row_count = rg_rows;
+                    fd.elem_bytes = eb;
+                    fd.compressed_bytes = item.desc.compressed_bytes;
+                    fd.uncompressed_bytes = item.desc.uncompressed_bytes;
+                    fd.inner_codec = item.desc.inner_codec;
+                    fd.outer_codec = item.desc.outer_codec;
+                    fd.validity_mode = item.desc.validity_mode;
+                    if (FallbackCpuDecodeFixedChunk(&fd, item.bytes.empty() ? nullptr : item.bytes.data(),
+                                                    decoded_root_vals[r].data(), nullptr, false) !=
+                        TENZZA_CODEC_OK) {
+                        // Fail-closed: disable fixed leaves targeting this root if decode declined.
+                        decoded_root_vals[r].clear();
+                        for (size_t i = 0u; i < leaf_tasks.size(); ++i) {
+                            if (!leaf_tasks[i].is_varchar &&
+                                ref_target[leaf_tasks[i].col_idx] == static_cast<int>(r)) {
+                                ref_target[leaf_tasks[i].col_idx] = -1;
+                            }
+                        }
+                    }
+                }
+                // Phase 2: encode all leaf ref-delta / ref-mask columns.
+                run_phase(leaf_tasks);
             }
         } else if (total_tasks > 0u) {
             ScopedAtomicCounter in_flight(in_flight_encodes);

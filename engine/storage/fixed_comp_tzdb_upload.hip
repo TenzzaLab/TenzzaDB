@@ -123,21 +123,15 @@ __global__ void ConvertTzdbRleBatchKernel(
             const uint32_t n = ReadU32UnalignedDev(hp + 0u);
             const uint32_t eb = ReadU32UnalignedDev(hp + 4u);
             const uint32_t nr = ReadU32UnalignedDev(hp + 8u);
-            const uint32_t vpadded = ((n * static_cast<uint32_t>(src_width)) + 3u) & ~3u;
-            const uint64_t need_in = static_cast<uint64_t>(sizeof(TzdbInnerRleHeader)) +
-                                     static_cast<uint64_t>(vpadded) +
+            const uint64_t vpadded =
+                ((static_cast<uint64_t>(n) * static_cast<uint64_t>(src_width)) + 3ULL) & ~3ULL;
+            const uint64_t need_in = static_cast<uint64_t>(sizeof(TzdbInnerRleHeader)) + vpadded +
                                      static_cast<uint64_t>(n) * 4ULL;
             if (n == 0u || n > job.max_runs || eb != static_cast<uint32_t>(src_width) ||
                 nr != job.row_count || need_in > static_cast<uint64_t>(job.src_bytes)) {
                 s_hdr[3] = 2u;
             } else {
-                const uint32_t aux_off =
-                    (8u + n * static_cast<uint32_t>(dst_width) + 1u) & ~1u;
-                const uint32_t seg_bytes =
-                    aux_off + n * static_cast<uint32_t>(sizeof(uint16_t));
                 s_hdr[0] = n;
-                s_hdr[1] = aux_off;
-                s_hdr[2] = seg_bytes;
             }
         }
     }
@@ -150,81 +144,146 @@ __global__ void ConvertTzdbRleBatchKernel(
     }
 
     const uint32_t n = s_hdr[0];
-    const uint32_t dst_aux_off = s_hdr[1];
-    const uint32_t dst_seg_bytes = s_hdr[2];
-    const uint32_t vpadded = ((n * static_cast<uint32_t>(src_width)) + 3u) & ~3u;
+    const uint64_t vpadded =
+        ((static_cast<uint64_t>(n) * static_cast<uint64_t>(src_width)) + 3ULL) & ~3ULL;
     const uint8_t *in_base = (job.use_inner != 0u) ? d_rle_inner : d_src;
     const uint8_t *src_vals = in_base + job.src_offset + sizeof(TzdbInnerRleHeader);
     const uint8_t *src_lens_bytes = src_vals + vpadded;
 
+    __shared__ uint32_t s_scan[256];
+    __shared__ uint64_t s_scan64[256];
+    __shared__ uint64_t s_row64[256];
+    __shared__ uint32_t s_carry;
+    __shared__ uint32_t s_bad;
+    __shared__ uint32_t s_out_n;
+    if (tx == 0u) {
+        s_carry = 0u;
+        s_bad = 0u;
+        s_out_n = 0u;
+    }
+    __syncthreads();
+
+    // Pre-pass: overflow-safe uint64_t count of total uint16_t output runs and total rows.
+    uint64_t local_pieces = 0ULL;
+    uint64_t local_rows = 0ULL;
+    for (uint32_t i = tx; i < n; i += 256u) {
+        const uint32_t v = ReadU32UnalignedDev(src_lens_bytes + static_cast<size_t>(i) * 4u);
+        if (v == 0u || v > job.row_count) {
+            atomicOr(&s_bad, 1u);
+        } else {
+            local_pieces += static_cast<uint64_t>((v - 1u) / 65535u) + 1ULL;
+            local_rows += static_cast<uint64_t>(v);
+        }
+    }
+    s_scan64[tx] = local_pieces;
+    s_row64[tx] = local_rows;
+    __syncthreads();
+    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tx < off) {
+            s_scan64[tx] += s_scan64[tx + off];
+            s_row64[tx] += s_row64[tx + off];
+        }
+        __syncthreads();
+    }
+    if (tx == 0u) {
+        const uint64_t out_n64 = s_scan64[0];
+        const uint64_t tot_rows64 = s_row64[0];
+        if (s_bad != 0u || out_n64 == 0ULL || out_n64 > static_cast<uint64_t>(job.max_runs) ||
+            tot_rows64 != static_cast<uint64_t>(job.row_count)) {
+            s_hdr[3] = 2u;
+        } else {
+            const uint32_t out_n32 = static_cast<uint32_t>(out_n64);
+            s_out_n = out_n32;
+            s_hdr[1] = (8u + out_n32 * static_cast<uint32_t>(dst_width) + 1u) & ~1u;
+            s_hdr[2] = s_hdr[1] + out_n32 * static_cast<uint32_t>(sizeof(uint16_t));
+        }
+    }
+    __syncthreads();
+    if (s_hdr[3] != 0u) {
+        if (tx == 0u) d_out_meta[j] = TzdbRleGpuOutMeta{0u, 0u, 0u, s_hdr[3]};
+        return;
+    }
+
+    const uint32_t out_n = s_out_n;
+    const uint32_t dst_aux_off = s_hdr[1];
+    const uint32_t dst_seg_bytes = s_hdr[2];
     uint8_t *dst_seg = d_payload + job.dst_payload_off;
     if (tx < 8u) dst_seg[tx] = 0u;
     uint8_t *dst_vals = dst_seg + 8u;
     uint16_t *dst_lens = reinterpret_cast<uint16_t *>(dst_seg + dst_aux_off);
     uint32_t *dst_pref = d_rle_prefix + job.dst_prefix_off;
 
-    // 1. Copy/narrow values[n] from src_width into dst_width.
-    if (dst_width == src_width) {
-        const uint32_t val_bytes = n * static_cast<uint32_t>(src_width);
-        if ((reinterpret_cast<uintptr_t>(src_vals) & 3u) == 0u) {
-            const uint32_t val_words = val_bytes >> 2u;
-            const uint32_t *sv_w = reinterpret_cast<const uint32_t *>(src_vals);
-            uint32_t *dv_w = reinterpret_cast<uint32_t *>(dst_vals);
-            for (uint32_t i = tx; i < val_words; i += 256u) {
-                dv_w[i] = sv_w[i];
-            }
-            for (uint32_t b = (val_words << 2u) + tx; b < val_bytes; b += 256u) {
-                dst_vals[b] = src_vals[b];
+    if (out_n == n) {
+        // Fast path: every run length fits in uint16_t (<= 65535).
+        if (dst_width == src_width) {
+            const uint32_t val_bytes = n * static_cast<uint32_t>(src_width);
+            if ((reinterpret_cast<uintptr_t>(src_vals) & 3u) == 0u) {
+                const uint32_t val_words = val_bytes >> 2u;
+                const uint32_t *sv_w = reinterpret_cast<const uint32_t *>(src_vals);
+                uint32_t *dv_w = reinterpret_cast<uint32_t *>(dst_vals);
+                for (uint32_t i = tx; i < val_words; i += 256u) dv_w[i] = sv_w[i];
+                for (uint32_t b = (val_words << 2u) + tx; b < val_bytes; b += 256u) {
+                    dst_vals[b] = src_vals[b];
+                }
+            } else {
+                for (uint32_t b = tx; b < val_bytes; b += 256u) dst_vals[b] = src_vals[b];
             }
         } else {
-            for (uint32_t b = tx; b < val_bytes; b += 256u) {
-                dst_vals[b] = src_vals[b];
+            for (uint32_t i = tx; i < n; i += 256u) {
+                const uint64_t raw =
+                    ReadUnalignedRawU(src_vals + static_cast<size_t>(i) * src_width, src_width);
+                const uint64_t ext = static_cast<uint64_t>(ExtendFixedRaw(raw, src_width, src_is_signed));
+                WriteUnalignedRawU(dst_vals + static_cast<size_t>(i) * dst_width, ext, dst_width);
             }
         }
-    } else if (dst_width == 1u) {
-        auto *dv = reinterpret_cast<int8_t *>(dst_vals);
         for (uint32_t i = tx; i < n; i += 256u) {
-            const uint64_t raw =
-                ReadUnalignedRawU(src_vals + static_cast<size_t>(i) * src_width, src_width);
-            dv[i] = static_cast<int8_t>(ExtendFixedRaw(raw, src_width, src_is_signed));
+            dst_lens[i] = static_cast<uint16_t>(
+                ReadU32UnalignedDev(src_lens_bytes + static_cast<size_t>(i) * 4u));
         }
-    } else if (dst_width == 2u) {
-        auto *dv = reinterpret_cast<int16_t *>(dst_vals);
-        for (uint32_t i = tx; i < n; i += 256u) {
-            const uint64_t raw =
-                ReadUnalignedRawU(src_vals + static_cast<size_t>(i) * src_width, src_width);
-            dv[i] = static_cast<int16_t>(ExtendFixedRaw(raw, src_width, src_is_signed));
-        }
+        __syncthreads();
     } else {
-        auto *dv = reinterpret_cast<int32_t *>(dst_vals);
-        for (uint32_t i = tx; i < n; i += 256u) {
-            const uint64_t raw =
-                ReadUnalignedRawU(src_vals + static_cast<size_t>(i) * src_width, src_width);
-            dv[i] = static_cast<int32_t>(ExtendFixedRaw(raw, src_width, src_is_signed));
-        }
-    }
-
-    // 2. Narrow uint32_t run lengths -> uint16_t + exact exclusive prefix sum in tiles of 256.
-    __shared__ uint32_t s_scan[256];
-    __shared__ uint32_t s_carry;
-    __shared__ uint32_t s_bad;
-    if (tx == 0u) {
-        s_carry = 0u;
-        s_bad = 0u;
-    }
-    __syncthreads();
-
-    for (uint32_t base = 0u; base < n; base += 256u) {
-        const uint32_t idx = base + tx;
-        uint32_t v = 0u;
-        if (idx < n) {
-            v = ReadU32UnalignedDev(src_lens_bytes + static_cast<size_t>(idx) * 4u);
-            if (v == 0u || v > 65535u) {
-                atomicOr(&s_bad, 1u);
-                v = (v > 65535u) ? 65535u : 0u;
+        // Long-run path: split any uint32_t run > 65535 into <= 65535 GPU sub-runs.
+        uint32_t out_carry = 0u;
+        for (uint32_t base = 0u; base < n; base += 256u) {
+            const uint32_t idx = base + tx;
+            uint32_t v = 0u;
+            uint32_t pcs = 0u;
+            if (idx < n) {
+                v = ReadU32UnalignedDev(src_lens_bytes + static_cast<size_t>(idx) * 4u);
+                pcs = ((v - 1u) / 65535u) + 1u;
             }
-            dst_lens[idx] = static_cast<uint16_t>(v);
+            s_scan[tx] = pcs;
+            __syncthreads();
+            for (uint32_t off = 1u; off < 256u; off <<= 1u) {
+                const uint32_t add = (tx >= off) ? s_scan[tx - off] : 0u;
+                __syncthreads();
+                s_scan[tx] += add;
+                __syncthreads();
+            }
+            const uint32_t out_beg = out_carry + (s_scan[tx] - pcs);
+            if (idx < n) {
+                const uint64_t raw =
+                    ReadUnalignedRawU(src_vals + static_cast<size_t>(idx) * src_width, src_width);
+                const uint64_t ext = (dst_width == src_width)
+                                         ? raw
+                                         : static_cast<uint64_t>(ExtendFixedRaw(raw, src_width, src_is_signed));
+                uint32_t rem = v;
+                for (uint32_t p = 0u; p < pcs; ++p) {
+                    const uint32_t sl = (rem > 65535u) ? 65535u : rem;
+                    WriteUnalignedRawU(dst_vals + static_cast<size_t>(out_beg + p) * dst_width, ext, dst_width);
+                    dst_lens[out_beg + p] = static_cast<uint16_t>(sl);
+                    rem -= sl;
+                }
+            }
+            out_carry += s_scan[255];
+            __syncthreads();
         }
+    }
+
+    // 2. Exact exclusive prefix sum over dst_lens[0..out_n) in tiles of 256.
+    for (uint32_t base = 0u; base < out_n; base += 256u) {
+        const uint32_t idx = base + tx;
+        const uint32_t v = (idx < out_n) ? static_cast<uint32_t>(dst_lens[idx]) : 0u;
         s_scan[tx] = v;
         __syncthreads();
         for (uint32_t off = 1u; off < 256u; off <<= 1u) {
@@ -234,7 +293,7 @@ __global__ void ConvertTzdbRleBatchKernel(
             __syncthreads();
         }
         const uint32_t tile_carry = s_carry;
-        if (idx < n) {
+        if (idx < out_n) {
             dst_pref[idx] = tile_carry + (s_scan[tx] - v);
         }
         __syncthreads();
@@ -244,9 +303,9 @@ __global__ void ConvertTzdbRleBatchKernel(
         __syncthreads();
     }
     if (tx == 0u) {
-        dst_pref[n] = s_carry;
+        dst_pref[out_n] = s_carry;
         const uint32_t st = (s_bad != 0u || s_carry != job.row_count) ? 1u : 0u;
-        d_out_meta[j] = TzdbRleGpuOutMeta{n, dst_aux_off, dst_seg_bytes, st};
+        d_out_meta[j] = TzdbRleGpuOutMeta{out_n, dst_aux_off, dst_seg_bytes, st};
     }
 }
 
@@ -1940,9 +1999,10 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 return nullptr;
             }
             std::memcpy(&rh, in_p, sizeof(rh));
-            const uint32_t vpadded = tzdb_align_up_u32(rh.num_runs * src_width, 4u);
-            const uint64_t rle_need = static_cast<uint64_t>(sizeof(rh)) +
-                                      static_cast<uint64_t>(vpadded) +
+            const uint64_t vpadded =
+                ((static_cast<uint64_t>(rh.num_runs) * static_cast<uint64_t>(src_width)) + 3ULL) &
+                ~3ULL;
+            const uint64_t rle_need = static_cast<uint64_t>(sizeof(rh)) + vpadded +
                                       static_cast<uint64_t>(rh.num_runs) * 4ULL;
             if (rh.num_runs == 0u || rh.elem_bytes != static_cast<uint32_t>(src_width) ||
                 rh.num_rows != pf.row_count ||
@@ -1952,18 +2012,19 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             const uint8_t *rv = in_p + sizeof(rh);
             const uint32_t *rl = reinterpret_cast<const uint32_t *>(rv + vpadded);
 
-            uint32_t entry_count = 0u;
+            uint64_t entry_count64 = 0ULL;
             uint64_t row_sum = 0ULL;
             for (uint32_t r = 0u; r < rh.num_runs; ++r) {
                 const uint32_t len = rl[r];
-                if (len == 0u) return nullptr;
+                if (len == 0u || len > pf.row_count) return nullptr;
                 row_sum += static_cast<uint64_t>(len);
-                entry_count += (len + 65534u) / 65535u;
+                entry_count64 += static_cast<uint64_t>((len - 1u) / 65535u) + 1ULL;
             }
-            if (row_sum != static_cast<uint64_t>(pf.row_count) || entry_count == 0u ||
-                entry_count > pf.max_runs) {
+            if (row_sum != static_cast<uint64_t>(pf.row_count) || entry_count64 == 0ULL ||
+                entry_count64 > static_cast<uint64_t>(pf.max_runs)) {
                 return nullptr;
             }
+            const uint32_t entry_count = static_cast<uint32_t>(entry_count64);
             const uint32_t aux_off = (8u + entry_count * static_cast<uint32_t>(eff_w) + 1u) & ~1u;
             const uint32_t seg_bytes =
                 aux_off + entry_count * static_cast<uint32_t>(sizeof(uint16_t));

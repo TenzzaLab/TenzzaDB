@@ -179,6 +179,26 @@ static_assert(sizeof(TzdbSubPageStatsColDirEntry) == 40u);
 static_assert(sizeof(TzdbSubPageStatsEntry) == 24u);
 static_assert(sizeof(TzdbSubPageResetEntry) == 24u);
 
+// Phase 4 Slice P4-7: Additive .tzdb vNext inner codecs (ALP, FIXED_128_DELTA, VARCHAR_FSST)
+static_assert(std::to_underlying(TZDB_INNER_ALP) == 9);
+static_assert(std::to_underlying(TZDB_INNER_FIXED_128_DELTA) == 15);
+static_assert(std::to_underlying(TZDB_INNER_VARCHAR_FSST) == 16);
+static_assert(TZDB_ALP_SUBMODE_FOR_BP == 0u);
+static_assert(TZDB_ALP_SUBMODE_DELTA_FOR_BP == 1u);
+static_assert(TZDB_ALP_MAX_EXP == 18u);
+static_assert(TZDB_F128_SUBMODE_FOR_BP == 0u);
+static_assert(TZDB_F128_SUBMODE_DELTA_FOR_BP == 1u);
+static_assert(TZDB_F128_SUBMODE_BYTE_SPLIT == 2u);
+static_assert(TZDB_F128_SUBMODE_DICT_BS == 3u);
+static_assert(TZDB_FSST_ESCAPE_CODE == 255u);
+static_assert(TZDB_FSST_TABLE_BYTES == 2304u);
+static_assert(sizeof(TzdbInnerAlpHeader) == 48u);
+static_assert(sizeof(TzdbInnerFixed128DeltaHeader) == 48u);
+static_assert(sizeof(TzdbInnerVarcharFsstHeader) == 48u);
+static_assert(sizeof(TzdbRgZoneMap) == 80u);
+static_assert(sizeof(TzdbChunkDesc) == 136u);
+static_assert(sizeof(TzdbRgSubPageEntry) == 96u);
+
 static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_IO) == -8);
 static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_UNSUPPORTED) == -9);
 static_assert(sizeof(TenzzaGpuSchedulerCaps) == 24u);

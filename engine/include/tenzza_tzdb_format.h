@@ -78,13 +78,18 @@ typedef enum TzdbInnerCodec {
     TZDB_INNER_BYTE_SPLIT = 6,
     TZDB_INNER_DICT_BYTE_SPLIT = 7,
     TZDB_INNER_FIXED_REF_DELTA = 8,
+    TZDB_INNER_ALP = 9,
 
     /* Variable-width (VARCHAR) inner codecs */
     TZDB_INNER_VARCHAR_CONSTANT = 10,
     TZDB_INNER_VARCHAR_SORTED_FC_DICT = 11,
     TZDB_INNER_VARCHAR_RAW = 12,
     TZDB_INNER_VARCHAR_DICT_SUBSTREAM = 13,
-    TZDB_INNER_VARCHAR_REF_MASK = 14
+    TZDB_INNER_VARCHAR_REF_MASK = 14,
+
+    /* Additive vNext inner codecs (Phase 4 Slice P4-7) */
+    TZDB_INNER_FIXED_128_DELTA = 15,
+    TZDB_INNER_VARCHAR_FSST = 16
 } TzdbInnerCodec;
 
 #define TZDB_BS_FLAG_ZIGZAG_DELTA  1u
@@ -485,7 +490,7 @@ typedef struct TzdbInnerVarcharDictSubstreamHeader {
 typedef struct TzdbInnerFixedRefDeltaHeader {
     uint32_t num_rows;
     uint32_t elem_bytes;
-    uint32_t ref_col_idx;       /* Strictly < col_idx; base column is never itself a ref */
+    uint32_t ref_col_idx;       /* Depth-1 DAG base column (!= col_idx; never itself a ref) */
     uint32_t residual_bytes;    /* Unpadded byte size of nested fixed inner residual payload */
     uint8_t  residual_codec;    /* Standard TzdbInnerCodec (CONSTANT / RLE / FOR_BP / BYTE_SPLIT / DICT_BS) */
     uint8_t  residual_val_mode; /* Always TZDB_VAL_ALL_VALID */
@@ -501,7 +506,7 @@ typedef struct TzdbInnerFixedRefDeltaHeader {
  *       3 = next entry from nested exception VARCHAR inner payload (length == num_exceptions) */
 typedef struct TzdbInnerVarcharRefMaskHeader {
     uint32_t num_rows;
-    uint32_t ref_col_idx;       /* Strictly < col_idx; base column is never itself a ref */
+    uint32_t ref_col_idx;       /* Depth-1 DAG base column (!= col_idx; never itself a ref) */
     uint32_t num_exceptions;    /* Row count of nested exception VARCHAR inner payload */
     uint32_t exc_inner_bytes;   /* Byte length of nested exception VARCHAR inner payload */
     uint32_t total_raw_bytes;   /* Exact total uncompressed UTF-8 bytes of this RG */
@@ -509,6 +514,103 @@ typedef struct TzdbInnerVarcharRefMaskHeader {
     uint8_t  exc_val_mode;      /* Validity mode of nested exception payload */
     uint16_t flags;             /* Must be 0 */
 } TzdbInnerVarcharRefMaskHeader;
+
+/* 15) TZDB_INNER_ALP (9): Adaptive Lossless Floating-Point (FLOAT / DOUBLE).
+ *     Wire layout:
+ *       [TzdbInnerAlpHeader (48B)]
+ *       [packed integer stream: AlignUp8(packed_bytes) bytes]
+ *         (count == num_rows for sub_mode == 0 [FOR_BP],
+ *          count == (num_rows > 1 ? num_rows - 1 : 0) for sub_mode == 1 [DELTA_FOR_BP])
+ *       [uint32_t exc_pos[num_exceptions], AlignUp8(num_exceptions * 4) bytes]
+ *       [uint8_t  exc_vals[num_exceptions * elem_bytes], 8B-aligned if trailing valid]
+ *       [+ optional 8B-aligned validity bitmask when TZDB_VAL_BITMASK]
+ *     Decoded floating value per row r before exception patches:
+ *       double d = ((double)enc * 10^fac_f) / 10^exp_e; (cast to float when elem_bytes == 4). */
+#define TZDB_ALP_SUBMODE_FOR_BP       0u
+#define TZDB_ALP_SUBMODE_DELTA_FOR_BP 1u
+#define TZDB_ALP_MAX_EXP              18u
+
+typedef struct TzdbInnerAlpHeader {
+    int64_t  base_val;       /* FOR_BP base_val OR DELTA_FOR_BP first_val */
+    int64_t  min_delta;      /* DELTA_FOR_BP min_delta (0 for FOR_BP) */
+    uint32_t num_rows;
+    uint32_t elem_bytes;     /* 4 (FLOAT) or 8 (DOUBLE) */
+    uint32_t bit_width;      /* 0..64 */
+    uint32_t num_exceptions; /* Exception patch count (0..num_rows) */
+    uint32_t packed_bytes;   /* Exact tzdb_bitpack_bytes_u64(count, bit_width) */
+    uint8_t  exp_e;          /* 0..18 (10^exp_e divisor on decode) */
+    uint8_t  fac_f;          /* 0..18 (10^fac_f multiplier on decode) */
+    uint8_t  sub_mode;       /* TZDB_ALP_SUBMODE_* */
+    uint8_t  flags;          /* Reserved (0) */
+    uint32_t reserved0;      /* Must be 0 */
+    uint32_t reserved1;      /* Must be 0 */
+} TzdbInnerAlpHeader;        /* 48 bytes exact */
+
+/* 16) TZDB_INNER_FIXED_128_DELTA (15): 128-bit anchored delta compression for elem_bytes == 16
+ *     (DECIMAL128 / HUGEINT / UUID) when max_128 - min_128 < 2^64.
+ *     Wire layout:
+ *       [TzdbInnerFixed128DeltaHeader (48B)]
+ *       - sub_mode == 0 (FOR_BP):
+ *           bitpack_bytes_u64(num_rows, param0) bytes
+ *       - sub_mode == 1 (DELTA_FOR_BP):
+ *           uint64_t first_delta (8B) + uint64_t min_step (8B) +
+ *           bitpack_bytes_u64(num_rows > 1 ? num_rows - 1 : 0, param0) bytes
+ *       - sub_mode == 2 (BYTE_SPLIT):
+ *           param0 (= active_bytes 1..8) planes of num_rows bytes
+ *       - sub_mode == 3 (DICT_BS):
+ *           AlignUp8(param0 * 8) uint64_t dict_deltas +
+ *           param1 (= code_bytes 1..2) planes of num_rows bytes
+ *       [+ optional 8B-aligned validity bitmask when TZDB_VAL_BITMASK]
+ *     Reconstruction:
+ *       uint64_t ds = (scale_factor > 1) ? (delta * scale_factor) : delta;
+ *       uint64_t lo = base_lo + ds;
+ *       uint64_t hi = base_hi + (lo < base_lo ? 1ULL : 0ULL); */
+#define TZDB_F128_SUBMODE_FOR_BP       0u
+#define TZDB_F128_SUBMODE_DELTA_FOR_BP 1u
+#define TZDB_F128_SUBMODE_BYTE_SPLIT   2u
+#define TZDB_F128_SUBMODE_DICT_BS      3u
+
+typedef struct TzdbInnerFixed128DeltaHeader {
+    uint64_t base_lo;       /* Low 64 bits of 128-bit anchor base */
+    uint64_t base_hi;       /* High 64 bits of 128-bit anchor base (two's complement) */
+    uint64_t scale_factor;  /* Exact divisor (>1) applied to deltas; 0 or 1 = unscaled */
+    uint32_t num_rows;
+    uint32_t payload_bytes; /* Unpadded byte size of sub_mode payload following header */
+    uint32_t param0;        /* FOR/DELTA: bit_width; BS: active_bytes (1..8); DICT_BS: num_dict */
+    uint32_t param1;        /* DICT_BS: code_bytes (1..2); others: 0 */
+    uint8_t  sub_mode;      /* TZDB_F128_SUBMODE_* (0..3) */
+    uint8_t  flags;         /* Reserved (0) */
+    uint16_t reserved0;     /* Must be 0 */
+    uint32_t reserved1;     /* Must be 0 */
+} TzdbInnerFixed128DeltaHeader; /* 48 bytes exact */
+
+/* 17) TZDB_INNER_VARCHAR_FSST (16): Common-prefix stripping + 256-entry GPU-friendly FSST
+ *     + compact per-row lengths (1B / 2B / 4B) for high-cardinality VARCHAR.
+ *     Wire layout:
+ *       [TzdbInnerVarcharFsstHeader (48B)]
+ *       [prefix_bytes: AlignUp8(prefix_len) bytes]
+ *       [optional FSST table if num_symbols > 0:
+ *          uint8_t sym_lens[256] + uint8_t sym_bytes[2048] (exact 2304B, 8B-aligned)]
+ *       [raw_lens: AlignUp8(num_rows * raw_len_bytes) bytes]
+ *       [optional comp_lens if num_symbols > 0: AlignUp8(num_rows * comp_len_bytes) bytes]
+ *       [fsst_payload: total_comp_bytes bytes]
+ *       [+ optional 8B-aligned validity bitmask when TZDB_VAL_BITMASK]
+ *     FSST escape rule: byte 255 (0xFF) followed by 1 literal byte; byte c < num_symbols
+ *     expands to sym_bytes[c*8 .. c*8 + sym_lens[c] - 1]. */
+#define TZDB_FSST_ESCAPE_CODE 255u
+#define TZDB_FSST_TABLE_BYTES 2304u
+
+typedef struct TzdbInnerVarcharFsstHeader {
+    uint32_t num_rows;
+    uint32_t total_raw_bytes;  /* Exact total uncompressed UTF-8 bytes (sum of raw_lens) */
+    uint32_t total_comp_bytes; /* Exact byte length of fsst_payload (sum of comp_lens) */
+    uint32_t prefix_len;       /* Common prefix length stripped from every valid row */
+    uint16_t num_symbols;      /* 0 (prefix-only) or 1..255 (FSST symbols; 255 == escape) */
+    uint8_t  raw_len_bytes;    /* 1, 2, or 4 bytes per entry in raw_lens[] */
+    uint8_t  comp_len_bytes;   /* 0 (if num_symbols == 0), or 1, 2, or 4 */
+    uint32_t flags;            /* Reserved (0) */
+    uint32_t reserved[6];      /* Must be 0 */
+} TzdbInnerVarcharFsstHeader;  /* 48 bytes exact */
 
 /* ============================================================================
  * Compile-Time Layout Verification (Strict C++11 / C11 Compatible)
@@ -530,6 +632,9 @@ static_assert(sizeof(TzdbInnerByteSplitHeader) == 32u, "TzdbInnerByteSplitHeader
 static_assert(sizeof(TzdbInnerVarcharDictSubstreamHeader) == 32u, "TzdbInnerVarcharDictSubstreamHeader must be 32 bytes");
 static_assert(sizeof(TzdbInnerFixedRefDeltaHeader) == 24u, "TzdbInnerFixedRefDeltaHeader must be 24 bytes");
 static_assert(sizeof(TzdbInnerVarcharRefMaskHeader) == 24u, "TzdbInnerVarcharRefMaskHeader must be 24 bytes");
+static_assert(sizeof(TzdbInnerAlpHeader) == 48u, "TzdbInnerAlpHeader must be 48 bytes");
+static_assert(sizeof(TzdbInnerFixed128DeltaHeader) == 48u, "TzdbInnerFixed128DeltaHeader must be 48 bytes");
+static_assert(sizeof(TzdbInnerVarcharFsstHeader) == 48u, "TzdbInnerVarcharFsstHeader must be 48 bytes");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(TzdbSuperblock) == TZDB_SUPERBLOCK_BYTES, "TzdbSuperblock must be 4096 bytes");
 _Static_assert(sizeof(TzdbColSchema) == 136u, "TzdbColSchema must be 136 bytes");
@@ -546,6 +651,9 @@ _Static_assert(sizeof(TzdbInnerByteSplitHeader) == 32u, "TzdbInnerByteSplitHeade
 _Static_assert(sizeof(TzdbInnerVarcharDictSubstreamHeader) == 32u, "TzdbInnerVarcharDictSubstreamHeader must be 32 bytes");
 _Static_assert(sizeof(TzdbInnerFixedRefDeltaHeader) == 24u, "TzdbInnerFixedRefDeltaHeader must be 24 bytes");
 _Static_assert(sizeof(TzdbInnerVarcharRefMaskHeader) == 24u, "TzdbInnerVarcharRefMaskHeader must be 24 bytes");
+_Static_assert(sizeof(TzdbInnerAlpHeader) == 48u, "TzdbInnerAlpHeader must be 48 bytes");
+_Static_assert(sizeof(TzdbInnerFixed128DeltaHeader) == 48u, "TzdbInnerFixed128DeltaHeader must be 48 bytes");
+_Static_assert(sizeof(TzdbInnerVarcharFsstHeader) == 48u, "TzdbInnerVarcharFsstHeader must be 48 bytes");
 #endif
 
 /* ============================================================================
@@ -722,6 +830,29 @@ static inline uint64_t tzdb_unpack_u64(const uint8_t *packed, uint32_t idx, uint
         uint64_t w1 = tzdb_read_u64_le(packed + ((word_idx + 1ULL) << 3u));
         return ((w0 >> bit_in_word) | (w1 << (64u - bit_in_word))) & mask;
     }
+}
+
+static inline double tzdb_alp_pow10_f64(uint32_t e) {
+    static const double kPow10[19] = {
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+    };
+    return (e <= TZDB_ALP_MAX_EXP) ? kPow10[e] : 1.0;
+}
+
+static inline double tzdb_alp_decode_f64(int64_t enc, uint32_t exp_e, uint32_t fac_f) {
+    double v = (double)enc;
+    if (fac_f > 0u) {
+        v = v * tzdb_alp_pow10_f64(fac_f);
+    }
+    if (exp_e > 0u) {
+        v = v / tzdb_alp_pow10_f64(exp_e);
+    }
+    return v;
+}
+
+static inline float tzdb_alp_decode_f32(int64_t enc, uint32_t exp_e, uint32_t fac_f) {
+    return (float)tzdb_alp_decode_f64(enc, exp_e, fac_f);
 }
 
 
