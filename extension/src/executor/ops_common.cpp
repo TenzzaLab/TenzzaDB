@@ -189,16 +189,17 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
 
 namespace agg_sink_detail {
 
-bool PrepareWorkTableViews(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggSpec> &as,
-                           const std::vector<TenzzaAggExtSpec> *es_opt, bool allow_nested, bool force_flat_idx,
-                           bool flat_all_dict, std::vector<DeviceColumn> &mh, std::vector<uint8_t> &enc,
-                           std::vector<const DeviceColumn *> &ec, std::vector<TenzzaColumnView> &wv) {
+static bool PrepareWorkTableViewsImpl(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggKeySpec> *ks_opt,
+                                      const std::vector<TenzzaAggSpec> &as, const std::vector<TenzzaAggExtSpec> *es_opt, bool allow_nested,
+                                      bool force_flat_idx, bool flat_all_dict, std::vector<DeviceColumn> &mh, std::vector<uint8_t> &enc,
+                                      std::vector<const DeviceColumn *> &ec, std::vector<TenzzaColumnView> &wv) {
     const size_t n = wtbl.columns.size(); std::vector<uint8_t> nonkey(n, 0u), cnt_only(n, 0u);
     for (size_t a = 0u; a < as.size(); ++a) {
         if (as[a].agg_op == TENZZA_AGG_OP_COUNT_STAR || as[a].value_col_idx >= n) continue;
-        if (as[a].agg_op == TENZZA_AGG_OP_COUNT) cnt_only[as[a].value_col_idx] = 1u;
+        if (ks_opt && !force_flat_idx && as[a].agg_op == TENZZA_AGG_OP_COUNT && as[a].has_expr_input == 0u && as[a].val_transform == TENZZA_AGG_VAL_IDENTITY) cnt_only[as[a].value_col_idx] = 1u;
         else nonkey[as[a].value_col_idx] = 1u;
     }
+    if (ks_opt) for (size_t k = 0u; k < ks_opt->size(); ++k) if ((*ks_opt)[k].is_expr == 0u && (*ks_opt)[k].col_idx < n) cnt_only[(*ks_opt)[k].col_idx] = 0u;
     if (es_opt) for (size_t a = 0u; a < es_opt->size(); ++a) if ((*es_opt)[a].order_col_idx < n) nonkey[(*es_opt)[a].order_col_idx] = 1u;
     auto mk_valid_u8 = [](const void *data_ptr, const uint64_t *vbits, uint64_t rc, bool hn) {
         TenzzaColumnView v; std::memset(&v, 0, sizeof(v));
@@ -214,8 +215,13 @@ bool PrepareWorkTableViews(ExecRuntimeState &state, const DeviceTable &wtbl, con
             if (!allow_nested) return false;
             mh[c] = EncodeNativeNestedSortKeyOnGpu(col, state.device_id); enc[c] = 1u; ec[c] = &mh[c]; wv.push_back(mh[c].MakeView());
         } else if (col.IsTransientDict()) {
-            if (is_cnt_only && col.dict_valid_bits.Empty() && col.DictCodesPtr() != nullptr) {
-                ec[c] = &col; wv.push_back(mk_valid_u8(col.DictCodesPtr(), col.has_nulls ? col.ValidBitsPtr() : nullptr, col.row_count, col.has_nulls && col.ValidBitsPtr() != nullptr));
+            if (is_cnt_only && !col.has_nulls && col.dict_valid_bits.Empty() && col.DictCodesPtr() != nullptr) {
+                ec[c] = &col; wv.push_back(mk_valid_u8(col.DictCodesPtr(), nullptr, col.row_count, false));
+            } else if (is_cnt_only && col.row_count > 0ULL && col.dict_valid_bits.Empty() && !col.dict_codes.Empty() && (col.borrowed_valid_bits == nullptr || !col.valid_bits.Empty())) {
+                DeviceColumn u; u.logical_type = LogicalType::UINTEGER; u.dtype = TENZZA_DTYPE_U32; u.row_count = col.row_count; u.device_id = state.device_id; u.storage_kind = TENZZA_STORAGE_FLAT; u.data = col.dict_codes.Share(); u.valid_bits = col.valid_bits.Share(); u.has_nulls = !col.valid_bits.Empty();
+                DeviceColumn lim = MakeConstantColumnOnGpu(Value::UINTEGER(col.dict_cardinality), LogicalType::UINTEGER, col.row_count, state.device_id);
+                mh[c].valid_bits = PackBoolColumnToBitmaskOnGpu(expr_eval_detail::EvalBinaryVmOp(state, TENZZA_EOP_LESS_THAN, u, lim, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL), state.device_id);
+                ec[c] = &col; wv.push_back(mk_valid_u8(col.DictCodesPtr(), mh[c].valid_bits.As<uint64_t>(), col.row_count, true));
             } else if (nonkey[c] || is_cnt_only || (flat_all_dict && (force_flat_idx || !col.dict_is_canonical))) { mh[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView()); }
             else if (!col.dict_is_canonical) { mh[c] = CanonicalizeTransientDictOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView()); }
             else { ec[c] = &col; wv.push_back(col.MakeView()); }
@@ -226,6 +232,12 @@ bool PrepareWorkTableViews(ExecRuntimeState &state, const DeviceTable &wtbl, con
         } else { ec[c] = &col; wv.push_back(col.MakeViewAllowIndexed()); }
     }
     return true;
+}
+bool PrepareWorkTableViews(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggSpec> &as,
+                           const std::vector<TenzzaAggExtSpec> *es_opt, bool allow_nested, bool force_flat_idx,
+                           bool flat_all_dict, std::vector<DeviceColumn> &mh, std::vector<uint8_t> &enc,
+                           std::vector<const DeviceColumn *> &ec, std::vector<TenzzaColumnView> &wv) {
+    return PrepareWorkTableViewsImpl(state, wtbl, nullptr, as, es_opt, allow_nested, force_flat_idx, flat_all_dict, mh, enc, ec, wv);
 }
 
 uint64_t ComputeInitialAggGroupCap(int32_t device_id, uint64_t eff_rows, uint64_t ndv, bool has_limit, uint64_t lim_k,
@@ -691,12 +703,13 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, co
     const GroupedAggExecOptions def_opts, &opts = opts_opt ? *opts_opt : def_opts;
 
     std::vector<DeviceColumn> mh, nrids; std::vector<uint8_t> enc; std::vector<const DeviceColumn *> ec; std::vector<TenzzaColumnView> wv;
-    agg_sink_detail::PrepareWorkTableViews(state, wtbl, as, nullptr, true, fused != nullptr, false, mh, enc, ec, wv);
+    agg_sink_detail::PrepareWorkTableViewsImpl(state, wtbl, &ks, as, nullptr, true, fused != nullptr, false, mh, enc, ec, wv);
     bool has_td = false; for (size_t c = 0u; c < wtbl.columns.size(); ++c) if (ec[c] && ec[c]->IsTransientDict()) { has_td = true; break; }
 
     std::vector<TenzzaAggSpec> eas = as; std::vector<TenzzaAggExtSpec> nes; std::vector<LogicalType> eot = oat; std::vector<TenzzaDType> eod = oad;
     for (size_t a = 0u; a < eas.size(); ++a) {
-        if (eas[a].agg_op == TENZZA_AGG_OP_COUNT && eas[a].value_col_idx < wtbl.columns.size()) {
+        if (eas[a].agg_op == TENZZA_AGG_OP_COUNT && eas[a].has_expr_input == 0u && eas[a].val_transform == TENZZA_AGG_VAL_IDENTITY &&
+            !(fused != nullptr && fused->agg_progs_or_null != nullptr && fused->agg_progs_or_null[a] != nullptr) && eas[a].value_col_idx < wtbl.columns.size()) {
             const DeviceColumn &vc = wtbl.columns[eas[a].value_col_idx];
             if (!vc.has_nulls && (!vc.IsIndexedStoreRef() || !vc.indexed_allow_null_sentinel) &&
                 (!vc.IsTransientDict() || vc.dict_valid_bits.Empty())) {

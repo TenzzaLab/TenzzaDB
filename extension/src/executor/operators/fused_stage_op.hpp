@@ -673,8 +673,9 @@ inline int32_t RunStringOpWithResizeLoop(ExecRuntimeState &state, const DeviceCo
         dst.row_count = dst_view.row_count; dst.byte_count = dst_view.byte_count;
         dst.has_nulls = (dst_view.has_nulls != 0u);
         if (dst.dtype == TENZZA_DTYPE_VARCHAR) EnsureVarcharLengthsOnGpu(dst, state.device_id);
-        state.RecordVariant(is_compressed_src ? "str.s1_compressed" : "str.s2_flat",
-                            is_compressed_src ? "filtered_string_contains_count" : "string_flat");
+        const bool emit_s1 = is_compressed_src && FusedStageExecContext(state).EffectiveTier() != ExecutionTier::Tier1Base;
+        state.RecordVariant(emit_s1 ? "str.s1_compressed" : "str.s2_flat",
+                            emit_s1 ? "filtered_string_contains_count" : "string_flat");
         state.RecordKernelLaunch(1ULL);
         out_col = std::move(dst);
         return TENZZA_STRING_OK;

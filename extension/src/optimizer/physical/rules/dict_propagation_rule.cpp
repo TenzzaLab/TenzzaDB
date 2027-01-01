@@ -531,7 +531,7 @@ uint32_t PropagateDictDemandRecursive(ExecNode &node, uint64_t demand_mask, int 
     }
 
     case ExecNodeKind::SET_OP: {
-        const uint64_t cmask = node.setop_all ? node.opt_dict_output_mask : 0ULL;
+        const uint64_t cmask = (node.setop_all && node.original_type == LogicalOperatorType::LOGICAL_UNION) ? node.opt_dict_output_mask : 0ULL;
         node.phys_plan.dict_meta.dict_input_mask = cmask;
         for (size_t c = 0u; c < node.children.size(); ++c) if (node.children[c]) annotated += PropagateDictDemandRecursive(*node.children[c], cmask, depth + 1);
         return annotated;

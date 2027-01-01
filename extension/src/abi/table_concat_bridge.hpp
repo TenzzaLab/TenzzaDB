@@ -140,7 +140,6 @@ inline DeviceTable ConcatTwoTablesOnGpu(int32_t device_id,
             TenzzaColumnView dv = cd.MakeMutableView();
             CheckPrimStatus(papi.elementwise_where(TENZZA_EW_CAT, nullptr, &lv, &rv, 0LL, 0LL, &dv, device_id),
                             "ConcatTwoTablesOnGpu:tdict_codes_cat");
-            if (kernel_launches_out != nullptr) *kernel_launches_out += 1ULL;
             DeviceColumn dst; dst.logical_type = output_types[c]; dst.dtype = TENZZA_DTYPE_VARCHAR;
             dst.row_count = out_n; dst.byte_count = lc.byte_count; dst.device_id = device_id;
             dst.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
@@ -148,7 +147,7 @@ inline DeviceTable ConcatTwoTablesOnGpu(int32_t device_id,
             dst.dict_valid_bits = lc.dict_valid_bits.Share(); dst.dict_cardinality = lc.dict_cardinality;
             dst.dict_codes = std::move(cd.data); dst.valid_bits = std::move(cd.valid_bits);
             dst.dict_is_canonical = false; dst.dict_is_sorted_lex = false;
-            dst.has_nulls = (dv.has_nulls != 0u) || !dst.dict_valid_bits.Empty();
+            dst.has_nulls = (dv.has_nulls != 0u) || lc.has_nulls || rc.has_nulls || !dst.dict_valid_bits.Empty();
             out.columns.push_back(std::move(dst));
             continue;
         }
@@ -350,6 +349,7 @@ inline DeviceTable ConcatDeviceTablesOnGpu(int32_t device_id,
                 dst.dict_codes.Allocate(total_n * sizeof(uint32_t), device_id);
                 uint64_t off = 0ULL;
                 for (size_t i = 0u; i < ne.size(); ++i) {
+                    dst.has_nulls = dst.has_nulls || ne[i].columns[c].has_nulls;
                     CheckPrimStatus(DeviceMemcpyD2D(papi, dst.dict_codes.As<uint32_t>() + off,
                                                     ne[i].columns[c].dict_codes.Data(),
                                                     ne[i].row_count * sizeof(uint32_t), device_id),

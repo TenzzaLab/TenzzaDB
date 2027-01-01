@@ -671,3 +671,176 @@ def test_fsst_compressed_domain_matrix(
     finally:
         if cpu is not None:
             cpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_r2_review_regressions_count_sentinel_nulls_and_fsst_race(
+    p26_datasets: dict[str, Path], gpu_con: Any, disable_spec: bool
+) -> None:
+    """Direct regression coverage for Round 1 review blockers (P0-1..P0-4, P1-1, P2-2):
+    - P0-1: CSE-shared GROUP BY key + COUNT(key) on IndexedStoreRef / TransientDict.
+    - P0-2: COUNT(col) on nullable TransientDict preserving 0xFFFFFFFFu sentinel NULLs.
+    - P0-3: 2-way & 3-way UNION ALL, COALESCE, CASE, and nested CASE on nullable TransientDict.
+    - P0-4: COUNT(nullable_expr) on NOT NULL table not rewritten to COUNT_STAR.
+    - P1-1: Multi-iteration multi-segment FSST gather (verified under racecheck/synccheck/memcheck).
+    - P2-2: INTERSECT ALL / EXCEPT ALL on dict columns.
+    """
+    gpu = _configure_ds(gpu_con, disable_spec)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    try:
+        queries = [
+            # P0-1: CSE-shared GROUP BY key + COUNT(key) on IndexedStoreRef
+            (
+                "p0_1_cse_group_key_and_count_filter",
+                "WITH s AS MATERIALIZED ("
+                "  SELECT id, CASE WHEN id < 0 THEN NULL ELSE grp_i32 END AS grp, nn_i64 AS val"
+                "  FROM events"
+                ") "
+                "SELECT a.grp, COUNT(a.grp) FILTER (WHERE b.val > 100) "
+                "FROM s a INNER JOIN s b ON a.id = b.id "
+                "WHERE a.id < 40000 "
+                "GROUP BY a.grp ORDER BY a.grp",
+            ),
+            (
+                "p0_1_cse_group_key_and_count_join_nonnull",
+                "SELECT a.grp_i32, COUNT(a.grp_i32), SUM(b.nn_i64) "
+                "FROM events a INNER JOIN events b ON a.id = b.id "
+                "WHERE a.id < 30000 "
+                "GROUP BY a.grp_i32 ORDER BY a.grp_i32",
+            ),
+            # P0-2: COUNT(col) on nullable TransientDict (0xFFFFFFFFu sentinel NULLs)
+            (
+                "p0_2_ungrouped_count_nullable_tdict",
+                "SELECT COUNT(*), COUNT(UPPER(local_dict_str)), COUNT(LOWER(sorted_str)) "
+                "FROM events",
+            ),
+            (
+                "p0_2_grouped_count_nullable_tdict",
+                "SELECT grp_i32, COUNT(*), COUNT(UPPER(local_dict_str)), "
+                "       COUNT(SUBSTRING(local_dict_str, 1, 6)) "
+                "FROM events GROUP BY grp_i32 ORDER BY grp_i32",
+            ),
+            (
+                "p0_2_materialized_tdict_group_key_and_count",
+                "WITH s AS MATERIALIZED ("
+                "  SELECT grp_i32, nn_i64, UPPER(local_dict_str) AS k "
+                "  FROM events WHERE id < 30000"
+                ") "
+                "SELECT k, grp_i32, COUNT(k), COUNT(*) "
+                "FROM s GROUP BY k, grp_i32 ORDER BY k NULLS FIRST, grp_i32",
+            ),
+            # P0-3: 2-way & 3-way UNION ALL on nullable TransientDict
+            (
+                "p0_3_union_all_2way_nullable_tdict",
+                "WITH u AS ("
+                "  SELECT UPPER(local_dict_str) AS k FROM events WHERE id < 50000 "
+                "  UNION ALL "
+                "  SELECT UPPER(local_dict_str) AS k FROM events WHERE id BETWEEN 50000 AND 99999"
+                ") "
+                "SELECT COUNT(*), COUNT(k) FROM u",
+            ),
+            (
+                "p0_3_union_all_3way_nullable_tdict",
+                "WITH u AS ("
+                "  SELECT UPPER(local_dict_str) AS k FROM events WHERE id < 30000 "
+                "  UNION ALL "
+                "  SELECT UPPER(local_dict_str) AS k FROM events WHERE id BETWEEN 30000 AND 59999 "
+                "  UNION ALL "
+                "  SELECT UPPER(local_dict_str) AS k FROM events WHERE id BETWEEN 60000 AND 89999"
+                ") "
+                "SELECT COUNT(*), COUNT(k) FROM u",
+            ),
+            # P0-3: COALESCE on nullable TransientDict (sentinel NULLs + valid_bits)
+            (
+                "p0_3_coalesce_tdict_literal",
+                "SELECT COUNT(*), COUNT(COALESCE(UPPER(local_dict_str), 'fallback')), "
+                "       SUM(CASE WHEN COALESCE(UPPER(local_dict_str), 'fallback') = 'fallback' THEN 1 ELSE 0 END) "
+                "FROM events",
+            ),
+            (
+                "p0_3_coalesce_tdict_two_exprs",
+                "SELECT COUNT(*), COUNT(COALESCE(UPPER(local_dict_str), LOWER(local_dict_str))), "
+                "       COUNT(COALESCE(UPPER(local_dict_str), UPPER(sorted_str))) "
+                "FROM events",
+            ),
+            (
+                "p0_3_coalesce_same_owned_tdict_mixed_nulls",
+                "WITH s AS MATERIALIZED ("
+                "  SELECT id, flag_col, UPPER(local_dict_str) AS u FROM events WHERE id < 40000"
+                ") "
+                "SELECT COUNT(*), COUNT(COALESCE(CASE WHEN flag_col = 1 THEN u ELSE NULL END, u)), "
+                "       SUM(CASE WHEN COALESCE(CASE WHEN flag_col = 1 THEN u ELSE NULL END, u) IS NULL THEN 1 ELSE 0 END) "
+                "FROM s",
+            ),
+            # P0-3: CASE on nullable TransientDict + chained COALESCE
+            (
+                "p0_3_case_tdict_vs_tdict_nullable",
+                "SELECT grp_i32, COUNT(*), "
+                "       COUNT(CASE WHEN grp_i32 % 2 = 0 THEN UPPER(local_dict_str) ELSE LOWER(local_dict_str) END) "
+                "FROM events GROUP BY grp_i32 ORDER BY grp_i32",
+            ),
+            (
+                "p0_3_case_tdict_vs_lit_nullable",
+                "SELECT grp_i32, COUNT(*), "
+                "       COUNT(CASE WHEN grp_i32 % 2 = 0 THEN UPPER(local_dict_str) ELSE 'lit' END), "
+                "       COUNT(COALESCE(CASE WHEN grp_i32 % 2 = 0 THEN UPPER(local_dict_str) ELSE 'lit' END, 'fb')), "
+                "       SUM(CASE WHEN COALESCE(CASE WHEN grp_i32 % 2 = 0 THEN UPPER(local_dict_str) ELSE 'lit' END, 'fb') = 'fb' THEN 1 ELSE 0 END) "
+                "FROM events GROUP BY grp_i32 ORDER BY grp_i32",
+            ),
+            (
+                "p0_3_case_tdict_nested_mixed_nulls",
+                "WITH s AS MATERIALIZED ("
+                "  SELECT grp_i32, flag_col, UPPER(local_dict_str) AS u FROM events WHERE id < 40000"
+                ") "
+                "SELECT grp_i32, COUNT(*), "
+                "       COUNT(CASE WHEN flag_col = 2 THEN (CASE WHEN grp_i32 % 2 = 0 THEN u ELSE NULL END) ELSE 'alt' END) "
+                "FROM s GROUP BY grp_i32 ORDER BY grp_i32",
+            ),
+            # P0-4: COUNT(nullable_expr) on NOT NULL table (col 0 & val are NOT NULL)
+            (
+                "p0_4_count_nullable_expr_on_not_null_table_ungrouped",
+                "SELECT COUNT(*), COUNT(CASE WHEN val % 3 = 0 THEN val ELSE NULL END), "
+                "       COUNT(NULLIF(val, 1)) "
+                "FROM non_null_events",
+            ),
+            (
+                "p0_4_count_nullable_expr_on_not_null_table_grouped",
+                "SELECT tag, COUNT(*), COUNT(CASE WHEN val % 3 = 0 THEN val ELSE NULL END), "
+                "       COUNT(NULLIF(val, 1)), "
+                "       COUNT(CASE WHEN val % 2 = 0 THEN id ELSE NULL END) FILTER (WHERE val > 200) "
+                "FROM non_null_events GROUP BY tag ORDER BY tag",
+            ),
+            # P1-1: Multi-iteration multi-segment FSST gather (exercises GatherStoreVarcharMetaKernel & CopyStoreVarcharKernel loops)
+            (
+                "p1_1_multi_iter_fsst_gather",
+                "WITH g AS ("
+                "  SELECT fsst_str FROM events WHERE grp_i32 IN (0, 1, 2, 3) "
+                "  UNION ALL "
+                "  SELECT fsst_str FROM events WHERE grp_i32 IN (4, 5)"
+                ") "
+                "SELECT COUNT(*), COUNT(fsst_str), SUM(LENGTH(fsst_str)) FROM g",
+            ),
+            # P2-2: INTERSECT ALL / EXCEPT ALL on dict columns
+            (
+                "p2_2_intersect_all_dict",
+                "WITH t AS ("
+                "  SELECT local_dict_str FROM events WHERE id < 20000 "
+                "  INTERSECT ALL "
+                "  SELECT local_dict_str FROM events WHERE id BETWEEN 10000 AND 29999"
+                ") "
+                "SELECT COUNT(*), COUNT(local_dict_str) FROM t",
+            ),
+            (
+                "p2_2_except_all_dict",
+                "WITH t AS ("
+                "  SELECT local_dict_str FROM events WHERE id < 20000 "
+                "  EXCEPT ALL "
+                "  SELECT local_dict_str FROM events WHERE id < 10000"
+                ") "
+                "SELECT COUNT(*), COUNT(local_dict_str) FROM t",
+            ),
+        ]
+        for label, sql in queries:
+            _run_parity(gpu, cpu, sql, disable_spec, f"r2_{label}")
+    finally:
+        cpu.close()
