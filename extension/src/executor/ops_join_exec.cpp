@@ -699,13 +699,17 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     }
     TenzzaAggPlanDesc aplan{}; aplan.num_keys = static_cast<uint32_t>(nk); aplan.num_aggs = static_cast<uint32_t>(na);
     aplan.keys = akeys.empty() ? nullptr : &akeys[0]; aplan.aggs = &aspecs[0]; aplan.variant_hint = TENZZA_AGG_VARIANT_AUTO;
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const uint64_t safe_jbudget = (live_hr == plan::MemoryBoundedPolicy::kHeadroomUnknown)
+        ? 0ULL : ((live_hr > std::max<uint64_t>(16ULL << 20, live_hr / 8ULL))
+                  ? (live_hr - std::max<uint64_t>(16ULL << 20, live_hr / 8ULL)) : 1ULL);
     std::vector<TenzzaJoinKeySpec> jkeys(P); std::vector<TenzzaJoinPlanDesc> jplans(P);
     for (size_t s = 0u; s < P; ++s) {
         std::memset(&jkeys[s], 0, sizeof(TenzzaJoinKeySpec)); std::memset(&jplans[s], 0, sizeof(TenzzaJoinPlanDesc));
         const uint8_t ndf = (stages[s].join_node->join_conditions[0].comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
         jkeys[s].build_col_idx = bk_c[s]; jkeys[s].cmp_op = TENZZA_JOIN_CMP_EQ; jkeys[s].is_not_distinct_from = ndf;
         jkeys[s].probe_col_idx = (pk_ow[s] == P) ? pk_c[s] : (pcols + bbase[pk_ow[s]] + pk_c[s]);
-        jplans[s].join_kind = stages[s].join_kind; jplans[s].num_keys = 1u; jplans[s].keys = &jkeys[s]; jplans[s].is_not_distinct_from_mask = ndf; jplans[s].variant_hint = TENZZA_JOIN_VARIANT_AUTO;
+        jplans[s].join_kind = stages[s].join_kind; jplans[s].num_keys = 1u; jplans[s].keys = &jkeys[s]; jplans[s].is_not_distinct_from_mask = ndf; jplans[s].variant_hint = TENZZA_JOIN_VARIANT_AUTO; jplans[s].vram_budget_bytes = safe_jbudget;
         if (P > 1u && s + 1u == P) { jplans[s].enable_zero_mat_agg_sink = 1u; jplans[s].chained_agg_plan_or_null = &aplan; }
     }
     uint64_t cap = nk ? std::min<uint64_t>(std::max<uint64_t>(4096ULL, probe_tbl.row_count), 1048576ULL) : 1ULL, vb = 1ULL;
@@ -723,6 +727,9 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         else { TenzzaJoinResultDesc jr{}; jr.chained_agg_result_or_null = &ares; rc = api.join_chained_probe(&bds[0], static_cast<uint32_t>(P), &pdesc, &jplans[0], &jr, state.device_id); }
         if (rc == TENZZA_ERR_CANCELLED) throw InterruptException();
         if (rc == TENZZA_JOIN_OK) { ok_run = true; break; }
+        if ((rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL && ares.out_num_groups == 0ULL && !any_vc && safe_jbudget > 0ULL) || rc == TENZZA_JOIN_ERR_DEVICE_ALLOC) {
+            AqeRuntimeDriver::HandleJoinSkewVramBudgetExceeded(probe_tbl.row_count, safe_jbudget + 1ULL, live_hr, 0u, agg.phys_plan.pipeline_stage_id, state.profiler, aqe_opt);
+        }
         if (rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL && agg_sink_detail::HandleAggBufferTooSmall(ares.out_num_groups, std::max<uint64_t>(cap * 2ULL, probe_tbl.row_count), any_vc, vcap, false, cap, vb)) continue;
         return finish_standard();
     }

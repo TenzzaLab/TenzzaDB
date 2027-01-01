@@ -393,6 +393,12 @@ public:
         GpuProfileCollector *profile_opt = nullptr,
         AqeRuntimeDriver *driver_opt = nullptr);
 
+    static void HandleJoinSkewVramBudgetExceeded(
+        uint64_t observed_rows, uint64_t required_bytes, uint64_t live_headroom_bytes,
+        uint32_t observed_max_chain, uint32_t stage_id = 0u,
+        GpuProfileCollector *profile_opt = nullptr,
+        AqeRuntimeDriver *driver_opt = nullptr);
+
     // Evaluates breaker-localized AQE adaptation, feeds measured metrics to
     // `stats_feedback_sink`, enforces `policy` + `execution_tier` fail-closed, and records triggers.
     bool EvaluateBreakerReplan(const PipelineBreaker &breaker,

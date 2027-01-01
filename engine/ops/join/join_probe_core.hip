@@ -9,6 +9,7 @@
 #include "storage/block_fsst_sym_cache.hpp"
 #include "storage/vnative_dict_view.hpp"
 #include "ops/join/join_semi_dedup_hashset.hpp"
+#include "ops/join/join_skew_expand.hpp"
 
 namespace tenzza::join::core {
 namespace {
@@ -32,8 +33,9 @@ __device__ __forceinline__ uint32_t FastPairsLookup(const JoinHashSlot16 *ht,
 
 template <bool kSmem, bool kDirBkt>
 __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bkey0,
-                                         JoinFixedKeyView pkey0) {
+                                         JoinFixedKeyView pkey0, uint32_t skew_abort_th = 0u) {
     (void)bkey0;
+    if (skew_abort_th != 0u && pm.b_has_null != nullptr && pm.b_has_null[1] > skew_abort_th) return;
     extern __shared__ uint4 s_dyn_raw[];
     __shared__ JoinBlockScanSmem s_scan;
     __shared__ uint64_t s_pruned[kBlockThreads];
@@ -269,13 +271,14 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
 inline void LaunchCoreProbeFastPairs(bool use_smem, bool dir_bkt, uint32_t pg, size_t dyn_smem,
                                      hipStream_t st, const CoreProbeParams &pm,
                                      const JoinFixedKeyView &bkey0,
-                                     const JoinFixedKeyView &pkey0) {
+                                     const JoinFixedKeyView &pkey0,
+                                     uint32_t skew_abort_th = 0u) {
     if (use_smem && dir_bkt) {
-        CoreProbeFastPairsKernel<true, true><<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0);
+        CoreProbeFastPairsKernel<true, true><<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0, 0u);
     } else if (use_smem) {
-        CoreProbeFastPairsKernel<true, false><<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0);
+        CoreProbeFastPairsKernel<true, false><<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0, 0u);
     } else {
-        CoreProbeFastPairsKernel<false, false><<<pg, kBlockThreads, 0, st>>>(pm, bkey0, pkey0);
+        CoreProbeFastPairsKernel<false, false><<<pg, kBlockThreads, 0, st>>>(pm, bkey0, pkey0, skew_abort_th);
     }
 }
 
@@ -1001,7 +1004,9 @@ __global__ void CoreProbeDictRemapFastKernel(CoreProbeParams pm, ExactDictRemapD
 
 template <bool kSmem, bool kDirBkt, bool kDedup, bool kBitmaskOut>
 __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilter *svf_or_null,
-                                VarcharDictPreprobeDesc dict_pp, uint64_t *mark_valid_bits_out) {
+                                VarcharDictPreprobeDesc dict_pp, uint64_t *mark_valid_bits_out,
+                                uint32_t skew_abort_th = 0u) {
+    if (skew_abort_th != 0u && pm.b_has_null != nullptr && pm.b_has_null[1] > skew_abort_th) return;
     extern __shared__ uint4 s_dyn_raw[];
     __shared__ JoinBlockScanSmem s_scan;
     __shared__ uint32_t s_w32[8u];
@@ -1943,6 +1948,26 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         pm.slots = d_sl; pm.cap_mask = ht_cap - 1ULL; pm.dup_next = d_dn; pm.dir_hashes = d_dh;
         pm.inline_key_mode = eff_inline_mode;
 
+        const uint32_t skew_th = (plan->skew_chain_threshold > 0u)
+            ? plan->skew_chain_threshold : tenzza::join::skew_expand::kDefaultSkewMergePathThreshold;
+        const bool elig_j2_skew = !use_smem && !dedup_build && !bitmask_out && prows > 0ULL &&
+            brows > skew_th && (plan->join_kind == TENZZA_JOIN_INNER || plan->join_kind == TENZZA_JOIN_LEFT ||
+            plan->join_kind == TENZZA_JOIN_RIGHT || plan->join_kind == TENZZA_JOIN_FULL);
+        const bool defer_j2_skew = elig_j2_skew && !track_b && (dict_pp_mode == 0u);
+        const uint32_t probe_skew_abort = defer_j2_skew ? skew_th : 0u;
+        bool skew_handled = false;
+        if (elig_j2_skew && !defer_j2_skew) {
+            uint32_t h_max_chain = 0u;
+            if (!HipFail(hipMemcpyAsync(&h_max_chain, d_u32 + 1u, sizeof(uint32_t),
+                                        hipMemcpyDeviceToHost, st)) &&
+                !HipFail(hipStreamSynchronize(st)) && h_max_chain > skew_th) {
+                const int32_t src = tenzza::join::skew_expand::ExecuteCoreJ2SkewMergePath(
+                    plan, pm, hb, hp, brows, prows, ht_cap, ht_alloc_slots, max_cap, track_b,
+                    h_max_chain, d_u32, d_u64, res, st, dev, skew_handled);
+                if (skew_handled && src != TENZZA_JOIN_OK) return src;
+            }
+        }
+        if (!skew_handled) {
         if (want_svf) {
             BuildSmallVarcharFilterKernel<<<1u, kBlockThreads, 0, st>>>(d_bk, brows, d_svf);
             TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
@@ -2127,7 +2152,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
             const uint32_t super_blocks = static_cast<uint32_t>((prows + 2047ULL) / 2048ULL);
             const uint32_t fast_pgrid = std::min<uint32_t>(std::max<uint32_t>(1u, super_blocks), std::max<uint32_t>(1u, core_prof.multiprocessor_count * 8u));
             LaunchCoreProbeFastPairs(use_smem, dir_bkt, fast_pgrid, ht_smem_bytes, st, pm, bkey0,
-                                     pkey0);
+                                     pkey0, probe_skew_abort);
         } else if (dedup_build) {
             const uint32_t pg_eff = (!bitmask_out && prows <= 2048ULL) ? 1u : pg;
             if (use_smem) {
@@ -2148,16 +2173,54 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         } else {
             const uint32_t pg_eff = (!bitmask_out && prows <= 2048ULL) ? 1u : pg;
             if (bitmask_out) CoreProbeKernel<false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
-            else CoreProbeKernel<false, false, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<false, false, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out, probe_skew_abort);
         }
+        } // !skew_handled
     } else {
         const int32_t j3rc = ExecuteCoreJ3Partitioned(
             plan, brows, prows, dedup_build, bitmask_out, j3_need_inactive,
             j3_cache_hashes, j3_key_mode, pbits, b_hist_blks, p_hist_blks, scan_tb, pm, d_u32,
             d_u64, ba, fb, st, dev);
-        if (j3rc != TENZZA_JOIN_OK) return j3rc;
+        if (j3rc != TENZZA_JOIN_OK) {
+            if (j3rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL || j3rc == TENZZA_JOIN_ERR_DEVICE_ALLOC) {
+                uint32_t h_mc = 0u; U64 h_out = 0ULL;
+                if (!HipFail(hipMemcpyAsync(&h_mc, d_u32 + 1u, sizeof(uint32_t), hipMemcpyDeviceToHost, st)) &&
+                    !HipFail(hipMemcpyAsync(&h_out, d_u64, sizeof(U64), hipMemcpyDeviceToHost, st)) &&
+                    !HipFail(hipStreamSynchronize(st))) {
+                    res->max_chain_len_observed = h_mc;
+                    res->out_match_count = (plan->vram_budget_bytes > 0ULL) ? 0ULL : static_cast<uint64_t>(h_out);
+                }
+            }
+            return j3rc;
+        }
     }
-    const int32_t frc = FinishCorePostProbe(plan, brows, prows, max_cap, track_b, need_mvb, d_bm, d_mvb, d_u32, d_u64, res, st);
+    int32_t frc = FinishCorePostProbe(plan, brows, prows, max_cap, track_b, need_mvb, d_bm, d_mvb, d_u32, d_u64, res, st);
+    const uint32_t post_skew_th = (plan->skew_chain_threshold > 0u)
+        ? plan->skew_chain_threshold : tenzza::join::skew_expand::kDefaultSkewMergePathThreshold;
+    if (!is_j3 && !use_smem && !dedup_build && !bitmask_out && !track_b && dict_pp_mode == 0u &&
+        prows > 0ULL && brows > post_skew_th &&
+        (plan->join_kind == TENZZA_JOIN_INNER || plan->join_kind == TENZZA_JOIN_LEFT) &&
+        frc == TENZZA_JOIN_OK && res->max_chain_len_observed > post_skew_th && res->out_match_count == 0ULL) {
+        bool mp_handled = false;
+        const int32_t mrc = tenzza::join::skew_expand::ExecuteCoreJ2SkewMergePath(
+            plan, pm, hb, hp, brows, prows, ht_cap, ht_alloc_slots, max_cap, track_b,
+            res->max_chain_len_observed, d_u32, d_u64, res, st, dev, mp_handled);
+        if (mp_handled) {
+            if (mrc != TENZZA_JOIN_OK) return mrc;
+        } else {
+            CoreProbeKernel<false, false, false, false><<<GridFor(prows), kBlockThreads, 0, st>>>(
+                pm, d_svf, VarcharDictPreprobeDesc{}, nullptr, 0u);
+            TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        }
+        frc = FinishCorePostProbe(plan, brows, prows, max_cap, track_b, need_mvb, d_bm, d_mvb, d_u32, d_u64, res, st);
+    }
+    if (frc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL && res->max_chain_len_observed > post_skew_th &&
+        !tenzza::join::skew_expand::CheckSkewOutputVramBudget(
+            res->out_match_count, 8ULL, plan->vram_budget_bytes, false, dev)) {
+        guard.dirty = false;
+        if (plan->vram_budget_bytes > 0ULL) { res->out_match_count = 0ULL; return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL; }
+        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
     guard.dirty = frc != TENZZA_JOIN_OK;
     return frc;
 }

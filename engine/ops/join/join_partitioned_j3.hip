@@ -3,6 +3,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "ops/join/join_skew_expand.hpp"
 #include "expr/jit_codegen/stage_launch_gpu.hpp"
 #include "runtime/memory_arbitrator.hpp"
 #include "runtime/runtime_policy.hpp"
@@ -332,9 +333,15 @@ template <bool kDedup, uint8_t kKeyMode>
 __global__ void J3BatchedBuildKernel(const J3WavePartDesc *parts, uint32_t num_parts,
                                      const J3PartEntry *d_b_entries, const uint64_t *d_b_keys64,
                                      const JoinKeyColumnDevice *bkeys, uint32_t nk, uint32_t ndfm,
-                                     void *d_batch_ht, uint32_t *d_batch_dup) {
+                                     void *d_batch_ht, uint32_t *d_batch_dup,
+                                     uint32_t *d_part_dups = nullptr,
+                                     uint32_t *d_wave_any_dups = nullptr) {
     __shared__ uint32_t s_pidx;
-    if (threadIdx.x == 0u) s_pidx = J3FindPartByBuildBlk(parts, num_parts, blockIdx.x);
+    __shared__ uint32_t s_dups;
+    if (threadIdx.x == 0u) {
+        s_pidx = J3FindPartByBuildBlk(parts, num_parts, blockIdx.x);
+        s_dups = 0u;
+    }
     __syncthreads();
     const uint32_t pidx = s_pidx;
     if (pidx >= num_parts) return;
@@ -434,19 +441,24 @@ __global__ void J3BatchedBuildKernel(const J3WavePartDesc *parts, uint32_t num_p
     } else {
         auto *sl = static_cast<J3ChainSlot8 *>(d_batch_ht) + pt.ht_slot_off;
         uint32_t *dn = d_batch_dup + pt.dup_off;
+        uint32_t local_dups = 0u;
         for (uint32_t i = beg + threadIdx.x; i < end; i += kBlockThreads) {
             const J3PartEntry be = d_b_entries[pt.b_start + i];
             if constexpr (kKeyMode == 1u) {
                 const uint32_t key32 = be.hash32;
                 if (key32 == 0u) {
-                    dn[i] = atomicExch(&sl[mask + 1u].head, i);
+                    const uint32_t prev = atomicExch(&sl[mask + 1u].head, i);
+                    dn[i] = prev;
+                    if (prev != kEmptyRowId) ++local_dups;
                     continue;
                 }
                 uint32_t pos = J3HashKey32(key32) & mask;
                 for (;;) {
                     const uint32_t oh = atomicCAS(&sl[pos].hash32, 0u, key32);
                     if (oh == 0u || oh == key32) {
-                        dn[i] = atomicExch(&sl[pos].head, i);
+                        const uint32_t prev = atomicExch(&sl[pos].head, i);
+                        dn[i] = prev;
+                        if (prev != kEmptyRowId) ++local_dups;
                         break;
                     }
                     pos = (pos + 1u) & mask;
@@ -456,11 +468,21 @@ __global__ void J3BatchedBuildKernel(const J3WavePartDesc *parts, uint32_t num_p
                 for (;;) {
                     const uint32_t oh = atomicCAS(&sl[pos].hash32, 0u, be.hash32);
                     if (oh == 0u || oh == be.hash32) {
-                        dn[i] = atomicExch(&sl[pos].head, i);
+                        const uint32_t prev = atomicExch(&sl[pos].head, i);
+                        dn[i] = prev;
+                        if (prev != kEmptyRowId) ++local_dups;
                         break;
                     }
                     pos = (pos + 1u) & mask;
                 }
+            }
+        }
+        if (d_part_dups != nullptr) {
+            if (local_dups > 0u) atomicAdd(&s_dups, local_dups);
+            __syncthreads();
+            if (threadIdx.x == 0u && s_dups > 0u) {
+                atomicAdd(&d_part_dups[pidx], s_dups);
+                if (d_wave_any_dups != nullptr) atomicOr(d_wave_any_dups, 1u);
             }
         }
     }
@@ -859,45 +881,52 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
 }
 
 template <uint8_t kKeyMode>
-inline void LaunchJ3WaveByKeyMode(bool dedup_build, bool bitmask_out, uint32_t build_blks,
-                                  uint32_t probe_blks, const J3WavePartDesc *d_wp,
-                                  uint32_t num_parts, const J3PartEntry *d_b_entries,
-                                  const uint64_t *d_b_keys64, const J3PartEntry *d_p_entries,
-                                  const uint64_t *d_p_keys64, void *d_batch_ht,
-                                  uint32_t *d_batch_dup, const CoreProbeParams &pm,
-                                  uint32_t *d_max_chain, hipStream_t st) {
-    if (build_blks > 0u) {
-        if (dedup_build) {
-            J3BatchedBuildKernel<true, kKeyMode><<<build_blks, kBlockThreads, 0, st>>>(
-                d_wp, num_parts, d_b_entries, d_b_keys64, pm.bkeys, pm.nk, pm.ndf_mask, d_batch_ht,
-                nullptr);
-        } else {
-            J3BatchedBuildKernel<false, kKeyMode><<<build_blks, kBlockThreads, 0, st>>>(
-                d_wp, num_parts, d_b_entries, d_b_keys64, pm.bkeys, pm.nk, pm.ndf_mask, d_batch_ht,
-                d_batch_dup);
-        }
+inline void LaunchJ3WaveBuildByKeyMode(bool dedup_build, uint32_t build_blks,
+                                       const J3WavePartDesc *d_wp, uint32_t num_parts,
+                                       const J3PartEntry *d_b_entries, const uint64_t *d_b_keys64,
+                                       void *d_batch_ht, uint32_t *d_batch_dup,
+                                       const CoreProbeParams &pm, uint32_t *d_part_dups,
+                                       uint32_t *d_wave_any_dups, hipStream_t st) {
+    if (build_blks == 0u) return;
+    if (dedup_build) {
+        J3BatchedBuildKernel<true, kKeyMode><<<build_blks, kBlockThreads, 0, st>>>(
+            d_wp, num_parts, d_b_entries, d_b_keys64, pm.bkeys, pm.nk, pm.ndf_mask, d_batch_ht,
+            nullptr, nullptr, nullptr);
+    } else {
+        J3BatchedBuildKernel<false, kKeyMode><<<build_blks, kBlockThreads, 0, st>>>(
+            d_wp, num_parts, d_b_entries, d_b_keys64, pm.bkeys, pm.nk, pm.ndf_mask, d_batch_ht,
+            d_batch_dup, d_part_dups, d_wave_any_dups);
     }
-    if (probe_blks > 0u) {
-        if (dedup_build) {
-            if (bitmask_out) {
-                J3BatchedProbeKernel<true, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
-                    d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
-                    nullptr, pm, d_max_chain);
-            } else {
-                J3BatchedProbeKernel<true, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
-                    d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
-                    nullptr, pm, d_max_chain);
-            }
+}
+
+template <uint8_t kKeyMode>
+inline void LaunchJ3WaveProbeByKeyMode(bool dedup_build, bool bitmask_out, uint32_t probe_blks,
+                                       const J3WavePartDesc *d_wp, uint32_t num_parts,
+                                       const J3PartEntry *d_b_entries, const uint64_t *d_b_keys64,
+                                       const J3PartEntry *d_p_entries, const uint64_t *d_p_keys64,
+                                       void *d_batch_ht, uint32_t *d_batch_dup,
+                                       const CoreProbeParams &pm, uint32_t *d_max_chain,
+                                       hipStream_t st) {
+    if (probe_blks == 0u) return;
+    if (dedup_build) {
+        if (bitmask_out) {
+            J3BatchedProbeKernel<true, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+                d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
+                nullptr, pm, d_max_chain);
         } else {
-            if (bitmask_out) {
-                J3BatchedProbeKernel<false, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
-                    d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
-                    d_batch_dup, pm, d_max_chain);
-            } else {
-                J3BatchedProbeKernel<false, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
-                    d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
-                    d_batch_dup, pm, d_max_chain);
-            }
+            J3BatchedProbeKernel<true, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+                d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
+                nullptr, pm, d_max_chain);
+        }
+    } else {
+        if (bitmask_out) {
+            J3BatchedProbeKernel<false, true, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+                d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
+                d_batch_dup, pm, d_max_chain);
+        } else {
+            J3BatchedProbeKernel<false, false, kKeyMode><<<probe_blks, kBlockThreads, 0, st>>>(
+                d_wp, num_parts, d_b_entries, d_b_keys64, d_p_entries, d_p_keys64, d_batch_ht,
+                d_batch_dup, pm, d_max_chain);
         }
     }
 }
@@ -1364,8 +1393,18 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
     pm.bloom = no_bl;
     pm.bloom_pruned = nullptr;
 
+    const uint32_t skew_th = (plan->skew_chain_threshold > 0u)
+        ? plan->skew_chain_threshold
+        : tenzza::join::skew_expand::kDefaultSkewMergePathThreshold;
+    const bool track_j3_skew =
+        !dedup_build && !bitmask_out && brows > skew_th &&
+        (pm.join_kind == TENZZA_JOIN_INNER || pm.join_kind == TENZZA_JOIN_LEFT ||
+         pm.join_kind == TENZZA_JOIN_RIGHT || pm.join_kind == TENZZA_JOIN_FULL);
+    uint32_t *d_part_dups = track_j3_skew ? fb.Alloc<uint32_t>(static_cast<size_t>(nparts) + 1u) : nullptr;
+    std::vector<uint32_t> h_part_dups;
+
     for (const auto &wl : wave_launches) {
-        const J3WavePartDesc *d_wp = d_wparts + wl.part_off;
+        J3WavePartDesc *d_wp = d_wparts + wl.part_off;
         if (wl.slot_off > 0ULL) {
             if (dedup_build) {
                 TENZZA_HJ_CHK(!ZeroAsync(static_cast<uint64_t *>(d_batch_ht), static_cast<size_t>(wl.slot_off), st),
@@ -1375,20 +1414,92 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
                     static_cast<J3ChainSlot8 *>(d_batch_ht), wl.slot_off);
             }
         }
+        const bool wave_check_skew = (d_part_dups != nullptr && wl.build_blks > 0u && wl.probe_blks > 0u);
+        uint32_t *d_wave_any = wave_check_skew ? (d_part_dups + wl.num_parts) : nullptr;
+        if (wave_check_skew) {
+            TENZZA_HJ_CHK(!ZeroAsync(d_part_dups, static_cast<size_t>(wl.num_parts) + 1u, st),
+                          TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        }
         if (j3_key_mode == 1u) {
-            LaunchJ3WaveByKeyMode<1u>(dedup_build, bitmask_out, wl.build_blks, wl.probe_blks, d_wp,
-                                      wl.num_parts, d_b_entries, nullptr, d_p_entries, nullptr,
-                                      d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
+            LaunchJ3WaveBuildByKeyMode<1u>(dedup_build, wl.build_blks, d_wp, wl.num_parts,
+                                           d_b_entries, nullptr, d_batch_ht, d_batch_dup, pm,
+                                           wave_check_skew ? d_part_dups : nullptr, d_wave_any, st);
         } else if (j3_key_mode == 2u) {
-            LaunchJ3WaveByKeyMode<2u>(dedup_build, bitmask_out, wl.build_blks, wl.probe_blks, d_wp,
-                                      wl.num_parts, d_b_entries, d_b_keys64, d_p_entries,
-                                      d_p_keys64, d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
+            LaunchJ3WaveBuildByKeyMode<2u>(dedup_build, wl.build_blks, d_wp, wl.num_parts,
+                                           d_b_entries, d_b_keys64, d_batch_ht, d_batch_dup, pm,
+                                           wave_check_skew ? d_part_dups : nullptr, d_wave_any, st);
         } else {
-            LaunchJ3WaveByKeyMode<0u>(dedup_build, bitmask_out, wl.build_blks, wl.probe_blks, d_wp,
-                                      wl.num_parts, d_b_entries, nullptr, d_p_entries, nullptr,
-                                      d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
+            LaunchJ3WaveBuildByKeyMode<0u>(dedup_build, wl.build_blks, d_wp, wl.num_parts,
+                                           d_b_entries, nullptr, d_batch_ht, d_batch_dup, pm,
+                                           wave_check_skew ? d_part_dups : nullptr, d_wave_any, st);
         }
         TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+
+        bool need_std_probe = (wl.probe_blks > 0u);
+        if (wave_check_skew) {
+            uint32_t h_any_dups = 0u;
+            TENZZA_HJ_CHK(
+                HipFail(hipMemcpyAsync(&h_any_dups, d_wave_any, sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, st)) ||
+                HipFail(hipStreamSynchronize(st)),
+                TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+            if (h_any_dups != 0u) {
+                h_part_dups.assign(wl.num_parts, 0u);
+                TENZZA_HJ_CHK(
+                    HipFail(hipMemcpyAsync(h_part_dups.data(), d_part_dups,
+                                           static_cast<size_t>(wl.num_parts) * sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, st)) ||
+                    HipFail(hipStreamSynchronize(st)),
+                    TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                bool any_handled = false;
+                uint32_t rem_probe_parts = 0u;
+                for (uint32_t li = 0u; li < wl.num_parts; ++li) {
+                    J3WavePartDesc &wd = h_all_wparts[wl.part_off + li];
+                    if (wd.p_count == 0u) continue;
+                    if (h_part_dups[li] >= skew_th && wd.b_count > skew_th) {
+                        bool part_handled = false;
+                        bool vram_tripped = false;
+                        uint32_t part_mc = 0u;
+                        const int32_t mrc = tenzza::join::skew_expand::ExecuteJ3PartSkewMergePath(
+                            plan, pm, wd, j3_key_mode, skew_th, d_b_entries,
+                            (j3_key_mode == 2u) ? d_b_keys64 : nullptr, d_p_entries,
+                            (j3_key_mode == 2u) ? d_p_keys64 : nullptr, d_batch_ht, d_u32 + 1u,
+                            d_u64, st, dev, part_handled, vram_tripped, part_mc);
+                        if (mrc != TENZZA_JOIN_OK) return mrc;
+                        if (part_handled) {
+                            wd.p_count = 0u;
+                            any_handled = true;
+                            continue;
+                        }
+                    }
+                    ++rem_probe_parts;
+                }
+                if (any_handled) {
+                    need_std_probe = (rem_probe_parts > 0u);
+                    if (need_std_probe) {
+                        TENZZA_HJ_CHK(
+                            !H2DAsync(d_wp, h_all_wparts.data() + wl.part_off, wl.num_parts, st),
+                            TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                    }
+                }
+            }
+        }
+        if (need_std_probe) {
+            if (j3_key_mode == 1u) {
+                LaunchJ3WaveProbeByKeyMode<1u>(dedup_build, bitmask_out, wl.probe_blks, d_wp,
+                                               wl.num_parts, d_b_entries, nullptr, d_p_entries,
+                                               nullptr, d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
+            } else if (j3_key_mode == 2u) {
+                LaunchJ3WaveProbeByKeyMode<2u>(dedup_build, bitmask_out, wl.probe_blks, d_wp,
+                                               wl.num_parts, d_b_entries, d_b_keys64, d_p_entries,
+                                               d_p_keys64, d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
+            } else {
+                LaunchJ3WaveProbeByKeyMode<0u>(dedup_build, bitmask_out, wl.probe_blks, d_wp,
+                                               wl.num_parts, d_b_entries, nullptr, d_p_entries,
+                                               nullptr, d_batch_ht, d_batch_dup, pm, d_u32 + 1u, st);
+            }
+            TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        }
     }
     return TENZZA_JOIN_OK;
 }

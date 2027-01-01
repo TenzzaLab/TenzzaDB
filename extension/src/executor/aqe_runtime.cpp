@@ -1015,5 +1015,24 @@ AqeOverflowRetryResult AqeRuntimeDriver::ExecuteWithOverflowRetry(
                                 "AqeOverflowRetry exhausted");
 }
 
+void AqeRuntimeDriver::HandleJoinSkewVramBudgetExceeded(
+    uint64_t observed_rows, uint64_t required_bytes, uint64_t live_headroom_bytes,
+    uint32_t observed_max_chain, uint32_t stage_id,
+    GpuProfileCollector *profile_opt, AqeRuntimeDriver *driver_opt) {
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    const uint64_t budget = hr_known ? live_headroom_bytes : 0ULL;
+    const uint64_t req = (required_bytes > 0ULL) ? required_bytes : (budget + 1ULL);
+    const std::string detail =
+        "join_skew_output_exceeds_vram_budget (rows=" + std::to_string(observed_rows) +
+        ", req_bytes=" + std::to_string(req) + ", headroom=" + std::to_string(budget) +
+        ", max_chain=" + std::to_string(observed_max_chain) + ")";
+    const AqeTriggerRecord rec = MakeAqeTrigger(
+        stage_id, "join_skew_vram_budget_guard", "JoinSkewMergePath", "CpuFallbackOrAbort",
+        observed_rows, observed_rows, detail);
+    RecordScanTrigger(rec, profile_opt, driver_opt);
+    throw GpuVramBudgetExceeded(
+        req, budget, std::string(OwnerTag(OwnerComponent::AqeRuntime)) + " " + detail);
+}
+
 } // namespace tenzza
 } // namespace duckdb

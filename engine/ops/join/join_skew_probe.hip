@@ -11,6 +11,7 @@
 #include "ops/join/join_core_common.hpp"
 #include "ops/join/join_key_codec.hpp"
 #include "ops/join/join_semi_dedup_hashset.hpp"
+#include "ops/join/join_skew_expand.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -1424,11 +1425,310 @@ inline uint64_t ResolveEffectiveCapacity(const TenzzaJoinPlanDesc *plan, const T
     return cap;
 }
 
+
+__device__ __forceinline__ uint64_t SpecUpperBoundU64(const uint64_t *__restrict__ arr,
+                                                      uint64_t n, uint64_t target) {
+    uint64_t lo = 0ULL, hi = n;
+    while (lo < hi) {
+        const uint64_t mid = lo + ((hi - lo) >> 1u);
+        if (arr[mid] <= target) lo = mid + 1ULL;
+        else hi = mid;
+    }
+    return lo;
+}
+
+__global__ void SpecReduceMaxU32Kernel(const uint32_t *__restrict__ d_src, uint64_t n,
+                                       uint32_t *__restrict__ d_max_out) {
+    __shared__ uint32_t s_max[kBlockThreads];
+    uint32_t local = 0u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
+         i += stride) {
+        const uint32_t v = d_src[i];
+        if (v > local) local = v;
+    }
+    const uint32_t tid = threadIdx.x;
+    s_max[tid] = local;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s && s_max[tid + s] > s_max[tid]) s_max[tid] = s_max[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_max[0] > 0u) atomicMax(d_max_out, s_max[0]);
+}
+
+__global__ void SpecExtractCsrBuildIdsKernel(const JoinKeysBundleDev *kb,
+                                             const uint32_t *__restrict__ d_bkt_off,
+                                             const JoinHashSlot16 *__restrict__ d_entries,
+                                             uint64_t cap_mask,
+                                             uint32_t total_entries,
+                                             bool check_coll,
+                                             int32_t *__restrict__ d_csr_brows,
+                                             uint32_t *__restrict__ d_any_coll) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         idx < total_entries; idx += stride) {
+        const JoinHashSlot16 e = d_entries[idx];
+        d_csr_brows[idx] = static_cast<int32_t>(e.build_row_id);
+        if (check_coll) {
+            const uint32_t beg = d_bkt_off[e.hash64 & cap_mask];
+            if (static_cast<uint32_t>(idx) != beg) {
+                const JoinHashSlot16 rep = d_entries[beg];
+                if (rep.hash64 != e.hash64 ||
+                    !tenzza::join::codec::VerifyJoinRowPairExact(
+                        kb->equi_build, rep.build_row_id, kb->equi_build, e.build_row_id,
+                        kb->num_equi, kb->equi_ndf_mask)) {
+                    atomicOr(d_any_coll, 1u);
+                }
+            }
+        }
+    }
+}
+
+template <bool kPureEqui>
+__global__ void SpecSkewCountKernel(const JoinKeysBundleDev *kb, BloomPushdownDev bp,
+                                    const uint32_t *__restrict__ d_bkt_off,
+                                    const JoinHashSlot16 *__restrict__ d_entries,
+                                    uint64_t cap_mask, uint64_t probe_rows, int32_t join_kind,
+                                    uint32_t *__restrict__ d_slot_hit_bits,
+                                    unsigned long long *d_pruned,
+                                    uint64_t *__restrict__ d_counts,
+                                    uint32_t *__restrict__ d_start_slots) {
+    __shared__ uint64_t s_pruned[kBlockThreads];
+    const bool emit_unm = (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_FULL);
+    uint64_t l_pruned = 0ULL;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t p = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         p < probe_rows; p += stride) {
+        bool null_reject = false;
+        const uint64_t ph = tenzza::join::codec::HashMultiKeyRow(
+            kb->equi_probe, kb->num_equi, kb->equi_ndf_mask, p, null_reject);
+        uint32_t beg = 0u, end = 0u;
+        bool matched_slot = false;
+        uint64_t slot = 0ULL;
+        if (!null_reject) {
+            if (IsBloomOrZoneMapPruned(*kb, bp, p, ph, ProbeHasAnyNullEqui(*kb, p))) {
+                ++l_pruned;
+            } else {
+                slot = ph & cap_mask;
+                beg = d_bkt_off[slot];
+                end = d_bkt_off[slot + 1ULL];
+                if (end > beg) {
+                    if constexpr (kPureEqui) {
+                        const JoinHashSlot16 rep = d_entries[beg];
+                        matched_slot =
+                            (rep.hash64 == ph) &&
+                            tenzza::join::codec::VerifyJoinRowPairExact(
+                                kb->equi_build, rep.build_row_id, kb->equi_probe, p,
+                                kb->num_equi, kb->equi_ndf_mask);
+                    } else {
+                        matched_slot = true;
+                    }
+                }
+            }
+        }
+        if (matched_slot) {
+            d_counts[p] = static_cast<uint64_t>(end - beg);
+            d_start_slots[p] = beg;
+            if constexpr (kPureEqui) {
+                if (d_slot_hit_bits != nullptr) {
+                    const uint32_t wi = static_cast<uint32_t>(slot >> 5u);
+                    const uint32_t bit = 1u << static_cast<uint32_t>(slot & 31u);
+                    if ((d_slot_hit_bits[wi] & bit) == 0u) atomicOr(&d_slot_hit_bits[wi], bit);
+                }
+            }
+        } else {
+            d_counts[p] = (kPureEqui && emit_unm) ? 1ULL : 0ULL;
+            d_start_slots[p] = tenzza::join::skew_expand::kNullSlotSentinel;
+        }
+    }
+    BlockReduceAddU64(s_pruned, l_pruned, d_pruned);
+}
+
+__global__ void SpecMarkBuildMatchedFromSlotHitsKernel(const JoinHashSlot16 *__restrict__ d_entries,
+                                                       uint64_t cap_mask,
+                                                       uint32_t total_entries,
+                                                       const uint32_t *__restrict__ d_slot_hit_bits,
+                                                       uint32_t *__restrict__ d_bmatched) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         idx < total_entries; idx += stride) {
+        const JoinHashSlot16 e = d_entries[idx];
+        const uint64_t slot = e.hash64 & cap_mask;
+        if (((d_slot_hit_bits[slot >> 5u] >> static_cast<uint32_t>(slot & 31u)) & 1u) != 0u) {
+            MarkBitAtomic(d_bmatched, e.build_row_id);
+        }
+    }
+}
+
+__global__ void SpecSkewCandidateMergePathKernel(const JoinKeysBundleDev *kb,
+                                                 const ResidualBundleDev *rb,
+                                                 const JoinHashSlot16 *__restrict__ d_entries,
+                                                 uint64_t probe_rows,
+                                                 const uint64_t *__restrict__ d_cand_offsets,
+                                                 const uint32_t *__restrict__ d_probe_start_slots,
+                                                 uint64_t total_cands,
+                                                 uint64_t write_cap,
+                                                 uint32_t *__restrict__ d_bmatched,
+                                                 uint32_t *__restrict__ d_pmatched,
+                                                 uint32_t *__restrict__ d_flags,
+                                                 unsigned long long *d_write_pos,
+                                                 int32_t *__restrict__ d_probe_out,
+                                                 int32_t *__restrict__ d_build_out) {
+    constexpr uint32_t kTile = tenzza::join::skew_expand::kMergePathTileItems;
+    constexpr uint32_t kSmemCap = tenzza::join::skew_expand::kMergePathSmemOffsCap;
+    __shared__ uint64_t s_offs[kSmemCap];
+    __shared__ uint64_t s_p_beg, s_p_end, s_base_off;
+    __shared__ uint32_t s_start_slot;
+    __shared__ uint32_t s_wsum[8];
+    __shared__ unsigned long long s_base;
+
+    const uint32_t tid = threadIdx.x;
+    const unsigned ws = WarpSizeRuntime();
+    const unsigned lane = LaneId();
+    const unsigned wid = tid / ws;
+    const unsigned nwarps = kBlockThreads / ws;
+    uint32_t l_ovf = 0u;
+    const uint64_t tile_stride = static_cast<uint64_t>(gridDim.x) * kTile;
+
+    for (uint64_t tile_beg = static_cast<uint64_t>(blockIdx.x) * kTile; tile_beg < total_cands;
+         tile_beg += tile_stride) {
+        const uint64_t rem = total_cands - tile_beg;
+        const uint32_t tile_n = (rem < kTile) ? static_cast<uint32_t>(rem) : kTile;
+        if (tid == 0u) {
+            const uint64_t ub0 = SpecUpperBoundU64(d_cand_offsets, probe_rows, tile_beg);
+            const uint64_t pb = (ub0 > 0ULL) ? (ub0 - 1ULL) : 0ULL;
+            s_p_beg = pb;
+            s_base_off = d_cand_offsets[pb];
+            s_start_slot = d_probe_start_slots[pb];
+        }
+        if (tid == 1u) {
+            const uint64_t ub1 =
+                SpecUpperBoundU64(d_cand_offsets, probe_rows, tile_beg + tile_n - 1ULL);
+            s_p_end = (ub1 > 0ULL) ? (ub1 - 1ULL) : 0ULL;
+        }
+        __syncthreads();
+        const uint64_t p_beg = s_p_beg, p_end = s_p_end;
+        const uint64_t span = p_end - p_beg + 1ULL;
+        const bool use_smem = (p_beg < p_end) && (span <= kSmemCap);
+        if (use_smem) {
+            for (uint32_t j = tid; j < static_cast<uint32_t>(span); j += kBlockThreads) {
+                s_offs[j] = d_cand_offsets[p_beg + j];
+            }
+            __syncthreads();
+        }
+        for (uint32_t sub = 0u; sub < tile_n; sub += kBlockThreads) {
+            uint32_t my_emit = 0u;
+            int32_t out_p = -1, out_b = -1;
+            const uint32_t i = sub + tid;
+            if (i < tile_n) {
+                const uint64_t cidx = tile_beg + i;
+                uint64_t prow = p_beg, local_k = 0ULL;
+                uint32_t start_slot = s_start_slot;
+                if (p_beg == p_end) {
+                    local_k = cidx - s_base_off;
+                } else if (use_smem) {
+                    const uint64_t ub = SpecUpperBoundU64(s_offs, span, cidx);
+                    const uint64_t lp = (ub > 0ULL) ? (ub - 1ULL) : 0ULL;
+                    prow = p_beg + lp;
+                    local_k = cidx - s_offs[lp];
+                    start_slot = d_probe_start_slots[prow];
+                } else {
+                    const uint64_t ub = SpecUpperBoundU64(d_cand_offsets + p_beg, span, cidx);
+                    const uint64_t lp = (ub > 0ULL) ? (ub - 1ULL) : 0ULL;
+                    prow = p_beg + lp;
+                    local_k = cidx - d_cand_offsets[prow];
+                    start_slot = d_probe_start_slots[prow];
+                }
+                if (start_slot != tenzza::join::skew_expand::kNullSlotSentinel) {
+                    const JoinHashSlot16 e =
+                        d_entries[static_cast<uint64_t>(start_slot) + local_k];
+                    bool ovf = false;
+                    if (tenzza::join::codec::VerifyJoinRowPairExact(
+                            kb->equi_build, e.build_row_id, kb->equi_probe, prow, kb->num_equi,
+                            kb->equi_ndf_mask) &&
+                        EvalNonEquiAndResidual(*kb, rb, e.build_row_id, prow, ovf) == 1) {
+                        my_emit = 1u;
+                        out_p = static_cast<int32_t>(prow);
+                        out_b = static_cast<int32_t>(e.build_row_id);
+                        MarkBitAtomic(d_bmatched, e.build_row_id);
+                        if (d_pmatched != nullptr) MarkBitAtomic(d_pmatched, static_cast<uint32_t>(prow));
+                    }
+                    if (ovf) l_ovf = 1u;
+                }
+            }
+            const uint32_t inc = WarpInclScanU32(my_emit, lane, ws);
+            if (lane == ws - 1u) s_wsum[wid] = inc;
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t run = 0u;
+                for (unsigned w = 0u; w < nwarps; ++w) {
+                    const uint32_t x = s_wsum[w];
+                    s_wsum[w] = run;
+                    run += x;
+                }
+                s_base = run ? atomicAdd(d_write_pos, static_cast<unsigned long long>(run)) : 0ULL;
+            }
+            __syncthreads();
+            const uint64_t pos = static_cast<uint64_t>(s_base) + (inc - my_emit) + s_wsum[wid];
+            if (my_emit != 0u && pos < write_cap) {
+                d_probe_out[pos] = out_p;
+                if (d_build_out) d_build_out[pos] = out_b;
+            }
+            __syncthreads();
+        }
+    }
+    if (l_ovf != 0u) atomicOr(&d_flags[2], 1u);
+}
+
+__global__ void SpecEmitUnmatchedProbesKernel(uint64_t probe_rows,
+                                              const uint32_t *__restrict__ d_pmatched,
+                                              uint64_t write_cap,
+                                              unsigned long long *d_write_pos,
+                                              int32_t *__restrict__ d_probe_out,
+                                              int32_t *__restrict__ d_build_out) {
+    __shared__ uint32_t s_wsum[8];
+    __shared__ unsigned long long s_base;
+    const uint32_t tid = threadIdx.x;
+    const unsigned ws = WarpSizeRuntime();
+    const unsigned lane = LaneId();
+    const unsigned wid = tid / ws;
+    const unsigned nwarps = kBlockThreads / ws;
+    const uint64_t alim = ((probe_rows + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
+    for (uint64_t pb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; pb < alim;
+         pb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        const uint64_t p = pb + tid;
+        const bool um =
+            (p < probe_rows) &&
+            (((d_pmatched[p >> 5u] >> static_cast<uint32_t>(p & 31u)) & 1u) == 0u);
+        const uint32_t v = um ? 1u : 0u;
+        const uint32_t inc = WarpInclScanU32(v, lane, ws);
+        if (lane == ws - 1u) s_wsum[wid] = inc;
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t run = 0u;
+            for (unsigned w = 0u; w < nwarps; ++w) {
+                const uint32_t x = s_wsum[w];
+                s_wsum[w] = run;
+                run += x;
+            }
+            s_base = run ? atomicAdd(d_write_pos, static_cast<unsigned long long>(run)) : 0ULL;
+        }
+        __syncthreads();
+        const uint64_t pos = static_cast<uint64_t>(s_base) + (inc - v) + s_wsum[wid];
+        if (um && pos < write_cap) {
+            d_probe_out[pos] = static_cast<int32_t>(p);
+            if (d_build_out) d_build_out[pos] = -1;
+        }
+        __syncthreads();
+    }
+}
+
 int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleDev &rb_h,
                             const BloomPushdownDev &bp_h, uint64_t build_rows, uint64_t probe_rows,
                             int32_t join_kind, int32_t variant, uint32_t skew_threshold,
-                            uint64_t effective_cap, bool bitmask_out, TenzzaJoinResultDesc *res,
-                            int32_t device_id) {
+                            uint64_t effective_cap, uint64_t vram_budget_bytes, bool bitmask_out,
+                            TenzzaJoinResultDesc *res, int32_t device_id) {
     if (build_rows > UINT32_MAX || probe_rows > UINT32_MAX) return TENZZA_JOIN_ERR_UNSUPPORTED;
     const bool is_mark = (join_kind == TENZZA_JOIN_MARK), is_semi = (join_kind == TENZZA_JOIN_SEMI),
                is_anti = (join_kind == TENZZA_JOIN_ANTI), coop = (variant == TENZZA_JOIN_VARIANT_J6_SKEW_COOP);
@@ -1559,6 +1859,196 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
          (is_semi || is_anti || res->d_build_row_ids_out != nullptr))
             ? effective_cap
             : 0ULL;
+    const bool eligible_merge_path =
+        (join_kind == TENZZA_JOIN_INNER || join_kind == TENZZA_JOIN_LEFT ||
+         join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL) &&
+        build_rows > skew_threshold;
+    if (eligible_merge_path) {
+        SpecReduceMaxU32Kernel<<<GridBlocksFor(cap), kBlockThreads, 0, stream>>>(
+            d_bkt_cnt, cap, &c.d_flags[0]);
+        uint32_t h_max_bkt = 0u, h_total_entries = 0u;
+        if (!HipFail(hipGetLastError()) &&
+            !HipFail(hipMemcpyAsync(&h_max_bkt, &c.d_flags[0], sizeof(uint32_t),
+                                    hipMemcpyDeviceToHost, stream)) &&
+            !HipFail(hipMemcpyAsync(&h_total_entries, &d_bkt_off[cap], sizeof(uint32_t),
+                                    hipMemcpyDeviceToHost, stream)) &&
+            !HipFail(hipStreamSynchronize(stream)) && h_max_bkt > skew_threshold) {
+            size_t scan_p_tb = 0u;
+            if (!HipFail(tenzza::runtime::prim::ExclusiveSum(
+                    nullptr, scan_p_tb, static_cast<const uint64_t *>(nullptr),
+                    static_cast<uint64_t *>(nullptr), static_cast<size_t>(probe_rows + 1ULL),
+                    nullptr))) {
+                const size_t scan_tb = std::max<size_t>(256u, scan_p_tb);
+                const bool is_left_or_full =
+                    (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_FULL);
+                const uint64_t hit_w = (cap + 31ULL) >> 5u;
+                const uint64_t pm_w = (probe_rows + 31ULL) >> 5u;
+                const uint64_t est_sc =
+                    (probe_rows + 1ULL) * 20ULL + static_cast<uint64_t>(h_total_entries) * 4ULL +
+                    static_cast<uint64_t>(scan_tb) + (hit_w + pm_w) * 4ULL + 1024ULL;
+                if (tenzza::join::skew_expand::CheckSkewScratchFitsBudget(
+                        est_sc, vram_budget_bytes, device_id)) {
+                    tenzza::runtime::StreamScopedDeviceBuf buf_pcnt(device_id, stream);
+                    tenzza::runtime::StreamScopedDeviceBuf buf_poff(device_id, stream);
+                    tenzza::runtime::StreamScopedDeviceBuf buf_pslot(device_id, stream);
+                    tenzza::runtime::StreamScopedDeviceBuf buf_scan(device_id, stream);
+                    tenzza::runtime::StreamScopedDeviceBuf buf_csrb(device_id, stream);
+                    tenzza::runtime::StreamScopedDeviceBuf buf_aux(device_id, stream);
+                    tenzza::runtime::StreamScopedDeviceBuf buf_coll(device_id, stream);
+                    const bool try_pure = (kb_h.num_non_equi == 0u && rb_h.active == 0u);
+                    const uint64_t aux_w = std::max<uint64_t>(need_bm ? hit_w : 0ULL,
+                                                              is_left_or_full ? pm_w : 0ULL);
+                    if (buf_pcnt.Alloc((probe_rows + 1ULL) * sizeof(uint64_t)) &&
+                        buf_poff.Alloc((probe_rows + 1ULL) * sizeof(uint64_t)) &&
+                        buf_pslot.Alloc(probe_rows * sizeof(uint32_t)) &&
+                        buf_scan.Alloc(scan_tb) &&
+                        (!try_pure || h_total_entries == 0u ||
+                         buf_csrb.Alloc(static_cast<uint64_t>(h_total_entries) * sizeof(int32_t))) &&
+                        (aux_w == 0ULL || buf_aux.Alloc(aux_w * sizeof(uint32_t))) &&
+                        buf_coll.Alloc(sizeof(uint32_t))) {
+                        auto *d_pcnt = buf_pcnt.As<uint64_t>();
+                        auto *d_poff = buf_poff.As<uint64_t>();
+                        auto *d_pslot = buf_pslot.As<uint32_t>();
+                        auto *d_coll = buf_coll.As<uint32_t>();
+                        if (HipFail(hipMemsetAsync(d_pcnt + probe_rows, 0, sizeof(uint64_t), stream)) ||
+                            HipFail(hipMemsetAsync(d_coll, 0, sizeof(uint32_t), stream)) ||
+                            (aux_w > 0ULL &&
+                             HipFail(hipMemsetAsync(buf_aux.ptr, 0, aux_w * sizeof(uint32_t), stream)))) {
+                            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                        }
+                        uint32_t h_coll = try_pure ? 0u : 1u;
+                        if (try_pure && h_total_entries > 0u) {
+                            SpecExtractCsrBuildIdsKernel
+                                <<<GridBlocksFor(h_total_entries), kBlockThreads, 0, stream>>>(
+                                    c.d_kb, d_bkt_off, d_entries, cap_mask, h_total_entries, true,
+                                    buf_csrb.As<int32_t>(), d_coll);
+                            if (HipFail(hipGetLastError()) ||
+                                HipFail(hipMemcpyAsync(&h_coll, d_coll, sizeof(uint32_t),
+                                                       hipMemcpyDeviceToHost, stream)) ||
+                                HipFail(hipStreamSynchronize(stream))) {
+                                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                            }
+                        }
+                        if (try_pure && h_coll == 0u) {
+                            SpecSkewCountKernel<true><<<pgrid, kBlockThreads, 0, stream>>>(
+                                c.d_kb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+                                need_bm ? buf_aux.As<uint32_t>() : nullptr, c.d_pruned, d_pcnt,
+                                d_pslot);
+                            size_t exec_tb = scan_tb;
+                            if (HipFail(hipGetLastError()) ||
+                                HipFail(tenzza::runtime::prim::ExclusiveSum(
+                                    buf_scan.ptr, exec_tb, d_pcnt, d_poff,
+                                    static_cast<size_t>(probe_rows + 1ULL), stream))) {
+                                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                            }
+                            if (need_bm && h_total_entries > 0u) {
+                                SpecMarkBuildMatchedFromSlotHitsKernel
+                                    <<<GridBlocksFor(h_total_entries), kBlockThreads, 0, stream>>>(
+                                        d_entries, cap_mask, h_total_entries,
+                                        buf_aux.As<uint32_t>(), c.d_bmatched);
+                                if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                            }
+                            uint64_t h_probe_out = 0ULL;
+                            if (HipFail(hipMemcpyAsync(&h_probe_out, d_poff + probe_rows,
+                                                       sizeof(uint64_t), hipMemcpyDeviceToHost,
+                                                       stream)) ||
+                                HipFail(hipStreamSynchronize(stream))) {
+                                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                            }
+                            const unsigned long long wp_val =
+                                static_cast<unsigned long long>(h_probe_out);
+                            if (HipFail(hipMemcpyAsync(d_write_pos, &wp_val,
+                                                       sizeof(unsigned long long),
+                                                       hipMemcpyHostToDevice, stream))) {
+                                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                            }
+                            const int32_t prc = FinishSinglePassCheckAndUnmatched(
+                                build_rows, join_kind, variant, effective_cap, need_bm, d_write_pos,
+                                c, res, stream);
+                            if (prc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL) {
+                                if (!tenzza::join::skew_expand::CheckSkewOutputVramBudget(
+                                        res->out_match_count, 8ULL, vram_budget_bytes, false,
+                                        device_id)) {
+                                    if (vram_budget_bytes > 0ULL) {
+                                        res->out_match_count = 0ULL;
+                                        return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+                                    }
+                                    return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+                                }
+                                return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+                            }
+                            if (prc != TENZZA_JOIN_OK) return prc;
+                            if (vram_budget_bytes > 0ULL &&
+                                !tenzza::join::skew_expand::CheckSkewOutputVramBudget(
+                                    res->out_match_count, 8ULL, vram_budget_bytes, true,
+                                    device_id)) {
+                                res->out_match_count = 0ULL;
+                                return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+                            }
+                            if (h_probe_out > 0ULL) {
+                                const int32_t lrc = tenzza::join::skew_expand::LaunchSkewExpandSlice(
+                                    d_poff, h_total_entries > 0u ? buf_csrb.As<int32_t>() : nullptr,
+                                    d_pslot, probe_rows, 0ULL, h_probe_out,
+                                    res->d_probe_row_ids_out, res->d_build_row_ids_out, stream,
+                                    tenzza::runtime::GetActiveThreadCancelFlag());
+                                if (lrc != TENZZA_JOIN_OK) return lrc;
+                                if (HipFail(hipStreamSynchronize(stream))) {
+                                    return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                                }
+                            }
+                            return TENZZA_JOIN_OK;
+                        }
+                        // Non-equi / residual / collision J6 path: CTA-tiled Candidate Merge-Path.
+                        SpecSkewCountKernel<false><<<pgrid, kBlockThreads, 0, stream>>>(
+                            c.d_kb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+                            nullptr, c.d_pruned, d_pcnt, d_pslot);
+                        size_t exec_tb = scan_tb;
+                        if (HipFail(hipGetLastError()) ||
+                            HipFail(tenzza::runtime::prim::ExclusiveSum(
+                                buf_scan.ptr, exec_tb, d_pcnt, d_poff,
+                                static_cast<size_t>(probe_rows + 1ULL), stream))) {
+                            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                        }
+                        uint64_t h_cands = 0ULL;
+                        if (HipFail(hipMemcpyAsync(&h_cands, d_poff + probe_rows, sizeof(uint64_t),
+                                                   hipMemcpyDeviceToHost, stream)) ||
+                            HipFail(hipStreamSynchronize(stream))) {
+                            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                        }
+                        if (h_cands > 0ULL) {
+                            const uint32_t mp_grid =
+                                tenzza::join::skew_expand::MergePathGridBlocksFor(h_cands);
+                            SpecSkewCandidateMergePathKernel<<<mp_grid, kBlockThreads, 0, stream>>>(
+                                c.d_kb, c.d_rb, d_entries, probe_rows, d_poff, d_pslot, h_cands,
+                                write_cap, c.d_bmatched,
+                                is_left_or_full ? buf_aux.As<uint32_t>() : nullptr, c.d_flags,
+                                d_write_pos, res->d_probe_row_ids_out, res->d_build_row_ids_out);
+                            if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                        }
+                        if (is_left_or_full) {
+                            SpecEmitUnmatchedProbesKernel<<<pgrid, kBlockThreads, 0, stream>>>(
+                                probe_rows, buf_aux.As<uint32_t>(), write_cap, d_write_pos,
+                                res->d_probe_row_ids_out, res->d_build_row_ids_out);
+                            if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                        }
+                        const int32_t frc = FinishSinglePassCheckAndUnmatched(
+                            build_rows, join_kind, variant, effective_cap, need_bm, d_write_pos, c,
+                            res, stream);
+                        if (frc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL &&
+                            !tenzza::join::skew_expand::CheckSkewOutputVramBudget(
+                                res->out_match_count, 8ULL, vram_budget_bytes, false, device_id)) {
+                            if (vram_budget_bytes > 0ULL) {
+                                res->out_match_count = 0ULL;
+                                return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+                            }
+                            return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+                        }
+                        return frc;
+                    }
+                }
+            }
+        }
+    }
     if (coop) {
         ProbeHashSinglePassKernel<true><<<pgrid, kBlockThreads, 0, stream>>>(
             c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
@@ -1571,8 +2061,19 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
             res->d_probe_row_ids_out, res->d_build_row_ids_out);
     }
     if (HipFail(hipGetLastError())) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    return FinishSinglePassCheckAndUnmatched(
+    const int32_t frc = FinishSinglePassCheckAndUnmatched(
         build_rows, join_kind, variant, effective_cap, need_bm, d_write_pos, c, res, stream);
+    if (frc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL && res->max_chain_len_observed > skew_threshold &&
+        !tenzza::join::skew_expand::CheckSkewOutputVramBudget(
+            res->out_match_count, (is_semi || is_anti) ? 4ULL : 8ULL, vram_budget_bytes, false,
+            device_id)) {
+        if (vram_budget_bytes > 0ULL) {
+            res->out_match_count = 0ULL;
+            return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+        }
+        return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+    }
+    return frc;
 }
 
 int32_t ExecuteRangeOrNljJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleDev &rb_h,
@@ -1788,7 +2289,8 @@ int32_t tenzza_join_spec_eval(const TenzzaTableDesc *build_table,
     }
     const uint32_t skew_th = (plan->skew_chain_threshold > 0u) ? plan->skew_chain_threshold : kDefaultSkewThreshold;
     return ExecuteHashSpecJoin(kb, rb, bp, build_rows, probe_rows, plan->join_kind, variant,
-                               skew_th, effective_cap, bitmask_out, result_inout, device_id);
+                               skew_th, effective_cap, plan->vram_budget_bytes, bitmask_out,
+                               result_inout, device_id);
 }
 
 } // extern "C"
