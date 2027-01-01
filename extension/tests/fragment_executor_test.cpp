@@ -1878,8 +1878,11 @@ struct MockColdStoreCol {
     int32_t layout;
     uint64_t bytes;
     bool pinned;
-    MockColdStoreCol() : layout(0), bytes(0ULL), pinned(false) {}
-    MockColdStoreCol(int32_t l, uint64_t b, bool p) : layout(l), bytes(b), pinned(p) {}
+    bool user_pinned;
+    uint32_t guard_pin_count;
+    MockColdStoreCol() : layout(0), bytes(0ULL), pinned(false), user_pinned(false), guard_pin_count(0u) {}
+    MockColdStoreCol(int32_t l, uint64_t b, bool p)
+        : layout(l), bytes(b), pinned(p), user_pinned(p), guard_pin_count(0u) {}
 };
 
 struct MockColdStoreState {
@@ -1920,22 +1923,33 @@ int MockColdStoreSetTablePinned(uint64_t th, const uint32_t *col_ids, uint32_t n
         if (pinned_bytes_out) *pinned_bytes_out = MockColdStorePinnedBytes();
         return 0;
     }
+    const bool is_acquire = (pinned > 0);
+    size_t matched = 0u;
     for (uint32_t i = 0u; i < num_cols; ++i) {
         const uint32_t cid = col_ids[i];
-        if (pinned != 0 && static_cast<int>(cid) == g_mock_cold_store->fail_pin_col) {
+        if (is_acquire && static_cast<int>(cid) == g_mock_cold_store->fail_pin_col) {
             if (pinned_bytes_out) *pinned_bytes_out = MockColdStorePinnedBytes();
             return -2;
         }
-        if (pinned != 0 && static_cast<int>(cid) == g_mock_cold_store->vanish_on_pin_col) {
+        if (is_acquire && static_cast<int>(cid) == g_mock_cold_store->vanish_on_pin_col) {
             g_mock_cold_store->cols.erase(cid);
             g_mock_cold_store->vanish_on_pin_col = -1;
             continue;
         }
         auto it = g_mock_cold_store->cols.find(cid);
-        if (it != g_mock_cold_store->cols.end()) it->second.pinned = (pinned != 0);
+        if (it == g_mock_cold_store->cols.end()) continue;
+        ++matched;
+        if (pinned == 2) {
+            ++it->second.guard_pin_count;
+        } else if (pinned == -2) {
+            if (it->second.guard_pin_count > 0u) --it->second.guard_pin_count;
+        } else {
+            it->second.user_pinned = (pinned != 0);
+        }
+        it->second.pinned = it->second.user_pinned || (it->second.guard_pin_count > 0u);
     }
     if (pinned_bytes_out) *pinned_bytes_out = MockColdStorePinnedBytes();
-    return 0;
+    return (pinned == 2) ? (matched > 0u ? 1 : 0) : 0;
 }
 
 bool MockColdColUploader(void *raw_ctx, const duckdb::tenzza::TzdbGpuColSpec &spec) {

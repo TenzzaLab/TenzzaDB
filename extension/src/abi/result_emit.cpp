@@ -602,13 +602,11 @@ void DirectEmitStorePinGuard::PinTableStoreRefs(const DeviceTable &table) {
     refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
 
     const TenzzaColumnStoreAPI *api = NativeEngineBackend::FastGpuColumnStoreAPI();
-    if (!api || !api->set_table_pinned || !api->pinned_bytes) return;
+    if (!api || !api->set_table_pinned) return;
     pinned_cols_.reserve(refs.size());
     for (size_t i = 0u; i < refs.size(); ++i) {
-        const uint64_t before = api->pinned_bytes();
-        uint64_t after = before;
         const uint32_t cid = refs[i].second;
-        if (api->set_table_pinned(refs[i].first, &cid, 1u, 1, &after) == 0 && after > before) {
+        if (api->set_table_pinned(refs[i].first, &cid, 1u, 2, nullptr) == 1) {
             pinned_cols_.push_back(refs[i]);
         }
     }
@@ -620,7 +618,7 @@ void DirectEmitStorePinGuard::Reset() noexcept {
         if (api != nullptr && api->set_table_pinned != nullptr) {
             for (size_t i = pinned_cols_.size(); i > 0u; --i) {
                 const uint32_t cid = pinned_cols_[i - 1u].second;
-                (void)api->set_table_pinned(pinned_cols_[i - 1u].first, &cid, 1u, 0, nullptr);
+                (void)api->set_table_pinned(pinned_cols_[i - 1u].first, &cid, 1u, -2, nullptr);
             }
         }
         pinned_cols_.clear();

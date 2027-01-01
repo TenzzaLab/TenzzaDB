@@ -44,6 +44,206 @@ bool RunCatchingOverflowOrConv(Fn &&fn) {
     catch (const ConversionException &) { return false; }
 }
 
+// Universal format-native bitmask string predicate dispatch (Tier1Base records str.s2_flat,
+// matching fused_stage_op::RunStringOpWithResizeLoop with zero Tier-2 token leakage).
+bool EvalMaskedStringPredsDispatch(ExecRuntimeState &state, const DeviceColumn &str_col,
+                                   const std::vector<LoweredStringOp> &ops,
+                                   const DeviceBuffer *in_mask_or_null,
+                                   DeviceBuffer &out_mask_io, uint8_t mode_flags) {
+    if (!pruner_helpers::IsPrunerTier1Base(state) || !str_col.IsStoreRef()) {
+        return pruner_helpers::EvalMaskedStringPredsOnGpu(
+            state, str_col, ops, in_mask_or_null, out_mask_io, mode_flags);
+    }
+    if (ops.empty() || ops.size() > TENZZA_STRING_MASK_PRED_MAX_OPS ||
+        str_col.dtype != TENZZA_DTYPE_VARCHAR || str_col.host_source || str_col.IsIndexedStoreRef()) {
+        return false;
+    }
+#ifdef __APPLE__
+    if ((mode_flags & 0x06u) != 0u) return false;
+#endif
+    const bool inter = (mode_flags & 0x01u) != 0u, union_out = (mode_flags & 0x04u) != 0u;
+    if (inter && union_out) return false;
+    for (size_t k = 0u; k < ops.size(); ++k) {
+        if (ops[k].has_like_desc && ops[k].like_desc.case_insensitive != 0u &&
+            PatternHasNonAsciiBytes(ops[k].pattern_storage)) {
+            return false;
+        }
+    }
+    TenzzaStringEvalPredBitmaskFn fn = GetStringEvalPredBitmaskFn();
+    if (fn == nullptr) return false;
+    CheckNonBinaryCollationInTypeOrThrow(str_col.logical_type);
+    const uint64_t n = str_col.row_count, words = BitmaskWordCount(n);
+    if (n == 0ULL) { out_mask_io.Reset(); return true; }
+    const uint64_t *in_ptr =
+        (in_mask_or_null && !in_mask_or_null->Empty()) ? in_mask_or_null->As<uint64_t>() : nullptr;
+    DeviceBuffer fresh_out;
+    uint64_t *out_ptr = nullptr;
+    bool wrote_fresh = false;
+    if (!out_mask_io.Empty() && out_mask_io.IsUnique() && out_mask_io.SizeBytes() >= words * sizeof(uint64_t) &&
+        (in_ptr != out_mask_io.As<uint64_t>() || inter || union_out)) {
+        out_ptr = out_mask_io.As<uint64_t>();
+    } else {
+        if (union_out || (inter && in_ptr != nullptr && !out_mask_io.Empty() && in_ptr != out_mask_io.As<uint64_t>())) {
+            return false;
+        }
+        fresh_out.Allocate(words * sizeof(uint64_t), state.device_id);
+        out_ptr = fresh_out.As<uint64_t>();
+        wrote_fresh = true;
+        if (inter && in_ptr == nullptr && !out_mask_io.Empty()) in_ptr = out_mask_io.As<uint64_t>();
+    }
+    TenzzaLikePatternDesc pats[TENZZA_STRING_MASK_PRED_MAX_OPS];
+    TenzzaStringOpDesc op_descs[TENZZA_STRING_MASK_PRED_MAX_OPS];
+    const uint32_t num_ops = static_cast<uint32_t>(ops.size());
+    for (uint32_t k = 0u; k < num_ops; ++k) {
+        pats[k] = ops[k].BuildLikeDesc();
+        pats[k].collation_is_non_binary = 0u;
+        op_descs[k].op_kind = static_cast<int32_t>(ops[k].op_kind);
+        op_descs[k]._pad = 0u;
+        op_descs[k].pattern = &pats[k];
+    }
+    const TenzzaColumnView str_view = str_col.MakeView();
+    const uint8_t eff_flags = static_cast<uint8_t>((mode_flags & 0x02u) | (wrote_fresh ? 0u : (mode_flags & 0x05u)));
+    const int32_t rc = fn(&str_view, op_descs, num_ops, in_ptr, out_ptr, eff_flags, state.device_id);
+    if (rc == TENZZA_STRING_ERR_NON_BINARY_COLLATION) {
+        throw NotImplementedException("NON_BINARY_COLLATION: string_eval_pred_bitmask_v1");
+    }
+    if (rc != TENZZA_STRING_OK) return false;
+    if (wrote_fresh) out_mask_io = std::move(fresh_out);
+    state.RecordVariant("str.s2_flat", "string_flat");
+    state.RecordKernelLaunch(1ULL);
+    return true;
+}
+
+bool EvalBitmaskFilterNodeDispatchRec(ExecRuntimeState &st, const DeviceTable &in,
+                                      const bitmask_filter::BitmaskFilterNode &nd,
+                                      ExprLoweringSite site, const DeviceBuffer *in_b,
+                                      DeviceBuffer &out_b, uint64_t &surv, bool &hsurv) {
+    using K = bitmask_filter::BitmaskFilterNodeKind;
+    const uint64_t n = in.row_count, wb = BitmaskWordCount(n) * sizeof(uint64_t);
+    hsurv = false;
+    surv = 0ULL;
+    auto is_str = [](K k) { return k == K::STRING_OPS_CONJ || k == K::STRING_OPS_DISJ; };
+    auto smf = [](const bitmask_filter::BitmaskFilterNode &sn, uint8_t b) {
+        return static_cast<uint8_t>(b | ((sn.kind == K::STRING_OPS_DISJ && sn.str_ops.size() > 1u) ? 2u : 0u));
+    };
+    if (nd.kind == K::CONST_FALSE) {
+        if (out_b.Empty() || !out_b.IsUnique() || out_b.SizeBytes() < wb) out_b.Allocate(wb, st.device_id);
+        out_b.Memset(0, wb);
+        hsurv = true;
+        return true;
+    }
+    if (is_str(nd.kind)) {
+        return EvalMaskedStringPredsDispatch(st, in.columns[nd.str_slot], nd.str_ops, in_b, out_b, smf(nd, 0u));
+    }
+    if (nd.kind == K::FIXED_EXPR) {
+        std::vector<const Expression *> fp(1u, nd.fixed_expr);
+        DeviceBuffer fb;
+        if (!pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(st, in, fp, site, fb, in_b, &surv, &hsurv)) {
+            return false;
+        }
+        out_b = std::move(fb);
+        return true;
+    }
+    if (nd.kind == K::GENERAL_BOOL_EXPR) {
+        if (nd.fixed_expr == nullptr) return false;
+        DeviceTable mi = ShareTable(in);
+        const bool has_in_mask = (in_b != nullptr && !in_b->Empty());
+        if (has_in_mask) {
+            mi.has_filter_bitmask = true;
+            mi.filter_bitmask = in_b->Share();
+            mi.has_filter_surviving_count = false;
+            mi.filter_surviving_row_ids.Reset();
+        }
+        DeviceColumn bcol = EvaluateExprOnGpu(st, mi, *nd.fixed_expr, site);
+        if (bcol.IsStoreRef()) EnsureFlatOnGpu(bcol, st.device_id);
+        if (bcol.dtype != TENZZA_DTYPE_BOOL) bcol = CastColumnOnGpu(st, bcol, LogicalType::BOOLEAN);
+        if (has_in_mask) {
+            out_b = ops_detail::PackAndIntersectBoolWithBitmaskOnGpu(st, bcol, *in_b);
+        } else {
+            out_b = PackBoolColumnToBitmaskOnGpu(bcol, st.device_id);
+            st.RecordKernelLaunch(1ULL);
+        }
+        return true;
+    }
+    if (nd.children.empty() || !EvalBitmaskFilterNodeDispatchRec(st, in, nd.children[0], site, in_b, out_b, surv, hsurv)) {
+        return false;
+    }
+    if (nd.kind == K::AND_NODE) {
+        for (size_t i = 1u; i < nd.children.size(); ++i) {
+            if (!hsurv && ops_detail::CountBitmaskSetBitsOnGpu(st, out_b, n, surv)) hsurv = true;
+            if (hsurv && surv == 0ULL) return true;
+            const bitmask_filter::BitmaskFilterNode &ch = nd.children[i];
+            if (is_str(ch.kind)) {
+                if (!EvalMaskedStringPredsDispatch(st, in.columns[ch.str_slot], ch.str_ops, &out_b, out_b, smf(ch, 1u))) {
+                    return false;
+                }
+                hsurv = false;
+            } else {
+                DeviceBuffer nb;
+                if (!EvalBitmaskFilterNodeDispatchRec(st, in, ch, site, &out_b, nb, surv, hsurv)) return false;
+                out_b = std::move(nb);
+            }
+        }
+        return true;
+    }
+    if (nd.kind != K::OR_NODE) return false;
+    DeviceBuffer br_b;
+    for (size_t i = 1u; i < nd.children.size(); ++i) {
+        const bitmask_filter::BitmaskFilterNode &ch = nd.children[i];
+#ifndef __APPLE__
+        if (is_str(ch.kind)) {
+            if (!EvalMaskedStringPredsDispatch(st, in.columns[ch.str_slot], ch.str_ops, in_b, out_b, smf(ch, 4u))) {
+                return false;
+            }
+            hsurv = false;
+            continue;
+        }
+#endif
+        uint64_t bs = 0ULL;
+        bool hbs = false;
+        if (!EvalBitmaskFilterNodeDispatchRec(st, in, ch, site, in_b, br_b, bs, hbs)) return false;
+        if (hbs && bs == 0ULL) continue;
+        TenzzaColumnView va;
+        std::memset(&va, 0, sizeof(va));
+        va.d_valid_bits = out_b.As<uint64_t>();
+        va.row_count = n;
+        va.dtype = TENZZA_DTYPE_U8;
+        va.storage_kind = TENZZA_STORAGE_FLAT;
+        va.has_nulls = 1u;
+        TenzzaColumnView vb = va, vo = va;
+        vb.d_valid_bits = br_b.As<uint64_t>();
+        CheckPrimStatus(GetPrimitivesApi().elementwise_where(
+                            TENZZA_EW_VALIDITY_OR, nullptr, &va, &vb, 0LL, 0LL, &vo, st.device_id),
+                        "BitmaskFilterTree:VALIDITY_OR");
+        st.RecordKernelLaunch(1ULL);
+        hsurv = false;
+    }
+    return true;
+}
+
+bool EvalBitmaskFilterTreeDispatch(ExecRuntimeState &st, const DeviceTable &in,
+                                   const bitmask_filter::BitmaskFilterNode &root,
+                                   ExprLoweringSite site, const DeviceBuffer *in_b,
+                                   DeviceBuffer &out_b, uint64_t *pop = nullptr,
+                                   bool *hpop = nullptr) {
+    if (!pruner_helpers::IsPrunerTier1Base(st)) {
+        return pruner_helpers::EvalBitmaskFilterTreeOnGpu(st, in, root, site, in_b, out_b, pop, hpop);
+    }
+    if (hpop) *hpop = false;
+    DeviceBuffer ob;
+    uint64_t s = 0ULL;
+    bool hs = false;
+    if (in.row_count == 0ULL || !EvalBitmaskFilterNodeDispatchRec(st, in, root, site, in_b, ob, s, hs)) {
+        return false;
+    }
+    out_b = std::move(ob);
+    if (pop && hs) {
+        *pop = s;
+        if (hpop) *hpop = true;
+    }
+    return true;
+}
+
 } // namespace
 
 namespace ops_detail {
@@ -303,8 +503,8 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         const bool is_last = (u_idx + 1u == units.size());
         if (cur_mode == MODE_NONE) {
             DeviceBuffer dbits; uint64_t dpop = 0ULL; bool hdpop = false;
-            if ((u.has_fused_str_ops && pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, 0u)) ||
-                (u.has_bitmask_tree && pruner_helpers::EvalBitmaskFilterTreeOnGpu(state, input, u.bitmask_tree, site, nullptr, dbits, &dpop, &hdpop)) ||
+            if ((u.has_fused_str_ops && EvalMaskedStringPredsDispatch(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, 0u)) ||
+                (u.has_bitmask_tree && EvalBitmaskFilterTreeDispatch(state, input, u.bitmask_tree, site, nullptr, dbits, &dpop, &hdpop)) ||
                 (!u.may_throw && !u.touches_varchar && pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(
                                            state, input, u.preds, site, dbits, nullptr, &dpop, &hdpop))) {
                 cur_bits = std::move(dbits);
@@ -356,13 +556,13 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
                 goto mode_row_ids_eval;
             }
             if (u.has_fused_str_ops &&
-                pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, 1u)) {
+                EvalMaskedStringPredsDispatch(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, 1u)) {
                 const int act = finish_bits(is_last, false, 0ULL, false);
                 if (act == 2) return make_empty(); else if (act == 1) break; else continue;
             }
             if (u.has_bitmask_tree) {
                 DeviceBuffer obits; uint64_t opop = 0ULL; bool hopop = false;
-                if (pruner_helpers::EvalBitmaskFilterTreeOnGpu(state, input, u.bitmask_tree, site, &cur_bits, obits, &opop, &hopop)) {
+                if (EvalBitmaskFilterTreeDispatch(state, input, u.bitmask_tree, site, &cur_bits, obits, &opop, &hopop)) {
                     cur_bits = std::move(obits); const int act = finish_bits(is_last, hopop, opop, false);
                     if (act == 2) return make_empty(); else if (act == 1) break; else continue;
                 }

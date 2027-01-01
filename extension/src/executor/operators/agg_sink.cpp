@@ -713,6 +713,48 @@ DeviceTable ExecuteSingleShotWithHints(
                 }
             }
 
+            if (num_keys == 0u && !synthetic_count && !items.empty() && !captured_work_out &&
+                !deferred_having_opt && state.forced_variant.empty()) {
+                bool all_plain_count_star = true;
+                for (size_t i = 0u; i < items.size(); ++i) {
+                    if (items[i].agg_op != TENZZA_AGG_OP_COUNT_STAR || items[i].has_filter_mask ||
+                        items[i].return_type.id() != LogicalTypeId::BIGINT) {
+                        all_plain_count_star = false;
+                        break;
+                    }
+                }
+                if (all_plain_count_star) {
+                    bool have_exact_cnt = true;
+                    uint64_t exact_cnt = input.row_count;
+                    if (input.has_filter_bitmask) {
+                        if (input.has_filter_surviving_count && input.filter_surviving_count <= input.row_count) {
+                            exact_cnt = input.filter_surviving_count;
+                        } else {
+                            have_exact_cnt = CountBitmaskSetBitsOnGpu(state, input.filter_bitmask, input.row_count, exact_cnt);
+                            if (have_exact_cnt) {
+                                input.has_filter_surviving_count = true;
+                                input.filter_surviving_count = exact_cnt;
+                            }
+                        }
+                    }
+                    if (have_exact_cnt) {
+                        DeviceTable out;
+                        out.row_count = 1ULL;
+                        out.device_id = state.device_id;
+                        out.bindings = agg_node.output_bindings;
+                        out.columns.reserve(items.size());
+                        for (size_t i = 0u; i < items.size(); ++i) {
+                            out.columns.push_back(MakeConstantColumnOnGpu(
+                                Value::BIGINT(static_cast<int64_t>(exact_cnt)),
+                                items[i].return_type, 1ULL, state.device_id));
+                        }
+                        state.RecordVariant(is_tier1 ? "agg.a4_global_hash" : "agg.a0_tree_rle",
+                                            "ungrouped_count_star");
+                        state.RecordKernelLaunch(1ULL);
+                        return out;
+                    }
+                }
+            }
             if (work_table.columns.empty()) {
                 work_table.columns.push_back(MakeConstantColumnOnGpu(Value::TINYINT(0), LogicalType::TINYINT, input.row_count, state.device_id));
             }

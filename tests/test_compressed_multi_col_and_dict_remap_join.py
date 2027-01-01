@@ -564,6 +564,7 @@ def test_two_level_local_dict_smem_engine_direct_zero_n4b_alloc(
     device, src_db, shell_db = local_dict_2level_fixture
 
     # 1. In-process pass (directly instrumented under compute-sanitizer memcheck/synccheck)
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
     monkeypatch.setenv("TENZZA_FORCE_VARIANT", "agg.a7_bloom_topk")
     cpu = duckdb.connect(str(src_db), read_only=True, config={"threads": "4"})
     gpu = _open_gpu_conn(shell_db, device, disable_spec=False)
@@ -635,6 +636,7 @@ shell_db = sys.argv[3]
 dev = sys.argv[4]
 sys.path.insert(0, str(proj))
 sys.path.insert(0, str(proj / "python"))
+os.environ.pop("TENZZA_DISABLE_SPECIALIZATIONS", None)
 os.environ["TENZZA_FORCE_VARIANT"] = "agg.a7_bloom_topk"
 import tenzza
 

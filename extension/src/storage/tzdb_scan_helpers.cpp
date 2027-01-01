@@ -52,7 +52,7 @@ ScopedScanStorePinGuard::~ScopedScanStorePinGuard() {
 
 ScanStorePinStatus ScopedScanStorePinGuard::Pin(const StoreScanSource &src, uint32_t cidx,
                                                 bool is_varchar) {
-    if (!store_ || !store_->has_col || !store_->set_table_pinned || !store_->pinned_bytes) {
+    if (!store_ || !store_->has_col || !store_->set_table_pinned) {
         return ScanStorePinStatus::Failed;
     }
     const std::pair<uint64_t, uint32_t> key(src.table_hash, cidx);
@@ -67,19 +67,19 @@ ScanStorePinStatus ScopedScanStorePinGuard::Pin(const StoreScanSource &src, uint
     if (!IsStoreColResident(src, check_sp, nullptr)) {
         return ScanStorePinStatus::NotResident;
     }
-    const uint64_t before = store_->pinned_bytes();
-    uint64_t after = before;
-    const int rc = store_->set_table_pinned(src.table_hash, &cidx, 1u, 1, &after);
-    if (rc != 0) {
+    const int rc = store_->set_table_pinned(src.table_hash, &cidx, 1u, 2, nullptr);
+    if (rc < 0) {
         return ScanStorePinStatus::Failed;
     }
+    if (rc == 0) {
+        return ScanStorePinStatus::NotResident;
+    }
     if (!IsStoreColResident(src, check_sp, nullptr)) {
+        (void)store_->set_table_pinned(src.table_hash, &cidx, 1u, -2, nullptr);
         return ScanStorePinStatus::NotResident;
     }
     tracked_pins_.push_back(key);
-    if (after > before) {
-        owned_pins_.push_back(key);
-    }
+    owned_pins_.push_back(key);
     return ScanStorePinStatus::Pinned;
 }
 
@@ -148,7 +148,7 @@ void ScopedScanStorePinGuard::ReleaseOwnedPins() {
     }
     for (size_t i = owned_pins_.size(); i > 0u; --i) {
         const uint32_t cid = owned_pins_[i - 1u].second;
-        (void)store_->set_table_pinned(owned_pins_[i - 1u].first, &cid, 1u, 0, nullptr);
+        (void)store_->set_table_pinned(owned_pins_[i - 1u].first, &cid, 1u, -2, nullptr);
     }
     owned_pins_.clear();
     tracked_pins_.clear();

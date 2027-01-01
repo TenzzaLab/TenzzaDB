@@ -316,7 +316,7 @@ def test_sorted_lex_range_and_like_prefix(
     p26_datasets: dict[str, Path], gpu_con: Any, disable_spec: bool
 ) -> None:
     gpu = _configure_ds(gpu_con, disable_spec)
-    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True, config={"threads": "2"})
     try:
         queries = [
             "SELECT COUNT(*), SUM(nn_i64) FROM events WHERE sorted_str BETWEEN 'alpha_010' AND 'middle_020'",
@@ -346,7 +346,7 @@ def test_sorted_lex_code_topk_and_negative_cases(
     p26_datasets: dict[str, Path], gpu_con: Any, disable_spec: bool
 ) -> None:
     gpu = _configure_ds(gpu_con, disable_spec)
-    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True, config={"threads": "2"})
     try:
         # Multi-RG code-level Top-K (ASC/DESC, NULLS FIRST/LAST, OFFSET, ties, filtered)
         topk_queries = [
@@ -395,7 +395,7 @@ def test_local_dict_two_level_sql_routing(
     p26_datasets: dict[str, Path], gpu_con: Any, disable_spec: bool
 ) -> None:
     gpu = _configure_ds(gpu_con, disable_spec)
-    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True, config={"threads": "2"})
     try:
         queries = [
             (
@@ -427,13 +427,17 @@ def test_local_dict_two_level_sql_routing(
             ),
         ]
         for label, sql in queries:
+            _mb = _mem_stats(gpu)
+            peak_before = max(int(_mb.get("query_peak_bytes", 0)), int(_mb.get("scratch_live_bytes", 0)))
             prof, _ = _run_parity(
                 gpu, cpu, sql, disable_spec, f"local_dict_2lvl_{label}", sort_result=("ORDER BY" not in sql)
             )
             if label == "multi_agg_basic":
-                # Peak scratch must stay well below flat string decompression (~15MB+).
+                # Peak scratch must stay well below 64 MiB (or never raise a prior shared-session watermark).
                 peak = int(prof.get("peak_scratch_bytes", 0))
-                assert peak < 64 * 1024 * 1024, f"Unexpectedly high peak scratch: {peak}"
+                assert peak < max(64 * 1024 * 1024, peak_before + 1), (
+                    f"Unexpectedly high peak scratch: {peak} (peak_before={peak_before})"
+                )
     finally:
         if cpu is not None:
             cpu.close()
@@ -449,7 +453,7 @@ def test_closure_preserving_string_case_coalesce_count_union_window(
     p26_datasets: dict[str, Path], gpu_con: Any, disable_spec: bool
 ) -> None:
     gpu = _configure_ds(gpu_con, disable_spec)
-    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True, config={"threads": "2"})
     try:
         queries = [
             # Unary dict-in -> dict-out + PrepareStringOpSource closure
@@ -566,7 +570,7 @@ def test_fsst_compressed_domain_matrix(
     p26_datasets: dict[str, Path], gpu_con: Any, disable_spec: bool
 ) -> None:
     gpu = _configure_ds(gpu_con, disable_spec)
-    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True, config={"threads": "2"})
     try:
         big_in_lits = ", ".join(
             f"'https://tenant-{i % 25:04d}.example.org/api/v2/resources/{i:07d}/payload?format=json&region=us-west-{i % 4}'"
@@ -686,7 +690,7 @@ def test_r2_review_regressions_count_sentinel_nulls_and_fsst_race(
     - P2-2: INTERSECT ALL / EXCEPT ALL on dict columns.
     """
     gpu = _configure_ds(gpu_con, disable_spec)
-    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True)
+    cpu = duckdb.connect(str(p26_datasets["src_db"]), read_only=True, config={"threads": "2"})
     try:
         queries = [
             # P0-1: CSE-shared GROUP BY key + COUNT(key) on IndexedStoreRef

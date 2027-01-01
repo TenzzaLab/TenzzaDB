@@ -670,9 +670,7 @@ enum class ColdUploadPinStatus : uint8_t {
     Failed = 2,
 };
 
-// RAII pin guard for hot and intermediate columns during cold uploads.
-// Verifies column residency both before and immediately after set_table_pinned (no silent invalid
-// pins) and unpins ONLY entries whose pinned state transitioned from false to true (preserves user pins).
+// Atomic ref-counted RAII pin guard for hot and intermediate columns during cold uploads.
 class ScopedColdUploadPinGuard {
 public:
     explicit ScopedColdUploadPinGuard(const TenzzaColumnStoreAPI *store) : store_(store) {}
@@ -682,7 +680,7 @@ public:
 
     ColdUploadPinStatus Pin(uint64_t table_hash, uint64_t total_rows, uint32_t col_idx,
                             bool is_varchar) {
-        if (!store_ || !store_->has_col || !store_->set_table_pinned || !store_->pinned_bytes) {
+        if (!store_ || !store_->has_col || !store_->set_table_pinned) {
             return ColdUploadPinStatus::Failed;
         }
         const std::pair<uint64_t, uint32_t> key(table_hash, col_idx);
@@ -694,21 +692,15 @@ public:
         if (!IsStoreColResidentStorage(store_, table_hash, total_rows, col_idx, is_varchar)) {
             return ColdUploadPinStatus::NotResident;
         }
-        const uint64_t before = store_->pinned_bytes();
-        uint64_t after = before;
-        const int rc = store_->set_table_pinned(table_hash, &col_idx, 1u, 1, &after);
-        if (rc != 0) {
-            return ColdUploadPinStatus::Failed;
-        }
-        // Reverify residency immediately after set_table_pinned: SetTablePinned returns 0 with
-        // unchanged pinned_bytes if the entry vanished before the store lock was acquired.
+        const int rc = store_->set_table_pinned(table_hash, &col_idx, 1u, 2, nullptr);
+        if (rc < 0) return ColdUploadPinStatus::Failed;
+        if (rc == 0) return ColdUploadPinStatus::NotResident;
         if (!IsStoreColResidentStorage(store_, table_hash, total_rows, col_idx, is_varchar)) {
+            (void)store_->set_table_pinned(table_hash, &col_idx, 1u, -2, nullptr);
             return ColdUploadPinStatus::NotResident;
         }
         tracked_pins_.push_back(key);
-        if (after > before) {
-            owned_pins_.push_back(key);
-        }
+        owned_pins_.push_back(key);
         return ColdUploadPinStatus::Pinned;
     }
 
@@ -720,7 +712,7 @@ public:
         }
         for (size_t i = owned_pins_.size(); i > 0u; --i) {
             const uint32_t cid = owned_pins_[i - 1u].second;
-            (void)store_->set_table_pinned(owned_pins_[i - 1u].first, &cid, 1u, 0, nullptr);
+            (void)store_->set_table_pinned(owned_pins_[i - 1u].first, &cid, 1u, -2, nullptr);
         }
         owned_pins_.clear();
         tracked_pins_.clear();

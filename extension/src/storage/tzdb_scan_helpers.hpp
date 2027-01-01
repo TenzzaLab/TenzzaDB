@@ -74,9 +74,7 @@ enum class ScanStorePinStatus : uint8_t {
     Failed = 2,
 };
 
-// RAII pin guard for active compressed-store scan columns (projected outputs and filter inputs).
-// Verifies residency before and after set_table_pinned and unpins only columns whose pinned state
-// transitioned from false to true (preserving user pins).
+// Atomic ref-counted RAII pin guard for active compressed-store scan columns (preserves user pins).
 class ScopedScanStorePinGuard {
 public:
     explicit ScopedScanStorePinGuard(const TenzzaColumnStoreAPI *store);

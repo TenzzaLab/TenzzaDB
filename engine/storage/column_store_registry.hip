@@ -856,7 +856,7 @@ static int StoreEvictToFree(uint64_t target_free_bytes, uint64_t *freed_bytes_ou
 
 static int StoreSetTablePinned(uint64_t table_hash, const uint32_t *col_ids, uint32_t num_cols,
                                int32_t pinned, uint64_t *pinned_bytes_out) {
-    return Store().SetTablePinned(table_hash, col_ids, num_cols, pinned != 0, pinned_bytes_out);
+    return Store().SetTablePinned(table_hash, col_ids, num_cols, pinned, pinned_bytes_out);
 }
 
 static uint64_t StorePinnedBytes() { return Store().PinnedBytes(); }

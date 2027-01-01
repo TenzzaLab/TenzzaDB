@@ -44,13 +44,11 @@ public:
             return;
         }
         const TenzzaColumnStoreAPI *api = NativeEngineBackend::FastGpuColumnStoreAPI();
-        if (!api || !api->set_table_pinned || !api->pinned_bytes) {
+        if (!api || !api->set_table_pinned) {
             return;
         }
-        const uint64_t before = api->pinned_bytes();
-        uint64_t after = before;
         const uint32_t cid = col.ref_col_idx;
-        if (api->set_table_pinned(col.ref_table_hash, &cid, 1u, 1, &after) == 0 && after > before) {
+        if (api->set_table_pinned(col.ref_table_hash, &cid, 1u, 2, nullptr) == 1) {
             api_ = api;
             table_hash_ = col.ref_table_hash;
             col_idx_ = cid;
@@ -67,7 +65,7 @@ private:
     void Reset() noexcept {
         if (pinned_ && api_ != nullptr && api_->set_table_pinned != nullptr) {
             const uint32_t cid = col_idx_;
-            (void)api_->set_table_pinned(table_hash_, &cid, 1u, 0, nullptr);
+            (void)api_->set_table_pinned(table_hash_, &cid, 1u, -2, nullptr);
         }
         api_ = nullptr;
         table_hash_ = 0ULL;
