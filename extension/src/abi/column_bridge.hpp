@@ -171,6 +171,15 @@ struct DeviceColumn {
     bool IsTransientDict() const {
         return !IsDeferredLineage() && storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
     }
+    bool IsFixedTransientDict() const {
+        return !IsDeferredLineage() && storage_kind == TENZZA_STORAGE_FIXED_DICT_TRANSIENT;
+    }
+    bool IsTransientRle() const {
+        return !IsDeferredLineage() && storage_kind == TENZZA_STORAGE_TRANSIENT_RLE;
+    }
+    bool IsTransientCompressedFixed() const {
+        return IsFixedTransientDict() || IsTransientRle();
+    }
     bool IsNativeNested() const {
         return !IsDeferredLineage() &&
                (storage_kind == TENZZA_STORAGE_NESTED_LIST ||
@@ -185,7 +194,8 @@ struct DeviceColumn {
                 storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF);
     }
     bool IsStoreRef() const {
-        return IsGpuColumnStoreRef() || IsTransientDict() || IsDeferredLineage();
+        return IsGpuColumnStoreRef() || IsTransientDict() || IsTransientCompressedFixed() ||
+               IsDeferredLineage();
     }
     bool IsIndexedStoreRef() const {
         return (IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() > 0ULL) || IsDeferredLineage();
@@ -208,6 +218,17 @@ struct DeviceColumn {
     TenzzaColumnView MakeViewAllowIndexed() const;
     TenzzaColumnView MakeView() const;
     TenzzaColumnView MakeMutableView();
+    TenzzaColumnView ToColumnView() const {
+        TenzzaColumnView v = MakeViewAllowIndexed();
+        if (IsTransientCompressedFixed()) {
+            v.d_dict_codes = DictCodesPtr();
+            v.dict_cardinality = dict_cardinality;
+            v.dict_is_canonical = dict_is_canonical ? 1u : 0u;
+            v.dict_is_sorted_lex = dict_is_sorted_lex ? 1u : 0u;
+            v.d_dict_valid_bits = dict_valid_bits.As<uint64_t>();
+        }
+        return v;
+    }
 };
 
 // Device-resident table carrying DuckDB column bindings alongside GPU columns

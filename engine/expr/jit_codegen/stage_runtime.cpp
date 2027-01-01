@@ -28,44 +28,24 @@ namespace {
 
 using std::string;
 
-constexpr bool IsSignedInt(int32_t dt) noexcept {
-    return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64;
-}
-
-constexpr bool IsUnsignedInt(int32_t dt) noexcept {
-    return dt >= TENZZA_DTYPE_U8 && dt <= TENZZA_DTYPE_U64;
-}
-
-constexpr bool IsFloat(int32_t dt) noexcept {
-    return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
-}
-
-constexpr bool IsScalarDType(int32_t dt) noexcept {
-    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL) || dt == TENZZA_DTYPE_I128;
-}
-
-constexpr bool IsNumeric64(int32_t dt) noexcept {
-    return IsSignedInt(dt) || IsUnsignedInt(dt) || IsFloat(dt);
-}
+constexpr bool IsSignedInt(int32_t dt) noexcept { return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64; }
+constexpr bool IsUnsignedInt(int32_t dt) noexcept { return dt >= TENZZA_DTYPE_U8 && dt <= TENZZA_DTYPE_U64; }
+constexpr bool IsFloat(int32_t dt) noexcept { return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64; }
+constexpr bool IsScalarDType(int32_t dt) noexcept { return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL) || dt == TENZZA_DTYPE_I128; }
+constexpr bool IsNumeric64(int32_t dt) noexcept { return IsSignedInt(dt) || IsUnsignedInt(dt) || IsFloat(dt); }
 
 string LowerTrimEnv(const char *raw) {
     if (!raw) return {};
     string out;
-    for (const char *p = raw; *p && out.size() < 64u; ++p) {
-        const unsigned char ch = static_cast<unsigned char>(*p);
-        if (!std::isspace(ch)) out.push_back(static_cast<char>(std::tolower(ch)));
-    }
+    for (const char *p = raw; *p && out.size() < 64u; ++p)
+        if (!std::isspace(static_cast<unsigned char>(*p))) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
     return out;
 }
-
 bool IsTruthyEnv(const char *name) {
     const string low = LowerTrimEnv(std::getenv(name));
     return low == "1" || low == "true" || low == "yes" || low == "on";
 }
-
-uint32_t ParseBoundedComplexityEnv(const char *name,
-                                   uint32_t default_val,
-                                   uint32_t hard_cap) noexcept {
+uint32_t ParseBoundedComplexityEnv(const char *name, uint32_t default_val, uint32_t hard_cap) noexcept {
     const char *raw = std::getenv(name);
     if (!raw || !*raw) return default_val;
     while (*raw && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
@@ -75,55 +55,23 @@ uint32_t ParseBoundedComplexityEnv(const char *name,
     if (end == raw) return default_val;
     while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
     if (*end != '\0') return default_val;
-    return (parsed > static_cast<unsigned long long>(hard_cap))
-               ? hard_cap
-               : static_cast<uint32_t>(parsed);
+    return (parsed > static_cast<unsigned long long>(hard_cap)) ? hard_cap : static_cast<uint32_t>(parsed);
 }
-
-uint32_t EffectiveStageMaxActiveCols() noexcept {
-    return ParseBoundedComplexityEnv("TENZZA_JIT_MAX_ACTIVE_COLS", kStageMaxActiveCols,
-                                     kStageMaxActiveCols);
-}
-
-uint32_t EffectiveStageMaxInstrs() noexcept {
-    return ParseBoundedComplexityEnv("TENZZA_JIT_MAX_INSTRS", kStageMaxInstrs, kStageMaxInstrs);
-}
-
-std::size_t ActiveStageColumnCount(const StageIR &ir) noexcept {
-    return !ir.col_loads.entries.empty() ? ir.col_loads.entries.size() : ir.columns.size();
-}
+uint32_t EffectiveStageMaxActiveCols() noexcept { return ParseBoundedComplexityEnv("TENZZA_JIT_MAX_ACTIVE_COLS", kStageMaxActiveCols, kStageMaxActiveCols); }
+uint32_t EffectiveStageMaxInstrs() noexcept { return ParseBoundedComplexityEnv("TENZZA_JIT_MAX_INSTRS", kStageMaxInstrs, kStageMaxInstrs); }
+std::size_t ActiveStageColumnCount(const StageIR &ir) noexcept { return !ir.col_loads.entries.empty() ? ir.col_loads.entries.size() : ir.columns.size(); }
 
 bool ExceedsStageComplexityCaps(const StageIR &ir, string *reason_out = nullptr) {
-    const uint32_t max_cols = EffectiveStageMaxActiveCols();
-    const uint32_t max_instrs = EffectiveStageMaxInstrs();
-    if (ActiveStageColumnCount(ir) > static_cast<std::size_t>(max_cols)) {
-        if (reason_out) *reason_out = "StageIR active column circuit breaker exceeded (cap <= 24)";
-        return true;
-    }
-    if (ir.instrs.size() > static_cast<std::size_t>(max_instrs)) {
-        if (reason_out) *reason_out = "StageIR instruction circuit breaker exceeded (cap <= 128)";
-        return true;
-    }
-    if (ir.filters.size() > kStageMaxFilters) {
-        if (reason_out) *reason_out = "StageIR filter clause budget exceeded";
-        return true;
-    }
-    if (ir.probes.size() > kStageMaxProbes) {
-        if (reason_out) *reason_out = "StageIR probe budget exceeded";
-        return true;
-    }
+    if (ActiveStageColumnCount(ir) > EffectiveStageMaxActiveCols()) { if (reason_out) *reason_out = "StageIR active column circuit breaker exceeded (cap <= 24)"; return true; }
+    if (ir.instrs.size() > EffectiveStageMaxInstrs()) { if (reason_out) *reason_out = "StageIR instruction circuit breaker exceeded (cap <= 128)"; return true; }
+    if (ir.filters.size() > kStageMaxFilters) { if (reason_out) *reason_out = "StageIR filter clause budget exceeded"; return true; }
+    if (ir.probes.size() > kStageMaxProbes) { if (reason_out) *reason_out = "StageIR probe budget exceeded"; return true; }
     return false;
 }
 
-struct StageCompilePayload {
-    StageIR canonical_ir;
-    StageSignature signature;
-};
+struct StageCompilePayload { StageIR canonical_ir; StageSignature signature; };
 
-// Tracks explicit tenzza_expr_jit_clear_cache() invocations even before first compile
-// so post-Clear() async lookups honor B5 cold-miss semantics (MISS_ENQUEUED) deterministically.
-std::atomic<bool> g_clear_bypass_disk{false};
-std::atomic<bool> g_stage_runtime_exiting{false};
+std::atomic<bool> g_clear_bypass_disk{false}, g_stage_runtime_exiting{false};
 std::atomic<StageModuleCache *> g_stage_cache_ptr{nullptr};
 std::atomic<uint32_t> g_atexit_rearm_count{0u};
 std::atomic<uint64_t> g_atexit_hint_calls{0u};
@@ -133,88 +81,52 @@ constexpr std::chrono::milliseconds kProcessExitWorkerJoinTimeout{15000};
 void StopStageCacheWorkerAtExit() {
     if (g_stage_runtime_exiting.exchange(true, std::memory_order_acq_rel)) return;
     if (auto *inst = g_stage_cache_ptr.load(std::memory_order_acquire))
-        inst->StopWorkerForExit(/*bounded_for_process_exit=*/true, kProcessExitWorkerJoinTimeout);
+        inst->StopWorkerForExit(true, kProcessExitWorkerJoinTimeout);
 }
-
-// Re-registers the idempotent exit handler on top of glibc's LIFO atexit stack so
-// StopStageCacheWorkerAtExit() precedes lazy libnvrtc/libhiprtc/libcuda __cxa_atexit destructors.
 void EnsureStopStageCacheAtExitOnTop(bool force = false) noexcept {
     if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
-    if (!force) {
-        const uint64_t n = g_atexit_hint_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (n > 8u && (n & (n - 1u)) != 0u) return;
-    }
-    if (g_atexit_rearm_count.fetch_add(1u, std::memory_order_relaxed) < kMaxAtExitRearms)
-        (void)std::atexit(&StopStageCacheWorkerAtExit);
+    if (!force) { const uint64_t n = g_atexit_hint_calls.fetch_add(1u, std::memory_order_relaxed) + 1u; if (n > 8u && (n & (n - 1u)) != 0u) return; }
+    if (g_atexit_rearm_count.fetch_add(1u, std::memory_order_relaxed) < kMaxAtExitRearms) (void)std::atexit(&StopStageCacheWorkerAtExit);
 }
-
 void WarmRtcOnceAndArmAtExit(int device_id, const std::string &gpu_arch) noexcept {
     try {
         static std::once_flag g_rtc_warm_once;
         std::call_once(g_rtc_warm_once, [&] {
             if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
-            // Per-process nonce ensures a guaranteed backend (ptxas/LLVM) compile miss in
-            // ~/.nv/ComputeCache so ALL lazy libnvrtc/libhiprtc & cuModuleLoadDataEx __cxa_atexit
-            // destructors register strictly before StopStageCacheWorkerAtExit on every run.
-            const uint64_t nonce =
-                (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+            const uint64_t nonce = (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
                  (reinterpret_cast<std::uintptr_t>(&g_rtc_warm_once) * 0x9E3779B97F4A7C15ULL)) | 1ULL;
-            const std::string warm_src =
-                "extern \"C\" __global__ void __tenzza_rtc_warm(unsigned long long *p, unsigned long long x) {"
+            const std::string warm_src = "extern \"C\" __global__ void __tenzza_rtc_warm(unsigned long long *p, unsigned long long x) {"
                 " if (p) p[0] = (x ^ " + std::to_string(nonce) + "ULL) / 3ULL; }\n";
             std::vector<uint8_t> wb;
-            if (CompileToBinaryBytes(device_id, gpu_arch, warm_src, wb) &&
-                !wb.empty() && device_id >= 0 && !g_stage_runtime_exiting.load(std::memory_order_acquire)) {
+            if (CompileToBinaryBytes(device_id, gpu_arch, warm_src, wb) && !wb.empty() && device_id >= 0 && !g_stage_runtime_exiting.load(std::memory_order_acquire)) {
                 auto warm_mod = LoadFromBinaryBytes(wb, "__tenzza_rtc_warm", device_id);
-                if (warm_mod && g_stage_runtime_exiting.load(std::memory_order_acquire)) {
-                    (void)new std::shared_ptr<CompiledJitModule>(std::move(warm_mod));
-                } else {
-                    warm_mod.reset();
-                }
+                if (warm_mod && g_stage_runtime_exiting.load(std::memory_order_acquire)) (void)new std::shared_ptr<CompiledJitModule>(std::move(warm_mod));
+                else warm_mod.reset();
             }
-            EnsureStopStageCacheAtExitOnTop(/*force=*/true);
+            EnsureStopStageCacheAtExitOnTop(true);
         });
-    } catch (...) {
-        return;
-    }
+    } catch (...) { return; }
 }
-
 StageModuleCache &GlobalStageCache(int init_device_id = 0) {
     static StageModuleCache *const inst = [init_device_id] {
-        // Initialize GPU runtime primary context and dlopen libnvrtc/libcuda strictly BEFORE
-        // registering our LIFO std::atexit handler.
         if (init_device_id >= 0) (void)BindDevice(init_device_id);
         (void)RtcAvailable();
-        StageCompileCallbacks cbs{};
-        PopulateDefaultDiskCallbacks(cbs);
-
-        // Wrap disk/seed load callback to respect B5 explicit Clear() cold-miss contract.
+        StageCompileCallbacks cbs{}; PopulateDefaultDiskCallbacks(cbs);
         auto base_load = std::move(cbs.load_disk_or_seed);
-        cbs.load_disk_or_seed = [base_load = std::move(base_load)](
-                                    const StageCacheKey &key, bool allow_seed,
-                                    std::vector<uint8_t> &bytes_out, bool &from_seed_out) -> bool {
+        cbs.load_disk_or_seed = [base_load = std::move(base_load)](const StageCacheKey &key, bool allow_seed, std::vector<uint8_t> &bytes_out, bool &from_seed_out) -> bool {
             from_seed_out = false;
-            if (g_stage_runtime_exiting.load(std::memory_order_acquire) ||
-                g_clear_bypass_disk.load(std::memory_order_acquire)) return false;
-            if (auto *cache = g_stage_cache_ptr.load(std::memory_order_acquire);
-                cache && cache->IsSeedBypassed()) return false;
+            if (g_stage_runtime_exiting.load(std::memory_order_acquire) || g_clear_bypass_disk.load(std::memory_order_acquire)) return false;
+            if (auto *cache = g_stage_cache_ptr.load(std::memory_order_acquire); cache && cache->IsSeedBypassed()) return false;
             return base_load ? base_load(key, allow_seed, bytes_out, from_seed_out) : false;
         };
-
-        cbs.compile_to_binary = [](const StageCompileRequest &req, std::vector<uint8_t> &bytes_out,
-                                   const std::atomic<bool> &stopping) -> bool {
-            auto is_stopping = [&] {
-                return stopping.load(std::memory_order_acquire) ||
-                       g_stage_runtime_exiting.load(std::memory_order_acquire);
-            };
-            bytes_out.clear();
-            if (is_stopping()) return false;
+        cbs.compile_to_binary = [](const StageCompileRequest &req, std::vector<uint8_t> &bytes_out, const std::atomic<bool> &stopping) -> bool {
+            auto is_stopping = [&] { return stopping.load(std::memory_order_acquire) || g_stage_runtime_exiting.load(std::memory_order_acquire); };
+            bytes_out.clear(); if (is_stopping()) return false;
             string source = req.source_code;
             if (source.empty()) {
                 const auto *payload = static_cast<const StageCompilePayload *>(req.payload.get());
                 if (!payload) return false;
-                CudaHipDialect dialect;
-                StageEmitter emitter(dialect);
+                CudaHipDialect dialect; StageEmitter emitter(dialect);
                 const StageEmitResult emitted = emitter.Emit(payload->canonical_ir, payload->signature);
                 if (!emitted.ok || emitted.entry_name != req.key.kernel_name) return false;
                 source = emitted.source;
@@ -223,33 +135,19 @@ StageModuleCache &GlobalStageCache(int init_device_id = 0) {
             WarmRtcOnceAndArmAtExit(req.key.device_id, req.key.gpu_arch);
             if (is_stopping()) return false;
             const bool compiled = CompileToBinaryBytes(req.key.device_id, req.key.gpu_arch, source, bytes_out);
-            if (!stopping.load(std::memory_order_acquire)) {
-                static std::atomic<bool> g_first_compile_armed{false};
-                EnsureStopStageCacheAtExitOnTop(!g_first_compile_armed.exchange(true, std::memory_order_relaxed));
-            }
+            if (!stopping.load(std::memory_order_acquire)) { static std::atomic<bool> g_first_compile_armed{false}; EnsureStopStageCacheAtExitOnTop(!g_first_compile_armed.exchange(true, std::memory_order_relaxed)); }
             return compiled;
         };
-
-        cbs.load_binary = [](const StageCacheKey &key, const std::vector<uint8_t> &bytes,
-                             const std::atomic<bool> &stopping) -> StageModuleHandle {
-            if (stopping.load(std::memory_order_acquire) ||
-                g_stage_runtime_exiting.load(std::memory_order_acquire) || bytes.empty()) return {};
+        cbs.load_binary = [](const StageCacheKey &key, const std::vector<uint8_t> &bytes, const std::atomic<bool> &stopping) -> StageModuleHandle {
+            if (stopping.load(std::memory_order_acquire) || g_stage_runtime_exiting.load(std::memory_order_acquire) || bytes.empty()) return {};
             auto mod = LoadFromBinaryBytes(bytes, key.kernel_name, key.device_id);
-            if (!stopping.load(std::memory_order_acquire)) {
-                static std::atomic<bool> g_first_load_armed{false};
-                EnsureStopStageCacheAtExitOnTop(!g_first_load_armed.exchange(true, std::memory_order_relaxed));
-            }
+            if (!stopping.load(std::memory_order_acquire)) { static std::atomic<bool> g_first_load_armed{false}; EnsureStopStageCacheAtExitOnTop(!g_first_load_armed.exchange(true, std::memory_order_relaxed)); }
             return std::static_pointer_cast<void>(std::move(mod));
         };
-
-        auto *cache = new StageModuleCache(/*capacity=*/1024u, /*max_pending=*/64u, std::move(cbs));
-        if (g_clear_bypass_disk.load(std::memory_order_seq_cst)) {
-            cache->Clear(/*clear_disk=*/false);
-        }
+        auto *cache = new StageModuleCache(1024u, 64u, std::move(cbs));
+        if (g_clear_bypass_disk.load(std::memory_order_seq_cst)) cache->Clear(false);
         g_stage_cache_ptr.store(cache, std::memory_order_seq_cst);
-        if (g_clear_bypass_disk.load(std::memory_order_seq_cst) && !cache->IsSeedBypassed()) {
-            cache->Clear(/*clear_disk=*/false);
-        }
+        if (g_clear_bypass_disk.load(std::memory_order_seq_cst) && !cache->IsSeedBypassed()) cache->Clear(false);
         (void)std::atexit(&StopStageCacheWorkerAtExit);
         return cache;
     }();
@@ -343,144 +241,71 @@ uint8_t UnwrapRefReg(const std::vector<StageExprInstr> &instrs, const SsaDefLook
 }
 
 // Matches `col == const` or `const == col` (or `!=` when want_op == TENZZA_EOP_NOT_EQUAL).
-bool MatchColCmpConst(const std::vector<StageExprInstr> &instrs,
-                      const SsaDefLookup &lut,
-                      uint8_t reg,
-                      uint8_t want_op,
-                      uint16_t &load_id_out,
-                      int32_t &dtype_out,
-                      uint64_t &val_out,
-                      bool &is_null_const_out) noexcept {
-    reg = UnwrapRefReg(instrs, lut, reg);
-    const StageExprInstr *ins = lut.Get(instrs, reg);
+bool MatchColCmpConst(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut,
+                      uint8_t reg, uint8_t want_op, uint16_t &load_id_out, int32_t &dtype_out,
+                      uint64_t &val_out, bool &is_null_const_out) noexcept {
+    const StageExprInstr *ins = lut.Get(instrs, UnwrapRefReg(instrs, lut, reg));
     if (!ins || ins->opcode != want_op) return false;
-
-    const uint8_t r0 = UnwrapRefReg(instrs, lut, ins->src0_reg);
-    const uint8_t r1 = UnwrapRefReg(instrs, lut, ins->src1_reg);
-    const StageExprInstr *i0 = lut.Get(instrs, r0);
-    const StageExprInstr *i1 = lut.Get(instrs, r1);
+    const StageExprInstr *i0 = lut.Get(instrs, UnwrapRefReg(instrs, lut, ins->src0_reg));
+    const StageExprInstr *i1 = lut.Get(instrs, UnwrapRefReg(instrs, lut, ins->src1_reg));
     if (!i0 || !i1) return false;
-
-    const StageExprInstr *col_i = nullptr;
-    const StageExprInstr *cst_i = nullptr;
-    if (i0->opcode == TENZZA_EOP_COLUMN && i1->opcode == TENZZA_EOP_CONSTANT) {
-        col_i = i0;
-        cst_i = i1;
-    } else if (i1->opcode == TENZZA_EOP_COLUMN && i0->opcode == TENZZA_EOP_CONSTANT) {
-        col_i = i1;
-        cst_i = i0;
-    } else {
-        return false;
-    }
-
-    if (col_i->result_dtype != cst_i->result_dtype) return false;
+    const StageExprInstr *col_i = nullptr, *cst_i = nullptr;
+    if (i0->opcode == TENZZA_EOP_COLUMN && i1->opcode == TENZZA_EOP_CONSTANT) { col_i = i0; cst_i = i1; }
+    else if (i1->opcode == TENZZA_EOP_COLUMN && i0->opcode == TENZZA_EOP_CONSTANT) { col_i = i1; cst_i = i0; }
+    else return false;
     const int32_t dt = static_cast<int32_t>(col_i->result_dtype);
-    if (dt == TENZZA_DTYPE_I128 || !IsScalarDType(dt)) return false;
-
-    load_id_out = col_i->load_id;
-    dtype_out = dt;
+    if (col_i->result_dtype != cst_i->result_dtype || dt == TENZZA_DTYPE_I128 || !IsScalarDType(dt)) return false;
+    load_id_out = col_i->load_id; dtype_out = dt;
     is_null_const_out = ((cst_i->flags & kStageInstrFlagConstNull) != 0u);
     val_out = static_cast<uint64_t>(cst_i->imm_i64);
     return true;
 }
 
-// Recursively collects an OR-tree of `col == const` leaves sharing the exact same load_id.
-bool CollectOrEqualChain(const std::vector<StageExprInstr> &instrs,
-                         const SsaDefLookup &lut,
-                         uint8_t reg,
-                         uint16_t &expected_load_id,
-                         int32_t &expected_dtype,
-                         std::vector<uint64_t> &vals_out,
-                         bool &has_null_out) {
-    reg = UnwrapRefReg(instrs, lut, reg);
-    const StageExprInstr *ins = lut.Get(instrs, reg);
+bool CollectOrEqualChain(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut, uint8_t reg,
+                         uint16_t &expected_load_id, int32_t &expected_dtype,
+                         std::vector<uint64_t> &vals_out, bool &has_null_out) {
+    const StageExprInstr *ins = lut.Get(instrs, UnwrapRefReg(instrs, lut, reg));
     if (!ins) return false;
     if (ins->opcode == TENZZA_EOP_OR) {
-        return CollectOrEqualChain(instrs, lut, ins->src0_reg, expected_load_id, expected_dtype,
-                                   vals_out, has_null_out) &&
-               CollectOrEqualChain(instrs, lut, ins->src1_reg, expected_load_id, expected_dtype,
-                                   vals_out, has_null_out);
+        return CollectOrEqualChain(instrs, lut, ins->src0_reg, expected_load_id, expected_dtype, vals_out, has_null_out) &&
+               CollectOrEqualChain(instrs, lut, ins->src1_reg, expected_load_id, expected_dtype, vals_out, has_null_out);
     }
-    uint16_t lid = kStageInvalidLoadId;
-    int32_t dt = -1;
-    uint64_t val = 0ULL;
-    bool is_null = false;
-    if (!MatchColCmpConst(instrs, lut, reg, TENZZA_EOP_EQUAL, lid, dt, val, is_null)) {
-        return false;
-    }
-    if (expected_load_id == kStageInvalidLoadId) {
-        expected_load_id = lid;
-        expected_dtype = dt;
-    } else if (lid != expected_load_id || dt != expected_dtype) {
-        return false;
-    }
-    if (is_null) {
-        has_null_out = true;
-    } else {
-        if (vals_out.size() >= kStageMaxInListValues) return false;
-        vals_out.push_back(val);
-    }
+    uint16_t lid = kStageInvalidLoadId; int32_t dt = -1; uint64_t val = 0ULL; bool is_null = false;
+    if (!MatchColCmpConst(instrs, lut, reg, TENZZA_EOP_EQUAL, lid, dt, val, is_null)) return false;
+    if (expected_load_id == kStageInvalidLoadId) { expected_load_id = lid; expected_dtype = dt; }
+    else if (lid != expected_load_id || dt != expected_dtype) return false;
+    if (is_null) { has_null_out = true; }
+    else { if (vals_out.size() >= kStageMaxInListValues) return false; vals_out.push_back(val); }
     return true;
 }
 
-// Splits a top-level AND tree into ALL left-to-right ordered conjunct SSA registers.
-// Returns false if a shared-DAG AND tree exceeds kStageMaxInstrs (caller falls back safely to root).
-bool SplitTopLevelAnd(const std::vector<StageExprInstr> &instrs,
-                      const SsaDefLookup &lut,
-                      uint8_t reg,
-                      std::vector<uint8_t> &out) {
+bool SplitTopLevelAnd(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut,
+                      uint8_t reg, std::vector<uint8_t> &out) {
     if (out.size() >= kStageMaxInstrs) return false;
     const uint8_t u = UnwrapRefReg(instrs, lut, reg);
     const StageExprInstr *ins = lut.Get(instrs, u);
-    if (ins && ins->opcode == TENZZA_EOP_AND) {
-        return SplitTopLevelAnd(instrs, lut, ins->src0_reg, out) &&
-               SplitTopLevelAnd(instrs, lut, ins->src1_reg, out);
-    }
+    if (ins && ins->opcode == TENZZA_EOP_AND)
+        return SplitTopLevelAnd(instrs, lut, ins->src0_reg, out) && SplitTopLevelAnd(instrs, lut, ins->src1_reg, out);
     out.push_back(u);
     return true;
 }
 
-bool TryEmitInListFromConjunct(const std::vector<StageExprInstr> &instrs,
-                               const SsaDefLookup &lut,
-                               uint8_t conj_reg,
-                               StageIR &raw_ir) {
+bool TryEmitInListFromConjunct(const std::vector<StageExprInstr> &instrs, const SsaDefLookup &lut,
+                               uint8_t conj_reg, StageIR &raw_ir) {
     if (raw_ir.in_lists.size() >= kStageMaxFilters) return false;
-
-    uint8_t target = UnwrapRefReg(instrs, lut, conj_reg);
-    bool negated = false;
+    uint8_t target = UnwrapRefReg(instrs, lut, conj_reg); bool negated = false;
     const StageExprInstr *top = lut.Get(instrs, target);
-    if (top && top->opcode == TENZZA_EOP_NOT) {
-        negated = true;
-        target = UnwrapRefReg(instrs, lut, top->src0_reg);
-        top = lut.Get(instrs, target);
-    }
+    if (top && top->opcode == TENZZA_EOP_NOT) { negated = true; target = UnwrapRefReg(instrs, lut, top->src0_reg); top = lut.Get(instrs, target); }
     if (!top || top->opcode != TENZZA_EOP_OR) return false;
-
-    uint16_t lid = kStageInvalidLoadId;
-    int32_t dt = -1;
-    std::vector<uint64_t> vals;
-    bool has_null = false;
-    if (!CollectOrEqualChain(instrs, lut, target, lid, dt, vals, has_null)) return false;
-    if (vals.size() < 2u || vals.size() > kStageMaxInListValues) return false;
-
+    uint16_t lid = kStageInvalidLoadId; int32_t dt = -1; std::vector<uint64_t> vals; bool has_null = false;
+    if (!CollectOrEqualChain(instrs, lut, target, lid, dt, vals, has_null) || vals.size() < 2u || vals.size() > kStageMaxInListValues) return false;
     StageInListSpec spec{};
-    spec.load_id = lid;
-    spec.dtype = dt;
-    spec.negated = negated ? 1u : 0u;
-    spec.has_null_entry = has_null ? 1u : 0u;
+    spec.load_id = lid; spec.dtype = dt; spec.negated = negated ? 1u : 0u; spec.has_null_entry = has_null ? 1u : 0u;
     spec.use_bitset = (!negated || !has_null) && CanUseInListBitset(dt, vals) ? 1u : 0u;
-    spec.num_values = static_cast<uint16_t>(vals.size());
-    spec.raw_values = std::move(vals);
-
+    spec.num_values = static_cast<uint16_t>(vals.size()); spec.raw_values = std::move(vals);
     const uint16_t il_idx = static_cast<uint16_t>(raw_ir.in_lists.size());
     raw_ir.in_lists.push_back(std::move(spec));
-
-    StageFilterClause clause{};
-    clause.kind = static_cast<uint8_t>(StageFilterKind::IN_LIST);
-    clause.may_throw = 0u;
-    clause.pred_reg = kStageNoReg;
-    clause.in_list_idx = il_idx;
-    raw_ir.filters.push_back(clause);
+    raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, il_idx, 0u, 0u});
     return true;
 }
 
@@ -659,107 +484,60 @@ bool ExtractWhereFilterClauses(StageIR &raw_ir, uint8_t root_pred_reg, std::stri
     return true;
 }
 
-// Removes dead SSA instructions (e.g. OR/EQUAL/AND trees replaced by IN_LIST or conjunct splits)
-// while preserving topological SSA ordering.
 void PruneDeadStageInstrs(StageIR &raw_ir) {
     if (raw_ir.instrs.empty()) return;
     std::array<bool, kStageMaxRegs> live{};
     auto mark = [&](uint8_t r) { if (r < kStageMaxRegs) live[r] = true; };
-    auto mark_col_idx = [&](uint16_t lid) {
-        if (lid < raw_ir.columns.size() && raw_ir.columns[lid].source_kind == StageSourceKind::INDEXED_GATHER)
-            mark(raw_ir.columns[lid].index_reg);
-    };
-    if (raw_ir.sip_bloom.enabled != 0u) mark_col_idx(raw_ir.sip_bloom.key_load_id);
+    auto mark_col_idx = [&](uint16_t lid) { if (lid < raw_ir.columns.size() && raw_ir.columns[lid].source_kind == StageSourceKind::INDEXED_GATHER) mark(raw_ir.columns[lid].index_reg); };
+    if (raw_ir.sip_bloom.enabled) mark_col_idx(raw_ir.sip_bloom.key_load_id);
     for (const auto &il : raw_ir.in_lists) mark_col_idx(il.load_id);
-    for (const auto &f : raw_ir.filters)
-        if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) mark(static_cast<uint8_t>(f.pred_reg));
-    for (const auto &p : raw_ir.probes) {
-        for (uint8_t k = 0u; k < p.num_keys; ++k) mark(p.key_regs[k]);
-        if (p.residual_pred_reg < kStageMaxRegs) mark(p.residual_pred_reg);
-    }
+    for (const auto &f : raw_ir.filters) if (static_cast<StageFilterKind>(f.kind) == StageFilterKind::EXPR_PRED) mark(static_cast<uint8_t>(f.pred_reg));
+    for (const auto &p : raw_ir.probes) { for (uint8_t k = 0u; k < p.num_keys; ++k) mark(p.key_regs[k]); if (p.residual_pred_reg < kStageMaxRegs) mark(p.residual_pred_reg); }
     const auto &s = raw_ir.sink;
-    if (s.kind == StageKind::EXPR_PROJECT || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk == 0u))
-        for (uint8_t p = 0u; p < s.num_project_cols; ++p) mark(s.project_regs[p]);
+    if (s.kind == StageKind::EXPR_PROJECT || (s.kind == StageKind::POST_AGG_FINALIZE && !s.post_agg_topk)) for (uint8_t p = 0u; p < s.num_project_cols; ++p) mark(s.project_regs[p]);
     else if (s.kind == StageKind::AGG_UNGROUPED || s.kind == StageKind::AGG_GROUPED || s.kind == StageKind::MULTI_SINK) {
         for (uint8_t k = 0u; k < s.num_keys; ++k) mark(s.key_regs[k]);
-        for (uint8_t a = 0u; a < s.num_aggs; ++a) if (s.aggs[a].has_val != 0u) mark(s.aggs[a].val_reg);
-    } else if (s.kind == StageKind::TOPN_BLOCK || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk != 0u))
-        for (uint8_t k = 0u; k < s.num_order_keys; ++k) mark(s.order_keys[k].key_reg);
-    else if (s.kind == StageKind::RADIX_SCATTER)
-        for (uint8_t k = 0u; k < s.num_hash_keys; ++k) mark(s.hash_key_regs[k]);
-
+        for (uint8_t a = 0u; a < s.num_aggs; ++a) if (s.aggs[a].has_val) mark(s.aggs[a].val_reg);
+    } else if (s.kind == StageKind::TOPN_BLOCK || (s.kind == StageKind::POST_AGG_FINALIZE && s.post_agg_topk)) for (uint8_t k = 0u; k < s.num_order_keys; ++k) mark(s.order_keys[k].key_reg);
+    else if (s.kind == StageKind::RADIX_SCATTER) for (uint8_t k = 0u; k < s.num_hash_keys; ++k) mark(s.hash_key_regs[k]);
     std::vector<uint8_t> keep(raw_ir.instrs.size(), 0u);
     for (std::size_t idx = raw_ir.instrs.size(); idx > 0u; --idx) {
-        const auto &ins = raw_ir.instrs[idx - 1u];
-        if (ins.dst_reg >= kStageMaxRegs || !live[ins.dst_reg]) continue;
-        keep[idx - 1u] = 1u;
-        const uint8_t mask = StageInstrRegOperandMask(ins.opcode, ins.src1_reg, ins.aux_u8);
-        if ((mask & 1u) != 0u) mark(ins.src0_reg);
-        if ((mask & 2u) != 0u) mark(ins.src1_reg);
-        if ((mask & 4u) != 0u) mark(ins.src2_reg);
+        const auto &ins = raw_ir.instrs[idx - 1u]; if (ins.dst_reg >= kStageMaxRegs || !live[ins.dst_reg]) continue;
+        keep[idx - 1u] = 1u; const uint8_t m = StageInstrRegOperandMask(ins.opcode, ins.src1_reg, ins.aux_u8);
+        if (m & 1u) { mark(ins.src0_reg); } if (m & 2u) { mark(ins.src1_reg); } if (m & 4u) { mark(ins.src2_reg); }
         if (ins.opcode == TENZZA_EOP_COLUMN) mark_col_idx(ins.load_id);
     }
-    std::vector<StageExprInstr> pruned;
-    pruned.reserve(raw_ir.instrs.size());
-    for (std::size_t pc = 0u; pc < raw_ir.instrs.size(); ++pc) if (keep[pc] != 0u) pruned.push_back(raw_ir.instrs[pc]);
+    std::vector<StageExprInstr> pruned; pruned.reserve(raw_ir.instrs.size());
+    for (std::size_t pc = 0u; pc < raw_ir.instrs.size(); ++pc) if (keep[pc]) pruned.push_back(raw_ir.instrs[pc]);
     raw_ir.instrs = std::move(pruned);
 }
-
 bool FinalizeBuiltPlan(StageIR &raw_ir, StageBuiltPlan &plan_out, string &error_out) {
     PruneDeadStageInstrs(raw_ir);
-    if (raw_ir.instrs.size() > static_cast<std::size_t>(EffectiveStageMaxInstrs()))
-        return FailBuild(error_out, "StageIR instruction circuit breaker exceeded (cap <= 128)");
-    if (!CanonicalizeStageIR(raw_ir, plan_out.canonical_ir, plan_out.bindings, plan_out.signature, error_out))
-        return false;
-    if (!CanEmitStageIR(plan_out.canonical_ir, error_out)) return false;
-    const std::size_t nloads = plan_out.canonical_ir.col_loads.Size();
-    plan_out.load_to_resolved_idx.resize(nloads);
-    for (std::size_t lid = 0u; lid < nloads; ++lid)
-        plan_out.load_to_resolved_idx[lid] = plan_out.canonical_ir.col_loads.entries[lid].orig_col_idx;
+    if (raw_ir.instrs.size() > EffectiveStageMaxInstrs()) return FailBuild(error_out, "StageIR instruction circuit breaker exceeded (cap <= 128)");
+    if (!CanonicalizeStageIR(raw_ir, plan_out.canonical_ir, plan_out.bindings, plan_out.signature, error_out) || !CanEmitStageIR(plan_out.canonical_ir, error_out)) return false;
+    const std::size_t nloads = plan_out.canonical_ir.col_loads.Size(); plan_out.load_to_resolved_idx.resize(nloads);
+    for (std::size_t lid = 0u; lid < nloads; ++lid) plan_out.load_to_resolved_idx[lid] = plan_out.canonical_ir.col_loads.entries[lid].orig_col_idx;
     return true;
 }
-
 void PopulateRawColumns(const std::vector<StageResolvedInput> &resolved_cols, StageIR &raw_ir) {
-    raw_ir.columns.clear();
-    raw_ir.columns.reserve(resolved_cols.size());
-    for (std::size_t i = 0u; i < resolved_cols.size(); ++i) {
-        StageColumnInput c = resolved_cols[i].col;
-        c.source_table_id = 0u; c.orig_col_idx = static_cast<uint16_t>(i); c.canonical_slot = 0u; c.index_reg = kStageNoReg;
-        raw_ir.columns.push_back(c);
-    }
+    raw_ir.columns.clear(); raw_ir.columns.reserve(resolved_cols.size());
+    for (std::size_t i = 0u; i < resolved_cols.size(); ++i) { StageColumnInput c = resolved_cols[i].col; c.source_table_id = 0u; c.orig_col_idx = static_cast<uint16_t>(i); c.canonical_slot = 0u; c.index_reg = kStageNoReg; raw_ir.columns.push_back(c); }
 }
-
 } // namespace
 
 uint64_t StageColdCompileMinRowsThreshold() noexcept {
-    const char *v = std::getenv("TENZZA_E5_FUSED_AGG_MIN_ROWS");
-    if (!v || !*v) return kStageColdCompileMinRows;
-    char *end = nullptr;
-    const unsigned long long parsed = std::strtoull(v, &end, 10);
-    return (end == v || *end != '\0') ? kStageColdCompileMinRows : static_cast<uint64_t>(parsed);
+    const char *v = std::getenv("TENZZA_E5_FUSED_AGG_MIN_ROWS"); if (!v || !*v) return kStageColdCompileMinRows;
+    char *end = nullptr; const unsigned long long p = std::strtoull(v, &end, 10);
+    return (end == v || *end != '\0') ? kStageColdCompileMinRows : static_cast<uint64_t>(p);
 }
-
-uint64_t StageMinRowsThreshold() noexcept {
-    const uint64_t cold = StageColdCompileMinRowsThreshold();
-    return (cold < kStageCacheHitMinRows) ? cold : kStageCacheHitMinRows;
-}
-
+uint64_t StageMinRowsThreshold() noexcept { const uint64_t c = StageColdCompileMinRowsThreshold(); return (c < kStageCacheHitMinRows) ? c : kStageCacheHitMinRows; }
 bool ShouldBlockStageCompile() noexcept {
-    if (IsTruthyEnv("TENZZA_JIT_SYNC_COMPILE") || IsTruthyEnv("TENZZA_E5_SYNC_COMPILE") ||
-        IsTruthyEnv("TENZZA_JIT_SYNC")) {
-        return true;
-    }
+    if (IsTruthyEnv("TENZZA_JIT_SYNC_COMPILE") || IsTruthyEnv("TENZZA_E5_SYNC_COMPILE") || IsTruthyEnv("TENZZA_JIT_SYNC")) return true;
     const string forced = LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT"));
     return forced == "expr.e5_jit" || forced == "agg.e5_jit" || forced == "e5_jit";
 }
-
-bool IsStageExprTinyAluForced() noexcept {
-    return LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT")) == "expr.tiny_alu";
-}
-
-bool IsStageTopNForced() noexcept {
-    return LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT")) == "sort.tiny_alu_topn";
-}
+bool IsStageExprTinyAluForced() noexcept { return LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT")) == "expr.tiny_alu"; }
+bool IsStageTopNForced() noexcept { return LowerTrimEnv(std::getenv("TENZZA_FORCE_VARIANT")) == "sort.tiny_alu_topn"; }
 
 bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
     error_out.clear();
@@ -818,149 +596,73 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
         case TENZZA_EOP_IS_DISTINCT_FROM: case TENZZA_EOP_IS_NOT_DISTINCT_FROM: case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL:
         case TENZZA_EOP_LESS_THAN: case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
             if (dt != TENZZA_DTYPE_BOOL || sd0 != sd1) { return FailBuild(error_out, "comparison operand dtype mismatch"); } break;
-        case TENZZA_EOP_ADD:
-        case TENZZA_EOP_SUBTRACT:
-        case TENZZA_EOP_MULTIPLY:
-        case TENZZA_EOP_DIVIDE:
-        case TENZZA_EOP_INT_DIV:
-        case TENZZA_EOP_MOD:
-            if (op == TENZZA_EOP_INT_DIV && is_flt) {
-                return FailBuild(error_out, "INT_DIV unsupported on float");
-            }
-            if (!(is_flt && op == TENZZA_EOP_DIVIDE) && (sd0 != dt || sd1 != dt)) {
-                return FailBuild(error_out, "arithmetic operand dtype mismatch");
-            }
+        case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY:
+        case TENZZA_EOP_DIVIDE: case TENZZA_EOP_INT_DIV: case TENZZA_EOP_MOD:
+            if (op == TENZZA_EOP_INT_DIV && is_flt) return FailBuild(error_out, "INT_DIV unsupported on float");
+            if (!(is_flt && op == TENZZA_EOP_DIVIDE) && (sd0 != dt || sd1 != dt)) return FailBuild(error_out, "arithmetic operand dtype mismatch");
             break;
-        case TENZZA_EOP_DECIMAL_ADD:
-        case TENZZA_EOP_DECIMAL_SUBTRACT:
-        case TENZZA_EOP_DECIMAL_MULTIPLY:
-        case TENZZA_EOP_DECIMAL_DIV:
-            if ((dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64 && dt != TENZZA_DTYPE_I128) ||
-                sd0 != dt || sd1 != dt || ins.aux_u8 > 38u) {
+        case TENZZA_EOP_DECIMAL_ADD: case TENZZA_EOP_DECIMAL_SUBTRACT: case TENZZA_EOP_DECIMAL_MULTIPLY: case TENZZA_EOP_DECIMAL_DIV:
+            if ((dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64 && dt != TENZZA_DTYPE_I128) || sd0 != dt || sd1 != dt || ins.aux_u8 > 38u)
                 return FailBuild(error_out, "DECIMAL op dtype/width invalid");
-            }
             break;
-        case TENZZA_EOP_DECIMAL128_ADD:
-        case TENZZA_EOP_DECIMAL128_SUB:
-        case TENZZA_EOP_DECIMAL128_MUL:
-        case TENZZA_EOP_DECIMAL128_DIV:
-            if (dt != TENZZA_DTYPE_I128 ||
-                (sd0 != TENZZA_DTYPE_I64 && sd0 != TENZZA_DTYPE_I128) ||
-                (sd1 != TENZZA_DTYPE_I64 && sd1 != TENZZA_DTYPE_I128) || ins.aux_u8 > 38u) {
+        case TENZZA_EOP_DECIMAL128_ADD: case TENZZA_EOP_DECIMAL128_SUB: case TENZZA_EOP_DECIMAL128_MUL: case TENZZA_EOP_DECIMAL128_DIV:
+            if (dt != TENZZA_DTYPE_I128 || (sd0 != TENZZA_DTYPE_I64 && sd0 != TENZZA_DTYPE_I128) || (sd1 != TENZZA_DTYPE_I64 && sd1 != TENZZA_DTYPE_I128) || ins.aux_u8 > 38u)
                 return FailBuild(error_out, "DECIMAL128 op dtype/width invalid");
-            }
             break;
-        case TENZZA_EOP_DECIMAL_ROUND:
-        case TENZZA_EOP_DECIMAL_TRUNC:
-            if (sd0 != dt ||
-                (dt != TENZZA_DTYPE_I16 && dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64 &&
-                 dt != TENZZA_DTYPE_I128)) {
+        case TENZZA_EOP_DECIMAL_ROUND: case TENZZA_EOP_DECIMAL_TRUNC:
+            if (sd0 != dt || (dt != TENZZA_DTYPE_I16 && dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64 && dt != TENZZA_DTYPE_I128))
                 return FailBuild(error_out, "DECIMAL_ROUND/TRUNC dtype invalid");
-            }
             break;
-        case TENZZA_EOP_CAST:
-        case TENZZA_EOP_TRY_CAST:
-            if (op == TENZZA_EOP_TRY_CAST && ins.aux_u8 != 0u) {
-                return FailBuild(error_out, "temporal TRY_CAST unsupported");
-            }
+        case TENZZA_EOP_CAST: case TENZZA_EOP_TRY_CAST:
+            if (op == TENZZA_EOP_TRY_CAST && ins.aux_u8 != 0u) return FailBuild(error_out, "temporal TRY_CAST unsupported");
             if ((ins.flags & expr::cast::kLogicalCast) != 0u) {
-                if (is_wide || sd0 == TENZZA_DTYPE_I128 ||
-                    !expr::cast::ValidSpec(ins.imm_u64, static_cast<uint8_t>(sd0),
-                                           static_cast<uint8_t>(dt))) {
+                if (is_wide || sd0 == TENZZA_DTYPE_I128 || !expr::cast::ValidSpec(ins.imm_u64, static_cast<uint8_t>(sd0), static_cast<uint8_t>(dt)))
                     return FailBuild(error_out, "invalid logical cast");
-                }
                 const auto sp = expr::cast::Decode(ins.imm_u64);
-                if (sp.src == expr::cast::INTERVAL_KEY || sp.dst == expr::cast::INTERVAL_KEY) {
-                    return FailBuild(error_out, "INTERVAL_KEY logical cast unsupported");
-                }
-            } else if (is_wide && IsFloat(sd0)) {
-                return FailBuild(error_out, "float -> I128 cast unsupported");
-            }
+                if (sp.src == expr::cast::INTERVAL_KEY || sp.dst == expr::cast::INTERVAL_KEY) return FailBuild(error_out, "INTERVAL_KEY logical cast unsupported");
+            } else if (is_wide && IsFloat(sd0)) return FailBuild(error_out, "float -> I128 cast unsupported");
             break;
-        case TENZZA_EOP_NEG:
-            if (sd0 != dt || IsUnsignedInt(dt)) return FailBuild(error_out, "NEG dtype invalid");
-            break;
-        case TENZZA_EOP_ABS:
-            if (sd0 != dt) return FailBuild(error_out, "ABS dtype mismatch");
-            break;
-        case TENZZA_EOP_FLOOR:
-        case TENZZA_EOP_CEIL:
-        case TENZZA_EOP_TRUNC:
-            if (!IsNumeric64(dt) || sd0 != dt) {
-                return FailBuild(error_out, "FLOOR/CEIL/TRUNC dtype invalid");
-            }
-            break;
-        case TENZZA_EOP_SQRT:
-        case TENZZA_EOP_POW:
-        case TENZZA_EOP_LN:
-        case TENZZA_EOP_LOG10:
-        case TENZZA_EOP_EXP:
-            if (!is_flt || sd0 != dt || (op == TENZZA_EOP_POW && sd1 != dt)) {
-                return FailBuild(error_out, "float math op dtype invalid");
-            }
-            break;
-        case TENZZA_EOP_ROUND:
-            if (is_wide || sd0 == TENZZA_DTYPE_I128) return FailBuild(error_out, "ROUND I128 unsupported");
-            break;
-        case TENZZA_EOP_BIT_AND:
-        case TENZZA_EOP_BIT_OR:
-        case TENZZA_EOP_BIT_XOR:
-        case TENZZA_EOP_BIT_NOT:
-        case TENZZA_EOP_BIT_SHL:
-        case TENZZA_EOP_BIT_SHR:
-            if (is_wide || sd0 == TENZZA_DTYPE_I128 || sd1 == TENZZA_DTYPE_I128) {
-                return FailBuild(error_out, "bitwise op I128 unsupported");
-            }
-            break;
-        case TENZZA_EOP_SIGN:
-        case TENZZA_EOP_EPOCH_MS:
-        case TENZZA_EOP_MAKE_DATE:
-        case TENZZA_EOP_ADD_MONTHS_INTERVAL:
-            break;
+        case TENZZA_EOP_NEG: if (sd0 != dt || IsUnsignedInt(dt)) { return FailBuild(error_out, "NEG dtype invalid"); } break;
+        case TENZZA_EOP_ABS: if (sd0 != dt) { return FailBuild(error_out, "ABS dtype mismatch"); } break;
+        case TENZZA_EOP_FLOOR: case TENZZA_EOP_CEIL: case TENZZA_EOP_TRUNC:
+            if (!IsNumeric64(dt) || sd0 != dt) { return FailBuild(error_out, "FLOOR/CEIL/TRUNC dtype invalid"); } break;
+        case TENZZA_EOP_SQRT: case TENZZA_EOP_POW: case TENZZA_EOP_LN: case TENZZA_EOP_LOG10: case TENZZA_EOP_EXP:
+            if (!is_flt || sd0 != dt || (op == TENZZA_EOP_POW && sd1 != dt)) { return FailBuild(error_out, "float math op dtype invalid"); } break;
+        case TENZZA_EOP_ROUND: if (is_wide || sd0 == TENZZA_DTYPE_I128) { return FailBuild(error_out, "ROUND I128 unsupported"); } break;
+        case TENZZA_EOP_BIT_AND: case TENZZA_EOP_BIT_OR: case TENZZA_EOP_BIT_XOR: case TENZZA_EOP_BIT_NOT: case TENZZA_EOP_BIT_SHL: case TENZZA_EOP_BIT_SHR:
+            if (is_wide || sd0 == TENZZA_DTYPE_I128 || sd1 == TENZZA_DTYPE_I128) { return FailBuild(error_out, "bitwise op I128 unsupported"); } break;
+        case TENZZA_EOP_SIGN: case TENZZA_EOP_EPOCH_MS: case TENZZA_EOP_MAKE_DATE: case TENZZA_EOP_ADD_MONTHS_INTERVAL: break;
         default:
-            if (!(op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) &&
-                !(op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE)) {
+            if (!(op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) && !(op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE))
                 return FailBuild(error_out, "unsupported opcode in ComputeBrick");
-            }
             break;
         }
         reg_dt[ins.dst_reg] = dt;
     }
 
     if (canonical_ir.kind == StageKind::AGG_GROUPED) {
-        if (canonical_ir.sink.num_aggs > kStageMaxGroupedAggs) {
-            return FailBuild(error_out, "AGG_GROUPED num_aggs exceeds 16");
-        }
+        if (canonical_ir.sink.num_aggs > kStageMaxGroupedAggs) return FailBuild(error_out, "AGG_GROUPED num_aggs exceeds 16");
         bool any_distinct = false;
-        for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a) {
+        for (uint32_t a = 0u; a < canonical_ir.sink.num_aggs; ++a)
             if (canonical_ir.sink.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) any_distinct = true;
-        }
-        if (canonical_ir.sink.agg_mode == StageAggMode::SMEM_HASH ||
-            canonical_ir.sink.agg_mode == StageAggMode::GLOBAL_HASH) {
+        if (canonical_ir.sink.agg_mode == StageAggMode::SMEM_HASH || canonical_ir.sink.agg_mode == StageAggMode::GLOBAL_HASH) {
             StageKeyPackPlan kp{};
             if (!ComputeStageKeyPackPlan(canonical_ir.sink, kp, error_out)) return false;
             if (canonical_ir.sink.agg_mode == StageAggMode::SMEM_HASH) {
                 if (any_distinct) return FailBuild(error_out, "SMEM_HASH unsupported with COUNT_DISTINCT");
-                CudaHipDialect dummy_dialect;
-                BrickEmitContext smem_ctx(canonical_ir, dummy_dialect);
+                CudaHipDialect dummy_dialect; BrickEmitContext smem_ctx(canonical_ir, dummy_dialect);
                 uint32_t fixed_smem = 4u + EstimateStageCompCacheSmemBytes(smem_ctx.flags.comp_cfg);
-                for (const auto &il : canonical_ir.in_lists) {
+                for (const auto &il : canonical_ir.in_lists)
                     if (il.use_bitset != 0u && !(il.negated != 0u && il.has_null_entry != 0u)) fixed_smem += 16u;
-                }
                 const uint32_t dyn_budget = (98304u > fixed_smem) ? (98304u - fixed_smem) : 0u;
-                if (PlanStageSmemHash(canonical_ir.sink, kp, 16u, dyn_budget).replicas == 0u) {
-                    return FailBuild(error_out, "SMEM_HASH budget exceeded");
-                }
+                if (PlanStageSmemHash(canonical_ir.sink, kp, 16u, dyn_budget).replicas == 0u) return FailBuild(error_out, "SMEM_HASH budget exceeded");
             }
         }
     } else if (canonical_ir.kind == StageKind::TOPN_BLOCK ||
                (canonical_ir.kind == StageKind::POST_AGG_FINALIZE && canonical_ir.sink.post_agg_topk != 0u)) {
-        for (uint8_t k = 0u; k < canonical_ir.sink.num_order_keys; ++k) {
-            const int32_t kdt = canonical_ir.sink.order_keys[k].dtype;
-            if (!IsNumeric64(kdt) && kdt != TENZZA_DTYPE_BOOL) {
+        for (uint8_t k = 0u; k < canonical_ir.sink.num_order_keys; ++k)
+            if (!IsNumeric64(canonical_ir.sink.order_keys[k].dtype) && canonical_ir.sink.order_keys[k].dtype != TENZZA_DTYPE_BOOL)
                 return FailBuild(error_out, "TOPN_BLOCK order key dtype unsupported");
-            }
-        }
     } else if (canonical_ir.kind == StageKind::POST_AGG_FINALIZE) {
         for (uint8_t p = 0u; p < canonical_ir.sink.num_project_cols; ++p)
             if (!IsScalarDType(canonical_ir.sink.project_dtypes[p])) return FailBuild(error_out, "POST_AGG_FINALIZE project dtype unsupported");
@@ -1001,53 +703,28 @@ bool CanEmitStageIR(const StageIR &canonical_ir, std::string &error_out) {
     return true;
 }
 
-// Defined in stage_cache.cpp without altering stage_cache.hpp.
-void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache,
-                                     StageCacheStats &stats_out,
-                                     uint32_t &current_gen_pending_out) noexcept;
-bool TryStageCacheMemLookup(StageModuleCache &cache,
-                            const StageCacheKey &key,
-                            StageModuleHandle &module_out) noexcept;
-StageCacheStatus TryStageCacheHitOnlyLookup(StageModuleCache &cache,
-                                            const StageCacheKey &key,
-                                            bool allow_seed,
-                                            StageModuleHandle &module_out) noexcept;
+void ReadStageCacheTelemetrySnapshot(const StageModuleCache &cache, StageCacheStats &stats_out, uint32_t &current_gen_pending_out) noexcept;
+bool TryStageCacheMemLookup(StageModuleCache &cache, const StageCacheKey &key, StageModuleHandle &module_out) noexcept;
+StageCacheStatus TryStageCacheHitOnlyLookup(StageModuleCache &cache, const StageCacheKey &key, bool allow_seed, StageModuleHandle &module_out) noexcept;
 
-StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
-                                    const StageSignature &sig,
-                                    int device_id,
-                                    const std::string &arch_hint,
-                                    bool block,
-                                    std::shared_ptr<CompiledJitModule> &module_out,
-                                    bool allow_seed,
-                                    bool allow_async_enqueue) {
+StageCacheStatus AcquireStageModule(const StageIR &canonical_ir, const StageSignature &sig, int device_id,
+                                    const std::string &arch_hint, bool block, std::shared_ptr<CompiledJitModule> &module_out,
+                                    bool allow_seed, bool allow_async_enqueue) {
     module_out.reset();
-    if (g_stage_runtime_exiting.load(std::memory_order_acquire) || !RtcAvailable()) {
+    if (g_stage_runtime_exiting.load(std::memory_order_acquire) || !RtcAvailable() || ExceedsStageComplexityCaps(canonical_ir))
         return StageCacheStatus::STOPPED;
-    }
-    if (ExceedsStageComplexityCaps(canonical_ir)) {
-        return StageCacheStatus::STOPPED;
-    }
 
-    const string hex = sig.FormatHex();
-    const string arch_tag = RtcTargetArchTag(device_id, arch_hint);
-
+    const string hex = sig.FormatHex(), arch_tag = RtcTargetArchTag(device_id, arch_hint);
     StageCompileRequest req{};
-    req.key = {arch_tag, kStageJitDiskCacheAbiVer,
-               string(StageCachePrefix(canonical_ir.kind)) + hex,
-               "tenzza_stage_k_" + hex, device_id};
+    req.key = {arch_tag, kStageJitDiskCacheAbiVer, string(StageCachePrefix(canonical_ir.kind)) + hex, "tenzza_stage_k_" + hex, device_id};
     StageModuleHandle raw_handle;
     auto &cache = GlobalStageCache(device_id);
-    // 1. Hot-path RAM-only probe: zero disk I/O and zero StageIR copies on resident hits.
     if (TryStageCacheMemLookup(cache, req.key, raw_handle) && raw_handle) {
         module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
         return StageCacheStatus::HIT_MEM;
     }
     req.payload = std::make_shared<StageCompilePayload>(StageCompilePayload{canonical_ir, sig});
 
-    // 2. Cold seed compatibility: prewarmed FIXED_COMP_REF skeletons use generic comp_enc_mask == 0
-    //    (which enables parallel O(log 256) SMEM DELTA_FOR + FOR_BP). Probe RAM first (0 disk I/O),
-    //    then serve a validated read-only generic seed when no specialized user-disk binary exists yet.
     const bool bypass_disk = g_clear_bypass_disk.load(std::memory_order_acquire) || cache.IsSeedBypassed();
     if (allow_seed && !bypass_disk && IsJitSeedCacheEnabled() && !GetJitSeedCacheRootDir().empty()) {
         bool has_spec = false, has_dfor = false;
@@ -1074,18 +751,12 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
             }
         }
     }
-    // 3. Single-read cache-hit-only mode (!block && !allow_async_enqueue): serves RAM/disk/seed
-    //    hits at >= 4K rows with at most one disk/seed read and zero async compile enqueue.
     if (!block && !allow_async_enqueue) {
         if (bypass_disk) return StageCacheStatus::STOPPED;
         const StageCacheStatus hst = TryStageCacheHitOnlyLookup(cache, req.key, allow_seed, raw_handle);
-        if (StageCacheStatusHasModule(hst) && raw_handle) {
-            module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
-        }
+        if (StageCacheStatusHasModule(hst) && raw_handle) module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
         return hst;
     }
-    // 4. On RAM miss, warm libnvrtc/libhiprtc once before first genuine compile miss so
-    //    StopStageCacheWorkerAtExit() sits above lazy RTC __cxa_atexit destructors (0 ms on seed/disk hits).
     static std::atomic<bool> g_rtc_prewarmed{false};
     if (!g_rtc_prewarmed.load(std::memory_order_acquire)) {
         std::vector<uint8_t> pb; bool ps = false;
@@ -1093,12 +764,8 @@ StageCacheStatus AcquireStageModule(const StageIR &canonical_ir,
                                                      : LoadJitBinaryFromDisk(arch_tag, kStageJitDiskCacheAbiVer, req.key.ir_hash, req.key.kernel_name, pb));
         if (!hit) { WarmRtcOnceAndArmAtExit(device_id, arch_tag); g_rtc_prewarmed.store(true, std::memory_order_release); }
     }
-    const StageCacheStatus st =
-        block ? cache.LookupOrCompileSync(req, raw_handle, allow_seed)
-              : cache.LookupOrEnqueueAsync(req, raw_handle, allow_seed);
-    if (StageCacheStatusHasModule(st) && raw_handle) {
-        module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
-    }
+    const StageCacheStatus st = block ? cache.LookupOrCompileSync(req, raw_handle, allow_seed) : cache.LookupOrEnqueueAsync(req, raw_handle, allow_seed);
+    if (StageCacheStatusHasModule(st) && raw_handle) module_out = std::static_pointer_cast<CompiledJitModule>(std::move(raw_handle));
     return st;
 }
 
@@ -1107,17 +774,11 @@ void GetStageJitStats(TenzzaExprJitStats &stats_out) noexcept {
     try {
         if (!RtcAvailable()) return;
         if (auto *cache = g_stage_cache_ptr.load(std::memory_order_acquire)) {
-            StageCacheStats st{};
-            uint32_t current_gen_pending = 0u;
+            StageCacheStats st{}; uint32_t current_gen_pending = 0u;
             ReadStageCacheTelemetrySnapshot(*cache, st, current_gen_pending);
             stats_out.cache_hits = st.hits + st.disk_hits + st.seed_hits;
             stats_out.cache_misses = st.misses;
-            // Preserve frozen TenzzaExprJitStats contract: async_enqueued tracks all
-            // completed + current-generation in-flight compiles so callers waiting for
-            // quiescence via (compile_succeeded + compile_failed) >= async_enqueued observe
-            // exact quiescence without transient dips on sync-steal or stale pre-Clear jobs.
-            stats_out.async_enqueued = st.compile_ok + st.compile_errors +
-                                       static_cast<uint64_t>(current_gen_pending);
+            stats_out.async_enqueued = st.compile_ok + st.compile_errors + static_cast<uint64_t>(current_gen_pending);
             stats_out.compile_succeeded = st.compile_ok;
             stats_out.compile_failed = st.compile_errors;
             stats_out.evictions = st.evictions;
@@ -1125,23 +786,16 @@ void GetStageJitStats(TenzzaExprJitStats &stats_out) noexcept {
             stats_out.total_compile_us = st.total_compile_us;
         }
         stats_out.rtc_available = 1u;
-    } catch (...) {
-        stats_out = {};
-    }
+    } catch (...) { stats_out = {}; }
 }
 
 void ClearStageRuntimeCache(bool clear_disk) noexcept {
     try {
         if (g_stage_runtime_exiting.load(std::memory_order_acquire)) return;
         g_clear_bypass_disk.store(true, std::memory_order_seq_cst);
-        if (auto *cache = g_stage_cache_ptr.load(std::memory_order_seq_cst)) {
-            cache->Clear(clear_disk);
-        } else if (clear_disk) {
-            ClearDiskCache();
-        }
-    } catch (...) {
-        return;
-    }
+        if (auto *cache = g_stage_cache_ptr.load(std::memory_order_seq_cst)) cache->Clear(clear_disk);
+        else if (clear_disk) ClearDiskCache();
+    } catch (...) { return; }
 }
 
 bool BuildExprProjectStage(const TenzzaExprProgramDesc &program, const std::vector<StageResolvedInput> &resolved_cols,
@@ -1327,8 +981,8 @@ bool BuildProbeAggStage(const StageProbeBuildInput &spec, const std::vector<Stag
 bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageResolvedInput> &resolved_cols,
                     StageBuiltPlan &plan_out, std::string &error_out) {
     plan_out = StageBuiltPlan{}; error_out.clear();
-    if (spec.limit_k == 0u || static_cast<uint64_t>(spec.limit_k) + static_cast<uint64_t>(spec.offset_m) > kStageMaxTopKBound ||
-        spec.num_keys == 0u || spec.num_keys > kStageMaxTopKKeys) return FailBuild(error_out, "TOPN_BLOCK bounds exceeded");
+    if (!spec.limit_k || static_cast<uint64_t>(spec.limit_k) + spec.offset_m > kStageMaxTopKBound || !spec.num_keys || spec.num_keys > kStageMaxTopKKeys)
+        return FailBuild(error_out, "TOPN_BLOCK bounds exceeded");
     StageIR raw{}; raw.kind = StageKind::TOPN_BLOCK; raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
     PopulateRawColumns(resolved_cols, raw);
     if (spec.has_sip_bloom) {
@@ -1338,10 +992,10 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
     }
     uint8_t next_reg = 0u;
     if (spec.filter_prog) {
-        uint8_t pred_reg = kStageNoReg; int32_t pred_dt = -1;
-        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, pred_reg, pred_dt, error_out)) return false;
-        if (pred_dt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "TopK filter program must output BOOL");
-        if (!ExtractWhereFilterClauses(raw, pred_reg, error_out)) return false;
+        uint8_t preg = kStageNoReg; int32_t pdt = -1;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, preg, pdt, error_out)) return false;
+        if (pdt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "TopK filter program must output BOOL");
+        if (!ExtractWhereFilterClauses(raw, preg, error_out)) return false;
     }
     raw.sink.kind = StageKind::TOPN_BLOCK; raw.sink.limit_k = spec.limit_k; raw.sink.offset_m = spec.offset_m;
     raw.sink.num_order_keys = static_cast<uint8_t>(spec.num_keys); raw.sink.stable_tiebreak = spec.stable_tiebreak;
@@ -1352,39 +1006,66 @@ bool BuildTopKStage(const StageTopKBuildInput &spec, const std::vector<StageReso
         } else {
             if (spec.key_resolved_idx[k] >= resolved_cols.size()) return FailBuild(error_out, "TOPN_BLOCK key resolved index out of range");
             if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) return FailBuild(error_out, "StageIR SSA budget exceeded");
-            StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++;
-            ins.result_dtype = static_cast<uint8_t>(kdt); ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]);
-            raw.instrs.push_back(ins); kreg = ins.dst_reg;
+            StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++; ins.result_dtype = static_cast<uint8_t>(kdt);
+            ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]); raw.instrs.push_back(ins); kreg = ins.dst_reg;
         }
         raw.sink.order_keys[k] = {kreg, spec.key_desc[k], spec.key_nulls_first[k], 0u, kdt};
     }
     return FinalizeBuiltPlan(raw, plan_out, error_out);
 }
 
-bool BuildRadixScatterStage(const StageRadixScatterBuildInput &spec,
-                            const std::vector<StageResolvedInput> &resolved_cols,
+bool BuildRadixScatterStage(const StageRadixScatterBuildInput &spec, const std::vector<StageResolvedInput> &resolved_cols,
                             StageBuiltPlan &plan_out, std::string &error_out) {
     plan_out = StageBuiltPlan{}; error_out.clear();
-    if (spec.num_radix_bits == 0u || spec.num_radix_bits > kStageMaxRadixBits ||
-        spec.num_hash_keys == 0u || spec.num_hash_keys > kStageMaxKeys) {
+    if (!spec.num_radix_bits || spec.num_radix_bits > kStageMaxRadixBits || !spec.num_hash_keys || spec.num_hash_keys > kStageMaxKeys)
         return FailBuild(error_out, "RADIX_SCATTER bounds exceeded");
-    }
-    StageIR raw{}; raw.kind = StageKind::RADIX_SCATTER;
-    raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
-    PopulateRawColumns(resolved_cols, raw);
-    uint8_t next_reg = 0u;
-    raw.sink.kind = StageKind::RADIX_SCATTER;
-    raw.sink.num_radix_bits = static_cast<uint8_t>(spec.num_radix_bits);
-    raw.sink.num_hash_keys = static_cast<uint8_t>(spec.num_hash_keys);
-    raw.sink.has_global_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
+    StageIR raw{}; raw.kind = StageKind::RADIX_SCATTER; raw.has_input_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
+    PopulateRawColumns(resolved_cols, raw); uint8_t next_reg = 0u;
+    raw.sink.kind = StageKind::RADIX_SCATTER; raw.sink.num_radix_bits = static_cast<uint8_t>(spec.num_radix_bits);
+    raw.sink.num_hash_keys = static_cast<uint8_t>(spec.num_hash_keys); raw.sink.has_global_filter_bitmask = spec.has_input_filter_bitmask ? 1u : 0u;
     for (uint32_t k = 0u; k < spec.num_hash_keys; ++k) {
         if (spec.key_resolved_idx[k] >= resolved_cols.size()) return FailBuild(error_out, "RADIX_SCATTER key index out of range");
-        StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++;
-        ins.result_dtype = static_cast<uint8_t>(spec.key_dtypes[k]);
-        ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]);
-        raw.instrs.push_back(ins);
-        raw.sink.hash_key_regs[k] = ins.dst_reg;
+        StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++; ins.result_dtype = static_cast<uint8_t>(spec.key_dtypes[k]);
+        ins.load_id = static_cast<uint16_t>(spec.key_resolved_idx[k]); raw.instrs.push_back(ins); raw.sink.hash_key_regs[k] = ins.dst_reg;
     }
+    return FinalizeBuiltPlan(raw, plan_out, error_out);
+}
+
+bool BuildMultiSinkStage(const StageMultiSinkBuildInput &spec, const std::vector<StageResolvedInput> &resolved_cols,
+                         StageBuiltPlan &plan_out, std::string &error_out) {
+    plan_out = StageBuiltPlan{}; error_out.clear();
+    if (spec.num_sub_sinks < 2u || spec.num_sub_sinks > kStageMaxMultiSinks || spec.num_keys > kStageMaxKeys || !spec.num_aggs || spec.num_aggs > kStageMaxGroupedAggs)
+        return FailBuild(error_out, "MULTI_SINK bounds exceeded");
+    StageIR raw{}; raw.kind = StageKind::MULTI_SINK; raw.has_input_filter_bitmask = spec.has_global_filter_bitmask ? 1u : 0u;
+    PopulateRawColumns(resolved_cols, raw); uint8_t next_reg = 0u;
+    auto emit_col = [&](uint32_t ridx, int32_t want_dt, uint8_t &reg_out) -> bool {
+        if (ridx >= resolved_cols.size()) return FailBuild(error_out, "MULTI_SINK col index out of range");
+        if (next_reg >= kStageMaxRegs || raw.instrs.size() >= kStageMaxInstrs) return FailBuild(error_out, "StageIR SSA budget exceeded");
+        StageExprInstr ins{}; ins.opcode = TENZZA_EOP_COLUMN; ins.dst_reg = next_reg++; ins.result_dtype = static_cast<uint8_t>(want_dt);
+        ins.load_id = static_cast<uint16_t>(ridx); raw.instrs.push_back(ins); reg_out = ins.dst_reg; return true;
+    };
+    if (spec.filter_prog) {
+        uint8_t preg = kStageNoReg; int32_t pdt = -1;
+        if (!AppendBytecodeProgramToSSA(*spec.filter_prog, resolved_cols, spec.filter_col_map, false, raw, next_reg, preg, pdt, error_out)) return false;
+        if (pdt != TENZZA_DTYPE_BOOL) return FailBuild(error_out, "MULTI_SINK filter must output BOOL");
+        if (!ExtractWhereFilterClauses(raw, preg, error_out)) return false;
+    }
+    raw.sink.kind = StageKind::MULTI_SINK; raw.sink.num_keys = static_cast<uint8_t>(spec.num_keys);
+    raw.sink.num_aggs = static_cast<uint8_t>(spec.num_aggs); raw.sink.num_sub_sinks = static_cast<uint8_t>(spec.num_sub_sinks);
+    raw.sink.has_global_filter_bitmask = spec.has_global_filter_bitmask ? 1u : 0u; raw.sink.track_overflow_flag = 1u;
+    for (uint32_t k = 0u; k < spec.num_keys; ++k) {
+        const int32_t kdt = spec.key_is_dict_u32[k] ? TENZZA_DTYPE_U32 : spec.key_dtypes[k]; uint8_t kreg = kStageNoReg;
+        if (!emit_col(spec.key_resolved_idx[k], kdt, kreg)) return false;
+        raw.sink.key_regs[k] = kreg; raw.sink.key_dtypes[k] = kdt; raw.sink.key_is_dict_u32[k] = spec.key_is_dict_u32[k];
+    }
+    for (uint32_t a = 0u; a < spec.num_aggs; ++a) {
+        StageAggItemSpec item{}; item.agg_op = spec.agg_ops[a]; item.out_dtype = spec.agg_out_dtypes[a]; item.has_filter_mask = spec.agg_has_filter[a];
+        item.filter_mask_idx = static_cast<uint8_t>(a); item.checked_i128 = spec.agg_checked_i128[a]; item.val_transform = TENZZA_AGG_VAL_IDENTITY;
+        if (item.agg_op == TENZZA_AGG_OP_COUNT_STAR) { item.val_dtype = TENZZA_DTYPE_I64; }
+        else { uint8_t vreg = kStageNoReg; if (!emit_col(spec.agg_resolved_idx[a], spec.agg_val_dtypes[a], vreg)) return false; item.has_val = 1u; item.val_reg = vreg; item.val_dtype = spec.agg_val_dtypes[a]; }
+        raw.sink.aggs[a] = item;
+    }
+    for (uint32_t si = 0u; si < spec.num_sub_sinks; ++si) raw.sink.sub_sinks[si] = spec.sub_sinks[si];
     return FinalizeBuiltPlan(raw, plan_out, error_out);
 }
 

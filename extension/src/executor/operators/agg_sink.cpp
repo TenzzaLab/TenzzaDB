@@ -25,6 +25,7 @@
 #include "planner/dict_peel_and_weighted_plan.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
+#include "planner/expr_program_lowerer.hpp"
 #include "planner/extended_op_classifiers.hpp"
 #include "planner/gpu_cost_model.hpp"
 
@@ -34,6 +35,7 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
@@ -102,6 +104,77 @@ bool IsDisjunctiveCountStarCandidate(const ExecNode &agg_node) {
     }
     return c && (c->kind == ExecNodeKind::ANY_JOIN || c->kind == ExecNodeKind::COMPARISON_JOIN) &&
            c->join_type == JoinType::INNER && c->join_conditions.empty() && c->join_predicate != nullptr;
+}
+
+bool IsStageFixedCol(const DeviceColumn &c) {
+    const LogicalTypeId id = c.logical_type.id();
+    return !c.host_source && !c.IsNativeNested() && c.dtype != TENZZA_DTYPE_VARCHAR &&
+           (c.IsFlat() || c.IsTransientCompressedFixed()) &&
+           id != LogicalTypeId::INTERVAL && id != LogicalTypeId::TIME_TZ;
+}
+
+bool RunStagePostAggHavingIds(ExecRuntimeState &state, const DeviceTable &in,
+                              const vector<unique_ptr<Expression>> &preds, bool is_tier1,
+                              DeviceBuffer &d_surv_out, uint64_t &surv_out) {
+    if (is_tier1 || !state.forced_variant.empty() || !HasStageExecPostAggTopk() || !in.row_count || preds.empty()) return false;
+    unique_ptr<Expression> combined;
+    if (preds.size() == 1u) { if (!preds[0]) return false; combined = preds[0]->Copy(); }
+    else {
+        auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+        for (size_t i = 0u; i < preds.size(); ++i) { if (!preds[i]) return false; conj->children.push_back(preds[i]->Copy()); }
+        combined = std::move(conj);
+    }
+    ExprLoweringOptions lopts; lopts.site = ExprLoweringSite::HAVING_FILTER;
+    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(*combined, lopts);
+    if (!lowered.ok || !lowered.string_ops.empty() || lowered.program.output_dtype != TENZZA_DTYPE_BOOL ||
+        lowered.program.collation_is_non_binary != 0u || lowered.inputs.size() > 32u) return false;
+    std::vector<TenzzaColumnView> iv; iv.reserve(lowered.inputs.size());
+    for (size_t i = 0u; i < lowered.inputs.size(); ++i) {
+        idx_t slot = lowered.inputs[i].is_bound_ref ? lowered.inputs[i].ref_index : 0u;
+        if ((!lowered.inputs[i].is_bound_ref && !in.FindColumnByBinding(lowered.inputs[i].binding, slot)) ||
+            slot >= in.columns.size() || !IsStageFixedCol(in.columns[slot])) return false;
+        iv.push_back(in.columns[slot].ToColumnView());
+    }
+    DeviceBuffer d_ids(in.row_count * sizeof(uint32_t), state.device_id);
+    TenzzaStagePostAggTopkDesc desc; std::memset(&desc, 0, sizeof(desc));
+    desc.struct_size = static_cast<uint32_t>(sizeof(desc)); desc.input_group_count = in.row_count;
+    desc.num_input_cols = static_cast<uint32_t>(iv.size()); desc.input_cols = iv.empty() ? nullptr : &iv[0];
+    desc.having_expr_or_null = &lowered.program; desc.device_id = state.device_id; desc.d_out_row_ids = d_ids.As<uint32_t>();
+    TenzzaStagePostAggTopkResult res; std::memset(&res, 0, sizeof(res));
+    const int32_t rc = DispatchStagePostAggTopk(desc, res);
+    if (rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) throw OutOfRangeException("Overflow in StageIR PostAgg HAVING");
+    if (rc != TENZZA_EXPR_OK) return false;
+    state.RecordKernelLaunch(1ULL); d_surv_out = std::move(d_ids); surv_out = res.out_row_count; return true;
+}
+
+DeviceTable RunStagePostAggTopKOrFallback(ExecRuntimeState &state, DeviceTable out_tbl, const ExecNode &agg_node,
+                                          const GroupedAggExecOptions &oo, size_t num_keys, size_t num_aggs, bool is_tier1) {
+    if (!is_tier1 && state.forced_variant.empty() && HasStageExecPostAggTopk() && oo.has_limit &&
+        oo.order_by_agg_idx < num_aggs && out_tbl.row_count && oo.limit_k && oo.offset_m < out_tbl.row_count) {
+        const bool sec = ((oo.sec_tiebreak_flags & 0x01u) != 0u) && (static_cast<size_t>(oo.sec_tiebreak_key_idx) < num_keys);
+        const DeviceColumn &c0 = out_tbl.columns[num_keys + oo.order_by_agg_idx];
+        const DeviceColumn *c1 = sec ? &out_tbl.columns[oo.sec_tiebreak_key_idx] : nullptr;
+        if (IsStageFixedCol(c0) && (!c1 || IsStageFixedCol(*c1))) {
+            TenzzaColumnView kv[2]; kv[0] = c0.ToColumnView(); if (c1) kv[1] = c1->ToColumnView();
+            const uint32_t ki[2] = {0u, 1u};
+            uint32_t kf[2] = {static_cast<uint32_t>((oo.order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) | TENZZA_ORDER_NULLS_LAST), 0u};
+            if (sec) kf[1] = static_cast<uint32_t>((((oo.sec_tiebreak_flags & 0x02u) != 0u) ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) |
+                             (((oo.sec_tiebreak_flags & 0x04u) != 0u) ? TENZZA_ORDER_NULLS_FIRST : TENZZA_ORDER_NULLS_LAST));
+            DeviceBuffer oids(std::min<uint64_t>(oo.limit_k, out_tbl.row_count - oo.offset_m) * sizeof(uint32_t), state.device_id);
+            TenzzaStagePostAggTopkDesc desc; std::memset(&desc, 0, sizeof(desc));
+            desc.struct_size = static_cast<uint32_t>(sizeof(desc));
+            desc.flags = TENZZA_STAGE_POST_AGG_FLAG_HAS_LIMIT | TENZZA_STAGE_POST_AGG_FLAG_STABLE_TIEBREAK;
+            desc.input_group_count = out_tbl.row_count; desc.num_input_cols = desc.num_order_keys = sec ? 2u : 1u;
+            desc.input_cols = kv; desc.order_key_col_indices = ki; desc.order_key_flags = kf;
+            desc.limit_k = oo.limit_k; desc.offset_m = oo.offset_m; desc.device_id = state.device_id; desc.d_out_row_ids = oids.As<uint32_t>();
+            TenzzaStagePostAggTopkResult res; std::memset(&res, 0, sizeof(res));
+            if (DispatchStagePostAggTopk(desc, res) == TENZZA_EXPR_OK) {
+                state.RecordKernelLaunch(1ULL);
+                return GatherTable(out_tbl, oids.As<int32_t>(), res.out_row_count, false, state.device_id);
+            }
+        }
+    }
+    return ApplyDeferredDictTopKOnGpu(state, std::move(out_tbl), agg_node, oo, num_keys, num_aggs);
 }
 
 bool ExecuteChunkedVarcharAggWithLimitOpts(ExecRuntimeState &state, const ExecNode &agg_node,
@@ -881,7 +954,9 @@ DeviceTable ExecuteSingleShotWithHints(
                             for (size_t k = 0u; k < num_keys; ++k) { h_in.columns[k].logical_type = agg_node.output_types[k]; h_in.columns[k].row_count = res_desc.out_num_groups; h_in.columns[k].device_id = state.device_id; TryMapLogicalTypeToBridgeDType(agg_node.output_types[k], h_in.columns[k].dtype); }
                             for (size_t a = 0u; a < num_aggs; ++a) h_in.columns[num_keys + a] = ShareColumn(out_agg_cols[a]);
                             DeviceBuffer d_surv; uint64_t surv = 0ULL;
-                            { ScopedActivePlanGuard fg(state, deferred_having_opt->filter_plan); EvalHavingSurvIds(state, h_in, deferred_having_opt->composed_preds, d_surv, surv, "DeferredHaving:select_nonzero"); }
+                            { ScopedActivePlanGuard fg(state, deferred_having_opt->filter_plan);
+                              if (!RunStagePostAggHavingIds(state, h_in, deferred_having_opt->composed_preds, is_tier1, d_surv, surv))
+                                  EvalHavingSurvIds(state, h_in, deferred_having_opt->composed_preds, d_surv, surv, "DeferredHaving:select_nonzero"); }
                             if (!surv) { res_desc.out_num_groups = 0ULL; d_rep_row_ids.Reset(); for (size_t a = 0u; a < num_aggs; ++a) out_agg_cols[a] = gpu_micro::MakeEmptyColumn(items[a].return_type, state.device_id); }
                             else if (surv < res_desc.out_num_groups) {
                                 DeviceColumn rc; rc.logical_type = LogicalType::INTEGER; rc.dtype = TENZZA_DTYPE_I32; rc.row_count = res_desc.out_num_groups; rc.device_id = state.device_id; rc.storage_kind = TENZZA_STORAGE_FLAT; rc.data = d_rep_row_ids.Share();
@@ -937,7 +1012,7 @@ DeviceTable ExecuteSingleShotWithHints(
         for (size_t a = 0u; a < num_aggs; ++a) out.columns.push_back(std::move(out_agg_cols[a]));
     }
     if (defer_dict_topk) {
-        out = ApplyDeferredDictTopKOnGpu(state, std::move(out), agg_node, eff_opts, num_keys, num_aggs);
+        out = RunStagePostAggTopKOrFallback(state, std::move(out), agg_node, eff_opts, num_keys, num_aggs, is_tier1);
     }
     if (captured_work_out) {
         if (any_val_transform || any_dict_lifted_key || norm_temporal_gks) captured_work_out->valid = false;
@@ -1280,7 +1355,8 @@ DeviceTable GpuAggSink::FinalizeTable(DeviceId device_id, TenzzaStream stream,
                     : std::move(merged.columns[decomp_specs_[a].col_a]));
         }
         if (override_opts_ && override_opts_->has_limit) {
-            final_tbl = ApplyDeferredDictTopKOnGpu(state_, std::move(final_tbl), agg_node_, *override_opts_, nk, na);
+            final_tbl = RunStagePostAggTopKOrFallback(state_, std::move(final_tbl), agg_node_, *override_opts_, nk, na,
+                                                      agg_sink_detail::IsAggTier1Base(state_, &phys_plan_));
         }
     }
     if (partition_depth_ == 0 && !(override_opts_ && override_opts_->has_limit)) {
@@ -1596,7 +1672,9 @@ bool ExecuteHavingDeferredKeyMatFilter(ExecRuntimeState &state, const ExecNode &
     if (in.has_filter_bitmask) { EnsureCompactedOnGpu(in, state.device_id); if (!in.row_count) return mk_empty(); }
     if (mp) { ScopedActivePlanGuard mg(state, &mp->phys_plan); ScopedGpuProfileNode pp(state.profiler, "PROJECTION", *mp); in = ApplyProjectionOnTable(state, *mp, in); pp.SetRowsOut(in.row_count); }
     if (!hp.applied) {
-        DeviceBuffer d_ids; uint64_t surv = 0ULL; EvalHavingSurvIds(state, in, fn.expressions, d_ids, surv, "DeferredHavingFallback:select_nonzero");
+        DeviceBuffer d_ids; uint64_t surv = 0ULL;
+        if (!RunStagePostAggHavingIds(state, in, fn.expressions, agg_sink_detail::IsAggTier1Base(state, &ac->phys_plan), d_ids, surv))
+            EvalHavingSurvIds(state, in, fn.expressions, d_ids, surv, "DeferredHavingFallback:select_nonzero");
         if (!surv) return mk_empty();
         if (surv < in.row_count) in = GatherTable(in, d_ids.As<int32_t>(), surv, false, state.device_id);
     }

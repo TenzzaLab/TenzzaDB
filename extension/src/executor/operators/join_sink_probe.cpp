@@ -20,6 +20,7 @@
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/column_type.hpp"
 #include "plan/memory_bounded_policy.hpp"
+#include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -252,9 +253,73 @@ void GpuHashBuildSink::ConsumeTable(DeviceId device_id, TenzzaStream stream, uin
     if (!table.row_count && !build_tables_.empty()) return;
     approx_build_bytes_ += EstimateTableApproxBytes(table); ++morsels_consumed_; build_tables_.push_back(std::move(table)); CheckVramBudgetOrThrow();
 }
+bool RunStageHashBuildOnSink(ExecRuntimeState &state, const ExecNode &join_node, const PhysicalNodePlan &phys_plan,
+                             const DeviceTable &bt, uint64_t &unique_keys_out) {
+    if (IsJoinTier1Base(state, &phys_plan) || !state.forced_variant.empty() || !HasStageExecHashBuild() ||
+        !bt.row_count || bt.row_count > 262144ULL || join_node.join_conditions.empty() || join_node.join_conditions.size() > 8u) return false;
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    if (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && bt.row_count * 64ULL > hr / 4ULL) return false;
+    const bool has_fmask = bt.has_filter_bitmask && !bt.filter_bitmask.Empty();
+    std::vector<TenzzaColumnView> iv; std::vector<size_t> s2v(bt.columns.size(), bt.columns.size());
+    auto bind_col = [&](size_t slot, uint32_t &vo) -> bool {
+        if (slot >= bt.columns.size()) return false;
+        const DeviceColumn &c = bt.columns[slot];
+        if (c.host_source || c.IsNativeNested() || c.dtype == TENZZA_DTYPE_VARCHAR ||
+            !(c.IsFlat() || c.IsTransientCompressedFixed())) return false;
+        if (s2v[slot] == bt.columns.size()) { if (iv.size() >= 32u) return false; s2v[slot] = iv.size(); iv.push_back(c.ToColumnView()); }
+        vo = static_cast<uint32_t>(s2v[slot]); return true;
+    };
+    auto in_bt = [&](const Expression &e) -> bool {
+        std::unordered_set<uint64_t> bs; if (!CollectJoinColRefBindings(e, bs) || bs.empty()) return false;
+        for (auto it = bs.begin(); it != bs.end(); ++it) {
+            bool ok = false; for (size_t c = 0u; c < bt.bindings.size() && !ok; ++c) ok = (PackBindingKey(bt.bindings[c]) == *it);
+            if (!ok) return false;
+        }
+        return true;
+    };
+    std::vector<uint32_t> kcols; std::vector<TenzzaExprProgramDesc> kprogs; std::vector<uint8_t> is_ke; bool any_ke = false;
+    for (size_t k = 0u; k < join_node.join_conditions.size(); ++k) {
+        const ExecJoinCondSpec &cond = join_node.join_conditions[k];
+        if (!cond.left || !cond.right || cond.comparison != ExpressionType::COMPARE_EQUAL) continue;
+        const Expression *be = in_bt(*cond.right) ? cond.right.get() : (in_bt(*cond.left) ? cond.left.get() : nullptr);
+        if (!be) return false;
+        if (be->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            idx_t slot = 0u; uint32_t vi = 0u;
+            if (!bt.FindColumnByBinding(be->Cast<BoundColumnRefExpression>().binding, slot) || !bind_col(slot, vi)) return false;
+            kcols.push_back(vi); kprogs.push_back(TenzzaExprProgramDesc()); is_ke.push_back(0u);
+        } else {
+            ExprLoweringOptions lo; lo.site = ExprLoweringSite::JOIN_RESIDUAL;
+            LoweredExprProgram low = ExprProgramLowerer::LowerExpression(*be, lo);
+            if (!low.ok || !low.string_ops.empty() || low.program.collation_is_non_binary || low.program.output_dtype == TENZZA_DTYPE_VARCHAR) return false;
+            for (uint16_t pc = 0u; pc < low.program.num_instructions; ++pc) {
+                TenzzaExprInstr &ins = low.program.instructions[pc]; if (ins.opcode != TENZZA_EOP_COLUMN) continue;
+                if (ins.src0_reg >= low.inputs.size()) return false;
+                idx_t slot = low.inputs[ins.src0_reg].is_bound_ref ? low.inputs[ins.src0_reg].ref_index : 0u; uint32_t vi = 0u;
+                if ((!low.inputs[ins.src0_reg].is_bound_ref && !bt.FindColumnByBinding(low.inputs[ins.src0_reg].binding, slot)) || !bind_col(slot, vi)) return false;
+                ins.src0_reg = static_cast<uint8_t>(vi);
+            }
+            low.program.num_inputs = static_cast<uint8_t>(iv.size()); kcols.push_back(0u); kprogs.push_back(low.program); is_ke.push_back(1u); any_ke = true;
+        }
+    }
+    if (kcols.empty() || (!has_fmask && !any_ke)) return false;
+    std::vector<const TenzzaExprProgramDesc *> kp(kcols.size(), nullptr);
+    for (size_t k = 0u; k < kcols.size(); ++k) if (is_ke[k]) kp[k] = &kprogs[k];
+    TenzzaStageHashBuildDesc desc; std::memset(&desc, 0, sizeof(desc));
+    desc.struct_size = static_cast<uint32_t>(sizeof(desc)); desc.flags = TENZZA_STAGE_HASH_BUILD_FLAG_DEDUP_KEYS;
+    desc.row_count = bt.row_count; desc.num_input_cols = static_cast<uint32_t>(iv.size()); desc.num_key_cols = static_cast<uint32_t>(kcols.size());
+    desc.input_cols = &iv[0]; desc.d_in_filter_bits_or_null = has_fmask ? bt.filter_bitmask.As<uint64_t>() : nullptr;
+    desc.key_col_indices = &kcols[0]; desc.key_exprs_or_null = any_ke ? &kp[0] : nullptr; desc.device_id = state.device_id;
+    TenzzaStageHashBuildResult res; std::memset(&res, 0, sizeof(res));
+    if (DispatchStageHashBuild(desc, res) != TENZZA_EXPR_OK) return false;
+    unique_keys_out = res.unique_keys_out; state.RecordKernelLaunch(1ULL); return true;
+}
+
 void GpuHashBuildSink::EvaluateBreakerAqeAndFeedback(const DeviceTable &build_table) {
     JoinSinkProbeOperator op(state_, join_node_, &phys_plan_);
     decision_ = op.SelectNextMode(build_table, observed_probe_rows_, probe_row_bytes_, both_sides_materialized_, aqe_driver_opt_, stats_sink_opt_, nullptr);
+    uint64_t stage_unique_keys = 0ULL;
+    if (RunStageHashBuildOnSink(state_, join_node_, phys_plan_, build_table, stage_unique_keys))
+        decision_.measured_build_ndv = stage_unique_keys;
     if (!both_sides_materialized_ && decision_.use_sip_bloom && !sip_bloom_.active && decision_.actual_build_rows > 0ULL &&
         BuildEquiSipBloomOnTable(state_, join_node_, build_table, -1, sip_bloom_, static_cast<int32_t>(device_id_)) && decision_.aqe_sip_activated)
         EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "runtime_sip_activate", "HashJoinMaterialized", "HashJoinSipPushdown", decision_.actual_build_rows, "build_side_measured_sink_sip_bloom");

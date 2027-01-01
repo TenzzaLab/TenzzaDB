@@ -567,5 +567,16 @@ int32_t TryDispatchSortTinyAluTopN(const TenzzaTableDesc &input_table,
                                    uint64_t *h_out_count,
                                    int32_t device_id);
 
+bool HasStageExecPostAggTopk();
+bool HasStageExecHashBuild();
+bool HasStageExecMultiSink();
+
+int32_t DispatchStagePostAggTopk(const TenzzaStagePostAggTopkDesc &desc,
+                                 TenzzaStagePostAggTopkResult &result_out);
+int32_t DispatchStageHashBuild(const TenzzaStageHashBuildDesc &desc,
+                               TenzzaStageHashBuildResult &result_out);
+int32_t DispatchStageMultiSink(const TenzzaStageMultiSinkDesc &desc,
+                               TenzzaStageMultiSinkResult &result_out);
+
 } // namespace tenzza
 } // namespace duckdb

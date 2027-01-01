@@ -200,4 +200,29 @@ bool BuildRadixScatterStage(const StageRadixScatterBuildInput &spec,
                             StageBuiltPlan &plan_out,
                             std::string &error_out);
 
+struct StageMultiSinkBuildInput {
+    bool has_global_filter_bitmask = false;
+    const TenzzaExprProgramDesc *filter_prog = nullptr;
+    std::vector<uint32_t> filter_col_map;
+    uint32_t num_keys = 0u;
+    uint32_t key_resolved_idx[kStageMaxKeys]{};
+    int32_t key_dtypes[kStageMaxKeys]{};
+    uint8_t key_is_dict_u32[kStageMaxKeys]{};
+    uint32_t num_aggs = 0u;
+    int32_t agg_ops[kStageMaxGroupedAggs]{};
+    int32_t agg_out_dtypes[kStageMaxGroupedAggs]{};
+    uint8_t agg_has_filter[kStageMaxGroupedAggs]{};
+    uint8_t agg_checked_i128[kStageMaxGroupedAggs]{};
+    uint32_t agg_resolved_idx[kStageMaxGroupedAggs]{};
+    int32_t agg_val_dtypes[kStageMaxGroupedAggs]{};
+    uint32_t num_sub_sinks = 0u;
+    StageMultiSubSinkSpec sub_sinks[kStageMaxMultiSinks]{};
+};
+
+// Builds canonical MULTI_SINK StageIR (shared scan/filter + 2..8 ROLLUP/CUBE/GROUPING SETS sub-sinks).
+bool BuildMultiSinkStage(const StageMultiSinkBuildInput &spec,
+                         const std::vector<StageResolvedInput> &resolved_cols,
+                         StageBuiltPlan &plan_out,
+                         std::string &error_out);
+
 } // namespace tenzza::jit

@@ -151,6 +151,10 @@ const DeviceColumn &ResolveDeferredBaseCol(const DeviceColumn &col);
 DeviceColumn GatherBaseColumnEagerOnGpu(const DeviceColumn &base, const LogicalType &logical_type,
                                         const int32_t *d_row_ids_or_null, uint64_t out_rows,
                                         bool allow_null_sentinel, int32_t device_id);
+DeviceColumn MaterializeTransientFixedToFlatOnGpu(const DeviceColumn &src, int32_t device_id);
+DeviceColumn GatherTransientFixedColumnOnGpu(const DeviceColumn &src, const int32_t *d_row_ids,
+                                             uint64_t out_rows, bool allow_null_sentinel,
+                                             int32_t device_id);
 
 void ReadColumnSlab(const DeviceColumn &col, uint64_t row_offset, uint64_t count,
                     int32_t device_id, HostColumnSlab &out_slab, FixedSlabReadback *batch) {
@@ -194,18 +198,11 @@ void ReadColumnSlab(const DeviceColumn &col, uint64_t row_offset, uint64_t count
         return;
     }
     if (col.IsTransientDict()) {
-        if (row_offset == 0ULL && count == col.row_count) {
-            DeviceColumn flat = MaterializeTransientDictToFlatOnGpu(col, device_id);
-            DownloadColumnSlabToHost(flat, 0ULL, count, device_id, out_slab);
-        } else {
-            DeviceBuffer ids = MakeArangeI32OnGpu(static_cast<int64_t>(row_offset), count, device_id);
-            DeviceColumn sliced =
-                GatherTransientDictColumnOnGpu(col, ids.As<int32_t>(), count, false, device_id);
-            DeviceColumn flat = MaterializeTransientDictToFlatOnGpu(sliced, device_id);
-            DownloadColumnSlabToHost(flat, 0ULL, count, device_id, out_slab);
-        }
+        if (row_offset == 0ULL && count == col.row_count) { DeviceColumn flat = MaterializeTransientDictToFlatOnGpu(col, device_id); DownloadColumnSlabToHost(flat, 0ULL, count, device_id, out_slab); }
+        else { DeviceBuffer ids = MakeArangeI32OnGpu(static_cast<int64_t>(row_offset), count, device_id); DeviceColumn flat = MaterializeTransientDictToFlatOnGpu(GatherTransientDictColumnOnGpu(col, ids.As<int32_t>(), count, false, device_id), device_id); DownloadColumnSlabToHost(flat, 0ULL, count, device_id, out_slab); }
         return;
     }
+    if (col.IsTransientCompressedFixed()) { DeviceColumn flat = MaterializeTransientFixedToFlatOnGpu(col, device_id); DownloadColumnSlabToHost(flat, row_offset, count, device_id, out_slab); return; }
     if (col.IsDeferredLineage()) {
         const DeviceColumn &base = ResolveDeferredBaseCol(col);
         DeviceColumn flat_slice = GatherBaseColumnEagerOnGpu(
@@ -513,7 +510,7 @@ void DownloadTableToCollection(ClientContext &ctx, const DeviceTable &src,
     size_t deferred_or_store_fixed = 0u;
     for (size_t c = 0u; c < ncols; ++c) {
         const DeviceColumn &sc = src.columns[c];
-        if (sc.dtype != TENZZA_DTYPE_VARCHAR && sc.IsStoreRef() && !sc.IsTransientDict()) {
+        if (sc.dtype != TENZZA_DTYPE_VARCHAR && sc.IsStoreRef() && !sc.IsTransientDict() && !sc.IsTransientCompressedFixed()) {
             ++deferred_or_store_fixed;
         }
     }
@@ -662,7 +659,7 @@ inline bool IsFixedBatchRootCandidate(const DeviceColumn &root, uint64_t out_row
     if (out_rows == 0ULL || root.row_count == 0ULL) return false;
     if (root.dtype == TENZZA_DTYPE_VARCHAR) return false;
     if (root.logical_type.id() == LogicalTypeId::SQLNULL) return false;
-    if (root.IsNativeNested() || root.IsTransientDict() || root.IsDeferredLineage()) return false;
+    if (root.IsNativeNested() || root.IsTransientDict() || root.IsTransientCompressedFixed() || root.IsDeferredLineage()) return false;
     if (root.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && root.dtype == TENZZA_DTYPE_I128) {
         return false;
     }
@@ -793,6 +790,61 @@ DeviceColumn GatherFlatVarcharColumnEagerOnGpu(const DeviceColumn &src, const in
     return dst;
 }
 
+DeviceColumn MaterializeTransientFixedToFlatOnGpu(const DeviceColumn &src, int32_t device_id) {
+    if (!src.IsTransientCompressedFixed()) return ShareColumn(src);
+    if (src.row_count == 0ULL) return AllocateDeviceColumn(src.logical_type, src.dtype, 0ULL, 0ULL, false, device_id);
+    if (src.data.Empty() || src.dict_cardinality == 0u) throw InternalException("Invalid transient compressed fixed carrier");
+    const PrimitivesApiTable &api = RequirePrimitivesApi();
+    TenzzaColumnView dv; std::memset(&dv, 0, sizeof(dv));
+    dv.d_data = src.data.Data(); dv.d_valid_bits = src.dict_valid_bits.As<uint64_t>(); dv.row_count = src.dict_cardinality;
+    dv.dtype = static_cast<int32_t>(src.dtype); dv.storage_kind = TENZZA_STORAGE_FLAT; dv.has_nulls = !src.dict_valid_bits.Empty() ? 1u : 0u;
+    const bool nv = src.has_nulls || src.ValidBitsPtr() != nullptr || !src.dict_valid_bits.Empty();
+    DeviceColumn dst;
+    if (src.IsFixedTransientDict()) {
+        if (!src.DictCodesPtr()) throw InternalException("FIXED_DICT_TRANSIENT missing dict_codes");
+        dst = GatherFixedColumnEagerOnGpu(src.logical_type, src.dtype, dv, nv, reinterpret_cast<const int32_t *>(src.DictCodesPtr()), src.row_count, nv, device_id, "MaterializeFixedDictTransient");
+    } else if (!src.lengths.Empty() && api.repeat_interleave) {
+        dst = AllocateDeviceColumn(src.logical_type, src.dtype, src.row_count, 0ULL, nv, device_id);
+        TenzzaColumnView tv = dst.MakeMutableView();
+        CheckPrimStatus(api.repeat_interleave(&dv, src.lengths.As<uint32_t>(), src.row_count, &tv, device_id), "MaterializeTransientRle:repeat");
+        dst.row_count = tv.row_count; dst.has_nulls = (tv.has_nulls != 0u);
+    } else if (!src.offsets.Empty() && api.binary_search) {
+        DeviceBuffer ar = MakeArangeI32OnGpu(0LL, src.row_count, device_id), rids(src.row_count * sizeof(uint32_t), device_id);
+        TenzzaColumnView av, ov; std::memset(&av, 0, sizeof(av)); std::memset(&ov, 0, sizeof(ov));
+        av.d_data = ar.Data(); av.row_count = src.row_count; av.dtype = TENZZA_DTYPE_U32; av.storage_kind = TENZZA_STORAGE_FLAT;
+        ov.d_data = src.offsets.Data(); ov.row_count = src.dict_cardinality; ov.dtype = TENZZA_DTYPE_U32; ov.storage_kind = TENZZA_STORAGE_FLAT;
+        CheckPrimStatus(api.binary_search(&ov, &av, TENZZA_BSEARCH_UPPER_BOUND, rids.As<uint32_t>(), device_id), "MaterializeTransientRle:bsearch");
+        dst = GatherFixedColumnEagerOnGpu(src.logical_type, src.dtype, dv, nv, rids.As<int32_t>(), src.row_count, false, device_id, "MaterializeTransientRle:gather");
+    } else { throw InternalException("TRANSIENT_RLE missing lengths/offsets or primitive"); }
+    if (const uint64_t *sv = src.ValidBitsPtr()) {
+        if (dst.valid_bits.Empty()) dst.valid_bits.Allocate(BitmaskWordCount(src.row_count) * sizeof(uint64_t), device_id);
+        if (dst.has_nulls) {
+            TenzzaColumnView va, vb, vd; std::memset(&va, 0, sizeof(va));
+            va.d_valid_bits = dst.valid_bits.As<uint64_t>(); va.row_count = src.row_count; va.dtype = TENZZA_DTYPE_U8; va.storage_kind = TENZZA_STORAGE_FLAT; va.has_nulls = 1u;
+            vb = va; vb.d_valid_bits = const_cast<uint64_t *>(sv); vd = va;
+            CheckPrimStatus(api.elementwise_where(TENZZA_EW_VALIDITY_AND, nullptr, &va, &vb, 0LL, 0LL, &vd, device_id), "MaterializeTransientFixed:valid_and");
+        } else CheckPrimStatus(DeviceMemcpyD2D(api, dst.valid_bits.Data(), sv, BitmaskWordCount(src.row_count) * sizeof(uint64_t), device_id), "MaterializeTransientFixed:valid_copy");
+        dst.has_nulls = true;
+    }
+    return dst;
+}
+DeviceColumn GatherTransientFixedColumnOnGpu(const DeviceColumn &src, const int32_t *d_row_ids, uint64_t out_rows, bool allow_null_sentinel, int32_t device_id) {
+    if (!out_rows) return AllocateDeviceColumn(src.logical_type, src.dtype, 0ULL, 0ULL, true, device_id);
+    if (src.IsFixedTransientDict() && d_row_ids && src.DictCodesPtr()) {
+        TenzzaColumnView cv; std::memset(&cv, 0, sizeof(cv));
+        cv.d_data = const_cast<uint32_t *>(src.DictCodesPtr()); cv.d_valid_bits = const_cast<uint64_t *>(src.ValidBitsPtr());
+        cv.row_count = src.row_count; cv.dtype = TENZZA_DTYPE_U32; cv.storage_kind = TENZZA_STORAGE_FLAT; cv.has_nulls = cv.d_valid_bits ? 1u : 0u;
+        DeviceColumn gc = GatherFixedColumnEagerOnGpu(LogicalType::UINTEGER, TENZZA_DTYPE_U32, cv, allow_null_sentinel || cv.d_valid_bits != nullptr, d_row_ids, out_rows, allow_null_sentinel, device_id, "GatherFixedDictTransient:codes");
+        DeviceColumn out; out.logical_type = src.logical_type; out.dtype = src.dtype; out.row_count = out_rows; out.device_id = device_id;
+        out.storage_kind = TENZZA_STORAGE_FIXED_DICT_TRANSIENT; out.data = src.data.Share(); out.dict_valid_bits = src.dict_valid_bits.Share();
+        out.dict_cardinality = src.dict_cardinality; out.dict_is_canonical = src.dict_is_canonical; out.dict_is_sorted_lex = src.dict_is_sorted_lex;
+        out.dict_codes = std::move(gc.data); out.valid_bits = std::move(gc.valid_bits); out.has_nulls = src.has_nulls || allow_null_sentinel || gc.has_nulls;
+        return out;
+    }
+    DeviceColumn flat = MaterializeTransientFixedToFlatOnGpu(src, device_id);
+    return !d_row_ids ? std::move(flat) : GatherFixedColumnEagerOnGpu(flat.logical_type, flat.dtype, flat.MakeView(), NeedsValidBitsForGather(flat, allow_null_sentinel, device_id), d_row_ids, out_rows, allow_null_sentinel, device_id, "GatherTransientFixed:flat");
+}
+
 DeviceColumn GatherBaseColumnEagerOnGpu(const DeviceColumn &base, const LogicalType &logical_type,
                                         const int32_t *d_row_ids_or_null, uint64_t out_rows,
                                         bool allow_null_sentinel, int32_t device_id) {
@@ -814,12 +866,8 @@ DeviceColumn GatherBaseColumnEagerOnGpu(const DeviceColumn &base, const LogicalT
         out.logical_type = logical_type;
         return out;
     }
-    if (base.IsTransientDict()) {
-        DeviceColumn out = GatherTransientDictColumnOnGpu(base, d_row_ids_or_null, out_rows,
-                                                          allow_null_sentinel, device_id);
-        out.logical_type = logical_type;
-        return out;
-    }
+    if (base.IsTransientDict()) { DeviceColumn out = GatherTransientDictColumnOnGpu(base, d_row_ids_or_null, out_rows, allow_null_sentinel, device_id); out.logical_type = logical_type; return out; }
+    if (base.IsTransientCompressedFixed()) { DeviceColumn out = GatherTransientFixedColumnOnGpu(base, d_row_ids_or_null, out_rows, allow_null_sentinel, device_id); out.logical_type = logical_type; return out; }
     if (base.IsGpuColumnStoreRef()) {
         if (base.dtype == TENZZA_DTYPE_VARCHAR) {
             return GatherOrUnpackStoreRefVarcharOnGpu(logical_type, base.MakeBaseStoreView(),
@@ -1004,20 +1052,13 @@ GatherBridgeTelemetry GetGatherBridgeTelemetry() {
 
 void ResetGatherBridgeTelemetry() {
     auto &st = GetGatherBridgeTelemetryAtomics();
-    st.null_free_fixed_gathers.store(0ULL, std::memory_order_relaxed);
-    st.nullable_fixed_gathers.store(0ULL, std::memory_order_relaxed);
-    st.table_batched_gathers.store(0ULL, std::memory_order_relaxed);
-    st.table_batched_columns.store(0ULL, std::memory_order_relaxed);
-    st.table_batch_syncs.store(0ULL, std::memory_order_relaxed);
-    st.varchar_flat_single_pass_gathers.store(0ULL, std::memory_order_relaxed);
-    st.varchar_store_ref_gathers.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_deferred_cols.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_row_id_shares.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_row_id_composes.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_payload_gather_cols.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_payload_gather_rows.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_single_col_materializes.store(0ULL, std::memory_order_relaxed);
-    st.late_mat_single_col_materialize_rows.store(0ULL, std::memory_order_relaxed);
+    st.null_free_fixed_gathers.store(0ULL, std::memory_order_relaxed); st.nullable_fixed_gathers.store(0ULL, std::memory_order_relaxed);
+    st.table_batched_gathers.store(0ULL, std::memory_order_relaxed); st.table_batched_columns.store(0ULL, std::memory_order_relaxed);
+    st.table_batch_syncs.store(0ULL, std::memory_order_relaxed); st.varchar_flat_single_pass_gathers.store(0ULL, std::memory_order_relaxed);
+    st.varchar_store_ref_gathers.store(0ULL, std::memory_order_relaxed); st.late_mat_deferred_cols.store(0ULL, std::memory_order_relaxed);
+    st.late_mat_row_id_shares.store(0ULL, std::memory_order_relaxed); st.late_mat_row_id_composes.store(0ULL, std::memory_order_relaxed);
+    st.late_mat_payload_gather_cols.store(0ULL, std::memory_order_relaxed); st.late_mat_payload_gather_rows.store(0ULL, std::memory_order_relaxed);
+    st.late_mat_single_col_materializes.store(0ULL, std::memory_order_relaxed); st.late_mat_single_col_materialize_rows.store(0ULL, std::memory_order_relaxed);
 }
 
 bool IsLateMatLineageEnabled() {
@@ -1034,9 +1075,8 @@ DeviceColumn MaterializeStoreRefToFlatOnGpu(const DeviceColumn &src, int32_t dev
     if (src.IsFlat() || src.IsNativeNested()) {
         return ShareColumn(src);
     }
-    if (src.IsTransientDict()) {
-        return MaterializeTransientDictToFlatOnGpu(src, device_id);
-    }
+    if (src.IsTransientDict()) return MaterializeTransientDictToFlatOnGpu(src, device_id);
+    if (src.IsTransientCompressedFixed()) return MaterializeTransientFixedToFlatOnGpu(src, device_id);
     if (src.row_count == 0ULL) {
         return AllocateDeviceColumn(src.logical_type, src.dtype, 0ULL, 0ULL, false, device_id);
     }
@@ -1086,7 +1126,7 @@ void EnsureTableFlatOnGpu(DeviceTable &tbl, int32_t device_id) {
         size_t batchable = 0u;
         for (size_t c = 0u; c < tbl.columns.size(); ++c) {
             const DeviceColumn &sc = tbl.columns[c];
-            if (sc.dtype != TENZZA_DTYPE_VARCHAR && sc.IsStoreRef() && !sc.IsTransientDict()) {
+            if (sc.dtype != TENZZA_DTYPE_VARCHAR && sc.IsStoreRef() && !sc.IsTransientDict() && !sc.IsTransientCompressedFixed()) {
                 ++batchable;
             }
         }
@@ -1128,10 +1168,8 @@ DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
         return GatherNativeNestedColumnOnGpu(src, d_row_ids, out_rows, allow_null_sentinel,
                                              device_id);
     }
-    if (src.IsTransientDict()) {
-        return GatherTransientDictColumnOnGpu(src, d_row_ids, out_rows, allow_null_sentinel,
-                                              device_id);
-    }
+    if (src.IsTransientDict()) return GatherTransientDictColumnOnGpu(src, d_row_ids, out_rows, allow_null_sentinel, device_id);
+    if (src.IsTransientCompressedFixed()) return GatherTransientFixedColumnOnGpu(src, d_row_ids, out_rows, allow_null_sentinel, device_id);
 
     const PrimitivesApiTable &api = RequirePrimitivesApi();
     const bool late_mat_on = IsLateMatLineageEnabled();
@@ -1828,7 +1866,7 @@ DeviceTable MaterializeTableSliceOnGpu(const DeviceTable &src,
             }
             continue;
         }
-        if (scol.IsTransientDict()) {
+        if (scol.IsTransientDict() || scol.IsTransientCompressedFixed()) {
             p.root_col = &scol;
             if (materialized_mask_out != nullptr || full_table) {
                 p.is_passthrough_flat = true;
@@ -1871,9 +1909,8 @@ DeviceTable MaterializeTableSliceOnGpu(const DeviceTable &src,
     ExecuteMaterializedGatherPlanOnGpu(plan, count, device_id, true, dst);
     if (materialized_mask_out == nullptr) {
         for (size_t c = 0u; c < ncols; ++c) {
-            if (dst.columns[c].IsTransientDict()) {
-                dst.columns[c] = MaterializeTransientDictToFlatOnGpu(dst.columns[c], device_id);
-            }
+            if (dst.columns[c].IsTransientDict()) dst.columns[c] = MaterializeTransientDictToFlatOnGpu(dst.columns[c], device_id);
+            else if (dst.columns[c].IsTransientCompressedFixed()) dst.columns[c] = MaterializeTransientFixedToFlatOnGpu(dst.columns[c], device_id);
         }
     }
     return dst;
@@ -1897,10 +1934,8 @@ void MaterializeSelectedColsToFlatOnGpu(const DeviceTable &src,
             out_cols[c] = ShareColumn(scol);
             continue;
         }
-        if (scol.IsTransientDict()) {
-            out_cols[c] = MaterializeTransientDictToFlatOnGpu(scol, device_id);
-            continue;
-        }
+        if (scol.IsTransientDict()) { out_cols[c] = MaterializeTransientDictToFlatOnGpu(scol, device_id); continue; }
+        if (scol.IsTransientCompressedFixed()) { out_cols[c] = MaterializeTransientFixedToFlatOnGpu(scol, device_id); continue; }
         if (src.row_count == 0ULL || scol.row_count == 0ULL) {
             out_cols[c] = AllocateDeviceColumn(scol.logical_type, scol.dtype, 0ULL, 0ULL, false,
                                                device_id);

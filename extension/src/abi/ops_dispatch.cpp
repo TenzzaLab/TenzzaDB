@@ -8,6 +8,7 @@
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "abi/string_expr_loader.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -1340,6 +1341,29 @@ int32_t TryDispatchSortTinyAluTopN(const TenzzaTableDesc &input_table,
     return api.sort_tiny_alu_topn(&input_table, &plan, key_expr_progs_or_null,
                                   d_filter_bitmask_or_null, d_out_row_ids, h_out_count,
                                   device_id);
+}
+
+bool HasStageExecPostAggTopk() { return GetStageExecPostAggTopkFn() != nullptr; }
+bool HasStageExecHashBuild() { return GetStageExecHashBuildFn() != nullptr; }
+bool HasStageExecMultiSink() { return GetStageExecMultiSinkFn() != nullptr; }
+
+template <typename Fn, typename Desc, typename Res>
+static int32_t DispatchStageExecImpl(Fn fn, const Desc &desc, Res &res) {
+    if (fn != nullptr) return fn(&desc, &res);
+    std::memset(&res, 0, sizeof(res));
+    res.struct_size = static_cast<uint32_t>(sizeof(res));
+    res.status = TENZZA_EXPR_ERR_UNSUPPORTED;
+    return TENZZA_EXPR_ERR_UNSUPPORTED;
+}
+
+int32_t DispatchStagePostAggTopk(const TenzzaStagePostAggTopkDesc &desc, TenzzaStagePostAggTopkResult &res) {
+    return DispatchStageExecImpl(GetStageExecPostAggTopkFn(), desc, res);
+}
+int32_t DispatchStageHashBuild(const TenzzaStageHashBuildDesc &desc, TenzzaStageHashBuildResult &res) {
+    return DispatchStageExecImpl(GetStageExecHashBuildFn(), desc, res);
+}
+int32_t DispatchStageMultiSink(const TenzzaStageMultiSinkDesc &desc, TenzzaStageMultiSinkResult &res) {
+    return DispatchStageExecImpl(GetStageExecMultiSinkFn(), desc, res);
 }
 
 } // namespace tenzza
