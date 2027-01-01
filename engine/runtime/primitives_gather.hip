@@ -1748,7 +1748,7 @@ __global__ void GatherStoreVarcharMetaKernel(tenzza::storage::internal::FlexStrC
                      loaded_fseg < tenzza::storage::BlockFsstLenCache::kClearedSeg)
                         ? s_fsst.slen : slen;
                 len = tenzza::storage::internal::VNativeRowDecodedLenDev(sp, eff_slen);
-                if (len >= 512u && d_max_len != nullptr) atomicMax(d_max_len, len);
+                if (len >= 4096u && d_max_len != nullptr) atomicMax(d_max_len, len);
                 valid_flag = 1u;
                 thread_bytes += static_cast<uint64_t>(len);
             }
@@ -2100,7 +2100,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
                 if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
                 const bool has_fsst_col = (scol.kind == 1 && scol.vn.d_fsst_syms != nullptr &&
                                            scol.vn.d_fsst_slens != nullptr && scol.vn.num_segs > 0u);
-                if (!has_fsst_col || cached_max_len >= 512u) {
+                if (!has_fsst_col || cached_max_len >= kGatherCopyTileBytes) {
                     const uint64_t n_tiles =
                         (cached_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) /
                         kGatherCopyTileBytes;
@@ -2245,7 +2245,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     if (total_bytes > 0u) {
         const bool has_fsst_col = (scol.kind == 1 && scol.vn.d_fsst_syms != nullptr &&
                                    scol.vn.d_fsst_slens != nullptr && scol.vn.num_segs > 0u);
-        if (!has_fsst_col || h_meta->max_len >= 512u) {
+        if (!has_fsst_col || h_meta->max_len >= kGatherCopyTileBytes) {
             const uint64_t n_tiles =
                 (total_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) /
                 kGatherCopyTileBytes;

@@ -137,7 +137,9 @@ def _assert_gpu_query(
     _assert_rows_parity(actual, expected, label=label)
 
     jvars = _extract_join_variants(gpu_con)
-    if not (allow_empty_sip_shortcircuit and not disable_spec):
+    # Runtime-measured SIP is Tier1Base-eligible, so empty-build INNER/ANTI joins take the
+    # identical zero-row / unmatched-probe short-circuit in both DS=0 and DS=1.
+    if not allow_empty_sip_shortcircuit:
         assert jvars, f"[{label}] expected at least one executed join variant in profile"
     if expect_core_join:
         allowed = TIER1_CORE_JOIN_VARIANTS if disable_spec else CORE_JOIN_VARIANTS

@@ -982,9 +982,15 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(n));
         const uint32_t agrid = std::min<uint32_t>(max_grid, rgrid);
         if (HasAnyNonDistinctAgg(ctx.aggs)) {
-            A4AggregateRowsKernel<<<agrid, kBlockThreads, 0, stream>>>(
-                ctx.aggs, d_act_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
-                out_groups, soa);
+            if (out_groups > static_cast<uint64_t>(kAggCombMaxGroups)) {
+                A4AggregateRowsHighNdvKernel<<<agrid, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, d_act_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
+                    soa);
+            } else {
+                A4AggregateRowsKernel<<<agrid, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, d_act_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
+                    out_groups, soa);
+            }
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             stream_guard.Arm(stream);
         }
@@ -1498,9 +1504,13 @@ bool LaunchA4AggregateRows(hipStream_t stream, uint32_t grid, const GaggAggSet &
                            const uint32_t *d_row_ids_or_null, const uint32_t *d_row_slots,
                            const uint32_t *d_slot_gid, uint64_t num_rows, uint64_t num_groups,
                            const AggSoaSet &soa) {
-    A4AggregateRowsKernel<<<grid, kBlockThreads, 0, stream>>>(aggs, d_row_ids_or_null, d_row_slots,
-                                                              d_slot_gid, num_rows, num_groups,
-                                                              soa);
+    if (num_groups > static_cast<uint64_t>(kAggCombMaxGroups)) {
+        A4AggregateRowsHighNdvKernel<<<grid, kBlockThreads, 0, stream>>>(
+            aggs, d_row_ids_or_null, d_row_slots, d_slot_gid, num_rows, soa);
+    } else {
+        A4AggregateRowsKernel<<<grid, kBlockThreads, 0, stream>>>(
+            aggs, d_row_ids_or_null, d_row_slots, d_slot_gid, num_rows, num_groups, soa);
+    }
     return !HipFail(hipGetLastError());
 }
 

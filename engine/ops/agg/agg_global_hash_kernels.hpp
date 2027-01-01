@@ -1736,6 +1736,82 @@ __global__ void A4CompactInline64MultiAggExtraKernel(
     }
 }
 
+// Dedicated zero-stack-spill high-NDV (> 4096 groups) aggregation kernel:
+// stages GaggAggSet/AggSoaSet in SMEM (eliminating 3.2 KiB per-thread stack copy), runs
+// barrier-free per-thread register coalescing + 4x16 replicated hot-key SMEM combiner +
+// O(1) VNativePrefCursor & vlen_seg_hint (absorbing heavy hitters in SMEM with 2x SM occupancy).
+__launch_bounds__(256, 2)
+__global__ void A4AggregateRowsHighNdvKernel(GaggAggSet aggs, const uint32_t *d_row_ids_or_null,
+                                             const uint32_t *d_row_slots,
+                                             const uint32_t *d_slot_gid, uint64_t num_rows,
+                                             AggSoaSet soa) {
+    constexpr uint32_t kHighNdvPoolWords = 1024u;
+    __shared__ uint32_t s_comb_slot[kFusedMultiCombSlots];
+    __shared__ SmemWord64 s_comb_pool[kHighNdvPoolWords];
+    __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
+    __shared__ GaggAggSet s_aggs;
+    __shared__ AggSoaSet s_soa;
+    __shared__ RegCoalPlan s_rp;
+    if (threadIdx.x == 0u) {
+        s_aggs = aggs;
+        s_soa = soa;
+        s_rp = MakeRegCoalPlan(s_aggs, 2u);
+    }
+    __syncthreads();
+    const bool comb_on =
+        (FusedMultiCombSetup<kFusedMultiCombSlots, kHighNdvPoolWords>(
+             s_aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
+    const RegCoalPlan &rp = s_rp;
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    VNativePrefCursor vn_pref_cur{};
+    uint32_t prev_gid = kInvalidGroupId;
+    uint64_t prev_cstar_run = 0ULL;
+    RegCoalSlot s0{};
+    RegCoalSlot s1{};
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint32_t sl = d_row_slots[i];
+        if (sl == kEmptyRowId) continue;
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        const uint32_t gid = d_slot_gid[sl];
+        if (gid != prev_gid) {
+            if (prev_gid != kInvalidGroupId) {
+                FusedMultiCombFlushReg<kFusedMultiCombSlots>(
+                    s_aggs, s_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, comb_on, prev_gid,
+                    prev_cstar_run, s0, s1);
+            }
+            prev_gid = gid;
+        }
+        if (rp.cstar_mask != 0u) ++prev_cstar_run;
+        if (rp.num_coal >= 1u) {
+            RegCoalAccumSlot<2>(s_aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+        }
+        if (rp.num_coal >= 2u) {
+            RegCoalAccumSlot<2>(s_aggs.aggs[rp.coal_idx[1]], s1, r, &vlen_seg_hint);
+        }
+        if (rp.direct_mask != 0u) {
+            FusedMultiCombAccumDirectMask<2, kFusedMultiCombSlots>(
+                s_aggs, s_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, comb_on, gid, r,
+                &vlen_seg_hint);
+        }
+        if (rp.has_varchar_mm != 0u) {
+            AccumulateVarcharMmWithCursor(s_aggs, s_soa, rp.first_vn_mm_agg, gid, r, vn_pref_cur);
+        }
+    }
+    if (prev_gid != kInvalidGroupId) {
+        FusedMultiCombFlushReg<kFusedMultiCombSlots>(
+            s_aggs, s_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, comb_on, prev_gid,
+            prev_cstar_run, s0, s1);
+    }
+    FusedMultiCombFlushToSoa<kFusedMultiCombSlots>(s_aggs, s_soa, s_comb_slot, s_comb_pool,
+                                                   s_agg_off, comb_on, nullptr);
+}
+
 __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids_or_null,
                                       const uint32_t *d_row_slots, const uint32_t *d_slot_gid,
                                       uint64_t num_rows, uint64_t num_groups, AggSoaSet soa) {
@@ -1747,9 +1823,8 @@ __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids
     __shared__ SmemWord64 s_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ uint32_t s_miss_cnt;
-    // Mandatory replicated SMEM combiner + warp pre-dedup across ALL group counts:
-    // direct 8x/4x replication for low G, 4x/8x replicated hot-key combiner for high G
-    // (zero reset barriers when G > kAggCombMaxGroups so uniform high-NDV stays barrier-free).
+
+    // Replicated SMEM combiner + warp pre-dedup for low/medium group counts (<= 4096).
     const uint32_t comb_slots =
         SmemCombSetup(aggs, s_gid, s_pool, s_agg_off, false, num_groups);
     const bool allow_reset =

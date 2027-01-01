@@ -142,17 +142,22 @@ __device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narr
                                               kPoolWords, s_agg_off, s_agg_mode);
 }
 
-// Replicated 4-step open-addressed SMEM combiner lookup (8x/4x/2x sub-block partitioned,
-// eliminating cross-warp SMEM atomic contention under heavy-hitter skew).
+// Replicated 4-step open-addressed SMEM combiner lookup (2x/4x sub-block partitioned,
+// eliminating cross-warp SMEM atomic contention under skew while preserving 256 slots/replica
+// on 512-slot combiners after warp peer-dedup).
 template <uint32_t kCombSlots>
 __device__ inline uint32_t LocalMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
     constexpr uint32_t kRawReps =
-        (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 64u) ? 4u : ((kCombSlots >= 32u) ? 2u : 1u));
+        (kCombSlots >= 512u) ? 1u : ((kCombSlots >= 64u) ? 4u : ((kCombSlots >= 32u) ? 2u : 1u));
     constexpr uint32_t kReps = (kRawReps > kAggCombMaxWaveReps) ? kAggCombMaxWaveReps : kRawReps;
     constexpr uint32_t kSubSlots = kCombSlots / kReps;
     constexpr uint32_t kShift =
-        (kSubSlots >= 64u) ? 6u : ((kSubSlots >= 32u) ? 5u : 4u);
-    const uint32_t sub_base = AggCombSubRepId(kReps) * kSubSlots;
+        (kSubSlots >= 512u) ? 9u
+                            : ((kSubSlots >= 256u) ? 8u
+                                                   : ((kSubSlots >= 128u) ? 7u
+                                                                          : ((kSubSlots >= 64u) ? 6u
+                                                                                                : ((kSubSlots >= 32u) ? 5u : 4u))));
+    const uint32_t sub_base = (kReps > 1u) ? (AggCombSubRepId(kReps) * kSubSlots) : 0u;
     uint32_t off = (slot ^ (slot >> kShift)) & (kSubSlots - 1u);
     #pragma unroll
     for (uint32_t step = 0u; step < 4u; ++step) {
@@ -204,16 +209,6 @@ __device__ inline void LocalMultiCombFlushRegSingle(
     SmemWord64 *s_pool, const uint16_t *s_agg_off, const uint8_t *s_agg_mode, bool comb_on,
     uint32_t slot, uint64_t &cstar_run, RegCoalSlot &s0) {
     if (cstar_run == 0ULL && s0.cnt == 0ULL) return;
-    const AggWarpMask am = AggWarpActiveMask();
-    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
-    const bool is_leader = AggWarpPeerIsLeader(peer);
-    if (rp.cstar_mask != 0u) cstar_run = AggWarpPeerReduceSumU64(peer, cstar_run);
-    if (rp.num_coal >= 1u) WarpReduceRegCoalSlot(peer, aggs.aggs[rp.coal_idx[0]], s0);
-    if (!is_leader) {
-        cstar_run = 0ULL;
-        s0.a.u = 0ULL; s0.hi = 0LL; s0.cnt = 0ULL;
-        return;
-    }
     const uint32_t cs = comb_on ? LocalMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
     if (cs < kCombSlots) {
         if (cstar_run != 0ULL) {
@@ -256,18 +251,6 @@ __device__ inline void LocalMultiCombFlushReg(const GaggAggSet &aggs, const AggS
                                               uint32_t slot, uint64_t &cstar_run, RegCoalSlot &s0,
                                               RegCoalSlot &s1) {
     if (cstar_run == 0ULL && s0.cnt == 0ULL && s1.cnt == 0ULL) return;
-    const AggWarpMask am = AggWarpActiveMask();
-    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
-    const bool is_leader = AggWarpPeerIsLeader(peer);
-    if (rp.cstar_mask != 0u) cstar_run = AggWarpPeerReduceSumU64(peer, cstar_run);
-    if (rp.num_coal >= 1u) WarpReduceRegCoalSlot(peer, aggs.aggs[rp.coal_idx[0]], s0);
-    if (rp.num_coal >= 2u) WarpReduceRegCoalSlot(peer, aggs.aggs[rp.coal_idx[1]], s1);
-    if (!is_leader) {
-        cstar_run = 0ULL;
-        s0.a.u = 0ULL; s0.hi = 0LL; s0.cnt = 0ULL;
-        s1.a.u = 0ULL; s1.hi = 0LL; s1.cnt = 0ULL;
-        return;
-    }
     const uint32_t cs = comb_on ? LocalMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
     if (cs < kCombSlots) {
         if (cstar_run != 0ULL) {
