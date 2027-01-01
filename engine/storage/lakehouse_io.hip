@@ -167,6 +167,21 @@ public:
 
         bool submitted_on_stream = false;
         const unsigned max_wave_ranges = batch_api_available_ ? max_batch_io_size_ : kDepth;
+        // On partial multi-wave failure, synchronize any prior D2D work launched on `stream`
+        // before returning false so callers falling back on a different stream cannot race.
+        auto drain_on_fail = [&]() {
+            if (submitted_on_stream) {
+                if (stream != nullptr) {
+                    (void)hipStreamSynchronize(stream);
+                } else if (lane->busy) {
+                    (void)hipEventSynchronize(lane->event);
+                }
+                lane->busy = false;
+            } else if (lane->busy) {
+                (void)hipEventSynchronize(lane->event);
+                lane->busy = false;
+            }
+        };
 
         while (!cursor.done()) {
             const Cursor wave_start = cursor;
@@ -178,10 +193,7 @@ public:
             for (unsigned i = 0u; i < wave.count; ++i) {
                 handles[i] = get_or_register_handle(wave.ranges[i].fd);
                 if (!handles[i]) {
-                    if (!stream && submitted_on_stream && lane->busy) {
-                        (void)hipEventSynchronize(lane->event);
-                        lane->busy = false;
-                    }
+                    drain_on_fail();
                     fallback_cursor = wave_start;
                     return false;
                 }
@@ -190,6 +202,9 @@ public:
             // Wait only for our own prior D2D copy from `lane->slab` before overwriting it.
             if (lane->busy) {
                 if (hipEventSynchronize(lane->event) != hipSuccess) {
+                    (void)hipGetLastError();
+                    if (submitted_on_stream && stream != nullptr) (void)hipStreamSynchronize(stream);
+                    lane->busy = false;
                     fallback_cursor = wave_start;
                     return false;
                 }
@@ -204,10 +219,7 @@ public:
                 wave_ok = execute_wave_serial(*lane, wave, handles);
             }
             if (!wave_ok) {
-                if (!stream && submitted_on_stream && lane->busy) {
-                    (void)hipEventSynchronize(lane->event);
-                    lane->busy = false;
-                }
+                drain_on_fail();
                 fallback_cursor = wave_start;
                 return false;
             }
@@ -217,12 +229,16 @@ public:
                 const size_t slab_off = static_cast<size_t>(range.host - lane->slab);
                 if (hipMemcpyAsync(range.device, lane->slab + slab_off + range.prefix, range.bytes,
                                    hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    drain_on_fail();
                     fallback_cursor = wave_start;
                     return false;
                 }
                 submitted_on_stream = true;
             }
             if (hipEventRecord(lane->event, stream) != hipSuccess) {
+                (void)hipGetLastError();
+                drain_on_fail();
                 fallback_cursor = wave_start;
                 return false;
             }
@@ -1257,6 +1273,65 @@ TenzzaStatus execute(const Request *requests, uint32_t count, hipStream_t stream
 }
 
 } // namespace
+
+bool ProbeGdsCuFile(int32_t device_id) noexcept {
+    if (device_id < 0) return false;
+    try {
+        return select_transport() == TENZZA_IO_TRANSPORT_GDS_CUFILE;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool TryGdsReadBatchDirect(const Request *requests,
+                           uint32_t count,
+                           TenzzaStream stream,
+                           int32_t device_id) noexcept {
+    if (device_id < 0 || count == 0u || requests == nullptr) return false;
+    try {
+        if (select_transport() != TENZZA_IO_TRANSPORT_GDS_CUFILE) return false;
+        constexpr uint64_t max_offset = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+        int32_t last_direct_fd = -1;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const auto &req = requests[i];
+            if (req.flags != 0u || req.byte_length == 0ULL || req.fd < 0 || req.d_dst_buf == nullptr) {
+                return false;
+            }
+            if (req.file_offset > max_offset || req.byte_length > max_offset - req.file_offset ||
+                req.byte_length > UINTPTR_MAX - reinterpret_cast<uintptr_t>(req.d_dst_buf)) {
+                return false;
+            }
+            if (req.fd != last_direct_fd) {
+#ifdef O_DIRECT
+                const int fl = ::fcntl(req.fd, F_GETFL);
+                if (fl < 0 || (fl & O_DIRECT) == 0) return false;
+                last_direct_fd = req.fd;
+#else
+                return false;
+#endif
+            }
+        }
+
+        DeviceScope scope;
+        if (!scope.select(device_id)) return false;
+
+        hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if (hip_stream && hipStreamIsCapturing(hip_stream, &capture) != hipSuccess) return false;
+        if (capture != hipStreamCaptureStatusNone) return false;
+
+        Cursor cursor(requests, count);
+        Cursor fallback_cursor = cursor;
+        const bool ok = direct_reader().read_batch(cursor, hip_stream, device_id, fallback_cursor);
+        if (!ok && hip_stream != nullptr) {
+            (void)hipStreamSynchronize(hip_stream);
+        }
+        return ok;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace tenzza::storage::lakehouse
 
 extern "C" int32_t tenzza_lakehouse_io_probe_transport(int32_t device_id) {

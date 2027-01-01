@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pluggable Coalescing Host I/O & Async DMA Proxy for TenzzaDB GPU-Based Scheduler.
-// Supports Linux raw io_uring (with O_DIRECT + EINVAL buffered fallback), pread fallback,
-// optional cuFile GDS probe, adjacent sub-page coalescing, multi-span & outer-decompressed
-// sub-page assembly across all 6 TzdbSubPageLayoutKind layouts, and unified spill backing.
+// Pluggable Zero-Bounce 3-Lane Coalescing Host I/O & Async DMA Proxy for TenzzaDB
+// GPU-Based Scheduler.
+//   Lane 1 (worker_): SQ drain, span coalescing, dynamic dlopen GDS cuFile fast path,
+//                     batched Linux raw io_uring (IORING_OP_READ) directly into
+//                     4 KiB-aligned pinned host I/O slabs, and spill/unspill batching.
+//   Lane 2 (codec_pool): Persistent parallel outer-block decompression (ZSTD/LZ4/
+//                     SNAPPY/RANS) directly into pinned staging & parallel LZ4 spill codecs.
+//   Lane 3 (dma_worker_): Dual non-blocking async DMA streams (s_dma_[0..1]), zero-bounce
+//                     direct H2D DMA from pinned I/O slabs, out-of-order event polling & CQE emit.
+//   Spill Writer (spill_worker_): Dedicated non-blocking D2H stream, early post-D2H CQE release,
+//                     parallel LZ4 compression, Tier-1 host arena + Tier-2 io_uring writes.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (zero raw cuda* APIs, zero stream-0 sync).
 
 #include "pipeline/gpu_scheduler/host_io_proxy.hpp"
@@ -11,6 +18,7 @@
 #include "runtime/cancellation.hpp"
 #include "runtime/primitives_internal.hpp"
 #include "runtime/stream_scoped_buf.hpp"
+#include "storage/lakehouse_io.hpp"
 #include "tenzza_storage_api.h"
 
 #include <algorithm>
@@ -20,9 +28,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include <deque>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <unistd.h>
 
 namespace tenzza::pipeline::gpu_sched {
@@ -34,18 +43,18 @@ constexpr uint64_t kDefaultStagingSlotBytes = 2ULL << 20;
 constexpr uint64_t kMaxStagingSlotBytes = 64ULL << 20;
 constexpr uint32_t kMaxStagingSlots = 32u;
 constexpr uint32_t kMinStagingSlots = 4u;
+constexpr uint32_t kPinnedIoReadSlabs = 2u;
+constexpr uint32_t kPinnedSpillXferSlabs = 32u;
+constexpr uint32_t kMaxSpillBatchItems = 16u;
 constexpr uint32_t kMaxCoalesceRunItems = 16u;
-constexpr uint64_t kMaxExtSubBatchRawBytes = 32ULL << 20;
-constexpr uint64_t kStagingSoftFlushBytes = 1ULL << 20;
-constexpr uint32_t kInvalidSpanId = 0xFFFFFFFFu;
+constexpr uint64_t kMaxExtSubBatchRawBytes = 16ULL << 20;
+constexpr uint64_t kStagingSoftFlushBytes = 4ULL << 20;
+constexpr uint64_t kTier2ReadaheadBudgetBytes = 12ULL << 20;
+constexpr uint32_t kTier2ReadaheadMaxSlabs = 12u;
+constexpr uint32_t kInvalidSpanId = kProxyInvalidSpanId;
 
-inline uint64_t AlignDown4K(uint64_t v) noexcept {
-    return IoAlignDown4K(v);
-}
-
-inline uint64_t AlignUp4K(uint64_t v) noexcept {
-    return IoAlignUp4K(v);
-}
+inline uint64_t AlignDown4K(uint64_t v) noexcept { return IoAlignDown4K(v); }
+inline uint64_t AlignUp4K(uint64_t v) noexcept { return IoAlignUp4K(v); }
 
 struct ProxyExtRegistry {
     std::mutex mu;
@@ -79,17 +88,205 @@ void ClearProxyExtendedMeta(const HostIoProxy *proxy) {
     auto &reg = GetProxyExtRegistry();
     std::lock_guard<std::mutex> lk(reg.mu);
     reg.staged_meta.erase(proxy);
-    reg.active_state.erase(proxy);
+    auto it = reg.active_state.find(proxy);
+    if (it != reg.active_state.end()) {
+        if (it->second) {
+            it->second->ClearCaches();
+            it->second->active = false;
+        }
+        reg.active_state.erase(it);
+    }
 }
 
 struct HostIoProxy::UringState {
     IoUringBatchEngine eng;
-
-    bool Init(uint32_t depth) { return eng.Init(depth); }
-    void Close() { eng.Close(); }
     bool Ready() const noexcept { return eng.Ready(); }
-    int ReadSync(int fd, void *buf, uint32_t len, uint64_t off, ssize_t &got_out) {
-        return eng.ReadSync(fd, buf, len, off, got_out);
+    bool Init(uint32_t entries) noexcept { return eng.Init(entries); }
+    void Close() noexcept { eng.Close(); }
+    int ReadSync(int fd, void *buf, uint32_t len, uint64_t offset, ssize_t &got_out) noexcept {
+        return eng.ReadSync(fd, buf, len, offset, got_out);
+    }
+};
+
+struct HostIoProxy::PipelineState {
+    HostCodecThreadPool codec_pool;
+
+    // Lane 1 dedicated non-blocking streams (zero contention with Lane 3 s_dma_[0..1]).
+    hipStream_t s_spill_d2h = nullptr;
+    hipStream_t s_lane1_aux = nullptr;
+
+    // Zero-bounce pinned I/O read slab ring (shared between Lane 1 read & Lane 3 H2D DMA).
+    std::mutex io_slab_mu;
+    std::condition_variable io_slab_cv;
+    std::array<PinnedHostIoSlab, kPinnedIoReadSlabs> io_slabs;
+    std::vector<uint32_t> free_io_slabs;
+
+    // Pre-allocated pinned spill/unspill transfer ring (0 per-slab hipHostMalloc in hot loops).
+    std::mutex xfer_mu;
+    std::condition_variable xfer_cv;
+    std::array<PinnedHostIoSlab, kPinnedSpillXferSlabs> xfer_slabs;
+    std::vector<uint32_t> free_xfer_slabs;
+
+    // Lane 1 -> Lane 3 queue & barrier synchronization.
+    std::mutex lane3_mu;
+    std::condition_variable lane3_cv;
+    std::condition_variable lane3_barrier_cv;
+    std::deque<Lane3Job> lane3_queue;
+    uint64_t next_barrier_id = 1ULL;
+    uint64_t completed_barrier_id = 0ULL;
+
+    // Lane 3 pending async completions (owned by dma_worker_, except gds_free_events under lane3_mu).
+    std::vector<uint32_t> dma_pending_io_slabs;
+    std::vector<PendingUnspillBatch> dma_pending_unspills;
+    std::vector<PendingGdsBatch> dma_pending_gds;
+    std::vector<hipEvent_t> gds_free_events;
+
+    // Async spill write queue (Lane 1 -> spill_worker_).
+    std::mutex spill_q_mu;
+    std::condition_variable spill_q_cv;
+    std::condition_variable spill_done_cv;
+    std::deque<SpillWriteJob> spill_queue;
+    uint64_t inflight_spill_jobs = 0ULL;
+
+    std::thread dma_worker;
+    std::thread spill_worker;
+    std::atomic<bool> stop_spill{false};
+    std::atomic<bool> stop_lane3{false};
+
+    PipelineState() {
+        free_io_slabs.reserve(kPinnedIoReadSlabs);
+        for (uint32_t i = 0u; i < kPinnedIoReadSlabs; ++i) free_io_slabs.push_back(i);
+        free_xfer_slabs.reserve(kPinnedSpillXferSlabs);
+        for (uint32_t i = 0u; i < kPinnedSpillXferSlabs; ++i) free_xfer_slabs.push_back(i);
+    }
+
+    // Locks each condition variable's mutex after caller mutated stop/abort flags
+    // so waking threads cannot suffer a lost-wakeup race.
+    void NotifyAllWaitersLocked() {
+        { std::lock_guard<std::mutex> lk(io_slab_mu); }
+        io_slab_cv.notify_all();
+        { std::lock_guard<std::mutex> lk(xfer_mu); }
+        xfer_cv.notify_all();
+        { std::lock_guard<std::mutex> lk(lane3_mu); }
+        lane3_cv.notify_all();
+        { std::lock_guard<std::mutex> lk(spill_q_mu); }
+        spill_q_cv.notify_all();
+    }
+
+    uint32_t AcquireIoSlab(const std::atomic<bool> &stop_sess,
+                           const std::atomic<bool> &stop_wrk) {
+        std::unique_lock<std::mutex> lk(io_slab_mu);
+        io_slab_cv.wait(lk, [&]() {
+            return !free_io_slabs.empty() || stop_sess.load(std::memory_order_acquire) ||
+                   stop_wrk.load(std::memory_order_acquire);
+        });
+        if (free_io_slabs.empty() || stop_sess.load(std::memory_order_acquire) ||
+            stop_wrk.load(std::memory_order_acquire)) {
+            return kInvalidSpanId;
+        }
+        const uint32_t idx = free_io_slabs.back();
+        free_io_slabs.pop_back();
+        io_slabs[idx].pending_cqes.clear();
+        io_slabs[idx].pending_bytes.clear();
+        return idx;
+    }
+
+    void ReleaseIoSlab(uint32_t idx) {
+        if (idx >= kPinnedIoReadSlabs) return;
+        {
+            std::lock_guard<std::mutex> lk(io_slab_mu);
+            io_slabs[idx].pending_cqes.clear();
+            io_slabs[idx].pending_bytes.clear();
+            free_io_slabs.push_back(idx);
+        }
+        io_slab_cv.notify_one();
+    }
+
+    bool AcquireXferSlabs(size_t count, std::vector<uint32_t> &out,
+                          const std::atomic<bool> &stop_sess,
+                          const std::atomic<bool> &stop_wrk) {
+        out.clear();
+        if (count == 0u || count > kPinnedSpillXferSlabs) return false;
+        out.reserve(count);
+        std::unique_lock<std::mutex> lk(xfer_mu);
+        xfer_cv.wait(lk, [&]() {
+            return free_xfer_slabs.size() >= count ||
+                   stop_sess.load(std::memory_order_acquire) ||
+                   stop_wrk.load(std::memory_order_acquire);
+        });
+        if (free_xfer_slabs.size() < count || stop_sess.load(std::memory_order_acquire) ||
+            stop_wrk.load(std::memory_order_acquire)) {
+            return false;
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            out.push_back(free_xfer_slabs.back());
+            free_xfer_slabs.pop_back();
+        }
+        return true;
+    }
+
+    void ReleaseXferSlabs(const std::vector<uint32_t> &slots) {
+        if (slots.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(xfer_mu);
+            for (uint32_t s : slots) {
+                if (s < kPinnedSpillXferSlabs) free_xfer_slabs.push_back(s);
+            }
+        }
+        xfer_cv.notify_all();
+    }
+
+    // Pre-allocates ALL pinned I/O slabs, spill/unspill xfer slabs, and GDS events
+    // strictly BEFORE a wave kernel launches (CUDA/HIP hipHostFree synchronizes the
+    // entire device context and MUST NEVER run while a persistent wave kernel is active!).
+    bool EnsurePreallocatedSlabs(uint64_t min_io_bytes, uint64_t spill_slab_bytes,
+                                 int32_t device_id) noexcept {
+        const uint64_t io_base = (spill_slab_bytes > 0ULL)
+                                     ? std::max<uint64_t>(4ULL << 20, min_io_bytes + (2ULL << 20))
+                                     : std::max<uint64_t>(kMaxExtSubBatchRawBytes + (6ULL << 20),
+                                                          min_io_bytes + (4ULL << 20));
+        const size_t io_need = static_cast<size_t>(AlignUp4K(
+            std::min<uint64_t>(kMaxStagingSlotBytes, io_base)));
+        for (auto &s : io_slabs) if (!s.Ensure(io_need, device_id)) return false;
+        if (spill_slab_bytes > 0ULL) {
+            const size_t xfer_need = static_cast<size_t>(AlignUp4K(
+                std::max<uint64_t>(64ULL << 10, std::min<uint64_t>(spill_slab_bytes, 4ULL << 20))));
+            for (auto &s : xfer_slabs) if (!s.Ensure(xfer_need, device_id)) return false;
+        }
+        tenzza::runtime::ScopedFenceDeviceGuard dg(device_id);
+        if (!dg.ok) return false;
+        while (gds_free_events.size() < 16u) {
+            hipEvent_t ev = nullptr;
+            if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess || !ev) {
+                (void)hipGetLastError(); return false;
+            }
+            gds_free_events.push_back(ev);
+        }
+        return true;
+    }
+
+    void ReleaseAllPinned(int32_t device_id) noexcept {
+        tenzza::runtime::ScopedFenceDeviceGuard dg(device_id);
+        if (s_spill_d2h != nullptr) {
+            tenzza::runtime::SyncStreamOnDevice(device_id, s_spill_d2h);
+            (void)hipStreamDestroy(s_spill_d2h);
+            s_spill_d2h = nullptr;
+        }
+        if (s_lane1_aux != nullptr) {
+            tenzza::runtime::SyncStreamOnDevice(device_id, s_lane1_aux);
+            (void)hipStreamDestroy(s_lane1_aux);
+            s_lane1_aux = nullptr;
+        }
+        for (auto &s : io_slabs) s.Release(device_id);
+        for (auto &s : xfer_slabs) s.Release(device_id);
+        for (hipEvent_t ev : gds_free_events) {
+            if (ev != nullptr) (void)hipEventDestroy(ev);
+        }
+        gds_free_events.clear();
+        for (auto &gb : dma_pending_gds) {
+            if (gb.dma_ev != nullptr) (void)hipEventDestroy(gb.dma_ev);
+        }
+        dma_pending_gds.clear();
     }
 };
 
@@ -97,10 +294,7 @@ bool HostIoProxy::ProbeIoUring() noexcept {
 #ifdef TENZZA_GPUSCHED_HAS_IO_URING
     struct io_uring_params p{};
     const int fd = static_cast<int>(::syscall(SYS_io_uring_setup, 16u, &p));
-    if (fd >= 0) {
-        ::close(fd);
-        return true;
-    }
+    if (fd >= 0) { ::close(fd); return true; }
     return false;
 #else
     return false;
@@ -108,57 +302,41 @@ bool HostIoProxy::ProbeIoUring() noexcept {
 }
 
 bool HostIoProxy::ProbeGds(int32_t device_id) noexcept {
-    return tenzza_lakehouse_io_probe_transport(device_id) ==
-           static_cast<int32_t>(TENZZA_IO_TRANSPORT_GDS_CUFILE);
+    return tenzza::storage::lakehouse::ProbeGdsCuFile(device_id);
 }
 
 HostIoProxy::HostIoProxy() = default;
-
-HostIoProxy::~HostIoProxy() {
-    Shutdown();
-}
+HostIoProxy::~HostIoProxy() { Shutdown(); }
 
 int32_t HostIoProxy::Init(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg) {
     if (initialized_) return TENZZA_PRIM_OK;
     device_id_ = device_id;
     cfg_ = cfg;
 
-    // Floor to kDefaultSqRingCapacity (2048 -> ~192 KiB < 256 KiB Spec cap) and
-    // kDefaultMaxInFlightIos (256) so callers passing legacy defaults (1024/64) still feed
-    // multi-RG coalesced io_uring batches without changing external adapter configs.
     const uint32_t req_cap = (cfg_.sq_ring_capacity == 0u) ? kDefaultSqRingCapacity : cfg_.sq_ring_capacity;
     uint32_t cap = NextPow2U32(std::max<uint32_t>(req_cap, kDefaultSqRingCapacity));
     if (cap > kMaxSqRingCapacity) cap = kMaxSqRingCapacity;
     ring_cap_ = cap;
     ring_mask_ = cap - 1u;
 
-    if (cfg_.max_in_flight_ios < kDefaultMaxInFlightIos) {
-        cfg_.max_in_flight_ios = kDefaultMaxInFlightIos;
-    }
+    if (cfg_.max_in_flight_ios < kDefaultMaxInFlightIos) cfg_.max_in_flight_ios = kDefaultMaxInFlightIos;
     if (cfg_.max_in_flight_ios > 512u) cfg_.max_in_flight_ios = 512u;
     if (cfg_.host_spill_cap_bytes == 0ULL) cfg_.host_spill_cap_bytes = 256ULL << 20;
     if (cfg_.spill_temp_dir != nullptr && cfg_.spill_temp_dir[0] != '\0') {
         spill_dir_ = cfg_.spill_temp_dir;
     } else {
         const char *env_dir = std::getenv("TENZZA_SPILL_DIR");
-        if (env_dir != nullptr && env_dir[0] != '\0') {
-            spill_dir_ = env_dir;
-        } else {
-            spill_dir_ = "/tmp";
-        }
+        spill_dir_ = (env_dir != nullptr && env_dir[0] != '\0') ? env_dir : "/tmp";
     }
 
     tenzza::runtime::ScopedFenceDeviceGuard dev_guard(device_id_);
     if (!dev_guard.ok) return TENZZA_PRIM_ERR_INVALID_ARG;
 
-    if (hipHostMalloc(&h_hdr_, sizeof(MappedRingHeader), hipHostMallocMapped) != hipSuccess ||
-        h_hdr_ == nullptr ||
+    if (hipHostMalloc(&h_hdr_, sizeof(MappedRingHeader), hipHostMallocMapped) != hipSuccess || !h_hdr_ ||
         hipHostMalloc(&h_sq_, static_cast<size_t>(ring_cap_) * sizeof(GpuIoSqEntry),
-                      hipHostMallocMapped) != hipSuccess ||
-        h_sq_ == nullptr ||
+                      hipHostMallocMapped) != hipSuccess || !h_sq_ ||
         hipHostMalloc(&h_cq_, static_cast<size_t>(ring_cap_) * sizeof(GpuIoCqEntry),
-                      hipHostMallocMapped) != hipSuccess ||
-        h_cq_ == nullptr) {
+                      hipHostMallocMapped) != hipSuccess || !h_cq_) {
         (void)hipGetLastError();
         Shutdown();
         return TENZZA_PRIM_ERR_DEVICE_ALLOC;
@@ -178,7 +356,19 @@ int32_t HostIoProxy::Init(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg
         return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     }
 
-    if (hipStreamCreateWithFlags(&s_dma_, hipStreamNonBlocking) != hipSuccess || s_dma_ == nullptr) {
+    for (int i = 0; i < 2; ++i) {
+        if (hipStreamCreateWithFlags(&s_dma_[i], hipStreamNonBlocking) != hipSuccess || !s_dma_[i]) {
+            (void)hipGetLastError();
+            Shutdown();
+            return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        }
+    }
+
+    pipe_ = new PipelineState();
+    if (hipStreamCreateWithFlags(&pipe_->s_spill_d2h, hipStreamNonBlocking) != hipSuccess ||
+        !pipe_->s_spill_d2h ||
+        hipStreamCreateWithFlags(&pipe_->s_lane1_aux, hipStreamNonBlocking) != hipSuccess ||
+        !pipe_->s_lane1_aux) {
         (void)hipGetLastError();
         Shutdown();
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
@@ -186,34 +376,54 @@ int32_t HostIoProxy::Init(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg
 
     uring_ = new UringState();
     const uint32_t uring_depth = NextPow2U32(std::max<uint32_t>(256u, cfg_.max_in_flight_ios));
-    if (uring_->Init(uring_depth)) {
-        transport_kind_ = TENZZA_GPUSCHED_TRANSPORT_IO_URING;
-    } else {
-        transport_kind_ = TENZZA_GPUSCHED_TRANSPORT_PREAD;
-    }
+    const bool uring_ok = uring_->Init(uring_depth);
+    gds_available_ = (cfg_.prefer_o_direct != 0u) && ProbeGds(device_id_);
+    transport_kind_ = gds_available_ ? TENZZA_GPUSCHED_TRANSPORT_GDS
+                                     : (uring_ok ? TENZZA_GPUSCHED_TRANSPORT_IO_URING
+                                                 : TENZZA_GPUSCHED_TRANSPORT_PREAD);
 
     stop_worker_.store(false, std::memory_order_release);
     session_active_ = false;
     session_stop_req_.store(false, std::memory_order_release);
     session_quiesced_ = true;
     initialized_ = true;
+
+    pipe_->dma_worker = std::thread(&HostIoProxy::DmaWorkerLoop, this);
+    pipe_->spill_worker = std::thread(&HostIoProxy::SpillWorkerLoop, this);
     worker_ = std::thread(&HostIoProxy::WorkerLoop, this);
     return TENZZA_PRIM_OK;
 }
 
 void HostIoProxy::Shutdown() {
-    if (worker_.joinable()) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            session_stop_req_.store(true, std::memory_order_release);
-            stop_worker_.store(true, std::memory_order_release);
-            if (h_hdr_ != nullptr) {
-                __atomic_store_n(&h_hdr_->host_shutdown, 1u, __ATOMIC_RELEASE);
-                __atomic_store_n(&h_hdr_->host_abort_flag, 1u, __ATOMIC_RELEASE);
-            }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        session_stop_req_.store(true, std::memory_order_release);
+        stop_worker_.store(true, std::memory_order_release);
+        if (h_hdr_ != nullptr) {
+            __atomic_store_n(&h_hdr_->host_shutdown, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&h_hdr_->host_abort_flag, 1u, __ATOMIC_RELEASE);
         }
-        cv_.notify_all();
-        worker_.join();
+    }
+    cv_.notify_all();
+    if (pipe_ != nullptr) pipe_->NotifyAllWaitersLocked();
+
+    // Sequential per-lane teardown: worker_ drains spill_worker & dma_worker barriers
+    // while downstream lanes remain alive, eliminating active-session Shutdown() deadlocks.
+    if (worker_.joinable()) worker_.join();
+    if (pipe_ != nullptr) {
+        {
+            std::lock_guard<std::mutex> lk(pipe_->spill_q_mu);
+            pipe_->stop_spill.store(true, std::memory_order_release);
+        }
+        pipe_->spill_q_cv.notify_all();
+        if (pipe_->spill_worker.joinable()) pipe_->spill_worker.join();
+        {
+            std::lock_guard<std::mutex> lk(pipe_->lane3_mu);
+            pipe_->stop_lane3.store(true, std::memory_order_release);
+        }
+        pipe_->lane3_cv.notify_all();
+        if (pipe_->dma_worker.joinable()) pipe_->dma_worker.join();
+        pipe_->codec_pool.Shutdown();
     }
 
     ClearProxyExtendedMeta(this);
@@ -221,71 +431,53 @@ void HostIoProxy::Shutdown() {
     ReleaseAllSpillRecords();
 
     tenzza::runtime::ScopedFenceDeviceGuard dev_guard(device_id_);
-    if (s_dma_ != nullptr) {
-        tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
+    for (int i = 0; i < 2; ++i) {
+        if (s_dma_[i] != nullptr) tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_[i]);
     }
     ReleaseStagingPool();
-
-    if (s_dma_ != nullptr) {
-        (void)hipStreamDestroy(s_dma_);
-        s_dma_ = nullptr;
+    if (pipe_ != nullptr) {
+        pipe_->ReleaseAllPinned(device_id_);
+        delete pipe_;
+        pipe_ = nullptr;
     }
-    if (uring_ != nullptr) {
-        uring_->Close();
-        delete uring_;
-        uring_ = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        if (s_dma_[i] != nullptr) {
+            (void)hipStreamDestroy(s_dma_[i]);
+            s_dma_[i] = nullptr;
+        }
     }
-    if (h_cq_ != nullptr) {
-        (void)hipHostFree(h_cq_);
-        h_cq_ = nullptr;
-        d_cq_ = nullptr;
-    }
-    if (h_sq_ != nullptr) {
-        (void)hipHostFree(h_sq_);
-        h_sq_ = nullptr;
-        d_sq_ = nullptr;
-    }
-    if (h_hdr_ != nullptr) {
-        (void)hipHostFree(h_hdr_);
-        h_hdr_ = nullptr;
-        d_hdr_ = nullptr;
-    }
+    if (uring_ != nullptr) { uring_->Close(); delete uring_; uring_ = nullptr; }
+    if (h_cq_ != nullptr) { (void)hipHostFree(h_cq_); h_cq_ = nullptr; d_cq_ = nullptr; }
+    if (h_sq_ != nullptr) { (void)hipHostFree(h_sq_); h_sq_ = nullptr; d_sq_ = nullptr; }
+    if (h_hdr_ != nullptr) { (void)hipHostFree(h_hdr_); h_hdr_ = nullptr; d_hdr_ = nullptr; }
     initialized_ = false;
 }
 
 int32_t HostIoProxy::EnsureStagingPool(uint64_t min_slot_bytes) {
     const uint64_t need_bytes = AlignUp4K(
         std::max<uint64_t>(kDefaultStagingSlotBytes, min_slot_bytes + 65536ULL));
-    if (need_bytes > kMaxStagingSlotBytes) {
-        return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
-    }
-    if (staging_base_ != nullptr && staging_slot_bytes_ >= need_bytes) {
-        return TENZZA_PRIM_OK;
-    }
+    if (need_bytes > kMaxStagingSlotBytes) return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
+    if (staging_base_ != nullptr && staging_slot_bytes_ >= need_bytes) return TENZZA_PRIM_OK;
 
     ReleaseStagingPool();
     tenzza::runtime::ScopedFenceDeviceGuard dev_guard(device_id_);
     if (!dev_guard.ok) return TENZZA_PRIM_ERR_INVALID_ARG;
 
-    uint32_t count = std::min<uint32_t>(cfg_.max_in_flight_ios, kMaxStagingSlots);
-    if (count < kMinStagingSlots) count = kMinStagingSlots;
+    uint32_t count = std::max<uint32_t>(kMinStagingSlots,
+                                        std::min<uint32_t>(cfg_.max_in_flight_ios, kMaxStagingSlots));
     while (count > kMinStagingSlots && static_cast<uint64_t>(count) * need_bytes > (64ULL << 20)) {
         count /= 2u;
     }
-
     while (count >= 2u) {
         const size_t total = static_cast<size_t>(count) * static_cast<size_t>(need_bytes) + kAlign4K;
-        if (hipHostMalloc(&staging_base_, total, hipHostMallocDefault) == hipSuccess &&
-            staging_base_ != nullptr) {
+        if (hipHostMalloc(&staging_base_, total, hipHostMallocDefault) == hipSuccess && staging_base_) {
             break;
         }
         (void)hipGetLastError();
         staging_base_ = nullptr;
         count /= 2u;
     }
-    if (staging_base_ == nullptr) {
-        return TENZZA_PRIM_ERR_DEVICE_ALLOC;
-    }
+    if (staging_base_ == nullptr) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
 
     const uintptr_t aligned_addr =
         (reinterpret_cast<uintptr_t>(staging_base_) + (kAlign4K - 1u)) &
@@ -314,54 +506,44 @@ int32_t HostIoProxy::EnsureStagingPool(uint64_t min_slot_bytes) {
 
 void HostIoProxy::ReleaseStagingPool() {
     for (auto &slot : staging_slots_) {
-        if (slot.dma_ev != nullptr) {
-            (void)hipEventDestroy(slot.dma_ev);
-            slot.dma_ev = nullptr;
-        }
+        if (slot.dma_ev != nullptr) { (void)hipEventDestroy(slot.dma_ev); slot.dma_ev = nullptr; }
     }
     staging_slots_.clear();
     free_staging_.clear();
     dma_pending_.clear();
-    if (staging_base_ != nullptr) {
-        (void)hipHostFree(staging_base_);
-        staging_base_ = nullptr;
-    }
+    if (staging_base_ != nullptr) { (void)hipHostFree(staging_base_); staging_base_ = nullptr; }
     staging_slot_bytes_ = 0ULL;
     staging_slot_count_ = 0u;
 }
 
 void HostIoProxy::ClearSessionCaches() {
     for (const auto &kv : buffered_fds_) {
-        if (kv.second >= 0) {
-            ::close(kv.second);
-        }
+        if (kv.second >= 0) ::close(kv.second);
     }
     buffered_fds_.clear();
     for_bp_hdr_cache_.clear();
+    seen_spill_ids_.clear();
+    next_spill_id_ = 1ULL;
 }
 
 void HostIoProxy::ReleaseAllSpillRecords() {
-    for (auto &kv : spill_records_) {
-        if (kv.second.pinned_buf != nullptr) {
-            (void)hipHostFree(kv.second.pinned_buf);
-            kv.second.pinned_buf = nullptr;
-        }
-        if (kv.second.tmp_fd >= 0) {
-            ::close(kv.second.tmp_fd);
-            kv.second.tmp_fd = -1;
-        }
-    }
-    spill_records_.clear();
-    pinned_spill_used_ = 0ULL;
-    if (ProxyExtSessionState *ext = GetActiveExtState(this)) {
-        ext->CloseSpillFile();
-    }
+    seen_spill_ids_.clear();
+    if (ProxyExtSessionState *ext = GetActiveExtState(this)) ext->CloseSpillFile();
 }
 
 int32_t HostIoProxy::BeginQuerySession(const ProxySessionMeta &meta) {
     if (!initialized_) return TENZZA_PRIM_ERR_INVALID_ARG;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this]() { return session_quiesced_; });
+    }
     const int32_t st_rc = EnsureStagingPool(meta.min_staging_slot_bytes);
     if (st_rc != TENZZA_PRIM_OK) return st_rc;
+    if (pipe_ == nullptr ||
+        !pipe_->EnsurePreallocatedSlabs(meta.min_staging_slot_bytes, meta.spill_slab_bytes,
+                                        device_id_)) {
+        return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+    }
 
     {
         std::unique_lock<std::mutex> lk(mu_);
@@ -369,8 +551,6 @@ int32_t HostIoProxy::BeginQuerySession(const ProxySessionMeta &meta) {
 
         ClearSessionCaches();
         ReleaseAllSpillRecords();
-
-        // Bind any staged ProxyExtendedMeta into per-session state before waking worker.
         {
             auto &reg = GetProxyExtRegistry();
             std::lock_guard<std::mutex> rlk(reg.mu);
@@ -391,12 +571,12 @@ int32_t HostIoProxy::BeginQuerySession(const ProxySessionMeta &meta) {
         session_meta_ = meta;
         sq_head_local_ = 0u;
         cq_tail_local_ = 0u;
-        session_coalesced_ios_ = 0ULL;
-        session_spill_bytes_ = 0ULL;
-        session_unspill_bytes_ = 0ULL;
-        session_io_errors_ = 0u;
-        session_last_errno_ = 0;
-        session_aborted_ = false;
+        session_coalesced_ios_.store(0ULL, std::memory_order_relaxed);
+        session_spill_bytes_.store(0ULL, std::memory_order_relaxed);
+        session_unspill_bytes_.store(0ULL, std::memory_order_relaxed);
+        session_io_errors_.store(0u, std::memory_order_relaxed);
+        session_last_errno_.store(0, std::memory_order_relaxed);
+        session_aborted_.store(false, std::memory_order_relaxed);
 
         std::memset(h_sq_, 0, static_cast<size_t>(ring_cap_) * sizeof(GpuIoSqEntry));
         std::memset(h_cq_, 0, static_cast<size_t>(ring_cap_) * sizeof(GpuIoCqEntry));
@@ -425,16 +605,20 @@ ProxySessionSummary HostIoProxy::EndQuerySession() {
     ProxySessionSummary summary{};
     if (!initialized_) return summary;
     {
-        std::unique_lock<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(mu_);
         session_stop_req_.store(true, std::memory_order_release);
-        cv_.notify_all();
+    }
+    cv_.notify_all();
+    if (pipe_ != nullptr) pipe_->NotifyAllWaitersLocked();
+    {
+        std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [this]() { return session_quiesced_; });
-        summary.coalesced_ios = session_coalesced_ios_;
-        summary.spill_bytes = session_spill_bytes_;
-        summary.unspill_bytes = session_unspill_bytes_;
-        summary.io_error_count = session_io_errors_;
-        summary.last_host_errno = session_last_errno_;
-        summary.aborted = session_aborted_;
+        summary.coalesced_ios = session_coalesced_ios_.load(std::memory_order_acquire);
+        summary.spill_bytes = session_spill_bytes_.load(std::memory_order_acquire);
+        summary.unspill_bytes = session_unspill_bytes_.load(std::memory_order_acquire);
+        summary.io_error_count = session_io_errors_.load(std::memory_order_acquire);
+        summary.last_host_errno = session_last_errno_.load(std::memory_order_acquire);
+        summary.aborted = session_aborted_.load(std::memory_order_acquire);
     }
     ClearProxyExtendedMeta(this);
     ClearSessionCaches();
@@ -454,22 +638,17 @@ int HostIoProxy::GetBufferedFd(int fd) {
     if (fd < 0) return -1;
     auto it = buffered_fds_.find(fd);
     if (it != buffered_fds_.end()) return it->second;
-
     const int fl = ::fcntl(fd, F_GETFL);
     if (fl < 0) return -1;
 #ifdef O_DIRECT
-    if ((fl & O_DIRECT) == 0) {
-        return -1;
-    }
+    if ((fl & O_DIRECT) == 0) return -1;
 #else
     return -1;
 #endif
     char proc_path[64];
     std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
     const int bfd = ::open(proc_path, O_RDONLY);
-    if (bfd >= 0) {
-        buffered_fds_[fd] = bfd;
-    }
+    if (bfd >= 0) buffered_fds_[fd] = bfd;
     return bfd;
 }
 
@@ -478,26 +657,15 @@ bool HostIoProxy::ExecuteReadSpan(int fd, uint64_t file_off, uint64_t byte_len,
                                   uint64_t &prefix_out, int &err_out) {
     prefix_out = 0ULL;
     err_out = 0;
-    if (fd < 0) {
-        err_out = EBADF;
-        return false;
-    }
+    if (fd < 0) { err_out = EBADF; return false; }
     if (byte_len == 0ULL) return true;
-    if (!IsValidIoRange(file_off, byte_len)) {
-        err_out = EINVAL;
-        return false;
-    }
-
+    if (!IsValidIoRange(file_off, byte_len)) { err_out = EINVAL; return false; }
     const uint64_t aligned_off = AlignDown4K(file_off);
     const uint64_t prefix = file_off - aligned_off;
     const uint64_t aligned_len = AlignUp4K(prefix + byte_len);
-    if (aligned_len > dst_cap) {
-        err_out = ENOBUFS;
-        return false;
-    }
+    if (aligned_len > dst_cap) { err_out = ENOBUFS; return false; }
 
-    auto read_once = [&](int target_fd, uint64_t off, uint64_t len, uint8_t *buf,
-                         ssize_t &got) -> int {
+    auto read_once = [&](int target_fd, uint64_t off, uint64_t len, uint8_t *buf, ssize_t &got) -> int {
         if (uring_ != nullptr && uring_->Ready() && len <= 0x7FFFF000ULL) {
             return uring_->ReadSync(target_fd, buf, static_cast<uint32_t>(len), off, got);
         }
@@ -511,21 +679,13 @@ bool HostIoProxy::ExecuteReadSpan(int fd, uint64_t file_off, uint64_t byte_len,
     };
 
     int active_fd = fd;
-    uint64_t cur_off = aligned_off;
-    uint64_t cur_len = aligned_len;
-    uint64_t target_min = prefix + byte_len;
-    uint64_t filled = 0ULL;
+    uint64_t cur_off = aligned_off, cur_len = aligned_len, target_min = prefix + byte_len, filled = 0ULL;
     bool switched_buffered = false;
-
     while (filled < target_min) {
         ssize_t got = 0;
-        const int rc = read_once(active_fd, cur_off + filled, cur_len - filled,
-                                 dst_aligned + filled, got);
+        const int rc = read_once(active_fd, cur_off + filled, cur_len - filled, dst_aligned + filled, got);
         if (rc == 0) {
-            if (got <= 0) {
-                err_out = EIO;
-                return false;
-            }
+            if (got <= 0) { err_out = EIO; return false; }
             filled += static_cast<uint64_t>(got);
             continue;
         }
@@ -544,24 +704,17 @@ bool HostIoProxy::ExecuteReadSpan(int fd, uint64_t file_off, uint64_t byte_len,
         err_out = rc;
         return false;
     }
-
     prefix_out = switched_buffered ? 0ULL : prefix;
     return true;
 }
 
-bool HostIoProxy::ReadForBpHeaderCached(int fd, uint64_t chunk_off, uint8_t out_hdr[24],
-                                        int &err_out) {
+bool HostIoProxy::ReadForBpHeaderCached(int fd, uint64_t chunk_off, uint8_t out_hdr[24], int &err_out) {
     const ForBpHdrKey key{fd, chunk_off};
     auto it = for_bp_hdr_cache_.find(key);
-    if (it != for_bp_hdr_cache_.end()) {
-        std::memcpy(out_hdr, it->second.data(), 24u);
-        return true;
-    }
+    if (it != for_bp_hdr_cache_.end()) { std::memcpy(out_hdr, it->second.data(), 24u); return true; }
     alignas(4096) uint8_t tmp_page[8192];
     uint64_t prefix = 0ULL;
-    if (!ExecuteReadSpan(fd, chunk_off, 24ULL, tmp_page, sizeof(tmp_page), prefix, err_out)) {
-        return false;
-    }
+    if (!ExecuteReadSpan(fd, chunk_off, 24ULL, tmp_page, sizeof(tmp_page), prefix, err_out)) return false;
     std::array<uint8_t, 24> cached{};
     std::memcpy(cached.data(), tmp_page + prefix, 24u);
     for_bp_hdr_cache_[key] = cached;
@@ -571,6 +724,7 @@ bool HostIoProxy::ReadForBpHeaderCached(int fd, uint64_t chunk_off, uint8_t out_
 
 void HostIoProxy::EmitCqe(uint32_t opcode, uint32_t item_id, uint32_t slot_idx, uint32_t col_idx,
                           uint32_t status, int32_t err_code, uint64_t bytes_done) {
+    std::lock_guard<std::mutex> lk(cq_mu_);
     const uint32_t cpos = cq_tail_local_ & ring_mask_;
     const auto wait_start = std::chrono::steady_clock::now();
     while (__atomic_load_n(&h_cq_[cpos].status, __ATOMIC_ACQUIRE) != CQ_STATUS_PENDING) {
@@ -601,125 +755,769 @@ void HostIoProxy::EmitCqe(uint32_t opcode, uint32_t item_id, uint32_t slot_idx, 
 }
 
 void HostIoProxy::HandleAbort(int32_t err_code) {
-    if (!session_aborted_) {
-        session_aborted_ = true;
-        session_last_errno_ = err_code;
+    bool expected_abort = false;
+    if (session_aborted_.compare_exchange_strong(expected_abort, true, std::memory_order_acq_rel)) {
+        session_last_errno_.store(err_code, std::memory_order_release);
     }
     if (err_code != TENZZA_PRIM_ERR_CANCELLED) {
-        ++session_io_errors_;
-        __atomic_store_n(&h_hdr_->host_io_errors, session_io_errors_, __ATOMIC_RELEASE);
+        const uint32_t errs = session_io_errors_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        __atomic_store_n(&h_hdr_->host_io_errors, errs, __ATOMIC_RELEASE);
     }
     SignalAbort(err_code);
 }
 
-void HostIoProxy::PollCompletedDmas() {
-    while (!dma_pending_.empty()) {
-        const uint32_t sidx = dma_pending_.front();
+void HostIoProxy::WaitForSpillWrites() {
+    if (pipe_ == nullptr) return;
+    std::unique_lock<std::mutex> lk(pipe_->spill_q_mu);
+    pipe_->spill_done_cv.wait(lk, [this]() {
+        return pipe_->inflight_spill_jobs == 0ULL && pipe_->spill_queue.empty();
+    });
+}
+
+void HostIoProxy::WaitForLane3Barrier() {
+    if (pipe_ == nullptr) return;
+    uint64_t bid = 0ULL;
+    {
+        std::lock_guard<std::mutex> lk(pipe_->lane3_mu);
+        bid = pipe_->next_barrier_id++;
+        Lane3Job bj{};
+        bj.kind = Lane3JobKind::kBarrier;
+        bj.barrier_id = bid;
+        pipe_->lane3_queue.push_back(std::move(bj));
+    }
+    pipe_->lane3_cv.notify_one();
+    std::unique_lock<std::mutex> lk(pipe_->lane3_mu);
+    pipe_->lane3_barrier_cv.wait(lk, [this, bid]() { return pipe_->completed_barrier_id >= bid; });
+}
+
+// ============================================================================
+// Lane 3: Dual Async DMA Streams (s_dma_[0..1]), Parallel Assembly & CQE Emit
+// ============================================================================
+
+void HostIoProxy::PollCompletedDmasLane3() {
+    auto emit_vec = [&](const std::vector<GpuIoSqEntry> &sqes, const std::vector<uint64_t> &bytes,
+                        bool ok, int32_t err) {
+        for (size_t i = 0u; i < sqes.size(); ++i) {
+            const auto &e = sqes[i];
+            EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx, ok ? CQ_STATUS_OK : CQ_STATUS_ERROR,
+                    ok ? 0 : err, ok ? bytes[i] : 0ULL);
+        }
+    };
+
+    // Out-of-order polling across both s_dma_[0..1] prevents head-of-line blocking!
+    for (size_t idx = 0u; idx < dma_pending_.size();) {
+        const uint32_t sidx = dma_pending_[idx];
         const hipError_t q = hipEventQuery(staging_slots_[sidx].dma_ev);
-        if (q == hipSuccess) {
-            dma_pending_.erase(dma_pending_.begin());
-            auto &slot = staging_slots_[sidx];
-            for (size_t i = 0u; i < slot.pending_cqes.size(); ++i) {
-                const auto &sqe = slot.pending_cqes[i];
-                EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx,
-                        CQ_STATUS_OK, 0, slot.pending_bytes[i]);
-            }
-            slot.pending_cqes.clear();
-            slot.pending_bytes.clear();
-            free_staging_.push_back(sidx);
-        } else if (q == hipErrorNotReady) {
-            ClearHipNotReadyLastError();
-            break;
+        if (q == hipErrorNotReady) { ClearHipNotReadyLastError(); ++idx; continue; }
+        const bool ok = (q == hipSuccess);
+        if (!ok) { (void)hipGetLastError(); HandleAbort(EIO); }
+        auto &slot = staging_slots_[sidx];
+        emit_vec(slot.pending_cqes, slot.pending_bytes, ok, EIO);
+        slot.pending_cqes.clear();
+        slot.pending_bytes.clear();
+        free_staging_.push_back(sidx);
+        dma_pending_.erase(dma_pending_.begin() + static_cast<ptrdiff_t>(idx));
+    }
+
+    for (size_t idx = 0u; idx < pipe_->dma_pending_io_slabs.size();) {
+        const uint32_t io_idx = pipe_->dma_pending_io_slabs[idx];
+        auto &slab = pipe_->io_slabs[io_idx];
+        const hipError_t q = hipEventQuery(slab.dma_ev);
+        if (q == hipErrorNotReady) { ClearHipNotReadyLastError(); ++idx; continue; }
+        const bool ok = (q == hipSuccess);
+        if (!ok) { (void)hipGetLastError(); HandleAbort(EIO); }
+        emit_vec(slab.pending_cqes, slab.pending_bytes, ok, EIO);
+        pipe_->ReleaseIoSlab(io_idx);
+        pipe_->dma_pending_io_slabs.erase(pipe_->dma_pending_io_slabs.begin() + static_cast<ptrdiff_t>(idx));
+    }
+
+    for (size_t idx = 0u; idx < pipe_->dma_pending_unspills.size();) {
+        auto &ub = pipe_->dma_pending_unspills[idx];
+        const hipError_t q = hipEventQuery(ub.dma_ev);
+        if (q == hipErrorNotReady) { ClearHipNotReadyLastError(); ++idx; continue; }
+        const bool ok = (q == hipSuccess);
+        if (ok) {
+            uint64_t b = 0ULL;
+            for (uint64_t v : ub.raw_bytes) b += v;
+            const uint64_t tot = session_unspill_bytes_.fetch_add(b, std::memory_order_acq_rel) + b;
+            __atomic_store_n(&h_hdr_->host_unspill_bytes, tot, __ATOMIC_RELEASE);
         } else {
             (void)hipGetLastError();
-            dma_pending_.erase(dma_pending_.begin());
             HandleAbort(EIO);
-            auto &slot = staging_slots_[sidx];
-            for (const auto &sqe : slot.pending_cqes) {
-                EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx,
-                        CQ_STATUS_ERROR, EIO, 0ULL);
-            }
-            slot.pending_cqes.clear();
-            slot.pending_bytes.clear();
-            free_staging_.push_back(sidx);
         }
+        emit_vec(ub.sqes, ub.raw_bytes, ok, EIO);
+        pipe_->ReleaseXferSlabs(ub.xfer_slots);
+        pipe_->dma_pending_unspills.erase(pipe_->dma_pending_unspills.begin() + static_cast<ptrdiff_t>(idx));
+    }
+
+    for (size_t idx = 0u; idx < pipe_->dma_pending_gds.size();) {
+        auto &gb = pipe_->dma_pending_gds[idx];
+        const hipError_t q = hipEventQuery(gb.dma_ev);
+        if (q == hipErrorNotReady) { ClearHipNotReadyLastError(); ++idx; continue; }
+        const bool ok = (q == hipSuccess);
+        if (!ok) { (void)hipGetLastError(); HandleAbort(EIO); }
+        emit_vec(gb.sqes, gb.bytes, ok, EIO);
+        {
+            std::lock_guard<std::mutex> glk(pipe_->lane3_mu);
+            pipe_->gds_free_events.push_back(gb.dma_ev);
+        }
+        pipe_->dma_pending_gds.erase(pipe_->dma_pending_gds.begin() + static_cast<ptrdiff_t>(idx));
     }
 }
 
-void HostIoProxy::DrainAllDmas() {
-    if (s_dma_ != nullptr) {
-        tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
+void HostIoProxy::DrainAllDmasLane3() {
+    for (int i = 0; i < 2; ++i) {
+        if (s_dma_[i] != nullptr) tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_[i]);
     }
+    if (pipe_->s_lane1_aux != nullptr) tenzza::runtime::SyncStreamOnDevice(device_id_, pipe_->s_lane1_aux);
     for (uint32_t sidx : dma_pending_) {
         staging_slots_[sidx].pending_cqes.clear();
         staging_slots_[sidx].pending_bytes.clear();
         free_staging_.push_back(sidx);
     }
     dma_pending_.clear();
+    for (uint32_t io_idx : pipe_->dma_pending_io_slabs) pipe_->ReleaseIoSlab(io_idx);
+    pipe_->dma_pending_io_slabs.clear();
+    for (auto &ub : pipe_->dma_pending_unspills) pipe_->ReleaseXferSlabs(ub.xfer_slots);
+    pipe_->dma_pending_unspills.clear();
+    {
+        std::lock_guard<std::mutex> glk(pipe_->lane3_mu);
+        for (auto &gb : pipe_->dma_pending_gds) pipe_->gds_free_events.push_back(gb.dma_ev);
+    }
+    pipe_->dma_pending_gds.clear();
 }
+
+void HostIoProxy::DmaWorkerLoop() {
+    (void)hipSetDevice(device_id_);
+
+    auto acquire_staging = [&]() -> uint32_t {
+        while (free_staging_.empty()) {
+            PollCompletedDmasLane3();
+            if (session_stop_req_.load(std::memory_order_acquire) ||
+                pipe_->stop_lane3.load(std::memory_order_acquire)) {
+                return kInvalidSpanId;
+            }
+            if (free_staging_.empty()) std::this_thread::yield();
+        }
+        const uint32_t sidx = free_staging_.back();
+        free_staging_.pop_back();
+        staging_slots_[sidx].pending_cqes.clear();
+        staging_slots_[sidx].pending_bytes.clear();
+        return sidx;
+    };
+
+    auto has_pending_dmas = [&]() -> bool {
+        return !dma_pending_.empty() || !pipe_->dma_pending_io_slabs.empty() ||
+               !pipe_->dma_pending_unspills.empty() || !pipe_->dma_pending_gds.empty();
+    };
+
+    auto emit_err_sqes = [&](const std::vector<GpuIoSqEntry> &sqes, int32_t err) {
+        const int32_t code = (err != 0) ? err : EIO;
+        for (const auto &e : sqes) {
+            EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx, CQ_STATUS_ERROR, code, 0ULL);
+        }
+    };
+
+    for (;;) {
+        PollCompletedDmasLane3();
+
+        Lane3Job job{};
+        bool got_job = false;
+        {
+            std::unique_lock<std::mutex> lk(pipe_->lane3_mu);
+            if (pipe_->lane3_queue.empty()) {
+                if (pipe_->stop_lane3.load(std::memory_order_acquire)) break;
+                if (has_pending_dmas()) {
+                    pipe_->lane3_cv.wait_for(lk, std::chrono::microseconds(25), [&]() {
+                        return !pipe_->lane3_queue.empty() ||
+                               pipe_->stop_lane3.load(std::memory_order_acquire);
+                    });
+                } else {
+                    pipe_->lane3_cv.wait(lk, [&]() {
+                        return !pipe_->lane3_queue.empty() ||
+                               pipe_->stop_lane3.load(std::memory_order_acquire);
+                    });
+                }
+            }
+            if (!pipe_->lane3_queue.empty()) {
+                job = std::move(pipe_->lane3_queue.front());
+                pipe_->lane3_queue.pop_front();
+                got_job = true;
+            }
+        }
+        if (!got_job) continue;
+
+        if (job.kind == Lane3JobKind::kBarrier) {
+            DrainAllDmasLane3();
+            {
+                std::lock_guard<std::mutex> lk(pipe_->lane3_mu);
+                pipe_->completed_barrier_id = job.barrier_id;
+            }
+            pipe_->lane3_barrier_cv.notify_all();
+            continue;
+        }
+
+        const bool aborted = session_aborted_.load(std::memory_order_acquire) ||
+                             session_stop_req_.load(std::memory_order_acquire);
+        const int32_t abort_err = session_last_errno_.load(std::memory_order_acquire);
+
+        if (job.kind == Lane3JobKind::kGdsDone) {
+            if (aborted) {
+                emit_err_sqes(job.gds_sqes, abort_err);
+                std::lock_guard<std::mutex> glk(pipe_->lane3_mu);
+                pipe_->gds_free_events.push_back(job.gds_ev);
+                continue;
+            }
+            pipe_->dma_pending_gds.push_back(
+                PendingGdsBatch{job.gds_ev, std::move(job.gds_sqes), std::move(job.gds_bytes)});
+            PollCompletedDmasLane3();
+            continue;
+        }
+
+        if (job.kind == Lane3JobKind::kUnspill) {
+            if (aborted) {
+                emit_err_sqes(job.unspill_sqes, abort_err);
+                pipe_->ReleaseXferSlabs(job.unspill_xfer_slots);
+                continue;
+            }
+            hipStream_t st = s_dma_[dma_stream_rr_++ & 1u];
+            bool ok = true;
+            for (size_t i = 0u; i < job.unspill_sqes.size(); ++i) {
+                if (hipMemcpyAsync(reinterpret_cast<void *>(job.unspill_sqes[i].dst_gpu_ptr),
+                                   pipe_->xfer_slabs[job.unspill_xfer_slots[i]].aligned,
+                                   static_cast<size_t>(job.unspill_raw_bytes[i]),
+                                   hipMemcpyHostToDevice, st) != hipSuccess) {
+                    (void)hipGetLastError();
+                    ok = false;
+                    break;
+                }
+            }
+            hipEvent_t ev = pipe_->xfer_slabs[job.unspill_xfer_slots.back()].dma_ev;
+            if (ok && hipEventRecord(ev, st) != hipSuccess) { (void)hipGetLastError(); ok = false; }
+            if (!ok) {
+                tenzza::runtime::SyncStreamOnDevice(device_id_, st);
+                HandleAbort(EIO);
+                emit_err_sqes(job.unspill_sqes, EIO);
+                pipe_->ReleaseXferSlabs(job.unspill_xfer_slots);
+            } else {
+                pipe_->dma_pending_unspills.push_back(PendingUnspillBatch{
+                    ev, std::move(job.unspill_sqes), std::move(job.unspill_xfer_slots),
+                    std::move(job.unspill_raw_bytes)});
+            }
+            PollCompletedDmasLane3();
+            continue;
+        }
+
+        if (job.kind == Lane3JobKind::kLegacyRead) {
+            const uint32_t io_idx = job.io_slab_idx;
+            auto &io_slab = pipe_->io_slabs[io_idx];
+            if (aborted) {
+                emit_err_sqes(job.legacy_sqes, abort_err);
+                pipe_->ReleaseIoSlab(io_idx);
+                continue;
+            }
+            const uint32_t sidx = acquire_staging();
+            if (sidx == kInvalidSpanId) { pipe_->ReleaseIoSlab(io_idx); continue; }
+            auto &slot = staging_slots_[sidx];
+            hipStream_t st = s_dma_[dma_stream_rr_++ & 1u];
+            uint64_t aux_cursor = 0ULL;
+            bool ok = true;
+            int fail_err = 0;
+
+            for (size_t i = 0u; ok && i < job.legacy_sqes.size(); ++i) {
+                const auto &sqe = job.legacy_sqes[i];
+                const uint8_t *src_data =
+                    io_slab.aligned + job.legacy_data_prefix + (sqe.file_offset - job.legacy_run_start);
+                const uint64_t dst_addr = sqe.dst_gpu_ptr;
+                uint64_t hdr_prefix_bytes = 0ULL;
+                uint64_t total_xfer = sqe.byte_length;
+
+                if (job.legacy_has_hdr[i] != 0u) {
+                    if (aux_cursor + 24ULL > staging_slot_bytes_) { ok = false; fail_err = ENOBUFS; break; }
+                    uint8_t *hdst = slot.base + aux_cursor;
+                    std::memcpy(hdst, job.legacy_hdrs[i].data(), 24u);
+                    aux_cursor = AlignUpBytes(aux_cursor + 24ULL, 16ULL);
+                    if (hipMemcpyAsync(reinterpret_cast<void *>(dst_addr), hdst, 24u,
+                                       hipMemcpyHostToDevice, st) != hipSuccess) {
+                        (void)hipGetLastError(); ok = false; fail_err = EIO; break;
+                    }
+                    hdr_prefix_bytes = 24ULL;
+                    total_xfer += 24ULL;
+                }
+                if (sqe.byte_length > 0ULL &&
+                    hipMemcpyAsync(reinterpret_cast<void *>(dst_addr + hdr_prefix_bytes), src_data,
+                                   static_cast<size_t>(sqe.byte_length), hipMemcpyHostToDevice, st) != hipSuccess) {
+                    (void)hipGetLastError(); ok = false; fail_err = EIO; break;
+                }
+                if (!job.legacy_val_bufs[i].empty()) {
+                    const size_t vlen = job.legacy_val_bufs[i].size();
+                    if (aux_cursor + vlen > staging_slot_bytes_) { ok = false; fail_err = ENOBUFS; break; }
+                    uint8_t *vdst = slot.base + aux_cursor;
+                    std::memcpy(vdst, job.legacy_val_bufs[i].data(), vlen);
+                    aux_cursor = AlignUpBytes(aux_cursor + vlen, 16ULL);
+                    const uint64_t dst_val_off = AlignUpBytes(hdr_prefix_bytes + sqe.byte_length, 8ULL);
+                    if (hipMemcpyAsync(reinterpret_cast<void *>(dst_addr + dst_val_off), vdst, vlen,
+                                       hipMemcpyHostToDevice, st) != hipSuccess) {
+                        (void)hipGetLastError(); ok = false; fail_err = EIO; break;
+                    }
+                    total_xfer += vlen;
+                }
+                io_slab.pending_cqes.push_back(sqe);
+                io_slab.pending_bytes.push_back(total_xfer);
+            }
+            if (ok && (hipEventRecord(slot.dma_ev, st) != hipSuccess ||
+                       hipEventRecord(io_slab.dma_ev, st) != hipSuccess)) {
+                (void)hipGetLastError(); ok = false; fail_err = EIO;
+            }
+            if (!ok) {
+                tenzza::runtime::SyncStreamOnDevice(device_id_, st);
+                HandleAbort(fail_err != 0 ? fail_err : EIO);
+                emit_err_sqes(job.legacy_sqes, fail_err);
+                free_staging_.push_back(sidx);
+                pipe_->ReleaseIoSlab(io_idx);
+            } else {
+                dma_pending_.push_back(sidx);
+                pipe_->dma_pending_io_slabs.push_back(io_idx);
+            }
+            PollCompletedDmasLane3();
+            continue;
+        }
+
+        // kExtRead: Zero-Bounce Direct DMA + Lane-2 Parallel Assembly on s_dma_[0..1]
+        const uint32_t io_idx = job.io_slab_idx;
+        PinnedHostIoSlab *io_slab = (io_idx != kInvalidSpanId) ? &pipe_->io_slabs[io_idx] : nullptr;
+        if (aborted) {
+            for (const auto &pl : job.ext_plans) {
+                EmitCqe(pl.sqe.opcode, pl.sqe.item_id, pl.sqe.slot_idx, pl.sqe.col_idx,
+                        CQ_STATUS_ERROR, abort_err != 0 ? abort_err : EIO, 0ULL);
+            }
+            if (io_idx != kInvalidSpanId) pipe_->ReleaseIoSlab(io_idx);
+            continue;
+        }
+
+        const uint8_t *io_base = (io_slab != nullptr)
+                                     ? io_slab->aligned
+                                     : (job.bounce_fallback ? job.bounce_fallback->ptr : nullptr);
+        auto span_ptr = [&](uint32_t sid) -> const uint8_t * {
+            const auto &loc = job.p2_res[sid];
+            return io_base + job.p2_merged[loc.merged_idx].buf_off + loc.offset_in_merged;
+        };
+
+        const size_t n_items = job.ext_plans.size();
+        std::vector<size_t> zb_indices, staged_indices;
+        zb_indices.reserve(n_items);
+        staged_indices.reserve(n_items);
+        for (size_t i = 0u; i < n_items; ++i) {
+            const auto &pl = job.ext_plans[i];
+            const auto &cm = pl.cm;
+            if (cm.validity_mode == TZDB_VAL_ALL_NULL) {
+                zb_indices.push_back(i);
+            } else if (pl.eff_layout == TZDB_SP_LAYOUT_WHOLE_RG &&
+                       cm.outer_codec == TENZZA_CODEC_NONE && io_slab != nullptr) {
+                const uint8_t *raw_src = (pl.span0 != kInvalidSpanId) ? span_ptr(pl.span0) : nullptr;
+                const uint32_t eff_len = (cm.uncompressed_bytes > 0u) ? cm.uncompressed_bytes
+                                                                      : cm.compressed_bytes;
+                if (raw_src != nullptr && cm.compressed_bytes >= eff_len &&
+                    !InnerCodecNeedsHostMutation(cm.inner_codec, raw_src, eff_len)) {
+                    zb_indices.push_back(i);
+                } else {
+                    staged_indices.push_back(i);
+                }
+            } else {
+                staged_indices.push_back(i);
+            }
+        }
+
+        bool run_ok = true;
+        int fail_err = 0;
+        bool io_slab_owned_by_dma = false;
+        size_t staged_done_cnt = 0u;
+        std::vector<uint8_t> zb_emitted(zb_indices.size(), 0u);
+
+        // Step A: Parallel Lane-2 assembly into disjoint pinned staging slices -> async H2D.
+        const auto &zapi = GetDynZstdApi();
+        const bool zstd_cpu_ok = (zapi.decompress != nullptr && zapi.is_error != nullptr);
+        while (run_ok && staged_done_cnt < staged_indices.size()) {
+            const uint32_t sidx = acquire_staging();
+            if (sidx == kInvalidSpanId) { run_ok = false; fail_err = ECANCELED; break; }
+            auto &slot = staging_slots_[sidx];
+            hipStream_t st = s_dma_[dma_stream_rr_++ & 1u];
+
+            std::vector<uint64_t> item_offs, item_caps;
+            size_t chunk_end = staged_done_cnt;
+            uint64_t cursor = 0ULL;
+            bool all_cpu_parallel = true;
+            while (chunk_end < staged_indices.size()) {
+                const auto &pl = job.ext_plans[staged_indices[chunk_end]];
+                const uint64_t need = AlignUpBytes(pl.slot_cap, 16ULL);
+                if (chunk_end > staged_done_cnt &&
+                    (cursor + need > staging_slot_bytes_ || cursor >= kStagingSoftFlushBytes)) {
+                    break;
+                }
+                if (need > staging_slot_bytes_) { run_ok = false; fail_err = ENOBUFS; break; }
+                if (pl.cm.outer_codec == TENZZA_CODEC_ZSTD && !zstd_cpu_ok) all_cpu_parallel = false;
+                item_offs.push_back(cursor);
+                item_caps.push_back(pl.slot_cap);
+                cursor += need;
+                ++chunk_end;
+            }
+            const size_t chunk_cnt = chunk_end - staged_done_cnt;
+            if (!run_ok || chunk_cnt == 0u) { free_staging_.push_back(sidx); break; }
+
+            std::vector<uint64_t> assembled_sizes(chunk_cnt, 0ULL);
+            if (all_cpu_parallel && chunk_cnt >= 2u) {
+                std::atomic<int> par_err{0};
+                pipe_->codec_pool.ParallelFor(chunk_cnt, [&](size_t j) {
+                    if (par_err.load(std::memory_order_relaxed) != 0) return;
+                    const auto &pl = job.ext_plans[staged_indices[staged_done_cnt + j]];
+                    int lerr = 0; uint64_t ab = 0ULL;
+                    if (!AssembleExtSqeItem(pl, span_ptr, slot.base + item_offs[j], item_caps[j],
+                                            st, nullptr, ab, lerr)) {
+                        int exp = 0;
+                        (void)par_err.compare_exchange_strong(exp, lerr != 0 ? lerr : EIO,
+                                                              std::memory_order_acq_rel);
+                    } else {
+                        assembled_sizes[j] = ab;
+                    }
+                });
+                const int pe = par_err.load(std::memory_order_acquire);
+                if (pe != 0) { run_ok = false; fail_err = pe; }
+            } else {
+                HostCodecThreadPool *inner_p = all_cpu_parallel ? &pipe_->codec_pool : nullptr;
+                for (size_t j = 0u; j < chunk_cnt; ++j) {
+                    const auto &pl = job.ext_plans[staged_indices[staged_done_cnt + j]];
+                    int lerr = 0; uint64_t ab = 0ULL;
+                    if (!AssembleExtSqeItem(pl, span_ptr, slot.base + item_offs[j], item_caps[j],
+                                            st, inner_p, ab, lerr)) {
+                        run_ok = false; fail_err = (lerr != 0) ? lerr : EIO; break;
+                    }
+                    assembled_sizes[j] = ab;
+                }
+            }
+
+            if (run_ok) {
+                for (size_t j = 0u; j < chunk_cnt; ++j) {
+                    const auto &pl = job.ext_plans[staged_indices[staged_done_cnt + j]];
+                    if (assembled_sizes[j] > 0ULL &&
+                        hipMemcpyAsync(reinterpret_cast<void *>(pl.sqe.dst_gpu_ptr),
+                                       slot.base + item_offs[j], static_cast<size_t>(assembled_sizes[j]),
+                                       hipMemcpyHostToDevice, st) != hipSuccess) {
+                        (void)hipGetLastError(); run_ok = false; fail_err = EIO; break;
+                    }
+                    slot.pending_cqes.push_back(pl.sqe);
+                    slot.pending_bytes.push_back(assembled_sizes[j]);
+                }
+            }
+            if (run_ok && hipEventRecord(slot.dma_ev, st) != hipSuccess) {
+                (void)hipGetLastError(); run_ok = false; fail_err = EIO;
+            }
+            if (!run_ok) {
+                tenzza::runtime::SyncStreamOnDevice(device_id_, st);
+                slot.pending_cqes.clear();
+                slot.pending_bytes.clear();
+                free_staging_.push_back(sidx);
+                break;
+            }
+            dma_pending_.push_back(sidx);
+            staged_done_cnt = chunk_end;
+            PollCompletedDmasLane3();
+        }
+
+        // Step B: Zero-bounce direct H2D DMA straight from pinned `io_slab` (ZERO host memcpy!).
+        if (run_ok && !zb_indices.empty()) {
+            hipStream_t zb_st = s_dma_[dma_stream_rr_++ & 1u];
+            bool any_dma_from_slab = false;
+            std::vector<size_t> zb_queued_j;
+            zb_queued_j.reserve(zb_indices.size());
+            for (size_t j = 0u; j < zb_indices.size(); ++j) {
+                const auto &pl = job.ext_plans[zb_indices[j]];
+                const auto &cm = pl.cm;
+                if (cm.validity_mode == TZDB_VAL_ALL_NULL) {
+                    EmitCqe(pl.sqe.opcode, pl.sqe.item_id, pl.sqe.slot_idx, pl.sqe.col_idx,
+                            CQ_STATUS_OK, 0, 0ULL);
+                    zb_emitted[j] = 1u;
+                    continue;
+                }
+                const uint8_t *raw_src = span_ptr(pl.span0);
+                const uint32_t eff_len = (cm.uncompressed_bytes > 0u) ? cm.uncompressed_bytes
+                                                                      : cm.compressed_bytes;
+                if (eff_len > pl.slot_cap) { run_ok = false; fail_err = ENOBUFS; break; }
+                if (!ValidateWholeRgReadOnly(raw_src, eff_len, cm.inner_codec, cm.validity_mode,
+                                             cm.row_count, cm.elem_bytes)) {
+                    run_ok = false; fail_err = EIO; break;
+                }
+                if (eff_len > 0u &&
+                    hipMemcpyAsync(reinterpret_cast<void *>(pl.sqe.dst_gpu_ptr), raw_src,
+                                   eff_len, hipMemcpyHostToDevice, zb_st) != hipSuccess) {
+                    (void)hipGetLastError(); run_ok = false; fail_err = EIO; break;
+                }
+                io_slab->pending_cqes.push_back(pl.sqe);
+                io_slab->pending_bytes.push_back(eff_len);
+                zb_queued_j.push_back(j);
+                any_dma_from_slab = true;
+            }
+            if (run_ok && any_dma_from_slab) {
+                if (hipEventRecord(io_slab->dma_ev, zb_st) != hipSuccess) {
+                    (void)hipGetLastError(); run_ok = false; fail_err = EIO;
+                } else {
+                    pipe_->dma_pending_io_slabs.push_back(io_idx);
+                    io_slab_owned_by_dma = true;
+                    for (size_t qj : zb_queued_j) zb_emitted[qj] = 1u;
+                }
+            }
+            if (!run_ok && any_dma_from_slab) {
+                tenzza::runtime::SyncStreamOnDevice(device_id_, zb_st);
+                io_slab->pending_cqes.clear();
+                io_slab->pending_bytes.clear();
+            }
+        }
+
+        if (!io_slab_owned_by_dma && io_idx != kInvalidSpanId) pipe_->ReleaseIoSlab(io_idx);
+        if (!run_ok) {
+            if (fail_err == 0) fail_err = EIO;
+            HandleAbort(fail_err);
+            for (size_t j = staged_done_cnt; j < staged_indices.size(); ++j) {
+                const auto &e = job.ext_plans[staged_indices[j]].sqe;
+                EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx, CQ_STATUS_ERROR, fail_err, 0ULL);
+            }
+            for (size_t j = 0u; j < zb_indices.size(); ++j) {
+                if (zb_emitted[j] != 0u) continue;
+                const auto &e = job.ext_plans[zb_indices[j]].sqe;
+                EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx, CQ_STATUS_ERROR, fail_err, 0ULL);
+            }
+        }
+        PollCompletedDmasLane3();
+    }
+    DrainAllDmasLane3();
+}
+
+// ============================================================================
+// Async Spill Writer: Early Post-D2H CQE + Parallel LZ4 + Tier-1 / Tier-2 io_uring
+// ============================================================================
+
+void HostIoProxy::SpillWorkerLoop() {
+    (void)hipSetDevice(device_id_);
+
+    for (;;) {
+        SpillWriteJob job{};
+        {
+            std::unique_lock<std::mutex> lk(pipe_->spill_q_mu);
+            pipe_->spill_q_cv.wait(lk, [this]() {
+                return !pipe_->spill_queue.empty() ||
+                       pipe_->stop_spill.load(std::memory_order_acquire);
+            });
+            if (pipe_->spill_queue.empty()) {
+                if (pipe_->stop_spill.load(std::memory_order_acquire)) break;
+                continue;
+            }
+            job = std::move(pipe_->spill_queue.front());
+            pipe_->spill_queue.pop_front();
+        }
+
+        bool xfer_released = false;
+        auto release_xfer_once = [&]() {
+            if (!xfer_released) { pipe_->ReleaseXferSlabs(job.xfer_slots); xfer_released = true; }
+        };
+        auto finish_job = [&]() {
+            release_xfer_once();
+            std::lock_guard<std::mutex> lk(pipe_->spill_q_mu);
+            if (pipe_->inflight_spill_jobs > 0ULL) --pipe_->inflight_spill_jobs;
+            if (pipe_->inflight_spill_jobs == 0ULL && pipe_->spill_queue.empty()) pipe_->spill_done_cv.notify_all();
+        };
+
+        const size_t n = job.sqes.size();
+        bool d2h_ok = true;
+        if (job.d2h_ev != nullptr && hipEventSynchronize(job.d2h_ev) != hipSuccess) {
+            (void)hipGetLastError();
+            d2h_ok = false;
+        }
+        if (!d2h_ok || session_aborted_.load(std::memory_order_acquire) ||
+            session_stop_req_.load(std::memory_order_acquire)) {
+            const int32_t err = !d2h_ok ? EIO : session_last_errno_.load(std::memory_order_acquire);
+            if (!d2h_ok) HandleAbort(EIO);
+            for (const auto &sqe : job.sqes) {
+                EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR,
+                        err != 0 ? err : EIO, 0ULL);
+            }
+            finish_job();
+            continue;
+        }
+
+        // D2H into pinned transfer ring is COMPLETE: emit OP_SPILL_SLAB CQEs immediately
+        // so GPU VRAM slab slots recycle while CPU LZ4 & NVMe writes run asynchronously!
+        uint64_t logical_bytes = 0ULL;
+        for (size_t i = 0u; i < n; ++i) logical_bytes += job.sqes[i].byte_length;
+        const uint64_t tot_spill =
+            session_spill_bytes_.fetch_add(logical_bytes, std::memory_order_acq_rel) + logical_bytes;
+        __atomic_store_n(&h_hdr_->host_spill_bytes, tot_spill, __ATOMIC_RELEASE);
+        for (size_t i = 0u; i < n; ++i) {
+            const auto &sqe = job.sqes[i];
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx,
+                    CQ_STATUS_OK, 0, job.spill_ids[i]);
+        }
+
+        // Parallel Lane-2 LZ4 compression (skip if savings < 10%).
+        std::vector<std::vector<uint8_t>> comp_bufs(n);
+        std::vector<uint32_t> stored_lens(n, 0u);
+        std::vector<uint8_t> codecs(n, static_cast<uint8_t>(TENZZA_CODEC_NONE));
+        pipe_->codec_pool.ParallelFor(n, [&](size_t i) {
+            const uint32_t raw_len = static_cast<uint32_t>(job.sqes[i].byte_length);
+            const uint8_t *src = pipe_->xfer_slabs[job.xfer_slots[i]].aligned;
+            const uint32_t max_comp = (raw_len >= 1024u) ? ((raw_len * 9u) / 10u) : 0u;
+            if (max_comp >= 64u) {
+                comp_bufs[i].resize(max_comp);
+                uint32_t clen = 0u;
+                if (FastLz4CompressBlock(src, raw_len, comp_bufs[i].data(), max_comp, clen)) {
+                    comp_bufs[i].resize(clen);
+                    stored_lens[i] = clen;
+                    codecs[i] = static_cast<uint8_t>(TENZZA_CODEC_LZ4_RAW);
+                    return;
+                }
+                comp_bufs[i].clear();
+            }
+            stored_lens[i] = raw_len;
+            codecs[i] = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+        });
+
+        ProxyExtSessionState *ext = job.ext;
+        std::vector<size_t> t2_indices;
+        t2_indices.reserve(n);
+        {
+            std::lock_guard<std::mutex> slk(ext->spill_mu);
+            for (size_t i = 0u; i < n; ++i) {
+                const uint8_t *payload = (codecs[i] == TENZZA_CODEC_LZ4_RAW)
+                                             ? comp_bufs[i].data()
+                                             : pipe_->xfer_slabs[job.xfer_slots[i]].aligned;
+                uint64_t loc = 0ULL;
+                if (ext->tier1_store.TryAppend(payload, stored_lens[i],
+                                               cfg_.host_spill_cap_bytes, loc)) {
+                    ext->spill_entries[job.spill_ids[i]] = SpillSlabEntry{
+                        job.sqes[i].byte_length, stored_lens[i], 0u, codecs[i], 0u, {0u, 0u}, loc};
+                } else {
+                    t2_indices.push_back(i);
+                }
+            }
+        }
+
+        if (!t2_indices.empty()) {
+            int write_err = 0;
+            if (ext->spill_tmp_fd < 0) {
+                std::string tmpl = spill_dir_ + "/tenzza_gpusched_spill_XXXXXX";
+                std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+                path_buf.push_back('\0');
+                int tfd = ::mkstemp(path_buf.data());
+                if (tfd < 0) {
+                    write_err = errno;
+                } else {
+                    bool use_direct = false;
+#ifdef O_DIRECT
+                    if (cfg_.prefer_o_direct != 0u) {
+                        const int dfd = ::open(path_buf.data(), O_RDWR | O_DIRECT);
+                        if (dfd >= 0) { ::close(tfd); tfd = dfd; use_direct = true; }
+                    }
+#endif
+                    (void)::unlink(path_buf.data());
+                    ext->spill_tmp_fd = tfd;
+                    ext->spill_tmp_direct = use_direct;
+                    ext->spill_tmp_next_off = 0ULL;
+                    if (!ext->spill_write_uring.Ready()) (void)ext->spill_write_uring.Init(64u);
+                }
+            }
+
+            if (write_err == 0) {
+                uint64_t total_aligned = 0ULL;
+                std::vector<uint64_t> rel_offs(t2_indices.size(), 0ULL);
+                std::vector<uint32_t> aligned_lens(t2_indices.size(), 0u);
+                const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+                for (size_t k = 0u; k < t2_indices.size(); ++k) {
+                    const size_t i = t2_indices[k];
+                    const uint64_t alen = AlignUp4K(stored_lens[i]);
+                    if (alen < stored_lens[i] || alen > max_off || total_aligned > max_off - alen) {
+                        write_err = EFBIG; break;
+                    }
+                    rel_offs[k] = total_aligned;
+                    aligned_lens[k] = static_cast<uint32_t>(alen);
+                    total_aligned += alen;
+                }
+                if (write_err == 0 && ext->spill_tmp_next_off > max_off - total_aligned) write_err = EFBIG;
+                if (write_err == 0 && !ext->spill_write_bounce.Ensure(static_cast<size_t>(total_aligned))) {
+                    write_err = ENOMEM;
+                }
+                if (write_err == 0) {
+                    for (size_t k = 0u; k < t2_indices.size(); ++k) {
+                        const size_t i = t2_indices[k];
+                        const uint8_t *payload = (codecs[i] == TENZZA_CODEC_LZ4_RAW)
+                                                     ? comp_bufs[i].data()
+                                                     : pipe_->xfer_slabs[job.xfer_slots[i]].aligned;
+                        uint8_t *dst = ext->spill_write_bounce.ptr + rel_offs[k];
+                        std::memcpy(dst, payload, stored_lens[i]);
+                        if (aligned_lens[k] > stored_lens[i]) {
+                            std::memset(dst + stored_lens[i], 0, aligned_lens[k] - stored_lens[i]);
+                        }
+                    }
+                    // Release pinned xfer slabs BEFORE Tier-2 NVMe I/O so Lane 1 D2H overlaps 100%!
+                    release_xfer_once();
+
+                    const uint64_t base_off = ext->spill_tmp_next_off;
+                    write_err = ExecuteTier2SpillWriteChunks(*ext, base_off, total_aligned, [this]() {
+                        return session_aborted_.load(std::memory_order_acquire) ||
+                               session_stop_req_.load(std::memory_order_acquire) ||
+                               pipe_->stop_spill.load(std::memory_order_acquire);
+                    });
+                    if (write_err == 0) {
+                        ext->spill_tmp_next_off = base_off + total_aligned;
+                        std::lock_guard<std::mutex> slk(ext->spill_mu);
+                        for (size_t k = 0u; k < t2_indices.size(); ++k) {
+                            const size_t i = t2_indices[k];
+                            ext->spill_entries[job.spill_ids[i]] = SpillSlabEntry{
+                                job.sqes[i].byte_length, stored_lens[i], aligned_lens[k],
+                                codecs[i], 1u, {0u, 0u}, base_off + rel_offs[k]};
+                        }
+                    }
+                }
+            }
+            if (write_err != 0) HandleAbort(write_err);
+        }
+        finish_job();
+    }
+}
+
+// ============================================================================
+// Lane 1: SQ Drain, GDS/io_uring Coalesced Reads & Async Spill/Unspill Dispatch
+// ============================================================================
 
 void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
     if (batch.empty()) return;
-
     ProxyExtSessionState *ext = GetActiveExtState(this);
     const bool ext_ready = (ext != nullptr && ext->active);
 
-    // Helper: read an arbitrary span into AlignedIoScratch (grows 4K-aligned as needed).
     auto read_into_scratch = [&](AlignedIoScratch &sc, int fd, uint64_t foff, uint64_t len,
                                  uint64_t &prefix_out, int &err_out) -> bool {
-        if (fd < 0) {
-            err_out = EBADF;
-            return false;
-        }
-        if (len == 0ULL) {
-            prefix_out = 0ULL;
-            err_out = 0;
-            return true;
-        }
-        if (!IsValidIoRange(foff, len)) {
-            err_out = EINVAL;
-            return false;
-        }
+        if (fd < 0) { err_out = EBADF; return false; }
+        if (len == 0ULL) { prefix_out = 0ULL; err_out = 0; return true; }
+        if (!IsValidIoRange(foff, len)) { err_out = EINVAL; return false; }
         const uint64_t need = AlignUp4K((foff - AlignDown4K(foff)) + len);
-        if (!sc.Ensure(static_cast<size_t>(need))) {
-            err_out = ENOMEM;
-            return false;
-        }
+        if (!sc.Ensure(static_cast<size_t>(need))) { err_out = ENOMEM; return false; }
         return ExecuteReadSpan(fd, foff, len, sc.ptr, sc.cap, prefix_out, err_out);
     };
 
-    // Helper: look up extended chunk metadata & destination slot capacity for an SQE.
-    auto lookup_ext_sqe = [&](const GpuIoSqEntry &sqe,
-                              const ProxyChunkAssemblyMeta *&cm_out,
-                              uint64_t &slot_cap_out,
-                              uint32_t &sp_local_out,
-                              uint32_t &sp_rows_out,
-                              uint32_t &sp_row_start_out) -> bool {
-        cm_out = nullptr;
-        slot_cap_out = 0ULL;
-        sp_local_out = 0u;
-        sp_rows_out = 0u;
-        sp_row_start_out = 0u;
+    auto lookup_ext_sqe = [&](const GpuIoSqEntry &sqe, const ProxyChunkAssemblyMeta *&cm_out,
+                              uint64_t &slot_cap_out, uint32_t &sp_local_out,
+                              uint32_t &sp_rows_out, uint32_t &sp_row_start_out) -> bool {
+        cm_out = nullptr; slot_cap_out = 0ULL; sp_local_out = sp_rows_out = sp_row_start_out = 0u;
         if (!ext_ready) return false;
         if (sqe.opcode == OP_READ_RG) {
-            if (sqe.col_idx >= ext->meta.num_filter_cols || sqe.item_id >= ext->meta.num_rgs) {
-                return false;
-            }
-            cm_out = &ext->meta.filter_chunks[static_cast<size_t>(sqe.col_idx) * ext->meta.num_rgs +
-                                              sqe.item_id];
+            if (sqe.col_idx >= ext->meta.num_filter_cols || sqe.item_id >= ext->meta.num_rgs) return false;
+            cm_out = &ext->meta.filter_chunks[static_cast<size_t>(sqe.col_idx) * ext->meta.num_rgs + sqe.item_id];
             slot_cap_out = ext->meta.filter_col_slot_caps[sqe.col_idx];
             sp_rows_out = cm_out->row_count;
             return true;
         }
         if (sqe.opcode == OP_READ_SUBPAGE) {
-            if (sqe.col_idx >= ext->meta.num_payload_cols ||
-                sqe.item_id >= ext->meta.sp_to_rg.size()) {
-                return false;
-            }
+            if (sqe.col_idx >= ext->meta.num_payload_cols || sqe.item_id >= ext->meta.sp_to_rg.size()) return false;
             const uint32_t rg = ext->meta.sp_to_rg[sqe.item_id];
             if (rg >= ext->meta.num_rgs) return false;
-            cm_out = &ext->meta.payload_chunks[static_cast<size_t>(sqe.col_idx) * ext->meta.num_rgs +
-                                               rg];
+            cm_out = &ext->meta.payload_chunks[static_cast<size_t>(sqe.col_idx) * ext->meta.num_rgs + rg];
             slot_cap_out = ext->meta.payload_col_slot_caps[sqe.col_idx];
             sp_local_out = ext->meta.sp_to_local[sqe.item_id];
             sp_rows_out = ext->meta.sp_to_rows[sqe.item_id];
@@ -729,35 +1527,29 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
         return false;
     };
 
-    // Only pre-sort batch for legacy non-extended coalescable SQEs; extended SQEs keep arrival
-    // order for low-latency DMA completion while physical disk spans are sorted/coalesced below.
-    bool has_legacy_coal = false;
     if (cfg_.enable_coalescing != 0u && batch.size() > 1u) {
+        bool has_legacy_coal = false;
         for (const auto &e : batch) {
             if (e.opcode == OP_READ_SUBPAGE && (e.flags & kSqFlagCoalescable) != 0u &&
                 (!ext_ready || (e.flags & kSqFlagAssembleExtended) == 0u)) {
-                has_legacy_coal = true;
-                break;
+                has_legacy_coal = true; break;
             }
         }
-    }
-    if (has_legacy_coal) {
-        std::stable_sort(batch.begin(), batch.end(),
-                         [](const GpuIoSqEntry &a, const GpuIoSqEntry &b) {
-                             const bool ac = (a.opcode == OP_READ_SUBPAGE) &&
-                                             ((a.flags & kSqFlagCoalescable) != 0u);
-                             const bool bc = (b.opcode == OP_READ_SUBPAGE) &&
-                                             ((b.flags & kSqFlagCoalescable) != 0u);
-                             if (ac != bc) return ac > bc;
-                             if (!ac) return false;
-                             if (a.fd != b.fd) return a.fd < b.fd;
-                             return a.file_offset < b.file_offset;
-                         });
+        if (has_legacy_coal) {
+            std::stable_sort(batch.begin(), batch.end(),
+                             [](const GpuIoSqEntry &a, const GpuIoSqEntry &b) {
+                                 const bool ac = (a.opcode == OP_READ_SUBPAGE) && ((a.flags & kSqFlagCoalescable) != 0u);
+                                 const bool bc = (b.opcode == OP_READ_SUBPAGE) && ((b.flags & kSqFlagCoalescable) != 0u);
+                                 if (ac != bc) return ac > bc;
+                                 if (!ac) return false;
+                                 return (a.fd != b.fd) ? (a.fd < b.fd) : (a.file_offset < b.file_offset);
+                             });
+        }
     }
 
     auto get_bfd = [this](int fd) -> int { return GetBufferedFd(fd); };
     auto should_abort = [this]() -> bool {
-        if (session_aborted_ ||
+        if (session_aborted_.load(std::memory_order_acquire) ||
             __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u ||
             session_stop_req_.load(std::memory_order_acquire) ||
             stop_worker_.load(std::memory_order_acquire)) {
@@ -774,42 +1566,19 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
 
     size_t pos = 0u;
     while (pos < batch.size()) {
-        if (session_aborted_ || __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u) {
-            const int32_t err = (session_last_errno_ != 0) ? session_last_errno_ : EIO;
+        if (session_aborted_.load(std::memory_order_acquire) ||
+            __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+            const int32_t err = session_last_errno_.load(std::memory_order_acquire);
             for (size_t k = pos; k < batch.size(); ++k) {
                 EmitCqe(batch[k].opcode, batch[k].item_id, batch[k].slot_idx, batch[k].col_idx,
-                        CQ_STATUS_ERROR, err, 0ULL);
+                        CQ_STATUS_ERROR, err != 0 ? err : EIO, 0ULL);
             }
             return;
         }
 
         const GpuIoSqEntry &first = batch[pos];
-        const bool is_ext = ext_ready && ((first.flags & kSqFlagAssembleExtended) != 0u);
-
-        // ====================================================================
-        // Unified Batched Extended Assembly Path (All 6 Layouts + Outer Codecs)
-        // Collects physical spans across the entire sub-batch, coalesces adjacent
-        // spans (incl. PLANAR_INNER planes & headers), submits via async io_uring,
-        // then assembles & streams pipelined H2D DMAs without blocking on I/O.
-        // ====================================================================
-        if (is_ext) {
-            struct ExtSqePlan {
-                const ProxyChunkAssemblyMeta *cm = nullptr;
-                uint64_t slot_cap = 0ULL;
-                uint32_t sp_local = 0u;
-                uint32_t sp_rows = 0u;
-                uint32_t sp_row_start = 0u;
-                uint8_t eff_layout = TZDB_SP_LAYOUT_WHOLE_RG;
-                uint8_t planes = 0u;
-                uint32_t span0 = kInvalidSpanId;
-                uint32_t span1 = kInvalidSpanId;
-                uint32_t val_span = kInvalidSpanId;
-                uint32_t plane_spans[8] = {
-                    kInvalidSpanId, kInvalidSpanId, kInvalidSpanId, kInvalidSpanId,
-                    kInvalidSpanId, kInvalidSpanId, kInvalidSpanId, kInvalidSpanId};
-            };
-
-            std::vector<ExtSqePlan> plans;
+        if (ext_ready && ((first.flags & kSqFlagAssembleExtended) != 0u)) {
+            std::vector<ExtSqePlanItem> plans;
             plans.reserve(batch.size() - pos);
             uint64_t est_raw_bytes = 0ULL;
             size_t run_end_idx = pos;
@@ -819,88 +1588,113 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
             while (run_end_idx < batch.size()) {
                 const GpuIoSqEntry &cand = batch[run_end_idx];
                 if ((cand.flags & kSqFlagAssembleExtended) == 0u) break;
-                ExtSqePlan pl{};
-                if (!lookup_ext_sqe(cand, pl.cm, pl.slot_cap, pl.sp_local, pl.sp_rows,
-                                    pl.sp_row_start)) {
-                    if (plans.empty()) {
-                        run_ok = false;
-                        fail_err = EINVAL;
-                        ++run_end_idx;
-                    }
+                ExtSqePlanItem pl{};
+                pl.sqe = cand;
+                const ProxyChunkAssemblyMeta *cm_ptr = nullptr;
+                if (!lookup_ext_sqe(cand, cm_ptr, pl.slot_cap, pl.sp_local, pl.sp_rows, pl.sp_row_start)) {
+                    if (plans.empty()) { run_ok = false; fail_err = EINVAL; ++run_end_idx; }
                     break;
                 }
+                pl.cm = *cm_ptr;
                 pl.eff_layout = (cand.opcode == OP_READ_RG)
                                     ? static_cast<uint8_t>(TZDB_SP_LAYOUT_WHOLE_RG)
-                                    : pl.cm->eff_layout_kind;
-                uint64_t item_est = 0ULL;
-                if (pl.cm->validity_mode != TZDB_VAL_ALL_NULL) {
-                    if (pl.eff_layout == TZDB_SP_LAYOUT_WHOLE_RG) {
-                        item_est = pl.cm->compressed_bytes;
-                    } else if (pl.eff_layout == TZDB_SP_LAYOUT_PLANAR_INNER ||
-                               pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) {
-                        const uint32_t np = (pl.cm->subpage_entry.flags >> 8u) & 0xFFu;
-                        item_est = static_cast<uint64_t>(np) * pl.sp_rows + 4096ULL;
-                    } else {
-                        item_est = cand.byte_length + 4096ULL;
-                    }
-                }
-                if (!plans.empty() && est_raw_bytes + item_est > kMaxExtSubBatchRawBytes) {
-                    break;
-                }
+                                    : pl.cm.eff_layout_kind;
+                const uint64_t item_est = EstimateExtSqePhysicalBytes(pl, *ext);
+                const uint64_t slab_cap = pipe_->io_slabs[0].cap;
+                const uint64_t batch_raw_cap = std::min<uint64_t>(
+                    kMaxExtSubBatchRawBytes,
+                    (slab_cap > (1ULL << 20)) ? (slab_cap - (1ULL << 20)) : ((slab_cap * 3ULL) / 4ULL));
+                if (!plans.empty() && est_raw_bytes + item_est > batch_raw_cap) break;
                 est_raw_bytes += item_est;
-                plans.push_back(pl);
+                plans.push_back(std::move(pl));
                 ++run_end_idx;
             }
 
-            const size_t run_len = run_end_idx - pos;
+            // Optional dynamic GDS cuFile direct-to-GPU fast path (zero host staging).
+            if (run_ok && gds_available_ && cfg_.prefer_o_direct != 0u) {
+                std::vector<TenzzaLakehouseIoReadReq> gds_reqs;
+                std::vector<size_t> gds_idx;
+                for (size_t i = 0u; i < plans.size(); ++i) {
+                    const auto &pl = plans[i];
+                    if (pl.eff_layout == TZDB_SP_LAYOUT_WHOLE_RG &&
+                        pl.cm.validity_mode != TZDB_VAL_ALL_NULL &&
+                        pl.cm.outer_codec == TENZZA_CODEC_NONE &&
+                        IsGdsEligibleWholeRgCodec(pl.cm.inner_codec)) {
+                        const uint32_t eff_len = (pl.cm.uncompressed_bytes > 0u)
+                                                     ? pl.cm.uncompressed_bytes : pl.cm.compressed_bytes;
+                        if (eff_len > 0u && eff_len <= pl.slot_cap && pl.cm.compressed_bytes >= eff_len) {
+                            gds_reqs.push_back(TenzzaLakehouseIoReadReq{
+                                pl.cm.fd, 0u, pl.cm.file_offset, eff_len,
+                                reinterpret_cast<void *>(pl.sqe.dst_gpu_ptr)});
+                            gds_idx.push_back(i);
+                        }
+                    }
+                }
+                if (!gds_reqs.empty()) {
+                    hipEvent_t ev = nullptr;
+                    {
+                        std::lock_guard<std::mutex> glk(pipe_->lane3_mu);
+                        if (!pipe_->gds_free_events.empty()) {
+                            ev = pipe_->gds_free_events.back();
+                            pipe_->gds_free_events.pop_back();
+                        }
+                    }
+                    if (ev != nullptr &&
+                        tenzza::storage::lakehouse::TryGdsReadBatchDirect(
+                            gds_reqs.data(), static_cast<uint32_t>(gds_reqs.size()),
+                            reinterpret_cast<TenzzaStream>(pipe_->s_lane1_aux), device_id_) &&
+                        hipEventRecord(ev, pipe_->s_lane1_aux) == hipSuccess) {
+                        Lane3Job gj{}; gj.kind = Lane3JobKind::kGdsDone; gj.gds_ev = ev;
+                        for (size_t k = 0u; k < gds_idx.size(); ++k) {
+                            gj.gds_sqes.push_back(plans[gds_idx[k]].sqe);
+                            gj.gds_bytes.push_back(gds_reqs[k].byte_length);
+                        }
+                        { std::lock_guard<std::mutex> lk(pipe_->lane3_mu); pipe_->lane3_queue.push_back(std::move(gj)); }
+                        pipe_->lane3_cv.notify_one();
+                        std::vector<uint8_t> done_mask(plans.size(), 0u);
+                        for (size_t gi : gds_idx) done_mask[gi] = 1u;
+                        std::vector<ExtSqePlanItem> rem;
+                        rem.reserve(plans.size() - gds_idx.size());
+                        for (size_t i = 0u; i < plans.size(); ++i) if (!done_mask[i]) rem.push_back(std::move(plans[i]));
+                        plans.swap(rem);
+                        if (plans.empty()) { pos = run_end_idx; continue; }
+                    } else if (ev != nullptr) {
+                        (void)hipGetLastError();
+                        // Sync s_lane1_aux before falling back to Lane 3 s_dma_[0..1]
+                        // so any partial prior GDS D2D wave cannot race on dst_gpu_ptr.
+                        tenzza::runtime::SyncStreamOnDevice(device_id_, pipe_->s_lane1_aux);
+                        std::lock_guard<std::mutex> glk(pipe_->lane3_mu);
+                        pipe_->gds_free_events.push_back(ev);
+                    }
+                }
+            }
 
-            // --- Pass 1: Batch-read any uncached TZMB outer frame headers ---
+            // Pass 1: Batch-read uncached TZMB outer frame headers.
             if (run_ok) {
-                struct PendingOuterHdr {
-                    ChunkCacheKey key;
-                    const ProxyChunkAssemblyMeta *cm;
-                    uint64_t init_len;
-                    uint32_t span_id;
-                };
+                struct PendingOuterHdr { ChunkCacheKey key; ProxyChunkAssemblyMeta cm; uint64_t init_len; uint32_t span_id; };
                 std::vector<LogicalSpanReq> p1_spans;
                 std::vector<PendingOuterHdr> p1_items;
                 std::unordered_map<ChunkCacheKey, uint32_t, ChunkCacheKeyHash> p1_seen;
 
-                for (size_t i = 0u; i < run_len; ++i) {
-                    const auto &pl = plans[i];
-                    const auto &cm = *pl.cm;
-                    if (cm.fd < 0) {
-                        run_ok = false;
-                        fail_err = EBADF;
-                        break;
-                    }
+                for (const auto &pl : plans) {
+                    const auto &cm = pl.cm;
+                    if (cm.fd < 0) { run_ok = false; fail_err = EBADF; break; }
                     if (cm.validity_mode == TZDB_VAL_ALL_NULL) continue;
                     const bool needs_outer =
                         (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS) ||
                         (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) ||
-                        (pl.eff_layout == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT &&
-                         cm.outer_codec != TENZZA_CODEC_NONE);
+                        (pl.eff_layout == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT && cm.outer_codec != TENZZA_CODEC_NONE);
                     if (!needs_outer) continue;
                     const ChunkCacheKey key{cm.fd, cm.file_offset};
-                    if (ext->outer_cache.find(key) != ext->outer_cache.end() ||
-                        p1_seen.find(key) != p1_seen.end()) {
-                        continue;
-                    }
+                    if (ext->outer_cache.count(key) || p1_seen.count(key)) continue;
                     const uint32_t sp0 = cm.subpage_entry.sp_offsets[0];
-                    const uint64_t init_len =
-                        (sp0 >= sizeof(TzdbOuterFrameHeader) && sp0 <= cm.compressed_bytes)
-                            ? static_cast<uint64_t>(sp0)
-                            : static_cast<uint64_t>(cm.compressed_bytes);
-                    if (init_len < sizeof(TzdbOuterFrameHeader)) {
-                        run_ok = false;
-                        fail_err = EIO;
-                        break;
-                    }
+                    const uint64_t init_len = (sp0 >= sizeof(TzdbOuterFrameHeader) && sp0 <= cm.compressed_bytes)
+                                                  ? static_cast<uint64_t>(sp0) : static_cast<uint64_t>(cm.compressed_bytes);
+                    if (init_len < sizeof(TzdbOuterFrameHeader)) { run_ok = false; fail_err = EIO; break; }
                     const uint32_t sid = static_cast<uint32_t>(p1_spans.size());
-                    p1_spans.push_back(LogicalSpanReq{cm.fd, cm.file_offset, init_len,
-                                                      kInvalidSpanId, 0u});
+                    p1_spans.push_back(LogicalSpanReq{cm.fd, cm.file_offset, init_len, kInvalidSpanId, 0u});
                     p1_seen.emplace(key, sid);
-                    p1_items.push_back(PendingOuterHdr{key, &cm, init_len, sid});
+                    p1_items.push_back(PendingOuterHdr{key, cm, init_len, sid});
                 }
 
                 if (run_ok && !p1_spans.empty()) {
@@ -909,127 +1703,26 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
                     uint64_t p1_coal = 0ULL;
                     if (!PlanAndExecutePhysicalSpans(p1_spans, cfg_.enable_coalescing != 0u,
                                                      ext->aux_bounce, uring_eng, get_bfd,
-                                                     should_abort, p1_res, p1_merged, p1_coal,
-                                                     fail_err)) {
+                                                     should_abort, p1_res, p1_merged, p1_coal, fail_err)) {
                         run_ok = false;
                     }
                     for (size_t j = 0u; run_ok && j < p1_items.size(); ++j) {
                         const auto &item = p1_items[j];
-                        const auto &cm = *item.cm;
                         const auto &loc = p1_res[item.span_id];
-                        const uint8_t *raw =
-                            ext->aux_bounce.ptr + p1_merged[loc.merged_idx].buf_off +
-                            loc.offset_in_merged;
-                        uint64_t avail_len = item.init_len;
-
-                        CachedOuterChunkInfo info{};
-                        std::memcpy(&info.fhdr, raw, sizeof(info.fhdr));
-                        if (info.fhdr.magic != TZDB_OUTER_FRAME_MAGIC ||
-                            info.fhdr.num_blocks == 0u) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const uint64_t hdr_total =
-                            sizeof(TzdbOuterFrameHeader) +
-                            static_cast<uint64_t>(info.fhdr.num_blocks) *
-                                sizeof(TzdbOuterBlockDesc);
-                        if (hdr_total > cm.compressed_bytes) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        if (hdr_total > avail_len) {
-                            uint64_t pfx = 0ULL;
-                            if (!read_into_scratch(ext->io_bounce, cm.fd, cm.file_offset,
-                                                   hdr_total, pfx, fail_err)) {
-                                run_ok = false;
-                                break;
-                            }
-                            raw = ext->io_bounce.ptr + pfx;
-                            avail_len = hdr_total;
-                        }
-                        info.blocks.resize(info.fhdr.num_blocks);
-                        std::memcpy(info.blocks.data(), raw + sizeof(TzdbOuterFrameHeader),
-                                    static_cast<size_t>(info.fhdr.num_blocks) *
-                                        sizeof(TzdbOuterBlockDesc));
-                        if (!ValidateOuterFrameBlocks(info.fhdr, info.blocks, cm.compressed_bytes,
-                                                      cm.uncompressed_bytes, hdr_total)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        info.pay_base_file_off = cm.file_offset + hdr_total;
-                        info.first_sp_blk = cm.subpage_entry.aux_u32;
-                        if (info.first_sp_blk > info.fhdr.num_blocks) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        uint64_t lead_end_rel = hdr_total;
-                        uint64_t lead_uncomp_total = 0ULL;
-                        for (uint32_t b = 0u; b < info.first_sp_blk; ++b) {
-                            const uint64_t bend =
-                                hdr_total + static_cast<uint64_t>(info.blocks[b].payload_offset) +
-                                static_cast<uint64_t>(info.blocks[b].compressed_bytes);
-                            if (bend > lead_end_rel) lead_end_rel = bend;
-                            lead_uncomp_total += info.blocks[b].uncompressed_bytes;
-                        }
-                        if (lead_end_rel > avail_len) {
-                            uint64_t pfx = 0ULL;
-                            if (!read_into_scratch(ext->io_bounce, cm.fd, cm.file_offset,
-                                                   lead_end_rel, pfx, fail_err)) {
-                                run_ok = false;
-                                break;
-                            }
-                            raw = ext->io_bounce.ptr + pfx;
-                        }
-                        info.decompressed_header.resize(static_cast<size_t>(lead_uncomp_total));
-                        uint64_t dst_off = 0ULL;
-                        for (uint32_t b = 0u; b < info.first_sp_blk; ++b) {
-                            const auto &bd = info.blocks[b];
-                            if (!DecompressOuterBlock(bd.codec,
-                                                      raw + hdr_total + bd.payload_offset,
-                                                      bd.compressed_bytes,
-                                                      info.decompressed_header.data() + dst_off,
-                                                      bd.uncompressed_bytes, s_dma_, fail_err)) {
-                                run_ok = false;
-                                break;
-                            }
-                            dst_off += bd.uncompressed_bytes;
-                        }
-                        if (!run_ok) break;
-                        if (cm.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM &&
-                            !info.decompressed_header.empty()) {
-                            if (!ExpandVarcharDictSubstreamHeaderIfNeeded(
-                                    info.decompressed_header)) {
-                                run_ok = false;
-                                fail_err = EIO;
-                                break;
-                            }
-                        }
-                        if (CodecHasTrailingValidityBitmask(cm.inner_codec, cm.validity_mode) &&
-                            (cm.subpage_entry.flags & TZDB_SP_FLAG_OUTER_VAL_BLOCK) != 0u) {
-                            info.has_outer_val_block = true;
-                            info.val_block_idx = info.fhdr.num_blocks - 1u;
+                        const uint8_t *raw = ext->aux_bounce.ptr + p1_merged[loc.merged_idx].buf_off + loc.offset_in_merged;
+                        std::shared_ptr<const CachedOuterChunkInfo> info;
+                        if (!ParseAndCacheOuterChunkInfo(item.cm, raw, item.init_len, ext->io_bounce,
+                                                         read_into_scratch, pipe_->s_lane1_aux, info, fail_err)) {
+                            run_ok = false; break;
                         }
                         ext->outer_cache.emplace(item.key, std::move(info));
                     }
                 }
             }
 
-            // --- Pass 2: Collect all physical spans across the entire sub-batch, coalesce & read ---
-            struct PendingInnerHdr {
-                ChunkCacheKey key;
-                uint8_t inner_codec;
-                uint32_t hbytes;
-                uint32_t span_id;
-            };
-            struct PendingOuterVal {
-                ChunkCacheKey key;
-                uint32_t rg_row_count;
-                uint32_t span_id;
-            };
+            // Pass 2: Coalesce & read directly into a 4 KiB-aligned PINNED I/O slab.
+            struct PendingInnerHdr { ChunkCacheKey key; uint8_t inner_codec; uint32_t hbytes; uint32_t span_id; };
+            struct PendingOuterVal { ChunkCacheKey key; uint32_t rg_row_count; uint32_t span_id; };
             std::vector<LogicalSpanReq> p2_spans;
             std::vector<PendingInnerHdr> p2_inner_hdrs;
             std::unordered_map<ChunkCacheKey, uint32_t, ChunkCacheKeyHash> p2_inner_seen;
@@ -1037,1154 +1730,631 @@ void HostIoProxy::ProcessReadBatch(std::vector<GpuIoSqEntry> &batch) {
             std::unordered_map<ChunkCacheKey, uint32_t, ChunkCacheKeyHash> p2_oval_seen;
             std::vector<ResolvedSpanLoc> p2_res;
             std::vector<MergedPhysicalSpan> p2_merged;
+            std::shared_ptr<AlignedIoScratch> p2_bounce;
+            uint32_t io_slab_idx = kInvalidSpanId;
 
             if (run_ok) {
-                p2_spans.reserve(run_len * 4u);
-                auto add_span = [&](int fd, uint64_t off, uint64_t len, uint32_t sqe_i,
-                                    uint8_t is_sp_data) -> uint32_t {
+                p2_spans.reserve(plans.size() * 4u);
+                auto add_span = [&](int fd, uint64_t off, uint64_t len, uint32_t sqe_i, uint8_t is_sp) -> uint32_t {
                     if (len == 0ULL) return kInvalidSpanId;
                     const uint32_t sid = static_cast<uint32_t>(p2_spans.size());
-                    p2_spans.push_back(LogicalSpanReq{fd, off, len, sqe_i, is_sp_data});
+                    p2_spans.push_back(LogicalSpanReq{fd, off, len, sqe_i, is_sp});
                     return sid;
                 };
-                auto ensure_inner_hdr_span = [&](const ProxyChunkAssemblyMeta &cm) {
-                    const uint32_t hbytes =
-                        (cm.inner_codec == TZDB_INNER_RAW_FIXED) ? 0u
-                                                                 : cm.subpage_entry.header_bytes;
-                    if (hbytes == 0u) return;
+                auto ensure_inner_hdr = [&](const ProxyChunkAssemblyMeta &cm) {
+                    const uint32_t hb = (cm.inner_codec == TZDB_INNER_RAW_FIXED) ? 0u : cm.subpage_entry.header_bytes;
+                    if (hb == 0u) return;
                     const ChunkCacheKey key{cm.fd, cm.file_offset};
-                    if (ext->inner_hdr_cache.find(key) != ext->inner_hdr_cache.end() ||
-                        p2_inner_seen.find(key) != p2_inner_seen.end()) {
-                        return;
-                    }
-                    const uint32_t sid = add_span(cm.fd, cm.file_offset, hbytes, kInvalidSpanId, 0u);
+                    if (ext->inner_hdr_cache.count(key) || p2_inner_seen.count(key)) return;
+                    const uint32_t sid = add_span(cm.fd, cm.file_offset, hb, kInvalidSpanId, 0u);
                     p2_inner_seen.emplace(key, sid);
-                    p2_inner_hdrs.push_back(PendingInnerHdr{key, cm.inner_codec, hbytes, sid});
+                    p2_inner_hdrs.push_back(PendingInnerHdr{key, cm.inner_codec, hb, sid});
                 };
-                auto ensure_outer_val_span = [&](const ProxyChunkAssemblyMeta &cm,
-                                                 const CachedOuterChunkInfo &oinfo) -> bool {
-                    if (oinfo.val_rg_loaded) return true;
-                    if (!oinfo.has_outer_val_block || oinfo.val_block_idx >= oinfo.blocks.size()) {
-                        fail_err = EIO;
-                        return false;
-                    }
-                    const auto &vbd = oinfo.blocks[oinfo.val_block_idx];
-                    const uint32_t rg_val_bytes = tzdb_valid_bitmask_bytes(cm.row_count);
-                    if (vbd.uncompressed_bytes < rg_val_bytes) {
-                        fail_err = EIO;
-                        return false;
-                    }
+                auto ensure_outer_val = [&](const ProxyChunkAssemblyMeta &cm, const CachedOuterChunkInfo &oi) -> bool {
                     const ChunkCacheKey key{cm.fd, cm.file_offset};
-                    if (p2_oval_seen.find(key) != p2_oval_seen.end()) return true;
-                    const uint32_t sid = add_span(cm.fd, oinfo.pay_base_file_off + vbd.payload_offset,
+                    if (ext->outer_val_cache.count(key) || p2_oval_seen.count(key)) return true;
+                    if (!oi.has_outer_val_block || oi.val_block_idx >= oi.blocks.size()) { fail_err = EIO; return false; }
+                    const auto &vbd = oi.blocks[oi.val_block_idx];
+                    if (vbd.uncompressed_bytes < tzdb_valid_bitmask_bytes(cm.row_count)) { fail_err = EIO; return false; }
+                    const uint32_t sid = add_span(cm.fd, oi.pay_base_file_off + vbd.payload_offset,
                                                   vbd.compressed_bytes, kInvalidSpanId, 0u);
                     p2_oval_seen.emplace(key, sid);
                     p2_outer_vals.push_back(PendingOuterVal{key, cm.row_count, sid});
                     return true;
                 };
 
-                for (size_t i = 0u; run_ok && i < run_len; ++i) {
-                    const GpuIoSqEntry &sqe = batch[pos + i];
+                for (size_t i = 0u; run_ok && i < plans.size(); ++i) {
                     auto &pl = plans[i];
-                    const auto &cm = *pl.cm;
+                    const auto &cm = pl.cm;
                     if (cm.validity_mode == TZDB_VAL_ALL_NULL) continue;
-
                     const uint32_t sqe_i = static_cast<uint32_t>(i);
-                    const uint8_t is_sp = (sqe.opcode == OP_READ_SUBPAGE) ? 1u : 0u;
-
+                    const uint8_t is_sp = (pl.sqe.opcode == OP_READ_SUBPAGE) ? 1u : 0u;
                     if (pl.eff_layout == TZDB_SP_LAYOUT_WHOLE_RG) {
                         pl.span0 = add_span(cm.fd, cm.file_offset, cm.compressed_bytes, sqe_i, is_sp);
                         continue;
                     }
-
-                    const bool has_vbit =
-                        CodecHasTrailingValidityBitmask(cm.inner_codec, cm.validity_mode);
-                    const uint32_t vlen = has_vbit ? SpValidBitmaskBytes(pl.sp_rows) : 0u;
+                    const uint32_t vlen = CodecHasTrailingValidityBitmask(cm.inner_codec, cm.validity_mode)
+                                              ? SpValidBitmaskBytes(pl.sp_rows) : 0u;
+                    const uint64_t inner_val_off = cm.file_offset + cm.subpage_entry.valid_offset +
+                                                   (static_cast<uint64_t>(pl.sp_row_start) / 8ULL);
 
                     if (pl.eff_layout == TZDB_SP_LAYOUT_CONTIGUOUS_INNER) {
-                        ensure_inner_hdr_span(cm);
-                        pl.span0 = add_span(cm.fd, sqe.file_offset, sqe.byte_length, sqe_i, 1u);
-                        if (vlen > 0u) {
-                            const uint64_t voff = cm.file_offset + cm.subpage_entry.valid_offset +
-                                                  (static_cast<uint64_t>(pl.sp_row_start) / 8ULL);
-                            pl.val_span = add_span(cm.fd, voff, vlen, sqe_i, 0u);
-                        }
+                        ensure_inner_hdr(cm);
+                        pl.span0 = add_span(cm.fd, pl.sqe.file_offset, pl.sqe.byte_length, sqe_i, 1u);
+                        if (vlen > 0u) pl.val_span = add_span(cm.fd, inner_val_off, vlen, sqe_i, 0u);
                     } else if (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS) {
                         auto oit = ext->outer_cache.find(ChunkCacheKey{cm.fd, cm.file_offset});
-                        if (oit == ext->outer_cache.end()) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const auto &oinfo = oit->second;
-                        const uint32_t blk_idx = oinfo.first_sp_blk + pl.sp_local;
-                        if (blk_idx >= oinfo.blocks.size()) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const auto &bd = oinfo.blocks[blk_idx];
-                        pl.span0 = add_span(cm.fd, oinfo.pay_base_file_off + bd.payload_offset,
+                        if (oit == ext->outer_cache.end()) { run_ok = false; fail_err = EIO; break; }
+                        pl.outer_info = oit->second;
+                        const uint32_t bi = pl.outer_info->first_sp_blk + pl.sp_local;
+                        if (bi >= pl.outer_info->blocks.size()) { run_ok = false; fail_err = EIO; break; }
+                        const auto &bd = pl.outer_info->blocks[bi];
+                        pl.span0 = add_span(cm.fd, pl.outer_info->pay_base_file_off + bd.payload_offset,
                                             bd.compressed_bytes, sqe_i, 1u);
-                        if (vlen > 0u && !ensure_outer_val_span(cm, oinfo)) {
-                            run_ok = false;
-                            break;
-                        }
+                        if (vlen > 0u && !ensure_outer_val(cm, *pl.outer_info)) { run_ok = false; break; }
                     } else if (pl.eff_layout == TZDB_SP_LAYOUT_PLANAR_INNER) {
-                        ensure_inner_hdr_span(cm);
+                        ensure_inner_hdr(cm);
                         const uint32_t planes = (cm.subpage_entry.flags >> 8u) & 0xFFu;
-                        if (planes == 0u || planes > 8u) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
+                        if (planes == 0u || planes > 8u) { run_ok = false; fail_err = EIO; break; }
                         pl.planes = static_cast<uint8_t>(planes);
                         for (uint32_t p = 0u; p < planes; ++p) {
-                            const uint64_t p_off =
-                                cm.file_offset + cm.subpage_entry.sp_offsets[0] +
-                                static_cast<uint64_t>(p) * cm.row_count + pl.sp_row_start;
-                            pl.plane_spans[p] = add_span(cm.fd, p_off, pl.sp_rows, sqe_i, 1u);
+                            pl.plane_spans[p] = add_span(
+                                cm.fd, cm.file_offset + cm.subpage_entry.sp_offsets[0] +
+                                           static_cast<uint64_t>(p) * cm.row_count + pl.sp_row_start,
+                                pl.sp_rows, sqe_i, 1u);
                         }
-                        if (vlen > 0u) {
-                            const uint64_t voff = cm.file_offset + cm.subpage_entry.valid_offset +
-                                                  (static_cast<uint64_t>(pl.sp_row_start) / 8ULL);
-                            pl.val_span = add_span(cm.fd, voff, vlen, sqe_i, 0u);
-                        }
+                        if (vlen > 0u) pl.val_span = add_span(cm.fd, inner_val_off, vlen, sqe_i, 0u);
                     } else if (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) {
                         auto oit = ext->outer_cache.find(ChunkCacheKey{cm.fd, cm.file_offset});
-                        if (oit == ext->outer_cache.end()) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const auto &oinfo = oit->second;
+                        if (oit == ext->outer_cache.end()) { run_ok = false; fail_err = EIO; break; }
+                        pl.outer_info = oit->second;
                         const uint32_t planes = (cm.subpage_entry.flags >> 8u) & 0xFFu;
                         const uint32_t nsp = cm.subpage_entry.num_subpages;
                         if (planes == 0u || planes > 8u ||
-                            oinfo.first_sp_blk + planes * nsp > oinfo.blocks.size()) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
+                            pl.outer_info->first_sp_blk + planes * nsp > pl.outer_info->blocks.size()) {
+                            run_ok = false; fail_err = EIO; break;
                         }
                         pl.planes = static_cast<uint8_t>(planes);
                         for (uint32_t p = 0u; p < planes; ++p) {
-                            const auto &bd = oinfo.blocks[oinfo.first_sp_blk + p * nsp + pl.sp_local];
-                            if (bd.uncompressed_bytes != pl.sp_rows) {
-                                run_ok = false;
-                                fail_err = EIO;
-                                break;
-                            }
-                            pl.plane_spans[p] =
-                                add_span(cm.fd, oinfo.pay_base_file_off + bd.payload_offset,
-                                         bd.compressed_bytes, sqe_i, 1u);
+                            const auto &bd = pl.outer_info->blocks[pl.outer_info->first_sp_blk + p * nsp + pl.sp_local];
+                            if (bd.uncompressed_bytes != pl.sp_rows) { run_ok = false; fail_err = EIO; break; }
+                            pl.plane_spans[p] = add_span(cm.fd, pl.outer_info->pay_base_file_off + bd.payload_offset,
+                                                         bd.compressed_bytes, sqe_i, 1u);
                         }
-                        if (run_ok && vlen > 0u && !ensure_outer_val_span(cm, oinfo)) {
-                            run_ok = false;
-                            break;
-                        }
+                        if (run_ok && vlen > 0u && !ensure_outer_val(cm, *pl.outer_info)) { run_ok = false; break; }
                     } else if (pl.eff_layout == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT) {
                         const uint32_t offs_bytes = (pl.sp_rows + 1u) * 4u;
                         if (cm.outer_codec == TENZZA_CODEC_NONE) {
-                            const uint64_t off_file_pos =
-                                cm.file_offset + 16ULL +
-                                static_cast<uint64_t>(pl.sp_row_start) * 4ULL;
-                            pl.span0 = add_span(cm.fd, off_file_pos, offs_bytes, sqe_i, 1u);
-                            pl.span1 = add_span(cm.fd, sqe.file_offset, sqe.byte_length, sqe_i, 1u);
-                            if (vlen > 0u) {
-                                const uint64_t voff = cm.file_offset + cm.subpage_entry.valid_offset +
-                                                      (static_cast<uint64_t>(pl.sp_row_start) / 8ULL);
-                                pl.val_span = add_span(cm.fd, voff, vlen, sqe_i, 0u);
-                            }
+                            pl.span0 = add_span(cm.fd, cm.file_offset + 16ULL + static_cast<uint64_t>(pl.sp_row_start) * 4ULL,
+                                                offs_bytes, sqe_i, 1u);
+                            pl.span1 = add_span(cm.fd, pl.sqe.file_offset, pl.sqe.byte_length, sqe_i, 1u);
+                            if (vlen > 0u) pl.val_span = add_span(cm.fd, inner_val_off, vlen, sqe_i, 0u);
                         } else {
                             auto oit = ext->outer_cache.find(ChunkCacheKey{cm.fd, cm.file_offset});
-                            if (oit == ext->outer_cache.end()) {
-                                run_ok = false;
-                                fail_err = EIO;
-                                break;
-                            }
-                            const auto &oinfo = oit->second;
+                            if (oit == ext->outer_cache.end()) { run_ok = false; fail_err = EIO; break; }
+                            pl.outer_info = oit->second;
                             const uint32_t nsp = cm.subpage_entry.num_subpages;
-                            const uint32_t off_blk = oinfo.first_sp_blk + pl.sp_local;
-                            const uint32_t bytes_blk = oinfo.first_sp_blk + nsp + pl.sp_local;
-                            if (bytes_blk >= oinfo.blocks.size()) {
-                                run_ok = false;
-                                fail_err = EIO;
-                                break;
-                            }
-                            const auto &bd_off = oinfo.blocks[off_blk];
-                            const auto &bd_bytes = oinfo.blocks[bytes_blk];
+                            const uint32_t off_blk = pl.outer_info->first_sp_blk + pl.sp_local;
+                            const uint32_t bytes_blk = pl.outer_info->first_sp_blk + nsp + pl.sp_local;
+                            if (bytes_blk >= pl.outer_info->blocks.size()) { run_ok = false; fail_err = EIO; break; }
+                            const auto &bd_off = pl.outer_info->blocks[off_blk];
+                            const auto &bd_bytes = pl.outer_info->blocks[bytes_blk];
                             if (bd_off.uncompressed_bytes != pl.sp_rows * 4u &&
                                 bd_off.uncompressed_bytes != (pl.sp_rows + 1u) * 4u) {
-                                run_ok = false;
-                                fail_err = EIO;
-                                break;
+                                run_ok = false; fail_err = EIO; break;
                             }
-                            pl.span0 = add_span(cm.fd, oinfo.pay_base_file_off + bd_off.payload_offset,
+                            pl.span0 = add_span(cm.fd, pl.outer_info->pay_base_file_off + bd_off.payload_offset,
                                                 bd_off.compressed_bytes, sqe_i, 1u);
-                            pl.span1 = add_span(cm.fd,
-                                                oinfo.pay_base_file_off + bd_bytes.payload_offset,
+                            pl.span1 = add_span(cm.fd, pl.outer_info->pay_base_file_off + bd_bytes.payload_offset,
                                                 bd_bytes.compressed_bytes, sqe_i, 1u);
-                            if (vlen > 0u && !ensure_outer_val_span(cm, oinfo)) {
-                                run_ok = false;
-                                break;
-                            }
+                            if (vlen > 0u && !ensure_outer_val(cm, *pl.outer_info)) { run_ok = false; break; }
                         }
                     } else {
-                        run_ok = false;
-                        fail_err = EINVAL;
-                        break;
+                        run_ok = false; fail_err = EINVAL; break;
                     }
                 }
 
                 uint64_t batch_coal = 0ULL;
+                const uint8_t *p2_base = nullptr;
                 if (run_ok && !p2_spans.empty()) {
-                    if (!PlanAndExecutePhysicalSpans(p2_spans, cfg_.enable_coalescing != 0u,
-                                                     ext->io_bounce, uring_eng, get_bfd,
-                                                     should_abort, p2_res, p2_merged, batch_coal,
-                                                     fail_err)) {
-                        run_ok = false;
+                    io_slab_idx = pipe_->AcquireIoSlab(session_stop_req_, stop_worker_);
+                    if (io_slab_idx == kInvalidSpanId) return;
+                    auto &slab = pipe_->io_slabs[io_slab_idx];
+                    bool slab_overflow = false;
+                    if (!PlanAndExecutePhysicalSpansInto(
+                            p2_spans, cfg_.enable_coalescing != 0u,
+                            [&](size_t need) -> uint8_t * {
+                                if (need <= slab.cap) return slab.aligned;
+                                slab_overflow = true;
+                                return nullptr;
+                            },
+                            uring_eng, get_bfd, should_abort, p2_res, p2_merged, batch_coal, fail_err)) {
+                        if (slab_overflow) {
+                            pipe_->ReleaseIoSlab(io_slab_idx);
+                            io_slab_idx = kInvalidSpanId;
+                            p2_bounce = std::make_shared<AlignedIoScratch>();
+                            fail_err = 0; batch_coal = 0ULL;
+                            if (!PlanAndExecutePhysicalSpans(
+                                    p2_spans, cfg_.enable_coalescing != 0u, *p2_bounce,
+                                    uring_eng, get_bfd, should_abort, p2_res, p2_merged, batch_coal, fail_err)) {
+                                run_ok = false;
+                            } else {
+                                p2_base = p2_bounce->ptr;
+                            }
+                        } else {
+                            run_ok = false;
+                        }
+                    } else {
+                        p2_base = slab.aligned;
                     }
                 }
                 if (run_ok && batch_coal > 0ULL) {
-                    session_coalesced_ios_ += batch_coal;
-                    __atomic_store_n(&h_hdr_->host_coalesced_ios, session_coalesced_ios_,
-                                     __ATOMIC_RELEASE);
+                    const uint64_t tot_c = session_coalesced_ios_.fetch_add(batch_coal, std::memory_order_acq_rel) + batch_coal;
+                    __atomic_store_n(&h_hdr_->host_coalesced_ios, tot_c, __ATOMIC_RELEASE);
                 }
 
                 auto span_ptr = [&](uint32_t sid) -> const uint8_t * {
                     const auto &loc = p2_res[sid];
-                    return ext->io_bounce.ptr + p2_merged[loc.merged_idx].buf_off +
-                           loc.offset_in_merged;
+                    return p2_base + p2_merged[loc.merged_idx].buf_off + loc.offset_in_merged;
                 };
 
-                for (size_t j = 0u; run_ok && j < p2_inner_hdrs.size(); ++j) {
-                    const auto &ih = p2_inner_hdrs[j];
+                for (const auto &ih : p2_inner_hdrs) {
+                    if (!run_ok) break;
                     const uint8_t *src = span_ptr(ih.span_id);
-                    std::vector<uint8_t> hbuf(src, src + ih.hbytes);
-                    if (ih.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
-                        if (!ExpandVarcharDictSubstreamHeaderIfNeeded(hbuf)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
+                    auto hbuf = std::make_shared<std::vector<uint8_t>>(src, src + ih.hbytes);
+                    if (ih.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM &&
+                        !ExpandVarcharDictSubstreamHeaderIfNeeded(*hbuf)) {
+                        run_ok = false; fail_err = EIO; break;
                     }
                     ext->inner_hdr_cache.emplace(ih.key, std::move(hbuf));
                 }
-
-                for (size_t j = 0u; run_ok && j < p2_outer_vals.size(); ++j) {
-                    const auto &ov = p2_outer_vals[j];
-                    auto &oinfo = ext->outer_cache.at(ov.key);
-                    const auto &vbd = oinfo.blocks[oinfo.val_block_idx];
+                for (const auto &ov : p2_outer_vals) {
+                    if (!run_ok) break;
+                    const auto &vbd = ext->outer_cache.at(ov.key)->blocks[ext->outer_cache.at(ov.key)->val_block_idx];
                     const uint32_t rg_val_bytes = tzdb_valid_bitmask_bytes(ov.rg_row_count);
                     ext->work_tmp.resize(vbd.uncompressed_bytes);
-                    const uint8_t *vsrc =
-                        (ov.span_id != kInvalidSpanId) ? span_ptr(ov.span_id) : nullptr;
+                    const uint8_t *vsrc = (ov.span_id != kInvalidSpanId) ? span_ptr(ov.span_id) : nullptr;
                     if (!DecompressOuterBlock(vbd.codec, vsrc, vbd.compressed_bytes,
-                                              ext->work_tmp.data(), vbd.uncompressed_bytes, s_dma_,
-                                              fail_err)) {
-                        run_ok = false;
-                        break;
+                                              ext->work_tmp.data(), vbd.uncompressed_bytes,
+                                              pipe_->s_lane1_aux, fail_err)) {
+                        run_ok = false; break;
                     }
-                    const size_t tail_start =
-                        static_cast<size_t>(vbd.uncompressed_bytes - rg_val_bytes);
-                    oinfo.decompressed_val_rg.assign(
-                        ext->work_tmp.begin() + static_cast<std::ptrdiff_t>(tail_start),
-                        ext->work_tmp.end());
-                    oinfo.val_rg_loaded = true;
+                    const size_t tail_start = static_cast<size_t>(vbd.uncompressed_bytes - rg_val_bytes);
+                    ext->outer_val_cache.emplace(
+                        ov.key, std::make_shared<std::vector<uint8_t>>(
+                                    ext->work_tmp.begin() + static_cast<ptrdiff_t>(tail_start), ext->work_tmp.end()));
+                }
+                for (auto &pl : plans) {
+                    if (!run_ok) break;
+                    const auto &cm = pl.cm;
+                    if (cm.validity_mode == TZDB_VAL_ALL_NULL) continue;
+                    const ChunkCacheKey key{cm.fd, cm.file_offset};
+                    if (pl.eff_layout == TZDB_SP_LAYOUT_CONTIGUOUS_INNER || pl.eff_layout == TZDB_SP_LAYOUT_PLANAR_INNER) {
+                        if (cm.inner_codec != TZDB_INNER_RAW_FIXED && cm.subpage_entry.header_bytes > 0u) {
+                            auto it = ext->inner_hdr_cache.find(key);
+                            if (it != ext->inner_hdr_cache.end()) pl.inner_hdr = it->second;
+                        }
+                    } else if (CodecHasTrailingValidityBitmask(cm.inner_codec, cm.validity_mode) &&
+                               (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS ||
+                                pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR ||
+                                (pl.eff_layout == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT && cm.outer_codec != TENZZA_CODEC_NONE))) {
+                        auto vit = ext->outer_val_cache.find(key);
+                        if (vit != ext->outer_val_cache.end()) pl.outer_val_rg = vit->second;
+                    }
                 }
             }
 
-            // --- Pass 3: Zero-I/O Sub-Page Assembly & Pipelined Async H2D DMA ---
-            uint32_t cur_sidx = kInvalidSpanId;
-            uint64_t stage_cursor = 0ULL;
-            size_t fail_from_idx = 0u;
-
-            auto acquire_staging = [&]() -> bool {
-                while (free_staging_.empty()) {
-                    PollCompletedDmas();
-                    if (session_stop_req_.load(std::memory_order_acquire) ||
-                        stop_worker_.load(std::memory_order_acquire)) {
-                        return false;
-                    }
-                    if (free_staging_.empty()) std::this_thread::yield();
+            if (run_ok) {
+                Lane3Job job{};
+                job.kind = Lane3JobKind::kExtRead;
+                job.io_slab_idx = io_slab_idx;
+                job.bounce_fallback = std::move(p2_bounce);
+                job.ext_plans = std::move(plans);
+                job.p2_res = std::move(p2_res);
+                job.p2_merged = std::move(p2_merged);
+                {
+                    std::lock_guard<std::mutex> lk(pipe_->lane3_mu);
+                    pipe_->lane3_queue.push_back(std::move(job));
                 }
-                cur_sidx = free_staging_.back();
-                free_staging_.pop_back();
-                auto &sl = staging_slots_[cur_sidx];
-                sl.pending_cqes.clear();
-                sl.pending_bytes.clear();
-                stage_cursor = 0ULL;
-                return true;
-            };
-
-            auto flush_staging = [&]() -> bool {
-                if (cur_sidx == kInvalidSpanId) return true;
-                auto &sl = staging_slots_[cur_sidx];
-                if (sl.pending_cqes.empty()) {
-                    free_staging_.push_back(cur_sidx);
-                    cur_sidx = kInvalidSpanId;
-                    stage_cursor = 0ULL;
-                    return true;
-                }
-                if (hipEventRecord(sl.dma_ev, s_dma_) != hipSuccess) {
-                    (void)hipGetLastError();
-                    return false;
-                }
-                dma_pending_.push_back(cur_sidx);
-                cur_sidx = kInvalidSpanId;
-                stage_cursor = 0ULL;
-                return true;
-            };
-
-            auto span_ptr = [&](uint32_t sid) -> const uint8_t * {
-                const auto &loc = p2_res[sid];
-                return ext->io_bounce.ptr + p2_merged[loc.merged_idx].buf_off +
-                       loc.offset_in_merged;
-            };
-
-            for (size_t i = 0u; run_ok && i < run_len; ++i) {
-                fail_from_idx = i;
-                const GpuIoSqEntry &sqe = batch[pos + i];
-                const auto &pl = plans[i];
-                const auto &cm = *pl.cm;
-
-                if (cur_sidx != kInvalidSpanId && stage_cursor > 0ULL &&
-                    (stage_cursor + pl.slot_cap > staging_slot_bytes_ ||
-                     stage_cursor >= kStagingSoftFlushBytes)) {
-                    if (!flush_staging()) {
-                        run_ok = false;
-                        fail_err = EIO;
-                        break;
-                    }
-                    PollCompletedDmas();
-                }
-                if (cur_sidx == kInvalidSpanId) {
-                    if (!acquire_staging()) {
-                        return;
-                    }
-                }
-
-                auto &slot = staging_slots_[cur_sidx];
-                uint8_t *item_dst = slot.base + stage_cursor;
-                const uint64_t item_avail =
-                    std::min<uint64_t>(pl.slot_cap, staging_slot_bytes_ - stage_cursor);
-                uint64_t assembled_bytes = 0ULL;
-
-                if (cm.validity_mode == TZDB_VAL_ALL_NULL) {
-                    assembled_bytes = 0ULL;
-                } else if (pl.eff_layout == TZDB_SP_LAYOUT_WHOLE_RG) {
-                    const uint8_t *raw_src =
-                        (pl.span0 != kInvalidSpanId) ? span_ptr(pl.span0) : nullptr;
-                    if (!DecompressOuterFrameToVec(cm.outer_codec, raw_src, cm.compressed_bytes,
-                                                   cm.uncompressed_bytes, s_dma_, ext->work_tmp,
-                                                   fail_err)) {
-                        run_ok = false;
-                        break;
-                    }
-                    if (!PreprocessWholeRgInPlace(ext->work_tmp, cm.inner_codec, cm.validity_mode,
-                                                  cm.row_count, cm.elem_bytes)) {
-                        run_ok = false;
-                        fail_err = EIO;
-                        break;
-                    }
-                    if (ext->work_tmp.size() > item_avail) {
-                        run_ok = false;
-                        fail_err = ENOBUFS;
-                        break;
-                    }
-                    if (!ext->work_tmp.empty()) {
-                        std::memcpy(item_dst, ext->work_tmp.data(), ext->work_tmp.size());
-                    }
-                    assembled_bytes = ext->work_tmp.size();
-                } else {
-                    const bool has_vbit =
-                        CodecHasTrailingValidityBitmask(cm.inner_codec, cm.validity_mode);
-                    const uint32_t vlen = has_vbit ? SpValidBitmaskBytes(pl.sp_rows) : 0u;
-                    auto write_sp_hdr = [&](uint32_t hlen, uint32_t doff, uint32_t dlen,
-                                            uint32_t voff, uint32_t aoff, uint32_t abytes) {
-                        const AssembledSubPageHeader ah{kAssembledSpMagic, hlen, doff,   dlen,
-                                                        voff,              aoff, abytes, pl.sp_rows};
-                        std::memcpy(item_dst, &ah, sizeof(ah));
-                    };
-                    auto write_inner_val = [&](uint32_t val_off) {
-                        if (vlen > 0u && pl.val_span != kInvalidSpanId) {
-                            std::memcpy(item_dst + val_off, span_ptr(pl.val_span), vlen);
-                        }
-                    };
-                    auto write_outer_val = [&](const CachedOuterChunkInfo &oinfo,
-                                               uint32_t val_off) -> bool {
-                        if (vlen == 0u) return true;
-                        const size_t vs = static_cast<size_t>(pl.sp_row_start / 8u);
-                        if (vs + vlen > oinfo.decompressed_val_rg.size()) {
-                            fail_err = EIO;
-                            return false;
-                        }
-                        std::memcpy(item_dst + val_off, oinfo.decompressed_val_rg.data() + vs, vlen);
-                        return true;
-                    };
-                    auto find_inner_hdr = [&]() -> const std::vector<uint8_t> * {
-                        const uint32_t hbytes =
-                            (cm.inner_codec == TZDB_INNER_RAW_FIXED) ? 0u
-                                                                     : cm.subpage_entry.header_bytes;
-                        if (hbytes == 0u) return nullptr;
-                        auto it = ext->inner_hdr_cache.find(ChunkCacheKey{cm.fd, cm.file_offset});
-                        return (it == ext->inner_hdr_cache.end()) ? nullptr : &it->second;
-                    };
-
-                    if (pl.eff_layout == TZDB_SP_LAYOUT_CONTIGUOUS_INNER) {
-                        const std::vector<uint8_t> *hdr_vec = find_inner_hdr();
-                        const uint32_t hdr_len =
-                            hdr_vec ? static_cast<uint32_t>(hdr_vec->size()) : 0u;
-                        const uint32_t data_off = 32u + SpAlignUp8(hdr_len);
-                        const uint32_t dlen = static_cast<uint32_t>(sqe.byte_length);
-                        if (!ValidateAssembledSubPage(cm.inner_codec, cm.elem_bytes, cm.row_count,
-                                                      pl.sp_rows, hdr_vec ? hdr_vec->data() : nullptr,
-                                                      hdr_len, dlen, pl.sp_rows)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const uint32_t val_off = (vlen > 0u) ? SpAlignUp8(data_off + dlen) : 0u;
-                        const uint64_t total_need = (vlen > 0u) ? (val_off + vlen) : (data_off + dlen);
-                        if (total_need > item_avail) {
-                            run_ok = false;
-                            fail_err = ENOBUFS;
-                            break;
-                        }
-                        write_sp_hdr(hdr_len, data_off, dlen, val_off, 0u, pl.sp_rows);
-                        if (hdr_len > 0u) std::memcpy(item_dst + 32u, hdr_vec->data(), hdr_len);
-                        if (dlen > 0u && pl.span0 != kInvalidSpanId) {
-                            std::memcpy(item_dst + data_off, span_ptr(pl.span0), dlen);
-                        }
-                        write_inner_val(val_off);
-                        assembled_bytes = total_need;
-                    } else if (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_BLOCKS) {
-                        const auto &oinfo = ext->outer_cache.at(ChunkCacheKey{cm.fd, cm.file_offset});
-                        const auto &bd = oinfo.blocks[oinfo.first_sp_blk + pl.sp_local];
-                        const uint32_t hdr_len =
-                            static_cast<uint32_t>(oinfo.decompressed_header.size());
-                        const uint32_t data_off = 32u + SpAlignUp8(hdr_len);
-                        const uint32_t dlen = bd.uncompressed_bytes;
-                        if (!ValidateAssembledSubPage(cm.inner_codec, cm.elem_bytes, cm.row_count,
-                                                      pl.sp_rows, oinfo.decompressed_header.data(),
-                                                      hdr_len, dlen, pl.sp_rows)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const uint32_t val_off = (vlen > 0u) ? SpAlignUp8(data_off + dlen) : 0u;
-                        const uint64_t total_need = (vlen > 0u) ? (val_off + vlen) : (data_off + dlen);
-                        if (total_need > item_avail) {
-                            run_ok = false;
-                            fail_err = ENOBUFS;
-                            break;
-                        }
-                        const uint8_t *csrc =
-                            (pl.span0 != kInvalidSpanId) ? span_ptr(pl.span0) : nullptr;
-                        if (!DecompressOuterBlock(bd.codec, csrc, bd.compressed_bytes,
-                                                  item_dst + data_off, dlen, s_dma_, fail_err) ||
-                            !write_outer_val(oinfo, val_off)) {
-                            run_ok = false;
-                            break;
-                        }
-                        if (hdr_len > 0u) {
-                            std::memcpy(item_dst + 32u, oinfo.decompressed_header.data(), hdr_len);
-                        }
-                        write_sp_hdr(hdr_len, data_off, dlen, val_off, 0u, pl.sp_rows);
-                        assembled_bytes = total_need;
-                    } else if (pl.eff_layout == TZDB_SP_LAYOUT_PLANAR_INNER) {
-                        const std::vector<uint8_t> *hdr_vec = find_inner_hdr();
-                        const uint32_t hdr_len =
-                            hdr_vec ? static_cast<uint32_t>(hdr_vec->size()) : 0u;
-                        const uint32_t data_off = 32u + SpAlignUp8(hdr_len);
-                        const uint32_t dlen = static_cast<uint32_t>(pl.planes) * pl.sp_rows;
-                        if (!ValidateAssembledSubPage(cm.inner_codec, cm.elem_bytes, cm.row_count,
-                                                      pl.sp_rows, hdr_vec ? hdr_vec->data() : nullptr,
-                                                      hdr_len, dlen, pl.sp_rows)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const uint32_t val_off = (vlen > 0u) ? SpAlignUp8(data_off + dlen) : 0u;
-                        const uint64_t total_need = (vlen > 0u) ? (val_off + vlen) : (data_off + dlen);
-                        if (total_need > item_avail) {
-                            run_ok = false;
-                            fail_err = ENOBUFS;
-                            break;
-                        }
-                        if (hdr_len > 0u) std::memcpy(item_dst + 32u, hdr_vec->data(), hdr_len);
-                        for (uint32_t p = 0u; p < pl.planes; ++p) {
-                            if (pl.sp_rows > 0u && pl.plane_spans[p] != kInvalidSpanId) {
-                                std::memcpy(item_dst + data_off + static_cast<size_t>(p) * pl.sp_rows,
-                                            span_ptr(pl.plane_spans[p]), pl.sp_rows);
-                            }
-                        }
-                        write_inner_val(val_off);
-                        write_sp_hdr(hdr_len, data_off, dlen, val_off, 0u, pl.sp_rows);
-                        assembled_bytes = total_need;
-                    } else if (pl.eff_layout == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) {
-                        const auto &oinfo = ext->outer_cache.at(ChunkCacheKey{cm.fd, cm.file_offset});
-                        const uint32_t nsp = cm.subpage_entry.num_subpages;
-                        const uint32_t hdr_len =
-                            static_cast<uint32_t>(oinfo.decompressed_header.size());
-                        const uint32_t data_off = 32u + SpAlignUp8(hdr_len);
-                        const uint32_t dlen = static_cast<uint32_t>(pl.planes) * pl.sp_rows;
-                        if (!ValidateAssembledSubPage(cm.inner_codec, cm.elem_bytes, cm.row_count,
-                                                      pl.sp_rows, oinfo.decompressed_header.data(),
-                                                      hdr_len, dlen, pl.sp_rows)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        const uint32_t val_off = (vlen > 0u) ? SpAlignUp8(data_off + dlen) : 0u;
-                        const uint64_t total_need = (vlen > 0u) ? (val_off + vlen) : (data_off + dlen);
-                        if (total_need > item_avail) {
-                            run_ok = false;
-                            fail_err = ENOBUFS;
-                            break;
-                        }
-                        if (hdr_len > 0u) {
-                            std::memcpy(item_dst + 32u, oinfo.decompressed_header.data(), hdr_len);
-                        }
-                        for (uint32_t p = 0u; p < pl.planes; ++p) {
-                            const auto &bd = oinfo.blocks[oinfo.first_sp_blk + p * nsp + pl.sp_local];
-                            const uint8_t *psrc = (pl.plane_spans[p] != kInvalidSpanId)
-                                                      ? span_ptr(pl.plane_spans[p])
-                                                      : nullptr;
-                            if (!DecompressOuterBlock(
-                                    bd.codec, psrc, bd.compressed_bytes,
-                                    item_dst + data_off + static_cast<size_t>(p) * pl.sp_rows,
-                                    pl.sp_rows, s_dma_, fail_err)) {
-                                run_ok = false;
-                                break;
-                            }
-                        }
-                        if (!run_ok || !write_outer_val(oinfo, val_off)) {
-                            run_ok = false;
-                            break;
-                        }
-                        write_sp_hdr(hdr_len, data_off, dlen, val_off, 0u, pl.sp_rows);
-                        assembled_bytes = total_need;
-                    } else if (pl.eff_layout == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT) {
-                        const uint32_t offs_bytes = (pl.sp_rows + 1u) * 4u;
-                        const uint32_t data_off = 32u;
-                        const uint32_t aux_off = SpAlignUp8(data_off + offs_bytes);
-                        if (!ValidateAssembledSubPage(cm.inner_codec, cm.elem_bytes, cm.row_count,
-                                                      pl.sp_rows, nullptr, 0u, offs_bytes, 0u)) {
-                            run_ok = false;
-                            fail_err = EIO;
-                            break;
-                        }
-                        if (cm.outer_codec == TENZZA_CODEC_NONE) {
-                            const uint32_t str_len = static_cast<uint32_t>(sqe.byte_length);
-                            const uint32_t val_off = (vlen > 0u) ? SpAlignUp8(aux_off + str_len) : 0u;
-                            const uint64_t total_need =
-                                (vlen > 0u) ? (val_off + vlen) : (aux_off + str_len);
-                            if (total_need > item_avail) {
-                                run_ok = false;
-                                fail_err = ENOBUFS;
-                                break;
-                            }
-                            if (pl.span0 != kInvalidSpanId) {
-                                std::memcpy(item_dst + data_off, span_ptr(pl.span0), offs_bytes);
-                            }
-                            if (str_len > 0u && pl.span1 != kInvalidSpanId) {
-                                std::memcpy(item_dst + aux_off, span_ptr(pl.span1), str_len);
-                            }
-                            write_inner_val(val_off);
-                            write_sp_hdr(0u, data_off, offs_bytes, val_off, aux_off, str_len);
-                            assembled_bytes = total_need;
-                        } else {
-                            const auto &oinfo = ext->outer_cache.at(ChunkCacheKey{cm.fd, cm.file_offset});
-                            const uint32_t nsp = cm.subpage_entry.num_subpages;
-                            const auto &bd_off = oinfo.blocks[oinfo.first_sp_blk + pl.sp_local];
-                            const auto &bd_bytes =
-                                oinfo.blocks[oinfo.first_sp_blk + nsp + pl.sp_local];
-                            const uint32_t str_len = bd_bytes.uncompressed_bytes;
-                            const uint32_t val_off = (vlen > 0u) ? SpAlignUp8(aux_off + str_len) : 0u;
-                            const uint64_t total_need =
-                                (vlen > 0u) ? (val_off + vlen) : (aux_off + str_len);
-                            if (total_need > item_avail) {
-                                run_ok = false;
-                                fail_err = ENOBUFS;
-                                break;
-                            }
-                            const uint8_t *osrc =
-                                (pl.span0 != kInvalidSpanId) ? span_ptr(pl.span0) : nullptr;
-                            if (!DecompressOuterBlock(bd_off.codec, osrc, bd_off.compressed_bytes,
-                                                      item_dst + data_off, bd_off.uncompressed_bytes,
-                                                      s_dma_, fail_err)) {
-                                run_ok = false;
-                                break;
-                            }
-                            if (bd_off.uncompressed_bytes == pl.sp_rows * 4u) {
-                                const uint32_t off0 =
-                                    (pl.sp_rows > 0u) ? SpReadU32Le(item_dst + data_off) : 0u;
-                                SpWriteU32Le(item_dst + data_off + static_cast<size_t>(pl.sp_rows) * 4u,
-                                             off0 + str_len);
-                            }
-                            if (str_len > 0u || bd_bytes.compressed_bytes > 0u) {
-                                const uint8_t *ssrc =
-                                    (pl.span1 != kInvalidSpanId) ? span_ptr(pl.span1) : nullptr;
-                                if (!DecompressOuterBlock(bd_bytes.codec, ssrc,
-                                                          bd_bytes.compressed_bytes,
-                                                          item_dst + aux_off, str_len, s_dma_,
-                                                          fail_err)) {
-                                    run_ok = false;
-                                    break;
-                                }
-                            }
-                            if (!write_outer_val(oinfo, val_off)) {
-                                run_ok = false;
-                                break;
-                            }
-                            write_sp_hdr(0u, data_off, offs_bytes, val_off, aux_off, str_len);
-                            assembled_bytes = total_need;
-                        }
-                    } else {
-                        run_ok = false;
-                        fail_err = EINVAL;
-                        break;
-                    }
-                }
-
-                if (assembled_bytes > 0ULL) {
-                    if (hipMemcpyAsync(reinterpret_cast<void *>(sqe.dst_gpu_ptr), item_dst,
-                                       static_cast<size_t>(assembled_bytes), hipMemcpyHostToDevice,
-                                       s_dma_) != hipSuccess) {
-                        (void)hipGetLastError();
-                        run_ok = false;
-                        fail_err = EIO;
-                        break;
-                    }
-                    stage_cursor = AlignUpBytes(stage_cursor + assembled_bytes, 16ULL);
-                }
-                slot.pending_cqes.push_back(sqe);
-                slot.pending_bytes.push_back(assembled_bytes);
-            }
-
-            if (run_ok && cur_sidx != kInvalidSpanId) {
-                if (!flush_staging()) {
-                    run_ok = false;
-                    fail_err = EIO;
-                    fail_from_idx = run_len;
-                }
-            }
-
-            if (!run_ok) {
+                pipe_->lane3_cv.notify_one();
+            } else {
+                if (io_slab_idx != kInvalidSpanId) pipe_->ReleaseIoSlab(io_slab_idx);
                 if (fail_err == 0) fail_err = EIO;
                 if (fail_err == ECANCELED &&
-                    (session_last_errno_ == TENZZA_PRIM_ERR_CANCELLED ||
+                    (session_last_errno_.load(std::memory_order_acquire) == TENZZA_PRIM_ERR_CANCELLED ||
                      (session_meta_.cancel_token_handle != 0ULL &&
                       tenzza::runtime::IsCancelTokenTriggered(session_meta_.cancel_token_handle)))) {
                     fail_err = TENZZA_PRIM_ERR_CANCELLED;
                 }
-                tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
                 HandleAbort(fail_err);
-                if (cur_sidx != kInvalidSpanId) {
-                    auto &sl = staging_slots_[cur_sidx];
-                    for (const auto &e : sl.pending_cqes) {
-                        EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx,
+                // Emit ERROR CQEs only for non-GDS-submitted plans (never duplicate GDS CQEs!).
+                if (!plans.empty()) {
+                    for (const auto &pl : plans) {
+                        EmitCqe(pl.sqe.opcode, pl.sqe.item_id, pl.sqe.slot_idx, pl.sqe.col_idx,
                                 CQ_STATUS_ERROR, fail_err, 0ULL);
                     }
-                    sl.pending_cqes.clear();
-                    sl.pending_bytes.clear();
-                    free_staging_.push_back(cur_sidx);
-                    cur_sidx = kInvalidSpanId;
-                }
-                for (size_t i = fail_from_idx; i < run_len; ++i) {
-                    const auto &e = batch[pos + i];
-                    EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx,
-                            CQ_STATUS_ERROR, fail_err, 0ULL);
+                } else {
+                    const auto &e = batch[pos];
+                    EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx, CQ_STATUS_ERROR, fail_err, 0ULL);
                 }
             }
             pos = run_end_idx;
             continue;
         }
 
-        while (free_staging_.empty()) {
-            PollCompletedDmas();
-            if (session_stop_req_.load(std::memory_order_acquire) ||
-                stop_worker_.load(std::memory_order_acquire)) {
-                return;
-            }
-            if (free_staging_.empty()) std::this_thread::yield();
-        }
-
-        // ====================================================================
-        // Legacy Direct Span Path (Non-Extended SQEs — Preserved for S3b/Callers)
-        // ====================================================================
-        auto item_val_reserve = [](const GpuIoSqEntry &e) noexcept -> uint64_t {
-            return ((e.flags & kSqFlagHasValidSpan) != 0u && e.aux_len > 0u)
-                       ? AlignUp4K(static_cast<uint64_t>(e.aux_len) + kAlign4K)
-                       : 0ULL;
-        };
-
+        // Legacy Direct Span Path (Non-Extended SQEs -> Pinned I/O Slab -> Lane 3).
         size_t run_end_idx = pos + 1u;
         uint64_t run_start_off = first.file_offset;
         uint64_t run_end_off = first.file_offset + first.byte_length;
-        uint64_t run_hdr_count = ((first.flags & kSqFlagPrependForBpHeader) != 0u) ? 1ULL : 0ULL;
-        uint64_t run_val_reserve = item_val_reserve(first);
-        const bool first_coal = (cfg_.enable_coalescing != 0u) &&
-                                (first.opcode == OP_READ_SUBPAGE) &&
-                                ((first.flags & kSqFlagCoalescable) != 0u);
-
-        if (first_coal) {
+        if (cfg_.enable_coalescing != 0u && first.opcode == OP_READ_SUBPAGE &&
+            (first.flags & kSqFlagCoalescable) != 0u) {
             while (run_end_idx < batch.size() && (run_end_idx - pos) < kMaxCoalesceRunItems) {
                 const GpuIoSqEntry &cand = batch[run_end_idx];
-                const bool cand_coal = (cand.opcode == OP_READ_SUBPAGE) &&
-                                       ((cand.flags & kSqFlagCoalescable) != 0u) &&
-                                       ((cand.flags & kSqFlagAssembleExtended) == 0u);
-                if (!cand_coal || cand.fd != first.fd) break;
-                if (cand.file_offset < run_start_off) break;
-                if (cand.file_offset > run_end_off + kCoalesceMaxGapBytes) break;
-                const uint64_t next_end = std::max(run_end_off, cand.file_offset + cand.byte_length);
-                const uint64_t next_hdr_count =
-                    run_hdr_count + (((cand.flags & kSqFlagPrependForBpHeader) != 0u) ? 1ULL : 0ULL);
-                const uint64_t next_val_reserve = run_val_reserve + item_val_reserve(cand);
-                const uint64_t next_aux_reserve =
-                    (next_hdr_count > 0ULL ? AlignUp4K(next_hdr_count * 24ULL) : 0ULL) +
-                    next_val_reserve;
-                const uint64_t merged_aligned =
-                    AlignUp4K(next_end - AlignDown4K(run_start_off)) + kAlign4K;
-                if (next_end - run_start_off > kCoalesceMaxSpanBytes ||
-                    merged_aligned + next_aux_reserve > staging_slot_bytes_) {
+                if (cand.opcode != OP_READ_SUBPAGE || (cand.flags & kSqFlagCoalescable) == 0u ||
+                    (cand.flags & kSqFlagAssembleExtended) != 0u || cand.fd != first.fd ||
+                    cand.file_offset < run_start_off || cand.file_offset > run_end_off + kCoalesceMaxGapBytes) {
                     break;
                 }
+                const uint64_t next_end = std::max(run_end_off, cand.file_offset + cand.byte_length);
+                if (next_end - run_start_off > kCoalesceMaxSpanBytes) break;
                 run_end_off = next_end;
-                run_hdr_count = next_hdr_count;
-                run_val_reserve = next_val_reserve;
                 ++run_end_idx;
             }
         }
-
         const size_t run_len = run_end_idx - pos;
         if (run_len >= 2u) {
-            session_coalesced_ios_ += static_cast<uint64_t>(run_len - 1u);
-            __atomic_store_n(&h_hdr_->host_coalesced_ios, session_coalesced_ios_, __ATOMIC_RELEASE);
+            const uint64_t tot_c = session_coalesced_ios_.fetch_add(run_len - 1u, std::memory_order_acq_rel) + (run_len - 1u);
+            __atomic_store_n(&h_hdr_->host_coalesced_ios, tot_c, __ATOMIC_RELEASE);
         }
 
-        const uint32_t sidx = free_staging_.back();
-        free_staging_.pop_back();
-        auto &slot = staging_slots_[sidx];
-        slot.pending_cqes.clear();
-        slot.pending_bytes.clear();
-
-        uint64_t data_prefix = 0ULL;
-        int io_err = 0;
+        const uint32_t io_idx = pipe_->AcquireIoSlab(session_stop_req_, stop_worker_);
+        if (io_idx == kInvalidSpanId) return;
+        auto &slab = pipe_->io_slabs[io_idx];
         const uint64_t data_read_bytes = run_end_off - run_start_off;
         const uint64_t data_buf_cap = AlignUp4K(run_end_off - AlignDown4K(run_start_off));
-        const bool ok_data =
-            (data_buf_cap <= staging_slot_bytes_) &&
-            ExecuteReadSpan(first.fd, run_start_off, data_read_bytes, slot.base,
-                            staging_slot_bytes_, data_prefix, io_err);
+        uint64_t data_prefix = 0ULL;
+        int io_err = 0;
+        bool ok = (data_buf_cap <= slab.cap) &&
+                  ExecuteReadSpan(first.fd, run_start_off, data_read_bytes, slab.aligned, slab.cap,
+                                  data_prefix, io_err);
 
-        if (!ok_data) {
+        Lane3Job ljob{};
+        ljob.kind = Lane3JobKind::kLegacyRead;
+        ljob.io_slab_idx = io_idx;
+        ljob.legacy_run_start = run_start_off;
+        ljob.legacy_data_prefix = data_prefix;
+        ljob.legacy_sqes.assign(batch.begin() + static_cast<ptrdiff_t>(pos),
+                                batch.begin() + static_cast<ptrdiff_t>(run_end_idx));
+        ljob.legacy_hdrs.resize(run_len);
+        ljob.legacy_has_hdr.assign(run_len, 0u);
+        ljob.legacy_val_bufs.resize(run_len);
+
+        for (size_t k = 0u; ok && k < run_len; ++k) {
+            const auto &sqe = ljob.legacy_sqes[k];
+            if ((sqe.flags & kSqFlagPrependForBpHeader) != 0u) {
+                if (sqe.item_id >= session_meta_.sp_to_rg.size() || sqe.col_idx >= session_meta_.num_payload_cols) {
+                    ok = false; io_err = EINVAL; break;
+                }
+                const size_t midx = static_cast<size_t>(sqe.col_idx) * session_meta_.num_rgs + session_meta_.sp_to_rg[sqe.item_id];
+                if (midx >= session_meta_.payload_chunk_file_offsets.size() ||
+                    !ReadForBpHeaderCached(sqe.fd, session_meta_.payload_chunk_file_offsets[midx],
+                                            ljob.legacy_hdrs[k].data(), io_err)) {
+                    ok = false; if (io_err == 0) io_err = EINVAL; break;
+                }
+                ljob.legacy_has_hdr[k] = 1u;
+            }
+            if ((sqe.flags & kSqFlagHasValidSpan) != 0u && sqe.aux_len > 0u) {
+                uint64_t vpfx = 0ULL;
+                if (!read_into_scratch(ext->aux_bounce, sqe.fd, sqe.aux_u64, sqe.aux_len, vpfx, io_err)) {
+                    ok = false; break;
+                }
+                ljob.legacy_val_bufs[k].assign(ext->aux_bounce.ptr + vpfx,
+                                               ext->aux_bounce.ptr + vpfx + sqe.aux_len);
+            }
+        }
+
+        if (!ok) {
+            pipe_->ReleaseIoSlab(io_idx);
             if (io_err == 0) io_err = ENOBUFS;
             HandleAbort(io_err);
-            for (size_t k = pos; k < run_end_idx; ++k) {
-                EmitCqe(batch[k].opcode, batch[k].item_id, batch[k].slot_idx, batch[k].col_idx,
-                        CQ_STATUS_ERROR, io_err, 0ULL);
+            for (const auto &e : ljob.legacy_sqes) {
+                EmitCqe(e.opcode, e.item_id, e.slot_idx, e.col_idx, CQ_STATUS_ERROR, io_err, 0ULL);
             }
-            free_staging_.push_back(sidx);
-            pos = run_end_idx;
-            continue;
-        }
-
-        const uint64_t hdr_region_base = AlignUp4K(data_prefix + data_read_bytes);
-        uint64_t hdr_cursor = hdr_region_base;
-        std::array<uint8_t *, kMaxCoalesceRunItems> hdr_ptrs{};
-        bool dma_ok = true;
-        int fail_err = 0;
-
-        for (size_t k = pos; k < run_end_idx; ++k) {
-            const GpuIoSqEntry &sqe = batch[k];
-            if ((sqe.flags & kSqFlagPrependForBpHeader) == 0u) continue;
-            if (sqe.item_id >= session_meta_.sp_to_rg.size() ||
-                sqe.col_idx >= session_meta_.num_payload_cols) {
-                dma_ok = false;
-                fail_err = EINVAL;
-                break;
-            }
-            const uint32_t rg_idx = session_meta_.sp_to_rg[sqe.item_id];
-            const size_t meta_idx =
-                static_cast<size_t>(sqe.col_idx) * session_meta_.num_rgs + rg_idx;
-            if (meta_idx >= session_meta_.payload_chunk_file_offsets.size()) {
-                dma_ok = false;
-                fail_err = EINVAL;
-                break;
-            }
-            if (hdr_cursor + 24ULL > staging_slot_bytes_) {
-                dma_ok = false;
-                fail_err = ENOBUFS;
-                break;
-            }
-            uint8_t *hdr_dst = slot.base + hdr_cursor;
-            hdr_cursor += 24ULL;
-            const uint64_t chunk_off = session_meta_.payload_chunk_file_offsets[meta_idx];
-            if (!ReadForBpHeaderCached(sqe.fd, chunk_off, hdr_dst, fail_err)) {
-                dma_ok = false;
-                break;
-            }
-            hdr_ptrs[k - pos] = hdr_dst;
-        }
-
-        uint64_t val_cursor = AlignUp4K(hdr_cursor);
-        for (size_t k = pos; dma_ok && k < run_end_idx; ++k) {
-            const GpuIoSqEntry &sqe = batch[k];
-            const uint64_t rel_off = sqe.file_offset - run_start_off;
-            const uint8_t *src_data = slot.base + data_prefix + rel_off;
-            const uint64_t dst_addr = sqe.dst_gpu_ptr;
-            uint64_t hdr_prefix_bytes = 0ULL;
-            uint64_t total_transferred = sqe.byte_length;
-
-            if (hdr_ptrs[k - pos] != nullptr) {
-                if (hipMemcpyAsync(reinterpret_cast<void *>(dst_addr), hdr_ptrs[k - pos], 24u,
-                                   hipMemcpyHostToDevice, s_dma_) != hipSuccess) {
-                    (void)hipGetLastError();
-                    dma_ok = false;
-                    fail_err = EIO;
-                    break;
-                }
-                hdr_prefix_bytes = 24ULL;
-                total_transferred += 24ULL;
-            }
-
-            if (sqe.byte_length > 0ULL) {
-                if (hipMemcpyAsync(reinterpret_cast<void *>(dst_addr + hdr_prefix_bytes),
-                                   src_data, static_cast<size_t>(sqe.byte_length),
-                                   hipMemcpyHostToDevice, s_dma_) != hipSuccess) {
-                    (void)hipGetLastError();
-                    dma_ok = false;
-                    fail_err = EIO;
-                    break;
-                }
-            }
-
-            if ((sqe.flags & kSqFlagHasValidSpan) != 0u && sqe.aux_len > 0u) {
-                const uint64_t val_need = AlignUp4K(static_cast<uint64_t>(sqe.aux_len) + kAlign4K);
-                if (val_cursor + val_need > staging_slot_bytes_) {
-                    dma_ok = false;
-                    fail_err = ENOBUFS;
-                    break;
-                }
-                uint64_t val_prefix = 0ULL;
-                if (!ExecuteReadSpan(sqe.fd, sqe.aux_u64, sqe.aux_len, slot.base + val_cursor,
-                                     staging_slot_bytes_ - val_cursor, val_prefix, fail_err)) {
-                    dma_ok = false;
-                    break;
-                }
-                const uint64_t dst_val_off = AlignUpBytes(hdr_prefix_bytes + sqe.byte_length, 8ULL);
-                if (hipMemcpyAsync(reinterpret_cast<void *>(dst_addr + dst_val_off),
-                                   slot.base + val_cursor + val_prefix, sqe.aux_len,
-                                   hipMemcpyHostToDevice, s_dma_) != hipSuccess) {
-                    (void)hipGetLastError();
-                    dma_ok = false;
-                    fail_err = EIO;
-                    break;
-                }
-                val_cursor += val_need;
-                total_transferred += sqe.aux_len;
-            }
-
-            slot.pending_cqes.push_back(sqe);
-            slot.pending_bytes.push_back(total_transferred);
-        }
-
-        if (!dma_ok) {
-            if (fail_err == 0) fail_err = EIO;
-            tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
-            HandleAbort(fail_err);
-            for (size_t k = pos; k < run_end_idx; ++k) {
-                EmitCqe(batch[k].opcode, batch[k].item_id, batch[k].slot_idx, batch[k].col_idx,
-                        CQ_STATUS_ERROR, fail_err, 0ULL);
-            }
-            slot.pending_cqes.clear();
-            slot.pending_bytes.clear();
-            free_staging_.push_back(sidx);
         } else {
-            if (hipEventRecord(slot.dma_ev, s_dma_) != hipSuccess) {
-                (void)hipGetLastError();
-                tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
-                HandleAbort(EIO);
-                for (size_t k = pos; k < run_end_idx; ++k) {
-                    EmitCqe(batch[k].opcode, batch[k].item_id, batch[k].slot_idx, batch[k].col_idx,
-                            CQ_STATUS_ERROR, EIO, 0ULL);
-                }
-                slot.pending_cqes.clear();
-                slot.pending_bytes.clear();
-                free_staging_.push_back(sidx);
-            } else {
-                dma_pending_.push_back(sidx);
+            {
+                std::lock_guard<std::mutex> lk(pipe_->lane3_mu);
+                pipe_->lane3_queue.push_back(std::move(ljob));
             }
+            pipe_->lane3_cv.notify_one();
         }
         pos = run_end_idx;
     }
 }
 
-void HostIoProxy::ProcessSpillOp(const GpuIoSqEntry &sqe) {
-    if (session_aborted_ || __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u) {
-        const int32_t err = (session_last_errno_ != 0) ? session_last_errno_ : EIO;
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
-        return;
-    }
-    if (sqe.byte_length == 0ULL || sqe.byte_length > (512ULL << 20) || sqe.dst_gpu_ptr == 0ULL) {
-        HandleAbort(EINVAL);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
-        return;
-    }
-    const uint64_t spill_id = (sqe.file_offset != 0ULL) ? sqe.file_offset : next_spill_id_++;
-    if (spill_records_.find(spill_id) != spill_records_.end()) {
-        HandleAbort(EEXIST);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EEXIST, 0ULL);
-        return;
-    }
-    SpillRecord rec{};
-    rec.bytes = sqe.byte_length;
-
-    if (sqe.byte_length <= cfg_.host_spill_cap_bytes &&
-        pinned_spill_used_ <= cfg_.host_spill_cap_bytes - sqe.byte_length) {
-        if (hipHostMalloc(&rec.pinned_buf, static_cast<size_t>(sqe.byte_length),
-                          hipHostMallocDefault) == hipSuccess &&
-            rec.pinned_buf != nullptr) {
-            if (hipMemcpyAsync(rec.pinned_buf, reinterpret_cast<const void *>(sqe.dst_gpu_ptr),
-                               static_cast<size_t>(sqe.byte_length), hipMemcpyDeviceToHost,
-                               s_dma_) == hipSuccess) {
-                tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
-                pinned_spill_used_ += sqe.byte_length;
-                spill_records_[spill_id] = rec;
-                session_spill_bytes_ += sqe.byte_length;
-                __atomic_store_n(&h_hdr_->host_spill_bytes, session_spill_bytes_, __ATOMIC_RELEASE);
-                EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx,
-                        CQ_STATUS_OK, 0, spill_id);
-                return;
-            }
-            (void)hipGetLastError();
-            (void)hipHostFree(rec.pinned_buf);
-            rec.pinned_buf = nullptr;
-        } else {
-            (void)hipGetLastError();
-        }
-    }
-
+void HostIoProxy::ProcessSpillBatch(const std::vector<GpuIoSqEntry> &batch) {
+    if (batch.empty()) return;
     ProxyExtSessionState *ext = GetActiveExtState(this);
-    if (ext == nullptr) {
-        HandleAbort(EIO);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EIO, 0ULL);
+    if (session_aborted_.load(std::memory_order_acquire) ||
+        __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u || ext == nullptr) {
+        const int32_t err = session_last_errno_.load(std::memory_order_acquire);
+        for (const auto &sqe : batch) {
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR,
+                    err != 0 ? err : EIO, 0ULL);
+        }
         return;
-    }
-    if (ext->spill_tmp_fd < 0) {
-        std::string tmpl = spill_dir_ + "/tenzza_gpusched_spill_XXXXXX";
-        std::vector<char> path_buf(tmpl.begin(), tmpl.end());
-        path_buf.push_back('\0');
-        int tfd = ::mkstemp(path_buf.data());
-        if (tfd < 0) {
-            const int err = errno;
-            HandleAbort(err);
-            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
-            return;
-        }
-        bool use_direct = false;
-#ifdef O_DIRECT
-        if (cfg_.prefer_o_direct != 0u) {
-            const int dfd = ::open(path_buf.data(), O_RDWR | O_DIRECT);
-            if (dfd >= 0) {
-                ::close(tfd);
-                tfd = dfd;
-                use_direct = true;
-            }
-        }
-#endif
-        (void)::unlink(path_buf.data());
-        ext->spill_tmp_fd = tfd;
-        ext->spill_tmp_direct = use_direct;
-        ext->spill_tmp_next_off = 0ULL;
     }
 
-    const uint64_t aligned_bytes = AlignUp4K(sqe.byte_length);
-    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
-    if (aligned_bytes < sqe.byte_length || aligned_bytes > max_off ||
-        ext->spill_tmp_next_off > max_off - aligned_bytes) {
-        HandleAbort(EFBIG);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EFBIG, 0ULL);
-        return;
+    std::vector<GpuIoSqEntry> valid_sqes;
+    std::vector<uint64_t> spill_ids;
+    valid_sqes.reserve(batch.size());
+    spill_ids.reserve(batch.size());
+    for (const auto &sqe : batch) {
+        if (sqe.byte_length == 0ULL || sqe.byte_length > (512ULL << 20) || sqe.dst_gpu_ptr == 0ULL) {
+            HandleAbort(EINVAL);
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
+            continue;
+        }
+        const uint64_t sid = (sqe.file_offset != 0ULL) ? sqe.file_offset : next_spill_id_++;
+        if (!seen_spill_ids_.insert(sid).second) {
+            HandleAbort(EEXIST);
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EEXIST, 0ULL);
+            continue;
+        }
+        valid_sqes.push_back(sqe);
+        spill_ids.push_back(sid);
     }
-    if (!ext->spill_bounce.Ensure(static_cast<size_t>(aligned_bytes))) {
-        HandleAbort(ENOMEM);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, ENOMEM, 0ULL);
-        return;
-    }
-    if (aligned_bytes > sqe.byte_length) {
-        std::memset(ext->spill_bounce.ptr + sqe.byte_length, 0,
-                    static_cast<size_t>(aligned_bytes - sqe.byte_length));
-    }
-    if (hipMemcpyAsync(ext->spill_bounce.ptr, reinterpret_cast<const void *>(sqe.dst_gpu_ptr),
-                       static_cast<size_t>(sqe.byte_length), hipMemcpyDeviceToHost,
-                       s_dma_) != hipSuccess) {
-        (void)hipGetLastError();
-        HandleAbort(EIO);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EIO, 0ULL);
-        return;
-    }
-    tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
+    if (valid_sqes.empty()) return;
 
-    const uint64_t base_off = ext->spill_tmp_next_off;
-    uint64_t target_write = ext->spill_tmp_direct ? aligned_bytes : sqe.byte_length;
-    uint64_t written = 0ULL;
-    while (written < target_write) {
-        const ssize_t n = ::pwrite(ext->spill_tmp_fd, ext->spill_bounce.ptr + written,
-                                   static_cast<size_t>(target_write - written),
-                                   static_cast<off_t>(base_off + written));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-#ifdef O_DIRECT
-            if (errno == EINVAL && ext->spill_tmp_direct) {
-                const int fl = ::fcntl(ext->spill_tmp_fd, F_GETFL);
-                if (fl >= 0 && ::fcntl(ext->spill_tmp_fd, F_SETFL, fl & ~O_DIRECT) == 0) {
-                    ext->spill_tmp_direct = false;
-                    target_write = sqe.byte_length;
-                    written = 0ULL;
-                    continue;
-                }
-            }
-#endif
-            const int err = errno;
-            HandleAbort(err);
-            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
-            return;
+    std::vector<uint32_t> xfer_slots;
+    if (!pipe_->AcquireXferSlabs(valid_sqes.size(), xfer_slots, session_stop_req_, stop_worker_)) return;
+
+    bool ok = true;
+    int err = 0;
+    for (size_t i = 0u; i < valid_sqes.size(); ++i) {
+        auto &xs = pipe_->xfer_slabs[xfer_slots[i]];
+        if (valid_sqes[i].byte_length > xs.cap) {
+            ok = false; err = ENOBUFS; break;
         }
-        if (n == 0) {
-            HandleAbort(ENOSPC);
-            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, ENOSPC, 0ULL);
-            return;
+        if (hipMemcpyAsync(xs.aligned, reinterpret_cast<const void *>(valid_sqes[i].dst_gpu_ptr),
+                           static_cast<size_t>(valid_sqes[i].byte_length), hipMemcpyDeviceToHost,
+                           pipe_->s_spill_d2h) != hipSuccess) {
+            (void)hipGetLastError(); ok = false; err = EIO; break;
         }
-        written += static_cast<uint64_t>(n);
     }
-    ext->spill_tmp_next_off = base_off + aligned_bytes;
-    ext->spill_file_offs[spill_id] = base_off;
-    rec.tmp_fd = -1;
-    spill_records_[spill_id] = rec;
-    session_spill_bytes_ += sqe.byte_length;
-    __atomic_store_n(&h_hdr_->host_spill_bytes, session_spill_bytes_, __ATOMIC_RELEASE);
-    EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_OK, 0, spill_id);
+    hipEvent_t batch_ev = pipe_->xfer_slabs[xfer_slots.back()].dma_ev;
+    if (ok && hipEventRecord(batch_ev, pipe_->s_spill_d2h) != hipSuccess) {
+        (void)hipGetLastError(); ok = false; err = EIO;
+    }
+    if (!ok) {
+        tenzza::runtime::SyncStreamOnDevice(device_id_, pipe_->s_spill_d2h);
+        HandleAbort(err != 0 ? err : EIO);
+        for (const auto &sqe : valid_sqes) {
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR,
+                    err != 0 ? err : EIO, 0ULL);
+        }
+        pipe_->ReleaseXferSlabs(xfer_slots);
+        return;
+    }
+
+    SpillWriteJob sjob{std::move(valid_sqes), std::move(spill_ids), std::move(xfer_slots), batch_ev, ext};
+    {
+        std::lock_guard<std::mutex> lk(pipe_->spill_q_mu);
+        ++pipe_->inflight_spill_jobs;
+        pipe_->spill_queue.push_back(std::move(sjob));
+    }
+    pipe_->spill_q_cv.notify_one();
 }
 
-void HostIoProxy::ProcessUnspillOp(const GpuIoSqEntry &sqe) {
-    if (session_aborted_ || __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u) {
-        const int32_t err = (session_last_errno_ != 0) ? session_last_errno_ : EIO;
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, err, 0ULL);
-        return;
-    }
-    const uint64_t spill_id = sqe.file_offset;
-    auto it = spill_records_.find(spill_id);
-    if (it == spill_records_.end() || sqe.dst_gpu_ptr == 0ULL) {
-        HandleAbort(EINVAL);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
-        return;
-    }
-    SpillRecord rec = it->second;
-    spill_records_.erase(it);
+void HostIoProxy::ProcessUnspillBatch(const std::vector<GpuIoSqEntry> &batch) {
+    if (batch.empty()) return;
+    WaitForSpillWrites();
+
     ProxyExtSessionState *ext = GetActiveExtState(this);
-
-    if (sqe.byte_length != 0ULL && sqe.byte_length < rec.bytes) {
-        if (rec.pinned_buf != nullptr) {
-            if (pinned_spill_used_ >= rec.bytes) pinned_spill_used_ -= rec.bytes;
-            (void)hipHostFree(rec.pinned_buf);
+    if (session_aborted_.load(std::memory_order_acquire) ||
+        __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u || ext == nullptr) {
+        const int32_t err = session_last_errno_.load(std::memory_order_acquire);
+        for (const auto &sqe : batch) {
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR,
+                    err != 0 ? err : EIO, 0ULL);
         }
-        if (ext != nullptr) ext->spill_file_offs.erase(spill_id);
-        HandleAbort(EINVAL);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
         return;
     }
 
-    bool ok = false;
-    int err = 0;
-    if (rec.pinned_buf != nullptr) {
-        if (hipMemcpyAsync(reinterpret_cast<void *>(sqe.dst_gpu_ptr), rec.pinned_buf,
-                           static_cast<size_t>(rec.bytes), hipMemcpyHostToDevice,
-                           s_dma_) == hipSuccess) {
-            tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
-            ok = true;
-        } else {
-            (void)hipGetLastError();
-            err = EIO;
+    std::vector<GpuIoSqEntry> valid_sqes;
+    std::vector<uint64_t> valid_ids;
+    std::vector<SpillSlabEntry> entries;
+    valid_sqes.reserve(batch.size());
+    valid_ids.reserve(batch.size());
+    entries.reserve(batch.size());
+    {
+        std::lock_guard<std::mutex> slk(ext->spill_mu);
+        for (const auto &sqe : batch) {
+            const uint64_t sid = sqe.file_offset;
+            auto it = ext->spill_entries.find(sid);
+            if (it == ext->spill_entries.end() || sqe.dst_gpu_ptr == 0ULL ||
+                (sqe.byte_length != 0ULL && sqe.byte_length < it->second.raw_bytes)) {
+                if (it != ext->spill_entries.end()) ext->spill_entries.erase(it);
+                HandleAbort(EINVAL);
+                EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, EINVAL, 0ULL);
+                continue;
+            }
+            valid_sqes.push_back(sqe);
+            valid_ids.push_back(sid);
+            entries.push_back(it->second);
+            ext->spill_entries.erase(it);
         }
-        if (pinned_spill_used_ >= rec.bytes) pinned_spill_used_ -= rec.bytes;
-        (void)hipHostFree(rec.pinned_buf);
-    } else if (ext != nullptr && ext->spill_tmp_fd >= 0) {
-        auto oit = ext->spill_file_offs.find(spill_id);
-        if (oit == ext->spill_file_offs.end()) {
-            err = EIO;
+    }
+    if (valid_sqes.empty()) return;
+
+    std::vector<Tier2ReadItem> t2_reads;
+    t2_reads.reserve(valid_sqes.size() + kTier2ReadaheadMaxSlabs);
+    uint64_t max_part_id = 0ULL;
+    uint32_t max_seq_in_part = 0u;
+    bool have_t2 = false;
+
+    for (size_t i = 0u; i < entries.size(); ++i) {
+        if (entries[i].tier == 1u) {
+            have_t2 = true;
+            const uint64_t pid = valid_ids[i] >> 32u;
+            const uint32_t seq = static_cast<uint32_t>(valid_ids[i] & 0xFFFFFFFFULL);
+            if (pid > max_part_id || (pid == max_part_id && seq > max_seq_in_part)) {
+                max_part_id = pid; max_seq_in_part = seq;
+            }
+            if (!ext->readahead_cache.count(valid_ids[i])) {
+                t2_reads.push_back(Tier2ReadItem{valid_ids[i], entries[i].location, entries[i].stored_bytes,
+                                                 entries[i].aligned_bytes, static_cast<int32_t>(i)});
+            }
+        }
+    }
+
+    if (have_t2 && ext->spill_tmp_fd >= 0 && ext->readahead_bytes < kTier2ReadaheadBudgetBytes) {
+        std::lock_guard<std::mutex> slk(ext->spill_mu);
+        uint64_t ra_added = 0ULL;
+        uint32_t ra_cnt = 0u;
+        auto try_add_ra = [&](uint64_t nid) -> bool {
+            if (ra_cnt >= kTier2ReadaheadMaxSlabs || ext->readahead_cache.count(nid)) return false;
+            auto it = ext->spill_entries.find(nid);
+            if (it == ext->spill_entries.end() || it->second.tier != 1u) return false;
+            if (ext->readahead_bytes + ra_added + it->second.stored_bytes > kTier2ReadaheadBudgetBytes) return false;
+            t2_reads.push_back(Tier2ReadItem{nid, it->second.location, it->second.stored_bytes, it->second.aligned_bytes, -1});
+            ra_added += it->second.stored_bytes;
+            ++ra_cnt;
+            return true;
+        };
+        for (uint32_t s = 1u; s <= kTier2ReadaheadMaxSlabs && ra_cnt < kTier2ReadaheadMaxSlabs; ++s) {
+            (void)try_add_ra((max_part_id << 32u) | static_cast<uint64_t>(max_seq_in_part + s));
+        }
+    }
+
+    std::vector<const uint8_t *> batch_src_ptrs(valid_sqes.size(), nullptr);
+    int io_err = 0;
+    if (!t2_reads.empty()) {
+        if (ext->spill_tmp_fd < 0) {
+            io_err = EIO;
         } else {
-            const uint64_t base_off = oit->second;
-            ext->spill_file_offs.erase(oit);
-            const uint64_t aligned_bytes = AlignUp4K(rec.bytes);
-            if (!ext->spill_bounce.Ensure(static_cast<size_t>(aligned_bytes))) {
-                err = ENOMEM;
+            std::sort(t2_reads.begin(), t2_reads.end(),
+                      [](const Tier2ReadItem &a, const Tier2ReadItem &b) { return a.file_off < b.file_off; });
+            uint64_t total_read_buf = 0ULL;
+            std::vector<uint64_t> buf_offs(t2_reads.size(), 0ULL);
+            for (size_t k = 0u; k < t2_reads.size(); ++k) {
+                buf_offs[k] = total_read_buf;
+                total_read_buf += t2_reads[k].aligned_bytes;
+            }
+            if (!ext->spill_read_bounce.Ensure(static_cast<size_t>(total_read_buf))) {
+                io_err = ENOMEM;
             } else {
-                uint64_t target_read = ext->spill_tmp_direct ? aligned_bytes : rec.bytes;
-                uint64_t got = 0ULL;
-                ok = true;
-                while (got < target_read) {
-                    const ssize_t n = ::pread(ext->spill_tmp_fd, ext->spill_bounce.ptr + got,
-                                              static_cast<size_t>(target_read - got),
-                                              static_cast<off_t>(base_off + got));
-                    if (n < 0) {
-                        if (errno == EINTR) continue;
-#ifdef O_DIRECT
-                        if (errno == EINVAL && ext->spill_tmp_direct) {
-                            const int cur_fl = ::fcntl(ext->spill_tmp_fd, F_GETFL);
-                            if (cur_fl >= 0 && ::fcntl(ext->spill_tmp_fd, F_SETFL, cur_fl & ~O_DIRECT) == 0) {
-                                ext->spill_tmp_direct = false;
-                                target_read = rec.bytes;
-                                got = 0ULL;
-                                continue;
-                            }
+                io_err = ExecuteTier2SpillReadChunks(
+                    *ext, t2_reads, buf_offs, (uring_ != nullptr) ? &uring_->eng : nullptr, [this]() {
+                        return session_aborted_.load(std::memory_order_acquire) ||
+                               session_stop_req_.load(std::memory_order_acquire) ||
+                               stop_worker_.load(std::memory_order_acquire);
+                    });
+                if (io_err == 0) {
+                    for (size_t k = 0u; k < t2_reads.size(); ++k) {
+                        const uint8_t *p = ext->spill_read_bounce.ptr + buf_offs[k];
+                        if (t2_reads[k].batch_idx >= 0) {
+                            batch_src_ptrs[static_cast<size_t>(t2_reads[k].batch_idx)] = p;
+                        } else {
+                            auto &vec = ext->readahead_cache[t2_reads[k].spill_id];
+                            vec.assign(p, p + t2_reads[k].stored_bytes);
+                            ext->readahead_bytes += vec.size();
                         }
-#endif
-                        err = errno;
-                        ok = false;
-                        break;
-                    }
-                    if (n == 0) {
-                        if (got >= rec.bytes) break;
-                        err = EIO;
-                        ok = false;
-                        break;
-                    }
-                    got += static_cast<uint64_t>(n);
-                }
-                if (ok) {
-                    if (hipMemcpyAsync(reinterpret_cast<void *>(sqe.dst_gpu_ptr), ext->spill_bounce.ptr,
-                                       static_cast<size_t>(rec.bytes), hipMemcpyHostToDevice,
-                                       s_dma_) == hipSuccess) {
-                        tenzza::runtime::SyncStreamOnDevice(device_id_, s_dma_);
-                    } else {
-                        (void)hipGetLastError();
-                        err = EIO;
-                        ok = false;
                     }
                 }
             }
         }
     }
 
-    if (!ok) {
-        HandleAbort(err != 0 ? err : EIO);
-        EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx,
-                CQ_STATUS_ERROR, err != 0 ? err : EIO, 0ULL);
+    std::vector<uint64_t> consume_ra_ids;
+    if (io_err == 0) {
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            if (batch_src_ptrs[i] != nullptr) continue;
+            if (entries[i].tier == 0u) {
+                batch_src_ptrs[i] = ext->tier1_store.Ptr(entries[i].location, entries[i].stored_bytes);
+                if (batch_src_ptrs[i] == nullptr) { io_err = EIO; break; }
+            } else {
+                auto rit = ext->readahead_cache.find(valid_ids[i]);
+                if (rit == ext->readahead_cache.end() || rit->second.size() < entries[i].stored_bytes) {
+                    io_err = EIO; break;
+                }
+                batch_src_ptrs[i] = rit->second.data();
+                consume_ra_ids.push_back(valid_ids[i]);
+            }
+        }
+    }
+    if (io_err != 0) {
+        HandleAbort(io_err);
+        for (const auto &sqe : valid_sqes) {
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, io_err, 0ULL);
+        }
         return;
     }
-    session_unspill_bytes_ += rec.bytes;
-    __atomic_store_n(&h_hdr_->host_unspill_bytes, session_unspill_bytes_, __ATOMIC_RELEASE);
-    EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_OK, 0, rec.bytes);
+
+    std::vector<uint32_t> xfer_slots;
+    if (!pipe_->AcquireXferSlabs(valid_sqes.size(), xfer_slots, session_stop_req_, stop_worker_)) return;
+
+    std::vector<uint64_t> raw_bytes(valid_sqes.size(), 0ULL);
+    for (size_t i = 0u; i < valid_sqes.size(); ++i) {
+        raw_bytes[i] = entries[i].raw_bytes;
+        if (entries[i].raw_bytes > pipe_->xfer_slabs[xfer_slots[i]].cap) {
+            io_err = ENOBUFS; break;
+        }
+    }
+    if (io_err == 0) {
+        std::atomic<int> dec_err{0};
+        pipe_->codec_pool.ParallelFor(valid_sqes.size(), [&](size_t i) {
+            if (dec_err.load(std::memory_order_relaxed) != 0) return;
+            uint8_t *dst = pipe_->xfer_slabs[xfer_slots[i]].aligned;
+            if (entries[i].codec == TENZZA_CODEC_LZ4_RAW) {
+                if (tenzza_cpu_block_decompress(TENZZA_CODEC_LZ4_RAW, batch_src_ptrs[i],
+                                                entries[i].stored_bytes, dst,
+                                                static_cast<uint32_t>(entries[i].raw_bytes),
+                                                nullptr) != TENZZA_CODEC_OK) {
+                    int exp = 0;
+                    (void)dec_err.compare_exchange_strong(exp, EIO, std::memory_order_acq_rel);
+                }
+            } else {
+                std::memcpy(dst, batch_src_ptrs[i], static_cast<size_t>(entries[i].raw_bytes));
+            }
+        });
+        io_err = dec_err.load(std::memory_order_acquire);
+    }
+
+    for (uint64_t rid : consume_ra_ids) {
+        auto rit = ext->readahead_cache.find(rid);
+        if (rit != ext->readahead_cache.end()) {
+            if (ext->readahead_bytes >= rit->second.size()) ext->readahead_bytes -= rit->second.size();
+            ext->readahead_cache.erase(rit);
+        }
+    }
+    if (io_err != 0) {
+        pipe_->ReleaseXferSlabs(xfer_slots);
+        HandleAbort(io_err);
+        for (const auto &sqe : valid_sqes) {
+            EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_ERROR, io_err, 0ULL);
+        }
+        return;
+    }
+
+    Lane3Job ujob{};
+    ujob.kind = Lane3JobKind::kUnspill;
+    ujob.unspill_sqes = std::move(valid_sqes);
+    ujob.unspill_xfer_slots = std::move(xfer_slots);
+    ujob.unspill_raw_bytes = std::move(raw_bytes);
+    {
+        std::lock_guard<std::mutex> lk(pipe_->lane3_mu);
+        pipe_->lane3_queue.push_back(std::move(ujob));
+    }
+    pipe_->lane3_cv.notify_one();
 }
 
 void HostIoProxy::WorkerLoop() {
     (void)hipSetDevice(device_id_);
     const uint32_t batch_cap = std::max<uint32_t>(cfg_.max_in_flight_ios, kDefaultMaxInFlightIos);
-    std::vector<GpuIoSqEntry> read_batch;
+    std::vector<GpuIoSqEntry> read_batch, spill_batch, unspill_batch;
     read_batch.reserve(batch_cap);
+    spill_batch.reserve(kMaxSpillBatchItems);
+    unspill_batch.reserve(kMaxSpillBatchItems);
 
     for (;;) {
         {
@@ -2202,97 +2372,80 @@ void HostIoProxy::WorkerLoop() {
                 HandleAbort(TENZZA_PRIM_ERR_CANCELLED);
             }
 
-            PollCompletedDmas();
-
             read_batch.clear();
-            bool saw_shutdown = false;
-            bool did_work = false;
+            spill_batch.clear();
+            unspill_batch.clear();
+            bool saw_shutdown = false, did_work = false, gathering = false;
             auto batch_first_ts = std::chrono::steady_clock::now();
             auto gap_start = batch_first_ts;
-            bool gathering = false;
 
-            while (read_batch.size() < batch_cap) {
+            while (read_batch.size() < batch_cap && spill_batch.size() < kMaxSpillBatchItems &&
+                   unspill_batch.size() < kMaxSpillBatchItems) {
                 const uint32_t idx = sq_head_local_ & ring_mask_;
                 if (__atomic_load_n(&h_sq_[idx].ready, __ATOMIC_ACQUIRE) == 0u) {
-                    if (read_batch.empty() || cfg_.enable_coalescing == 0u || session_aborted_ ||
+                    if ((read_batch.empty() && spill_batch.empty() && unspill_batch.empty()) ||
+                        session_aborted_.load(std::memory_order_acquire) ||
                         __atomic_load_n(&h_hdr_->host_abort_flag, __ATOMIC_ACQUIRE) != 0u ||
                         session_stop_req_.load(std::memory_order_acquire) ||
                         stop_worker_.load(std::memory_order_acquire)) {
                         break;
                     }
                     const auto now = std::chrono::steady_clock::now();
-                    if (!gathering) {
-                        gap_start = now;
-                        gathering = true;
-                    }
+                    if (!gathering) { gap_start = now; gathering = true; }
                     const auto gap_us =
-                        std::chrono::duration_cast<std::chrono::microseconds>(now - gap_start)
-                            .count();
+                        std::chrono::duration_cast<std::chrono::microseconds>(now - gap_start).count();
                     const auto total_us =
-                        std::chrono::duration_cast<std::chrono::microseconds>(now - batch_first_ts)
-                            .count();
-                    if (gap_us >= 100 || total_us >= 250) break;
-                    PollCompletedDmas();
+                        std::chrono::duration_cast<std::chrono::microseconds>(now - batch_first_ts).count();
+                    if (!spill_batch.empty() || !unspill_batch.empty()) {
+                        if (gap_us >= 10 || total_us >= 35) break;
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    if (cfg_.enable_coalescing == 0u) break;
+                    const bool only_rg = (read_batch[0].opcode == OP_READ_RG);
+                    if ((only_rg && gap_us >= 20) || gap_us >= 45 || total_us >= 140) break;
                     std::this_thread::yield();
                     continue;
                 }
+
                 const GpuIoSqEntry sqe = h_sq_[idx];
+                if (sqe.opcode == OP_SPILL_SLAB && (!read_batch.empty() || !unspill_batch.empty())) break;
+                if (sqe.opcode == OP_UNSPILL_SLAB && (!read_batch.empty() || !spill_batch.empty())) break;
+                if (sqe.opcode != OP_SPILL_SLAB && sqe.opcode != OP_UNSPILL_SLAB &&
+                    sqe.opcode != OP_SHUTDOWN && (!spill_batch.empty() || !unspill_batch.empty())) {
+                    break;
+                }
+
                 __atomic_store_n(&h_sq_[idx].ready, 0u, __ATOMIC_RELEASE);
                 ++sq_head_local_;
                 __atomic_store_n(&h_hdr_->sq_head, sq_head_local_, __ATOMIC_RELEASE);
-                if (read_batch.empty()) {
-                    batch_first_ts = std::chrono::steady_clock::now();
-                }
+                if (!did_work) batch_first_ts = std::chrono::steady_clock::now();
                 did_work = true;
                 gathering = false;
 
                 if (sqe.opcode == OP_SHUTDOWN) {
                     saw_shutdown = true;
-                    EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx,
-                            CQ_STATUS_OK, 0, 0ULL);
+                    EmitCqe(sqe.opcode, sqe.item_id, sqe.slot_idx, sqe.col_idx, CQ_STATUS_OK, 0, 0ULL);
                     break;
                 }
-                if (sqe.opcode == OP_SPILL_SLAB) {
-                    if (!read_batch.empty()) {
-                        ProcessReadBatch(read_batch);
-                        read_batch.clear();
-                    }
-                    ProcessSpillOp(sqe);
-                    break;
-                } else if (sqe.opcode == OP_UNSPILL_SLAB) {
-                    if (!read_batch.empty()) {
-                        ProcessReadBatch(read_batch);
-                        read_batch.clear();
-                    }
-                    ProcessUnspillOp(sqe);
-                    break;
-                } else {
-                    read_batch.push_back(sqe);
-                }
+                if (sqe.opcode == OP_SPILL_SLAB) spill_batch.push_back(sqe);
+                else if (sqe.opcode == OP_UNSPILL_SLAB) unspill_batch.push_back(sqe);
+                else read_batch.push_back(sqe);
             }
 
-            if (!read_batch.empty()) {
-                ProcessReadBatch(read_batch);
-                read_batch.clear();
-            }
+            if (!read_batch.empty()) { ProcessReadBatch(read_batch); read_batch.clear(); }
+            if (!spill_batch.empty()) { ProcessSpillBatch(spill_batch); spill_batch.clear(); }
+            if (!unspill_batch.empty()) { ProcessUnspillBatch(unspill_batch); unspill_batch.clear(); }
 
-            PollCompletedDmas();
-
-            const bool stop_now =
-                saw_shutdown ||
-                session_stop_req_.load(std::memory_order_acquire) ||
-                stop_worker_.load(std::memory_order_acquire);
-            if (stop_now) {
-                DrainAllDmas();
+            if (saw_shutdown || session_stop_req_.load(std::memory_order_acquire) ||
+                stop_worker_.load(std::memory_order_acquire)) {
+                WaitForSpillWrites();
+                WaitForLane3Barrier();
                 break;
             }
-            if (!did_work && dma_pending_.empty()) {
-                if (idle_spins < 64u) {
-                    ++idle_spins;
-                    std::this_thread::yield();
-                } else {
-                    std::this_thread::sleep_for(std::chrono::microseconds(25));
-                }
+            if (!did_work) {
+                if (idle_spins < 64u) { ++idle_spins; std::this_thread::yield(); }
+                else std::this_thread::sleep_for(std::chrono::microseconds(25));
             } else {
                 idle_spins = 0u;
             }

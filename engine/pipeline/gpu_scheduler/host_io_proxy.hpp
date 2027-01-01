@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pluggable Coalescing Host I/O & Async DMA Proxy for TenzzaDB GPU-Based Scheduler.
-// Supports Linux raw io_uring (with O_DIRECT + EINVAL buffered fallback), pread fallback,
-// optional cuFile GDS probe, adjacent sub-page coalescing, and unified spill backing.
+// Pluggable Zero-Bounce 3-Lane Coalescing Host I/O & Async DMA Proxy for TenzzaDB
+// GPU-Based Scheduler.
+//   Lane 1: Linux raw io_uring (IORING_OP_READ / IORING_OP_WRITE, O_DIRECT + EINVAL
+//           buffered fallback), pread/pwrite fallback, and dynamic dlopen cuFile GDS.
+//   Lane 2: Persistent parallel outer-block decompression & LZ4 spill codec pool.
+//   Lane 3: Dual non-blocking async DMA streams (s_dma_[0..1]) + CQE publisher.
 #pragma once
 
 #include "pipeline/gpu_scheduler/ring_protocol.hpp"
@@ -15,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tenzza::pipeline::gpu_sched {
@@ -28,6 +32,8 @@ struct ProxySessionMeta {
     std::vector<uint64_t> payload_chunk_file_offsets;
     // [sp_id] -> rg_idx mapping for sub-pages.
     std::vector<uint32_t> sp_to_rg;
+    // Non-zero only for spill sessions (pre-allocates pinned spill xfer ring).
+    uint64_t spill_slab_bytes = 0ULL;
 };
 
 struct ProxySessionSummary {
@@ -51,17 +57,17 @@ public:
     static bool ProbeIoUring() noexcept;
     static bool ProbeGds(int32_t device_id) noexcept;
 
-    // Initializes ONLY the tiny (<256 KiB) host-mapped ring, non-blocking copy stream s_dma,
-    // and sleeping proxy thread. Allocates 0 bytes of GPU VRAM.
+    // Initializes ONLY the tiny (<256 KiB) host-mapped ring, dual non-blocking DMA streams,
+    // and sleeping proxy workers. Allocates 0 bytes of GPU VRAM.
     int32_t Init(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg);
 
-    // Stops proxy thread, releases staging/spill resources, destroys s_dma and mapped ring.
+    // Stops proxy workers, releases staging/spill resources, destroys DMA streams & ring.
     void Shutdown();
 
-    // Activates proxy thread for one query execution and resets ring counters cleanly.
+    // Activates proxy lanes for one query execution and resets ring counters cleanly.
     int32_t BeginQuerySession(const ProxySessionMeta &meta);
 
-    // Signals proxy to quiesce the active query, syncs s_dma, collects summary, cleans spill.
+    // Quiesces all 3 lanes, syncs s_dma_[0..1], collects summary, cleans spill backing.
     ProxySessionSummary EndQuerySession();
 
     // Host & device pointers to the coherent mapped SQ/CQ ring.
@@ -83,12 +89,6 @@ private:
         std::vector<uint64_t> pending_bytes;
     };
 
-    struct SpillRecord {
-        uint64_t bytes = 0ULL;
-        uint8_t *pinned_buf = nullptr;
-        int tmp_fd = -1;
-    };
-
     struct ForBpHdrKey {
         int fd = -1;
         uint64_t chunk_off = 0ULL;
@@ -107,6 +107,7 @@ private:
     };
 
     struct UringState;
+    struct PipelineState;
 
     int32_t EnsureStagingPool(uint64_t min_slot_bytes);
     void ReleaseStagingPool();
@@ -120,17 +121,22 @@ private:
     bool ExecuteReadSpan(int fd, uint64_t file_off, uint64_t byte_len, uint8_t *dst_aligned,
                          uint64_t dst_cap, uint64_t &prefix_out, int &err_out);
     void ProcessReadBatch(std::vector<GpuIoSqEntry> &batch);
-    void ProcessSpillOp(const GpuIoSqEntry &sqe);
-    void ProcessUnspillOp(const GpuIoSqEntry &sqe);
-    void PollCompletedDmas();
-    void DrainAllDmas();
+    void ProcessSpillBatch(const std::vector<GpuIoSqEntry> &batch);
+    void ProcessUnspillBatch(const std::vector<GpuIoSqEntry> &batch);
+    void PollCompletedDmasLane3();
+    void DrainAllDmasLane3();
+    void WaitForSpillWrites();
+    void WaitForLane3Barrier();
     void WorkerLoop();
+    void DmaWorkerLoop();
+    void SpillWorkerLoop();
 
     int32_t device_id_ = 0;
     TenzzaGpuSchedulerConfig cfg_{};
     uint32_t ring_cap_ = kDefaultSqRingCapacity;
     uint32_t ring_mask_ = kDefaultSqRingCapacity - 1u;
     uint32_t transport_kind_ = TENZZA_GPUSCHED_TRANSPORT_PREAD;
+    bool gds_available_ = false;
     bool initialized_ = false;
 
     // Coherent host-mapped control ring (< 256 KiB host pinned, 0 GPU VRAM).
@@ -141,8 +147,9 @@ private:
     GpuIoCqEntry *h_cq_ = nullptr;
     GpuIoCqEntry *d_cq_ = nullptr;
 
-    // Dedicated non-blocking async copy stream (never stream 0).
-    hipStream_t s_dma_ = nullptr;
+    // Dual dedicated non-blocking async DMA streams (never stream 0).
+    hipStream_t s_dma_[2] = {nullptr, nullptr};
+    uint32_t dma_stream_rr_ = 0u;
 
     // Lazily initialized 4 KiB-aligned pinned host staging pool (0 bytes at create()).
     uint8_t *staging_base_ = nullptr;
@@ -152,37 +159,38 @@ private:
     std::vector<uint32_t> free_staging_;
     std::vector<uint32_t> dma_pending_;
 
-    // Raw Linux io_uring state (heap-allocated opaque struct to keep header portable).
+    // Raw Linux io_uring state & 3-lane pipeline queues (opaque to keep header light).
     UringState *uring_ = nullptr;
+    PipelineState *pipe_ = nullptr;
 
     // Proxy thread & session lifecycle synchronization.
     std::mutex mu_;
     std::condition_variable cv_;
+    std::mutex cq_mu_;
     std::thread worker_;
     std::atomic<bool> stop_worker_{false};
     bool session_active_ = false;
     std::atomic<bool> session_stop_req_{false};
     bool session_quiesced_ = true;
 
-    // Active query session state (owned exclusively by worker thread while session_active_).
+    // Active query session state.
     ProxySessionMeta session_meta_{};
     uint32_t sq_head_local_ = 0u;
     uint32_t cq_tail_local_ = 0u;
-    uint64_t session_coalesced_ios_ = 0ULL;
-    uint64_t session_spill_bytes_ = 0ULL;
-    uint64_t session_unspill_bytes_ = 0ULL;
-    uint32_t session_io_errors_ = 0u;
-    int32_t  session_last_errno_ = 0;
-    bool     session_aborted_ = false;
+    std::atomic<uint64_t> session_coalesced_ios_{0ULL};
+    std::atomic<uint64_t> session_spill_bytes_{0ULL};
+    std::atomic<uint64_t> session_unspill_bytes_{0ULL};
+    std::atomic<uint32_t> session_io_errors_{0u};
+    std::atomic<int32_t>  session_last_errno_{0};
+    std::atomic<bool>     session_aborted_{false};
 
-    // Per-session caches: EINVAL O_DIRECT buffered fallback fds & FOR_BP 24B headers.
+    // Per-session caches owned exclusively by Lane 1: buffered fallback fds & FOR_BP headers.
     std::unordered_map<int, int> buffered_fds_;
     std::unordered_map<ForBpHdrKey, std::array<uint8_t, 24>, ForBpHdrKeyHash> for_bp_hdr_cache_;
 
-    // Unified Tier-1 pinned host / Tier-2 NVMe temp spill table.
+    // Per-session spill tracking owned by Lane 1 for duplicate/id assignment.
     uint64_t next_spill_id_ = 1ULL;
-    uint64_t pinned_spill_used_ = 0ULL;
-    std::unordered_map<uint64_t, SpillRecord> spill_records_;
+    std::unordered_set<uint64_t> seen_spill_ids_;
     std::string spill_dir_;
 };
 

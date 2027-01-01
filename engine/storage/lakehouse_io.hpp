@@ -93,4 +93,13 @@ private:
     bool direct_ = false;
 };
 
+// Runtime GPUDirect Storage (cuFile) probe & direct-to-GPU batch-read entrypoints
+// for HostIoProxy (pure lazy dlopen("libcufile.so.0") + dlsym; zero DT_NEEDED;
+// zero-overhead transparent fallback when GDS driver or O_DIRECT is unavailable).
+bool ProbeGdsCuFile(int32_t device_id) noexcept;
+bool TryGdsReadBatchDirect(const Request *requests,
+                           uint32_t count,
+                           TenzzaStream stream,
+                           int32_t device_id) noexcept;
+
 } // namespace tenzza::storage::lakehouse
