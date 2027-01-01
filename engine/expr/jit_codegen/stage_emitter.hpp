@@ -75,6 +75,7 @@ struct StageEmitOptions {
     uint32_t block_threads = 256u;
     StageCompEmitConfig comp_cfg_override{};
     bool use_comp_cfg_override = false;
+    bool emit_persistent_wave_loop = false;
     StageSinkEmitterFn custom_sink_emitter;
 };
 
@@ -89,6 +90,19 @@ public:
     StageEmitResult Emit(const StageIR &canonical_ir,
                          const StageSignature &sig,
                          const StageEmitOptions &opts = {}) const;
+
+    // Wraps any StageIR pipeline inside a persistent work-stealing ReadyMorselQueue wave
+    // loop (when emit_persistent_wave_loop == true) or emits single-shot non-persistent mode.
+    StageEmitResult EmitWaveKernel(const StageIR &canonical_ir,
+                                   const StageSignature &sig,
+                                   bool emit_persistent_wave_loop = true,
+                                   const StageEmitOptions &opts = {}) const;
+
+    // Convenience overload accepting raw or canonical StageIR with an explicit DialectOps.
+    static bool EmitWaveKernel(const StageIR &ir,
+                               const DialectOps &dialect,
+                               StageEmitResult &out,
+                               bool emit_persistent_wave_loop = true);
 
 private:
     bool EmitExprProject(BrickEmitContext &ctx,

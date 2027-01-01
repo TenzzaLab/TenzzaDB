@@ -10,6 +10,7 @@
 #include "pipeline/gpu_scheduler/host_io_proxy.hpp"
 #include "pipeline/gpu_scheduler/ring_protocol.hpp"
 #include "pipeline/gpu_scheduler/subpage_decode.hpp"
+#include "pipeline/gpu_scheduler/wave_control_plane.cuh"
 #include "runtime/cancellation.hpp"
 #include "runtime/device_context.hpp"
 #include "runtime/gpu_compat.hpp"
@@ -33,7 +34,6 @@ namespace {
 
 constexpr uint32_t kWorkerBlockThreads = 256u;
 constexpr uint32_t kWorkerGridBlocks = 32u;
-constexpr uint32_t kAggFlagInputU64 = 1u << 0u;
 constexpr uint32_t kSmemAggCap = 128u;
 constexpr uint32_t kSmemAggMaxAggs = 8u;
 
@@ -79,19 +79,6 @@ struct DevicePredSpec {
     uint32_t e3_idx;
 };
 
-struct DeviceAggSpec {
-    uint32_t agg_op;
-    uint32_t payload_col_slot;
-    uint32_t dst_slot;
-    uint32_t flags;
-};
-
-struct GroupHashSlot {
-    uint32_t state;          /* 0=EMPTY, 1=WRITING, 2=READY */
-    uint32_t key_valid_mask; /* bit k = 1 iff group key k is non-null */
-    int64_t  keys[kMaxGroupKeys];
-};
-
 struct ScanAggKernelState {
     uint32_t num_rgs;
     uint32_t total_subpages;
@@ -107,6 +94,10 @@ struct ScanAggKernelState {
     uint32_t max_inflight_filter;
     uint32_t max_inflight_payload;
     uint32_t num_e3_progs;
+    uint32_t fd_stripped_mask;
+    uint32_t has_computed_agg_expr;
+    uint32_t computed_agg_is_float;
+    uint32_t computed_agg_is_signed;
     uint64_t filter_slot_stride;
     uint64_t payload_slot_stride;
 
@@ -118,9 +109,11 @@ struct ScanAggKernelState {
     DeviceChunkColMeta *payload_metas;  /* [pc * num_rgs + rg] */
     DevicePredSpec *preds;
     int64_t *in_set_pool;
-    DeviceAggSpec *aggs;
+    WaveAggSpec *aggs;
     TenzzaExprProgramDesc *e3_progs;
     tenzza::expr::ExprProgramMeta *e3_metas;
+    TenzzaExprProgramDesc *computed_agg_prog;
+    tenzza::expr::ExprProgramMeta *computed_agg_meta;
 
     uint64_t *sp_bitmasks;              /* [total_subpages * words_per_sp] */
     uint8_t *filter_pool;
@@ -150,6 +143,8 @@ struct ScanAggKernelState {
     uint32_t group_overflow;
     uint32_t expr_overflow;
     uint32_t device_abort_seen;
+    uint32_t wave_stop_flag;
+    uint32_t wave_ctas_exited;
 
     // Telemetry counters
     unsigned long long stat_waves_executed;
@@ -158,79 +153,7 @@ struct ScanAggKernelState {
     unsigned long long stat_matched_rows;
 };
 
-// ---------------- Device Helpers (Portable CUDA + ROCm HIP) ----------------
-
-__device__ __forceinline__ bool DeviceAbortTripped(const MappedRingHeader *hdr,
-                                                   const volatile uint32_t *d_cancel_flag,
-                                                   const ScanAggKernelState *st) {
-    if (tenzza::runtime::DeviceCancelFlagTripped(d_cancel_flag)) return true;
-    if (tenzza_sys_atomic_load_u32(&hdr->host_abort_flag) != 0u) return true;
-    if (tenzza_dev_atomic_load_u32(&st->device_abort_seen) != 0u) return true;
-    if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u) return true;
-    if (tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) return true;
-    return false;
-}
-
-__device__ __forceinline__ bool DevQueueTryPop(DeviceRingQueue *q, uint32_t &out,
-                                               const MappedRingHeader *hdr,
-                                               const volatile uint32_t *d_cancel_flag,
-                                               const ScanAggKernelState *st) {
-    while (true) {
-        const uint32_t h = tenzza_dev_atomic_load_u32(&q->head);
-        const uint32_t t = tenzza_dev_atomic_load_u32(&q->tail);
-        if (h == t) return false;
-        if (atomicCAS(&q->head, h, h + 1u) == h) {
-            uint32_t v = kQueueEmptySentinel;
-            while ((v = tenzza_dev_atomic_load_u32(&q->items[h & q->cap_mask])) ==
-                   kQueueEmptySentinel) {
-                if (DeviceAbortTripped(hdr, d_cancel_flag, st)) return false;
-            }
-            tenzza_dev_atomic_store_u32(&q->items[h & q->cap_mask], kQueueEmptySentinel);
-            out = v;
-            return true;
-        }
-    }
-}
-
-__device__ __forceinline__ bool DevQueuePush(DeviceRingQueue *q, uint32_t val,
-                                             const MappedRingHeader *hdr,
-                                             const volatile uint32_t *d_cancel_flag,
-                                             const ScanAggKernelState *st) {
-    const uint32_t pos = atomicAdd(&q->tail, 1u) & q->cap_mask;
-    while (tenzza_dev_atomic_load_u32(&q->items[pos]) != kQueueEmptySentinel) {
-        if (DeviceAbortTripped(hdr, d_cancel_flag, st)) return false;
-    }
-    tenzza_dev_atomic_store_u32(&q->items[pos], val);
-    return true;
-}
-
-__device__ __forceinline__ bool EmitSqEntry(ScanAggKernelState *st,
-                                            MappedRingHeader *hdr, GpuIoSqEntry *sq,
-                                            uint32_t opcode, uint32_t item_id, uint32_t slot_idx,
-                                            int32_t fd, uint32_t col_idx, uint64_t file_off,
-                                            uint64_t byte_len, uint64_t dst_ptr, uint64_t aux_u64,
-                                            uint32_t aux_len, uint32_t flags,
-                                            const volatile uint32_t *d_cancel_flag) {
-    // Allocate SQ slot strictly in device VRAM (zero PCIe RMW atomics -> WSL2/WDDM safe).
-    const uint32_t pos = atomicAdd(&st->dev_sq_tail, 1u) & hdr->ring_mask;
-    while (tenzza_sys_atomic_load_u32(&sq[pos].ready) != 0u) {
-        if (DeviceAbortTripped(hdr, d_cancel_flag, st)) return false;
-    }
-    sq[pos].opcode = opcode;
-    sq[pos].item_id = item_id;
-    sq[pos].slot_idx = slot_idx;
-    sq[pos].fd = fd;
-    sq[pos].col_idx = col_idx;
-    sq[pos].file_offset = file_off;
-    sq[pos].byte_length = byte_len;
-    sq[pos].dst_gpu_ptr = dst_ptr;
-    sq[pos].aux_u64 = aux_u64;
-    sq[pos].aux_len = aux_len;
-    sq[pos].flags = flags;
-    tenzza_sys_threadfence();
-    tenzza_sys_atomic_store_u32(&sq[pos].ready, 1u);
-    return true;
-}
+// ---------------- Device Helpers (Delegated to wave_control_plane.cuh) ----------------
 
 __device__ __forceinline__ CodecDecodeMeta MakeDecodeMeta(const DeviceChunkColMeta &m) {
     CodecDecodeMeta dm{};
@@ -242,6 +165,47 @@ __device__ __forceinline__ CodecDecodeMeta MakeDecodeMeta(const DeviceChunkColMe
     dm.is_floating = m.is_floating;
     dm.layout_kind = m.layout_kind;
     return dm;
+}
+
+// Out-of-line E3 bytecode payload computed-aggregate evaluator (e.g. SUM(a*(1-b))).
+static __device__ __noinline__ bool EvalE3PayloadRowDevice(
+    const TenzzaExprProgramDesc *prog,
+    const tenzza::expr::ExprProgramMeta *meta,
+    const DeviceChunkColMeta *payload_metas,
+    uint32_t num_rgs, uint32_t rg,
+    const uint8_t *pslot_base, uint32_t row_in_rg, uint32_t row_in_sp,
+    uint32_t *d_expr_overflow, bool out_is_float, int64_t &iv_out, double &fv_out) {
+    auto loader = [&](uint8_t col_idx, uint64_t &val_out, bool &valid_out) {
+        const DeviceChunkColMeta &pm = payload_metas[static_cast<uint32_t>(col_idx) * num_rgs + rg];
+        const CodecDecodeMeta dm = MakeDecodeMeta(pm);
+        int64_t iv = 0LL;
+        double fv = 0.0;
+        uint64_t raw_bits = 0ULL;
+        valid_out = DecodeSlotValue(pslot_base + pm.slot_byte_off, dm, row_in_rg, row_in_sp,
+                                    iv, fv, &raw_bits, nullptr);
+        val_out = valid_out ? raw_bits : 0ULL;
+    };
+    const auto r = tenzza::expr::inlined::EvalFixedExprWithLoader(*prog, *meta, loader);
+    if (r.overflow != 0u) {
+        tenzza_dev_atomic_store_u32(d_expr_overflow, 1u);
+        return false;
+    }
+    if (r.valid == 0u) return false;
+    if (out_is_float) {
+        if (prog->output_dtype == TENZZA_DTYPE_F32) {
+            fv_out = static_cast<double>(
+                tenzza::common::semantics::BitsToFloat(static_cast<uint32_t>(r.val)));
+        } else {
+            fv_out = tenzza::common::semantics::BitsToDouble(r.val);
+        }
+        iv_out = static_cast<int64_t>(fv_out);
+    } else {
+        iv_out = static_cast<int64_t>(r.val);
+        fv_out = (prog->output_dtype == TENZZA_DTYPE_U64)
+                     ? static_cast<double>(r.val)
+                     : static_cast<double>(iv_out);
+    }
+    return true;
 }
 
 // Out-of-line E3 bytecode predicate evaluator (keeps hot worker path low-register).
@@ -473,212 +437,12 @@ __device__ __forceinline__ bool RgZoneMapMayMatch(const ScanAggKernelState *st, 
     return true;
 }
 
-__device__ __forceinline__ uint64_t Mix64Dev(uint64_t x) {
-    x ^= x >> 30u;
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27u;
-    x *= 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-}
-
-__device__ __forceinline__ uint64_t HashGroupKey(const int64_t keys[kMaxGroupKeys],
-                                                 uint32_t valid_mask, uint32_t num_keys) {
-    uint64_t h = Mix64Dev(static_cast<uint64_t>(valid_mask) ^ 0x9E3779B97F4A7C15ULL);
-    for (uint32_t k = 0u; k < num_keys; ++k) {
-        h ^= Mix64Dev(static_cast<uint64_t>(keys[k]) +
-                      (static_cast<uint64_t>(k) + 1ULL) * 0xBF58476D1CE4E5B9ULL);
-        h = Mix64Dev(h);
-    }
-    return h;
-}
-
-__device__ __forceinline__ uint32_t FindOrInsertGroup(ScanAggKernelState *st,
-                                                      const int64_t keys[kMaxGroupKeys],
-                                                      uint32_t valid_mask) {
-    if (st->num_group_keys == 0u) return 0u;
-    const uint64_t h = HashGroupKey(keys, valid_mask, st->num_group_keys);
-    uint32_t probe = 0u;
-    bool done = false;
-    uint32_t found_slot = kQueueEmptySentinel;
-    // Lockstep-safe for ROCm wave32/wave64 & CUDA: zero early return/continue in loop,
-    // so any lane winning CAS unconditionally publishes keys + state=2u before loop back.
-    while (!done && probe < st->ht_cap) {
-        const uint32_t slot = (static_cast<uint32_t>(h) + probe) & st->ht_mask;
-        GroupHashSlot *gs = &st->ht_slots[slot];
-        const uint32_t cur = tenzza_dev_atomic_load_u32(&gs->state);
-        if (cur == 2u) {
-            bool eq = (gs->key_valid_mask == valid_mask);
-            for (uint32_t k = 0u; eq && k < st->num_group_keys; ++k) {
-                if (gs->keys[k] != keys[k]) eq = false;
-            }
-            if (eq) {
-                found_slot = slot;
-                done = true;
-            } else {
-                ++probe;
-            }
-        } else if (cur == 0u) {
-            if (atomicCAS(&gs->state, 0u, 1u) == 0u) {
-                gs->key_valid_mask = valid_mask;
-                for (uint32_t k = 0u; k < st->num_group_keys; ++k) {
-                    gs->keys[k] = keys[k];
-                }
-                __threadfence();
-                tenzza_dev_atomic_store_u32(&gs->state, 2u);
-                const uint32_t prev_cnt = atomicAdd(&st->num_groups_inserted, 1u);
-                if (prev_cnt + 1u > st->max_groups) {
-                    tenzza_dev_atomic_store_u32(&st->group_overflow, 1u);
-                }
-                found_slot = slot;
-                done = true;
-            }
-        }
-    }
-    if (!done) {
-        tenzza_dev_atomic_store_u32(&st->group_overflow, 1u);
-    }
-    return found_slot;
-}
-
-__device__ __forceinline__ void AtomicAddF64(uint64_t *addr, double val) {
-    unsigned long long *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    unsigned long long assumed = 0ULL;
-    do {
-        assumed = old_val;
-        const double next = tenzza::common::semantics::CanonicalizeNaNF64(
-            tenzza::common::semantics::BitsToDouble(static_cast<uint64_t>(assumed)) + val);
-        const uint64_t next_bits = tenzza::common::semantics::DoubleToBits(next);
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(next_bits));
-    } while (assumed != old_val);
-}
-
-__device__ __forceinline__ void AtomicMinI64(uint64_t *addr, int64_t val) {
-    unsigned long long *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (val < static_cast<int64_t>(old_val)) {
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(val));
-        if (old_val == assumed) break;
-    }
-}
-
-__device__ __forceinline__ void AtomicMaxI64(uint64_t *addr, int64_t val) {
-    unsigned long long *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (val > static_cast<int64_t>(old_val)) {
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(val));
-        if (old_val == assumed) break;
-    }
-}
-
-__device__ __forceinline__ void AtomicMinU64(uint64_t *addr, uint64_t val) {
-    unsigned long long *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (val < static_cast<uint64_t>(old_val)) {
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(val));
-        if (old_val == assumed) break;
-    }
-}
-
-__device__ __forceinline__ void AtomicMaxU64(uint64_t *addr, uint64_t val) {
-    unsigned long long *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (val > static_cast<uint64_t>(old_val)) {
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(val));
-        if (old_val == assumed) break;
-    }
-}
-
-__device__ __forceinline__ void AtomicMinMaxF64(uint64_t *addr, double val, bool is_max) {
-    const double canon = tenzza::common::semantics::CanonicalizeNaNF64(val);
-    const uint64_t new_bits = tenzza::common::semantics::DoubleToBits(canon);
-    const uint64_t new_key = tenzza::common::semantics::DoubleSignPreservingOrderKey(canon);
-    unsigned long long *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (true) {
-        const uint64_t cur_bits = static_cast<uint64_t>(old_val);
-        bool replace = (cur_bits == kUnusedF64Sentinel);
-        if (!replace) {
-            const uint64_t cur_key = tenzza::common::semantics::DoubleSignPreservingOrderKey(
-                tenzza::common::semantics::BitsToDouble(cur_bits));
-            replace = is_max ? (new_key > cur_key) : (new_key < cur_key);
-        }
-        if (!replace) break;
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(new_bits));
-        if (old_val == assumed) break;
-    }
-}
-
-__device__ __forceinline__ void AccumulateAggSlot(uint64_t *dst_lo, int64_t *dst_hi,
-                                                  uint32_t *dst_nn, uint32_t idx,
-                                                  const DeviceAggSpec &agg, bool is_signed,
-                                                  int64_t iv, double fv) {
-    switch (agg.agg_op) {
-        case TENZZA_GPUSCHED_AGG_COUNT_COL:
-            atomicAdd(reinterpret_cast<unsigned long long *>(&dst_lo[idx]), 1ULL);
-            break;
-        case TENZZA_GPUSCHED_AGG_SUM_I128: {
-            const uint64_t lo_add = static_cast<uint64_t>(iv);
-            const int64_t hi_add = (is_signed && iv < 0LL) ? -1LL : 0LL;
-            const unsigned long long old_lo = atomicAdd(
-                reinterpret_cast<unsigned long long *>(&dst_lo[idx]),
-                static_cast<unsigned long long>(lo_add));
-            const int64_t carry =
-                (static_cast<uint64_t>(old_lo) + lo_add < static_cast<uint64_t>(old_lo))
-                    ? 1LL
-                    : 0LL;
-            const int64_t hi_delta = hi_add + carry;
-            if (hi_delta != 0LL) {
-                atomicAdd(reinterpret_cast<unsigned long long *>(&dst_hi[idx]),
-                          static_cast<unsigned long long>(hi_delta));
-            }
-            atomicAdd(&dst_nn[idx], 1u);
-            break;
-        }
-        case TENZZA_GPUSCHED_AGG_SUM_F64:
-            AtomicAddF64(&dst_lo[idx], fv);
-            atomicAdd(&dst_nn[idx], 1u);
-            break;
-        case TENZZA_GPUSCHED_AGG_MIN_I64:
-            if ((agg.flags & kAggFlagInputU64) != 0u) {
-                AtomicMinU64(&dst_lo[idx], static_cast<uint64_t>(iv));
-            } else {
-                AtomicMinI64(&dst_lo[idx], iv);
-            }
-            atomicAdd(&dst_nn[idx], 1u);
-            break;
-        case TENZZA_GPUSCHED_AGG_MAX_I64:
-            if ((agg.flags & kAggFlagInputU64) != 0u) {
-                AtomicMaxU64(&dst_lo[idx], static_cast<uint64_t>(iv));
-            } else {
-                AtomicMaxI64(&dst_lo[idx], iv);
-            }
-            atomicAdd(&dst_nn[idx], 1u);
-            break;
-        case TENZZA_GPUSCHED_AGG_MIN_F64:
-            AtomicMinMaxF64(&dst_lo[idx], fv, false);
-            atomicAdd(&dst_nn[idx], 1u);
-            break;
-        case TENZZA_GPUSCHED_AGG_MAX_F64:
-            AtomicMinMaxF64(&dst_lo[idx], fv, true);
-            atomicAdd(&dst_nn[idx], 1u);
-            break;
-        default:
-            break;
-    }
-}
-
-__device__ __forceinline__ bool IssueSubPagePayloadSqes(ScanAggKernelState *st,
-                                                        MappedRingHeader *hdr,
-                                                        GpuIoSqEntry *sq,
-                                                        uint32_t sp_id,
-                                                        uint32_t pslot,
-                                                        const volatile uint32_t *d_cancel_flag) {
+__device__ __forceinline__ bool IssueSubPagePayloadSqesBlock0(ScanAggKernelState *st,
+                                                              MappedRingHeader *hdr,
+                                                              GpuIoSqEntry *sq,
+                                                              uint32_t sp_id,
+                                                              uint32_t pslot,
+                                                              const volatile uint32_t *d_cancel_flag) {
     const uint32_t rg = st->sp_slots[sp_id].rg_idx;
     const uint32_t sp_local = st->sp_slots[sp_id].sp_local;
     const uint32_t P = st->num_payload_cols;
@@ -717,26 +481,189 @@ __device__ __forceinline__ bool IssueSubPagePayloadSqes(ScanAggKernelState *st,
             flen = static_cast<uint64_t>(m.sp_offsets[sp_local + 1u] - m.sp_offsets[sp_local]);
             flags |= kSqFlagCoalescable;
         }
-        if (!EmitSqEntry(st, hdr, sq, OP_READ_SUBPAGE, sp_id, pslot, m.fd, pc, foff, flen, dst,
-                         0ULL, 0u, flags, d_cancel_flag)) {
+        if (!WaveEmitSqEntryBlock0(&st->dev_sq_tail, hdr, sq, OP_READ_SUBPAGE, sp_id, pslot, m.fd,
+                                   pc, foff, flen, dst, 0ULL, 0u, flags, d_cancel_flag,
+                                   &st->device_abort_seen, &st->wave_stop_flag,
+                                   &st->group_overflow, &st->expr_overflow)) {
             return false;
         }
     }
     return true;
 }
 
+__device__ __forceinline__ void ControlPlaneStepBlock0(ScanAggKernelState *st,
+                                                       MappedRingHeader *hdr,
+                                                       GpuIoSqEntry *sq,
+                                                       GpuIoCqEntry *cq,
+                                                       const volatile uint32_t *d_cancel_flag) {
+    // Step A: Drain completed CQEs from Host Proxy into VRAM ready queues.
+    WaveDrainCqesBlock0(&st->cq_head, hdr, cq, d_cancel_flag, &st->device_abort_seen,
+                        &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow, 64u,
+                        [&](uint32_t op, uint32_t item, uint32_t, uint32_t, uint64_t) {
+                            if (op == OP_READ_RG) {
+                                atomicSub(&st->sq_inflight_filter, 1u);
+                                if (tenzza_dev_atomic_sub_u32(&st->rg_slots[item].cols_pending, 1u) == 1u) {
+                                    st->rg_slots[item].state = RG_STATE_READY;
+                                    (void)DevRingQueuePush(&st->ready_filter_q, item,
+                                                           &st->device_abort_seen,
+                                                           &st->group_overflow, &st->expr_overflow);
+                                }
+                            } else if (op == OP_READ_SUBPAGE) {
+                                atomicSub(&st->sq_inflight_payload, 1u);
+                                if (tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u) == 1u) {
+                                    st->sp_slots[item].state = SP_STATE_READY;
+                                    (void)DevRingQueuePush(&st->ready_payload_q, item,
+                                                           &st->device_abort_seen,
+                                                           &st->group_overflow, &st->expr_overflow);
+                                }
+                            }
+                        });
+
+    // Step B: Promote deferred sub-pages when payload slots and SQ space are available.
+    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                     &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow) &&
+        st->num_payload_cols > 0u) {
+        for (int p = 0; p < 32; ++p) {
+            if (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols >
+                st->max_inflight_payload) {
+                break;
+            }
+            const uint32_t pending_sq = tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
+                                        tenzza_sys_atomic_load_u32(&hdr->sq_head);
+            if (pending_sq + st->num_payload_cols + 16u >= hdr->ring_capacity) break;
+            uint32_t sp_id = 0u;
+            if (!DevRingQueueTryPop(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                    &st->group_overflow, &st->expr_overflow)) {
+                break;
+            }
+            uint32_t pslot = 0u;
+            if (DevRingQueueTryPop(&st->free_payload_q, pslot, &st->device_abort_seen,
+                                   &st->group_overflow, &st->expr_overflow)) {
+                if (!IssueSubPagePayloadSqesBlock0(st, hdr, sq, sp_id, pslot, d_cancel_flag)) break;
+            } else {
+                (void)DevRingQueuePush(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                break;
+            }
+        }
+    }
+
+    // Step C: Prefetch Filter RGs (or schedule filter-free / ZoneMap-pruned RGs).
+    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                     &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow)) {
+        for (int r = 0; r < 16; ++r) {
+            const uint32_t F = st->num_filter_cols;
+            if (F == 0u) {
+                const uint32_t rg = atomicAdd(&st->next_rg_to_issue, 1u);
+                if (rg >= st->num_rgs) break;
+                st->rg_slots[rg].filter_slot = kQueueEmptySentinel;
+                st->rg_slots[rg].state = RG_STATE_READY;
+                (void)DevRingQueuePush(&st->ready_filter_q, rg, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                continue;
+            }
+            if (tenzza_dev_atomic_load_u32(&st->sq_inflight_filter) + F > st->max_inflight_filter) {
+                break;
+            }
+            const uint32_t pending_sq = tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
+                                        tenzza_sys_atomic_load_u32(&hdr->sq_head);
+            if (pending_sq + F + 16u >= hdr->ring_capacity) break;
+            if (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) >= st->num_rgs) break;
+            uint32_t fslot = 0u;
+            if (!DevRingQueueTryPop(&st->free_filter_q, fslot, &st->device_abort_seen,
+                                    &st->group_overflow, &st->expr_overflow)) {
+                break;
+            }
+            const uint32_t rg = atomicAdd(&st->next_rg_to_issue, 1u);
+            if (rg >= st->num_rgs) {
+                (void)DevRingQueuePush(&st->free_filter_q, fslot, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                break;
+            }
+            if (!RgZoneMapMayMatch(st, rg)) {
+                const uint32_t nsp = st->rg_slots[rg].num_subpages;
+                const uint32_t sp0 = st->rg_slots[rg].sp_base_id;
+                for (uint32_t s = 0u; s < nsp; ++s) st->sp_slots[sp0 + s].state = SP_STATE_DONE;
+                st->rg_slots[rg].state = RG_STATE_DONE;
+                atomicAdd(&st->stat_subpages_skipped, static_cast<unsigned long long>(nsp));
+                __threadfence();
+                atomicAdd(&st->rgs_finished, 1u);
+                (void)DevRingQueuePush(&st->free_filter_q, fslot, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                continue;
+            }
+            if (RgZoneMapAlwaysMatches(st, rg)) {
+                st->rg_slots[rg].filter_slot = kQueueEmptySentinel;
+                st->rg_slots[rg].state = RG_STATE_READY;
+                (void)DevRingQueuePush(&st->free_filter_q, fslot, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                (void)DevRingQueuePush(&st->ready_filter_q, rg, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                continue;
+            }
+
+            st->rg_slots[rg].filter_slot = fslot;
+            st->rg_slots[rg].pin_refcnt = 1u;
+            st->rg_slots[rg].cols_pending = F;
+            st->rg_slots[rg].state = RG_STATE_IN_FLIGHT;
+            atomicAdd(&st->sq_inflight_filter, F);
+
+            const uint64_t slot_base = reinterpret_cast<uint64_t>(
+                st->filter_pool + static_cast<uint64_t>(fslot) * st->filter_slot_stride);
+            bool ok_emit = true;
+            for (uint32_t fc = 0u; fc < F; ++fc) {
+                const DeviceChunkColMeta &m = st->filter_metas[fc * st->num_rgs + rg];
+                if (!WaveEmitSqEntryBlock0(&st->dev_sq_tail, hdr, sq, OP_READ_RG, rg, fslot, m.fd,
+                                           fc, m.file_offset, m.compressed_bytes,
+                                           slot_base + m.slot_byte_off, 0ULL, 0u,
+                                           kSqFlagAssembleExtended, d_cancel_flag,
+                                           &st->device_abort_seen, &st->wave_stop_flag,
+                                           &st->group_overflow, &st->expr_overflow)) {
+                    ok_emit = false;
+                    break;
+                }
+            }
+            if (!ok_emit) break;
+        }
+    }
+}
+
+__device__ __forceinline__ bool ScanAggAllDoneDevice(const ScanAggKernelState *st,
+                                                     uint32_t &sq_in_out,
+                                                     uint32_t &ready_depth_out,
+                                                     uint32_t &rgs_done_out,
+                                                     uint32_t &sps_sched_out,
+                                                     uint32_t &sps_done_out) {
+    rgs_done_out = tenzza_dev_atomic_load_u32(&st->rgs_finished);
+    sps_sched_out = tenzza_dev_atomic_load_u32(&st->sps_scheduled);
+    sps_done_out = tenzza_dev_atomic_load_u32(&st->sps_finished);
+    sq_in_out = tenzza_dev_atomic_load_u32(&st->sq_inflight_filter) +
+                tenzza_dev_atomic_load_u32(&st->sq_inflight_payload);
+    const uint32_t rf_d = tenzza_dev_atomic_load_u32(&st->ready_filter_q.tail) -
+                          tenzza_dev_atomic_load_u32(&st->ready_filter_q.head);
+    const uint32_t rp_d = tenzza_dev_atomic_load_u32(&st->ready_payload_q.tail) -
+                          tenzza_dev_atomic_load_u32(&st->ready_payload_q.head);
+    const uint32_t ds_d = tenzza_dev_atomic_load_u32(&st->deferred_sp_q.tail) -
+                          tenzza_dev_atomic_load_u32(&st->deferred_sp_q.head);
+    ready_depth_out = rf_d + rp_d;
+    return (rgs_done_out >= st->num_rgs) && (sps_done_out >= sps_sched_out) &&
+           (sq_in_out == 0u) && (ready_depth_out == 0u) && (ds_d == 0u);
+}
+
 // ---------------- Wave-Sliced Persistent Worker Kernel ----------------
-// Executes up to `wave_max_cycles` (~1-5 ms per wave), continuously polling CQEs while
-// I/O is in flight and exiting immediately once all work finishes or abort/cancel trips.
-// Block-uniform __syncthreads() only.
+// Block 0 (when gridDim.x > 1) is the SOLE mapped-ring CQE poller & SQ emitter;
+// worker CTAs 1..gridDim.x-1 consume ready items exclusively from VRAM queues with
+// zero PCIe mapped-memory polling. Single-CTA mode (gridDim.x == 1) handles both.
 __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                                         MappedRingHeader *hdr,
                                         GpuIoSqEntry *sq,
                                         GpuIoCqEntry *cq,
+                                        MappedProgressTail *progress_tail,
                                         const volatile uint32_t *d_cancel_flag,
                                         uint64_t wave_max_cycles) {
     const uint32_t tid = threadIdx.x;
     const uint64_t wave_t0 = clock64();
+    const bool dedicated_ctrl_cta = (gridDim.x > 1u && blockIdx.x == 0u);
 
     __shared__ uint32_t s_task_kind; // 0=exit, 1=payload_sp, 2=filter_rg, 3=continue_poll
     __shared__ uint32_t s_item_id;
@@ -751,172 +678,64 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
         atomicAdd(&st->stat_waves_executed, 1ULL);
     }
 
-    while (true) {
+    if (dedicated_ctrl_cta) {
+        // Dedicated Block-0-only PCIe mapped-ring poller & SQ emitter.
         if (tid == 0u) {
-            s_task_kind = 0u;
-            s_item_id = 0u;
-            s_use_smem = 0u;
-
-            if (DeviceAbortTripped(hdr, d_cancel_flag, st)) {
-                if (tenzza_dev_atomic_load_u32(&st->group_overflow) == 0u &&
-                    tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u) {
-                    tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
+            uint32_t poll_iter = 0u;
+            while (true) {
+                if (WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                                &st->wave_stop_flag, &st->group_overflow,
+                                                &st->expr_overflow)) {
+                    break;
                 }
-            } else {
-                // Step A: Drain completed CQEs from Host Proxy into GPU ready queues.
-                for (int d = 0; d < 64; ++d) {
-                    if (DeviceAbortTripped(hdr, d_cancel_flag, st)) break;
-                    const uint32_t cqh = tenzza_dev_atomic_load_u32(&st->cq_head);
-                    const uint32_t cqt = tenzza_sys_atomic_load_u32(&hdr->cq_tail);
-                    if (cqh == cqt) break;
-                    if (atomicCAS(&st->cq_head, cqh, cqh + 1u) == cqh) {
-                        const uint32_t idx = cqh & hdr->ring_mask;
-                        uint32_t cstatus = CQ_STATUS_PENDING;
-                        while ((cstatus = tenzza_sys_atomic_load_u32(&cq[idx].status)) ==
-                               CQ_STATUS_PENDING) {
-                            if (DeviceAbortTripped(hdr, d_cancel_flag, st)) break;
-                        }
-                        if (cstatus == CQ_STATUS_PENDING) {
-                            if (tenzza_dev_atomic_load_u32(&st->group_overflow) == 0u &&
-                                tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u) {
-                                tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
-                            }
-                            break;
-                        }
-                        const uint32_t op = cq[idx].opcode;
-                        const uint32_t item = cq[idx].item_id;
-                        tenzza_sys_atomic_store_u32(&cq[idx].status, CQ_STATUS_PENDING);
-
-                        if (cstatus != CQ_STATUS_OK) {
-                            tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
-                            break;
-                        }
-                        if (op == OP_READ_RG) {
-                            atomicSub(&st->sq_inflight_filter, 1u);
-                            const uint32_t prev =
-                                tenzza_dev_atomic_sub_u32(&st->rg_slots[item].cols_pending, 1u);
-                            if (prev == 1u) {
-                                st->rg_slots[item].state = RG_STATE_READY;
-                                (void)DevQueuePush(&st->ready_filter_q, item, hdr, d_cancel_flag, st);
-                            }
-                        } else if (op == OP_READ_SUBPAGE) {
-                            atomicSub(&st->sq_inflight_payload, 1u);
-                            const uint32_t prev =
-                                tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u);
-                            if (prev == 1u) {
-                                st->sp_slots[item].state = SP_STATE_READY;
-                                (void)DevQueuePush(&st->ready_payload_q, item, hdr, d_cancel_flag, st);
-                            }
-                        }
-                    }
-                }
-
-                // Step B: Promote deferred sub-pages when payload slots and SQ space are available.
-                if (!DeviceAbortTripped(hdr, d_cancel_flag, st) && st->num_payload_cols > 0u) {
-                    for (int p = 0; p < 32; ++p) {
-                        if (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols >
-                            st->max_inflight_payload) {
-                            break;
-                        }
-                        const uint32_t pending_sq =
-                            tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
-                            tenzza_sys_atomic_load_u32(&hdr->sq_head);
-                        if (pending_sq + st->num_payload_cols + 16u >= hdr->ring_capacity) break;
-
-                        uint32_t sp_id = 0u;
-                        if (!DevQueueTryPop(&st->deferred_sp_q, sp_id, hdr, d_cancel_flag, st)) break;
-                        uint32_t pslot = 0u;
-                        if (DevQueueTryPop(&st->free_payload_q, pslot, hdr, d_cancel_flag, st)) {
-                            if (!IssueSubPagePayloadSqes(st, hdr, sq, sp_id, pslot, d_cancel_flag)) {
-                                break;
-                            }
-                        } else {
-                            (void)DevQueuePush(&st->deferred_sp_q, sp_id, hdr, d_cancel_flag, st);
-                            break;
-                        }
-                    }
-                }
-
-                // Step C: Prefetch Filter RGs (or schedule filter-free / ZoneMap-tautology RGs).
-                if (!DeviceAbortTripped(hdr, d_cancel_flag, st)) {
-                    for (int r = 0; r < 16; ++r) {
-                        const uint32_t F = st->num_filter_cols;
-                        if (F == 0u) {
-                            const uint32_t rg = atomicAdd(&st->next_rg_to_issue, 1u);
-                            if (rg >= st->num_rgs) break;
-                            st->rg_slots[rg].filter_slot = kQueueEmptySentinel;
-                            st->rg_slots[rg].state = RG_STATE_READY;
-                            (void)DevQueuePush(&st->ready_filter_q, rg, hdr, d_cancel_flag, st);
-                            continue;
-                        }
-                        if (tenzza_dev_atomic_load_u32(&st->sq_inflight_filter) + F >
-                            st->max_inflight_filter) {
-                            break;
-                        }
-                        const uint32_t pending_sq =
-                            tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
-                            tenzza_sys_atomic_load_u32(&hdr->sq_head);
-                        if (pending_sq + F + 16u >= hdr->ring_capacity) break;
-
-                        if (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) >= st->num_rgs) {
-                            break;
-                        }
-                        uint32_t fslot = 0u;
-                        if (!DevQueueTryPop(&st->free_filter_q, fslot, hdr, d_cancel_flag, st)) break;
-                        const uint32_t rg = atomicAdd(&st->next_rg_to_issue, 1u);
-                        if (rg >= st->num_rgs) {
-                            (void)DevQueuePush(&st->free_filter_q, fslot, hdr, d_cancel_flag, st);
-                            break;
-                        }
-                        if (!RgZoneMapMayMatch(st, rg)) {
-                            const uint32_t nsp = st->rg_slots[rg].num_subpages;
-                            const uint32_t sp0 = st->rg_slots[rg].sp_base_id;
-                            for (uint32_t s = 0u; s < nsp; ++s) {
-                                st->sp_slots[sp0 + s].state = SP_STATE_DONE;
-                            }
-                            st->rg_slots[rg].state = RG_STATE_DONE;
-                            atomicAdd(&st->stat_subpages_skipped, static_cast<unsigned long long>(nsp));
-                            atomicAdd(&st->rgs_finished, 1u);
-                            (void)DevQueuePush(&st->free_filter_q, fslot, hdr, d_cancel_flag, st);
-                            continue;
-                        }
-                        if (RgZoneMapAlwaysMatches(st, rg)) {
-                            st->rg_slots[rg].filter_slot = kQueueEmptySentinel;
-                            st->rg_slots[rg].state = RG_STATE_READY;
-                            (void)DevQueuePush(&st->free_filter_q, fslot, hdr, d_cancel_flag, st);
-                            (void)DevQueuePush(&st->ready_filter_q, rg, hdr, d_cancel_flag, st);
-                            continue;
-                        }
-
-                        st->rg_slots[rg].filter_slot = fslot;
-                        st->rg_slots[rg].pin_refcnt = 1u;
-                        st->rg_slots[rg].cols_pending = F;
-                        st->rg_slots[rg].state = RG_STATE_IN_FLIGHT;
-                        atomicAdd(&st->sq_inflight_filter, F);
-
-                        const uint64_t slot_base = reinterpret_cast<uint64_t>(
-                            st->filter_pool + static_cast<uint64_t>(fslot) * st->filter_slot_stride);
-                        bool ok_emit = true;
-                        for (uint32_t fc = 0u; fc < F; ++fc) {
-                            const DeviceChunkColMeta &m = st->filter_metas[fc * st->num_rgs + rg];
-                            if (!EmitSqEntry(st, hdr, sq, OP_READ_RG, rg, fslot, m.fd, fc,
-                                             m.file_offset, m.compressed_bytes,
-                                             slot_base + m.slot_byte_off, 0ULL, 0u,
-                                             kSqFlagAssembleExtended, d_cancel_flag)) {
-                                ok_emit = false;
-                                break;
-                            }
-                        }
-                        if (!ok_emit) break;
-                    }
-                }
-
-                // Step D: Pick next ready compute task or continue polling within wave budget.
+                ControlPlaneStepBlock0(st, hdr, sq, cq, d_cancel_flag);
+                uint32_t sq_in = 0u, r_depth = 0u, rgs_done = 0u, sps_sched = 0u, sps_done = 0u;
+                const bool done =
+                    ScanAggAllDoneDevice(st, sq_in, r_depth, rgs_done, sps_sched, sps_done);
                 const bool time_up = (clock64() - wave_t0) >= wave_max_cycles;
-                if (!time_up && !DeviceAbortTripped(hdr, d_cancel_flag, st)) {
+                const bool aborted = WavePollExternalAbortBlock0(
+                    hdr, d_cancel_flag, &st->device_abort_seen, &st->wave_stop_flag,
+                    &st->group_overflow, &st->expr_overflow);
+                if (done || time_up || aborted) {
+                    tenzza_dev_atomic_store_u32(&st->wave_stop_flag, 1u);
+                    break;
+                }
+                if ((++poll_iter & 31u) == 0u) {
+                    PublishMappedProgressTail(
+                        progress_tail, tenzza_dev_atomic_load_u32(&st->cq_head),
+                        rgs_done + sps_done, st->num_rgs + sps_sched, 0u, 0u, sq_in, r_depth,
+                        static_cast<uint64_t>(st->stat_waves_executed),
+                        static_cast<uint64_t>(st->stat_matched_rows),
+                        static_cast<uint64_t>(st->stat_subpages_read),
+                        static_cast<uint64_t>(st->stat_subpages_skipped));
+                }
+                WavePollBackoff(1000u);
+            }
+        }
+    } else {
+        while (true) {
+            if (tid == 0u) {
+                s_task_kind = 0u;
+                s_item_id = 0u;
+                s_use_smem = 0u;
+
+                if (gridDim.x == 1u) {
+                    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                                     &st->wave_stop_flag, &st->group_overflow,
+                                                     &st->expr_overflow)) {
+                        ControlPlaneStepBlock0(st, hdr, sq, cq, d_cancel_flag);
+                    }
+                }
+
+                const bool stop_now =
+                    (gridDim.x > 1u && tenzza_dev_atomic_load_u32(&st->wave_stop_flag) != 0u) ||
+                    (gridDim.x == 1u && (clock64() - wave_t0) >= wave_max_cycles) ||
+                    WaveVramAbortTripped(&st->device_abort_seen, &st->group_overflow,
+                                         &st->expr_overflow);
+                if (!stop_now) {
                     uint32_t item = 0u;
-                    if (DevQueueTryPop(&st->ready_payload_q, item, hdr, d_cancel_flag, st)) {
-                        (void)tenzza_sys_atomic_load_u32(&hdr->cq_tail);
+                    if (DevRingQueueTryPop(&st->ready_payload_q, item, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow)) {
                         s_task_kind = 1u;
                         s_item_id = item;
                         s_use_smem =
@@ -925,402 +744,404 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                               tenzza_dev_atomic_load_u32(&st->num_groups_inserted) <= kSmemAggCap))
                                 ? 1u
                                 : 0u;
-                    } else if (DevQueueTryPop(&st->ready_filter_q, item, hdr, d_cancel_flag, st)) {
-                        (void)tenzza_sys_atomic_load_u32(&hdr->cq_tail);
+                    } else if (DevRingQueueTryPop(&st->ready_filter_q, item, &st->device_abort_seen,
+                                                  &st->group_overflow, &st->expr_overflow)) {
                         s_task_kind = 2u;
                         s_item_id = item;
                     } else {
-                        const bool work_remaining =
-                            (tenzza_dev_atomic_load_u32(&st->rgs_finished) < st->num_rgs) ||
-                            (tenzza_dev_atomic_load_u32(&st->sps_finished) <
-                             tenzza_dev_atomic_load_u32(&st->sps_scheduled)) ||
-                            (tenzza_dev_atomic_load_u32(&st->sq_inflight_filter) > 0u) ||
-                            (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) > 0u) ||
-                            (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) < st->num_rgs) ||
-                            (tenzza_dev_atomic_load_u32(&st->deferred_sp_q.head) !=
-                             tenzza_dev_atomic_load_u32(&st->deferred_sp_q.tail));
-                        if (work_remaining) {
+                        uint32_t sq_in = 0u, r_d = 0u, rg_d = 0u, sp_s = 0u, sp_d = 0u;
+                        const bool all_done =
+                            ScanAggAllDoneDevice(st, sq_in, r_d, rg_d, sp_s, sp_d);
+                        if (!all_done) {
                             s_task_kind = 3u;
-                            WavePollBackoff((blockIdx.x == 0u) ? 1000u : 4000u);
+                            WavePollBackoff((gridDim.x == 1u) ? 1000u : 2000u);
                         }
                     }
                 }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        const uint32_t task_kind = s_task_kind;
-        const uint32_t item_id = s_item_id;
-        const bool use_smem = (s_use_smem != 0u);
-        __syncthreads();
+            const uint32_t task_kind = s_task_kind;
+            const uint32_t item_id = s_item_id;
+            const bool use_smem = (s_use_smem != 0u);
+            __syncthreads();
 
-        if (task_kind == 0u) {
-            break;
-        }
-        if (task_kind == 3u) {
-            continue;
-        }
+            if (task_kind == 0u) break;
+            if (task_kind == 3u) continue;
 
-        if (task_kind == 1u) {
-            // ---------- Payload Sub-Page Decode & Grouped/Ungrouped Aggregation ----------
-            const uint32_t sp_id = item_id;
-            const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
-            const uint32_t rg = sp_info.rg_idx;
-            const uint32_t sp_rows = sp_info.sp_rows;
-            const uint32_t pslot = sp_info.payload_slot;
-            const uint8_t *slot_base =
-                st->payload_pool + static_cast<uint64_t>(pslot) * st->payload_slot_stride;
-            const uint64_t *mask =
-                st->sp_bitmasks + static_cast<uint64_t>(sp_id) * st->words_per_sp;
+            if (task_kind == 1u) {
+                // ---------- Payload Sub-Page Decode & Grouped/Ungrouped Aggregation ----------
+                const uint32_t sp_id = item_id;
+                const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
+                const uint32_t rg = sp_info.rg_idx;
+                const uint32_t sp_rows = sp_info.sp_rows;
+                const uint32_t pslot = sp_info.payload_slot;
+                const uint8_t *slot_base =
+                    st->payload_pool + static_cast<uint64_t>(pslot) * st->payload_slot_stride;
+                const uint64_t *mask =
+                    st->sp_bitmasks + static_cast<uint64_t>(sp_id) * st->words_per_sp;
 
-            if (use_smem) {
-                for (uint32_t c = tid; c < kSmemAggCap; c += blockDim.x) {
-                    s_gslot[c] = kQueueEmptySentinel;
-                }
-                for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-                    const DeviceAggSpec &agg = st->aggs[a];
-                    uint64_t fill_lo = 0ULL;
-                    const bool is_u64 = (agg.flags & kAggFlagInputU64) != 0u;
-                    if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_I64) {
-                        fill_lo = is_u64 ? 0xFFFFFFFFFFFFFFFFULL
-                                         : static_cast<uint64_t>(0x7FFFFFFFFFFFFFFFLL);
-                    } else if (agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_I64) {
-                        fill_lo = is_u64 ? 0ULL : static_cast<uint64_t>(0x8000000000000000ULL);
-                    } else if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_F64 ||
-                               agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_F64) {
-                        fill_lo = kUnusedF64Sentinel;
-                    }
-                    const uint32_t base = a * kSmemAggCap;
-                    for (uint32_t c = tid; c < kSmemAggCap; c += blockDim.x) {
-                        s_agg_lo[base + c] = fill_lo;
-                        s_agg_hi[base + c] = 0LL;
-                        s_agg_nn[base + c] = 0u;
-                    }
-                }
-                __syncthreads();
-            }
-
-            for (uint32_t r = tid; r < sp_rows; r += blockDim.x) {
-                if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                const uint32_t row_in_rg = sp_info.sp_row_start + r;
-
-                int64_t gkeys[kMaxGroupKeys] = {0LL, 0LL, 0LL, 0LL};
-                uint32_t gvalid_mask = 0u;
-                for (uint32_t k = 0u; k < st->num_group_keys; ++k) {
-                    const uint32_t pc = st->group_key_payload_slots[k];
-                    const DeviceChunkColMeta &m = st->payload_metas[pc * st->num_rgs + rg];
-                    const CodecDecodeMeta dm = MakeDecodeMeta(m);
-                    int64_t kv = 0LL;
-                    double kfv = 0.0;
-                    if (DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r, kv, kfv)) {
-                        gkeys[k] = kv;
-                        gvalid_mask |= (1u << k);
-                    }
-                }
-
-                const uint32_t gslot = FindOrInsertGroup(st, gkeys, gvalid_mask);
-                if (gslot == kQueueEmptySentinel) continue;
-
-                uint32_t cidx = kQueueEmptySentinel;
                 if (use_smem) {
-                    const uint32_t base = (gslot ^ (gslot >> 7u)) & (kSmemAggCap - 1u);
-                    for (uint32_t pr = 0u; pr < 8u; ++pr) {
-                        const uint32_t cand = (base + pr) & (kSmemAggCap - 1u);
-                        const uint32_t cur = tenzza_dev_atomic_load_u32(&s_gslot[cand]);
-                        if (cur == gslot) {
-                            cidx = cand;
-                            break;
+                    for (uint32_t c = tid; c < kSmemAggCap; c += blockDim.x) {
+                        s_gslot[c] = kQueueEmptySentinel;
+                    }
+                    for (uint32_t a = 0u; a < st->num_aggs; ++a) {
+                        const WaveAggSpec &agg = st->aggs[a];
+                        uint64_t fill_lo = 0ULL;
+                        const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
+                        if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_I64) {
+                            fill_lo = is_u64 ? 0xFFFFFFFFFFFFFFFFULL
+                                             : static_cast<uint64_t>(0x7FFFFFFFFFFFFFFFLL);
+                        } else if (agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_I64) {
+                            fill_lo = is_u64 ? 0ULL : static_cast<uint64_t>(0x8000000000000000ULL);
+                        } else if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_F64 ||
+                                   agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_F64) {
+                            fill_lo = kUnusedF64Sentinel;
                         }
-                        if (cur == kQueueEmptySentinel) {
-                            const uint32_t prev = atomicCAS(&s_gslot[cand], kQueueEmptySentinel, gslot);
-                            if (prev == kQueueEmptySentinel || prev == gslot) {
+                        const uint32_t base = a * kSmemAggCap;
+                        for (uint32_t c = tid; c < kSmemAggCap; c += blockDim.x) {
+                            s_agg_lo[base + c] = fill_lo;
+                            s_agg_hi[base + c] = 0LL;
+                            s_agg_nn[base + c] = 0u;
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                for (uint32_t r = tid; r < sp_rows; r += blockDim.x) {
+                    if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
+                    const uint32_t row_in_rg = sp_info.sp_row_start + r;
+
+                    int64_t gkeys[kMaxGroupKeys] = {0LL, 0LL, 0LL, 0LL};
+                    uint32_t gvalid_mask = 0u;
+                    for (uint32_t k = 0u; k < st->num_group_keys; ++k) {
+                        const uint32_t pc = st->group_key_payload_slots[k];
+                        const DeviceChunkColMeta &m = st->payload_metas[pc * st->num_rgs + rg];
+                        const CodecDecodeMeta dm = MakeDecodeMeta(m);
+                        int64_t kv = 0LL;
+                        double kfv = 0.0;
+                        if (DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r, kv, kfv)) {
+                            gkeys[k] = kv;
+                            gvalid_mask |= (1u << k);
+                        }
+                    }
+
+                    const uint32_t gslot = WaveFindOrInsertGroup(
+                        st->ht_slots, st->ht_cap, st->ht_mask, st->num_group_keys, st->max_groups,
+                        gkeys, gvalid_mask, st->fd_stripped_mask, &st->num_groups_inserted,
+                        &st->group_overflow);
+                    if (gslot == kQueueEmptySentinel) continue;
+
+                    uint32_t cidx = kQueueEmptySentinel;
+                    if (use_smem) {
+                        const uint32_t base = (gslot ^ (gslot >> 7u)) & (kSmemAggCap - 1u);
+                        for (uint32_t pr = 0u; pr < 8u; ++pr) {
+                            const uint32_t cand = (base + pr) & (kSmemAggCap - 1u);
+                            const uint32_t cur = tenzza_dev_atomic_load_u32(&s_gslot[cand]);
+                            if (cur == gslot) {
                                 cidx = cand;
                                 break;
                             }
-                        }
-                    }
-                }
-
-                uint64_t *dst_lo = (cidx != kQueueEmptySentinel) ? s_agg_lo : st->agg_lo;
-                int64_t  *dst_hi = (cidx != kQueueEmptySentinel) ? s_agg_hi : st->agg_hi;
-                uint32_t *dst_nn = (cidx != kQueueEmptySentinel) ? s_agg_nn : st->agg_non_null;
-                const uint32_t dst_stride = (cidx != kQueueEmptySentinel) ? kSmemAggCap : st->ht_cap;
-                const uint32_t dst_slot = (cidx != kQueueEmptySentinel) ? cidx : gslot;
-
-                for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-                    const DeviceAggSpec &agg = st->aggs[a];
-                    const uint32_t idx = a * dst_stride + dst_slot;
-                    if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
-                        atomicAdd(reinterpret_cast<unsigned long long *>(&dst_lo[idx]), 1ULL);
-                        continue;
-                    }
-                    const DeviceChunkColMeta &m =
-                        st->payload_metas[agg.payload_col_slot * st->num_rgs + rg];
-                    const CodecDecodeMeta dm = MakeDecodeMeta(m);
-                    int64_t iv = 0LL;
-                    double fv = 0.0;
-                    const bool valid =
-                        DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r, iv, fv);
-                    if (!valid) continue;
-                    AccumulateAggSlot(dst_lo, dst_hi, dst_nn, idx, agg, m.is_signed != 0u, iv, fv);
-                }
-            }
-            __syncthreads();
-
-            if (use_smem) {
-                for (uint32_t c = tid; c < kSmemAggCap; c += blockDim.x) {
-                    const uint32_t gslot = s_gslot[c];
-                    if (gslot == kQueueEmptySentinel) continue;
-                    for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-                        const DeviceAggSpec &agg = st->aggs[a];
-                        const uint32_t sidx = a * kSmemAggCap + c;
-                        const uint32_t gidx = a * st->ht_cap + gslot;
-                        if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR ||
-                            agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL) {
-                            const uint64_t cnt = s_agg_lo[sidx];
-                            if (cnt != 0ULL) {
-                                atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_lo[gidx]),
-                                          static_cast<unsigned long long>(cnt));
-                            }
-                            continue;
-                        }
-                        const uint32_t nn = s_agg_nn[sidx];
-                        if (nn == 0u) continue;
-                        switch (agg.agg_op) {
-                            case TENZZA_GPUSCHED_AGG_SUM_I128: {
-                                const uint64_t lo_add = s_agg_lo[sidx];
-                                const int64_t hi_add = s_agg_hi[sidx];
-                                const unsigned long long old_lo = atomicAdd(
-                                    reinterpret_cast<unsigned long long *>(&st->agg_lo[gidx]),
-                                    static_cast<unsigned long long>(lo_add));
-                                const int64_t carry =
-                                    (static_cast<uint64_t>(old_lo) + lo_add <
-                                     static_cast<uint64_t>(old_lo))
-                                        ? 1LL
-                                        : 0LL;
-                                const int64_t hi_delta = hi_add + carry;
-                                if (hi_delta != 0LL) {
-                                    atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_hi[gidx]),
-                                              static_cast<unsigned long long>(hi_delta));
-                                }
-                                atomicAdd(&st->agg_non_null[gidx], nn);
-                                break;
-                            }
-                            case TENZZA_GPUSCHED_AGG_SUM_F64:
-                                AtomicAddF64(&st->agg_lo[gidx],
-                                             tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]));
-                                atomicAdd(&st->agg_non_null[gidx], nn);
-                                break;
-                            case TENZZA_GPUSCHED_AGG_MIN_I64:
-                                if ((agg.flags & kAggFlagInputU64) != 0u) {
-                                    AtomicMinU64(&st->agg_lo[gidx], s_agg_lo[sidx]);
-                                } else {
-                                    AtomicMinI64(&st->agg_lo[gidx], static_cast<int64_t>(s_agg_lo[sidx]));
-                                }
-                                atomicAdd(&st->agg_non_null[gidx], nn);
-                                break;
-                            case TENZZA_GPUSCHED_AGG_MAX_I64:
-                                if ((agg.flags & kAggFlagInputU64) != 0u) {
-                                    AtomicMaxU64(&st->agg_lo[gidx], s_agg_lo[sidx]);
-                                } else {
-                                    AtomicMaxI64(&st->agg_lo[gidx], static_cast<int64_t>(s_agg_lo[sidx]));
-                                }
-                                atomicAdd(&st->agg_non_null[gidx], nn);
-                                break;
-                            case TENZZA_GPUSCHED_AGG_MIN_F64:
-                                AtomicMinMaxF64(&st->agg_lo[gidx],
-                                                tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]),
-                                                false);
-                                atomicAdd(&st->agg_non_null[gidx], nn);
-                                break;
-                            case TENZZA_GPUSCHED_AGG_MAX_F64:
-                                AtomicMinMaxF64(&st->agg_lo[gidx],
-                                                tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]),
-                                                true);
-                                atomicAdd(&st->agg_non_null[gidx], nn);
-                                break;
-                            default:
-                                break;
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-
-            if (tid == 0u) {
-                st->sp_slots[sp_id].pin_refcnt = 0u;
-                st->sp_slots[sp_id].state = SP_STATE_DONE;
-                (void)DevQueuePush(&st->free_payload_q, pslot, hdr, d_cancel_flag, st);
-                atomicAdd(&st->sps_finished, 1u);
-            }
-            __syncthreads();
-        } else if (task_kind == 2u) {
-            // ---------- Filter RG Decode & 16-Way Sub-Page Popcount Pruning ----------
-            const uint32_t rg = item_id;
-            const DeviceRgSlot rg_info = st->rg_slots[rg];
-            const bool has_fslot = (st->num_filter_cols > 0u && rg_info.filter_slot != kQueueEmptySentinel);
-            const bool all_true_rg = (st->num_preds == 0u) || !has_fslot;
-            const uint8_t *fslot_base =
-                has_fslot
-                    ? (st->filter_pool + static_cast<uint64_t>(rg_info.filter_slot) * st->filter_slot_stride)
-                    : nullptr;
-
-            if (tid < TZDB_SUBPAGES_PER_RG) {
-                s_sp_popcnt[tid] = 0u;
-            }
-            __syncthreads();
-
-            const uint32_t nsp = rg_info.num_subpages;
-            const uint32_t words_per_sp = st->words_per_sp;
-            const uint32_t total_words = nsp * words_per_sp;
-
-            for (uint32_t widx = tid; widx < total_words; widx += blockDim.x) {
-                const uint32_t sp_local = widx / words_per_sp;
-                const uint32_t w_local = widx - sp_local * words_per_sp;
-                const uint32_t sp_id = rg_info.sp_base_id + sp_local;
-                const uint32_t sp_rows = st->sp_slots[sp_id].sp_rows;
-                const uint32_t sp_row0 = st->sp_slots[sp_id].sp_row_start;
-                const uint32_t local_row0 = w_local * 64u;
-
-                uint64_t mask_word = 0ULL;
-                if (local_row0 < sp_rows) {
-                    const uint32_t limit =
-                        (sp_rows - local_row0 < 64u) ? (sp_rows - local_row0) : 64u;
-                    if (all_true_rg) {
-                        mask_word = (limit == 64u) ? ~0ULL : ((1ULL << limit) - 1ULL);
-                    } else {
-                        for (uint32_t b = 0u; b < limit; ++b) {
-                            const uint32_t row_in_rg = sp_row0 + local_row0 + b;
-                            bool match = true;
-                            for (uint32_t p = 0u; p < st->num_preds; ++p) {
-                                const DevicePredSpec &pred = st->preds[p];
-                                if (pred.e3_idx != kNoE3Idx) {
-                                    if (!EvalE3PredRowDevice(
-                                            &st->e3_progs[pred.e3_idx],
-                                            &st->e3_metas[pred.e3_idx],
-                                            st->filter_metas, st->num_rgs, rg,
-                                            fslot_base, row_in_rg, &st->expr_overflow)) {
-                                        match = false;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                const DeviceChunkColMeta &fm =
-                                    st->filter_metas[pred.col_slot * st->num_rgs + rg];
-                                const CodecDecodeMeta dm = MakeDecodeMeta(fm);
-                                int64_t iv = 0LL;
-                                double fv = 0.0;
-                                uint64_t vpfx8 = 0ULL;
-                                const bool v = DecodeSlotValue(
-                                    fslot_base + fm.slot_byte_off, dm, row_in_rg, row_in_rg,
-                                    iv, fv, nullptr, &vpfx8);
-                                if (!EvalPredicateRow(pred, v, iv, fv, vpfx8,
-                                                      IsVarcharInnerCodec(fm.inner_codec),
-                                                      st->in_set_pool)) {
-                                    match = false;
+                            if (cur == kQueueEmptySentinel) {
+                                const uint32_t prev = atomicCAS(&s_gslot[cand], kQueueEmptySentinel, gslot);
+                                if (prev == kQueueEmptySentinel || prev == gslot) {
+                                    cidx = cand;
                                     break;
                                 }
                             }
-                            if (match) mask_word |= (1ULL << b);
                         }
                     }
-                }
 
-                st->sp_bitmasks[static_cast<uint64_t>(sp_id) * words_per_sp + w_local] = mask_word;
-                if (mask_word != 0ULL) {
-                    atomicAdd(&s_sp_popcnt[sp_local], static_cast<uint32_t>(__popcll(mask_word)));
-                }
-            }
-            __threadfence();
-            __syncthreads();
+                    uint64_t *dst_lo = (cidx != kQueueEmptySentinel) ? s_agg_lo : st->agg_lo;
+                    int64_t  *dst_hi = (cidx != kQueueEmptySentinel) ? s_agg_hi : st->agg_hi;
+                    uint32_t *dst_nn = (cidx != kQueueEmptySentinel) ? s_agg_nn : st->agg_non_null;
+                    const uint32_t dst_stride = (cidx != kQueueEmptySentinel) ? kSmemAggCap : st->ht_cap;
+                    const uint32_t dst_slot = (cidx != kQueueEmptySentinel) ? cidx : gslot;
 
-            if (tid == 0u) {
-                if (has_fslot) {
-                    st->rg_slots[rg].pin_refcnt = 0u;
-                    (void)DevQueuePush(&st->free_filter_q, rg_info.filter_slot, hdr, d_cancel_flag, st);
-                }
-
-                unsigned long long rg_matches = 0ULL;
-                for (uint32_t sp_local = 0u; sp_local < nsp; ++sp_local) {
-                    const uint32_t sp_id = rg_info.sp_base_id + sp_local;
-                    const uint32_t pc = s_sp_popcnt[sp_local];
-                    st->sp_slots[sp_id].surv_popcnt = pc;
-                    rg_matches += static_cast<unsigned long long>(pc);
-
-                    if (pc == 0u) {
-                        st->sp_slots[sp_id].state = SP_STATE_DONE;
-                        atomicAdd(&st->stat_subpages_skipped, 1ULL);
-                        continue;
+                    for (uint32_t a = 0u; a < st->num_aggs; ++a) {
+                        const WaveAggSpec &agg = st->aggs[a];
+                        const uint32_t idx = a * dst_stride + dst_slot;
+                        if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
+                            atomicAdd(reinterpret_cast<unsigned long long *>(&dst_lo[idx]), 1ULL);
+                            continue;
+                        }
+                        int64_t iv = 0LL;
+                        double fv = 0.0;
+                        bool valid = false;
+                        bool is_signed = true;
+                        if (agg.payload_col_slot == TENZZA_NO_COL &&
+                            st->has_computed_agg_expr != 0u) {
+                            valid = EvalE3PayloadRowDevice(
+                                st->computed_agg_prog, st->computed_agg_meta, st->payload_metas,
+                                st->num_rgs, rg, slot_base, row_in_rg, r, &st->expr_overflow,
+                                st->computed_agg_is_float != 0u, iv, fv);
+                            is_signed = (st->computed_agg_is_signed != 0u);
+                        } else {
+                            const DeviceChunkColMeta &m =
+                                st->payload_metas[agg.payload_col_slot * st->num_rgs + rg];
+                            const CodecDecodeMeta dm = MakeDecodeMeta(m);
+                            valid = DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r,
+                                                    iv, fv);
+                            is_signed = (m.is_signed != 0u);
+                        }
+                        if (!valid) continue;
+                        WaveAccumulateAggSlot(dst_lo, dst_hi, dst_nn, idx, agg, is_signed, iv, fv);
                     }
+                }
+                __syncthreads();
 
-                    if (st->num_payload_cols == 0u && st->num_group_keys == 0u) {
+                if (use_smem) {
+                    for (uint32_t c = tid; c < kSmemAggCap; c += blockDim.x) {
+                        const uint32_t gslot = s_gslot[c];
+                        if (gslot == kQueueEmptySentinel) continue;
                         for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-                            if (st->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
-                                atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_lo[a * st->ht_cap]),
-                                          static_cast<unsigned long long>(pc));
+                            const WaveAggSpec &agg = st->aggs[a];
+                            const uint32_t sidx = a * kSmemAggCap + c;
+                            const uint32_t gidx = a * st->ht_cap + gslot;
+                            if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR ||
+                                agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL) {
+                                const uint64_t cnt = s_agg_lo[sidx];
+                                if (cnt != 0ULL) {
+                                    atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_lo[gidx]),
+                                              static_cast<unsigned long long>(cnt));
+                                }
+                                continue;
+                            }
+                            const uint32_t nn = s_agg_nn[sidx];
+                            if (nn == 0u) continue;
+                            switch (agg.agg_op) {
+                                case TENZZA_GPUSCHED_AGG_SUM_I128: {
+                                    const uint64_t lo_add = s_agg_lo[sidx];
+                                    const int64_t hi_add = s_agg_hi[sidx];
+                                    const unsigned long long old_lo = atomicAdd(
+                                        reinterpret_cast<unsigned long long *>(&st->agg_lo[gidx]),
+                                        static_cast<unsigned long long>(lo_add));
+                                    const int64_t carry =
+                                        (static_cast<uint64_t>(old_lo) + lo_add <
+                                         static_cast<uint64_t>(old_lo))
+                                            ? 1LL
+                                            : 0LL;
+                                    const int64_t hi_delta = hi_add + carry;
+                                    if (hi_delta != 0LL) {
+                                        atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_hi[gidx]),
+                                                  static_cast<unsigned long long>(hi_delta));
+                                    }
+                                    atomicAdd(&st->agg_non_null[gidx], nn);
+                                    break;
+                                }
+                                case TENZZA_GPUSCHED_AGG_SUM_F64:
+                                    WaveAtomicAddF64(
+                                        &st->agg_lo[gidx],
+                                        tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]));
+                                    atomicAdd(&st->agg_non_null[gidx], nn);
+                                    break;
+                                case TENZZA_GPUSCHED_AGG_MIN_I64:
+                                    if ((agg.flags & kWaveAggFlagInputU64) != 0u) {
+                                        WaveAtomicMinMaxInt<uint64_t, false>(&st->agg_lo[gidx],
+                                                                             s_agg_lo[sidx]);
+                                    } else {
+                                        WaveAtomicMinMaxInt<int64_t, false>(
+                                            &st->agg_lo[gidx], static_cast<int64_t>(s_agg_lo[sidx]));
+                                    }
+                                    atomicAdd(&st->agg_non_null[gidx], nn);
+                                    break;
+                                case TENZZA_GPUSCHED_AGG_MAX_I64:
+                                    if ((agg.flags & kWaveAggFlagInputU64) != 0u) {
+                                        WaveAtomicMinMaxInt<uint64_t, true>(&st->agg_lo[gidx],
+                                                                            s_agg_lo[sidx]);
+                                    } else {
+                                        WaveAtomicMinMaxInt<int64_t, true>(
+                                            &st->agg_lo[gidx], static_cast<int64_t>(s_agg_lo[sidx]));
+                                    }
+                                    atomicAdd(&st->agg_non_null[gidx], nn);
+                                    break;
+                                case TENZZA_GPUSCHED_AGG_MIN_F64:
+                                    WaveAtomicMinMaxF64(
+                                        &st->agg_lo[gidx],
+                                        tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]),
+                                        false);
+                                    atomicAdd(&st->agg_non_null[gidx], nn);
+                                    break;
+                                case TENZZA_GPUSCHED_AGG_MAX_F64:
+                                    WaveAtomicMinMaxF64(
+                                        &st->agg_lo[gidx],
+                                        tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]),
+                                        true);
+                                    atomicAdd(&st->agg_non_null[gidx], nn);
+                                    break;
+                                default:
+                                    break;
                             }
                         }
-                        st->sp_slots[sp_id].state = SP_STATE_DONE;
-                        continue;
+                    }
+                    __syncthreads();
+                }
+
+                if (tid == 0u) {
+                    st->sp_slots[sp_id].pin_refcnt = 0u;
+                    st->sp_slots[sp_id].state = SP_STATE_DONE;
+                    (void)DevRingQueuePush(&st->free_payload_q, pslot, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow);
+                    __threadfence();
+                    atomicAdd(&st->sps_finished, 1u);
+                }
+                __syncthreads();
+            } else if (task_kind == 2u) {
+                // ---------- Filter RG Decode & 16-Way Sub-Page Popcount Pruning ----------
+                const uint32_t rg = item_id;
+                const DeviceRgSlot rg_info = st->rg_slots[rg];
+                const bool has_fslot =
+                    (st->num_filter_cols > 0u && rg_info.filter_slot != kQueueEmptySentinel);
+                const bool all_true_rg = (st->num_preds == 0u) || !has_fslot;
+                const uint8_t *fslot_base =
+                    has_fslot
+                        ? (st->filter_pool +
+                           static_cast<uint64_t>(rg_info.filter_slot) * st->filter_slot_stride)
+                        : nullptr;
+
+                if (tid < TZDB_SUBPAGES_PER_RG) s_sp_popcnt[tid] = 0u;
+                __syncthreads();
+
+                const uint32_t nsp = rg_info.num_subpages;
+                const uint32_t words_per_sp = st->words_per_sp;
+                const uint32_t total_words = nsp * words_per_sp;
+
+                for (uint32_t widx = tid; widx < total_words; widx += blockDim.x) {
+                    const uint32_t sp_local = widx / words_per_sp;
+                    const uint32_t w_local = widx - sp_local * words_per_sp;
+                    const uint32_t sp_id = rg_info.sp_base_id + sp_local;
+                    const uint32_t sp_rows = st->sp_slots[sp_id].sp_rows;
+                    const uint32_t sp_row0 = st->sp_slots[sp_id].sp_row_start;
+                    const uint32_t local_row0 = w_local * 64u;
+
+                    uint64_t mask_word = 0ULL;
+                    if (local_row0 < sp_rows) {
+                        const uint32_t limit =
+                            (sp_rows - local_row0 < 64u) ? (sp_rows - local_row0) : 64u;
+                        if (all_true_rg) {
+                            mask_word = (limit == 64u) ? ~0ULL : ((1ULL << limit) - 1ULL);
+                        } else {
+                            for (uint32_t b = 0u; b < limit; ++b) {
+                                const uint32_t row_in_rg = sp_row0 + local_row0 + b;
+                                bool match = true;
+                                for (uint32_t p = 0u; p < st->num_preds; ++p) {
+                                    const DevicePredSpec &pred = st->preds[p];
+                                    if (pred.e3_idx != kNoE3Idx) {
+                                        if (!EvalE3PredRowDevice(
+                                                &st->e3_progs[pred.e3_idx],
+                                                &st->e3_metas[pred.e3_idx],
+                                                st->filter_metas, st->num_rgs, rg,
+                                                fslot_base, row_in_rg, &st->expr_overflow)) {
+                                            match = false;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    const DeviceChunkColMeta &fm =
+                                        st->filter_metas[pred.col_slot * st->num_rgs + rg];
+                                    const CodecDecodeMeta dm = MakeDecodeMeta(fm);
+                                    int64_t iv = 0LL;
+                                    double fv = 0.0;
+                                    uint64_t vpfx8 = 0ULL;
+                                    const bool v = DecodeSlotValue(
+                                        fslot_base + fm.slot_byte_off, dm, row_in_rg, row_in_rg,
+                                        iv, fv, nullptr, &vpfx8);
+                                    if (!EvalPredicateRow(pred, v, iv, fv, vpfx8,
+                                                          IsVarcharInnerCodec(fm.inner_codec),
+                                                          st->in_set_pool)) {
+                                        match = false;
+                                        break;
+                                    }
+                                }
+                                if (match) mask_word |= (1ULL << b);
+                            }
+                        }
                     }
 
-                    atomicAdd(&st->sps_scheduled, 1u);
-                    uint32_t pslot = 0u;
-                    const uint32_t pending_sq =
-                        tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
-                        tenzza_sys_atomic_load_u32(&hdr->sq_head);
-                    if (!DeviceAbortTripped(hdr, d_cancel_flag, st) &&
-                        tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols <=
-                            st->max_inflight_payload &&
-                        pending_sq + st->num_payload_cols + 16u < hdr->ring_capacity &&
-                        DevQueueTryPop(&st->free_payload_q, pslot, hdr, d_cancel_flag, st)) {
-                        (void)IssueSubPagePayloadSqes(st, hdr, sq, sp_id, pslot, d_cancel_flag);
-                    } else {
+                    st->sp_bitmasks[static_cast<uint64_t>(sp_id) * words_per_sp + w_local] = mask_word;
+                    if (mask_word != 0ULL) {
+                        atomicAdd(&s_sp_popcnt[sp_local], static_cast<uint32_t>(__popcll(mask_word)));
+                    }
+                }
+                __threadfence();
+                __syncthreads();
+
+                if (tid == 0u) {
+                    if (has_fslot) {
+                        st->rg_slots[rg].pin_refcnt = 0u;
+                        (void)DevRingQueuePush(&st->free_filter_q, rg_info.filter_slot,
+                                               &st->device_abort_seen, &st->group_overflow,
+                                               &st->expr_overflow);
+                    }
+
+                    unsigned long long rg_matches = 0ULL;
+                    for (uint32_t sp_local = 0u; sp_local < nsp; ++sp_local) {
+                        const uint32_t sp_id = rg_info.sp_base_id + sp_local;
+                        const uint32_t pc = s_sp_popcnt[sp_local];
+                        st->sp_slots[sp_id].surv_popcnt = pc;
+                        rg_matches += static_cast<unsigned long long>(pc);
+
+                        if (pc == 0u) {
+                            st->sp_slots[sp_id].state = SP_STATE_DONE;
+                            atomicAdd(&st->stat_subpages_skipped, 1ULL);
+                            continue;
+                        }
+
+                        if (st->num_payload_cols == 0u && st->num_group_keys == 0u) {
+                            for (uint32_t a = 0u; a < st->num_aggs; ++a) {
+                                if (st->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
+                                    atomicAdd(reinterpret_cast<unsigned long long *>(
+                                                  &st->agg_lo[a * st->ht_cap]),
+                                              static_cast<unsigned long long>(pc));
+                                }
+                            }
+                            st->sp_slots[sp_id].state = SP_STATE_DONE;
+                            continue;
+                        }
+
+                        // Worker CTAs enqueue exclusively to VRAM deferred_sp_q (Block 0 emits SQEs).
+                        atomicAdd(&st->sps_scheduled, 1u);
                         st->sp_slots[sp_id].state = SP_STATE_DEFERRED;
-                        (void)DevQueuePush(&st->deferred_sp_q, sp_id, hdr, d_cancel_flag, st);
+                        (void)DevRingQueuePush(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                               &st->group_overflow, &st->expr_overflow);
                     }
-                }
 
-                if (rg_matches > 0ULL) {
-                    atomicAdd(&st->stat_matched_rows, rg_matches);
+                    if (rg_matches > 0ULL) atomicAdd(&st->stat_matched_rows, rg_matches);
+                    st->rg_slots[rg].state = RG_STATE_DONE;
+                    __threadfence();
+                    atomicAdd(&st->rgs_finished, 1u);
                 }
-                st->rg_slots[rg].state = RG_STATE_DONE;
-                atomicAdd(&st->rgs_finished, 1u);
+                __syncthreads();
             }
-            __syncthreads();
+        }
+    }
+
+    // Wave-exit exact summary flush into zero-copy MappedProgressTail (final exiting CTA).
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+        if (atomicAdd(&st->wave_ctas_exited, 1u) + 1u == gridDim.x) {
+            st->wave_ctas_exited = 0u;
+            st->wave_stop_flag = 0u;
+            uint32_t sq_in = 0u, r_depth = 0u, rgs_done = 0u, sps_sched = 0u, sps_done = 0u;
+            const bool done =
+                ScanAggAllDoneDevice(st, sq_in, r_depth, rgs_done, sps_sched, sps_done);
+            uint32_t errs = 0u;
+            if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u) errs |= kProgressErrGroupOverflow;
+            if (tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) errs |= kProgressErrExprOverflow;
+            if (tenzza_dev_atomic_load_u32(&st->device_abort_seen) != 0u) errs |= kProgressErrDeviceAbort;
+            PublishMappedProgressTail(
+                progress_tail, tenzza_dev_atomic_load_u32(&st->cq_head), rgs_done + sps_done,
+                st->num_rgs + sps_sched, done ? 1u : 0u, errs, sq_in, r_depth,
+                static_cast<uint64_t>(st->stat_waves_executed),
+                static_cast<uint64_t>(st->stat_matched_rows),
+                static_cast<uint64_t>(st->stat_subpages_read),
+                static_cast<uint64_t>(st->stat_subpages_skipped));
         }
     }
 }
 
 // ---------------- Host Helpers ----------------
-
-inline uint64_t ComputeWaveMaxCycles(int32_t device_id, uint32_t wave_budget_ms) noexcept {
-    uint32_t ms = (wave_budget_ms == 0u) ? kDefaultWaveBudgetMs : wave_budget_ms;
-    if (ms < kMinWaveBudgetMs) ms = kMinWaveBudgetMs;
-    if (ms > kMaxWaveBudgetMs) ms = kMaxWaveBudgetMs;
-    int clock_khz = 1500000;
-    if (hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeClockRate, device_id) != hipSuccess ||
-        clock_khz <= 0) {
-        (void)hipGetLastError();
-        clock_khz = 1500000;
-    }
-    return static_cast<uint64_t>(clock_khz) * static_cast<uint64_t>(ms);
-}
-
-inline int32_t CopyOutputBuffer(void *dst, const void *src, size_t bytes, bool dst_is_device,
-                                int32_t device_id, hipStream_t stream) {
-    if (bytes == 0u || dst == nullptr) return TENZZA_PRIM_OK;
-    if (!dst_is_device) {
-        std::memcpy(dst, src, bytes);
-        return TENZZA_PRIM_OK;
-    }
-    if (hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
-        (void)hipGetLastError();
-        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    }
-    tenzza::runtime::SyncStreamOnDevice(device_id, stream);
-    return TENZZA_PRIM_OK;
-}
 
 inline int32_t MapChunkMetaToDType(const TenzzaGpuSchedColChunkMeta &m) noexcept {
     if (IsVarcharInnerCodec(m.inner_codec)) return TENZZA_DTYPE_VARCHAR;
@@ -1341,18 +1162,22 @@ inline int32_t MapChunkMetaToDType(const TenzzaGpuSchedColChunkMeta &m) noexcept
 
 } // namespace
 
-int32_t RunScanAggWaveSession(int32_t device_id,
-                              const TenzzaGpuSchedulerConfig &cfg,
-                              HostIoProxy &proxy,
-                              hipStream_t s_comp,
-                              hipEvent_t wave_ev,
-                              const TenzzaGpuSchedScanAggDesc *desc,
-                              TenzzaGpuSchedScanAggResult *result_out) {
+int32_t RunScanAggWaveSessionEx(int32_t device_id,
+                                const TenzzaGpuSchedulerConfig &cfg,
+                                HostIoProxy &proxy,
+                                hipStream_t s_comp,
+                                hipEvent_t wave_ev,
+                                const TenzzaGpuSchedScanAggDesc *desc,
+                                const ScanAggStageExtOpts *ext_opts,
+                                TenzzaGpuSchedScanAggResult *result_out) {
     using namespace tenzza::runtime;
+    const ScanAggStageExtOpts opts = (ext_opts != nullptr) ? *ext_opts : ScanAggStageExtOpts{};
     const uint32_t transport_kind = proxy.TransportKind();
     result_out->stats.transport_kind = transport_kind;
 
     // 1. Validate arguments & Top-N parameters.
+    const uint64_t eff_limit_k = opts.override_limit ? opts.limit_k : static_cast<uint64_t>(desc->limit_k);
+    const uint64_t eff_offset_m = opts.offset_m;
     if (desc->max_groups == 0u || desc->max_groups > (1u << 26) ||
         desc->num_filter_cols > kMaxFilterCols ||
         desc->num_payload_cols > kMaxPayloadCols || desc->num_preds > kMaxPreds ||
@@ -1362,7 +1187,7 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
-    if (desc->limit_k > 0u && desc->order_agg_slot >= desc->num_aggs) {
+    if (eff_limit_k > 0ULL && desc->order_agg_slot >= desc->num_aggs) {
         result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
@@ -1384,6 +1209,7 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     }
     uint32_t dst_slot_mask = 0u;
     uint32_t order_agg_idx = 0u;
+    bool uses_computed_agg = false;
     for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
         const uint32_t dslot = desc->aggs[a].dst_slot;
         if (dslot >= desc->num_aggs || ((dst_slot_mask >> dslot) & 1u) != 0u ||
@@ -1393,10 +1219,14 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         }
         dst_slot_mask |= (1u << dslot);
         if (dslot == desc->order_agg_slot) order_agg_idx = a;
-        if (desc->aggs[a].agg_op != TENZZA_GPUSCHED_AGG_COUNT_STAR &&
-            desc->aggs[a].payload_col_slot >= desc->num_payload_cols) {
-            result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
-            return TENZZA_PRIM_ERR_INVALID_ARG;
+        if (desc->aggs[a].agg_op != TENZZA_GPUSCHED_AGG_COUNT_STAR) {
+            const uint32_t ps = desc->aggs[a].payload_col_slot;
+            if (ps == TENZZA_NO_COL && opts.computed_agg_expr != nullptr) {
+                uses_computed_agg = true;
+            } else if (ps >= desc->num_payload_cols) {
+                result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+                return TENZZA_PRIM_ERR_INVALID_ARG;
+            }
         }
     }
 
@@ -1410,7 +1240,7 @@ int32_t RunScanAggWaveSession(int32_t device_id,
 
     // Empty input fast path (0 RGs).
     if (desc->num_rgs == 0u) {
-        if (desc->num_group_keys == 0u) {
+        if (desc->num_group_keys == 0u && opts.having_expr == nullptr && eff_offset_m == 0ULL) {
             result_out->out_group_count = 1ULL;
             const uint64_t zero_u64 = 0ULL;
             const int64_t zero_i64 = 0LL;
@@ -1420,16 +1250,16 @@ int32_t RunScanAggWaveSession(int32_t device_id,
                 const uint32_t dslot = desc->aggs[a].dst_slot;
                 const bool is_cnt = (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR ||
                                      desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
-                (void)CopyOutputBuffer(desc->out_agg_lo[dslot], &zero_u64, sizeof(uint64_t),
-                                       desc->dst_is_device != 0u, device_id, s_comp);
-                if (desc->out_agg_hi != nullptr && desc->out_agg_hi[dslot] != nullptr) {
-                    (void)CopyOutputBuffer(desc->out_agg_hi[dslot], &zero_i64, sizeof(int64_t),
+                (void)CopyWaveOutputBuffer(desc->out_agg_lo[dslot], &zero_u64, sizeof(uint64_t),
                                            desc->dst_is_device != 0u, device_id, s_comp);
+                if (desc->out_agg_hi != nullptr && desc->out_agg_hi[dslot] != nullptr) {
+                    (void)CopyWaveOutputBuffer(desc->out_agg_hi[dslot], &zero_i64, sizeof(int64_t),
+                                               desc->dst_is_device != 0u, device_id, s_comp);
                 }
                 if (desc->out_agg_valid != nullptr && desc->out_agg_valid[dslot] != nullptr) {
                     const uint8_t v = is_cnt ? one_u8 : zero_u8;
-                    (void)CopyOutputBuffer(desc->out_agg_valid[dslot], &v, sizeof(uint8_t),
-                                           desc->dst_is_device != 0u, device_id, s_comp);
+                    (void)CopyWaveOutputBuffer(desc->out_agg_valid[dslot], &v, sizeof(uint8_t),
+                                               desc->dst_is_device != 0u, device_id, s_comp);
                 }
             }
         }
@@ -1440,6 +1270,44 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     const uint32_t num_rgs = desc->num_rgs;
     const uint32_t F = desc->num_filter_cols;
     const uint32_t P = desc->num_payload_cols;
+
+    // Validate optional computed aggregate expression program over payload columns.
+    bool has_comp_agg = false;
+    TenzzaExprProgramDesc comp_agg_prog{};
+    tenzza::expr::ExprProgramMeta comp_agg_meta{};
+    bool comp_agg_is_float = false;
+    bool comp_agg_is_signed = true;
+    bool comp_agg_is_u64 = false;
+    if (uses_computed_agg && opts.computed_agg_expr != nullptr) {
+        if (P == 0u) {
+            result_out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+            return TENZZA_PRIM_ERR_INVALID_ARG;
+        }
+        comp_agg_prog = *opts.computed_agg_expr;
+        if (comp_agg_prog.num_inputs > P) {
+            result_out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
+            return TENZZA_PRIM_ERR_UNSUPPORTED;
+        }
+        std::vector<TenzzaColumnView> p_views(P);
+        for (uint32_t pc = 0u; pc < P; ++pc) {
+            p_views[pc].dtype = MapChunkMetaToDType(desc->payload_chunks[pc * num_rgs]);
+            p_views[pc].storage_kind = TENZZA_STORAGE_FLAT;
+        }
+        const uint32_t eff_in = (comp_agg_prog.num_inputs > 0u) ? comp_agg_prog.num_inputs : P;
+        if (!tenzza::expr::inlined::CanInlineEvalFixedProgram(&comp_agg_prog, p_views.data(),
+                                                              eff_in, 0ULL, comp_agg_meta)) {
+            result_out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
+            return TENZZA_PRIM_ERR_UNSUPPORTED;
+        }
+        comp_agg_is_float = (comp_agg_prog.output_dtype == TENZZA_DTYPE_F32 ||
+                             comp_agg_prog.output_dtype == TENZZA_DTYPE_F64);
+        comp_agg_is_u64 = (comp_agg_prog.output_dtype == TENZZA_DTYPE_U64);
+        comp_agg_is_signed = (comp_agg_prog.output_dtype == TENZZA_DTYPE_I8 ||
+                              comp_agg_prog.output_dtype == TENZZA_DTYPE_I16 ||
+                              comp_agg_prog.output_dtype == TENZZA_DTYPE_I32 ||
+                              comp_agg_prog.output_dtype == TENZZA_DTYPE_I64);
+        has_comp_agg = true;
+    }
 
     // Validate predicates & optional E3 bytecode programs.
     std::vector<DevicePredSpec> h_preds(desc->num_preds);
@@ -1668,7 +1536,10 @@ int32_t RunScanAggWaveSession(int32_t device_id,
 
             const uint32_t rg_nsp = h_rg_slots[rg].num_subpages;
             const uint32_t rg_rps = h_rg_slots[rg].rows_per_sp;
-            const uint8_t eff_layout = ResolveEffectivePayloadLayout(src, rg_nsp, rg_rps);
+            const uint8_t eff_layout =
+                opts.force_whole_rg
+                    ? static_cast<uint8_t>(TZDB_SP_LAYOUT_WHOLE_RG)
+                    : ResolveEffectivePayloadLayout(src, rg_nsp, rg_rps);
 
             DeviceChunkColMeta &dst = h_payload_metas[pc * num_rgs + rg];
             dst.fd = src.fd;
@@ -1736,17 +1607,21 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         payload_slot_stride = AlignUpBytes(payload_slot_stride + payload_col_max_bytes[pc], 16ULL);
     }
 
-    std::vector<DeviceAggSpec> h_aggs(desc->num_aggs);
+    std::vector<WaveAggSpec> h_aggs(desc->num_aggs);
     for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
         h_aggs[a].agg_op = desc->aggs[a].agg_op;
         h_aggs[a].payload_col_slot = desc->aggs[a].payload_col_slot;
         h_aggs[a].dst_slot = desc->aggs[a].dst_slot;
         h_aggs[a].flags = desc->aggs[a].flags;
         if (desc->aggs[a].agg_op != TENZZA_GPUSCHED_AGG_COUNT_STAR && P > 0u) {
-            const auto &pm0 = desc->payload_chunks[desc->aggs[a].payload_col_slot * num_rgs];
-            if (!IsVarcharInnerCodec(pm0.inner_codec) && pm0.is_floating == 0u &&
-                pm0.is_signed == 0u && pm0.elem_bytes == 8u) {
-                h_aggs[a].flags |= kAggFlagInputU64;
+            if (desc->aggs[a].payload_col_slot == TENZZA_NO_COL && has_comp_agg) {
+                if (comp_agg_is_u64) h_aggs[a].flags |= kWaveAggFlagInputU64;
+            } else {
+                const auto &pm0 = desc->payload_chunks[desc->aggs[a].payload_col_slot * num_rgs];
+                if (!IsVarcharInnerCodec(pm0.inner_codec) && pm0.is_floating == 0u &&
+                    pm0.is_signed == 0u && pm0.elem_bytes == 8u) {
+                    h_aggs[a].flags |= kWaveAggFlagInputU64;
+                }
             }
         }
     }
@@ -1774,9 +1649,11 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     fixed_meta_bytes += AlignUpBytes(std::max<size_t>(1u, h_payload_metas.size()) * sizeof(DeviceChunkColMeta), 256ULL);
     fixed_meta_bytes += AlignUpBytes(std::max<size_t>(1u, h_preds.size()) * sizeof(DevicePredSpec), 256ULL);
     fixed_meta_bytes += AlignUpBytes(std::max<size_t>(1u, h_in_set_pool.size()) * sizeof(int64_t), 256ULL);
-    fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(desc->num_aggs) * sizeof(DeviceAggSpec), 256ULL);
+    fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(desc->num_aggs) * sizeof(WaveAggSpec), 256ULL);
     fixed_meta_bytes += AlignUpBytes(std::max<size_t>(1u, h_e3_progs.size()) * sizeof(TenzzaExprProgramDesc), 256ULL);
     fixed_meta_bytes += AlignUpBytes(std::max<size_t>(1u, h_e3_metas.size()) * sizeof(tenzza::expr::ExprProgramMeta), 256ULL);
+    fixed_meta_bytes += AlignUpBytes(sizeof(TenzzaExprProgramDesc), 256ULL);
+    fixed_meta_bytes += AlignUpBytes(sizeof(tenzza::expr::ExprProgramMeta), 256ULL);
     fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(total_subpages) * words_per_sp * sizeof(uint64_t), 256ULL);
     fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(rf_cap) * sizeof(uint32_t), 256ULL);
     fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(rp_cap) * sizeof(uint32_t), 256ULL);
@@ -1843,6 +1720,12 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
 
+    HostMappedProgressBuf progress_buf;
+    if (!progress_buf.Init(device_id)) {
+        result_out->status = TENZZA_PRIM_ERR_DEVICE_ALLOC;
+        return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+    }
+
     const uint64_t eff_query_id = desc->query_id;
     void *arena_raw = nullptr;
     const int32_t alloc_rc = GetDeviceContext(device_id)
@@ -1878,6 +1761,10 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     h_state.ht_mask = ht_cap - 1u;
     h_state.words_per_sp = words_per_sp;
     h_state.num_e3_progs = static_cast<uint32_t>(h_e3_progs.size());
+    h_state.fd_stripped_mask = opts.fd_stripped_mask;
+    h_state.has_computed_agg_expr = has_comp_agg ? 1u : 0u;
+    h_state.computed_agg_is_float = comp_agg_is_float ? 1u : 0u;
+    h_state.computed_agg_is_signed = comp_agg_is_signed ? 1u : 0u;
     h_state.filter_slot_stride = filter_slot_stride;
     h_state.payload_slot_stride = payload_slot_stride;
     h_state.max_inflight_filter =
@@ -1896,9 +1783,11 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     h_state.payload_metas = bump.Alloc<DeviceChunkColMeta>(std::max<size_t>(1u, h_payload_metas.size()));
     h_state.preds = bump.Alloc<DevicePredSpec>(std::max<size_t>(1u, h_preds.size()));
     h_state.in_set_pool = bump.Alloc<int64_t>(std::max<size_t>(1u, h_in_set_pool.size()));
-    h_state.aggs = bump.Alloc<DeviceAggSpec>(desc->num_aggs);
+    h_state.aggs = bump.Alloc<WaveAggSpec>(desc->num_aggs);
     h_state.e3_progs = bump.Alloc<TenzzaExprProgramDesc>(std::max<size_t>(1u, h_e3_progs.size()));
     h_state.e3_metas = bump.Alloc<tenzza::expr::ExprProgramMeta>(std::max<size_t>(1u, h_e3_metas.size()));
+    h_state.computed_agg_prog = bump.Alloc<TenzzaExprProgramDesc>(1u);
+    h_state.computed_agg_meta = bump.Alloc<tenzza::expr::ExprProgramMeta>(1u);
     h_state.sp_bitmasks = bump.Alloc<uint64_t>(static_cast<size_t>(total_subpages) * words_per_sp);
     h_state.free_filter_q.items = bump.Alloc<uint32_t>(ff_cap);
     h_state.free_filter_q.cap_mask = ff_cap - 1u;
@@ -1944,7 +1833,7 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     std::vector<uint64_t> init_agg_lo(static_cast<size_t>(desc->num_aggs) * ht_cap, 0ULL);
     for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
         uint64_t fill = 0ULL;
-        const bool is_u64 = (h_aggs[a].flags & kAggFlagInputU64) != 0u;
+        const bool is_u64 = (h_aggs[a].flags & kWaveAggFlagInputU64) != 0u;
         if (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_MIN_I64) {
             fill = is_u64 ? std::numeric_limits<uint64_t>::max()
                           : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
@@ -1980,11 +1869,14 @@ int32_t RunScanAggWaveSession(int32_t device_id,
          h2d_ok(h_state.preds, h_preds.data(), h_preds.size() * sizeof(DevicePredSpec))) &&
         (h_in_set_pool.empty() ||
          h2d_ok(h_state.in_set_pool, h_in_set_pool.data(), h_in_set_pool.size() * sizeof(int64_t))) &&
-        h2d_ok(h_state.aggs, h_aggs.data(), h_aggs.size() * sizeof(DeviceAggSpec)) &&
+        h2d_ok(h_state.aggs, h_aggs.data(), h_aggs.size() * sizeof(WaveAggSpec)) &&
         (h_e3_progs.empty() ||
          h2d_ok(h_state.e3_progs, h_e3_progs.data(), h_e3_progs.size() * sizeof(TenzzaExprProgramDesc))) &&
         (h_e3_metas.empty() ||
          h2d_ok(h_state.e3_metas, h_e3_metas.data(), h_e3_metas.size() * sizeof(tenzza::expr::ExprProgramMeta))) &&
+        (!has_comp_agg ||
+         (h2d_ok(h_state.computed_agg_prog, &comp_agg_prog, sizeof(comp_agg_prog)) &&
+          h2d_ok(h_state.computed_agg_meta, &comp_agg_meta, sizeof(comp_agg_meta)))) &&
         h2d_ok(h_state.free_filter_q.items, init_ff.data(), init_ff.size() * sizeof(uint32_t)) &&
         h2d_ok(h_state.free_payload_q.items, init_fp.data(), init_fp.size() * sizeof(uint32_t)) &&
         h2d_ok(h_state.ready_filter_q.items, init_rf.data(), init_rf.size() * sizeof(uint32_t)) &&
@@ -2042,9 +1934,10 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         (void)tenzza_cancel_token_device_flag(eff_cancel, &d_cancel_flag);
     }
 
+    const uint32_t grid_blocks = ResolveWaveGridBlocks(device_id, kWorkerGridBlocks);
     const uint64_t wave_max_cycles = ComputeWaveMaxCycles(device_id, cfg.wave_budget_ms);
     uint64_t ring_wait_ns = 0ULL;
-    ScanAggKernelState snap{};
+    MappedProgressTail progress{};
     int32_t run_status = TENZZA_PRIM_OK;
 
     while (true) {
@@ -2054,9 +1947,9 @@ int32_t RunScanAggWaveSession(int32_t device_id,
             break;
         }
 
-        ScanAggWaveWorkerKernel<<<dim3(kWorkerGridBlocks), dim3(kWorkerBlockThreads), 0u, s_comp>>>(
-            d_state, proxy.DeviceHeader(), proxy.DeviceSq(), proxy.DeviceCq(), d_cancel_flag,
-            wave_max_cycles);
+        ScanAggWaveWorkerKernel<<<dim3(grid_blocks), dim3(kWorkerBlockThreads), 0u, s_comp>>>(
+            d_state, proxy.DeviceHeader(), proxy.DeviceSq(), proxy.DeviceCq(),
+            progress_buf.DevicePtr(), d_cancel_flag, wave_max_cycles);
 
         const hipError_t launch_err = hipGetLastError();
         if (launch_err != hipSuccess) {
@@ -2086,21 +1979,17 @@ int32_t RunScanAggWaveSession(int32_t device_id,
             break;
         }
 
-        if (hipMemcpyAsync(&snap, d_state, sizeof(ScanAggKernelState), hipMemcpyDeviceToHost,
-                           s_comp) != hipSuccess) {
-            (void)hipGetLastError();
-            run_status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-            break;
-        }
-        SyncStreamOnDevice(device_id, s_comp);
+        // Zero-copy MappedProgressTail read (0 D2H hipMemcpyAsync round-trips per wave!).
+        (void)__atomic_load_n(&progress_buf.HostPtr()->wave_seq, __ATOMIC_ACQUIRE);
+        progress = *progress_buf.HostPtr();
 
-        if (snap.expr_overflow != 0u || snap.group_overflow != 0u) {
+        if ((progress.error_flags & (kProgressErrGroupOverflow | kProgressErrExprOverflow)) != 0u) {
             proxy.SignalAbort(TENZZA_PRIM_ERR_OVERFLOW);
             run_status = TENZZA_PRIM_ERR_OVERFLOW;
             break;
         }
         if (__atomic_load_n(&proxy.HostHeader()->host_abort_flag, __ATOMIC_ACQUIRE) != 0u ||
-            snap.device_abort_seen != 0u) {
+            (progress.error_flags & kProgressErrDeviceAbort) != 0u) {
             const int32_t herr =
                 __atomic_load_n(&proxy.HostHeader()->last_host_errno, __ATOMIC_ACQUIRE);
             if (herr == TENZZA_PRIM_ERR_CANCELLED ||
@@ -2112,24 +2001,13 @@ int32_t RunScanAggWaveSession(int32_t device_id,
             break;
         }
 
-        const bool all_done =
-            (snap.rgs_finished >= num_rgs) &&
-            (snap.sps_finished >= snap.sps_scheduled) &&
-            (snap.sq_inflight_filter == 0u) &&
-            (snap.sq_inflight_payload == 0u) &&
-            (snap.deferred_sp_q.head == snap.deferred_sp_q.tail) &&
-            (snap.ready_filter_q.head == snap.ready_filter_q.tail) &&
-            (snap.ready_payload_q.head == snap.ready_payload_q.tail);
-        if (all_done) {
+        if (progress.wave_done_flag != 0u) {
             break;
         }
 
-        const bool has_ready_work =
-            (snap.ready_filter_q.head != snap.ready_filter_q.tail) ||
-            (snap.ready_payload_q.head != snap.ready_payload_q.tail);
-        if (!has_ready_work && (snap.sq_inflight_filter > 0u || snap.sq_inflight_payload > 0u)) {
+        if (progress.ready_depth == 0u && progress.sq_inflight > 0u) {
             const auto wt0 = std::chrono::steady_clock::now();
-            const uint32_t target_cq = snap.cq_head;
+            const uint32_t target_cq = progress.cq_head;
             while (__atomic_load_n(&proxy.HostHeader()->cq_tail, __ATOMIC_ACQUIRE) == target_cq &&
                    __atomic_load_n(&proxy.HostHeader()->host_abort_flag, __ATOMIC_ACQUIRE) == 0u) {
                 if (eff_cancel != 0ULL && IsCancelTokenTriggered(eff_cancel)) {
@@ -2149,15 +2027,15 @@ int32_t RunScanAggWaveSession(int32_t device_id,
         }
     }
 
-    // 6. Quiesce stream & Host Proxy cleanly BEFORE reading outputs or releasing VRAM.
+    // 6. Quiesce stream & Host Proxy cleanly BEFORE GPU-side finalize or releasing VRAM.
     SyncStreamOnDevice(device_id, s_comp);
     comp_sync.MarkSynced();
     const ProxySessionSummary psum = proxy.EndQuerySession();
 
     TenzzaGpuSchedulerStats qstats{};
-    qstats.waves_executed = static_cast<uint64_t>(snap.stat_waves_executed);
-    qstats.subpages_read = static_cast<uint64_t>(snap.stat_subpages_read);
-    qstats.subpages_skipped = static_cast<uint64_t>(snap.stat_subpages_skipped);
+    qstats.waves_executed = progress.waves_executed;
+    qstats.subpages_read = progress.subpages_read;
+    qstats.subpages_skipped = progress.subpages_skipped;
     qstats.coalesced_ios = psum.coalesced_ios;
     qstats.ring_wait_ns = ring_wait_ns;
     qstats.spill_bytes = psum.spill_bytes;
@@ -2166,173 +2044,83 @@ int32_t RunScanAggWaveSession(int32_t device_id,
     qstats.transport_kind = transport_kind;
     qstats.io_error_count = psum.io_error_count;
     result_out->stats = qstats;
-    result_out->matched_rows = static_cast<uint64_t>(snap.stat_matched_rows);
+    result_out->matched_rows = progress.rows_processed;
 
     if (run_status != TENZZA_PRIM_OK) {
         result_out->status = run_status;
         return run_status;
     }
 
-    // 7. Compact output groups & apply optional Top-N sorting/truncation.
-    std::vector<GroupHashSlot> h_ht(ht_cap);
-    std::vector<uint64_t> h_agg_lo(static_cast<size_t>(desc->num_aggs) * ht_cap);
-    std::vector<int64_t> h_agg_hi(static_cast<size_t>(desc->num_aggs) * ht_cap);
-    std::vector<uint32_t> h_agg_nn(static_cast<size_t>(desc->num_aggs) * ht_cap);
+    // 7. GPU-side HT compaction, optional GPU HAVING, & optional GPU TopN (LIMIT/OFFSET).
+    // Zero full-HT D2H copies: only final compacted emit_n rows are transferred!
+    GpuHtFinalizeParams fp{};
+    fp.device_id = device_id;
+    fp.stream = s_comp;
+    fp.d_ht_slots = h_state.ht_slots;
+    fp.d_agg_lo = h_state.agg_lo;
+    fp.d_agg_hi = h_state.agg_hi;
+    fp.d_agg_nn = h_state.agg_non_null;
+    fp.ht_cap = ht_cap;
+    fp.num_group_keys = desc->num_group_keys;
+    fp.num_aggs = desc->num_aggs;
+    fp.max_groups = desc->max_groups;
+    fp.h_aggs = h_aggs.data();
+    fp.dst_is_device = (desc->dst_is_device != 0u);
+    fp.limit_k = eff_limit_k;
+    fp.offset_m = eff_offset_m;
+    fp.order_agg_idx = order_agg_idx;
+    fp.order_desc = (desc->order_desc != 0u);
+    fp.having_expr = opts.having_expr;
+    fp.out_group_keys = desc->out_group_keys;
+    fp.out_group_key_valid = desc->out_group_key_valid;
+    fp.out_agg_lo = desc->out_agg_lo;
+    fp.out_agg_hi = desc->out_agg_hi;
+    fp.out_agg_valid = desc->out_agg_valid;
 
-    const bool d2h_ok =
-        (hipMemcpyAsync(h_ht.data(), h_state.ht_slots, h_ht.size() * sizeof(GroupHashSlot),
-                        hipMemcpyDeviceToHost, s_comp) == hipSuccess) &&
-        (hipMemcpyAsync(h_agg_lo.data(), h_state.agg_lo, h_agg_lo.size() * sizeof(uint64_t),
-                        hipMemcpyDeviceToHost, s_comp) == hipSuccess) &&
-        (hipMemcpyAsync(h_agg_hi.data(), h_state.agg_hi, h_agg_hi.size() * sizeof(int64_t),
-                        hipMemcpyDeviceToHost, s_comp) == hipSuccess) &&
-        (hipMemcpyAsync(h_agg_nn.data(), h_state.agg_non_null, h_agg_nn.size() * sizeof(uint32_t),
-                        hipMemcpyDeviceToHost, s_comp) == hipSuccess);
-    SyncStreamOnDevice(device_id, s_comp);
-    if (!d2h_ok) {
-        (void)hipGetLastError();
-        result_out->status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    }
-
-    std::vector<uint32_t> active_slots;
-    if (desc->num_group_keys == 0u) {
-        active_slots.push_back(0u);
-    } else {
-        for (uint32_t s = 0u; s < ht_cap; ++s) {
-            if (h_ht[s].state == 2u) active_slots.push_back(s);
-        }
-    }
-    if (active_slots.size() > desc->max_groups) {
-        result_out->status = TENZZA_PRIM_ERR_OVERFLOW;
-        return TENZZA_PRIM_ERR_OVERFLOW;
-    }
-
-    if (desc->limit_k > 0u && !active_slots.empty()) {
-        const uint32_t ord_op = desc->aggs[order_agg_idx].agg_op;
-        const bool ord_is_cnt = (ord_op == TENZZA_GPUSCHED_AGG_COUNT_STAR ||
-                                 ord_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
-        bool ord_col_signed = true;
-        bool ord_col_u64 = false;
-        if (!ord_is_cnt && P > 0u) {
+    const uint32_t ord_op = desc->aggs[order_agg_idx].agg_op;
+    const bool ord_is_cnt =
+        (ord_op == TENZZA_GPUSCHED_AGG_COUNT_STAR || ord_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
+    if (!ord_is_cnt && P > 0u) {
+        if (desc->aggs[order_agg_idx].payload_col_slot == TENZZA_NO_COL && has_comp_agg) {
+            fp.ord_col_signed = comp_agg_is_signed;
+            fp.ord_col_u64 = comp_agg_is_u64;
+        } else {
             const auto &om0 =
                 desc->payload_chunks[desc->aggs[order_agg_idx].payload_col_slot * num_rgs];
-            ord_col_signed = (om0.is_signed != 0u);
-            ord_col_u64 = (h_aggs[order_agg_idx].flags & kAggFlagInputU64) != 0u;
+            fp.ord_col_signed = (om0.is_signed != 0u);
+            fp.ord_col_u64 = (h_aggs[order_agg_idx].flags & kWaveAggFlagInputU64) != 0u;
         }
-
-        TopNKeyTypeInfo key_types[kMaxGroupKeys]{};
-        for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
-            const auto &km0 =
-                desc->payload_chunks[desc->group_key_payload_slots[k] * num_rgs];
-            if (IsVarcharInnerCodec(km0.inner_codec)) {
-                key_types[k] = TopNKeyTypeInfo{0u, 0u, 8u};
-            } else {
-                key_types[k] = TopNKeyTypeInfo{km0.is_signed, km0.is_floating, km0.elem_bytes};
-            }
-        }
-
-        std::vector<TopNGroupRow> topn_rows(active_slots.size());
-        for (size_t i = 0u; i < active_slots.size(); ++i) {
-            const uint32_t s = active_slots[i];
-            TopNGroupRow &row = topn_rows[i];
-            row.orig_index = s;
-            row.key_valid_mask = h_ht[s].key_valid_mask;
-            for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
-                row.keys[k] = h_ht[s].keys[k];
-            }
-            const uint32_t oidx = order_agg_idx * ht_cap + s;
-            const bool ovalid = ord_is_cnt || (h_agg_nn[oidx] > 0u);
-            row.order_valid = ovalid ? 1u : 0u;
-            row.order_lo = ovalid ? h_agg_lo[oidx] : 0ULL;
-            row.order_hi = ovalid ? h_agg_hi[oidx] : 0LL;
-        }
-
-        SortAndTruncateTopN(topn_rows, desc->limit_k, desc->order_desc != 0u, ord_op,
-                            ord_col_signed, ord_col_u64, desc->num_group_keys, key_types);
-
-        active_slots.resize(topn_rows.size());
-        for (size_t i = 0u; i < topn_rows.size(); ++i) {
-            active_slots[i] = topn_rows[i].orig_index;
+    }
+    for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
+        const auto &km0 = desc->payload_chunks[desc->group_key_payload_slots[k] * num_rgs];
+        if (IsVarcharInnerCodec(km0.inner_codec)) {
+            fp.key_types[k] = TopNKeyTypeInfo{0u, 0u, 8u};
+        } else {
+            fp.key_types[k] = TopNKeyTypeInfo{km0.is_signed, km0.is_floating, km0.elem_bytes};
         }
     }
 
-    const size_t out_n = active_slots.size();
-    result_out->out_group_count = static_cast<uint64_t>(out_n);
-
-    if (out_n > 0u) {
-        for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
-            std::vector<int64_t> col_keys(out_n);
-            std::vector<uint8_t> col_valid(out_n);
-            for (size_t i = 0u; i < out_n; ++i) {
-                const uint32_t s = active_slots[i];
-                col_keys[i] = h_ht[s].keys[k];
-                col_valid[i] = ((h_ht[s].key_valid_mask >> k) & 1u) ? 1u : 0u;
-            }
-            int32_t crc = CopyOutputBuffer(desc->out_group_keys[k], col_keys.data(),
-                                           out_n * sizeof(int64_t), desc->dst_is_device != 0u,
-                                           device_id, s_comp);
-            if (crc != TENZZA_PRIM_OK) {
-                result_out->status = crc;
-                return crc;
-            }
-            if (desc->out_group_key_valid != nullptr && desc->out_group_key_valid[k] != nullptr) {
-                crc = CopyOutputBuffer(desc->out_group_key_valid[k], col_valid.data(),
-                                       out_n * sizeof(uint8_t), desc->dst_is_device != 0u,
-                                       device_id, s_comp);
-                if (crc != TENZZA_PRIM_OK) {
-                    result_out->status = crc;
-                    return crc;
-                }
-            }
-        }
-
-        for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
-            const uint32_t dslot = desc->aggs[a].dst_slot;
-            const bool is_cnt = (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR ||
-                                 desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
-            std::vector<uint64_t> col_lo(out_n, 0ULL);
-            std::vector<int64_t> col_hi(out_n, 0LL);
-            std::vector<uint8_t> col_val(out_n, 0u);
-            for (size_t i = 0u; i < out_n; ++i) {
-                const uint32_t idx = a * ht_cap + active_slots[i];
-                const bool valid = is_cnt || (h_agg_nn[idx] > 0u);
-                col_val[i] = valid ? 1u : 0u;
-                col_lo[i] = valid ? h_agg_lo[idx] : 0ULL;
-                col_hi[i] = valid ? h_agg_hi[idx] : 0LL;
-            }
-            int32_t crc = CopyOutputBuffer(desc->out_agg_lo[dslot], col_lo.data(),
-                                           out_n * sizeof(uint64_t), desc->dst_is_device != 0u,
-                                           device_id, s_comp);
-            if (crc != TENZZA_PRIM_OK) {
-                result_out->status = crc;
-                return crc;
-            }
-            if (desc->out_agg_hi != nullptr && desc->out_agg_hi[dslot] != nullptr) {
-                crc = CopyOutputBuffer(desc->out_agg_hi[dslot], col_hi.data(),
-                                       out_n * sizeof(int64_t), desc->dst_is_device != 0u,
-                                       device_id, s_comp);
-                if (crc != TENZZA_PRIM_OK) {
-                    result_out->status = crc;
-                    return crc;
-                }
-            }
-            if (desc->out_agg_valid != nullptr && desc->out_agg_valid[dslot] != nullptr) {
-                crc = CopyOutputBuffer(desc->out_agg_valid[dslot], col_val.data(),
-                                       out_n * sizeof(uint8_t), desc->dst_is_device != 0u,
-                                       device_id, s_comp);
-                if (crc != TENZZA_PRIM_OK) {
-                    result_out->status = crc;
-                    return crc;
-                }
-            }
-        }
-    }
-
-    // Explicitly release transient VRAM arena BEFORE returning -> query_live_bytes == 0!
+    uint64_t out_n = 0ULL;
+    const int32_t fin_rc = FinalizeGroupHtOnGpu(fp, out_n);
     arena_owner.reset();
+    if (fin_rc != TENZZA_PRIM_OK) {
+        result_out->status = fin_rc;
+        return fin_rc;
+    }
+    result_out->out_group_count = out_n;
     result_out->status = TENZZA_PRIM_OK;
     return TENZZA_PRIM_OK;
+}
+
+int32_t RunScanAggWaveSession(int32_t device_id,
+                              const TenzzaGpuSchedulerConfig &cfg,
+                              HostIoProxy &proxy,
+                              hipStream_t s_comp,
+                              hipEvent_t wave_ev,
+                              const TenzzaGpuSchedScanAggDesc *desc,
+                              TenzzaGpuSchedScanAggResult *result_out) {
+    return RunScanAggWaveSessionEx(device_id, cfg, proxy, s_comp, wave_ev, desc, nullptr,
+                                   result_out);
 }
 
 } // namespace tenzza::pipeline::gpu_sched

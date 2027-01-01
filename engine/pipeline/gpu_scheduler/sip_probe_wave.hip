@@ -13,6 +13,7 @@
 #include "pipeline/gpu_scheduler/host_io_proxy.hpp"
 #include "pipeline/gpu_scheduler/ring_protocol.hpp"
 #include "pipeline/gpu_scheduler/subpage_decode.hpp"
+#include "pipeline/gpu_scheduler/wave_control_plane.cuh"
 #include "runtime/cancellation.hpp"
 #include "runtime/device_context.hpp"
 #include "runtime/gpu_compat.hpp"
@@ -35,7 +36,6 @@ namespace {
 
 constexpr uint32_t kSipBlockThreads = 256u;
 constexpr uint32_t kSipGridBlocks = 32u;
-constexpr uint32_t kSipAggFlagInputU64 = 1u << 0u;
 
 struct SipChunkColMeta {
     int32_t  fd;
@@ -58,9 +58,6 @@ struct SipPredSpec {
     uint32_t in_set_offset, in_set_count, flags, e3_idx;
 };
 
-struct SipAggSpec { uint32_t agg_op, payload_col_slot, dst_slot, flags; };
-struct SipGroupSlot { uint32_t state, key_valid_mask; int64_t keys[kMaxGroupKeys]; };
-
 struct SipProbeKernelState {
     const uint64_t *d_bloom_bits;
     uint64_t bloom_bit_mask, bloom_hash_seed;
@@ -72,7 +69,7 @@ struct SipProbeKernelState {
 
     uint32_t num_rgs, total_subpages, num_key_cols, num_payload_cols, num_preds;
     uint32_t num_group_keys, num_aggs, max_groups, ht_cap, ht_mask, words_per_sp;
-    uint32_t max_inflight_key, max_inflight_payload, num_e3_progs, pair_mode, _pad0;
+    uint32_t max_inflight_key, max_inflight_payload, num_e3_progs, pair_mode, fd_stripped_mask;
     uint64_t key_slot_stride, payload_slot_stride;
     uint32_t group_key_payload_slots[kMaxGroupKeys];
 
@@ -81,14 +78,14 @@ struct SipProbeKernelState {
     SipChunkColMeta *key_metas, *payload_metas;
     SipPredSpec *preds;
     int64_t *in_set_pool;
-    SipAggSpec *aggs;
+    WaveAggSpec *aggs;
     TenzzaExprProgramDesc *e3_progs;
     tenzza::expr::ExprProgramMeta *e3_metas;
     uint64_t *sp_bitmasks;
     uint8_t *key_pool, *payload_pool;
     DeviceRingQueue free_key_q, free_payload_q, ready_key_q, ready_payload_q, deferred_sp_q;
 
-    SipGroupSlot *ht_slots;
+    GroupHashSlot *ht_slots;
     uint64_t *agg_lo;
     int64_t  *agg_hi;
     uint32_t *agg_non_null;
@@ -98,81 +95,15 @@ struct SipProbeKernelState {
 
     uint32_t dev_sq_tail, next_rg_to_issue, rgs_finished, sps_scheduled, sps_finished, cq_head;
     uint32_t sq_inflight_key, sq_inflight_payload, num_groups_inserted, pair_count;
-    uint32_t group_overflow, expr_overflow, device_abort_seen;
+    uint32_t group_overflow, expr_overflow, device_abort_seen, wave_stop_flag, wave_ctas_exited;
     unsigned long long stat_waves_executed, stat_subpages_read, stat_subpages_skipped;
     unsigned long long stat_bloom_pruned_subpages, stat_matched_rows;
 };
 
-__device__ __forceinline__ bool SipAbortTripped(const MappedRingHeader *hdr,
-                                                const volatile uint32_t *d_cancel_flag,
-                                                const SipProbeKernelState *st) {
-    return tenzza::runtime::DeviceCancelFlagTripped(d_cancel_flag) ||
-           tenzza_sys_atomic_load_u32(&hdr->host_abort_flag) != 0u ||
-           tenzza_dev_atomic_load_u32(&st->device_abort_seen) != 0u ||
-           tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u ||
-           tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u;
-}
-
-__device__ __forceinline__ bool SipQueueTryPop(DeviceRingQueue *q, uint32_t &out,
-                                               const MappedRingHeader *hdr,
-                                               const volatile uint32_t *d_cancel_flag,
-                                               const SipProbeKernelState *st) {
-    while (true) {
-        const uint32_t h = tenzza_dev_atomic_load_u32(&q->head);
-        const uint32_t t = tenzza_dev_atomic_load_u32(&q->tail);
-        if (h == t) return false;
-        if (atomicCAS(&q->head, h, h + 1u) == h) {
-            uint32_t v = kQueueEmptySentinel;
-            while ((v = tenzza_dev_atomic_load_u32(&q->items[h & q->cap_mask])) == kQueueEmptySentinel) {
-                if (SipAbortTripped(hdr, d_cancel_flag, st)) return false;
-            }
-            tenzza_dev_atomic_store_u32(&q->items[h & q->cap_mask], kQueueEmptySentinel);
-            out = v;
-            return true;
-        }
-    }
-}
-
-__device__ __forceinline__ bool SipQueuePush(DeviceRingQueue *q, uint32_t val,
-                                             const MappedRingHeader *hdr,
-                                             const volatile uint32_t *d_cancel_flag,
-                                             const SipProbeKernelState *st) {
-    const uint32_t pos = atomicAdd(&q->tail, 1u) & q->cap_mask;
-    while (tenzza_dev_atomic_load_u32(&q->items[pos]) != kQueueEmptySentinel) {
-        if (SipAbortTripped(hdr, d_cancel_flag, st)) return false;
-    }
-    tenzza_dev_atomic_store_u32(&q->items[pos], val);
-    return true;
-}
-
-__device__ __forceinline__ bool SipEmitSqEntry(SipProbeKernelState *st, MappedRingHeader *hdr,
-                                               GpuIoSqEntry *sq, uint32_t opcode, uint32_t item_id,
-                                               uint32_t slot_idx, int32_t fd, uint32_t col_idx,
-                                               uint64_t file_off, uint64_t byte_len, uint64_t dst_ptr,
-                                               uint32_t flags, const volatile uint32_t *d_cancel_flag) {
-    const uint32_t pos = atomicAdd(&st->dev_sq_tail, 1u) & hdr->ring_mask;
-    while (tenzza_sys_atomic_load_u32(&sq[pos].ready) != 0u) {
-        if (SipAbortTripped(hdr, d_cancel_flag, st)) return false;
-    }
-    sq[pos].opcode = opcode; sq[pos].item_id = item_id; sq[pos].slot_idx = slot_idx;
-    sq[pos].fd = fd; sq[pos].col_idx = col_idx; sq[pos].file_offset = file_off;
-    sq[pos].byte_length = byte_len; sq[pos].dst_gpu_ptr = dst_ptr;
-    sq[pos].aux_u64 = 0ULL; sq[pos].aux_len = 0u; sq[pos].flags = flags;
-    tenzza_sys_threadfence();
-    tenzza_sys_atomic_store_u32(&sq[pos].ready, 1u);
-    return true;
-}
-
-__device__ __forceinline__ uint64_t SipMix64(uint64_t x) {
-    x ^= x >> 30u; x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27u; x *= 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-}
-
 __device__ __forceinline__ bool SipBloomMayContain(const SipProbeKernelState *st, int64_t key) {
     if (st->bloom_enabled == 0u) return true;
-    const uint64_t h1 = SipMix64(static_cast<uint64_t>(key) ^ st->bloom_hash_seed);
-    const uint64_t h2 = SipMix64(h1 ^ 0x9E3779B97F4A7C15ULL);
+    const uint64_t h1 = WaveMix64(static_cast<uint64_t>(key) ^ st->bloom_hash_seed);
+    const uint64_t h2 = WaveMix64(h1 ^ 0x9E3779B97F4A7C15ULL);
     const uint64_t m = st->bloom_bit_mask;
     const uint64_t b0 = h1 & m, b1 = h2 & m, b2 = (h1 + h2) & m;
     return (((st->d_bloom_bits[b0 >> 6u] >> (b0 & 63u)) & 1ULL) != 0ULL) &&
@@ -182,7 +113,7 @@ __device__ __forceinline__ bool SipBloomMayContain(const SipProbeKernelState *st
 
 __device__ __forceinline__ bool SipBuildHtHasMatch(const SipProbeKernelState *st, int64_t key) {
     if (st->ht_slot_count == 0ULL) return false;
-    const uint64_t start = SipMix64(static_cast<uint64_t>(key) ^ st->bloom_hash_seed) & st->ht_slot_mask;
+    const uint64_t start = WaveMix64(static_cast<uint64_t>(key) ^ st->bloom_hash_seed) & st->ht_slot_mask;
     for (uint64_t p = 0ULL; p < st->ht_slot_count; ++p) {
         const uint64_t slot = (start + p) & st->ht_slot_mask;
         if (st->d_ht_occupied[slot] == 0u) return false;
@@ -293,92 +224,6 @@ __device__ __forceinline__ bool SipRgZoneMapMayMatch(const SipProbeKernelState *
     return true;
 }
 
-__device__ __forceinline__ uint64_t SipHashGroupKey(const int64_t keys[kMaxGroupKeys],
-                                                    uint32_t valid_mask, uint32_t num_keys) {
-    uint64_t h = SipMix64(static_cast<uint64_t>(valid_mask) ^ 0x9E3779B97F4A7C15ULL);
-    for (uint32_t k = 0u; k < num_keys; ++k) {
-        h = SipMix64(h ^ SipMix64(static_cast<uint64_t>(keys[k]) + (static_cast<uint64_t>(k) + 1ULL) * 0xBF58476D1CE4E5B9ULL));
-    }
-    return h;
-}
-
-// Lockstep-safe for ROCm wave32/wave64 & CUDA: zero early return/continue inside CAS loop.
-__device__ __forceinline__ uint32_t SipFindOrInsertGroup(SipProbeKernelState *st,
-                                                         const int64_t keys[kMaxGroupKeys],
-                                                         uint32_t valid_mask) {
-    if (st->num_group_keys == 0u) return 0u;
-    const uint64_t h = SipHashGroupKey(keys, valid_mask, st->num_group_keys);
-    uint32_t probe = 0u, found_slot = kQueueEmptySentinel;
-    bool done = false;
-    while (!done && probe < st->ht_cap) {
-        const uint32_t slot = (static_cast<uint32_t>(h) + probe) & st->ht_mask;
-        SipGroupSlot *gs = &st->ht_slots[slot];
-        const uint32_t cur = tenzza_dev_atomic_load_u32(&gs->state);
-        if (cur == 2u) {
-            bool eq = (gs->key_valid_mask == valid_mask);
-            for (uint32_t k = 0u; eq && k < st->num_group_keys; ++k) if (gs->keys[k] != keys[k]) eq = false;
-            if (eq) { found_slot = slot; done = true; } else { ++probe; }
-        } else if (cur == 0u) {
-            if (atomicCAS(&gs->state, 0u, 1u) == 0u) {
-                gs->key_valid_mask = valid_mask;
-                for (uint32_t k = 0u; k < st->num_group_keys; ++k) gs->keys[k] = keys[k];
-                __threadfence();
-                tenzza_dev_atomic_store_u32(&gs->state, 2u);
-                if (atomicAdd(&st->num_groups_inserted, 1u) + 1u > st->max_groups) {
-                    tenzza_dev_atomic_store_u32(&st->group_overflow, 1u);
-                }
-                found_slot = slot;
-                done = true;
-            }
-        }
-    }
-    if (!done) tenzza_dev_atomic_store_u32(&st->group_overflow, 1u);
-    return found_slot;
-}
-
-__device__ __forceinline__ void SipAtomicAddF64(uint64_t *addr, double val) {
-    auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr, assumed = 0ULL;
-    do {
-        assumed = old_val;
-        const double next = tenzza::common::semantics::CanonicalizeNaNF64(
-            tenzza::common::semantics::BitsToDouble(static_cast<uint64_t>(assumed)) + val);
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(tenzza::common::semantics::DoubleToBits(next)));
-    } while (assumed != old_val);
-}
-
-template <typename T, bool IsMax>
-__device__ __forceinline__ void SipAtomicMinMaxInt(uint64_t *addr, T val) {
-    auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (IsMax ? (val > static_cast<T>(old_val)) : (val < static_cast<T>(old_val))) {
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(val));
-        if (old_val == assumed) break;
-    }
-}
-
-__device__ __forceinline__ void SipAtomicMinMaxF64(uint64_t *addr, double val, bool is_max) {
-    const double canon = tenzza::common::semantics::CanonicalizeNaNF64(val);
-    const uint64_t new_bits = tenzza::common::semantics::DoubleToBits(canon);
-    const uint64_t new_key = tenzza::common::semantics::DoubleSignPreservingOrderKey(canon);
-    auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
-    while (true) {
-        const uint64_t cur_bits = static_cast<uint64_t>(old_val);
-        bool replace = (cur_bits == kUnusedF64Sentinel);
-        if (!replace) {
-            const uint64_t cur_key = tenzza::common::semantics::DoubleSignPreservingOrderKey(
-                tenzza::common::semantics::BitsToDouble(cur_bits));
-            replace = is_max ? (new_key > cur_key) : (new_key < cur_key);
-        }
-        if (!replace) break;
-        const unsigned long long assumed = old_val;
-        old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(new_bits));
-        if (old_val == assumed) break;
-    }
-}
-
 __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_t rg,
                                                 uint32_t row_in_rg, uint32_t row_in_sp,
                                                 const uint8_t *pslot_base, bool build_valid,
@@ -410,11 +255,13 @@ __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_
             }
         }
     }
-    const uint32_t gslot = SipFindOrInsertGroup(st, gkeys, gvalid_mask);
+    const uint32_t gslot = WaveFindOrInsertGroup(
+        st->ht_slots, st->ht_cap, st->ht_mask, st->num_group_keys, st->max_groups,
+        gkeys, gvalid_mask, st->fd_stripped_mask, &st->num_groups_inserted, &st->group_overflow);
     if (gslot == kQueueEmptySentinel) return;
 
     for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-        const SipAggSpec &agg = st->aggs[a];
+        const WaveAggSpec &agg = st->aggs[a];
         const uint32_t idx = a * st->ht_cap + gslot;
         if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
             atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_lo[idx]), 1ULL);
@@ -429,36 +276,7 @@ __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_
             is_signed = (m.is_signed != 0u);
         }
         if (!valid) continue;
-        switch (agg.agg_op) {
-            case TENZZA_GPUSCHED_AGG_COUNT_COL:
-                atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_lo[idx]), 1ULL);
-                break;
-            case TENZZA_GPUSCHED_AGG_SUM_I128: {
-                const uint64_t lo_add = static_cast<uint64_t>(iv);
-                const int64_t hi_add = (is_signed && iv < 0LL) ? -1LL : 0LL;
-                const unsigned long long old_lo = atomicAdd(
-                    reinterpret_cast<unsigned long long *>(&st->agg_lo[idx]), static_cast<unsigned long long>(lo_add));
-                const int64_t hi_delta = hi_add + ((static_cast<uint64_t>(old_lo) + lo_add < static_cast<uint64_t>(old_lo)) ? 1LL : 0LL);
-                if (hi_delta != 0LL) atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_hi[idx]), static_cast<unsigned long long>(hi_delta));
-                atomicAdd(&st->agg_non_null[idx], 1u);
-                break;
-            }
-            case TENZZA_GPUSCHED_AGG_SUM_F64:
-                SipAtomicAddF64(&st->agg_lo[idx], fv); atomicAdd(&st->agg_non_null[idx], 1u); break;
-            case TENZZA_GPUSCHED_AGG_MIN_I64:
-                if (agg.flags & kSipAggFlagInputU64) SipAtomicMinMaxInt<uint64_t, false>(&st->agg_lo[idx], static_cast<uint64_t>(iv));
-                else SipAtomicMinMaxInt<int64_t, false>(&st->agg_lo[idx], iv);
-                atomicAdd(&st->agg_non_null[idx], 1u); break;
-            case TENZZA_GPUSCHED_AGG_MAX_I64:
-                if (agg.flags & kSipAggFlagInputU64) SipAtomicMinMaxInt<uint64_t, true>(&st->agg_lo[idx], static_cast<uint64_t>(iv));
-                else SipAtomicMinMaxInt<int64_t, true>(&st->agg_lo[idx], iv);
-                atomicAdd(&st->agg_non_null[idx], 1u); break;
-            case TENZZA_GPUSCHED_AGG_MIN_F64:
-                SipAtomicMinMaxF64(&st->agg_lo[idx], fv, false); atomicAdd(&st->agg_non_null[idx], 1u); break;
-            case TENZZA_GPUSCHED_AGG_MAX_F64:
-                SipAtomicMinMaxF64(&st->agg_lo[idx], fv, true); atomicAdd(&st->agg_non_null[idx], 1u); break;
-            default: break;
-        }
+        WaveAccumulateAggSlot(st->agg_lo, st->agg_hi, st->agg_non_null, idx, agg, is_signed, iv, fv);
     }
 }
 
@@ -479,7 +297,7 @@ __device__ __forceinline__ void ProbeHtAndEmitRow(SipProbeKernelState *st, uint3
         }
         return;
     }
-    const uint64_t start = SipMix64(static_cast<uint64_t>(jk) ^ st->bloom_hash_seed) & st->ht_slot_mask;
+    const uint64_t start = WaveMix64(static_cast<uint64_t>(jk) ^ st->bloom_hash_seed) & st->ht_slot_mask;
     uint32_t hits = 0u;
     for (uint64_t p = 0ULL; p < st->ht_slot_count; ++p) {
         const uint64_t slot = (start + p) & st->ht_slot_mask;
@@ -496,19 +314,9 @@ __device__ __forceinline__ void ProbeHtAndEmitRow(SipProbeKernelState *st, uint3
     }
 }
 
-__device__ __forceinline__ void SipWavePollBackoff(uint32_t ns_hint) {
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    __nanosleep(ns_hint);
-#else
-    const uint64_t t_end = clock64() + static_cast<uint64_t>(ns_hint);
-    while (clock64() < t_end) {
-    }
-#endif
-}
-
-__device__ __forceinline__ bool IssueSipPayloadSqes(SipProbeKernelState *st, MappedRingHeader *hdr,
-                                                    GpuIoSqEntry *sq, uint32_t sp_id, uint32_t pslot,
-                                                    const volatile uint32_t *d_cancel_flag) {
+__device__ __forceinline__ bool IssueSipPayloadSqesBlock0(SipProbeKernelState *st, MappedRingHeader *hdr,
+                                                          GpuIoSqEntry *sq, uint32_t sp_id, uint32_t pslot,
+                                                          const volatile uint32_t *d_cancel_flag) {
     const uint32_t rg = st->sp_slots[sp_id].rg_idx, sp_local = st->sp_slots[sp_id].sp_local;
     const uint32_t P = st->num_payload_cols;
     st->sp_slots[sp_id].payload_slot = pslot;
@@ -536,8 +344,12 @@ __device__ __forceinline__ bool IssueSipPayloadSqes(SipProbeKernelState *st, Map
                    m.layout_kind == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) {
             flags |= kSqFlagCoalescable;
         }
-        if (!SipEmitSqEntry(st, hdr, sq, OP_READ_SUBPAGE, sp_id, pslot, m.fd, pc, foff, flen,
-                            slot_base + m.slot_byte_off, flags, d_cancel_flag)) return false;
+        if (!WaveEmitSqEntryBlock0(&st->dev_sq_tail, hdr, sq, OP_READ_SUBPAGE, sp_id, pslot, m.fd,
+                                   pc, foff, flen, slot_base + m.slot_byte_off, 0ULL, 0u, flags,
+                                   d_cancel_flag, &st->device_abort_seen, &st->wave_stop_flag,
+                                   &st->group_overflow, &st->expr_overflow)) {
+            return false;
+        }
     }
     return true;
 }
@@ -554,12 +366,140 @@ __device__ __forceinline__ void RecordSkippedSp(SipProbeKernelState *st, uint32_
     }
 }
 
+__device__ __forceinline__ void SipControlPlaneStepBlock0(SipProbeKernelState *st,
+                                                          MappedRingHeader *hdr,
+                                                          GpuIoSqEntry *sq,
+                                                          GpuIoCqEntry *cq,
+                                                          const volatile uint32_t *d_cancel_flag) {
+    // Step A: Drain completed CQEs from Host Proxy into VRAM queues.
+    WaveDrainCqesBlock0(&st->cq_head, hdr, cq, d_cancel_flag, &st->device_abort_seen,
+                        &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow, 64u,
+                        [&](uint32_t op, uint32_t item, uint32_t, uint32_t, uint64_t) {
+                            if (op == OP_READ_RG) {
+                                atomicSub(&st->sq_inflight_key, 1u);
+                                if (tenzza_dev_atomic_sub_u32(&st->rg_slots[item].cols_pending, 1u) == 1u) {
+                                    st->rg_slots[item].state = RG_STATE_READY;
+                                    (void)DevRingQueuePush(&st->ready_key_q, item,
+                                                           &st->device_abort_seen,
+                                                           &st->group_overflow, &st->expr_overflow);
+                                }
+                            } else if (op == OP_READ_SUBPAGE) {
+                                atomicSub(&st->sq_inflight_payload, 1u);
+                                if (tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u) == 1u) {
+                                    st->sp_slots[item].state = SP_STATE_READY;
+                                    (void)DevRingQueuePush(&st->ready_payload_q, item,
+                                                           &st->device_abort_seen,
+                                                           &st->group_overflow, &st->expr_overflow);
+                                }
+                            }
+                        });
+
+    // Step B: Promote deferred payload sub-pages.
+    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                     &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow) &&
+        st->num_payload_cols > 0u) {
+        for (int p = 0; p < 32; ++p) {
+            if (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols >
+                st->max_inflight_payload) break;
+            if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
+                 tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
+                    st->num_payload_cols + 16u >= hdr->ring_capacity) break;
+            uint32_t sp_id = 0u, pslot = 0u;
+            if (!DevRingQueueTryPop(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                    &st->group_overflow, &st->expr_overflow)) break;
+            if (DevRingQueueTryPop(&st->free_payload_q, pslot, &st->device_abort_seen,
+                                   &st->group_overflow, &st->expr_overflow)) {
+                if (!IssueSipPayloadSqesBlock0(st, hdr, sq, sp_id, pslot, d_cancel_flag)) break;
+            } else {
+                (void)DevRingQueuePush(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                break;
+            }
+        }
+    }
+
+    // Step C: Prefetch Probe key/filter RGs.
+    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                     &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow)) {
+        const uint32_t K = st->num_key_cols;
+        for (int r = 0; r < 16; ++r) {
+            if (tenzza_dev_atomic_load_u32(&st->sq_inflight_key) + K > st->max_inflight_key) break;
+            if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
+                 tenzza_sys_atomic_load_u32(&hdr->sq_head)) + K + 16u >= hdr->ring_capacity) break;
+            if (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) >= st->num_rgs) break;
+            uint32_t kslot = 0u;
+            if (!DevRingQueueTryPop(&st->free_key_q, kslot, &st->device_abort_seen,
+                                    &st->group_overflow, &st->expr_overflow)) break;
+            const uint32_t rg = atomicAdd(&st->next_rg_to_issue, 1u);
+            if (rg >= st->num_rgs) {
+                (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                break;
+            }
+            if (!SipRgZoneMapMayMatch(st, rg)) {
+                const uint32_t nsp = st->rg_slots[rg].num_subpages, sp0 = st->rg_slots[rg].sp_base_id;
+                for (uint32_t s = 0u; s < nsp; ++s) st->sp_slots[sp0 + s].state = SP_STATE_DONE;
+                st->rg_slots[rg].state = RG_STATE_DONE;
+                atomicAdd(&st->stat_subpages_skipped, static_cast<unsigned long long>(nsp));
+                __threadfence();
+                atomicAdd(&st->rgs_finished, 1u);
+                (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                continue;
+            }
+            st->rg_slots[rg].filter_slot = kslot; st->rg_slots[rg].pin_refcnt = 1u;
+            st->rg_slots[rg].cols_pending = K; st->rg_slots[rg].state = RG_STATE_IN_FLIGHT;
+            atomicAdd(&st->sq_inflight_key, K);
+            const uint64_t sbase = reinterpret_cast<uint64_t>(
+                st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride);
+            bool ok_emit = true;
+            for (uint32_t kc = 0u; kc < K; ++kc) {
+                const SipChunkColMeta &m = st->key_metas[kc * st->num_rgs + rg];
+                if (!WaveEmitSqEntryBlock0(&st->dev_sq_tail, hdr, sq, OP_READ_RG, rg, kslot, m.fd,
+                                           kc, m.file_offset, m.compressed_bytes,
+                                           sbase + m.slot_byte_off, 0ULL, 0u,
+                                           kSqFlagAssembleExtended, d_cancel_flag,
+                                           &st->device_abort_seen, &st->wave_stop_flag,
+                                           &st->group_overflow, &st->expr_overflow)) {
+                    ok_emit = false;
+                    break;
+                }
+            }
+            if (!ok_emit) break;
+        }
+    }
+}
+
+__device__ __forceinline__ bool SipAllDoneDevice(const SipProbeKernelState *st,
+                                                 uint32_t &sq_in_out,
+                                                 uint32_t &ready_depth_out,
+                                                 uint32_t &rgs_done_out,
+                                                 uint32_t &sps_sched_out,
+                                                 uint32_t &sps_done_out) {
+    rgs_done_out = tenzza_dev_atomic_load_u32(&st->rgs_finished);
+    sps_sched_out = tenzza_dev_atomic_load_u32(&st->sps_scheduled);
+    sps_done_out = tenzza_dev_atomic_load_u32(&st->sps_finished);
+    sq_in_out = tenzza_dev_atomic_load_u32(&st->sq_inflight_key) +
+                tenzza_dev_atomic_load_u32(&st->sq_inflight_payload);
+    const uint32_t rk_d = tenzza_dev_atomic_load_u32(&st->ready_key_q.tail) -
+                          tenzza_dev_atomic_load_u32(&st->ready_key_q.head);
+    const uint32_t rp_d = tenzza_dev_atomic_load_u32(&st->ready_payload_q.tail) -
+                          tenzza_dev_atomic_load_u32(&st->ready_payload_q.head);
+    const uint32_t ds_d = tenzza_dev_atomic_load_u32(&st->deferred_sp_q.tail) -
+                          tenzza_dev_atomic_load_u32(&st->deferred_sp_q.head);
+    ready_depth_out = rk_d + rp_d;
+    return (rgs_done_out >= st->num_rgs) && (sps_done_out >= sps_sched_out) &&
+           (sq_in_out == 0u) && (ready_depth_out == 0u) && (ds_d == 0u);
+}
+
 __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHeader *hdr,
                                          GpuIoSqEntry *sq, GpuIoCqEntry *cq,
+                                         MappedProgressTail *progress_tail,
                                          const volatile uint32_t *d_cancel_flag,
                                          uint64_t wave_max_cycles) {
     const uint32_t tid = threadIdx.x;
     const uint64_t wave_t0 = clock64();
+    const bool dedicated_ctrl_cta = (gridDim.x > 1u && blockIdx.x == 0u);
     __shared__ uint32_t s_task_kind, s_item_id;
     __shared__ uint32_t s_sp_pred_cnt[TZDB_SUBPAGES_PER_RG];
     __shared__ uint32_t s_sp_bloom_cnt[TZDB_SUBPAGES_PER_RG];
@@ -567,302 +507,251 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
 
     if (blockIdx.x == 0u && tid == 0u) atomicAdd(&st->stat_waves_executed, 1ULL);
 
-    while (true) {
+    if (dedicated_ctrl_cta) {
         if (tid == 0u) {
-            s_task_kind = 0u; s_item_id = 0u;
-            if (SipAbortTripped(hdr, d_cancel_flag, st)) {
-                if (tenzza_dev_atomic_load_u32(&st->group_overflow) == 0u &&
-                    tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u) {
-                    tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u);
+            uint32_t poll_iter = 0u;
+            while (true) {
+                if (WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                                &st->wave_stop_flag, &st->group_overflow,
+                                                &st->expr_overflow)) break;
+                SipControlPlaneStepBlock0(st, hdr, sq, cq, d_cancel_flag);
+                uint32_t sq_in = 0u, r_d = 0u, rg_d = 0u, sp_s = 0u, sp_d = 0u;
+                const bool done = SipAllDoneDevice(st, sq_in, r_d, rg_d, sp_s, sp_d);
+                const bool time_up = (clock64() - wave_t0) >= wave_max_cycles;
+                const bool aborted = WavePollExternalAbortBlock0(
+                    hdr, d_cancel_flag, &st->device_abort_seen, &st->wave_stop_flag,
+                    &st->group_overflow, &st->expr_overflow);
+                if (done || time_up || aborted) {
+                    tenzza_dev_atomic_store_u32(&st->wave_stop_flag, 1u);
+                    break;
                 }
-            } else {
-                // Step A: Drain completed CQEs from Host Proxy.
-                for (int d = 0; d < 64 && !SipAbortTripped(hdr, d_cancel_flag, st); ++d) {
-                    const uint32_t cqh = tenzza_dev_atomic_load_u32(&st->cq_head);
-                    if (cqh == tenzza_sys_atomic_load_u32(&hdr->cq_tail)) break;
-                    if (atomicCAS(&st->cq_head, cqh, cqh + 1u) == cqh) {
-                        const uint32_t idx = cqh & hdr->ring_mask;
-                        uint32_t cstatus = CQ_STATUS_PENDING;
-                        while ((cstatus = tenzza_sys_atomic_load_u32(&cq[idx].status)) == CQ_STATUS_PENDING) {
-                            if (SipAbortTripped(hdr, d_cancel_flag, st)) break;
-                        }
-                        if (cstatus == CQ_STATUS_PENDING) { tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u); break; }
-                        const uint32_t op = cq[idx].opcode, item = cq[idx].item_id;
-                        tenzza_sys_atomic_store_u32(&cq[idx].status, CQ_STATUS_PENDING);
-                        if (cstatus != CQ_STATUS_OK) { tenzza_dev_atomic_store_u32(&st->device_abort_seen, 1u); break; }
-                        if (op == OP_READ_RG) {
-                            atomicSub(&st->sq_inflight_key, 1u);
-                            if (tenzza_dev_atomic_sub_u32(&st->rg_slots[item].cols_pending, 1u) == 1u) {
-                                st->rg_slots[item].state = RG_STATE_READY;
-                                (void)SipQueuePush(&st->ready_key_q, item, hdr, d_cancel_flag, st);
-                            }
-                        } else if (op == OP_READ_SUBPAGE) {
-                            atomicSub(&st->sq_inflight_payload, 1u);
-                            if (tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u) == 1u) {
-                                st->sp_slots[item].state = SP_STATE_READY;
-                                (void)SipQueuePush(&st->ready_payload_q, item, hdr, d_cancel_flag, st);
-                            }
-                        }
-                    }
+                if ((++poll_iter & 31u) == 0u) {
+                    PublishMappedProgressTail(
+                        progress_tail, tenzza_dev_atomic_load_u32(&st->cq_head), rg_d + sp_d,
+                        st->num_rgs + sp_s, 0u, 0u, sq_in, r_d,
+                        static_cast<uint64_t>(st->stat_waves_executed),
+                        static_cast<uint64_t>(st->stat_matched_rows),
+                        static_cast<uint64_t>(st->stat_subpages_read),
+                        static_cast<uint64_t>(st->stat_subpages_skipped));
                 }
-                // Step B: Promote deferred payload sub-pages.
-                if (!SipAbortTripped(hdr, d_cancel_flag, st) && st->num_payload_cols > 0u) {
-                    for (int p = 0; p < 32; ++p) {
-                        if (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols > st->max_inflight_payload) break;
-                        if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
-                            st->num_payload_cols + 16u >= hdr->ring_capacity) break;
-                        uint32_t sp_id = 0u, pslot = 0u;
-                        if (!SipQueueTryPop(&st->deferred_sp_q, sp_id, hdr, d_cancel_flag, st)) break;
-                        if (SipQueueTryPop(&st->free_payload_q, pslot, hdr, d_cancel_flag, st)) {
-                            if (!IssueSipPayloadSqes(st, hdr, sq, sp_id, pslot, d_cancel_flag)) break;
-                        } else {
-                            (void)SipQueuePush(&st->deferred_sp_q, sp_id, hdr, d_cancel_flag, st);
-                            break;
-                        }
-                    }
-                }
-                // Step C: Prefetch Probe key/filter RGs.
-                if (!SipAbortTripped(hdr, d_cancel_flag, st)) {
-                    const uint32_t K = st->num_key_cols;
-                    for (int r = 0; r < 16; ++r) {
-                        if (tenzza_dev_atomic_load_u32(&st->sq_inflight_key) + K > st->max_inflight_key) break;
-                        if ((tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head)) +
-                            K + 16u >= hdr->ring_capacity) break;
-                        if (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) >= st->num_rgs) break;
-                        uint32_t kslot = 0u;
-                        if (!SipQueueTryPop(&st->free_key_q, kslot, hdr, d_cancel_flag, st)) break;
-                        const uint32_t rg = atomicAdd(&st->next_rg_to_issue, 1u);
-                        if (rg >= st->num_rgs) { (void)SipQueuePush(&st->free_key_q, kslot, hdr, d_cancel_flag, st); break; }
-                        if (!SipRgZoneMapMayMatch(st, rg)) {
-                            const uint32_t nsp = st->rg_slots[rg].num_subpages, sp0 = st->rg_slots[rg].sp_base_id;
-                            for (uint32_t s = 0u; s < nsp; ++s) st->sp_slots[sp0 + s].state = SP_STATE_DONE;
-                            st->rg_slots[rg].state = RG_STATE_DONE;
-                            atomicAdd(&st->stat_subpages_skipped, static_cast<unsigned long long>(nsp));
-                            atomicAdd(&st->rgs_finished, 1u);
-                            (void)SipQueuePush(&st->free_key_q, kslot, hdr, d_cancel_flag, st);
-                            continue;
-                        }
-                        st->rg_slots[rg].filter_slot = kslot; st->rg_slots[rg].pin_refcnt = 1u;
-                        st->rg_slots[rg].cols_pending = K; st->rg_slots[rg].state = RG_STATE_IN_FLIGHT;
-                        atomicAdd(&st->sq_inflight_key, K);
-                        const uint64_t sbase = reinterpret_cast<uint64_t>(st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride);
-                        bool ok_emit = true;
-                        for (uint32_t kc = 0u; kc < K; ++kc) {
-                            const SipChunkColMeta &m = st->key_metas[kc * st->num_rgs + rg];
-                            if (!SipEmitSqEntry(st, hdr, sq, OP_READ_RG, rg, kslot, m.fd, kc, m.file_offset,
-                                                m.compressed_bytes, sbase + m.slot_byte_off, kSqFlagAssembleExtended,
-                                                d_cancel_flag)) { ok_emit = false; break; }
-                        }
-                        if (!ok_emit) break;
-                    }
-                }
-                // Step D: Pick next ready compute task or continue polling within wave budget.
-                if ((clock64() - wave_t0) < wave_max_cycles && !SipAbortTripped(hdr, d_cancel_flag, st)) {
-                    uint32_t item = 0u;
-                    if (SipQueueTryPop(&st->ready_payload_q, item, hdr, d_cancel_flag, st)) {
-                        (void)tenzza_sys_atomic_load_u32(&hdr->cq_tail);
-                        s_task_kind = 1u; s_item_id = item;
-                    } else if (SipQueueTryPop(&st->ready_key_q, item, hdr, d_cancel_flag, st)) {
-                        (void)tenzza_sys_atomic_load_u32(&hdr->cq_tail);
-                        s_task_kind = 2u; s_item_id = item;
-                    } else {
-                        const bool work_remaining =
-                            (tenzza_dev_atomic_load_u32(&st->rgs_finished) < st->num_rgs) ||
-                            (tenzza_dev_atomic_load_u32(&st->sps_finished) <
-                             tenzza_dev_atomic_load_u32(&st->sps_scheduled)) ||
-                            (tenzza_dev_atomic_load_u32(&st->sq_inflight_key) > 0u) ||
-                            (tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) > 0u) ||
-                            (tenzza_dev_atomic_load_u32(&st->next_rg_to_issue) < st->num_rgs) ||
-                            (tenzza_dev_atomic_load_u32(&st->deferred_sp_q.head) !=
-                             tenzza_dev_atomic_load_u32(&st->deferred_sp_q.tail));
-                        if (work_remaining) {
-                            s_task_kind = 3u;
-                            SipWavePollBackoff((blockIdx.x == 0u) ? 1000u : 4000u);
-                        }
-                    }
-                }
+                WavePollBackoff(1000u);
             }
         }
-        __syncthreads();
-        const uint32_t task_kind = s_task_kind;
-        const uint32_t item_id = s_item_id;
-        __syncthreads();
-        if (task_kind == 0u) break;
-        if (task_kind == 3u) continue;
-
-        if (task_kind == 1u) {
-            const uint32_t sp_id = item_id;
-            const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
-            const uint32_t rg = sp_info.rg_idx, pslot = sp_info.payload_slot, kslot = st->rg_slots[rg].filter_slot;
-            const uint8_t *kbase = st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride;
-            const uint8_t *pbase = st->payload_pool + static_cast<uint64_t>(pslot) * st->payload_slot_stride;
-            const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * st->words_per_sp;
-            for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
-                if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                ProbeHtAndEmitRow(st, rg, sp_info.sp_row_start + r, r, kbase, pbase);
-            }
-            __syncthreads();
+    } else {
+        while (true) {
             if (tid == 0u) {
-                st->sp_slots[sp_id].pin_refcnt = 0u; st->sp_slots[sp_id].state = SP_STATE_DONE;
-                (void)SipQueuePush(&st->free_payload_q, pslot, hdr, d_cancel_flag, st);
-                atomicAdd(&st->sps_finished, 1u);
-                if (tenzza_dev_atomic_sub_u32(&st->rg_slots[rg].pin_refcnt, 1u) == 1u) {
-                    st->rg_slots[rg].state = RG_STATE_DONE;
-                    (void)SipQueuePush(&st->free_key_q, kslot, hdr, d_cancel_flag, st);
-                    atomicAdd(&st->rgs_finished, 1u);
+                s_task_kind = 0u; s_item_id = 0u;
+                if (gridDim.x == 1u) {
+                    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                                     &st->wave_stop_flag, &st->group_overflow,
+                                                     &st->expr_overflow)) {
+                        SipControlPlaneStepBlock0(st, hdr, sq, cq, d_cancel_flag);
+                    }
                 }
-            }
-            __syncthreads();
-        } else if (task_kind == 2u) {
-            const uint32_t rg = item_id;
-            const DeviceRgSlot rg_info = st->rg_slots[rg];
-            const uint32_t kslot = rg_info.filter_slot;
-            const uint8_t *kbase = st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride;
-            const SipChunkColMeta &km0 = st->key_metas[rg];
-            const CodecDecodeMeta kdm0 = MakeSipDecodeMeta(km0);
-            if (tid < TZDB_SUBPAGES_PER_RG) { s_sp_pred_cnt[tid] = 0u; s_sp_bloom_cnt[tid] = 0u; s_sp_surv_cnt[tid] = 0u; }
-            __syncthreads();
-
-            const uint32_t nsp = rg_info.num_subpages, wps = st->words_per_sp, total_words = nsp * wps;
-            for (uint32_t widx = tid; widx < total_words; widx += blockDim.x) {
-                const uint32_t sp_local = widx / wps, w_local = widx - sp_local * wps;
-                const uint32_t sp_id = rg_info.sp_base_id + sp_local;
-                const uint32_t sp_rows = st->sp_slots[sp_id].sp_rows, sp_row0 = st->sp_slots[sp_id].sp_row_start;
-                const uint32_t lrow0 = w_local * 64u;
-                uint64_t mask_word = 0ULL;
-                uint32_t pred_hits = 0u, bloom_hits = 0u;
-                if (lrow0 < sp_rows) {
-                    const uint32_t limit = (sp_rows - lrow0 < 64u) ? (sp_rows - lrow0) : 64u;
-                    for (uint32_t b = 0u; b < limit; ++b) {
-                        const uint32_t r_rg = sp_row0 + lrow0 + b;
-                        bool pred_ok = true;
-                        for (uint32_t p = 0u; p < st->num_preds; ++p) {
-                            const SipPredSpec &pred = st->preds[p];
-                            if (pred.e3_idx != kNoE3Idx) {
-                                if (!EvalSipE3PredRow(&st->e3_progs[pred.e3_idx], &st->e3_metas[pred.e3_idx],
-                                                      st->key_metas, st->num_rgs, rg, kbase, r_rg, &st->expr_overflow)) {
-                                    pred_ok = false; break;
-                                }
-                                continue;
-                            }
-                            const SipChunkColMeta &fm = st->key_metas[pred.col_slot * st->num_rgs + rg];
-                            int64_t iv = 0LL; double fv = 0.0; uint64_t vpfx8 = 0ULL;
-                            const bool v = DecodeSlotValue(kbase + fm.slot_byte_off, MakeSipDecodeMeta(fm),
-                                                           r_rg, r_rg, iv, fv, nullptr, &vpfx8);
-                            if (!EvalSipPredRow(pred, v, iv, fv, vpfx8, IsVarcharInnerCodec(fm.inner_codec), st->in_set_pool)) {
-                                pred_ok = false; break;
-                            }
-                        }
-                        if (!pred_ok) continue;
-                        ++pred_hits;
-                        if (st->join_kind == TENZZA_GPUSCHED_JOIN_LEFT) { mask_word |= (1ULL << b); continue; }
-                        int64_t jk = 0LL; double kfv = 0.0;
-                        const bool kv = DecodeSlotValue(kbase + km0.slot_byte_off, kdm0, r_rg, r_rg, jk, kfv);
-                        if (st->join_kind == TENZZA_GPUSCHED_JOIN_ANTI) {
-                            if (!kv || st->ht_slot_count == 0ULL ||
-                                (st->bloom_enabled != 0u && !SipBloomMayContain(st, jk)) ||
-                                !SipBuildHtHasMatch(st, jk)) mask_word |= (1ULL << b);
-                        } else if (kv) {
-                            if (st->bloom_enabled == 0u || SipBloomMayContain(st, jk)) {
-                                ++bloom_hits;
-                                if (st->ht_slot_count > 0ULL && SipBuildHtHasMatch(st, jk)) mask_word |= (1ULL << b);
-                            }
+                const bool stop_now =
+                    (gridDim.x > 1u && tenzza_dev_atomic_load_u32(&st->wave_stop_flag) != 0u) ||
+                    (gridDim.x == 1u && (clock64() - wave_t0) >= wave_max_cycles) ||
+                    WaveVramAbortTripped(&st->device_abort_seen, &st->group_overflow,
+                                         &st->expr_overflow);
+                if (!stop_now) {
+                    uint32_t item = 0u;
+                    if (DevRingQueueTryPop(&st->ready_payload_q, item, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow)) {
+                        s_task_kind = 1u; s_item_id = item;
+                    } else if (DevRingQueueTryPop(&st->ready_key_q, item, &st->device_abort_seen,
+                                                  &st->group_overflow, &st->expr_overflow)) {
+                        s_task_kind = 2u; s_item_id = item;
+                    } else {
+                        uint32_t sq_in = 0u, r_d = 0u, rg_d = 0u, sp_s = 0u, sp_d = 0u;
+                        if (!SipAllDoneDevice(st, sq_in, r_d, rg_d, sp_s, sp_d)) {
+                            s_task_kind = 3u;
+                            WavePollBackoff((gridDim.x == 1u) ? 1000u : 2000u);
                         }
                     }
                 }
-                st->sp_bitmasks[static_cast<uint64_t>(sp_id) * wps + w_local] = mask_word;
-                if (pred_hits > 0u) atomicAdd(&s_sp_pred_cnt[sp_local], pred_hits);
-                if (bloom_hits > 0u) atomicAdd(&s_sp_bloom_cnt[sp_local], bloom_hits);
-                if (mask_word != 0ULL) atomicAdd(&s_sp_surv_cnt[sp_local], static_cast<uint32_t>(__popcll(mask_word)));
             }
-            __threadfence();
             __syncthreads();
+            const uint32_t task_kind = s_task_kind;
+            const uint32_t item_id = s_item_id;
+            __syncthreads();
+            if (task_kind == 0u) break;
+            if (task_kind == 3u) continue;
 
-            if (st->num_payload_cols == 0u) {
-                for (uint32_t sp_local = 0u; sp_local < nsp; ++sp_local) {
-                    if (s_sp_surv_cnt[sp_local] == 0u) continue;
-                    const uint32_t sp_id = rg_info.sp_base_id + sp_local;
-                    const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
-                    const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * wps;
-                    for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
-                        if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                        ProbeHtAndEmitRow(st, rg, sp_info.sp_row_start + r, r, kbase, nullptr);
-                    }
+            if (task_kind == 1u) {
+                const uint32_t sp_id = item_id;
+                const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
+                const uint32_t rg = sp_info.rg_idx, pslot = sp_info.payload_slot, kslot = st->rg_slots[rg].filter_slot;
+                const uint8_t *kbase = st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride;
+                const uint8_t *pbase = st->payload_pool + static_cast<uint64_t>(pslot) * st->payload_slot_stride;
+                const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * st->words_per_sp;
+                for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
+                    if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
+                    ProbeHtAndEmitRow(st, rg, sp_info.sp_row_start + r, r, kbase, pbase);
                 }
                 __syncthreads();
                 if (tid == 0u) {
-                    for (uint32_t s = 0u; s < nsp; ++s) {
-                        const uint32_t sp_id = rg_info.sp_base_id + s;
-                        if (s_sp_surv_cnt[s] == 0u) RecordSkippedSp(st, sp_id, s_sp_pred_cnt[s], s_sp_bloom_cnt[s]);
-                        else { st->sp_slots[sp_id].surv_popcnt = s_sp_surv_cnt[s]; st->sp_slots[sp_id].state = SP_STATE_DONE; }
-                    }
-                    st->rg_slots[rg].pin_refcnt = 0u; st->rg_slots[rg].state = RG_STATE_DONE;
-                    (void)SipQueuePush(&st->free_key_q, kslot, hdr, d_cancel_flag, st);
-                    atomicAdd(&st->rgs_finished, 1u);
-                }
-            } else if (tid == 0u) {
-                uint32_t live_sps = 0u;
-                for (uint32_t s = 0u; s < nsp; ++s) if (s_sp_surv_cnt[s] > 0u) ++live_sps;
-                if (live_sps == 0u) {
-                    for (uint32_t s = 0u; s < nsp; ++s) {
-                        RecordSkippedSp(st, rg_info.sp_base_id + s, s_sp_pred_cnt[s], s_sp_bloom_cnt[s]);
-                    }
-                    st->rg_slots[rg].pin_refcnt = 0u; st->rg_slots[rg].state = RG_STATE_DONE;
-                    (void)SipQueuePush(&st->free_key_q, kslot, hdr, d_cancel_flag, st);
-                    atomicAdd(&st->rgs_finished, 1u);
-                } else {
-                    st->rg_slots[rg].pin_refcnt = live_sps;
+                    st->sp_slots[sp_id].pin_refcnt = 0u; st->sp_slots[sp_id].state = SP_STATE_DONE;
+                    (void)DevRingQueuePush(&st->free_payload_q, pslot, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow);
                     __threadfence();
-                    for (uint32_t s = 0u; s < nsp; ++s) {
-                        const uint32_t sp_id = rg_info.sp_base_id + s;
-                        if (s_sp_surv_cnt[s] == 0u) {
-                            RecordSkippedSp(st, sp_id, s_sp_pred_cnt[s], s_sp_bloom_cnt[s]);
-                            continue;
+                    atomicAdd(&st->sps_finished, 1u);
+                    if (tenzza_dev_atomic_sub_u32(&st->rg_slots[rg].pin_refcnt, 1u) == 1u) {
+                        st->rg_slots[rg].state = RG_STATE_DONE;
+                        (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
+                                               &st->group_overflow, &st->expr_overflow);
+                        __threadfence();
+                        atomicAdd(&st->rgs_finished, 1u);
+                    }
+                }
+                __syncthreads();
+            } else if (task_kind == 2u) {
+                const uint32_t rg = item_id;
+                const DeviceRgSlot rg_info = st->rg_slots[rg];
+                const uint32_t kslot = rg_info.filter_slot;
+                const uint8_t *kbase = st->key_pool + static_cast<uint64_t>(kslot) * st->key_slot_stride;
+                const SipChunkColMeta &km0 = st->key_metas[rg];
+                const CodecDecodeMeta kdm0 = MakeSipDecodeMeta(km0);
+                if (tid < TZDB_SUBPAGES_PER_RG) { s_sp_pred_cnt[tid] = 0u; s_sp_bloom_cnt[tid] = 0u; s_sp_surv_cnt[tid] = 0u; }
+                __syncthreads();
+
+                const uint32_t nsp = rg_info.num_subpages, wps = st->words_per_sp, total_words = nsp * wps;
+                for (uint32_t widx = tid; widx < total_words; widx += blockDim.x) {
+                    const uint32_t sp_local = widx / wps, w_local = widx - sp_local * wps;
+                    const uint32_t sp_id = rg_info.sp_base_id + sp_local;
+                    const uint32_t sp_rows = st->sp_slots[sp_id].sp_rows, sp_row0 = st->sp_slots[sp_id].sp_row_start;
+                    const uint32_t lrow0 = w_local * 64u;
+                    uint64_t mask_word = 0ULL;
+                    uint32_t pred_hits = 0u, bloom_hits = 0u;
+                    if (lrow0 < sp_rows) {
+                        const uint32_t limit = (sp_rows - lrow0 < 64u) ? (sp_rows - lrow0) : 64u;
+                        for (uint32_t b = 0u; b < limit; ++b) {
+                            const uint32_t r_rg = sp_row0 + lrow0 + b;
+                            bool pred_ok = true;
+                            for (uint32_t p = 0u; p < st->num_preds; ++p) {
+                                const SipPredSpec &pred = st->preds[p];
+                                if (pred.e3_idx != kNoE3Idx) {
+                                    if (!EvalSipE3PredRow(&st->e3_progs[pred.e3_idx], &st->e3_metas[pred.e3_idx],
+                                                          st->key_metas, st->num_rgs, rg, kbase, r_rg, &st->expr_overflow)) {
+                                        pred_ok = false; break;
+                                    }
+                                    continue;
+                                }
+                                const SipChunkColMeta &fm = st->key_metas[pred.col_slot * st->num_rgs + rg];
+                                int64_t iv = 0LL; double fv = 0.0; uint64_t vpfx8 = 0ULL;
+                                const bool v = DecodeSlotValue(kbase + fm.slot_byte_off, MakeSipDecodeMeta(fm),
+                                                               r_rg, r_rg, iv, fv, nullptr, &vpfx8);
+                                if (!EvalSipPredRow(pred, v, iv, fv, vpfx8, IsVarcharInnerCodec(fm.inner_codec), st->in_set_pool)) {
+                                    pred_ok = false; break;
+                                }
+                            }
+                            if (!pred_ok) continue;
+                            ++pred_hits;
+                            if (st->join_kind == TENZZA_GPUSCHED_JOIN_LEFT) { mask_word |= (1ULL << b); continue; }
+                            int64_t jk = 0LL; double kfv = 0.0;
+                            const bool kv = DecodeSlotValue(kbase + km0.slot_byte_off, kdm0, r_rg, r_rg, jk, kfv);
+                            if (st->join_kind == TENZZA_GPUSCHED_JOIN_ANTI) {
+                                if (!kv || st->ht_slot_count == 0ULL ||
+                                    (st->bloom_enabled != 0u && !SipBloomMayContain(st, jk)) ||
+                                    !SipBuildHtHasMatch(st, jk)) mask_word |= (1ULL << b);
+                            } else if (kv) {
+                                if (st->bloom_enabled == 0u || SipBloomMayContain(st, jk)) {
+                                    ++bloom_hits;
+                                    if (st->ht_slot_count > 0ULL && SipBuildHtHasMatch(st, jk)) mask_word |= (1ULL << b);
+                                }
+                            }
                         }
-                        st->sp_slots[sp_id].surv_popcnt = s_sp_surv_cnt[s];
-                        atomicAdd(&st->sps_scheduled, 1u);
-                        uint32_t pslot = 0u;
-                        const uint32_t pending_sq =
-                            tenzza_dev_atomic_load_u32(&st->dev_sq_tail) - tenzza_sys_atomic_load_u32(&hdr->sq_head);
-                        if (!SipAbortTripped(hdr, d_cancel_flag, st) &&
-                            tenzza_dev_atomic_load_u32(&st->sq_inflight_payload) + st->num_payload_cols <= st->max_inflight_payload &&
-                            pending_sq + st->num_payload_cols + 16u < hdr->ring_capacity &&
-                            SipQueueTryPop(&st->free_payload_q, pslot, hdr, d_cancel_flag, st)) {
-                            (void)IssueSipPayloadSqes(st, hdr, sq, sp_id, pslot, d_cancel_flag);
-                        } else {
+                    }
+                    st->sp_bitmasks[static_cast<uint64_t>(sp_id) * wps + w_local] = mask_word;
+                    if (pred_hits > 0u) atomicAdd(&s_sp_pred_cnt[sp_local], pred_hits);
+                    if (bloom_hits > 0u) atomicAdd(&s_sp_bloom_cnt[sp_local], bloom_hits);
+                    if (mask_word != 0ULL) atomicAdd(&s_sp_surv_cnt[sp_local], static_cast<uint32_t>(__popcll(mask_word)));
+                }
+                __threadfence();
+                __syncthreads();
+
+                if (st->num_payload_cols == 0u) {
+                    for (uint32_t sp_local = 0u; sp_local < nsp; ++sp_local) {
+                        if (s_sp_surv_cnt[sp_local] == 0u) continue;
+                        const uint32_t sp_id = rg_info.sp_base_id + sp_local;
+                        const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
+                        const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * wps;
+                        for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
+                            if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
+                            ProbeHtAndEmitRow(st, rg, sp_info.sp_row_start + r, r, kbase, nullptr);
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0u) {
+                        for (uint32_t s = 0u; s < nsp; ++s) {
+                            const uint32_t sp_id = rg_info.sp_base_id + s;
+                            if (s_sp_surv_cnt[s] == 0u) RecordSkippedSp(st, sp_id, s_sp_pred_cnt[s], s_sp_bloom_cnt[s]);
+                            else { st->sp_slots[sp_id].surv_popcnt = s_sp_surv_cnt[s]; st->sp_slots[sp_id].state = SP_STATE_DONE; }
+                        }
+                        st->rg_slots[rg].pin_refcnt = 0u; st->rg_slots[rg].state = RG_STATE_DONE;
+                        (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
+                                               &st->group_overflow, &st->expr_overflow);
+                        __threadfence();
+                        atomicAdd(&st->rgs_finished, 1u);
+                    }
+                } else if (tid == 0u) {
+                    uint32_t live_sps = 0u;
+                    for (uint32_t s = 0u; s < nsp; ++s) if (s_sp_surv_cnt[s] > 0u) ++live_sps;
+                    if (live_sps == 0u) {
+                        for (uint32_t s = 0u; s < nsp; ++s) {
+                            RecordSkippedSp(st, rg_info.sp_base_id + s, s_sp_pred_cnt[s], s_sp_bloom_cnt[s]);
+                        }
+                        st->rg_slots[rg].pin_refcnt = 0u; st->rg_slots[rg].state = RG_STATE_DONE;
+                        (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
+                                               &st->group_overflow, &st->expr_overflow);
+                        __threadfence();
+                        atomicAdd(&st->rgs_finished, 1u);
+                    } else {
+                        st->rg_slots[rg].pin_refcnt = live_sps;
+                        __threadfence();
+                        for (uint32_t s = 0u; s < nsp; ++s) {
+                            const uint32_t sp_id = rg_info.sp_base_id + s;
+                            if (s_sp_surv_cnt[s] == 0u) {
+                                RecordSkippedSp(st, sp_id, s_sp_pred_cnt[s], s_sp_bloom_cnt[s]);
+                                continue;
+                            }
+                            st->sp_slots[sp_id].surv_popcnt = s_sp_surv_cnt[s];
+                            atomicAdd(&st->sps_scheduled, 1u);
                             st->sp_slots[sp_id].state = SP_STATE_DEFERRED;
-                            (void)SipQueuePush(&st->deferred_sp_q, sp_id, hdr, d_cancel_flag, st);
+                            (void)DevRingQueuePush(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                                   &st->group_overflow, &st->expr_overflow);
                         }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
+        }
+    }
+
+    // Wave-exit exact summary flush into zero-copy MappedProgressTail (final exiting CTA).
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+        if (atomicAdd(&st->wave_ctas_exited, 1u) + 1u == gridDim.x) {
+            st->wave_ctas_exited = 0u;
+            st->wave_stop_flag = 0u;
+            uint32_t sq_in = 0u, r_d = 0u, rg_d = 0u, sp_s = 0u, sp_d = 0u;
+            const bool done = SipAllDoneDevice(st, sq_in, r_d, rg_d, sp_s, sp_d);
+            uint32_t errs = 0u;
+            if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u) errs |= kProgressErrGroupOverflow;
+            if (tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) errs |= kProgressErrExprOverflow;
+            if (tenzza_dev_atomic_load_u32(&st->device_abort_seen) != 0u) errs |= kProgressErrDeviceAbort;
+            PublishMappedProgressTail(
+                progress_tail, tenzza_dev_atomic_load_u32(&st->cq_head), rg_d + sp_d,
+                st->num_rgs + sp_s, done ? 1u : 0u, errs, sq_in, r_d,
+                static_cast<uint64_t>(st->stat_waves_executed),
+                static_cast<uint64_t>(st->stat_matched_rows),
+                static_cast<uint64_t>(st->stat_subpages_read),
+                static_cast<uint64_t>(st->stat_subpages_skipped));
         }
     }
 }
 
 // ---------------- Host Helpers ----------------
-
-inline uint64_t ComputeSipWaveMaxCycles(int32_t device_id, uint32_t wave_budget_ms) noexcept {
-    uint32_t ms = std::max<uint32_t>(kMinWaveBudgetMs, std::min<uint32_t>(kMaxWaveBudgetMs,
-        wave_budget_ms == 0u ? kDefaultWaveBudgetMs : wave_budget_ms));
-    int clock_khz = 1500000;
-    if (hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeClockRate, device_id) != hipSuccess || clock_khz <= 0) {
-        (void)hipGetLastError(); clock_khz = 1500000;
-    }
-    return static_cast<uint64_t>(clock_khz) * static_cast<uint64_t>(ms);
-}
-
-inline int32_t SipCopyOut(void *dst, const void *src, size_t bytes, bool dst_is_device,
-                          int32_t device_id, hipStream_t stream) {
-    if (bytes == 0u || dst == nullptr) return TENZZA_PRIM_OK;
-    if (!dst_is_device) { std::memcpy(dst, src, bytes); return TENZZA_PRIM_OK; }
-    if (hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
-        (void)hipGetLastError(); return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    }
-    tenzza::runtime::SyncStreamOnDevice(device_id, stream);
-    return TENZZA_PRIM_OK;
-}
 
 inline int32_t SipMapChunkDType(const TenzzaGpuSchedColChunkMeta &m) noexcept {
     if (IsVarcharInnerCodec(m.inner_codec)) return TENZZA_DTYPE_VARCHAR;
@@ -897,11 +786,13 @@ inline void FillSipMetaPair(const TenzzaGpuSchedColChunkMeta &src, uint8_t eff_l
 
 } // namespace
 
-int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg,
-                               HostIoProxy &proxy, hipStream_t s_comp, hipEvent_t wave_ev,
-                               const TenzzaGpuSchedSipProbeDesc *desc,
-                               TenzzaGpuSchedSipProbeResult *result_out) {
+int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg,
+                                 HostIoProxy &proxy, hipStream_t s_comp, hipEvent_t wave_ev,
+                                 const TenzzaGpuSchedSipProbeDesc *desc,
+                                 const SipProbeStageExtOpts *ext_opts,
+                                 TenzzaGpuSchedSipProbeResult *result_out) {
     using namespace tenzza::runtime;
+    const SipProbeStageExtOpts opts = (ext_opts != nullptr) ? *ext_opts : SipProbeStageExtOpts{};
     const uint32_t transport_kind = proxy.TransportKind();
     result_out->stats.transport_kind = transport_kind;
     auto fail = [&](int32_t code) -> int32_t { result_out->status = code; return code; };
@@ -913,6 +804,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         desc->num_probe_key_cols > kMaxFilterCols || desc->num_probe_payload_cols > kMaxPayloadCols ||
         desc->num_probe_preds > kMaxPreds || desc->num_group_keys > kMaxGroupKeys || desc->num_aggs > kMaxAggs ||
         (desc->num_aggs == 0u && desc->num_group_keys > 0u) ||
+        (opts.limit_k > 0ULL && !pair_mode && opts.order_agg_slot >= desc->num_aggs) ||
         (desc->num_rgs > 0u && (desc->num_probe_key_cols == 0u || desc->probe_key_chunks == nullptr)) ||
         (desc->num_rgs > 0u && desc->num_probe_payload_cols > 0u && desc->probe_payload_chunks == nullptr) ||
         (desc->num_probe_preds > 0u && desc->probe_preds == nullptr) ||
@@ -922,6 +814,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
                                         desc->d_ht_keys == nullptr || desc->d_ht_occupied == nullptr))) {
         return fail(TENZZA_PRIM_ERR_INVALID_ARG);
     }
+    uint32_t order_agg_idx = 0u;
     if (!pair_mode) {
         if ((desc->num_group_keys > 0u && (desc->group_key_payload_slots == nullptr || desc->out_group_keys == nullptr)) ||
             desc->aggs == nullptr || desc->out_agg_lo == nullptr) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
@@ -938,6 +831,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
                 return fail(TENZZA_PRIM_ERR_INVALID_ARG);
             }
             dst_mask |= (1u << ds);
+            if (ds == opts.order_agg_slot) order_agg_idx = a;
             if (desc->aggs[a].agg_op != TENZZA_GPUSCHED_AGG_COUNT_STAR) {
                 const uint32_t ps = desc->aggs[a].payload_col_slot;
                 if (ps >= desc->num_probe_payload_cols && !(ps == TENZZA_NO_COL && desc->d_ht_payloads != nullptr)) {
@@ -952,16 +846,16 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     if (eff_cancel != 0ULL && IsCancelTokenTriggered(eff_cancel)) return fail(TENZZA_PRIM_ERR_CANCELLED);
 
     if (desc->num_rgs == 0u) {
-        if (!pair_mode && desc->num_group_keys == 0u) {
+        if (!pair_mode && desc->num_group_keys == 0u && opts.having_expr == nullptr && opts.offset_m == 0ULL) {
             if (desc->dst_is_device != 0u) { ScopedFenceDeviceGuard dg(device_id); if (!dg.ok) return fail(TENZZA_PRIM_ERR_INVALID_ARG); }
             const uint64_t z64 = 0ULL; const int64_t zi64 = 0LL;
             for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
                 const uint32_t ds = desc->aggs[a].dst_slot;
                 const uint8_t v = (desc->aggs[a].agg_op <= TENZZA_GPUSCHED_AGG_COUNT_COL) ? 1u : 0u;
-                int32_t crc = SipCopyOut(desc->out_agg_lo[ds], &z64, 8u, desc->dst_is_device != 0u, device_id, s_comp);
+                int32_t crc = CopyWaveOutputBuffer(desc->out_agg_lo[ds], &z64, 8u, desc->dst_is_device != 0u, device_id, s_comp);
                 if (crc != TENZZA_PRIM_OK) return fail(crc);
-                if (desc->out_agg_hi && desc->out_agg_hi[ds] && (crc = SipCopyOut(desc->out_agg_hi[ds], &zi64, 8u, desc->dst_is_device != 0u, device_id, s_comp)) != TENZZA_PRIM_OK) return fail(crc);
-                if (desc->out_agg_valid && desc->out_agg_valid[ds] && (crc = SipCopyOut(desc->out_agg_valid[ds], &v, 1u, desc->dst_is_device != 0u, device_id, s_comp)) != TENZZA_PRIM_OK) return fail(crc);
+                if (desc->out_agg_hi && desc->out_agg_hi[ds] && (crc = CopyWaveOutputBuffer(desc->out_agg_hi[ds], &zi64, 8u, desc->dst_is_device != 0u, device_id, s_comp)) != TENZZA_PRIM_OK) return fail(crc);
+                if (desc->out_agg_valid && desc->out_agg_valid[ds] && (crc = CopyWaveOutputBuffer(desc->out_agg_valid[ds], &v, 1u, desc->dst_is_device != 0u, device_id, s_comp)) != TENZZA_PRIM_OK) return fail(crc);
             }
             result_out->out_row_or_group_count = 1ULL;
         }
@@ -1078,7 +972,9 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
             if (src.row_count != h_rg_slots[rg].row_count) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
             if (!IsSupportedScanAggChunk(src)) return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
             payload_chunk_offs[pc * num_rgs + rg] = src.file_offset;
-            const uint8_t eff = ResolveEffectivePayloadLayout(src, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp);
+            const uint8_t eff = opts.force_whole_rg
+                ? static_cast<uint8_t>(TZDB_SP_LAYOUT_WHOLE_RG)
+                : ResolveEffectivePayloadLayout(src, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp);
             FillSipMetaPair(src, eff, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp,
                             h_payload_metas[pc * num_rgs + rg], ext_meta.payload_chunks[pc * num_rgs + rg]);
             const uint64_t sp_need = ComputeSubPageSlotUpperBound(src, eff, h_rg_slots[rg].num_subpages, rg_max_sp_rows[rg]);
@@ -1100,14 +996,14 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         payload_slot_stride = AlignUpBytes(payload_slot_stride + payload_col_max[pc], 16ULL);
     }
 
-    std::vector<SipAggSpec> h_aggs(desc->num_aggs);
+    std::vector<WaveAggSpec> h_aggs(desc->num_aggs);
     for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
         h_aggs[a] = {desc->aggs[a].agg_op, desc->aggs[a].payload_col_slot, desc->aggs[a].dst_slot, 0u};
         if (desc->aggs[a].agg_op != TENZZA_GPUSCHED_AGG_COUNT_STAR &&
             desc->aggs[a].payload_col_slot != TENZZA_NO_COL && P > 0u) {
             const auto &pm0 = desc->probe_payload_chunks[desc->aggs[a].payload_col_slot * num_rgs];
             if (!IsVarcharInnerCodec(pm0.inner_codec) && pm0.is_floating == 0u && pm0.is_signed == 0u && pm0.elem_bytes == 8u) {
-                h_aggs[a].flags |= kSipAggFlagInputU64;
+                h_aggs[a].flags |= kWaveAggFlagInputU64;
             }
         }
     }
@@ -1133,7 +1029,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_payload_metas.size()) * sizeof(SipChunkColMeta));
     fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_preds.size()) * sizeof(SipPredSpec));
     fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_in_set_pool.size()) * sizeof(int64_t));
-    fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_aggs.size()) * sizeof(SipAggSpec));
+    fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_aggs.size()) * sizeof(WaveAggSpec));
     fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_e3_progs.size()) * sizeof(TenzzaExprProgramDesc));
     fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_e3_metas.size()) * sizeof(tenzza::expr::ExprProgramMeta));
     fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(total_subpages) * words_per_sp * sizeof(uint64_t));
@@ -1143,7 +1039,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->max_groups) * 8ULL);
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->max_groups));
     } else {
-        fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(ht_cap) * sizeof(SipGroupSlot));
+        fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(ht_cap) * sizeof(GroupHashSlot));
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->num_aggs) * ht_cap * 8ULL);
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->num_aggs) * ht_cap * 8ULL);
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->num_aggs) * ht_cap * 4ULL);
@@ -1183,6 +1079,8 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     // 4. Allocate ONE transient VRAM arena attributed to desc->query_id (100% freed before return).
     ScopedFenceDeviceGuard dev_guard(device_id);
     if (!dev_guard.ok) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+    HostMappedProgressBuf progress_buf;
+    if (!progress_buf.Init(device_id)) return fail(TENZZA_PRIM_ERR_DEVICE_ALLOC);
     const uint64_t eff_query_id = desc->query_id;
     void *arena_raw = nullptr;
     if (GetDeviceContext(device_id).Arbitrator().Alloc(eff_query_id, total_arena_bytes, TENZZA_MEM_POOL_QUERY, &arena_raw) != TENZZA_PRIM_OK || !arena_raw) {
@@ -1205,7 +1103,8 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     h_state.num_payload_cols = P; h_state.num_preds = desc->num_probe_preds; h_state.num_group_keys = desc->num_group_keys;
     h_state.num_aggs = desc->num_aggs; h_state.max_groups = desc->max_groups; h_state.ht_cap = ht_cap;
     h_state.ht_mask = ht_cap - 1u; h_state.words_per_sp = words_per_sp; h_state.num_e3_progs = static_cast<uint32_t>(h_e3_progs.size());
-    h_state.pair_mode = pair_mode ? 1u : 0u; h_state.key_slot_stride = key_slot_stride; h_state.payload_slot_stride = payload_slot_stride;
+    h_state.pair_mode = pair_mode ? 1u : 0u; h_state.fd_stripped_mask = opts.fd_stripped_mask;
+    h_state.key_slot_stride = key_slot_stride; h_state.payload_slot_stride = payload_slot_stride;
     h_state.max_inflight_key = std::min<uint32_t>(key_ring_cap, std::max<uint32_t>(K, num_key_slots * K));
     h_state.max_inflight_payload =
         (P > 0u) ? std::min<uint32_t>(payload_ring_cap, std::max<uint32_t>(P, num_payload_slots * P)) : 0u;
@@ -1217,7 +1116,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     h_state.payload_metas = bump.Alloc<SipChunkColMeta>(std::max<size_t>(1u, h_payload_metas.size()));
     h_state.preds = bump.Alloc<SipPredSpec>(std::max<size_t>(1u, h_preds.size()));
     h_state.in_set_pool = bump.Alloc<int64_t>(std::max<size_t>(1u, h_in_set_pool.size()));
-    h_state.aggs = bump.Alloc<SipAggSpec>(std::max<size_t>(1u, h_aggs.size()));
+    h_state.aggs = bump.Alloc<WaveAggSpec>(std::max<size_t>(1u, h_aggs.size()));
     h_state.e3_progs = bump.Alloc<TenzzaExprProgramDesc>(std::max<size_t>(1u, h_e3_progs.size()));
     h_state.e3_metas = bump.Alloc<tenzza::expr::ExprProgramMeta>(std::max<size_t>(1u, h_e3_metas.size()));
     h_state.sp_bitmasks = bump.Alloc<uint64_t>(static_cast<size_t>(total_subpages) * words_per_sp);
@@ -1231,7 +1130,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         h_state.pair_build_payloads = bump.Alloc<uint64_t>(desc->max_groups);
         h_state.pair_build_valid = bump.Alloc<uint8_t>(desc->max_groups);
     } else {
-        h_state.ht_slots = bump.Alloc<SipGroupSlot>(ht_cap);
+        h_state.ht_slots = bump.Alloc<GroupHashSlot>(ht_cap);
         h_state.agg_lo = bump.Alloc<uint64_t>(static_cast<size_t>(desc->num_aggs) * ht_cap);
         h_state.agg_hi = bump.Alloc<int64_t>(static_cast<size_t>(desc->num_aggs) * ht_cap);
         h_state.agg_non_null = bump.Alloc<uint32_t>(static_cast<size_t>(desc->num_aggs) * ht_cap);
@@ -1253,7 +1152,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
     if (!pair_mode) {
         init_agg_lo.assign(static_cast<size_t>(desc->num_aggs) * ht_cap, 0ULL);
         for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
-            const bool is_u64 = (h_aggs[a].flags & kSipAggFlagInputU64) != 0u;
+            const bool is_u64 = (h_aggs[a].flags & kWaveAggFlagInputU64) != 0u;
             uint64_t fill = 0ULL;
             if (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_MIN_I64)
                 fill = is_u64 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
@@ -1277,7 +1176,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         h2d(h_state.payload_metas, h_payload_metas.data(), h_payload_metas.size() * sizeof(SipChunkColMeta)) &&
         h2d(h_state.preds, h_preds.data(), h_preds.size() * sizeof(SipPredSpec)) &&
         h2d(h_state.in_set_pool, h_in_set_pool.data(), h_in_set_pool.size() * sizeof(int64_t)) &&
-        h2d(h_state.aggs, h_aggs.data(), h_aggs.size() * sizeof(SipAggSpec)) &&
+        h2d(h_state.aggs, h_aggs.data(), h_aggs.size() * sizeof(WaveAggSpec)) &&
         h2d(h_state.e3_progs, h_e3_progs.data(), h_e3_progs.size() * sizeof(TenzzaExprProgramDesc)) &&
         h2d(h_state.e3_metas, h_e3_metas.data(), h_e3_metas.size() * sizeof(tenzza::expr::ExprProgramMeta)) &&
         h2d(h_state.free_key_q.items, init_fk.data(), fk_cap * sizeof(uint32_t)) &&
@@ -1288,7 +1187,7 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         (hipMemsetAsync(h_state.sp_bitmasks, 0, static_cast<size_t>(total_subpages) * words_per_sp * sizeof(uint64_t), s_comp) == hipSuccess);
     if (upload_ok && !pair_mode) {
         upload_ok = h2d(h_state.agg_lo, init_agg_lo.data(), init_agg_lo.size() * sizeof(uint64_t)) &&
-                    (hipMemsetAsync(h_state.ht_slots, 0, static_cast<size_t>(ht_cap) * sizeof(SipGroupSlot), s_comp) == hipSuccess) &&
+                    (hipMemsetAsync(h_state.ht_slots, 0, static_cast<size_t>(ht_cap) * sizeof(GroupHashSlot), s_comp) == hipSuccess) &&
                     (hipMemsetAsync(h_state.agg_hi, 0, static_cast<size_t>(desc->num_aggs) * ht_cap * sizeof(int64_t), s_comp) == hipSuccess) &&
                     (hipMemsetAsync(h_state.agg_non_null, 0, static_cast<size_t>(desc->num_aggs) * ht_cap * sizeof(uint32_t), s_comp) == hipSuccess);
     }
@@ -1310,49 +1209,45 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
 
     const volatile uint32_t *d_cancel_flag = nullptr;
     if (eff_cancel != 0ULL) (void)tenzza_cancel_token_device_flag(eff_cancel, &d_cancel_flag);
-    const uint64_t wave_max_cycles = ComputeSipWaveMaxCycles(device_id, cfg.wave_budget_ms);
+    const uint32_t grid_blocks = ResolveWaveGridBlocks(device_id, kSipGridBlocks);
+    const uint64_t wave_max_cycles = ComputeWaveMaxCycles(device_id, cfg.wave_budget_ms);
     uint64_t ring_wait_ns = 0ULL;
-    SipProbeKernelState snap{};
+    MappedProgressTail progress{};
     int32_t run_status = TENZZA_PRIM_OK;
 
     while (true) {
         if (eff_cancel != 0ULL && IsCancelTokenTriggered(eff_cancel)) {
             proxy.SignalAbort(TENZZA_PRIM_ERR_CANCELLED); run_status = TENZZA_PRIM_ERR_CANCELLED; break;
         }
-        SipProbeWaveWorkerKernel<<<dim3(kSipGridBlocks), dim3(kSipBlockThreads), 0u, s_comp>>>(
-            d_state, proxy.DeviceHeader(), proxy.DeviceSq(), proxy.DeviceCq(), d_cancel_flag, wave_max_cycles);
+        SipProbeWaveWorkerKernel<<<dim3(grid_blocks), dim3(kSipBlockThreads), 0u, s_comp>>>(
+            d_state, proxy.DeviceHeader(), proxy.DeviceSq(), proxy.DeviceCq(),
+            progress_buf.DevicePtr(), d_cancel_flag, wave_max_cycles);
         if (hipGetLastError() != hipSuccess || hipEventRecord(wave_ev, s_comp) != hipSuccess) {
             (void)hipGetLastError(); proxy.SignalAbort(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
             run_status = TENZZA_PRIM_ERR_KERNEL_LAUNCH; break;
         }
         const int32_t wrc = WaitEventCooperative(wave_ev, eff_cancel);
         if (wrc != TENZZA_PRIM_OK) { proxy.SignalAbort(wrc); SyncStreamOnDevice(device_id, s_comp); run_status = wrc; break; }
-        if (hipMemcpyAsync(&snap, d_state, sizeof(SipProbeKernelState), hipMemcpyDeviceToHost, s_comp) != hipSuccess) {
-            (void)hipGetLastError(); run_status = TENZZA_PRIM_ERR_KERNEL_LAUNCH; break;
-        }
-        SyncStreamOnDevice(device_id, s_comp);
 
-        if (snap.expr_overflow != 0u || snap.group_overflow != 0u) {
+        // Zero-copy MappedProgressTail read (0 per-wave state D2H copies!).
+        (void)__atomic_load_n(&progress_buf.HostPtr()->wave_seq, __ATOMIC_ACQUIRE);
+        progress = *progress_buf.HostPtr();
+
+        if ((progress.error_flags & (kProgressErrGroupOverflow | kProgressErrExprOverflow)) != 0u) {
             proxy.SignalAbort(TENZZA_PRIM_ERR_OVERFLOW); run_status = TENZZA_PRIM_ERR_OVERFLOW; break;
         }
-        if (__atomic_load_n(&proxy.HostHeader()->host_abort_flag, __ATOMIC_ACQUIRE) != 0u || snap.device_abort_seen != 0u) {
+        if (__atomic_load_n(&proxy.HostHeader()->host_abort_flag, __ATOMIC_ACQUIRE) != 0u ||
+            (progress.error_flags & kProgressErrDeviceAbort) != 0u) {
             const int32_t herr = __atomic_load_n(&proxy.HostHeader()->last_host_errno, __ATOMIC_ACQUIRE);
             run_status = (herr == TENZZA_PRIM_ERR_CANCELLED || (eff_cancel != 0ULL && IsCancelTokenTriggered(eff_cancel)))
                              ? TENZZA_PRIM_ERR_CANCELLED : TENZZA_PRIM_ERR_IO;
             break;
         }
-        if (snap.rgs_finished >= num_rgs && snap.sps_finished >= snap.sps_scheduled &&
-            snap.sq_inflight_key == 0u && snap.sq_inflight_payload == 0u &&
-            snap.deferred_sp_q.head == snap.deferred_sp_q.tail &&
-            snap.ready_key_q.head == snap.ready_key_q.tail &&
-            snap.ready_payload_q.head == snap.ready_payload_q.tail) break;
+        if (progress.wave_done_flag != 0u) break;
 
-        const bool has_ready_work =
-            (snap.ready_key_q.head != snap.ready_key_q.tail) ||
-            (snap.ready_payload_q.head != snap.ready_payload_q.tail);
-        if (!has_ready_work && (snap.sq_inflight_key > 0u || snap.sq_inflight_payload > 0u)) {
+        if (progress.ready_depth == 0u && progress.sq_inflight > 0u) {
             const auto wt0 = std::chrono::steady_clock::now();
-            while (__atomic_load_n(&proxy.HostHeader()->cq_tail, __ATOMIC_ACQUIRE) == snap.cq_head &&
+            while (__atomic_load_n(&proxy.HostHeader()->cq_tail, __ATOMIC_ACQUIRE) == progress.cq_head &&
                    __atomic_load_n(&proxy.HostHeader()->host_abort_flag, __ATOMIC_ACQUIRE) == 0u) {
                 if (eff_cancel != 0ULL && IsCancelTokenTriggered(eff_cancel)) { proxy.SignalAbort(TENZZA_PRIM_ERR_CANCELLED); break; }
                 if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wt0).count() >= 200) break;
@@ -1363,24 +1258,33 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         }
     }
 
-    // 6. Quiesce stream & Host Proxy cleanly BEFORE copying results or freeing VRAM.
+    // 6. Quiesce stream & Host Proxy cleanly BEFORE finalizing outputs or freeing VRAM.
+    unsigned long long bloom_pruned = 0ULL;
+    uint32_t pair_cnt = 0u;
+    if (hipMemcpyAsync(&bloom_pruned, &d_state->stat_bloom_pruned_subpages, sizeof(bloom_pruned),
+                       hipMemcpyDeviceToHost, s_comp) != hipSuccess ||
+        (pair_mode && hipMemcpyAsync(&pair_cnt, &d_state->pair_count, sizeof(pair_cnt),
+                                     hipMemcpyDeviceToHost, s_comp) != hipSuccess)) {
+        (void)hipGetLastError();
+        if (run_status == TENZZA_PRIM_OK) run_status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    }
     SyncStreamOnDevice(device_id, s_comp);
     comp_sync.MarkSynced();
     const ProxySessionSummary psum = proxy.EndQuerySession();
-    result_out->stats = {static_cast<uint64_t>(snap.stat_waves_executed), static_cast<uint64_t>(snap.stat_subpages_read),
-                         static_cast<uint64_t>(snap.stat_subpages_skipped), psum.coalesced_ios, ring_wait_ns,
+    result_out->stats = {progress.waves_executed, progress.subpages_read,
+                         progress.subpages_skipped, psum.coalesced_ios, ring_wait_ns,
                          psum.spill_bytes, psum.unspill_bytes, total_arena_bytes, transport_kind, psum.io_error_count};
-    result_out->matched_rows = static_cast<uint64_t>(snap.stat_matched_rows);
-    result_out->bloom_pruned_subpages = static_cast<uint64_t>(snap.stat_bloom_pruned_subpages);
+    result_out->matched_rows = progress.rows_processed;
+    result_out->bloom_pruned_subpages = static_cast<uint64_t>(bloom_pruned);
     if (run_status != TENZZA_PRIM_OK) { arena_owner.reset(); return fail(run_status); }
 
-    // 7. Copy out matched pairs or fused aggregates.
+    // 7. Copy out matched pairs or GPU-compacted fused aggregates (zero full-HT D2H!).
     auto emit_buf = [&](void *dst, const void *src, size_t nbytes) -> bool {
-        if (SipCopyOut(dst, src, nbytes, desc->dst_is_device != 0u, device_id, s_comp) == TENZZA_PRIM_OK) return true;
+        if (CopyWaveOutputBuffer(dst, src, nbytes, desc->dst_is_device != 0u, device_id, s_comp) == TENZZA_PRIM_OK) return true;
         arena_owner.reset(); return false;
     };
     if (pair_mode) {
-        const size_t out_n = snap.pair_count;
+        const size_t out_n = pair_cnt;
         if (out_n > desc->max_groups) { arena_owner.reset(); return fail(TENZZA_PRIM_ERR_OVERFLOW); }
         result_out->out_row_or_group_count = static_cast<uint64_t>(out_n);
         if (out_n > 0u) {
@@ -1398,51 +1302,54 @@ int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig
         arena_owner.reset(); return fail(TENZZA_PRIM_OK);
     }
 
-    std::vector<SipGroupSlot> h_ht(ht_cap);
-    std::vector<uint64_t> h_agg_lo(static_cast<size_t>(desc->num_aggs) * ht_cap);
-    std::vector<int64_t> h_agg_hi(static_cast<size_t>(desc->num_aggs) * ht_cap);
-    std::vector<uint32_t> h_agg_nn(static_cast<size_t>(desc->num_aggs) * ht_cap);
-    const bool d2h_ok =
-        (hipMemcpyAsync(h_ht.data(), h_state.ht_slots, h_ht.size() * sizeof(SipGroupSlot), hipMemcpyDeviceToHost, s_comp) == hipSuccess) &&
-        (hipMemcpyAsync(h_agg_lo.data(), h_state.agg_lo, h_agg_lo.size() * 8u, hipMemcpyDeviceToHost, s_comp) == hipSuccess) &&
-        (hipMemcpyAsync(h_agg_hi.data(), h_state.agg_hi, h_agg_hi.size() * 8u, hipMemcpyDeviceToHost, s_comp) == hipSuccess) &&
-        (hipMemcpyAsync(h_agg_nn.data(), h_state.agg_non_null, h_agg_nn.size() * 4u, hipMemcpyDeviceToHost, s_comp) == hipSuccess);
-    SyncStreamOnDevice(device_id, s_comp);
-    if (!d2h_ok) { (void)hipGetLastError(); arena_owner.reset(); return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH); }
+    GpuHtFinalizeParams fp{};
+    fp.device_id = device_id; fp.stream = s_comp;
+    fp.d_ht_slots = h_state.ht_slots; fp.d_agg_lo = h_state.agg_lo;
+    fp.d_agg_hi = h_state.agg_hi; fp.d_agg_nn = h_state.agg_non_null;
+    fp.ht_cap = ht_cap; fp.num_group_keys = desc->num_group_keys;
+    fp.num_aggs = desc->num_aggs; fp.max_groups = desc->max_groups;
+    fp.h_aggs = h_aggs.data(); fp.dst_is_device = (desc->dst_is_device != 0u);
+    fp.limit_k = opts.limit_k; fp.offset_m = opts.offset_m;
+    fp.order_agg_idx = order_agg_idx; fp.order_desc = opts.order_desc;
+    fp.having_expr = opts.having_expr;
+    fp.out_group_keys = desc->out_group_keys; fp.out_group_key_valid = desc->out_group_key_valid;
+    fp.out_agg_lo = desc->out_agg_lo; fp.out_agg_hi = desc->out_agg_hi; fp.out_agg_valid = desc->out_agg_valid;
 
-    std::vector<uint32_t> active_slots;
-    if (desc->num_group_keys == 0u) active_slots.push_back(0u);
-    else for (uint32_t s = 0u; s < ht_cap; ++s) if (h_ht[s].state == 2u) active_slots.push_back(s);
-    if (active_slots.size() > desc->max_groups) { arena_owner.reset(); return fail(TENZZA_PRIM_ERR_OVERFLOW); }
-
-    const size_t out_n = active_slots.size();
-    result_out->out_row_or_group_count = static_cast<uint64_t>(out_n);
-    if (out_n > 0u) {
-        for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
-            std::vector<int64_t> ck(out_n); std::vector<uint8_t> cv(out_n);
-            for (size_t i = 0u; i < out_n; ++i) {
-                ck[i] = h_ht[active_slots[i]].keys[k];
-                cv[i] = ((h_ht[active_slots[i]].key_valid_mask >> k) & 1u) ? 1u : 0u;
-            }
-            if (!emit_buf(desc->out_group_keys[k], ck.data(), out_n * 8u)) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
-            if (desc->out_group_key_valid && desc->out_group_key_valid[k] && !emit_buf(desc->out_group_key_valid[k], cv.data(), out_n)) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
-        }
-        for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
-            const uint32_t ds = desc->aggs[a].dst_slot;
-            const bool is_cnt = (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR || desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
-            std::vector<uint64_t> clo(out_n, 0ULL); std::vector<int64_t> chi(out_n, 0LL); std::vector<uint8_t> cval(out_n, 0u);
-            for (size_t i = 0u; i < out_n; ++i) {
-                const uint32_t idx = a * ht_cap + active_slots[i];
-                const bool valid = is_cnt || (h_agg_nn[idx] > 0u);
-                cval[i] = valid ? 1u : 0u; clo[i] = valid ? h_agg_lo[idx] : 0ULL; chi[i] = valid ? h_agg_hi[idx] : 0LL;
-            }
-            if (!emit_buf(desc->out_agg_lo[ds], clo.data(), out_n * 8u)) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
-            if (desc->out_agg_hi && desc->out_agg_hi[ds] && !emit_buf(desc->out_agg_hi[ds], chi.data(), out_n * 8u)) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
-            if (desc->out_agg_valid && desc->out_agg_valid[ds] && !emit_buf(desc->out_agg_valid[ds], cval.data(), out_n)) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
+    const uint32_t ord_op = desc->aggs[order_agg_idx].agg_op;
+    const bool ord_is_cnt = (ord_op == TENZZA_GPUSCHED_AGG_COUNT_STAR || ord_op == TENZZA_GPUSCHED_AGG_COUNT_COL);
+    if (!ord_is_cnt) {
+        const uint32_t ps = desc->aggs[order_agg_idx].payload_col_slot;
+        if (ps != TENZZA_NO_COL && P > 0u) {
+            const auto &om0 = desc->probe_payload_chunks[ps * num_rgs];
+            fp.ord_col_signed = (om0.is_signed != 0u);
+            fp.ord_col_u64 = (h_aggs[order_agg_idx].flags & kWaveAggFlagInputU64) != 0u;
         }
     }
+    for (uint32_t k = 0u; k < desc->num_group_keys; ++k) {
+        const uint32_t ks = desc->group_key_payload_slots[k];
+        if (ks == TENZZA_NO_COL) {
+            fp.key_types[k] = TopNKeyTypeInfo{1u, 0u, 8u};
+        } else {
+            const auto &km0 = desc->probe_payload_chunks[ks * num_rgs];
+            fp.key_types[k] = IsVarcharInnerCodec(km0.inner_codec)
+                                  ? TopNKeyTypeInfo{0u, 0u, 8u}
+                                  : TopNKeyTypeInfo{km0.is_signed, km0.is_floating, km0.elem_bytes};
+        }
+    }
+
+    uint64_t out_n = 0ULL;
+    const int32_t fin_rc = FinalizeGroupHtOnGpu(fp, out_n);
     arena_owner.reset();
+    if (fin_rc != TENZZA_PRIM_OK) return fail(fin_rc);
+    result_out->out_row_or_group_count = out_n;
     return fail(TENZZA_PRIM_OK);
+}
+
+int32_t RunSipProbeWaveSession(int32_t device_id, const TenzzaGpuSchedulerConfig &cfg,
+                               HostIoProxy &proxy, hipStream_t s_comp, hipEvent_t wave_ev,
+                               const TenzzaGpuSchedSipProbeDesc *desc,
+                               TenzzaGpuSchedSipProbeResult *result_out) {
+    return RunSipProbeWaveSessionEx(device_id, cfg, proxy, s_comp, wave_ev, desc, nullptr, result_out);
 }
 
 } // namespace tenzza::pipeline::gpu_sched

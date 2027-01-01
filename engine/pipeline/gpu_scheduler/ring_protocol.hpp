@@ -19,13 +19,20 @@ constexpr uint32_t kDefaultWaveBudgetMs = 3u;
 constexpr uint32_t kMinWaveBudgetMs = 1u;
 constexpr uint32_t kMaxWaveBudgetMs = 10u;
 constexpr uint32_t kQueueEmptySentinel = 0xFFFFFFFFu;
+constexpr uint32_t kMorselExitSentinel = 0xFFFFFFFEu;
 constexpr uint32_t kMaxFilterCols = 16u;
 constexpr uint32_t kMaxPayloadCols = 16u;
+constexpr uint32_t kMaxMorselCols = 16u;
 constexpr uint32_t kMaxPreds = 32u;
 constexpr uint32_t kMaxGroupKeys = 4u;
 constexpr uint32_t kMaxAggs = 16u;
 constexpr uint64_t kCoalesceMaxGapBytes = 4096ULL;
 constexpr uint64_t kCoalesceMaxSpanBytes = 4ULL << 20;
+
+// Bit flags carried in MappedProgressTail::error_flags.
+constexpr uint32_t kProgressErrGroupOverflow = 1u << 0u;
+constexpr uint32_t kProgressErrExprOverflow = 1u << 1u;
+constexpr uint32_t kProgressErrDeviceAbort = 1u << 2u;
 
 enum GpuIoOpcode : uint32_t {
     OP_NONE = 0u,
@@ -150,6 +157,83 @@ struct DeviceRingQueue {
     uint32_t _pad;
 };
 
+// Unified morsel lifecycle states across COLD_SUBPAGE, COLD_WHOLE_RG, WARM_STORE_REF, SPILL_SLAB.
+enum MorselSlotState : uint32_t {
+    MORSEL_STATE_FREE = 0u,
+    MORSEL_STATE_IN_FLIGHT = 1u,
+    MORSEL_STATE_READY = 2u,
+    MORSEL_STATE_PROCESSING = 3u,
+    MORSEL_STATE_DONE = 4u
+};
+
+// Task kinds carried by ReadyMorselQueue / DeviceMorselSlot.
+enum ReadyMorselTaskKind : uint32_t {
+    MORSEL_TASK_NONE = 0u,
+    MORSEL_TASK_PAYLOAD = 1u,
+    MORSEL_TASK_FILTER = 2u,
+    MORSEL_TASK_STAGE_COMPUTE = 3u,
+    MORSEL_TASK_EXIT = kMorselExitSentinel
+};
+
+// Unified device-resident morsel descriptor generalizing DeviceChunkTable slots
+// across COLD_SUBPAGE, COLD_WHOLE_RG, WARM_STORE_REF (zero-I/O GPU resident column
+// pointers), and SPILL_SLAB morsels. Matches StageEmitter::EmitWaveKernel() ABI bit-for-bit.
+struct alignas(16) DeviceMorselSlot {
+    uint32_t morsel_kind;                      /* TenzzaGpuSchedMorselKind (0..3) */
+    uint32_t rg_index;                         /* Row-group or partition index */
+    uint32_t subpage_index;                    /* Sub-page index (0 for whole-RG / warm ref) */
+    uint32_t state;                            /* MorselSlotState */
+    uint64_t row_offset;                       /* Global/RG starting row offset */
+    uint32_t row_count;                        /* Rows in this morsel */
+    uint32_t num_cols;                         /* Active columns (<= kMaxMorselCols) */
+    uint32_t pool_slot_idx;                    /* VRAM pool slot or kQueueEmptySentinel */
+    uint32_t pin_refcnt;                       /* Atomic pin refcount */
+    uint32_t cols_pending;                     /* Atomic remaining CQE columns */
+    uint32_t task_kind;                        /* ReadyMorselTaskKind */
+    uint64_t col_ptrs[kMaxMorselCols];         /* Device data pointers (flat/decoded/resident) */
+    uint64_t col_valid_ptrs[kMaxMorselCols];   /* Optional device validity bitmask pointers */
+    uint64_t col_offs_ptrs[kMaxMorselCols];    /* Optional VARCHAR offsets / segment pointers */
+    uint64_t col_lens_ptrs[kMaxMorselCols];    /* Optional VARCHAR lengths / RLE prefix pointers */
+    uint8_t  col_storage_kinds[kMaxMorselCols];/* TenzzaColumnStorageKind per column */
+    uint8_t  col_dtypes[kMaxMorselCols];       /* TenzzaDType per column */
+    uint64_t active_mask_ptr;                  /* Optional surviving-row bitmask device pointer */
+    uint64_t _pad_tail;                        /* Explicit tail padding to 608 bytes */
+};
+static_assert(sizeof(DeviceMorselSlot) == 608u, "DeviceMorselSlot must be 608 bytes");
+
+// Compatibility alias for generalized DeviceChunkTable consumers.
+using DeviceChunkSlot = DeviceMorselSlot;
+
+// 64-byte cacheline-aligned zero-copy host-mapped progress tail written exclusively
+// by Block 0 / wave-exit flush so host polls progress without full-state D2H copies.
+struct alignas(64) MappedProgressTail {
+    uint32_t cq_head;               /* Latest CQE index consumed by CTA 0 */
+    uint32_t morsels_completed;     /* Completed morsels */
+    uint32_t morsels_total;         /* Scheduled / total morsels */
+    uint32_t wave_done_flag;        /* 1 when all work completed or aborted */
+    uint32_t error_flags;           /* kProgressErr* bitmask */
+    uint32_t sq_inflight;           /* Total SQEs currently in flight */
+    uint32_t ready_depth;           /* Snapshot of VRAM ready queue depth */
+    uint32_t wave_seq;              /* Monotonic sequence published with release */
+    uint64_t waves_executed;        /* Cumulative waves executed */
+    uint64_t rows_processed;        /* Cumulative rows processed / matched */
+    uint64_t subpages_read;         /* Cumulative sub-pages read */
+    uint64_t subpages_skipped;      /* Cumulative sub-pages skipped */
+};
+static_assert(sizeof(MappedProgressTail) == 64u, "MappedProgressTail must be 64 bytes");
+
+// VRAM-resident lock-free bounded SPMC/MPMC ring holding ready DeviceMorselSlot indices
+// for worker CTAs 1..gridDim.x-1 (zero PCIe mapped-memory polling by worker CTAs).
+// Matches StageEmitter::EmitWaveKernel() ABI bit-for-bit.
+struct alignas(8) ReadyMorselQueue {
+    uint32_t *items;           /* Ring buffer in GPU VRAM [cap_mask + 1] */
+    uint32_t head;             /* Consumer pop cursor */
+    uint32_t tail;             /* Producer push cursor */
+    uint32_t cap_mask;         /* Power-of-2 capacity - 1 */
+    uint32_t wave_stop_flag;   /* Set to 1 by Block 0 when wave slice or query ends */
+};
+static_assert(sizeof(ReadyMorselQueue) == 24u, "ReadyMorselQueue must be 24 bytes");
+
 inline uint64_t AlignUpBytes(uint64_t val, uint64_t align) noexcept {
     return (val + (align - 1ULL)) & ~(align - 1ULL);
 }
@@ -163,6 +247,18 @@ inline uint32_t NextPow2U32(uint32_t v) noexcept {
     v |= v >> 8u;
     v |= v >> 16u;
     return v + 1u;
+}
+
+inline uint32_t EncodeReadyMorselItem(uint32_t task_kind, uint32_t item_id) noexcept {
+    return ((task_kind & 0xFu) << 28u) | (item_id & 0x0FFFFFFFu);
+}
+
+inline uint32_t DecodeReadyMorselKind(uint32_t raw) noexcept {
+    return (raw >> 28u) & 0xFu;
+}
+
+inline uint32_t DecodeReadyMorselId(uint32_t raw) noexcept {
+    return raw & 0x0FFFFFFFu;
 }
 
 } // namespace tenzza::pipeline::gpu_sched

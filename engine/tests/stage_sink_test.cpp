@@ -1367,6 +1367,184 @@ void TestPerfGateCodegenInvariants() {
     }
 }
 
+void AssertWavePortable(const std::string &src) {
+    assert(src.find("cudaMalloc") == std::string::npos);
+    assert(src.find("cudaFree") == std::string::npos);
+    assert(src.find("cudaMemcpy") == std::string::npos);
+    assert(src.find("cudaStream") == std::string::npos);
+    assert(src.find("__ballot_sync(0xffffffff") == std::string::npos);
+    assert(src.find("__shfl_sync") == std::string::npos);
+    assert(src.find("__syncwarp") == std::string::npos);
+    assert(src.find("struct alignas(16) DeviceMorselSlot") != std::string::npos);
+    assert(src.find("struct alignas(8) ReadyMorselQueue") != std::string::npos);
+    assert(src.find("ready_morsel_q->head") != std::string::npos);
+    assert(src.find("ready_morsel_q->tail") != std::string::npos);
+    assert(src.find("ready_morsel_q->wave_stop_flag") != std::string::npos);
+    assert(src.find("const DeviceMorselSlot& _ms = d_morsels[_slot_idx];") != std::string::npos);
+    assert(src.find("_ws_flat[_c].data = reinterpret_cast<const void*>(_ms.col_ptrs[_c]);") != std::string::npos);
+    assert(src.find("d_morsels_completed") != std::string::npos);
+    assert(src.find("d_rows_processed") != std::string::npos);
+}
+
+void TestEmitWaveKernel() {
+    CudaHipDialect dialect;
+    StageEmitter emitter(dialect);
+
+    // 1. EXPR_PROJECT computed expression `a * (1.0 - b)`: persistent wave vs single-shot.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::EXPR_PROJECT;
+        ir.columns = {
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 1u, 0u, 0u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 1u, 0u, 1u, 0u, kStageNoReg, 0u},
+        };
+        ir.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_F64),
+            MakeColInstr(1u, 1u, TENZZA_DTYPE_F64),
+            {TENZZA_EOP_CONSTANT, 2u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0x3FF0000000000000ULL, 0u, {}},
+            {TENZZA_EOP_SUBTRACT, 3u, 2u, 1u, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+            {TENZZA_EOP_MULTIPLY, 4u, 0u, 3u, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+        };
+        ir.sink.kind = StageKind::EXPR_PROJECT;
+        ir.sink.num_project_cols = 1u;
+        ir.sink.project_regs[0] = 4u;
+        ir.sink.project_dtypes[0] = TENZZA_DTYPE_F64;
+
+        StageEmitResult wres{};
+        assert(StageEmitter::EmitWaveKernel(ir, dialect, wres, true) && wres.ok);
+        assert(wres.entry_name.rfind("tenzza_stage_wave_k_", 0u) == 0u);
+        AssertWavePortable(wres.source);
+
+        StageEmitResult sres{};
+        assert(StageEmitter::EmitWaveKernel(ir, dialect, sres, false) && sres.ok);
+        assert(sres.entry_name.rfind("tenzza_stage_k_", 0u) == 0u);
+        assert(sres.source.find("ReadyMorselQueue") == std::string::npos);
+        assert(sres.source.find("DeviceMorselSlot") == std::string::npos);
+        AssertPortableSource(sres.source);
+    }
+
+    // 2. AGG_UNGROUPED (SUM(a * (1 - b))): block_finalize stays outside persistent while(true) loop!
+    {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_UNGROUPED;
+        ir.columns = {
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_F64, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u},
+        };
+        ir.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_F64),
+            MakeColInstr(1u, 1u, TENZZA_DTYPE_F64),
+            {TENZZA_EOP_CONSTANT, 2u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0x3FF0000000000000ULL, 0u, {}},
+            {TENZZA_EOP_SUBTRACT, 3u, 2u, 1u, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+            {TENZZA_EOP_MULTIPLY, 4u, 0u, 3u, kStageNoReg, TENZZA_DTYPE_F64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+        };
+        ir.sink.kind = StageKind::AGG_UNGROUPED;
+        ir.sink.agg_mode = StageAggMode::UNGROUPED_A0;
+        ir.sink.num_aggs = 2u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_COUNT_STAR, TENZZA_DTYPE_I64, TENZZA_DTYPE_I64, kStageNoReg, 0u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+        ir.sink.aggs[1] = {TENZZA_AGG_OP_SUM_F64, TENZZA_DTYPE_F64, TENZZA_DTYPE_F64, 4u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        StageEmitResult wres{};
+        assert(StageEmitter::EmitWaveKernel(ir, dialect, wres, true) && wres.ok);
+        AssertWavePortable(wres.source);
+        const std::size_t done_pos = wres.source.find("d_morsels_completed");
+        const std::size_t part_pos = wres.source.find("d_partials[");
+        assert(done_pos != std::string::npos && part_pos != std::string::npos && part_pos > done_pos);
+    }
+
+    // 3. AGG_GROUPED with VARCHAR_DICT_REF key + DECIMAL128 (I128) agg + ProbeBrick join.
+    {
+        StageIR ir{};
+        ir.kind = StageKind::AGG_GROUPED;
+        ir.columns = {
+            {TENZZA_DTYPE_U32, StageSourceKind::VARCHAR_DICT_REF, 1u, 0u, 0u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 1u, 0u, kStageNoReg, 0u},
+            {TENZZA_DTYPE_I128, StageSourceKind::FLAT, 1u, 0u, 2u, 0u, kStageNoReg, 0u},
+        };
+        ir.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_U32),
+            MakeColInstr(1u, 1u, TENZZA_DTYPE_I64),
+            MakeColInstr(2u, 2u, TENZZA_DTYPE_I128),
+        };
+        StageProbeStep pr{};
+        pr.kind = StageProbeKind::SEMI;
+        pr.build_table_id = 1u;
+        pr.num_keys = 1u;
+        pr.key_regs[0] = 1u;
+        pr.key_dtypes[0] = TENZZA_DTYPE_I64;
+        ir.probes.push_back(pr);
+        ir.sink.kind = StageKind::AGG_GROUPED;
+        ir.sink.agg_mode = StageAggMode::GLOBAL_HASH;
+        ir.sink.num_keys = 1u;
+        ir.sink.key_regs[0] = 0u;
+        ir.sink.key_dtypes[0] = TENZZA_DTYPE_U32;
+        ir.sink.key_is_dict_u32[0] = 1u;
+        ir.sink.num_aggs = 1u;
+        ir.sink.aggs[0] = {TENZZA_AGG_OP_SUM_I128, TENZZA_DTYPE_I128, TENZZA_DTYPE_I128, 2u, 1u, 0u, 0u, 0u, TENZZA_AGG_VAL_IDENTITY, {}};
+
+        StageIR canon{}; StageLiteralBindings lits{}; StageSignature sig{}; std::string err;
+        assert(CanonicalizeStageIR(ir, canon, lits, sig, err));
+        const auto wres = emitter.EmitWaveKernel(canon, sig, true);
+        assert(wres.ok && wres.entry_name == ("tenzza_stage_wave_k_" + sig.FormatHex()));
+        AssertWavePortable(wres.source);
+        assert(wres.source.find("probeGlobal") != std::string::npos);
+        assert(wres.source.find("d_probes") != std::string::npos);
+    }
+
+    // 4. FILTER_BITMASK + TOPN_BLOCK in persistent wave mode.
+    {
+        StageIR fir{};
+        fir.kind = StageKind::FILTER_BITMASK;
+        fir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        fir.instrs = {
+            MakeColInstr(0u, 0u, TENZZA_DTYPE_I64),
+            {TENZZA_EOP_CONSTANT, 1u, kStageNoReg, kStageNoReg, kStageNoReg, TENZZA_DTYPE_I64, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 10LL, 0ULL, 0u, {}},
+            {TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, kStageNoReg, TENZZA_DTYPE_BOOL, 0u, 0u,
+             kStageInvalidLoadId, kStageNoSlot, 0LL, 0ULL, 0u, {}},
+        };
+        fir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, 2u, kStageNoSlot, 0u, 0u});
+        fir.sink.kind = StageKind::FILTER_BITMASK;
+        StageEmitResult fres{};
+        assert(StageEmitter::EmitWaveKernel(fir, dialect, fres, true) && fres.ok);
+        AssertWavePortable(fres.source);
+
+        StageIR tir{};
+        tir.kind = StageKind::TOPN_BLOCK;
+        tir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        tir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        tir.sink.kind = StageKind::TOPN_BLOCK;
+        tir.sink.limit_k = 16u;
+        tir.sink.num_order_keys = 1u;
+        tir.sink.order_keys[0] = {0u, 0u, 0u, 0u, TENZZA_DTYPE_I64};
+        StageEmitResult tres{};
+        assert(StageEmitter::EmitWaveKernel(tir, dialect, tres, true) && tres.ok);
+        AssertWavePortable(tres.source);
+        assert(tres.source.find("thr_full") != std::string::npos);
+    }
+
+    // 5. Non-CUDA_HIP dialect fails closed on emit_persistent_wave_loop = true.
+    {
+        StubMetalDialect fake_metal;
+        StageIR ir{};
+        ir.kind = StageKind::EXPR_PROJECT;
+        ir.columns = {{TENZZA_DTYPE_I64, StageSourceKind::FLAT, 0u, 0u, 0u, 0u, kStageNoReg, 0u}};
+        ir.instrs = {MakeColInstr(0u, 0u, TENZZA_DTYPE_I64)};
+        ir.sink.kind = StageKind::EXPR_PROJECT;
+        ir.sink.num_project_cols = 1u;
+        ir.sink.project_regs[0] = 0u;
+        ir.sink.project_dtypes[0] = TENZZA_DTYPE_I64;
+        StageEmitResult mres{};
+        assert(!StageEmitter::EmitWaveKernel(ir, fake_metal, mres, true) && !mres.ok);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1381,6 +1559,7 @@ int main() {
     TestOp2SkewResistantParity();
     TestPostAggFinalizeAndMultiSink();
     TestPerfGateCodegenInvariants();
+    TestEmitWaveKernel();
     std::puts("stage_sink_test: ALL PASSED");
     return 0;
 }
