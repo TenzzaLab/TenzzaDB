@@ -8,6 +8,7 @@
 
 #include "tenzza_storage_api.h"
 #include "common/port/gpu_qualifiers.hpp"
+#include "common/semantics/duckdb_semantics.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -376,6 +377,300 @@ TENZZA_HD TENZZA_FORCEINLINE bool FixedRowEq(const uint8_t *data, uint32_t elem_
     std::memcpy(&b0, pb, 8u);
     std::memcpy(&b1, pb + 8u, 8u);
     return a0 == b0 && a1 == b1;
+}
+
+// ============================================================================
+// Pure-Host Parquet Split-Block Bloom + xxHash64 & LZ4_RAW/TZMB Metadata Decode
+// ============================================================================
+
+inline uint64_t SplitBlockRotl64(uint64_t x, int r) noexcept {
+    return (x << r) | (x >> (64 - r));
+}
+
+inline uint64_t SplitBlockXxHash64Round(uint64_t acc, uint64_t input) noexcept {
+    constexpr uint64_t kP1 = 11400714785074694791ULL;
+    constexpr uint64_t kP2 = 14029467366897019727ULL;
+    acc += input * kP2;
+    acc = SplitBlockRotl64(acc, 31);
+    acc *= kP1;
+    return acc;
+}
+
+inline uint64_t SplitBlockXxHash64MergeRound(uint64_t acc, uint64_t val) noexcept {
+    constexpr uint64_t kP1 = 11400714785074694791ULL;
+    constexpr uint64_t kP4 = 9650029242287828579ULL;
+    val = SplitBlockXxHash64Round(0ULL, val);
+    acc ^= val;
+    acc = acc * kP1 + kP4;
+    return acc;
+}
+
+// Bit-exact match with extension/src/storage/split_block_bloom.hpp ParquetXxHash64.
+inline uint64_t ParquetXxHash64Host(const uint8_t *data, size_t len, uint64_t seed = 0ULL) noexcept {
+    constexpr uint64_t kP1 = 11400714785074694791ULL;
+    constexpr uint64_t kP2 = 14029467366897019727ULL;
+    constexpr uint64_t kP3 = 1609587929392839161ULL;
+    constexpr uint64_t kP4 = 9650029242287828579ULL;
+    constexpr uint64_t kP5 = 2870177450012600261ULL;
+    const uint8_t *p = data;
+    const uint8_t *const end = data + len;
+    uint64_t h64 = 0ULL;
+    if (len >= 32u) {
+        const uint8_t *const limit = end - 32u;
+        uint64_t v1 = seed + kP1 + kP2;
+        uint64_t v2 = seed + kP2;
+        uint64_t v3 = seed;
+        uint64_t v4 = seed - kP1;
+        do {
+            v1 = SplitBlockXxHash64Round(v1, ReadU64Le(p)); p += 8;
+            v2 = SplitBlockXxHash64Round(v2, ReadU64Le(p)); p += 8;
+            v3 = SplitBlockXxHash64Round(v3, ReadU64Le(p)); p += 8;
+            v4 = SplitBlockXxHash64Round(v4, ReadU64Le(p)); p += 8;
+        } while (p <= limit);
+        h64 = SplitBlockRotl64(v1, 1) + SplitBlockRotl64(v2, 7) +
+              SplitBlockRotl64(v3, 12) + SplitBlockRotl64(v4, 18);
+        h64 = SplitBlockXxHash64MergeRound(h64, v1);
+        h64 = SplitBlockXxHash64MergeRound(h64, v2);
+        h64 = SplitBlockXxHash64MergeRound(h64, v3);
+        h64 = SplitBlockXxHash64MergeRound(h64, v4);
+    } else {
+        h64 = seed + kP5;
+    }
+    h64 += static_cast<uint64_t>(len);
+    while (p + 8 <= end) {
+        const uint64_t k1 = SplitBlockXxHash64Round(0ULL, ReadU64Le(p));
+        h64 ^= k1;
+        h64 = SplitBlockRotl64(h64, 27) * kP1 + kP4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h64 ^= static_cast<uint64_t>(ReadU32Le(p)) * kP1;
+        h64 = SplitBlockRotl64(h64, 23) * kP2 + kP3;
+        p += 4;
+    }
+    while (p < end) {
+        h64 ^= static_cast<uint64_t>(*p) * kP5;
+        h64 = SplitBlockRotl64(h64, 11) * kP1;
+        ++p;
+    }
+    h64 ^= h64 >> 33;
+    h64 *= kP2;
+    h64 ^= h64 >> 29;
+    h64 *= kP3;
+    h64 ^= h64 >> 32;
+    return h64;
+}
+
+inline bool SplitBlockBloomCheckHashHost(const uint8_t *blocks_bytes, uint32_t num_blocks,
+                                         uint64_t h) noexcept {
+    if (!blocks_bytes || num_blocks == 0u) return true;
+    static constexpr uint32_t kSalt[8] = {
+        0x47b6137bu, 0x44974d91u, 0x8824ad5bu, 0xa2b7289du,
+        0x705495c7u, 0x2df1424bu, 0x9efc4947u, 0x5c6bfb31u
+    };
+    const uint32_t block_idx = static_cast<uint32_t>(
+        ((h >> 32u) * static_cast<uint64_t>(num_blocks)) >> 32u);
+    const uint32_t key = static_cast<uint32_t>(h);
+    const uint8_t *blk = blocks_bytes + static_cast<size_t>(block_idx) * 32u;
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t word = ReadU32Le(blk + static_cast<size_t>(i) * 4u);
+        const uint32_t bit = 1u << ((key * kSalt[i]) >> 27u);
+        if ((word & bit) == 0u) return false;
+    }
+    return true;
+}
+
+// Pure header-only LZ4 raw block decompressor (zero external library deps; host-portable).
+inline bool DecompressLz4RawBlockHost(const uint8_t *src, size_t src_len,
+                                      uint8_t *dst, size_t dst_len) noexcept {
+    if (dst_len == 0u) return src_len == 0u;
+    if (!src || !dst || src_len == 0u) return false;
+    size_t sp = 0u;
+    size_t dp = 0u;
+    while (sp < src_len) {
+        const uint8_t token = src[sp++];
+        size_t lit_len = static_cast<size_t>(token >> 4u);
+        if (lit_len == 15u) {
+            while (true) {
+                if (sp >= src_len) return false;
+                const uint8_t s = src[sp++];
+                lit_len += s;
+                if (s != 255u) break;
+            }
+        }
+        if (lit_len > src_len - sp || lit_len > dst_len - dp) return false;
+        if (lit_len > 0u) {
+            std::memcpy(dst + dp, src + sp, lit_len);
+            sp += lit_len;
+            dp += lit_len;
+        }
+        if (sp == src_len) break;
+        if (src_len - sp < 2u) return false;
+        const size_t offset = static_cast<size_t>(src[sp]) |
+                              (static_cast<size_t>(src[sp + 1u]) << 8u);
+        sp += 2u;
+        if (offset == 0u || offset > dp) return false;
+        size_t match_len = static_cast<size_t>(token & 0x0Fu) + 4u;
+        if ((token & 0x0Fu) == 15u) {
+            while (true) {
+                if (sp >= src_len) return false;
+                const uint8_t s = src[sp++];
+                match_len += s;
+                if (s != 255u) break;
+            }
+        }
+        if (match_len > dst_len - dp) return false;
+        size_t mp = dp - offset;
+        for (size_t k = 0u; k < match_len; ++k) {
+            dst[dp++] = dst[mp++];
+        }
+    }
+    return dp == dst_len;
+}
+
+// Pure header-only TZMB metadata blob decompressor (supports NONE and LZ4_RAW blocks).
+inline bool DecompressTzmbMetadataHost(uint8_t outer_codec, const uint8_t *src, size_t src_len,
+                                       uint8_t *dst, size_t dst_len) noexcept {
+    if (dst_len == 0u) return true;
+    if (!src || !dst) return false;
+    if (outer_codec == TENZZA_CODEC_NONE) {
+        if (src_len != dst_len) return false;
+        std::memcpy(dst, src, dst_len);
+        return true;
+    }
+    if (src_len < sizeof(TzdbOuterFrameHeader)) return false;
+    TzdbOuterFrameHeader fh{};
+    std::memcpy(&fh, src, sizeof(fh));
+    if (fh.magic != TZDB_OUTER_FRAME_MAGIC || fh.num_blocks == 0u ||
+        fh.uncompressed_bytes != dst_len) {
+        return false;
+    }
+    const uint64_t hdr_bytes =
+        sizeof(TzdbOuterFrameHeader) +
+        static_cast<uint64_t>(fh.num_blocks) * sizeof(TzdbOuterBlockDesc);
+    if (hdr_bytes > src_len) return false;
+    const size_t pay_avail = src_len - static_cast<size_t>(hdr_bytes);
+    const uint8_t *pay_base = src + hdr_bytes;
+    size_t out_pos = 0u;
+    for (uint32_t b = 0u; b < fh.num_blocks; ++b) {
+        TzdbOuterBlockDesc bd{};
+        std::memcpy(&bd, src + sizeof(TzdbOuterFrameHeader) +
+                             static_cast<size_t>(b) * sizeof(TzdbOuterBlockDesc),
+                    sizeof(bd));
+        if (static_cast<size_t>(bd.payload_offset) > pay_avail ||
+            static_cast<size_t>(bd.compressed_bytes) > pay_avail - bd.payload_offset ||
+            static_cast<size_t>(bd.uncompressed_bytes) > dst_len - out_pos) {
+            return false;
+        }
+        const uint8_t *bsrc = pay_base + bd.payload_offset;
+        if (bd.codec == TENZZA_CODEC_NONE) {
+            if (bd.compressed_bytes != bd.uncompressed_bytes) return false;
+            std::memcpy(dst + out_pos, bsrc, bd.uncompressed_bytes);
+        } else if (bd.codec == TENZZA_CODEC_LZ4_RAW) {
+            if (!DecompressLz4RawBlockHost(bsrc, bd.compressed_bytes, dst + out_pos,
+                                           bd.uncompressed_bytes)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        out_pos += bd.uncompressed_bytes;
+    }
+    return out_pos == dst_len;
+}
+
+// ============================================================================
+// Portable Bloom64 & Sub-Page Stats Predicate Pruning Helpers
+// ============================================================================
+
+TENZZA_HD TENZZA_FORCEINLINE bool Bloom64MayMatchIntVal(uint64_t bloom64, uint64_t raw_u64) {
+    const uint64_t m = BloomMask(Mix64(raw_u64));
+    return (bloom64 & m) == m;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool Bloom64MayMatchVarcharHash(uint64_t bloom64, uint64_t hash64) {
+    const uint64_t m = BloomMask(hash64);
+    return (bloom64 & m) == m;
+}
+
+inline bool EncodeFixedKeyForSkipBloom(int64_t val_i64, double val_f64, uint8_t elem_bytes,
+                                       bool is_signed, bool is_floating,
+                                       uint8_t out_le[8], size_t &out_len) noexcept {
+    out_len = 0u;
+    std::memset(out_le, 0, 8u);
+    if (is_floating) {
+        if (tenzza::common::semantics::IsNaNF64(val_f64)) return false; // NaN -> fail open
+        if (elem_bytes == 4u) {
+            float fv = tenzza::common::semantics::CanonicalizeF32(static_cast<float>(val_f64));
+            if (static_cast<double>(fv) != val_f64) return false;
+            std::memcpy(out_le, &fv, 4u);
+            out_len = 4u;
+            return true;
+        }
+        if (elem_bytes == 8u) {
+            double dv = tenzza::common::semantics::CanonicalizeF64(val_f64);
+            std::memcpy(out_le, &dv, 8u);
+            out_len = 8u;
+            return true;
+        }
+        return false;
+    }
+    if (is_signed) {
+        if (elem_bytes == 1u) {
+            if (val_i64 < -128LL || val_i64 > 127LL) return false;
+            const int8_t v = static_cast<int8_t>(val_i64);
+            std::memcpy(out_le, &v, 1u);
+            out_len = 1u;
+            return true;
+        }
+        if (elem_bytes == 2u) {
+            if (val_i64 < -32768LL || val_i64 > 32767LL) return false;
+            const int16_t v = static_cast<int16_t>(val_i64);
+            std::memcpy(out_le, &v, 2u);
+            out_len = 2u;
+            return true;
+        }
+        if (elem_bytes == 4u) {
+            if (val_i64 < -2147483648LL || val_i64 > 2147483647LL) return false;
+            const int32_t v = static_cast<int32_t>(val_i64);
+            std::memcpy(out_le, &v, 4u);
+            out_len = 4u;
+            return true;
+        }
+        if (elem_bytes == 8u) {
+            std::memcpy(out_le, &val_i64, 8u);
+            out_len = 8u;
+            return true;
+        }
+        return false;
+    }
+    const uint64_t uv = static_cast<uint64_t>(val_i64);
+    if (elem_bytes == 1u) {
+        if (uv > 0xFFULL) return false;
+        out_le[0] = static_cast<uint8_t>(uv);
+        out_len = 1u;
+        return true;
+    }
+    if (elem_bytes == 2u) {
+        if (uv > 0xFFFFULL) return false;
+        const uint16_t v = static_cast<uint16_t>(uv);
+        std::memcpy(out_le, &v, 2u);
+        out_len = 2u;
+        return true;
+    }
+    if (elem_bytes == 4u) {
+        if (uv > 0xFFFFFFFFULL) return false;
+        const uint32_t v = static_cast<uint32_t>(uv);
+        std::memcpy(out_le, &v, 4u);
+        out_len = 4u;
+        return true;
+    }
+    if (elem_bytes == 8u) {
+        std::memcpy(out_le, &uv, 8u);
+        out_len = 8u;
+        return true;
+    }
+    return false;
 }
 
 } // namespace tenzza::common::storage_views::tzdb

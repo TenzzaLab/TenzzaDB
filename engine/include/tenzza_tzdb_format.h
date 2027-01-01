@@ -98,6 +98,9 @@ typedef enum TzdbInnerCodec {
 
 /* TzdbRgZoneMap::reserved[0] additive bitmask (0 in legacy files -> conservative fallback) */
 #define TZDB_ZM_FLAG_ALL_ASCII        1u /* all non-null VARCHAR bytes in RG are 7-bit ASCII (< 0x80) */
+#define TZDB_ZM_FLAG_SORTED_ASC       2u /* non-null values in RG are monotonically non-decreasing */
+#define TZDB_ZM_FLAG_SORTED_DESC      4u /* non-null values in RG are monotonically non-increasing */
+#define TZDB_ZM_FLAG_UNIQUE           8u /* all non-null values in RG are distinct */
 
 typedef enum TzdbValidityMode {
     TZDB_VAL_ALL_VALID = 0,
@@ -853,6 +856,97 @@ static_assert(sizeof(TzdbRgSubPageEntry) == 96u, "TzdbRgSubPageEntry must be 96 
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(TzdbSubPageColDirEntry) == 32u, "TzdbSubPageColDirEntry must be 32 bytes");
 _Static_assert(sizeof(TzdbRgSubPageEntry) == 96u, "TzdbRgSubPageEntry must be 96 bytes");
+#endif
+
+/* ============================================================================
+ * .tzdb Sub-Page v2 Reset Points & TZDB_SEC_SUBPAGE_STATS (Purely Additive)
+ * ============================================================================
+ * Appended as a self-describing post-footer extension section immediately after
+ * the canonical Base Footer (`align8(footer_offset + footer_compressed_bytes)`)
+ * ONLY when `(TzdbFooterHeader::flags & TZDB_FOOTER_FLAG_SUBPAGE_STATS) != 0`.
+ * Base Footer body layout, `sizeof(TzdbRgSubPageEntry) == 96`, `TZDB0001` magic,
+ * and legacy readers remain 100% untouched.
+ */
+#define TZDB_FOOTER_FLAG_SUBPAGE_STATS 32u        /* 1u << 5: post-footer TZDB_SEC_SUBPAGE_STATS */
+#define TZDB_EXT_SEC_MAGIC             0x53585A54u /* "TZXS" little-endian */
+#define TZDB_EXT_SEC_VERSION           1u
+#define TZDB_SEC_SUBPAGE_STATS         1u /* Per-sub-page min/max/null stats + v2 reset points */
+
+/* Additive TzdbRgSubPageEntry::flags bit (bits 0..1 and 8..15 already allocated). */
+#define TZDB_SP_FLAG_HAS_RESET_POINTS  4u /* bit 2: codec carries 16-way TzdbSubPageResetEntry seeds */
+
+/* Per-column TzdbSubPageStatsColDirEntry::stats_flags bitmask. */
+#define TZDB_SPS_COL_FLAG_HAS_STATS    1u /* stats_file_offset blob present */
+#define TZDB_SPS_COL_FLAG_HAS_RESETS   2u /* resets_file_offset blob present */
+
+/* Per-sub-page TzdbSubPageStatsEntry::flags bitmask. */
+#define TZDB_SPS_FLAG_HAS_MIN_MAX      1u  /* min_val / max_val bounds populated */
+#define TZDB_SPS_FLAG_IS_FLOATING      2u  /* min_val / max_val hold bit-cast IEEE-754 double */
+#define TZDB_SPS_FLAG_IS_UNSIGNED      4u  /* min_val / max_val hold bit-cast uint64_t */
+#define TZDB_SPS_FLAG_VARCHAR_PREFIX8  8u  /* min_val / max_val hold big-endian prefix8_be */
+#define TZDB_SPS_FLAG_HAS_NAN          16u /* sub-page contains at least one floating NaN */
+#define TZDB_SPS_FLAG_ALL_NULL         32u /* every row in sub-page is NULL */
+#define TZDB_SPS_FLAG_ALL_VALID        64u /* zero NULLs in sub-page */
+
+typedef enum TzdbSubPageResetKind {
+    TZDB_SP_RESET_NONE = 0,
+    TZDB_SP_RESET_DELTA_FOR_BP = 1, /* seed_u64 = val[sp_row_start] running accumulator */
+    TZDB_SP_RESET_ZIGZAG_BS = 2,    /* seed_u64 = val[sp_row_start] running accumulator */
+    TZDB_SP_RESET_RLE = 3,          /* aux_u32_0 = start run_idx, aux_u32_1 = intra-run offset, seed_u64 = sp_num_runs */
+    TZDB_SP_RESET_FIXED_REF = 4,    /* aux_u32_0 = ref_col_idx, seed_u64 = delta_base, aux_u32_1 = delta_bytes|(flags<<8) */
+    TZDB_SP_RESET_VARCHAR_REF = 5   /* aux_u32_0 = ref_col_idx, aux_u32_1 = exc_offset_before_sp, seed_u64 = sp_exc_count */
+} TzdbSubPageResetKind;
+
+typedef struct TzdbExtSectionHeader {
+    uint32_t magic;         /* TZDB_EXT_SEC_MAGIC ("TZXS") */
+    uint32_t version;       /* TZDB_EXT_SEC_VERSION (1u) */
+    uint32_t section_id;    /* TZDB_SEC_SUBPAGE_STATS (1u) */
+    uint32_t entry_count;   /* num_cols */
+    uint32_t payload_bytes; /* entry_count * sizeof(TzdbSubPageStatsColDirEntry) */
+    uint32_t flags;         /* Reserved (0) */
+    uint64_t crc64;         /* tzdb_crc64 over following payload_bytes */
+} TzdbExtSectionHeader;     /* 32 bytes exact */
+
+typedef struct TzdbSubPageStatsColDirEntry {
+    uint64_t stats_file_offset;         /* Offset to compressed TzdbSubPageStatsEntry[num_rgs * 16] blob */
+    uint32_t stats_compressed_bytes;    /* On-disk compressed byte length (0 if absent) */
+    uint32_t stats_uncompressed_bytes;  /* Uncompressed byte length (num_rgs * 16 * 24, or 0) */
+    uint64_t resets_file_offset;        /* Offset to compressed TzdbSubPageResetEntry[num_rgs * 16] blob */
+    uint32_t resets_compressed_bytes;   /* On-disk compressed byte length (0 if absent) */
+    uint32_t resets_uncompressed_bytes; /* Uncompressed byte length (num_rgs * 16 * 24, or 0) */
+    uint32_t num_rgs;                   /* Exact row-group count for this column */
+    uint8_t  outer_codec;               /* TenzzaBlockCodecKind (NONE or LZ4_RAW) */
+    uint8_t  stats_flags;               /* TZDB_SPS_COL_FLAG_* bitmask */
+    uint16_t reserved;                  /* Must be 0 */
+} TzdbSubPageStatsColDirEntry;          /* 40 bytes exact */
+
+typedef struct TzdbSubPageStatsEntry {
+    int64_t  min_val;    /* Signed i64, bit-cast u64, bit-cast f64, or big-endian prefix8_be */
+    int64_t  max_val;    /* Signed i64, bit-cast u64, bit-cast f64, or big-endian prefix8_be */
+    uint32_t null_count; /* Exact NULL row count in this sub-page */
+    uint32_t flags;      /* TZDB_SPS_FLAG_* bitmask */
+} TzdbSubPageStatsEntry; /* 24 bytes exact */
+
+typedef struct TzdbSubPageResetEntry {
+    uint64_t seed_u64;     /* Codec-specific accumulator seed / span count */
+    uint32_t aux_u32_0;    /* RLE: start run_idx; Ref codecs: ref_col_idx */
+    uint32_t aux_u32_1;    /* RLE: intra-run offset; VARCHAR_REF: exc_offset; FIXED_REF: delta_bytes|(flags<<8) */
+    uint32_t sp_row_start; /* Exact starting row index within RG (s * rows_per_sp) */
+    uint8_t  reset_kind;   /* TzdbSubPageResetKind (0..5) */
+    uint8_t  flags;        /* Reserved (0) */
+    uint16_t reserved;     /* Must be 0 */
+} TzdbSubPageResetEntry;   /* 24 bytes exact */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TzdbExtSectionHeader) == 32u, "TzdbExtSectionHeader must be 32 bytes");
+static_assert(sizeof(TzdbSubPageStatsColDirEntry) == 40u, "TzdbSubPageStatsColDirEntry must be 40 bytes");
+static_assert(sizeof(TzdbSubPageStatsEntry) == 24u, "TzdbSubPageStatsEntry must be 24 bytes");
+static_assert(sizeof(TzdbSubPageResetEntry) == 24u, "TzdbSubPageResetEntry must be 24 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TzdbExtSectionHeader) == 32u, "TzdbExtSectionHeader must be 32 bytes");
+_Static_assert(sizeof(TzdbSubPageStatsColDirEntry) == 40u, "TzdbSubPageStatsColDirEntry must be 40 bytes");
+_Static_assert(sizeof(TzdbSubPageStatsEntry) == 24u, "TzdbSubPageStatsEntry must be 24 bytes");
+_Static_assert(sizeof(TzdbSubPageResetEntry) == 24u, "TzdbSubPageResetEntry must be 24 bytes");
 #endif
 
 #ifdef __cplusplus

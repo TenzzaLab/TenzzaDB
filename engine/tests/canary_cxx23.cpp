@@ -159,6 +159,26 @@ static_assert(static_cast<int>(TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT) == 5);
 static_assert(sizeof(TzdbSubPageColDirEntry) == 32u);
 static_assert(sizeof(TzdbRgSubPageEntry) == 96u);
 
+// Phase 4 Slice P4-6: Additive Sub-Page v2 Reset Points + TZDB_SEC_SUBPAGE_STATS + ZoneMap flags
+static_assert(TZDB_ZM_FLAG_ALL_ASCII == 1u);
+static_assert(TZDB_ZM_FLAG_SORTED_ASC == 2u);
+static_assert(TZDB_ZM_FLAG_SORTED_DESC == 4u);
+static_assert(TZDB_ZM_FLAG_UNIQUE == 8u);
+static_assert(TZDB_FOOTER_FLAG_SUBPAGE_STATS == 32u);
+static_assert(TZDB_EXT_SEC_MAGIC == 0x53585A54u);
+static_assert(TZDB_SEC_SUBPAGE_STATS == 1u);
+static_assert(TZDB_SP_FLAG_HAS_RESET_POINTS == 4u);
+static_assert(std::to_underlying(TZDB_SP_RESET_NONE) == 0);
+static_assert(std::to_underlying(TZDB_SP_RESET_DELTA_FOR_BP) == 1);
+static_assert(std::to_underlying(TZDB_SP_RESET_ZIGZAG_BS) == 2);
+static_assert(std::to_underlying(TZDB_SP_RESET_RLE) == 3);
+static_assert(std::to_underlying(TZDB_SP_RESET_FIXED_REF) == 4);
+static_assert(std::to_underlying(TZDB_SP_RESET_VARCHAR_REF) == 5);
+static_assert(sizeof(TzdbExtSectionHeader) == 32u);
+static_assert(sizeof(TzdbSubPageStatsColDirEntry) == 40u);
+static_assert(sizeof(TzdbSubPageStatsEntry) == 24u);
+static_assert(sizeof(TzdbSubPageResetEntry) == 24u);
+
 static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_IO) == -8);
 static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_UNSUPPORTED) == -9);
 static_assert(sizeof(TenzzaGpuSchedulerCaps) == 24u);

@@ -46,9 +46,11 @@ struct SipChunkColMeta {
     double   min_f64, max_f64;
     uint64_t null_count;
     uint8_t  inner_codec, outer_codec, validity_mode, elem_bytes;
-    uint8_t  is_signed, is_floating, has_zone_map, layout_kind, num_subpages, _pad1;
+    uint8_t  is_signed, is_floating, has_zone_map, layout_kind, num_subpages, has_bloom64;
     uint16_t rows_per_sp;
     uint32_t sp_offsets[17];
+    uint64_t bloom64;
+    uint8_t  skip_pruned, _pad1[7];
 };
 
 struct SipPredSpec {
@@ -76,6 +78,9 @@ struct SipProbeKernelState {
     DeviceRgSlot *rg_slots;
     DeviceSubPageSlot *sp_slots;
     SipChunkColMeta *key_metas, *payload_metas;
+    TzdbSubPageStatsEntry *key_sp_stats;
+    TzdbSubPageResetEntry *key_sp_resets, *payload_sp_resets;
+    uint16_t *rg_sp_surv_mask;
     SipPredSpec *preds;
     int64_t *in_set_pool;
     WaveAggSpec *aggs;
@@ -129,13 +134,17 @@ __device__ __forceinline__ CodecDecodeMeta MakeSipDecodeMeta(const SipChunkColMe
 
 static __device__ __noinline__ bool EvalSipE3PredRow(
     const TenzzaExprProgramDesc *prog, const tenzza::expr::ExprProgramMeta *meta,
-    const SipChunkColMeta *key_metas, uint32_t num_rgs, uint32_t rg,
+    const SipChunkColMeta *key_metas, const TzdbSubPageResetEntry *key_sp_resets,
+    uint32_t num_rgs, uint32_t rg, uint32_t sp_local,
     const uint8_t *kslot_base, uint32_t row_in_rg, uint32_t *d_expr_overflow) {
     auto loader = [&](uint8_t col_idx, uint64_t &val_out, bool &valid_out) {
-        const SipChunkColMeta &fm = key_metas[static_cast<uint32_t>(col_idx) * num_rgs + rg];
+        const uint32_t slot = static_cast<uint32_t>(col_idx) * num_rgs + rg;
+        const SipChunkColMeta &fm = key_metas[slot];
+        const TzdbSubPageResetEntry *sr =
+            key_sp_resets ? &key_sp_resets[slot * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
         int64_t iv = 0LL; double fv = 0.0; uint64_t raw_bits = 0ULL;
         valid_out = DecodeSlotValue(kslot_base + fm.slot_byte_off, MakeSipDecodeMeta(fm),
-                                    row_in_rg, row_in_rg, iv, fv, &raw_bits, nullptr);
+                                    row_in_rg, row_in_rg, iv, fv, &raw_bits, nullptr, sr);
         val_out = valid_out ? raw_bits : 0ULL;
     };
     const auto r = tenzza::expr::inlined::EvalFixedExprWithLoader(*prog, *meta, loader);
@@ -184,40 +193,33 @@ __device__ __forceinline__ bool EvalSipPredRow(const SipPredSpec &pred, bool val
     return EvalOrdOp(pred.op, iv, pred.lo_i64, pred.hi_i64);
 }
 
-template <typename T>
-__device__ __forceinline__ bool ZmOrdMayMatch(uint32_t op, T mn, T mx, T lo, T hi, bool allow_gt_ge) {
-    if (op == TENZZA_GPUSCHED_PRED_EQ) return !(lo < mn || lo > mx);
-    if (op == TENZZA_GPUSCHED_PRED_LT) return mn < lo;
-    if (op == TENZZA_GPUSCHED_PRED_LE) return mn <= lo;
-    if (op == TENZZA_GPUSCHED_PRED_GT) return !allow_gt_ge || mx > lo;
-    if (op == TENZZA_GPUSCHED_PRED_GE) return !allow_gt_ge || mx >= lo;
-    if (op == TENZZA_GPUSCHED_PRED_BETWEEN) return !(mx < lo || mn > hi);
-    return true;
-}
-
 __device__ __forceinline__ bool SipRgZoneMapMayMatch(const SipProbeKernelState *st, uint32_t rg) {
     for (uint32_t p = 0u; p < st->num_preds; ++p) {
         const SipPredSpec &pred = st->preds[p];
         if (pred.e3_idx != kNoE3Idx) continue;
         const SipChunkColMeta &m = st->key_metas[pred.col_slot * st->num_rgs + rg];
-        if (pred.op == TENZZA_GPUSCHED_PRED_IS_NULL) {
-            if (m.validity_mode == TZDB_VAL_ALL_VALID || (m.has_zone_map != 0u && m.null_count == 0ULL)) return false;
-            continue;
+        if (!EvalRgPredZoneMapBloomSkipMayMatch(
+                pred.op, pred.flags, pred.lo_i64, pred.hi_i64, pred.lo_f64, pred.hi_f64,
+                pred.in_set_offset, pred.in_set_count, st->in_set_pool, m.row_count, m.inner_codec,
+                m.validity_mode, m.has_zone_map, m.min_i64, m.max_i64, m.min_f64, m.max_f64,
+                m.null_count, m.bloom64, m.has_bloom64, m.skip_pruned)) {
+            return false;
         }
-        if (m.validity_mode == TZDB_VAL_ALL_NULL || (m.has_zone_map != 0u && m.null_count >= m.row_count)) return false;
-        if (pred.op == TENZZA_GPUSCHED_PRED_IS_NOT_NULL || m.has_zone_map == 0u || IsVarcharInnerCodec(m.inner_codec)) continue;
-        if ((pred.flags & kPredFlagIsFloat) != 0u) {
-            if (tenzza::common::semantics::IsNaNF64(m.min_f64) || tenzza::common::semantics::IsNaNF64(m.max_f64) ||
-                tenzza::common::semantics::IsNaNF64(pred.lo_f64) ||
-                (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN && tenzza::common::semantics::IsNaNF64(pred.hi_f64))) continue;
-            if (!ZmOrdMayMatch(pred.op, tenzza::common::semantics::DoubleTotalOrderKey(m.min_f64),
-                               tenzza::common::semantics::DoubleTotalOrderKey(m.max_f64),
-                               tenzza::common::semantics::DoubleTotalOrderKey(pred.lo_f64),
-                               tenzza::common::semantics::DoubleTotalOrderKey(pred.hi_f64), false)) return false;
-        } else if ((pred.flags & kPredFlagIsUnsigned) != 0u) {
-            if (!ZmOrdMayMatch(pred.op, static_cast<uint64_t>(m.min_i64), static_cast<uint64_t>(m.max_i64),
-                               static_cast<uint64_t>(pred.lo_i64), static_cast<uint64_t>(pred.hi_i64), true)) return false;
-        } else if (!ZmOrdMayMatch(pred.op, m.min_i64, m.max_i64, pred.lo_i64, pred.hi_i64, true)) {
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool SipSubPageStatsMayMatch(const SipProbeKernelState *st, uint32_t rg,
+                                                        uint32_t sp_local, uint32_t sp_rows) {
+    if (st->key_sp_stats == nullptr) return true;
+    for (uint32_t p = 0u; p < st->num_preds; ++p) {
+        const SipPredSpec &pred = st->preds[p];
+        if (pred.e3_idx != kNoE3Idx) continue;
+        const TzdbSubPageStatsEntry &se =
+            st->key_sp_stats[(pred.col_slot * st->num_rgs + rg) * TZDB_SUBPAGES_PER_RG + sp_local];
+        if (!EvalSubPageStatsPredMayMatch(
+                se, sp_rows, pred.op, pred.flags, pred.lo_i64, pred.hi_i64, pred.lo_f64,
+                pred.hi_f64, pred.in_set_offset, pred.in_set_count, st->in_set_pool)) {
             return false;
         }
     }
@@ -225,9 +227,9 @@ __device__ __forceinline__ bool SipRgZoneMapMayMatch(const SipProbeKernelState *
 }
 
 __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_t rg,
-                                                uint32_t row_in_rg, uint32_t row_in_sp,
-                                                const uint8_t *pslot_base, bool build_valid,
-                                                int64_t build_payload) {
+                                                uint32_t sp_local, uint32_t row_in_rg,
+                                                uint32_t row_in_sp, const uint8_t *pslot_base,
+                                                bool build_valid, int64_t build_payload) {
     atomicAdd(&st->stat_matched_rows, 1ULL);
     if (st->pair_mode != 0u) {
         const uint32_t pos = atomicAdd(&st->pair_count, 1u);
@@ -248,9 +250,13 @@ __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_
         if (pc == TENZZA_NO_COL) {
             if (build_valid) { gkeys[k] = build_payload; gvalid_mask |= (1u << k); }
         } else {
-            const SipChunkColMeta &m = st->payload_metas[pc * st->num_rgs + rg];
+            const uint32_t pslot_m = pc * st->num_rgs + rg;
+            const SipChunkColMeta &m = st->payload_metas[pslot_m];
+            const TzdbSubPageResetEntry *sr =
+                st->payload_sp_resets ? &st->payload_sp_resets[pslot_m * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
             int64_t kv = 0LL; double kfv = 0.0;
-            if (DecodeSlotValue(pslot_base + m.slot_byte_off, MakeSipDecodeMeta(m), row_in_rg, row_in_sp, kv, kfv)) {
+            if (DecodeSlotValue(pslot_base + m.slot_byte_off, MakeSipDecodeMeta(m), row_in_rg, row_in_sp,
+                                kv, kfv, nullptr, nullptr, sr)) {
                 gkeys[k] = kv; gvalid_mask |= (1u << k);
             }
         }
@@ -271,8 +277,12 @@ __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_
         if (agg.payload_col_slot == TENZZA_NO_COL) {
             valid = build_valid; iv = build_payload; fv = static_cast<double>(build_payload);
         } else {
-            const SipChunkColMeta &m = st->payload_metas[agg.payload_col_slot * st->num_rgs + rg];
-            valid = DecodeSlotValue(pslot_base + m.slot_byte_off, MakeSipDecodeMeta(m), row_in_rg, row_in_sp, iv, fv);
+            const uint32_t pslot_m = agg.payload_col_slot * st->num_rgs + rg;
+            const SipChunkColMeta &m = st->payload_metas[pslot_m];
+            const TzdbSubPageResetEntry *sr =
+                st->payload_sp_resets ? &st->payload_sp_resets[pslot_m * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
+            valid = DecodeSlotValue(pslot_base + m.slot_byte_off, MakeSipDecodeMeta(m), row_in_rg, row_in_sp,
+                                    iv, fv, nullptr, nullptr, sr);
             is_signed = (m.is_signed != 0u);
         }
         if (!valid) continue;
@@ -281,19 +291,22 @@ __device__ __forceinline__ void EmitOrAggSipRow(SipProbeKernelState *st, uint32_
 }
 
 __device__ __forceinline__ void ProbeHtAndEmitRow(SipProbeKernelState *st, uint32_t rg,
-                                                  uint32_t row_in_rg, uint32_t row_in_sp,
-                                                  const uint8_t *kslot_base, const uint8_t *pslot_base) {
+                                                  uint32_t sp_local, uint32_t row_in_rg,
+                                                  uint32_t row_in_sp, const uint8_t *kslot_base,
+                                                  const uint8_t *pslot_base) {
     if (st->join_kind == TENZZA_GPUSCHED_JOIN_ANTI) {
-        EmitOrAggSipRow(st, rg, row_in_rg, row_in_sp, pslot_base, false, 0LL);
+        EmitOrAggSipRow(st, rg, sp_local, row_in_rg, row_in_sp, pslot_base, false, 0LL);
         return;
     }
     const SipChunkColMeta &km0 = st->key_metas[rg];
+    const TzdbSubPageResetEntry *ksr0 =
+        st->key_sp_resets ? &st->key_sp_resets[rg * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
     int64_t jk = 0LL; double kfv = 0.0;
     const bool kv = DecodeSlotValue(kslot_base + km0.slot_byte_off, MakeSipDecodeMeta(km0),
-                                    row_in_rg, row_in_rg, jk, kfv);
+                                    row_in_rg, row_in_rg, jk, kfv, nullptr, nullptr, ksr0);
     if (!kv || st->ht_slot_count == 0ULL || (st->bloom_enabled != 0u && !SipBloomMayContain(st, jk))) {
         if (st->join_kind == TENZZA_GPUSCHED_JOIN_LEFT) {
-            EmitOrAggSipRow(st, rg, row_in_rg, row_in_sp, pslot_base, false, 0LL);
+            EmitOrAggSipRow(st, rg, sp_local, row_in_rg, row_in_sp, pslot_base, false, 0LL);
         }
         return;
     }
@@ -303,14 +316,14 @@ __device__ __forceinline__ void ProbeHtAndEmitRow(SipProbeKernelState *st, uint3
         const uint64_t slot = (start + p) & st->ht_slot_mask;
         if (st->d_ht_occupied[slot] == 0u) break;
         if (st->d_ht_keys[slot] == jk) {
-            EmitOrAggSipRow(st, rg, row_in_rg, row_in_sp, pslot_base, true,
+            EmitOrAggSipRow(st, rg, sp_local, row_in_rg, row_in_sp, pslot_base, true,
                             st->d_ht_payloads ? st->d_ht_payloads[slot] : 0LL);
             ++hits;
             if (st->join_kind == TENZZA_GPUSCHED_JOIN_SEMI) break;
         }
     }
     if (hits == 0u && st->join_kind == TENZZA_GPUSCHED_JOIN_LEFT) {
-        EmitOrAggSipRow(st, rg, row_in_rg, row_in_sp, pslot_base, false, 0LL);
+        EmitOrAggSipRow(st, rg, sp_local, row_in_rg, row_in_sp, pslot_base, false, 0LL);
     }
 }
 
@@ -446,6 +459,28 @@ __device__ __forceinline__ void SipControlPlaneStepBlock0(SipProbeKernelState *s
                 (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
                                        &st->group_overflow, &st->expr_overflow);
                 continue;
+            }
+            if (st->key_sp_stats != nullptr && st->rg_slots[rg].num_subpages >= 2u) {
+                const uint32_t nsp = st->rg_slots[rg].num_subpages, sp0 = st->rg_slots[rg].sp_base_id;
+                uint16_t surv_mask = 0u; uint32_t surv_cnt = 0u;
+                for (uint32_t s = 0u; s < nsp; ++s) {
+                    if (SipSubPageStatsMayMatch(st, rg, s, st->sp_slots[sp0 + s].sp_rows)) {
+                        surv_mask |= static_cast<uint16_t>(1u << s); ++surv_cnt;
+                    }
+                }
+                if (surv_cnt == 0u) {
+                    for (uint32_t s = 0u; s < nsp; ++s) st->sp_slots[sp0 + s].state = SP_STATE_DONE;
+                    st->rg_slots[rg].state = RG_STATE_DONE;
+                    atomicAdd(&st->stat_subpages_skipped, static_cast<unsigned long long>(nsp));
+                    __threadfence();
+                    atomicAdd(&st->rgs_finished, 1u);
+                    (void)DevRingQueuePush(&st->free_key_q, kslot, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow);
+                    continue;
+                }
+                if (st->rg_sp_surv_mask != nullptr) st->rg_sp_surv_mask[rg] = surv_mask;
+            } else if (st->rg_sp_surv_mask != nullptr) {
+                st->rg_sp_surv_mask[rg] = 0xFFFFu;
             }
             st->rg_slots[rg].filter_slot = kslot; st->rg_slots[rg].pin_refcnt = 1u;
             st->rg_slots[rg].cols_pending = K; st->rg_slots[rg].state = RG_STATE_IN_FLIGHT;
@@ -586,7 +621,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * st->words_per_sp;
                 for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
                     if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                    ProbeHtAndEmitRow(st, rg, sp_info.sp_row_start + r, r, kbase, pbase);
+                    ProbeHtAndEmitRow(st, rg, sp_info.sp_local, sp_info.sp_row_start + r, r, kbase, pbase);
                 }
                 __syncthreads();
                 if (tid == 0u) {
@@ -615,6 +650,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 __syncthreads();
 
                 const uint32_t nsp = rg_info.num_subpages, wps = st->words_per_sp, total_words = nsp * wps;
+                const uint16_t sp_surv_mask = st->rg_sp_surv_mask ? st->rg_sp_surv_mask[rg] : 0xFFFFu;
                 for (uint32_t widx = tid; widx < total_words; widx += blockDim.x) {
                     const uint32_t sp_local = widx / wps, w_local = widx - sp_local * wps;
                     const uint32_t sp_id = rg_info.sp_base_id + sp_local;
@@ -622,7 +658,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                     const uint32_t lrow0 = w_local * 64u;
                     uint64_t mask_word = 0ULL;
                     uint32_t pred_hits = 0u, bloom_hits = 0u;
-                    if (lrow0 < sp_rows) {
+                    if (lrow0 < sp_rows && ((sp_surv_mask >> sp_local) & 1u) != 0u) {
                         const uint32_t limit = (sp_rows - lrow0 < 64u) ? (sp_rows - lrow0) : 64u;
                         for (uint32_t b = 0u; b < limit; ++b) {
                             const uint32_t r_rg = sp_row0 + lrow0 + b;
@@ -631,15 +667,19 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                                 const SipPredSpec &pred = st->preds[p];
                                 if (pred.e3_idx != kNoE3Idx) {
                                     if (!EvalSipE3PredRow(&st->e3_progs[pred.e3_idx], &st->e3_metas[pred.e3_idx],
-                                                          st->key_metas, st->num_rgs, rg, kbase, r_rg, &st->expr_overflow)) {
+                                                          st->key_metas, st->key_sp_resets, st->num_rgs, rg,
+                                                          sp_local, kbase, r_rg, &st->expr_overflow)) {
                                         pred_ok = false; break;
                                     }
                                     continue;
                                 }
-                                const SipChunkColMeta &fm = st->key_metas[pred.col_slot * st->num_rgs + rg];
+                                const uint32_t kslot_m = pred.col_slot * st->num_rgs + rg;
+                                const SipChunkColMeta &fm = st->key_metas[kslot_m];
+                                const TzdbSubPageResetEntry *sr =
+                                    st->key_sp_resets ? &st->key_sp_resets[kslot_m * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
                                 int64_t iv = 0LL; double fv = 0.0; uint64_t vpfx8 = 0ULL;
                                 const bool v = DecodeSlotValue(kbase + fm.slot_byte_off, MakeSipDecodeMeta(fm),
-                                                               r_rg, r_rg, iv, fv, nullptr, &vpfx8);
+                                                               r_rg, r_rg, iv, fv, nullptr, &vpfx8, sr);
                                 if (!EvalSipPredRow(pred, v, iv, fv, vpfx8, IsVarcharInnerCodec(fm.inner_codec), st->in_set_pool)) {
                                     pred_ok = false; break;
                                 }
@@ -647,8 +687,11 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                             if (!pred_ok) continue;
                             ++pred_hits;
                             if (st->join_kind == TENZZA_GPUSCHED_JOIN_LEFT) { mask_word |= (1ULL << b); continue; }
+                            const TzdbSubPageResetEntry *ksr0 =
+                                st->key_sp_resets ? &st->key_sp_resets[rg * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
                             int64_t jk = 0LL; double kfv = 0.0;
-                            const bool kv = DecodeSlotValue(kbase + km0.slot_byte_off, kdm0, r_rg, r_rg, jk, kfv);
+                            const bool kv = DecodeSlotValue(kbase + km0.slot_byte_off, kdm0, r_rg, r_rg, jk, kfv,
+                                                            nullptr, nullptr, ksr0);
                             if (st->join_kind == TENZZA_GPUSCHED_JOIN_ANTI) {
                                 if (!kv || st->ht_slot_count == 0ULL ||
                                     (st->bloom_enabled != 0u && !SipBloomMayContain(st, jk)) ||
@@ -677,7 +720,7 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                         const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * wps;
                         for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
                             if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
-                            ProbeHtAndEmitRow(st, rg, sp_info.sp_row_start + r, r, kbase, nullptr);
+                            ProbeHtAndEmitRow(st, rg, sp_local, sp_info.sp_row_start + r, r, kbase, nullptr);
                         }
                     }
                     __syncthreads();
@@ -942,6 +985,15 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     const uint32_t total_subpages = static_cast<uint32_t>(h_sp_slots.size());
     const uint32_t words_per_sp = (max_rows_per_sp + 63u) / 64u;
 
+    TzdbHydratedSessionMeta hydrated{};
+    HydrateTzdbSchedulerMeta(desc->probe_key_chunks, K, desc->probe_payload_chunks, P, num_rgs,
+                             desc->probe_preds, desc->num_probe_preds, hydrated);
+    bool any_key_resets = false;
+    for (uint8_t fl : hydrated.filter_has_resets) if (fl != 0u) { any_key_resets = true; break; }
+    bool any_payload_resets = false;
+    for (uint8_t fl : hydrated.payload_has_resets) if (fl != 0u) { any_payload_resets = true; break; }
+    const bool want_key_sp_stats = (K > 0u && hydrated.has_filter_sp_stats);
+
     std::vector<SipChunkColMeta> h_key_metas(static_cast<size_t>(K) * num_rgs);
     std::vector<SipChunkColMeta> h_payload_metas(static_cast<size_t>(P) * num_rgs);
     std::vector<uint64_t> key_col_max(K, 0ULL), payload_col_max(P, 0ULL);
@@ -954,11 +1006,21 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
 
     for (uint32_t kc = 0u; kc < K; ++kc) {
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-            const auto &src = desc->probe_key_chunks[kc * num_rgs + rg];
+            const size_t slot = static_cast<size_t>(kc) * num_rgs + rg;
+            const auto &src = desc->probe_key_chunks[slot];
             if (src.row_count != h_rg_slots[rg].row_count) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
             if (!IsSupportedScanAggChunk(src)) return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
             FillSipMetaPair(src, TZDB_SP_LAYOUT_WHOLE_RG, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp,
-                            h_key_metas[kc * num_rgs + rg], ext_meta.filter_chunks[kc * num_rgs + rg]);
+                            h_key_metas[slot], ext_meta.filter_chunks[slot]);
+            auto &dst = h_key_metas[slot];
+            if (hydrated.filter_vc_has_minmax[slot] != 0u && dst.has_zone_map == 0u) {
+                dst.min_i64 = static_cast<int64_t>(hydrated.filter_vc_min_str8[slot]);
+                dst.max_i64 = static_cast<int64_t>(hydrated.filter_vc_max_str8[slot]);
+                dst.has_zone_map = 1u;
+            }
+            dst.bloom64 = hydrated.filter_bloom64[slot];
+            dst.has_bloom64 = hydrated.filter_has_bloom64[slot];
+            dst.skip_pruned = hydrated.filter_skip_pruned[slot];
             const uint64_t need = ComputeWholeRgSlotUpperBound(src);
             key_col_max[kc] = std::max(key_col_max[kc], need);
             max_single_io_bytes = std::max({max_single_io_bytes, need, static_cast<uint64_t>(src.compressed_bytes)});
@@ -966,15 +1028,17 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     }
     for (uint32_t pc = 0u; pc < P; ++pc) {
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-            const auto &src = desc->probe_payload_chunks[pc * num_rgs + rg];
+            const size_t slot = static_cast<size_t>(pc) * num_rgs + rg;
+            const auto &src = desc->probe_payload_chunks[slot];
             if (src.row_count != h_rg_slots[rg].row_count) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
             if (!IsSupportedScanAggChunk(src)) return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
-            payload_chunk_offs[pc * num_rgs + rg] = src.file_offset;
+            payload_chunk_offs[slot] = src.file_offset;
             const uint8_t eff = opts.force_whole_rg
                 ? static_cast<uint8_t>(TZDB_SP_LAYOUT_WHOLE_RG)
-                : ResolveEffectivePayloadLayout(src, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp);
+                : ResolveEffectivePayloadLayout(src, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp,
+                                                hydrated.payload_has_resets[slot] != 0u);
             FillSipMetaPair(src, eff, h_rg_slots[rg].num_subpages, h_rg_slots[rg].rows_per_sp,
-                            h_payload_metas[pc * num_rgs + rg], ext_meta.payload_chunks[pc * num_rgs + rg]);
+                            h_payload_metas[slot], ext_meta.payload_chunks[slot]);
             const uint64_t sp_need = ComputeSubPageSlotUpperBound(src, eff, h_rg_slots[rg].num_subpages, rg_max_sp_rows[rg]);
             payload_col_max[pc] = std::max(payload_col_max[pc], sp_need);
             max_single_io_bytes = std::max(max_single_io_bytes, sp_need);
@@ -1032,6 +1096,16 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     fixed_meta_bytes = add_align(fixed_meta_bytes, std::max<size_t>(1u, h_e3_metas.size()) * sizeof(tenzza::expr::ExprProgramMeta));
     fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(total_subpages) * words_per_sp * sizeof(uint64_t));
     fixed_meta_bytes = add_align(fixed_meta_bytes, (static_cast<uint64_t>(rk_cap) + rp_cap + ds_cap) * sizeof(uint32_t) + 768ULL);
+    if (want_key_sp_stats) {
+        fixed_meta_bytes = add_align(fixed_meta_bytes, hydrated.filter_sp_stats.size() * sizeof(TzdbSubPageStatsEntry));
+        fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(num_rgs) * sizeof(uint16_t));
+    }
+    if (any_key_resets) {
+        fixed_meta_bytes = add_align(fixed_meta_bytes, hydrated.filter_sp_resets.size() * sizeof(TzdbSubPageResetEntry));
+    }
+    if (any_payload_resets) {
+        fixed_meta_bytes = add_align(fixed_meta_bytes, hydrated.payload_sp_resets.size() * sizeof(TzdbSubPageResetEntry));
+    }
     if (pair_mode) {
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->max_groups) * 8ULL);
         fixed_meta_bytes = add_align(fixed_meta_bytes, static_cast<uint64_t>(desc->max_groups) * 8ULL);
@@ -1112,6 +1186,10 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     h_state.sp_slots = bump.Alloc<DeviceSubPageSlot>(total_subpages);
     h_state.key_metas = bump.Alloc<SipChunkColMeta>(std::max<size_t>(1u, h_key_metas.size()));
     h_state.payload_metas = bump.Alloc<SipChunkColMeta>(std::max<size_t>(1u, h_payload_metas.size()));
+    h_state.key_sp_stats = want_key_sp_stats ? bump.Alloc<TzdbSubPageStatsEntry>(hydrated.filter_sp_stats.size()) : nullptr;
+    h_state.key_sp_resets = any_key_resets ? bump.Alloc<TzdbSubPageResetEntry>(hydrated.filter_sp_resets.size()) : nullptr;
+    h_state.payload_sp_resets = any_payload_resets ? bump.Alloc<TzdbSubPageResetEntry>(hydrated.payload_sp_resets.size()) : nullptr;
+    h_state.rg_sp_surv_mask = want_key_sp_stats ? bump.Alloc<uint16_t>(num_rgs) : nullptr;
     h_state.preds = bump.Alloc<SipPredSpec>(std::max<size_t>(1u, h_preds.size()));
     h_state.in_set_pool = bump.Alloc<int64_t>(std::max<size_t>(1u, h_in_set_pool.size()));
     h_state.aggs = bump.Alloc<WaveAggSpec>(std::max<size_t>(1u, h_aggs.size()));
@@ -1146,6 +1224,7 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
     for (uint32_t i = 0u; i < num_key_slots; ++i) init_fk[i] = i;
     for (uint32_t i = 0u; i < num_payload_slots; ++i) init_fp[i] = i;
     std::vector<uint32_t> init_rk(rk_cap, kQueueEmptySentinel), init_rp(rp_cap, kQueueEmptySentinel);
+    std::vector<uint16_t> init_surv(want_key_sp_stats ? num_rgs : 0u, 0xFFFFu);
     std::vector<uint64_t> init_agg_lo;
     if (!pair_mode) {
         init_agg_lo.assign(static_cast<size_t>(desc->num_aggs) * ht_cap, 0ULL);
@@ -1182,6 +1261,16 @@ int32_t RunSipProbeWaveSessionEx(int32_t device_id, const TenzzaGpuSchedulerConf
         h2d(h_state.ready_key_q.items, init_rk.data(), rk_cap * sizeof(uint32_t)) &&
         h2d(h_state.ready_payload_q.items, init_rp.data(), rp_cap * sizeof(uint32_t)) &&
         h2d(h_state.deferred_sp_q.items, init_rp.data(), ds_cap * sizeof(uint32_t)) &&
+        (!want_key_sp_stats ||
+         (h2d(h_state.key_sp_stats, hydrated.filter_sp_stats.data(),
+              hydrated.filter_sp_stats.size() * sizeof(TzdbSubPageStatsEntry)) &&
+          h2d(h_state.rg_sp_surv_mask, init_surv.data(), init_surv.size() * sizeof(uint16_t)))) &&
+        (!any_key_resets ||
+         h2d(h_state.key_sp_resets, hydrated.filter_sp_resets.data(),
+             hydrated.filter_sp_resets.size() * sizeof(TzdbSubPageResetEntry))) &&
+        (!any_payload_resets ||
+         h2d(h_state.payload_sp_resets, hydrated.payload_sp_resets.data(),
+             hydrated.payload_sp_resets.size() * sizeof(TzdbSubPageResetEntry))) &&
         (hipMemsetAsync(h_state.sp_bitmasks, 0, static_cast<size_t>(total_subpages) * words_per_sp * sizeof(uint64_t), s_comp) == hipSuccess);
     if (upload_ok && !pair_mode) {
         upload_ok = h2d(h_state.agg_lo, init_agg_lo.data(), init_agg_lo.size() * sizeof(uint64_t)) &&

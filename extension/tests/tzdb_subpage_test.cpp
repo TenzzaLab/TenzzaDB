@@ -637,7 +637,7 @@ void TestAllSixLayoutsAndSurgicalDecode() {
     const uint32_t n = 122880u;
     bool seen_layout[6] = {false, false, false, false, false, false};
 
-    // --- A. WHOLE_RG (0): small chunk, stateful ZIGZAG_DELTA BYTE_SPLIT, REF codecs ---
+    // --- A. v2 Reset-Point ZIGZAG_DELTA BYTE_SPLIT + WHOLE_RG (0) REF codecs ---
     {
         std::vector<uint64_t> ref_zz;
         std::vector<uint8_t> zz_inner = MakeByteSplitInner(n, 2u, true, false, ref_zz);
@@ -649,16 +649,17 @@ void TestAllSixLayoutsAndSurgicalDecode() {
         TzdbRgSubPageEntry sp;
         BuildTzdbSubPageEntryForUncompressedInner(d, zz_inner.data(),
                                                   static_cast<uint32_t>(zz_inner.size()), sp);
-        CHECK_TRUE(sp.layout_kind == TZDB_SP_LAYOUT_WHOLE_RG && sp.num_subpages == 1u,
-                   "ZIGZAG_DELTA BYTE_SPLIT must emit WHOLE_RG");
-        seen_layout[sp.layout_kind] = true;
+        CHECK_TRUE(sp.layout_kind == TZDB_SP_LAYOUT_PLANAR_INNER && sp.num_subpages == 16u &&
+                       (sp.flags & TZDB_SP_FLAG_HAS_RESET_POINTS) != 0u,
+                   "ZIGZAG_DELTA BYTE_SPLIT v2 must emit 16-way PLANAR_INNER + HAS_RESET_POINTS");
 
-        // FIXED_REF_DELTA sets TZDB_SP_FLAG_REF_COL.
+        // FIXED_REF_DELTA sets TZDB_SP_FLAG_REF_COL and WHOLE_RG.
         TzdbRgSubPageEntry ref_sp;
         InitWholeRgSubPageEntry(n, 40960u, TZDB_INNER_FIXED_REF_DELTA, ref_sp);
         CHECK_TRUE(ref_sp.layout_kind == TZDB_SP_LAYOUT_WHOLE_RG &&
                        (ref_sp.flags & TZDB_SP_FLAG_REF_COL) != 0u,
                    "FIXED_REF_DELTA must set TZDB_SP_FLAG_REF_COL");
+        seen_layout[ref_sp.layout_kind] = true;
     }
 
     // --- B. CONTIGUOUS_INNER (1) & ALIGNED_OUTER_BLOCKS (2): RAW_FIXED (nullable), FOR_BP (nullable),
@@ -1758,6 +1759,525 @@ void TestHardeningLegacyOverflowAndOddRowPadBlock() {
     }
 }
 
+// ============================================================================
+// Test 6: Sub-Page v2 Reset Points (DELTA_FOR_BP, ZigZag BYTE_SPLIT, RLE, Ref)
+//         & TZDB_SEC_SUBPAGE_STATS End-to-End Round-Trip + Legacy Compat
+// ============================================================================
+
+void TestSubPageV2ResetPointsAndStats() {
+    std::string err;
+    const uint32_t n = 122880u;
+    const uint32_t tail_n = 35000u; // 4 full 7680 sub-pages + 4280 partial tail sub-page (> 32 KiB)
+
+    // 1. DELTA_FOR_BP (negative min_delta, nullable, partial tail + full RG)
+    const uint32_t test_ns[2] = {n, tail_n};
+    for (int ni = 0; ni < 2; ++ni) {
+        const uint32_t rows = test_ns[ni];
+        std::vector<int64_t> ref_vals(rows, 0LL);
+        std::vector<uint8_t> ref_valid(rows, 1u);
+        int64_t cur = 5000000LL;
+        const int64_t min_delta = -50LL;
+        const uint32_t bw = 9u;
+        std::vector<uint32_t> packed_deltas((rows > 1u) ? (rows - 1u) : 0u, 0u);
+        ref_vals[0] = cur;
+        for (uint32_t i = 0u; i < rows; ++i) {
+            if ((i % 19u) == 0u) ref_valid[i] = 0u;
+            if (i > 0u) {
+                const uint32_t adj = static_cast<uint32_t>((i * 37u + (i / 13u)) % 300u);
+                packed_deltas[i - 1u] = adj;
+                cur += min_delta + static_cast<int64_t>(adj);
+                ref_vals[i] = cur;
+            }
+        }
+        const uint32_t pbytes = tzdb_bitpack_bytes_u64(rows - 1u, bw);
+        const uint32_t val_off = tzdb_align_up_u32(sizeof(TzdbInnerDeltaForBpHeader) + pbytes, 8u);
+        const uint32_t vbytes = tzdb_valid_bitmask_bytes(rows);
+        std::vector<uint8_t> inner(val_off + vbytes, 0u);
+        TzdbInnerDeltaForBpHeader dh;
+        std::memset(&dh, 0, sizeof(dh));
+        dh.first_val = ref_vals[0];
+        dh.min_delta = min_delta;
+        dh.bit_width = bw;
+        dh.num_rows = rows;
+        dh.elem_bytes = 8u;
+        std::memcpy(inner.data(), &dh, sizeof(dh));
+        PackBitsU32(packed_deltas.data(), rows - 1u, bw, inner.data() + sizeof(dh));
+        uint64_t *vw = reinterpret_cast<uint64_t *>(inner.data() + val_off);
+        for (uint32_t i = 0u; i < rows; ++i) if (ref_valid[i]) vw[i >> 6u] |= (1ULL << (i & 63u));
+
+        TzdbChunkDesc cd;
+        std::memset(&cd, 0, sizeof(cd));
+        cd.row_count = rows;
+        cd.inner_codec = TZDB_INNER_DELTA_FOR_BP;
+        cd.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+        cd.validity_mode = TZDB_VAL_BITMASK;
+        cd.uncompressed_bytes = static_cast<uint32_t>(inner.size());
+        cd.compressed_bytes = static_cast<uint32_t>(inner.size());
+        cd.extra_u32_1 = 8u;
+
+        TzdbRgSubPageEntry spe;
+        BuildTzdbSubPageEntryForUncompressedInner(cd, inner.data(), static_cast<uint32_t>(inner.size()), spe);
+        CHECK_TRUE(spe.layout_kind == TZDB_SP_LAYOUT_CONTIGUOUS_INNER &&
+                       (spe.flags & TZDB_SP_FLAG_HAS_RESET_POINTS) != 0u,
+                   "DELTA_FOR_BP v2 must emit CONTIGUOUS_INNER + HAS_RESET_POINTS");
+
+        TzdbSubPageStatsEntry stats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry resets[TZDB_SUBPAGES_PER_RG];
+        bool has_resets = false;
+        ComputeChunkSubPageStatsAndResets(cd, inner.data(), static_cast<uint32_t>(inner.size()),
+                                          nullptr, 0u, nullptr, stats, resets, has_resets);
+        CHECK_TRUE(has_resets, "DELTA_FOR_BP must emit reset points");
+
+        const uint16_t rps = spe.rows_per_sp;
+        for (uint32_t s = 0u; s < spe.num_subpages; ++s) {
+            const uint32_t r0 = s * rps;
+            const uint32_t sp_rows = std::min<uint32_t>(rps, rows - r0);
+            CHECK_TRUE(resets[s].reset_kind == TZDB_SP_RESET_DELTA_FOR_BP &&
+                           resets[s].sp_row_start == r0,
+                       "DELTA_FOR_BP reset metadata mismatch");
+            std::vector<int64_t> out_v(sp_rows, 0LL);
+            std::vector<uint64_t> out_vb;
+            CHECK_TRUE(DecodeFixedSubPageV2Cpu(cd, inner.data(), static_cast<uint32_t>(inner.size()),
+                                               resets[s], r0, sp_rows, nullptr, nullptr,
+                                               reinterpret_cast<uint8_t *>(out_v.data()), out_vb, err),
+                       "DecodeFixedSubPageV2Cpu DELTA_FOR_BP failed: " + err);
+            int64_t exp_min = INT64_MAX, exp_max = INT64_MIN;
+            uint32_t exp_nulls = 0u;
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                const bool gv = out_vb.empty() || (((out_vb[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                CHECK_TRUE(gv == (ref_valid[r0 + r] != 0u), "DELTA_FOR_BP validity mismatch");
+                if (gv) {
+                    CHECK_TRUE(out_v[r] == ref_vals[r0 + r], "DELTA_FOR_BP value mismatch");
+                    if (out_v[r] < exp_min) exp_min = out_v[r];
+                    if (out_v[r] > exp_max) exp_max = out_v[r];
+                } else {
+                    ++exp_nulls;
+                }
+            }
+            CHECK_TRUE(stats[s].min_val == exp_min && stats[s].max_val == exp_max &&
+                           stats[s].null_count == exp_nulls,
+                       "DELTA_FOR_BP sub-page stats min/max/null mismatch");
+        }
+    }
+
+    // 2. ZigZag BYTE_SPLIT (positive & negative deltas, scaled=100, nullable)
+    {
+        const uint32_t rows = n;
+        const uint64_t scale = 100ULL;
+        const uint32_t ab = 2u;
+        std::vector<int64_t> ref_vals(rows, 0LL);
+        std::vector<uint8_t> ref_valid(rows, 1u);
+        const uint32_t pstart = static_cast<uint32_t>(sizeof(TzdbInnerByteSplitHeader));
+        const uint32_t val_off = tzdb_align_up_u32(pstart + ab * rows, 8u);
+        std::vector<uint8_t> inner(val_off + tzdb_valid_bitmask_bytes(rows), 0u);
+        TzdbInnerByteSplitHeader bh;
+        std::memset(&bh, 0, sizeof(bh));
+        bh.base_val = 1000000ULL;
+        bh.num_rows = rows;
+        bh.elem_bytes = 8u;
+        bh.active_bytes = ab;
+        bh.flags = TZDB_BS_FLAG_ZIGZAG_DELTA | TZDB_BS_FLAG_SCALED;
+        bh.scale_factor = scale;
+        std::memcpy(inner.data(), &bh, sizeof(bh));
+        int64_t cur = static_cast<int64_t>(bh.base_val);
+        ref_vals[0] = cur;
+        uint64_t *vw = reinterpret_cast<uint64_t *>(inner.data() + val_off);
+        for (uint32_t i = 0u; i < rows; ++i) {
+            if ((i % 23u) == 0u) ref_valid[i] = 0u;
+            else vw[i >> 6u] |= (1ULL << (i & 63u));
+            if (i > 0u) {
+                const int64_t sd = static_cast<int64_t>((i % 251u)) - 120LL;
+                const uint64_t zz = (static_cast<uint64_t>(sd) << 1u) ^
+                                    static_cast<uint64_t>(sd >> 63u);
+                inner[pstart + i] = static_cast<uint8_t>(zz & 0xFFu);
+                inner[pstart + rows + i] = static_cast<uint8_t>((zz >> 8u) & 0xFFu);
+                cur += sd * static_cast<int64_t>(scale);
+                ref_vals[i] = cur;
+            }
+        }
+        TzdbChunkDesc cd;
+        std::memset(&cd, 0, sizeof(cd));
+        cd.row_count = rows; cd.inner_codec = TZDB_INNER_BYTE_SPLIT;
+        cd.validity_mode = TZDB_VAL_BITMASK; cd.extra_u32_1 = 8u;
+        cd.uncompressed_bytes = cd.compressed_bytes = static_cast<uint32_t>(inner.size());
+        TzdbSubPageStatsEntry stats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry resets[TZDB_SUBPAGES_PER_RG];
+        bool has_resets = false;
+        ComputeChunkSubPageStatsAndResets(cd, inner.data(), static_cast<uint32_t>(inner.size()),
+                                          nullptr, 0u, nullptr, stats, resets, has_resets);
+        CHECK_TRUE(has_resets, "ZigZag BYTE_SPLIT must emit reset points");
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            std::vector<int64_t> out_v(TZDB_SUBPAGE_ROWS, 0LL);
+            std::vector<uint64_t> out_vb;
+            CHECK_TRUE(DecodeFixedSubPageV2Cpu(cd, inner.data(), static_cast<uint32_t>(inner.size()),
+                                               resets[s], s * TZDB_SUBPAGE_ROWS, TZDB_SUBPAGE_ROWS,
+                                               nullptr, nullptr,
+                                               reinterpret_cast<uint8_t *>(out_v.data()), out_vb, err),
+                       "DecodeFixedSubPageV2Cpu ZigZag BYTE_SPLIT failed: " + err);
+            for (uint32_t r = 0u; r < TZDB_SUBPAGE_ROWS; ++r) {
+                const uint32_t g = s * TZDB_SUBPAGE_ROWS + r;
+                const bool gv = out_vb.empty() || (((out_vb[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                CHECK_TRUE(gv == (ref_valid[g] != 0u), "ZigZag BYTE_SPLIT validity mismatch");
+                if (gv) CHECK_TRUE(out_v[r] == ref_vals[g], "ZigZag BYTE_SPLIT value mismatch");
+            }
+        }
+    }
+
+    // 3. RLE (runs straddling sub-page boundaries + NULLs) & FIXED_REF_DELTA (RLE residual + NULLs)
+    {
+        std::vector<int32_t> rle_vals;
+        std::vector<uint32_t> rle_lens;
+        std::vector<int32_t> ref_rle;
+        uint32_t acc = 0u;
+        for (uint32_t run = 0u; acc < n; ++run) {
+            const uint32_t rl = std::min<uint32_t>(n - acc, 3000u + (run % 7u) * 1700u);
+            const int32_t rv = -50000 + static_cast<int32_t>(run * 137u);
+            rle_vals.push_back(rv);
+            rle_lens.push_back(rl);
+            ref_rle.insert(ref_rle.end(), rl, rv);
+            acc += rl;
+        }
+        const uint32_t nruns = static_cast<uint32_t>(rle_vals.size());
+        const uint32_t loff = sizeof(TzdbInnerRleHeader) + tzdb_align_up_u32(nruns * 4u, 4u);
+        const uint32_t rle_raw_end = loff + nruns * 4u;
+        const uint32_t val_off = tzdb_align_up_u32(rle_raw_end, 8u);
+        std::vector<uint8_t> rle_in(val_off + tzdb_valid_bitmask_bytes(n), 0u);
+        TzdbInnerRleHeader rh;
+        std::memset(&rh, 0, sizeof(rh));
+        rh.num_runs = nruns; rh.elem_bytes = 4u; rh.num_rows = n;
+        std::memcpy(rle_in.data(), &rh, sizeof(rh));
+        std::memcpy(rle_in.data() + sizeof(rh), rle_vals.data(), nruns * 4u);
+        std::memcpy(rle_in.data() + loff, rle_lens.data(), nruns * 4u);
+        std::vector<uint8_t> rle_vb = BuildValidBitmask(n, 29u);
+        std::memcpy(rle_in.data() + val_off, rle_vb.data(), rle_vb.size());
+
+        TzdbChunkDesc rcd;
+        std::memset(&rcd, 0, sizeof(rcd));
+        rcd.row_count = n; rcd.inner_codec = TZDB_INNER_RLE; rcd.validity_mode = TZDB_VAL_BITMASK;
+        rcd.uncompressed_bytes = rcd.compressed_bytes = static_cast<uint32_t>(rle_in.size());
+        rcd.extra_u32_1 = 4u;
+        TzdbSubPageStatsEntry rstats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry rresets[TZDB_SUBPAGES_PER_RG];
+        bool r_has = false;
+        ComputeChunkSubPageStatsAndResets(rcd, rle_in.data(), static_cast<uint32_t>(rle_in.size()),
+                                          nullptr, 0u, nullptr, rstats, rresets, r_has);
+        CHECK_TRUE(r_has, "RLE must emit reset points");
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            CHECK_TRUE(rresets[s].reset_kind == TZDB_SP_RESET_RLE, "expected TZDB_SP_RESET_RLE");
+            std::vector<int32_t> ov(TZDB_SUBPAGE_ROWS, 0);
+            std::vector<uint64_t> ovb;
+            CHECK_TRUE(DecodeFixedSubPageV2Cpu(rcd, rle_in.data(), static_cast<uint32_t>(rle_in.size()),
+                                               rresets[s], s * TZDB_SUBPAGE_ROWS, TZDB_SUBPAGE_ROWS,
+                                               nullptr, nullptr,
+                                               reinterpret_cast<uint8_t *>(ov.data()), ovb, err),
+                       "DecodeFixedSubPageV2Cpu RLE failed: " + err);
+            for (uint32_t r = 0u; r < TZDB_SUBPAGE_ROWS; ++r) {
+                const uint32_t g = s * TZDB_SUBPAGE_ROWS + r;
+                const bool gv = ovb.empty() || (((ovb[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                CHECK_TRUE(gv == ((g % 29u) != 0u), "RLE validity mismatch");
+                if (gv) CHECK_TRUE(ov[r] == ref_rle[g], "RLE value mismatch");
+            }
+        }
+
+        // FIXED_REF_DELTA wrapping all-valid RLE residual over a RAW_FIXED base column!
+        std::vector<uint64_t> base_vals_u64;
+        std::vector<uint8_t> base_in = MakeRawFixedInner(n, 4u, false, base_vals_u64);
+        TzdbChunkDesc base_cd;
+        std::memset(&base_cd, 0, sizeof(base_cd));
+        base_cd.row_count = n; base_cd.inner_codec = TZDB_INNER_RAW_FIXED;
+        base_cd.validity_mode = TZDB_VAL_ALL_VALID; base_cd.extra_u32_1 = 4u;
+        base_cd.uncompressed_bytes = base_cd.compressed_bytes = static_cast<uint32_t>(base_in.size());
+
+        const uint32_t fref_voff = tzdb_align_up_u32(sizeof(TzdbInnerFixedRefDeltaHeader) + rle_raw_end, 8u);
+        std::vector<uint8_t> fref_in(fref_voff + rle_vb.size(), 0u);
+        TzdbInnerFixedRefDeltaHeader frh;
+        std::memset(&frh, 0, sizeof(frh));
+        frh.ref_col_idx = 0u; frh.num_rows = n; frh.elem_bytes = 4u;
+        frh.residual_bytes = rle_raw_end;
+        frh.residual_codec = TZDB_INNER_RLE; frh.residual_val_mode = TZDB_VAL_ALL_VALID;
+        std::memcpy(fref_in.data(), &frh, sizeof(frh));
+        std::memcpy(fref_in.data() + sizeof(frh), rle_in.data(), rle_raw_end);
+        std::memcpy(fref_in.data() + fref_voff, rle_vb.data(), rle_vb.size());
+        TzdbChunkDesc fref_cd;
+        std::memset(&fref_cd, 0, sizeof(fref_cd));
+        fref_cd.row_count = n; fref_cd.inner_codec = TZDB_INNER_FIXED_REF_DELTA;
+        fref_cd.validity_mode = TZDB_VAL_BITMASK; fref_cd.extra_u32_1 = 4u;
+        fref_cd.uncompressed_bytes = fref_cd.compressed_bytes = static_cast<uint32_t>(fref_in.size());
+        TzdbSubPageStatsEntry fstats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry fresets[TZDB_SUBPAGES_PER_RG];
+        bool f_has = false;
+        ComputeChunkSubPageStatsAndResets(fref_cd, fref_in.data(), static_cast<uint32_t>(fref_in.size()),
+                                          base_in.data(), static_cast<uint32_t>(base_in.size()),
+                                          &base_cd, fstats, fresets, f_has);
+        CHECK_TRUE(f_has, "FIXED_REF_DELTA must emit reset points");
+        for (uint32_t s = 0u; s < 16u; s += 5u) {
+            std::vector<uint32_t> ref_sp(TZDB_SUBPAGE_ROWS, 0u);
+            for (uint32_t r = 0u; r < TZDB_SUBPAGE_ROWS; ++r) {
+                ref_sp[r] = static_cast<uint32_t>(base_vals_u64[s * TZDB_SUBPAGE_ROWS + r]);
+            }
+            std::vector<int32_t> ov(TZDB_SUBPAGE_ROWS, 0);
+            std::vector<uint64_t> ovb;
+            CHECK_TRUE(DecodeFixedSubPageV2Cpu(fref_cd, fref_in.data(), static_cast<uint32_t>(fref_in.size()),
+                                               fresets[s], s * TZDB_SUBPAGE_ROWS, TZDB_SUBPAGE_ROWS,
+                                               reinterpret_cast<const uint8_t *>(ref_sp.data()), nullptr,
+                                               reinterpret_cast<uint8_t *>(ov.data()), ovb, err),
+                       "DecodeFixedSubPageV2Cpu FIXED_REF_DELTA failed: " + err);
+            for (uint32_t r = 0u; r < TZDB_SUBPAGE_ROWS; ++r) {
+                const uint32_t g = s * TZDB_SUBPAGE_ROWS + r;
+                const bool gv = ovb.empty() || (((ovb[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                CHECK_TRUE(gv == ((g % 29u) != 0u), "FIXED_REF_DELTA validity mismatch");
+                if (gv) {
+                    const uint32_t exp = static_cast<uint32_t>(base_vals_u64[g]) +
+                                         static_cast<uint32_t>(ref_rle[g]);
+                    CHECK_TRUE(static_cast<uint32_t>(ov[r]) == exp, "FIXED_REF_DELTA value mismatch");
+                }
+            }
+        }
+    }
+
+    // 4. VARCHAR_REF_MASK (NULLs, refs, empties, literal exceptions across partial tail sub-page)
+    {
+        const uint32_t rows = tail_n;
+        std::vector<std::string> base_strs;
+        std::vector<uint8_t> base_vr = MakeVarcharRawInner(rows, false, false, base_strs);
+        TzdbChunkDesc base_vcd;
+        std::memset(&base_vcd, 0, sizeof(base_vcd));
+        base_vcd.row_count = rows; base_vcd.inner_codec = TZDB_INNER_VARCHAR_RAW;
+        base_vcd.validity_mode = TZDB_VAL_ALL_VALID;
+        base_vcd.uncompressed_bytes = base_vcd.compressed_bytes = static_cast<uint32_t>(base_vr.size());
+
+        std::vector<uint8_t> sel((rows + 3u) / 4u, 0u);
+        std::vector<std::string> exc_strs, exp_strs(rows);
+        std::vector<uint8_t> exp_valid(rows, 1u);
+        uint32_t total_raw_bytes = 0u;
+        for (uint32_t i = 0u; i < rows; ++i) {
+            uint8_t tag = 1u;
+            if ((i % 13u) == 0u) { tag = 0u; exp_valid[i] = 0u; }
+            else if ((i % 7u) == 0u) { tag = 2u; exp_strs[i].clear(); }
+            else if ((i % 11u) == 0u) { tag = 3u; exp_strs[i] = "exc-" + std::to_string(i); exc_strs.push_back(exp_strs[i]); }
+            else { exp_strs[i] = base_strs[i]; }
+            if (exp_valid[i]) total_raw_bytes += static_cast<uint32_t>(exp_strs[i].size());
+            sel[i >> 2u] |= static_cast<uint8_t>(tag << ((i & 3u) * 2u));
+        }
+        const uint32_t nexc = static_cast<uint32_t>(exc_strs.size());
+        std::vector<uint32_t> eoffs(nexc + 1u, 0u);
+        std::vector<uint8_t> ebytes;
+        for (uint32_t e = 0u; e < nexc; ++e) {
+            ebytes.insert(ebytes.end(), exc_strs[e].begin(), exc_strs[e].end());
+            eoffs[e + 1u] = static_cast<uint32_t>(ebytes.size());
+        }
+        std::vector<uint8_t> exc_inner(sizeof(TzdbInnerVarcharRawHeader) + (nexc + 1u) * 4u + ebytes.size(), 0u);
+        TzdbInnerVarcharRawHeader evh; std::memset(&evh, 0, sizeof(evh));
+        evh.num_rows = nexc; evh.total_bytes = static_cast<uint32_t>(ebytes.size());
+        std::memcpy(exc_inner.data(), &evh, sizeof(evh));
+        std::memcpy(exc_inner.data() + sizeof(evh), eoffs.data(), (nexc + 1u) * 4u);
+        if (!ebytes.empty()) std::memcpy(exc_inner.data() + sizeof(evh) + (nexc + 1u) * 4u, ebytes.data(), ebytes.size());
+
+        const uint32_t sel_pad = tzdb_align_up_u32(static_cast<uint32_t>(sel.size()), 8u);
+        std::vector<uint8_t> vref_in(sizeof(TzdbInnerVarcharRefMaskHeader) + sel_pad + exc_inner.size(), 0u);
+        TzdbInnerVarcharRefMaskHeader vh; std::memset(&vh, 0, sizeof(vh));
+        vh.ref_col_idx = 0u; vh.num_rows = rows; vh.num_exceptions = nexc;
+        vh.exc_inner_bytes = static_cast<uint32_t>(exc_inner.size());
+        vh.total_raw_bytes = total_raw_bytes;
+        vh.exc_inner_codec = TZDB_INNER_VARCHAR_RAW; vh.exc_val_mode = TZDB_VAL_ALL_VALID;
+        std::memcpy(vref_in.data(), &vh, sizeof(vh));
+        std::memcpy(vref_in.data() + sizeof(vh), sel.data(), sel.size());
+        std::memcpy(vref_in.data() + sizeof(vh) + sel_pad, exc_inner.data(), exc_inner.size());
+        TzdbChunkDesc vref_cd; std::memset(&vref_cd, 0, sizeof(vref_cd));
+        vref_cd.row_count = rows; vref_cd.inner_codec = TZDB_INNER_VARCHAR_REF_MASK;
+        vref_cd.validity_mode = TZDB_VAL_BITMASK;
+        vref_cd.uncompressed_bytes = vref_cd.compressed_bytes = static_cast<uint32_t>(vref_in.size());
+
+        TzdbSubPageStatsEntry vstats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry vresets[TZDB_SUBPAGES_PER_RG];
+        bool v_has = false;
+        ComputeChunkSubPageStatsAndResets(vref_cd, vref_in.data(), static_cast<uint32_t>(vref_in.size()),
+                                          base_vr.data(), static_cast<uint32_t>(base_vr.size()),
+                                          &base_vcd, vstats, vresets, v_has);
+        CHECK_TRUE(v_has, "VARCHAR_REF_MASK must emit reset points");
+        for (uint32_t s = 0u; s < 5u; ++s) {
+            const uint32_t r0 = s * TZDB_SUBPAGE_ROWS;
+            const uint32_t sp_rows = std::min<uint32_t>(TZDB_SUBPAGE_ROWS, rows - r0);
+            std::vector<uint32_t> ref_sp_offs(sp_rows + 1u, 0u);
+            std::vector<uint8_t> ref_sp_bytes;
+            std::vector<uint64_t> ref_sp_vb;
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                const std::string &bs = base_strs[r0 + r];
+                ref_sp_bytes.insert(ref_sp_bytes.end(), bs.begin(), bs.end());
+                ref_sp_offs[r + 1u] = static_cast<uint32_t>(ref_sp_bytes.size());
+            }
+            std::vector<uint32_t> got_offs; std::vector<uint8_t> got_bytes; std::vector<uint64_t> got_vb;
+            CHECK_TRUE(DecodeVarcharRefMaskSubPageV2Cpu(vref_cd, vref_in.data(),
+                                                        static_cast<uint32_t>(vref_in.size()),
+                                                        vresets[s], r0, sp_rows,
+                                                        ref_sp_offs, ref_sp_bytes, ref_sp_vb,
+                                                        got_offs, got_bytes, got_vb, err),
+                       "DecodeVarcharRefMaskSubPageV2Cpu failed: " + err);
+            CHECK_TRUE(got_offs.size() == static_cast<size_t>(sp_rows) + 1u, "vref offs size mismatch");
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                const bool gv = got_vb.empty() || (((got_vb[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                CHECK_TRUE(gv == (exp_valid[r0 + r] != 0u), "vref valid mismatch");
+                if (gv) {
+                    const std::string gs(reinterpret_cast<const char *>(got_bytes.data() + got_offs[r]),
+                                         got_offs[r + 1u] - got_offs[r]);
+                    CHECK_TRUE(gs == exp_strs[r0 + r], "vref string mismatch");
+                }
+            }
+        }
+    }
+
+    // 5. End-to-end TzdbParallelWriter -> TzdbTableHandle::Open TZDB_SEC_SUBPAGE_STATS + legacy compat
+    //    + R1 regressions: VARCHAR_REF_MASK partial-NULL stats, FillStatsFromRgZoneMap 1-row tail,
+    //    and truncated post-footer TZDB_SEC_SUBPAGE_STATS fail-closed check.
+    {
+        // R1-P0a: VARCHAR_REF_MASK where zone_map.null_count >= sp_rows (SP 0 has 0 NULLs,
+        // SP 1..14 have partial NULLs, SP 15 is all-NULL) must NOT stamp ALL_NULL on SP 0..14!
+        const uint32_t vrows = 122880u;
+        std::vector<uint8_t> sel((vrows + 3u) / 4u, 0u);
+        uint64_t rg_nulls = 0ULL;
+        for (uint32_t i = 0u; i < vrows; ++i) {
+            const uint32_t sp = i / TZDB_SUBPAGE_ROWS;
+            uint8_t tag = 1u; // ref
+            if (sp == 0u) {
+                tag = 1u; // 0 NULLs in SP 0
+            } else if (sp == 15u) {
+                tag = 0u; // all-NULL in SP 15
+                ++rg_nulls;
+            } else if ((i % TZDB_SUBPAGE_ROWS) < 1000u) {
+                tag = 0u; // 1000 NULLs per SP 1..14 -> rg_nulls = 14000 + 7680 = 21680 >= 7680!
+                ++rg_nulls;
+            }
+            sel[i >> 2u] |= static_cast<uint8_t>(tag << ((i & 3u) * 2u));
+        }
+        const uint32_t sel_pad = tzdb_align_up_u32(static_cast<uint32_t>(sel.size()), 8u);
+        std::vector<uint8_t> vref_in(sizeof(TzdbInnerVarcharRefMaskHeader) + sel_pad, 0u);
+        TzdbInnerVarcharRefMaskHeader vh;
+        std::memset(&vh, 0, sizeof(vh));
+        vh.num_rows = vrows;
+        vh.ref_col_idx = 0u;
+        vh.num_exceptions = 0u;
+        vh.exc_inner_bytes = 0u;
+        vh.exc_inner_codec = TZDB_INNER_VARCHAR_RAW;
+        vh.exc_val_mode = TZDB_VAL_ALL_VALID;
+        std::memcpy(vref_in.data(), &vh, sizeof(vh));
+        std::memcpy(vref_in.data() + sizeof(vh), sel.data(), sel.size());
+
+        TzdbChunkDesc vcd;
+        std::memset(&vcd, 0, sizeof(vcd));
+        vcd.row_count = vrows;
+        vcd.inner_codec = TZDB_INNER_VARCHAR_REF_MASK;
+        vcd.validity_mode = TZDB_VAL_BITMASK;
+        vcd.uncompressed_bytes = vcd.compressed_bytes = static_cast<uint32_t>(vref_in.size());
+        vcd.zone_map.null_count = rg_nulls;
+        vcd.zone_map.has_min_max = 1u;
+        vcd.zone_map.min_str8 = tzdb_str_prefix8_be(reinterpret_cast<const uint8_t *>("alpha"), 5u);
+        vcd.zone_map.max_str8 = tzdb_str_prefix8_be(reinterpret_cast<const uint8_t *>("zebra"), 5u);
+
+        TzdbSubPageStatsEntry vstats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry vresets[TZDB_SUBPAGES_PER_RG];
+        bool vhas = false;
+        ComputeChunkSubPageStatsAndResets(vcd, vref_in.data(), static_cast<uint32_t>(vref_in.size()),
+                                          nullptr, 0u, nullptr, vstats, vresets, vhas);
+        CHECK_TRUE(vhas, "VARCHAR_REF_MASK R1-P0a must emit resets");
+        CHECK_TRUE(vstats[0].null_count == 0u &&
+                       (vstats[0].flags & TZDB_SPS_FLAG_ALL_NULL) == 0u &&
+                       (vstats[0].flags & TZDB_SPS_FLAG_ALL_VALID) != 0u &&
+                       (vstats[0].flags & TZDB_SPS_FLAG_HAS_MIN_MAX) != 0u &&
+                       (vstats[0].flags & TZDB_SPS_FLAG_VARCHAR_PREFIX8) != 0u &&
+                       static_cast<uint64_t>(vstats[0].min_val) == vcd.zone_map.min_str8 &&
+                       static_cast<uint64_t>(vstats[0].max_val) == vcd.zone_map.max_str8,
+                   "VARCHAR_REF_MASK SP 0 (0 nulls, rg_nulls >= sp_rows) must have ALL_NULL=0, ALL_VALID=1, HAS_MIN_MAX=1");
+        CHECK_TRUE(vstats[1].null_count == 1000u &&
+                       (vstats[1].flags & TZDB_SPS_FLAG_ALL_NULL) == 0u &&
+                       (vstats[1].flags & TZDB_SPS_FLAG_ALL_VALID) == 0u &&
+                       (vstats[1].flags & TZDB_SPS_FLAG_HAS_MIN_MAX) != 0u,
+                   "VARCHAR_REF_MASK SP 1 (1000 nulls) must have ALL_NULL=0, ALL_VALID=0, HAS_MIN_MAX=1");
+        CHECK_TRUE(vstats[15].null_count == TZDB_SUBPAGE_ROWS &&
+                       vstats[15].flags == TZDB_SPS_FLAG_ALL_NULL,
+                   "VARCHAR_REF_MASK SP 15 (7680 nulls) must have exact ALL_NULL");
+
+        // R1-P0b: FillStatsFromRgZoneMap fallback with rg_vbits == nullptr, null_count >= sp_rows,
+        // and a 1-row partial tail sub-page (15361 = 2 * 7680 + 1).
+        TzdbChunkDesc fb_cd;
+        std::memset(&fb_cd, 0, sizeof(fb_cd));
+        fb_cd.row_count = 15361u;
+        fb_cd.inner_codec = TZDB_INNER_FIXED_REF_DELTA;
+        fb_cd.validity_mode = TZDB_VAL_BITMASK;
+        fb_cd.extra_u32_1 = 8u;
+        fb_cd.zone_map.has_min_max = 1u;
+        fb_cd.zone_map.min_i64 = 10LL;
+        fb_cd.zone_map.max_i64 = 99LL;
+        fb_cd.zone_map.null_count = 8000ULL; // >= 7680 (= sp_rows) and < 15361!
+        TzdbSubPageStatsEntry fb_stats[TZDB_SUBPAGES_PER_RG];
+        TzdbSubPageResetEntry fb_resets[TZDB_SUBPAGES_PER_RG];
+        bool fb_has = false;
+        ComputeChunkSubPageStatsAndResets(fb_cd, nullptr, 0u, nullptr, 0u, nullptr,
+                                          fb_stats, fb_resets, fb_has);
+        CHECK_TRUE((fb_stats[0].flags & TZDB_SPS_FLAG_ALL_NULL) == 0u &&
+                       (fb_stats[0].flags & TZDB_SPS_FLAG_ALL_VALID) == 0u &&
+                       (fb_stats[0].flags & TZDB_SPS_FLAG_HAS_MIN_MAX) != 0u &&
+                       fb_stats[0].null_count == 1u &&
+                       fb_stats[0].min_val == 10LL && fb_stats[0].max_val == 99LL,
+                   "FillStatsFromRgZoneMap sp_rows>1 partial-null fallback must preserve HAS_MIN_MAX and null_count=1");
+        CHECK_TRUE(fb_stats[2].flags == 0u && fb_stats[2].null_count == 0u,
+                   "FillStatsFromRgZoneMap 1-row partial tail (sp_rows==1) must fail open (flags=0, null_count=0)");
+
+        // All-NULL RG (zone_map.null_count >= row_count) must still set ALL_NULL on all SPs.
+        fb_cd.zone_map.null_count = 15361ULL;
+        ComputeChunkSubPageStatsAndResets(fb_cd, nullptr, 0u, nullptr, 0u, nullptr,
+                                          fb_stats, fb_resets, fb_has);
+        CHECK_TRUE(fb_stats[0].flags == TZDB_SPS_FLAG_ALL_NULL &&
+                       fb_stats[2].flags == TZDB_SPS_FLAG_ALL_NULL &&
+                       fb_stats[2].null_count == 1u,
+                   "FillStatsFromRgZoneMap all-NULL RG must mark every sub-page ALL_NULL");
+    }
+
+    {
+        const std::string p_v2 = MakeTempTzdbPath("v2_stats");
+        const std::string p_leg = MakeTempTzdbPath("v2_legacy");
+        const std::string p_trunc = MakeTempTzdbPath("v2_trunc");
+        ScopedUnlink u1(p_v2), u2(p_leg), u3(p_trunc);
+        WriteSyntheticMultiRgFile(p_v2, 260000u, TENZZA_TZDB_OUTER_PREF_LZ4_RAW, true, false, false, false);
+        WriteSyntheticMultiRgFile(p_leg, 260000u, TENZZA_TZDB_OUTER_PREF_LZ4_RAW, false, false, false, false);
+        auto hv2 = TzdbTableHandle::Open(p_v2, err);
+        auto hleg = TzdbTableHandle::Open(p_leg, err);
+        CHECK_TRUE(hv2 != nullptr && hv2->has_subpage_stats(), "v2 file must expose has_subpage_stats()==true");
+        CHECK_TRUE(hleg != nullptr && !hleg->has_subpage_stats(), "legacy file must expose has_subpage_stats()==false");
+        if (hv2 && hleg) {
+            CHECK_TRUE(hv2->file_size() * 100ULL <= hleg->file_size() * 102ULL,
+                       "v2 file with TZDB_SEC_SUBPAGE_STATS exceeded <= +2% size gate");
+            TzdbSubPageStatsEntry svec[TZDB_SUBPAGES_PER_RG];
+            CHECK_TRUE(hv2->ReadSubPageStats(2u, 0u, svec, err),
+                       "ReadSubPageStats(col=2, rg=0) failed: " + err);
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                CHECK_TRUE((svec[s].flags & TZDB_SPS_FLAG_HAS_MIN_MAX) != 0u &&
+                               svec[s].min_val <= svec[s].max_val && svec[s].null_count > 0u,
+                           "ReadSubPageStats entry sanity check failed");
+            }
+
+            // R1-P1a: Truncated post-footer TZDB_SEC_SUBPAGE_STATS must fail closed on Open()!
+            const uint64_t ext_off = tzdb_align_up_u64(
+                hv2->superblock().footer_offset + hv2->superblock().footer_compressed_bytes, 8u);
+            const size_t trunc_len = static_cast<size_t>(ext_off + 16ULL);
+            std::vector<uint8_t> trunc_buf(trunc_len, 0u);
+            CHECK_TRUE(PreadAll(hv2->fd_buffered(), trunc_buf.data(), trunc_len, 0ULL, err),
+                       "read prefix for truncation test failed");
+            int tfd = ::open(p_trunc.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            CHECK_TRUE(tfd >= 0, "open p_trunc failed");
+            if (tfd >= 0) {
+                CHECK_TRUE(PwriteAll(tfd, trunc_buf.data(), trunc_len, 0ULL, err),
+                           "write p_trunc failed");
+                ::close(tfd);
+                std::string terr;
+                auto htrunc = TzdbTableHandle::Open(p_trunc, terr);
+                CHECK_TRUE(htrunc == nullptr &&
+                               terr == "tzdb truncated TZDB_SEC_SUBPAGE_STATS section",
+                           "truncated TZDB_SEC_SUBPAGE_STATS must fail closed; got err=" + terr);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1766,6 +2286,7 @@ int main() {
     TestInflationGateAndRans32Reframe();
     TestEndToEndWriterLegacySlicingMetasAndCoexistence();
     TestHardeningLegacyOverflowAndOddRowPadBlock();
+    TestSubPageV2ResetPointsAndStats();
 
     if (g_failures > 0) {
         std::cerr << "[SUMMARY] tenzza_tzdb_subpage FAILED with " << g_failures << " failure(s)."

@@ -203,6 +203,13 @@ public:
     // col_load_mus_ with zero Open()-time I/O overhead). ResolveSubPageEntry works on both
     // vNext (has_subpage_index()==true) and legacy v1/v2 files.
     bool has_subpage_index() const { return has_subpage_index_; }
+    bool has_subpage_stats() const { return has_subpage_stats_; }
+    bool ReadSubPageStats(uint32_t col_idx, uint32_t rg_idx,
+                          TzdbSubPageStatsEntry out_stats[TZDB_SUBPAGES_PER_RG],
+                          std::string &err) const;
+    bool ReadSubPageResets(uint32_t col_idx, uint32_t rg_idx,
+                           TzdbSubPageResetEntry out_resets[TZDB_SUBPAGES_PER_RG],
+                           bool &out_has_resets, std::string &err) const;
     const TzdbRgSubPageEntry &subpage_entry(uint32_t col_idx, uint32_t rg_idx) const {
         if (!has_subpage_index_ || col_idx >= sb_.num_cols ||
             col_subpages_loaded_[col_idx].load(std::memory_order_acquire) == 0u) {
@@ -417,6 +424,7 @@ private:
     bool EnsureColumnSkipIndexLoaded(uint32_t col_idx, std::string &err) const;
     bool EnsureColumnSubPagesLoaded(uint32_t col_idx, std::string &err) const;
     void EnsureColumnSubPagesLoadedOrThrow(uint32_t col_idx) const;
+    bool EnsureColumnSubPageStatsLoaded(uint32_t col_idx, std::string &err) const;
     bool MaterializeRefColumnWave(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
                                   std::vector<std::vector<uint8_t>> &out_mat_chunks,
                                   std::string &err) const;
@@ -444,6 +452,7 @@ private:
     bool has_agg_stats_;
     bool has_skip_index_;
     bool has_subpage_index_;
+    bool has_subpage_stats_;
     bool is_col_indexed_;
     std::vector<TzdbColSchema> col_schemas_;
     std::vector<LogicalType> duckdb_types_;
@@ -452,6 +461,7 @@ private:
     std::vector<TzdbColFooterEntry> col_footer_entries_;
     std::vector<TzdbColSkipIndexEntry> col_skip_entries_;
     std::vector<TzdbSubPageColDirEntry> col_subpage_dirs_;
+    std::vector<TzdbSubPageStatsColDirEntry> col_sp_stats_dirs_;
 
     // Per-column lazy metadata storage. Outer vectors are sized once in Open() and never
     // reallocated; each inner vector is populated once under its striped mutex and published via
@@ -463,10 +473,13 @@ private:
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_agg_loaded_;
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_skip_loaded_;
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_subpages_loaded_;
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> col_sp_stats_loaded_;
     mutable std::vector<std::vector<TzdbChunkDesc>> col_chunks_;
     mutable std::vector<std::vector<TzdbRgAggStats>> col_agg_stats_;
     mutable std::vector<std::shared_ptr<TzdbColSkipIndexLoaded>> col_skip_data_;
     mutable std::vector<std::vector<TzdbRgSubPageEntry>> col_subpages_;
+    mutable std::vector<std::vector<TzdbSubPageStatsEntry>> col_sp_stats_;
+    mutable std::vector<std::vector<TzdbSubPageResetEntry>> col_sp_resets_;
 
     std::vector<uint8_t> col_has_ref_chunks_;
     std::vector<uint64_t> col_compressed_bytes_;

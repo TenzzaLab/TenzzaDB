@@ -29,6 +29,7 @@ TzdbTableHandle::TzdbTableHandle()
       has_agg_stats_(false),
       has_skip_index_(false),
       has_subpage_index_(false),
+      has_subpage_stats_(false),
       is_col_indexed_(false),
       transport_inited_(false) {
     std::memset(&sb_, 0, sizeof(sb_));
@@ -142,10 +143,14 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
         return std::shared_ptr<TzdbTableHandle>();
     }
 
-    // pread #2: compact compressed footer at footer_offset.
-    std::vector<uint8_t> comp_footer(static_cast<size_t>(h->sb_.footer_compressed_bytes));
-    if (!PreadAll(h->fd_buffered_, comp_footer.data(), comp_footer.size(), h->sb_.footer_offset,
-                  err)) {
+    // pread #2: compact compressed footer at footer_offset (coalescing up to 64 KiB of
+    // optional post-footer TZDB_SEC_SUBPAGE_STATS directory into the same pread call).
+    const uint64_t avail_after_footer = h->file_size_ - h->sb_.footer_offset;
+    const uint64_t read_tail_len = std::min<uint64_t>(
+        avail_after_footer, h->sb_.footer_compressed_bytes + 65536ULL);
+    std::vector<uint8_t> footer_and_ext(static_cast<size_t>(read_tail_len));
+    if (!PreadAll(h->fd_buffered_, footer_and_ext.data(), footer_and_ext.size(),
+                  h->sb_.footer_offset, err)) {
         err = "failed to read tzdb footer: " + err;
         return std::shared_ptr<TzdbTableHandle>();
     }
@@ -157,12 +162,13 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
             err = "tzdb uncompressed footer size mismatch";
             return std::shared_ptr<TzdbTableHandle>();
         }
-        fp = comp_footer.data();
+        fp = footer_and_ext.data();
     } else {
         raw_footer.resize(static_cast<size_t>(h->sb_.footer_uncompressed_bytes));
         if (!DecompressTzdbOuterCpu(static_cast<uint8_t>(h->sb_.footer_outer_codec),
-                                    comp_footer.data(),
-                                    static_cast<uint32_t>(comp_footer.size()), raw_footer.data(),
+                                    footer_and_ext.data(),
+                                    static_cast<uint32_t>(h->sb_.footer_compressed_bytes),
+                                    raw_footer.data(),
                                     static_cast<uint32_t>(raw_footer.size()), err)) {
             err = "failed to decompress tzdb footer: " + err;
             return std::shared_ptr<TzdbTableHandle>();
@@ -182,7 +188,7 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     const uint32_t known_footer_flags =
         TZDB_FOOTER_FLAG_RG_AGG_STATS | TZDB_FOOTER_FLAG_COL_INDEXED |
         TZDB_FOOTER_FLAG_DELTA_MODE | TZDB_FOOTER_FLAG_SKIP_INDEX |
-        TZDB_FOOTER_FLAG_SUBPAGE_INDEX;
+        TZDB_FOOTER_FLAG_SUBPAGE_INDEX | TZDB_FOOTER_FLAG_SUBPAGE_STATS;
     if ((fh.flags & ~known_footer_flags) != 0u) {
         err = "unsupported tzdb footer flags " + std::to_string(fh.flags);
         return std::shared_ptr<TzdbTableHandle>();
@@ -191,6 +197,7 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     const bool has_agg_stats = ((fh.flags & TZDB_FOOTER_FLAG_RG_AGG_STATS) != 0u);
     const bool has_skip_index = ((fh.flags & TZDB_FOOTER_FLAG_SKIP_INDEX) != 0u);
     const bool has_subpage_index = ((fh.flags & TZDB_FOOTER_FLAG_SUBPAGE_INDEX) != 0u);
+    const bool has_subpage_stats = ((fh.flags & TZDB_FOOTER_FLAG_SUBPAGE_STATS) != 0u);
     const bool is_col_indexed = ((fh.flags & TZDB_FOOTER_FLAG_COL_INDEXED) != 0u);
 
     if (is_col_indexed) {
@@ -500,13 +507,89 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
                                                  std::memory_order_release);
             }
         }
+
+        if (has_subpage_stats) {
+            if (!has_subpage_index) {
+                err = "tzdb SUBPAGE_STATS flag requires SUBPAGE_INDEX";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            if (fh.num_cols > 0u) {
+                const uint64_t ext_off =
+                    tzdb_align_up_u64(h->sb_.footer_offset + h->sb_.footer_compressed_bytes, 8u);
+                const uint64_t need_pay =
+                    static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbSubPageStatsColDirEntry);
+                const uint64_t need_ext = sizeof(TzdbExtSectionHeader) + need_pay;
+                if (ext_off <= h->file_size_ && need_ext <= h->file_size_ - ext_off) {
+                    std::vector<uint8_t> ext_owned;
+                    const uint8_t *ep = nullptr;
+                    const uint64_t rel_off = ext_off - h->sb_.footer_offset;
+                    if (rel_off + need_ext <= footer_and_ext.size()) {
+                        ep = footer_and_ext.data() + static_cast<size_t>(rel_off);
+                    } else {
+                        ext_owned.resize(static_cast<size_t>(need_ext));
+                        if (!PreadAll(h->fd_buffered_, ext_owned.data(), ext_owned.size(), ext_off,
+                                      err)) {
+                            err = "failed to read tzdb TZDB_SEC_SUBPAGE_STATS header: " + err;
+                            return std::shared_ptr<TzdbTableHandle>();
+                        }
+                        ep = ext_owned.data();
+                    }
+                    TzdbExtSectionHeader eh;
+                    std::memcpy(&eh, ep, sizeof(eh));
+                    if (eh.magic != TZDB_EXT_SEC_MAGIC || eh.version != TZDB_EXT_SEC_VERSION ||
+                        eh.section_id != TZDB_SEC_SUBPAGE_STATS || eh.entry_count != fh.num_cols ||
+                        eh.payload_bytes != need_pay ||
+                        eh.crc64 != tzdb_crc64(ep + sizeof(eh), static_cast<size_t>(need_pay))) {
+                        err = "tzdb invalid TZDB_SEC_SUBPAGE_STATS section header or CRC64";
+                        return std::shared_ptr<TzdbTableHandle>();
+                    }
+                    h->col_sp_stats_dirs_.resize(fh.num_cols);
+                    if (need_pay > 0ULL) {
+                        std::memcpy(h->col_sp_stats_dirs_.data(), ep + sizeof(eh),
+                                    static_cast<size_t>(need_pay));
+                    }
+                    h->col_sp_stats_.resize(fh.num_cols);
+                    h->col_sp_resets_.resize(fh.num_cols);
+                    h->col_sp_stats_loaded_.reset(new std::atomic<uint8_t>[fh.num_cols]);
+                    for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+                        const TzdbSubPageStatsColDirEntry &ssd = h->col_sp_stats_dirs_[c];
+                        if (ssd.num_rgs != h->total_rgs_ || ssd.reserved != 0u) {
+                            err = "tzdb invalid sub-page stats dir entry for col " + std::to_string(c);
+                            return std::shared_ptr<TzdbTableHandle>();
+                        }
+                        if (ssd.stats_compressed_bytes > 0u &&
+                            (ssd.stats_file_offset < TZDB_SUPERBLOCK_BYTES ||
+                             ssd.stats_file_offset > h->sb_.footer_offset ||
+                             static_cast<uint64_t>(ssd.stats_compressed_bytes) >
+                                 h->sb_.footer_offset - ssd.stats_file_offset)) {
+                            err = "tzdb sub-page stats blob out of bounds for col " + std::to_string(c);
+                            return std::shared_ptr<TzdbTableHandle>();
+                        }
+                        if (ssd.resets_compressed_bytes > 0u &&
+                            (ssd.resets_file_offset < TZDB_SUPERBLOCK_BYTES ||
+                             ssd.resets_file_offset > h->sb_.footer_offset ||
+                             static_cast<uint64_t>(ssd.resets_compressed_bytes) >
+                                 h->sb_.footer_offset - ssd.resets_file_offset)) {
+                            err = "tzdb sub-page resets blob out of bounds for col " + std::to_string(c);
+                            return std::shared_ptr<TzdbTableHandle>();
+                        }
+                        h->col_sp_stats_loaded_[c].store((h->total_rgs_ == 0u) ? 1u : 0u,
+                                                         std::memory_order_release);
+                    }
+                    h->has_subpage_stats_ = true;
+                } else {
+                    err = "tzdb truncated TZDB_SEC_SUBPAGE_STATS section";
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+            }
+        }
     } else {
         if (has_skip_index) {
             err = "tzdb SKIP_INDEX flag requires column-indexed footer";
             return std::shared_ptr<TzdbTableHandle>();
         }
-        if (has_subpage_index) {
-            err = "tzdb SUBPAGE_INDEX flag requires column-indexed footer";
+        if (has_subpage_index || has_subpage_stats) {
+            err = "tzdb SUBPAGE_INDEX/SUBPAGE_STATS flag requires column-indexed footer";
             return std::shared_ptr<TzdbTableHandle>();
         }
         // Legacy v1/v2 flat footer (100% backward compatible): load all chunk descriptors eagerly.
@@ -894,6 +977,96 @@ bool TzdbTableHandle::ResolveSubPageEntry(uint32_t col_idx, uint32_t rg_idx,
         return true;
     }
     return ResolveLegacyTzdbSubPageEntry(*this, col_idx, rg_idx, out_entry, err);
+}
+
+bool TzdbTableHandle::EnsureColumnSubPageStatsLoaded(uint32_t col_idx, std::string &err) const {
+    if (!has_subpage_stats_ || col_idx >= sb_.num_cols || col_idx >= col_sp_stats_dirs_.size()) {
+        err = "tzdb file does not contain sub-page stats metadata";
+        return false;
+    }
+    if (col_sp_stats_loaded_[col_idx].load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(col_load_mus_[col_idx & (kColLoadLockStripes - 1u)]);
+    if (col_sp_stats_loaded_[col_idx].load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    const TzdbSubPageStatsColDirEntry &ssd = col_sp_stats_dirs_[col_idx];
+    const size_t total_slots = static_cast<size_t>(total_rgs_) * TZDB_SUBPAGES_PER_RG;
+    auto load_blob = [&](uint64_t foff, uint32_t cbytes, uint32_t ubytes, void *dst) -> bool {
+        if (ubytes == 0u) return true;
+        if (ssd.outer_codec == TENZZA_CODEC_NONE) {
+            if (cbytes != ubytes) {
+                err = "tzdb uncompressed sub-page stats blob size mismatch";
+                return false;
+            }
+            return PreadAll(fd_buffered_, dst, ubytes, foff, err);
+        }
+        std::vector<uint8_t> comp(cbytes);
+        if (!PreadAll(fd_buffered_, comp.data(), comp.size(), foff, err)) return false;
+        return DecompressTzdbOuterCpuSerial(ssd.outer_codec, comp.data(), cbytes,
+                                            static_cast<uint8_t *>(dst), ubytes, err);
+    };
+
+    std::vector<TzdbSubPageStatsEntry> loaded_stats;
+    if ((ssd.stats_flags & TZDB_SPS_COL_FLAG_HAS_STATS) != 0u &&
+        ssd.stats_uncompressed_bytes == total_slots * sizeof(TzdbSubPageStatsEntry)) {
+        loaded_stats.resize(total_slots);
+        if (!load_blob(ssd.stats_file_offset, ssd.stats_compressed_bytes,
+                       ssd.stats_uncompressed_bytes, loaded_stats.data())) {
+            return false;
+        }
+    }
+    std::vector<TzdbSubPageResetEntry> loaded_resets;
+    if ((ssd.stats_flags & TZDB_SPS_COL_FLAG_HAS_RESETS) != 0u &&
+        ssd.resets_uncompressed_bytes == total_slots * sizeof(TzdbSubPageResetEntry)) {
+        loaded_resets.resize(total_slots);
+        if (!load_blob(ssd.resets_file_offset, ssd.resets_compressed_bytes,
+                       ssd.resets_uncompressed_bytes, loaded_resets.data())) {
+            return false;
+        }
+    }
+    col_sp_stats_[col_idx].swap(loaded_stats);
+    col_sp_resets_[col_idx].swap(loaded_resets);
+    col_sp_stats_loaded_[col_idx].store(1u, std::memory_order_release);
+    return true;
+}
+
+bool TzdbTableHandle::ReadSubPageStats(uint32_t col_idx, uint32_t rg_idx,
+                                       TzdbSubPageStatsEntry out_stats[TZDB_SUBPAGES_PER_RG],
+                                       std::string &err) const {
+    std::memset(out_stats, 0, sizeof(TzdbSubPageStatsEntry) * TZDB_SUBPAGES_PER_RG);
+    if (!has_subpage_stats_ || col_idx >= sb_.num_cols || rg_idx >= total_rgs_) {
+        return false;
+    }
+    if (!EnsureColumnSubPageStatsLoaded(col_idx, err)) return false;
+    const size_t base = static_cast<size_t>(rg_idx) * TZDB_SUBPAGES_PER_RG;
+    if (base + TZDB_SUBPAGES_PER_RG > col_sp_stats_[col_idx].size()) return false;
+    std::memcpy(out_stats, col_sp_stats_[col_idx].data() + base,
+                sizeof(TzdbSubPageStatsEntry) * TZDB_SUBPAGES_PER_RG);
+    return true;
+}
+
+bool TzdbTableHandle::ReadSubPageResets(uint32_t col_idx, uint32_t rg_idx,
+                                        TzdbSubPageResetEntry out_resets[TZDB_SUBPAGES_PER_RG],
+                                        bool &out_has_resets, std::string &err) const {
+    std::memset(out_resets, 0, sizeof(TzdbSubPageResetEntry) * TZDB_SUBPAGES_PER_RG);
+    out_has_resets = false;
+    if (!has_subpage_stats_ || col_idx >= sb_.num_cols || rg_idx >= total_rgs_) {
+        return true;
+    }
+    if (!EnsureColumnSubPageStatsLoaded(col_idx, err)) return false;
+    const size_t base = static_cast<size_t>(rg_idx) * TZDB_SUBPAGES_PER_RG;
+    if (base + TZDB_SUBPAGES_PER_RG > col_sp_resets_[col_idx].size()) return true;
+    std::memcpy(out_resets, col_sp_resets_[col_idx].data() + base,
+                sizeof(TzdbSubPageResetEntry) * TZDB_SUBPAGES_PER_RG);
+    for (uint32_t s = 0u; s < TZDB_SUBPAGES_PER_RG; ++s) {
+        if (out_resets[s].reset_kind != TZDB_SP_RESET_NONE) {
+            out_has_resets = true;
+            break;
+        }
+    }
+    return true;
 }
 
 bool TzdbTableHandle::ResolveGpuSchedColChunkMetas(

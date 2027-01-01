@@ -61,9 +61,12 @@ struct DeviceChunkColMeta {
     uint8_t  has_zone_map;
     uint8_t  layout_kind;
     uint8_t  num_subpages;
-    uint8_t  _pad1;
+    uint8_t  has_bloom64;
     uint16_t rows_per_sp;
     uint32_t sp_offsets[17];
+    uint64_t bloom64;
+    uint8_t  skip_pruned;
+    uint8_t  _pad1[7];
 };
 
 struct DevicePredSpec {
@@ -100,13 +103,20 @@ struct ScanAggKernelState {
     uint32_t computed_agg_is_signed;
     uint64_t filter_slot_stride;
     uint64_t payload_slot_stride;
+    uint64_t filter_sp_slot_stride;
 
     uint32_t group_key_payload_slots[kMaxGroupKeys];
 
     DeviceRgSlot *rg_slots;
     DeviceSubPageSlot *sp_slots;
     DeviceChunkColMeta *filter_metas;   /* [fc * num_rgs + rg] */
+    DeviceChunkColMeta *filter_sp_metas;/* [fc * num_rgs + rg] (null if !filter_sp_pool) */
     DeviceChunkColMeta *payload_metas;  /* [pc * num_rgs + rg] */
+    TzdbSubPageStatsEntry *filter_sp_stats;  /* [fc * num_rgs * 16 + rg * 16 + s] */
+    TzdbSubPageResetEntry *filter_sp_resets; /* [fc * num_rgs * 16 + rg * 16 + s] */
+    TzdbSubPageResetEntry *payload_sp_resets;/* [pc * num_rgs * 16 + rg * 16 + s] */
+    uint8_t  *rg_fsp_splittable;        /* [num_rgs] */
+    uint16_t *rg_sp_surv_mask;          /* [num_rgs] */
     DevicePredSpec *preds;
     int64_t *in_set_pool;
     WaveAggSpec *aggs;
@@ -117,13 +127,17 @@ struct ScanAggKernelState {
 
     uint64_t *sp_bitmasks;              /* [total_subpages * words_per_sp] */
     uint8_t *filter_pool;
+    uint8_t *filter_sp_pool;
     uint8_t *payload_pool;
 
     DeviceRingQueue free_filter_q;
+    DeviceRingQueue free_fsp_q;
     DeviceRingQueue free_payload_q;
     DeviceRingQueue ready_filter_q;
+    DeviceRingQueue ready_fsp_q;
     DeviceRingQueue ready_payload_q;
     DeviceRingQueue deferred_sp_q;
+    DeviceRingQueue deferred_fsp_q;
 
     GroupHashSlot *ht_slots;
     uint64_t *agg_lo;                   /* [num_aggs * ht_cap] */
@@ -172,17 +186,21 @@ static __device__ __noinline__ bool EvalE3PayloadRowDevice(
     const TenzzaExprProgramDesc *prog,
     const tenzza::expr::ExprProgramMeta *meta,
     const DeviceChunkColMeta *payload_metas,
-    uint32_t num_rgs, uint32_t rg,
+    const TzdbSubPageResetEntry *payload_sp_resets,
+    uint32_t num_rgs, uint32_t rg, uint32_t sp_local,
     const uint8_t *pslot_base, uint32_t row_in_rg, uint32_t row_in_sp,
     uint32_t *d_expr_overflow, bool out_is_float, int64_t &iv_out, double &fv_out) {
     auto loader = [&](uint8_t col_idx, uint64_t &val_out, bool &valid_out) {
-        const DeviceChunkColMeta &pm = payload_metas[static_cast<uint32_t>(col_idx) * num_rgs + rg];
+        const uint32_t slot = static_cast<uint32_t>(col_idx) * num_rgs + rg;
+        const DeviceChunkColMeta &pm = payload_metas[slot];
         const CodecDecodeMeta dm = MakeDecodeMeta(pm);
+        const TzdbSubPageResetEntry *sr =
+            payload_sp_resets ? &payload_sp_resets[slot * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
         int64_t iv = 0LL;
         double fv = 0.0;
         uint64_t raw_bits = 0ULL;
         valid_out = DecodeSlotValue(pslot_base + pm.slot_byte_off, dm, row_in_rg, row_in_sp,
-                                    iv, fv, &raw_bits, nullptr);
+                                    iv, fv, &raw_bits, nullptr, sr);
         val_out = valid_out ? raw_bits : 0ULL;
     };
     const auto r = tenzza::expr::inlined::EvalFixedExprWithLoader(*prog, *meta, loader);
@@ -213,17 +231,21 @@ static __device__ __noinline__ bool EvalE3PredRowDevice(
     const TenzzaExprProgramDesc *prog,
     const tenzza::expr::ExprProgramMeta *meta,
     const DeviceChunkColMeta *filter_metas,
-    uint32_t num_rgs, uint32_t rg,
-    const uint8_t *fslot_base, uint32_t row_in_rg,
+    const TzdbSubPageResetEntry *filter_sp_resets,
+    uint32_t num_rgs, uint32_t rg, uint32_t sp_local,
+    const uint8_t *fslot_base, uint32_t row_in_rg, uint32_t row_in_sp,
     uint32_t *d_expr_overflow) {
     auto loader = [&](uint8_t col_idx, uint64_t &val_out, bool &valid_out) {
-        const DeviceChunkColMeta &fm = filter_metas[static_cast<uint32_t>(col_idx) * num_rgs + rg];
+        const uint32_t slot = static_cast<uint32_t>(col_idx) * num_rgs + rg;
+        const DeviceChunkColMeta &fm = filter_metas[slot];
         const CodecDecodeMeta dm = MakeDecodeMeta(fm);
+        const TzdbSubPageResetEntry *sr =
+            filter_sp_resets ? &filter_sp_resets[slot * TZDB_SUBPAGES_PER_RG + sp_local] : nullptr;
         int64_t iv = 0LL;
         double fv = 0.0;
         uint64_t raw_bits = 0ULL;
-        valid_out = DecodeSlotValue(fslot_base + fm.slot_byte_off, dm, row_in_rg, row_in_rg,
-                                    iv, fv, &raw_bits, nullptr);
+        valid_out = DecodeSlotValue(fslot_base + fm.slot_byte_off, dm, row_in_rg, row_in_sp,
+                                    iv, fv, &raw_bits, nullptr, sr);
         val_out = valid_out ? raw_bits : 0ULL;
     };
     const auto r = tenzza::expr::inlined::EvalFixedExprWithLoader(*prog, *meta, loader);
@@ -370,101 +392,64 @@ __device__ __forceinline__ bool RgZoneMapMayMatch(const ScanAggKernelState *st, 
         const DevicePredSpec &pred = st->preds[p];
         if (pred.e3_idx != kNoE3Idx) continue;
         const DeviceChunkColMeta &m = st->filter_metas[pred.col_slot * st->num_rgs + rg];
-        if (pred.op == TENZZA_GPUSCHED_PRED_IS_NULL) {
-            if (m.validity_mode == TZDB_VAL_ALL_VALID) return false;
-            if (m.has_zone_map != 0u && m.null_count == 0ULL) return false;
-            continue;
-        }
-        if (m.validity_mode == TZDB_VAL_ALL_NULL) return false;
-        if (m.has_zone_map != 0u && m.null_count >= m.row_count) return false;
-        if (pred.op == TENZZA_GPUSCHED_PRED_IS_NOT_NULL) continue;
-        if (m.has_zone_map == 0u) continue;
-        if (IsVarcharInnerCodec(m.inner_codec)) {
-            if ((pred.flags & kPredFlagVarcharPrefix8) == 0u) continue;
-            const uint64_t mn = static_cast<uint64_t>(m.min_i64);
-            const uint64_t mx = static_cast<uint64_t>(m.max_i64);
-            const uint64_t lo = static_cast<uint64_t>(pred.lo_i64);
-            const uint64_t hi = static_cast<uint64_t>(pred.hi_i64);
-            if (pred.op == TENZZA_GPUSCHED_PRED_EQ && (lo < mn || lo > mx)) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LT && mn >= lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LE && mn > lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_GT && mx <= lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_GE && mx < lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN && (mx < lo || mn > hi)) return false;
-            continue;
-        }
-
-        const bool is_float = (pred.flags & kPredFlagIsFloat) != 0u;
-        const bool is_uns = (pred.flags & kPredFlagIsUnsigned) != 0u;
-        if (is_float) {
-            if (tenzza::common::semantics::IsNaNF64(m.min_f64) ||
-                tenzza::common::semantics::IsNaNF64(m.max_f64) ||
-                tenzza::common::semantics::IsNaNF64(pred.lo_f64) ||
-                (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN &&
-                 tenzza::common::semantics::IsNaNF64(pred.hi_f64))) {
-                continue;
-            }
-            const uint64_t mnk = tenzza::common::semantics::DoubleTotalOrderKey(m.min_f64);
-            const uint64_t mxk = tenzza::common::semantics::DoubleTotalOrderKey(m.max_f64);
-            const uint64_t lok = tenzza::common::semantics::DoubleTotalOrderKey(pred.lo_f64);
-            const uint64_t hik = tenzza::common::semantics::DoubleTotalOrderKey(pred.hi_f64);
-            // Note: .tzdb float ZoneMaps exclude NaN from min_f64/max_f64 while DuckDB 1.3.0
-            // orders NaN > +Inf, so GT and GE must NOT prune via max_f64!
-            if (pred.op == TENZZA_GPUSCHED_PRED_EQ && (lok < mnk || lok > mxk)) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LT && mnk >= lok) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LE && mnk > lok) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN && (mxk < lok || mnk > hik)) return false;
-        } else if (is_uns) {
-            const uint64_t mn = static_cast<uint64_t>(m.min_i64);
-            const uint64_t mx = static_cast<uint64_t>(m.max_i64);
-            const uint64_t lo = static_cast<uint64_t>(pred.lo_i64);
-            const uint64_t hi = static_cast<uint64_t>(pred.hi_i64);
-            if (pred.op == TENZZA_GPUSCHED_PRED_EQ && (lo < mn || lo > mx)) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LT && mn >= lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LE && mn > lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_GT && mx <= lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_GE && mx < lo) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN && (mx < lo || mn > hi)) return false;
-        } else {
-            if (pred.op == TENZZA_GPUSCHED_PRED_EQ && (pred.lo_i64 < m.min_i64 || pred.lo_i64 > m.max_i64)) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LT && m.min_i64 >= pred.lo_i64) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_LE && m.min_i64 > pred.lo_i64) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_GT && m.max_i64 <= pred.lo_i64) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_GE && m.max_i64 < pred.lo_i64) return false;
-            if (pred.op == TENZZA_GPUSCHED_PRED_BETWEEN && (m.max_i64 < pred.lo_i64 || m.min_i64 > pred.hi_i64)) return false;
+        if (!EvalRgPredZoneMapBloomSkipMayMatch(
+                pred.op, pred.flags, pred.lo_i64, pred.hi_i64, pred.lo_f64, pred.hi_f64,
+                pred.in_set_offset, pred.in_set_count, st->in_set_pool, m.row_count, m.inner_codec,
+                m.validity_mode, m.has_zone_map, m.min_i64, m.max_i64, m.min_f64, m.max_f64,
+                m.null_count, m.bloom64, m.has_bloom64, m.skip_pruned)) {
+            return false;
         }
     }
     return true;
 }
 
-__device__ __forceinline__ bool IssueSubPagePayloadSqesBlock0(ScanAggKernelState *st,
-                                                              MappedRingHeader *hdr,
-                                                              GpuIoSqEntry *sq,
-                                                              uint32_t sp_id,
-                                                              uint32_t pslot,
-                                                              const volatile uint32_t *d_cancel_flag) {
+__device__ __forceinline__ bool SubPageStatsMayMatch(const ScanAggKernelState *st, uint32_t rg,
+                                                     uint32_t sp_local, uint32_t sp_rows) {
+    if (st->filter_sp_stats == nullptr) return true;
+    for (uint32_t p = 0u; p < st->num_preds; ++p) {
+        const DevicePredSpec &pred = st->preds[p];
+        if (pred.e3_idx != kNoE3Idx) continue;
+        const TzdbSubPageStatsEntry &se =
+            st->filter_sp_stats[(pred.col_slot * st->num_rgs + rg) * TZDB_SUBPAGES_PER_RG + sp_local];
+        if (!EvalSubPageStatsPredMayMatch(
+                se, sp_rows, pred.op, pred.flags, pred.lo_i64, pred.hi_i64, pred.lo_f64,
+                pred.hi_f64, pred.in_set_offset, pred.in_set_count, st->in_set_pool)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool IssueSubPageSqesBlock0(ScanAggKernelState *st,
+                                                       MappedRingHeader *hdr,
+                                                       GpuIoSqEntry *sq,
+                                                       uint32_t sp_id,
+                                                       uint32_t slot,
+                                                       bool is_filter,
+                                                       const volatile uint32_t *d_cancel_flag) {
     const uint32_t rg = st->sp_slots[sp_id].rg_idx;
     const uint32_t sp_local = st->sp_slots[sp_id].sp_local;
-    const uint32_t P = st->num_payload_cols;
+    const uint32_t ncols = is_filter ? st->num_filter_cols : st->num_payload_cols;
+    const uint32_t col_base = is_filter ? st->num_payload_cols : 0u;
+    const DeviceChunkColMeta *metas = is_filter ? st->filter_sp_metas : st->payload_metas;
+    const uint64_t slot_base = reinterpret_cast<uint64_t>(
+        is_filter ? (st->filter_sp_pool + static_cast<uint64_t>(slot) * st->filter_sp_slot_stride)
+                  : (st->payload_pool + static_cast<uint64_t>(slot) * st->payload_slot_stride));
 
-    st->sp_slots[sp_id].payload_slot = pslot;
+    st->sp_slots[sp_id].payload_slot = slot;
     st->sp_slots[sp_id].pin_refcnt = 1u;
-    st->sp_slots[sp_id].cols_pending = P;
+    st->sp_slots[sp_id].cols_pending = ncols;
     st->sp_slots[sp_id].state = SP_STATE_IN_FLIGHT;
-    atomicAdd(&st->sq_inflight_payload, P);
-    atomicAdd(&st->stat_subpages_read, 1ULL);
+    atomicAdd(is_filter ? &st->sq_inflight_filter : &st->sq_inflight_payload, ncols);
+    if (!is_filter || st->num_payload_cols == 0u) atomicAdd(&st->stat_subpages_read, 1ULL);
 
-    const uint64_t slot_base =
-        reinterpret_cast<uint64_t>(st->payload_pool + static_cast<uint64_t>(pslot) * st->payload_slot_stride);
-
-    for (uint32_t pc = 0u; pc < P; ++pc) {
-        const DeviceChunkColMeta &m = st->payload_metas[pc * st->num_rgs + rg];
-        const uint64_t dst = slot_base + m.slot_byte_off;
+    for (uint32_t c = 0u; c < ncols; ++c) {
+        const DeviceChunkColMeta &m = metas[c * st->num_rgs + rg];
         uint64_t foff = m.file_offset;
         uint64_t flen = m.compressed_bytes;
         uint32_t flags = kSqFlagAssembleExtended;
-
-        if (m.layout_kind == TZDB_SP_LAYOUT_CONTIGUOUS_INNER) {
+        if (m.layout_kind == TZDB_SP_LAYOUT_CONTIGUOUS_INNER ||
+            (m.layout_kind == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT && m.outer_codec == TENZZA_CODEC_NONE)) {
             foff = m.file_offset + m.sp_offsets[sp_local];
             flen = static_cast<uint64_t>(m.sp_offsets[sp_local + 1u] - m.sp_offsets[sp_local]);
             flags |= kSqFlagCoalescable;
@@ -475,16 +460,11 @@ __device__ __forceinline__ bool IssueSubPagePayloadSqesBlock0(ScanAggKernelState
         } else if (m.layout_kind == TZDB_SP_LAYOUT_PLANAR_INNER ||
                    m.layout_kind == TZDB_SP_LAYOUT_ALIGNED_OUTER_PLANAR) {
             flags |= kSqFlagCoalescable;
-        } else if (m.layout_kind == TZDB_SP_LAYOUT_VARCHAR_RAW_SPLIT &&
-                   m.outer_codec == TENZZA_CODEC_NONE) {
-            foff = m.file_offset + m.sp_offsets[sp_local];
-            flen = static_cast<uint64_t>(m.sp_offsets[sp_local + 1u] - m.sp_offsets[sp_local]);
-            flags |= kSqFlagCoalescable;
         }
-        if (!WaveEmitSqEntryBlock0(&st->dev_sq_tail, hdr, sq, OP_READ_SUBPAGE, sp_id, pslot, m.fd,
-                                   pc, foff, flen, dst, 0ULL, 0u, flags, d_cancel_flag,
-                                   &st->device_abort_seen, &st->wave_stop_flag,
-                                   &st->group_overflow, &st->expr_overflow)) {
+        if (!WaveEmitSqEntryBlock0(&st->dev_sq_tail, hdr, sq, OP_READ_SUBPAGE, sp_id, slot,
+                                   m.fd, col_base + c, foff, flen, slot_base + m.slot_byte_off,
+                                   0ULL, 0u, flags, d_cancel_flag, &st->device_abort_seen,
+                                   &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow)) {
             return false;
         }
     }
@@ -499,7 +479,7 @@ __device__ __forceinline__ void ControlPlaneStepBlock0(ScanAggKernelState *st,
     // Step A: Drain completed CQEs from Host Proxy into VRAM ready queues.
     WaveDrainCqesBlock0(&st->cq_head, hdr, cq, d_cancel_flag, &st->device_abort_seen,
                         &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow, 64u,
-                        [&](uint32_t op, uint32_t item, uint32_t, uint32_t, uint64_t) {
+                        [&](uint32_t op, uint32_t item, uint32_t, uint32_t col, uint64_t) {
                             if (op == OP_READ_RG) {
                                 atomicSub(&st->sq_inflight_filter, 1u);
                                 if (tenzza_dev_atomic_sub_u32(&st->rg_slots[item].cols_pending, 1u) == 1u) {
@@ -509,17 +489,27 @@ __device__ __forceinline__ void ControlPlaneStepBlock0(ScanAggKernelState *st,
                                                            &st->group_overflow, &st->expr_overflow);
                                 }
                             } else if (op == OP_READ_SUBPAGE) {
-                                atomicSub(&st->sq_inflight_payload, 1u);
-                                if (tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u) == 1u) {
-                                    st->sp_slots[item].state = SP_STATE_READY;
-                                    (void)DevRingQueuePush(&st->ready_payload_q, item,
-                                                           &st->device_abort_seen,
-                                                           &st->group_overflow, &st->expr_overflow);
+                                if (col >= st->num_payload_cols) {
+                                    atomicSub(&st->sq_inflight_filter, 1u);
+                                    if (tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u) == 1u) {
+                                        st->sp_slots[item].state = SP_STATE_READY;
+                                        (void)DevRingQueuePush(&st->ready_fsp_q, item,
+                                                               &st->device_abort_seen,
+                                                               &st->group_overflow, &st->expr_overflow);
+                                    }
+                                } else {
+                                    atomicSub(&st->sq_inflight_payload, 1u);
+                                    if (tenzza_dev_atomic_sub_u32(&st->sp_slots[item].cols_pending, 1u) == 1u) {
+                                        st->sp_slots[item].state = SP_STATE_READY;
+                                        (void)DevRingQueuePush(&st->ready_payload_q, item,
+                                                               &st->device_abort_seen,
+                                                               &st->group_overflow, &st->expr_overflow);
+                                    }
                                 }
                             }
                         });
 
-    // Step B: Promote deferred sub-pages when payload slots and SQ space are available.
+    // Step B: Promote deferred payload sub-pages when payload slots and SQ space are available.
     if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
                                      &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow) &&
         st->num_payload_cols > 0u) {
@@ -539,9 +529,34 @@ __device__ __forceinline__ void ControlPlaneStepBlock0(ScanAggKernelState *st,
             uint32_t pslot = 0u;
             if (DevRingQueueTryPop(&st->free_payload_q, pslot, &st->device_abort_seen,
                                    &st->group_overflow, &st->expr_overflow)) {
-                if (!IssueSubPagePayloadSqesBlock0(st, hdr, sq, sp_id, pslot, d_cancel_flag)) break;
+                if (!IssueSubPageSqesBlock0(st, hdr, sq, sp_id, pslot, false, d_cancel_flag)) break;
             } else {
                 (void)DevRingQueuePush(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                       &st->group_overflow, &st->expr_overflow);
+                break;
+            }
+        }
+    }
+
+    // Step B2: Promote deferred surviving filter sub-pages (sub-page-level filter I/O!).
+    if (!WavePollExternalAbortBlock0(hdr, d_cancel_flag, &st->device_abort_seen,
+                                     &st->wave_stop_flag, &st->group_overflow, &st->expr_overflow) &&
+        st->filter_sp_pool != nullptr && st->num_filter_cols > 0u) {
+        const uint32_t F = st->num_filter_cols;
+        for (int p = 0; p < 32; ++p) {
+            if (tenzza_dev_atomic_load_u32(&st->sq_inflight_filter) + F > st->max_inflight_filter) break;
+            const uint32_t pending_sq = tenzza_dev_atomic_load_u32(&st->dev_sq_tail) -
+                                        tenzza_sys_atomic_load_u32(&hdr->sq_head);
+            if (pending_sq + F + 16u >= hdr->ring_capacity) break;
+            uint32_t sp_id = 0u;
+            if (!DevRingQueueTryPop(&st->deferred_fsp_q, sp_id, &st->device_abort_seen,
+                                    &st->group_overflow, &st->expr_overflow)) break;
+            uint32_t fspslot = 0u;
+            if (DevRingQueueTryPop(&st->free_fsp_q, fspslot, &st->device_abort_seen,
+                                   &st->group_overflow, &st->expr_overflow)) {
+                if (!IssueSubPageSqesBlock0(st, hdr, sq, sp_id, fspslot, true, d_cancel_flag)) break;
+            } else {
+                (void)DevRingQueuePush(&st->deferred_fsp_q, sp_id, &st->device_abort_seen,
                                        &st->group_overflow, &st->expr_overflow);
                 break;
             }
@@ -601,6 +616,52 @@ __device__ __forceinline__ void ControlPlaneStepBlock0(ScanAggKernelState *st,
                                        &st->group_overflow, &st->expr_overflow);
                 continue;
             }
+            if (st->filter_sp_stats != nullptr && st->rg_slots[rg].num_subpages >= 2u) {
+                const uint32_t nsp = st->rg_slots[rg].num_subpages;
+                const uint32_t sp0 = st->rg_slots[rg].sp_base_id;
+                uint16_t surv_mask = 0u;
+                uint32_t surv_cnt = 0u;
+                for (uint32_t s = 0u; s < nsp; ++s) {
+                    if (SubPageStatsMayMatch(st, rg, s, st->sp_slots[sp0 + s].sp_rows)) {
+                        surv_mask |= static_cast<uint16_t>(1u << s);
+                        ++surv_cnt;
+                    }
+                }
+                if (surv_cnt == 0u) {
+                    for (uint32_t s = 0u; s < nsp; ++s) st->sp_slots[sp0 + s].state = SP_STATE_DONE;
+                    st->rg_slots[rg].state = RG_STATE_DONE;
+                    atomicAdd(&st->stat_subpages_skipped, static_cast<unsigned long long>(nsp));
+                    __threadfence();
+                    atomicAdd(&st->rgs_finished, 1u);
+                    (void)DevRingQueuePush(&st->free_filter_q, fslot, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow);
+                    continue;
+                }
+                if (surv_cnt < nsp && st->filter_sp_pool != nullptr &&
+                    st->rg_fsp_splittable != nullptr && st->rg_fsp_splittable[rg] != 0u) {
+                    st->rg_slots[rg].filter_slot = kQueueEmptySentinel;
+                    st->rg_slots[rg].pin_refcnt = surv_cnt;
+                    st->rg_slots[rg].state = RG_STATE_IN_FLIGHT;
+                    __threadfence();
+                    (void)DevRingQueuePush(&st->free_filter_q, fslot, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow);
+                    for (uint32_t s = 0u; s < nsp; ++s) {
+                        const uint32_t sid = sp0 + s;
+                        if (((surv_mask >> s) & 1u) == 0u) {
+                            st->sp_slots[sid].state = SP_STATE_DONE;
+                            atomicAdd(&st->stat_subpages_skipped, 1ULL);
+                        } else {
+                            st->sp_slots[sid].state = SP_STATE_DEFERRED;
+                            (void)DevRingQueuePush(&st->deferred_fsp_q, sid, &st->device_abort_seen,
+                                                   &st->group_overflow, &st->expr_overflow);
+                        }
+                    }
+                    continue;
+                }
+                if (st->rg_sp_surv_mask != nullptr) st->rg_sp_surv_mask[rg] = surv_mask;
+            } else if (st->rg_sp_surv_mask != nullptr) {
+                st->rg_sp_surv_mask[rg] = 0xFFFFu;
+            }
 
             st->rg_slots[rg].filter_slot = fslot;
             st->rg_slots[rg].pin_refcnt = 1u;
@@ -641,13 +702,21 @@ __device__ __forceinline__ bool ScanAggAllDoneDevice(const ScanAggKernelState *s
                 tenzza_dev_atomic_load_u32(&st->sq_inflight_payload);
     const uint32_t rf_d = tenzza_dev_atomic_load_u32(&st->ready_filter_q.tail) -
                           tenzza_dev_atomic_load_u32(&st->ready_filter_q.head);
+    const uint32_t rfsp_d = (st->filter_sp_pool != nullptr)
+                                ? (tenzza_dev_atomic_load_u32(&st->ready_fsp_q.tail) -
+                                   tenzza_dev_atomic_load_u32(&st->ready_fsp_q.head))
+                                : 0u;
     const uint32_t rp_d = tenzza_dev_atomic_load_u32(&st->ready_payload_q.tail) -
                           tenzza_dev_atomic_load_u32(&st->ready_payload_q.head);
     const uint32_t ds_d = tenzza_dev_atomic_load_u32(&st->deferred_sp_q.tail) -
                           tenzza_dev_atomic_load_u32(&st->deferred_sp_q.head);
-    ready_depth_out = rf_d + rp_d;
+    const uint32_t dfsp_d = (st->filter_sp_pool != nullptr)
+                                ? (tenzza_dev_atomic_load_u32(&st->deferred_fsp_q.tail) -
+                                   tenzza_dev_atomic_load_u32(&st->deferred_fsp_q.head))
+                                : 0u;
+    ready_depth_out = rf_d + rfsp_d + rp_d;
     return (rgs_done_out >= st->num_rgs) && (sps_done_out >= sps_sched_out) &&
-           (sq_in_out == 0u) && (ready_depth_out == 0u) && (ds_d == 0u);
+           (sq_in_out == 0u) && (ready_depth_out == 0u) && (ds_d == 0u) && (dfsp_d == 0u);
 }
 
 // ---------------- Wave-Sliced Persistent Worker Kernel ----------------
@@ -744,6 +813,11 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                               tenzza_dev_atomic_load_u32(&st->num_groups_inserted) <= kSmemAggCap))
                                 ? 1u
                                 : 0u;
+                    } else if (st->filter_sp_pool != nullptr &&
+                               DevRingQueueTryPop(&st->ready_fsp_q, item, &st->device_abort_seen,
+                                                  &st->group_overflow, &st->expr_overflow)) {
+                        s_task_kind = 4u;
+                        s_item_id = item;
                     } else if (DevRingQueueTryPop(&st->ready_filter_q, item, &st->device_abort_seen,
                                                   &st->group_overflow, &st->expr_overflow)) {
                         s_task_kind = 2u;
@@ -816,11 +890,17 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                     uint32_t gvalid_mask = 0u;
                     for (uint32_t k = 0u; k < st->num_group_keys; ++k) {
                         const uint32_t pc = st->group_key_payload_slots[k];
-                        const DeviceChunkColMeta &m = st->payload_metas[pc * st->num_rgs + rg];
+                        const uint32_t pslot_m = pc * st->num_rgs + rg;
+                        const DeviceChunkColMeta &m = st->payload_metas[pslot_m];
                         const CodecDecodeMeta dm = MakeDecodeMeta(m);
+                        const TzdbSubPageResetEntry *sr =
+                            st->payload_sp_resets
+                                ? &st->payload_sp_resets[pslot_m * TZDB_SUBPAGES_PER_RG + sp_info.sp_local]
+                                : nullptr;
                         int64_t kv = 0LL;
                         double kfv = 0.0;
-                        if (DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r, kv, kfv)) {
+                        if (DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r, kv, kfv,
+                                            nullptr, nullptr, sr)) {
                             gkeys[k] = kv;
                             gvalid_mask |= (1u << k);
                         }
@@ -873,15 +953,20 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                             st->has_computed_agg_expr != 0u) {
                             valid = EvalE3PayloadRowDevice(
                                 st->computed_agg_prog, st->computed_agg_meta, st->payload_metas,
-                                st->num_rgs, rg, slot_base, row_in_rg, r, &st->expr_overflow,
+                                st->payload_sp_resets, st->num_rgs, rg, sp_info.sp_local,
+                                slot_base, row_in_rg, r, &st->expr_overflow,
                                 st->computed_agg_is_float != 0u, iv, fv);
                             is_signed = (st->computed_agg_is_signed != 0u);
                         } else {
-                            const DeviceChunkColMeta &m =
-                                st->payload_metas[agg.payload_col_slot * st->num_rgs + rg];
+                            const uint32_t pslot_m = agg.payload_col_slot * st->num_rgs + rg;
+                            const DeviceChunkColMeta &m = st->payload_metas[pslot_m];
                             const CodecDecodeMeta dm = MakeDecodeMeta(m);
+                            const TzdbSubPageResetEntry *sr =
+                                st->payload_sp_resets
+                                    ? &st->payload_sp_resets[pslot_m * TZDB_SUBPAGES_PER_RG + sp_info.sp_local]
+                                    : nullptr;
                             valid = DecodeSlotValue(slot_base + m.slot_byte_off, dm, row_in_rg, r,
-                                                    iv, fv);
+                                                    iv, fv, nullptr, nullptr, sr);
                             is_signed = (m.is_signed != 0u);
                         }
                         if (!valid) continue;
@@ -1005,6 +1090,8 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                 const uint32_t nsp = rg_info.num_subpages;
                 const uint32_t words_per_sp = st->words_per_sp;
                 const uint32_t total_words = nsp * words_per_sp;
+                const uint16_t sp_surv_mask =
+                    (st->rg_sp_surv_mask != nullptr && !all_true_rg) ? st->rg_sp_surv_mask[rg] : 0xFFFFu;
 
                 for (uint32_t widx = tid; widx < total_words; widx += blockDim.x) {
                     const uint32_t sp_local = widx / words_per_sp;
@@ -1015,7 +1102,7 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                     const uint32_t local_row0 = w_local * 64u;
 
                     uint64_t mask_word = 0ULL;
-                    if (local_row0 < sp_rows) {
+                    if (local_row0 < sp_rows && ((sp_surv_mask >> sp_local) & 1u) != 0u) {
                         const uint32_t limit =
                             (sp_rows - local_row0 < 64u) ? (sp_rows - local_row0) : 64u;
                         if (all_true_rg) {
@@ -1030,22 +1117,27 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                                         if (!EvalE3PredRowDevice(
                                                 &st->e3_progs[pred.e3_idx],
                                                 &st->e3_metas[pred.e3_idx],
-                                                st->filter_metas, st->num_rgs, rg,
-                                                fslot_base, row_in_rg, &st->expr_overflow)) {
+                                                st->filter_metas, st->filter_sp_resets,
+                                                st->num_rgs, rg, sp_local,
+                                                fslot_base, row_in_rg, row_in_rg, &st->expr_overflow)) {
                                             match = false;
                                             break;
                                         }
                                         continue;
                                     }
-                                    const DeviceChunkColMeta &fm =
-                                        st->filter_metas[pred.col_slot * st->num_rgs + rg];
+                                    const uint32_t fslot_m = pred.col_slot * st->num_rgs + rg;
+                                    const DeviceChunkColMeta &fm = st->filter_metas[fslot_m];
                                     const CodecDecodeMeta dm = MakeDecodeMeta(fm);
+                                    const TzdbSubPageResetEntry *sr =
+                                        st->filter_sp_resets
+                                            ? &st->filter_sp_resets[fslot_m * TZDB_SUBPAGES_PER_RG + sp_local]
+                                            : nullptr;
                                     int64_t iv = 0LL;
                                     double fv = 0.0;
                                     uint64_t vpfx8 = 0ULL;
                                     const bool v = DecodeSlotValue(
                                         fslot_base + fm.slot_byte_off, dm, row_in_rg, row_in_rg,
-                                        iv, fv, nullptr, &vpfx8);
+                                        iv, fv, nullptr, &vpfx8, sr);
                                     if (!EvalPredicateRow(pred, v, iv, fv, vpfx8,
                                                           IsVarcharInnerCodec(fm.inner_codec),
                                                           st->in_set_pool)) {
@@ -1110,6 +1202,106 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                     st->rg_slots[rg].state = RG_STATE_DONE;
                     __threadfence();
                     atomicAdd(&st->rgs_finished, 1u);
+                }
+                __syncthreads();
+            } else if (task_kind == 4u) {
+                // ---------- Surviving Filter Sub-Page Decode (Sub-Page Filter I/O) ----------
+                const uint32_t sp_id = item_id;
+                const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
+                const uint32_t rg = sp_info.rg_idx;
+                const uint32_t sp_local = sp_info.sp_local;
+                const uint32_t sp_rows = sp_info.sp_rows;
+                const uint32_t sp_row0 = sp_info.sp_row_start;
+                const uint32_t fspslot = sp_info.payload_slot;
+                const uint8_t *fsp_base =
+                    st->filter_sp_pool + static_cast<uint64_t>(fspslot) * st->filter_sp_slot_stride;
+                const uint32_t words_per_sp = st->words_per_sp;
+                if (tid == 0u) s_sp_popcnt[0] = 0u;
+                __syncthreads();
+
+                for (uint32_t w = tid; w < words_per_sp; w += blockDim.x) {
+                    const uint32_t lrow0 = w * 64u;
+                    uint64_t mask_word = 0ULL;
+                    if (lrow0 < sp_rows) {
+                        const uint32_t limit = (sp_rows - lrow0 < 64u) ? (sp_rows - lrow0) : 64u;
+                        for (uint32_t b = 0u; b < limit; ++b) {
+                            const uint32_t row_in_sp = lrow0 + b;
+                            const uint32_t row_in_rg = sp_row0 + row_in_sp;
+                            bool match = true;
+                            for (uint32_t p = 0u; p < st->num_preds; ++p) {
+                                const DevicePredSpec &pred = st->preds[p];
+                                if (pred.e3_idx != kNoE3Idx) {
+                                    if (!EvalE3PredRowDevice(
+                                            &st->e3_progs[pred.e3_idx], &st->e3_metas[pred.e3_idx],
+                                            st->filter_sp_metas, st->filter_sp_resets,
+                                            st->num_rgs, rg, sp_local, fsp_base,
+                                            row_in_rg, row_in_sp, &st->expr_overflow)) {
+                                        match = false;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                const uint32_t fslot_m = pred.col_slot * st->num_rgs + rg;
+                                const DeviceChunkColMeta &fm = st->filter_sp_metas[fslot_m];
+                                const CodecDecodeMeta dm = MakeDecodeMeta(fm);
+                                const TzdbSubPageResetEntry *sr =
+                                    st->filter_sp_resets
+                                        ? &st->filter_sp_resets[fslot_m * TZDB_SUBPAGES_PER_RG + sp_local]
+                                        : nullptr;
+                                int64_t iv = 0LL;
+                                double fv = 0.0;
+                                uint64_t vpfx8 = 0ULL;
+                                const bool v = DecodeSlotValue(
+                                    fsp_base + fm.slot_byte_off, dm, row_in_rg, row_in_sp,
+                                    iv, fv, nullptr, &vpfx8, sr);
+                                if (!EvalPredicateRow(pred, v, iv, fv, vpfx8,
+                                                      IsVarcharInnerCodec(fm.inner_codec),
+                                                      st->in_set_pool)) {
+                                    match = false;
+                                    break;
+                                }
+                            }
+                            if (match) mask_word |= (1ULL << b);
+                        }
+                    }
+                    st->sp_bitmasks[static_cast<uint64_t>(sp_id) * words_per_sp + w] = mask_word;
+                    if (mask_word != 0ULL) {
+                        atomicAdd(&s_sp_popcnt[0], static_cast<uint32_t>(__popcll(mask_word)));
+                    }
+                }
+                __threadfence();
+                __syncthreads();
+
+                if (tid == 0u) {
+                    const uint32_t pc = s_sp_popcnt[0];
+                    st->sp_slots[sp_id].surv_popcnt = pc;
+                    (void)DevRingQueuePush(&st->free_fsp_q, fspslot, &st->device_abort_seen,
+                                           &st->group_overflow, &st->expr_overflow);
+                    if (pc > 0u) atomicAdd(&st->stat_matched_rows, static_cast<unsigned long long>(pc));
+                    if (pc == 0u) {
+                        st->sp_slots[sp_id].state = SP_STATE_DONE;
+                        if (st->num_payload_cols > 0u) atomicAdd(&st->stat_subpages_skipped, 1ULL);
+                    } else if (st->num_payload_cols == 0u && st->num_group_keys == 0u) {
+                        for (uint32_t a = 0u; a < st->num_aggs; ++a) {
+                            if (st->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
+                                atomicAdd(reinterpret_cast<unsigned long long *>(
+                                              &st->agg_lo[a * st->ht_cap]),
+                                          static_cast<unsigned long long>(pc));
+                            }
+                        }
+                        st->sp_slots[sp_id].state = SP_STATE_DONE;
+                    } else {
+                        atomicAdd(&st->sps_scheduled, 1u);
+                        st->sp_slots[sp_id].state = SP_STATE_DEFERRED;
+                        (void)DevRingQueuePush(&st->deferred_sp_q, sp_id, &st->device_abort_seen,
+                                               &st->group_overflow, &st->expr_overflow);
+                    }
+                    __threadfence();
+                    if (tenzza_dev_atomic_sub_u32(&st->rg_slots[rg].pin_refcnt, 1u) == 1u) {
+                        st->rg_slots[rg].state = RG_STATE_DONE;
+                        __threadfence();
+                        atomicAdd(&st->rgs_finished, 1u);
+                    }
                 }
                 __syncthreads();
             }
@@ -1447,11 +1639,25 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     const uint32_t total_subpages = static_cast<uint32_t>(h_sp_slots.size());
     const uint32_t words_per_sp = (max_rows_per_sp + 63u) / 64u;
 
+    // Hydrate bloom64, opt-in SkipIndex, TZDB_SEC_SUBPAGE_STATS, and v2 reset points.
+    TzdbHydratedSessionMeta hydrated{};
+    HydrateTzdbSchedulerMeta(desc->filter_chunks, F, desc->payload_chunks, P, num_rgs,
+                             desc->preds, desc->num_preds, hydrated);
+    bool any_filter_resets = false;
+    for (uint8_t fl : hydrated.filter_has_resets) if (fl != 0u) { any_filter_resets = true; break; }
+    bool any_payload_resets = false;
+    for (uint8_t fl : hydrated.payload_has_resets) if (fl != 0u) { any_payload_resets = true; break; }
+    const bool want_fsp_stats = (F > 0u && hydrated.has_filter_sp_stats);
+
     std::vector<DeviceChunkColMeta> h_filter_metas(static_cast<size_t>(F) * num_rgs);
+    std::vector<DeviceChunkColMeta> h_filter_sp_metas(want_fsp_stats ? static_cast<size_t>(F) * num_rgs : 0u);
     std::vector<DeviceChunkColMeta> h_payload_metas(static_cast<size_t>(P) * num_rgs);
     std::vector<uint64_t> filter_col_max_bytes(F, 0ULL);
+    std::vector<uint64_t> filter_sp_col_max_bytes(F, 0ULL);
     std::vector<uint64_t> payload_col_max_bytes(P, 0ULL);
     std::vector<uint64_t> payload_chunk_file_offs(static_cast<size_t>(P) * num_rgs, 0ULL);
+    std::vector<uint8_t> h_rg_fsp_splittable(num_rgs, want_fsp_stats && !opts.force_whole_rg ? 1u : 0u);
+    std::vector<ProxyChunkAssemblyMeta> fsp_proxy_chunks(want_fsp_stats ? static_cast<size_t>(F) * num_rgs : 0u);
     uint64_t max_single_io_bytes = 0ULL;
 
     ProxyExtendedMeta ext_meta{};
@@ -1461,14 +1667,19 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     ext_meta.filter_chunks.resize(static_cast<size_t>(F) * num_rgs);
     ext_meta.payload_chunks.resize(static_cast<size_t>(P) * num_rgs);
 
+    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+        if (h_rg_slots[rg].num_subpages < 2u) h_rg_fsp_splittable[rg] = 0u;
+    }
+
     for (uint32_t fc = 0u; fc < F; ++fc) {
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-            const TenzzaGpuSchedColChunkMeta &src = desc->filter_chunks[fc * num_rgs + rg];
+            const size_t slot = static_cast<size_t>(fc) * num_rgs + rg;
+            const TenzzaGpuSchedColChunkMeta &src = desc->filter_chunks[slot];
             if (!IsSupportedScanAggChunk(src)) {
                 result_out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
                 return TENZZA_PRIM_ERR_UNSUPPORTED;
             }
-            DeviceChunkColMeta &dst = h_filter_metas[fc * num_rgs + rg];
+            DeviceChunkColMeta &dst = h_filter_metas[slot];
             dst.fd = src.fd;
             dst.compressed_bytes = src.compressed_bytes;
             dst.file_offset = src.file_offset;
@@ -1488,12 +1699,20 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
             dst.is_signed = src.is_signed;
             dst.is_floating = src.is_floating;
             dst.has_zone_map = src.has_zone_map;
+            if (hydrated.filter_vc_has_minmax[slot] != 0u && dst.has_zone_map == 0u) {
+                dst.min_i64 = static_cast<int64_t>(hydrated.filter_vc_min_str8[slot]);
+                dst.max_i64 = static_cast<int64_t>(hydrated.filter_vc_max_str8[slot]);
+                dst.has_zone_map = 1u;
+            }
+            dst.bloom64 = hydrated.filter_bloom64[slot];
+            dst.has_bloom64 = hydrated.filter_has_bloom64[slot];
+            dst.skip_pruned = hydrated.filter_skip_pruned[slot];
             dst.layout_kind = TZDB_SP_LAYOUT_WHOLE_RG;
             dst.num_subpages = static_cast<uint8_t>(h_rg_slots[rg].num_subpages);
             dst.rows_per_sp = static_cast<uint16_t>(h_rg_slots[rg].rows_per_sp);
             std::memcpy(dst.sp_offsets, src.subpage_entry.sp_offsets, sizeof(dst.sp_offsets));
 
-            ProxyChunkAssemblyMeta &pm = ext_meta.filter_chunks[fc * num_rgs + rg];
+            ProxyChunkAssemblyMeta &pm = ext_meta.filter_chunks[slot];
             pm.fd = src.fd;
             pm.file_offset = src.file_offset;
             pm.compressed_bytes = src.compressed_bytes;
@@ -1509,29 +1728,46 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
             const uint64_t need = ComputeWholeRgSlotUpperBound(src);
             if (need > filter_col_max_bytes[fc]) filter_col_max_bytes[fc] = need;
             if (need > max_single_io_bytes) max_single_io_bytes = need;
-            if (src.compressed_bytes > max_single_io_bytes) {
-                max_single_io_bytes = src.compressed_bytes;
+            if (src.compressed_bytes > max_single_io_bytes) max_single_io_bytes = src.compressed_bytes;
+
+            if (want_fsp_stats) {
+                const uint8_t eff_f = opts.force_whole_rg
+                    ? static_cast<uint8_t>(TZDB_SP_LAYOUT_WHOLE_RG)
+                    : ResolveEffectivePayloadLayout(src, h_rg_slots[rg].num_subpages,
+                                                    h_rg_slots[rg].rows_per_sp,
+                                                    hydrated.filter_has_resets[slot] != 0u);
+                if (eff_f == TZDB_SP_LAYOUT_WHOLE_RG) h_rg_fsp_splittable[rg] = 0u;
+                h_filter_sp_metas[slot] = dst;
+                h_filter_sp_metas[slot].layout_kind = eff_f;
+                fsp_proxy_chunks[slot] = pm;
+                fsp_proxy_chunks[slot].eff_layout_kind = eff_f;
+                const uint64_t sp_need = ComputeSubPageSlotUpperBound(
+                    src, eff_f, h_rg_slots[rg].num_subpages, rg_max_sp_rows[rg]);
+                if (sp_need > filter_sp_col_max_bytes[fc]) filter_sp_col_max_bytes[fc] = sp_need;
+                if (sp_need > max_single_io_bytes) max_single_io_bytes = sp_need;
             }
         }
     }
 
     for (uint32_t pc = 0u; pc < P; ++pc) {
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-            const TenzzaGpuSchedColChunkMeta &src = desc->payload_chunks[pc * num_rgs + rg];
+            const size_t slot = static_cast<size_t>(pc) * num_rgs + rg;
+            const TenzzaGpuSchedColChunkMeta &src = desc->payload_chunks[slot];
             if (!IsSupportedScanAggChunk(src)) {
                 result_out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
                 return TENZZA_PRIM_ERR_UNSUPPORTED;
             }
-            payload_chunk_file_offs[pc * num_rgs + rg] = src.file_offset;
+            payload_chunk_file_offs[slot] = src.file_offset;
 
             const uint32_t rg_nsp = h_rg_slots[rg].num_subpages;
             const uint32_t rg_rps = h_rg_slots[rg].rows_per_sp;
             const uint8_t eff_layout =
                 opts.force_whole_rg
                     ? static_cast<uint8_t>(TZDB_SP_LAYOUT_WHOLE_RG)
-                    : ResolveEffectivePayloadLayout(src, rg_nsp, rg_rps);
+                    : ResolveEffectivePayloadLayout(src, rg_nsp, rg_rps,
+                                                    hydrated.payload_has_resets[slot] != 0u);
 
-            DeviceChunkColMeta &dst = h_payload_metas[pc * num_rgs + rg];
+            DeviceChunkColMeta &dst = h_payload_metas[slot];
             dst.fd = src.fd;
             dst.compressed_bytes = src.compressed_bytes;
             dst.file_offset = src.file_offset;
@@ -1556,7 +1792,7 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
             dst.rows_per_sp = static_cast<uint16_t>(rg_rps);
             std::memcpy(dst.sp_offsets, src.subpage_entry.sp_offsets, sizeof(dst.sp_offsets));
 
-            ProxyChunkAssemblyMeta &pm = ext_meta.payload_chunks[pc * num_rgs + rg];
+            ProxyChunkAssemblyMeta &pm = ext_meta.payload_chunks[slot];
             pm.fd = src.fd;
             pm.file_offset = src.file_offset;
             pm.compressed_bytes = src.compressed_bytes;
@@ -1581,12 +1817,23 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     }
 
     uint64_t filter_slot_stride = 0ULL;
+    uint64_t filter_sp_slot_stride = 0ULL;
     for (uint32_t fc = 0u; fc < F; ++fc) {
         for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-            h_filter_metas[fc * num_rgs + rg].slot_byte_off =
-                static_cast<uint32_t>(filter_slot_stride);
+            const size_t slot = static_cast<size_t>(fc) * num_rgs + rg;
+            h_filter_metas[slot].slot_byte_off = static_cast<uint32_t>(filter_slot_stride);
+            if (want_fsp_stats) {
+                h_filter_sp_metas[slot].slot_byte_off = static_cast<uint32_t>(filter_sp_slot_stride);
+            }
         }
         filter_slot_stride = AlignUpBytes(filter_slot_stride + filter_col_max_bytes[fc], 16ULL);
+        if (want_fsp_stats) {
+            filter_sp_slot_stride = AlignUpBytes(filter_sp_slot_stride + filter_sp_col_max_bytes[fc], 16ULL);
+        }
+    }
+    bool has_any_fsp_splittable = false;
+    if (want_fsp_stats && filter_sp_slot_stride > 0ULL) {
+        for (uint8_t s : h_rg_fsp_splittable) if (s != 0u) { has_any_fsp_splittable = true; break; }
     }
     uint64_t payload_slot_stride = 0ULL;
     for (uint32_t pc = 0u; pc < P; ++pc) {
@@ -1652,6 +1899,16 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(desc->num_aggs) * ht_cap * sizeof(uint64_t), 256ULL);
     fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(desc->num_aggs) * ht_cap * sizeof(int64_t), 256ULL);
     fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(desc->num_aggs) * ht_cap * sizeof(uint32_t), 256ULL);
+    if (want_fsp_stats) {
+        fixed_meta_bytes += AlignUpBytes(hydrated.filter_sp_stats.size() * sizeof(TzdbSubPageStatsEntry), 256ULL);
+        fixed_meta_bytes += AlignUpBytes(static_cast<uint64_t>(num_rgs) * sizeof(uint16_t), 256ULL);
+    }
+    if (any_filter_resets) {
+        fixed_meta_bytes += AlignUpBytes(hydrated.filter_sp_resets.size() * sizeof(TzdbSubPageResetEntry), 256ULL);
+    }
+    if (any_payload_resets) {
+        fixed_meta_bytes += AlignUpBytes(hydrated.payload_sp_resets.size() * sizeof(TzdbSubPageResetEntry), 256ULL);
+    }
     fixed_meta_bytes += 4096ULL;
 
     const uint64_t min_slots_bytes =
@@ -1663,7 +1920,7 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
         return TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS;
     }
 
-    const uint64_t slab_budget = pool_budget - fixed_meta_bytes;
+    uint64_t slab_budget = pool_budget - fixed_meta_bytes;
     const uint32_t ring_cap = proxy.RingCapacity();
     const uint32_t safe_ring = (ring_cap > 32u) ? (ring_cap - 32u) : ring_cap;
     const uint32_t filter_ring_cap =
@@ -1672,6 +1929,36 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
         (P > 0u && safe_ring > filter_ring_cap) ? (safe_ring - filter_ring_cap) : 0u;
     const uint32_t max_f_by_ring = (F > 0u) ? std::max<uint32_t>(1u, filter_ring_cap / F) : 0u;
     const uint32_t max_p_by_ring = (P > 0u) ? std::max<uint32_t>(1u, payload_ring_cap / P) : 0u;
+
+    uint32_t num_fsp_slots = 0u;
+    uint32_t ffsp_cap = 0u;
+    uint64_t fsp_meta_extra = 0ULL;
+    if (has_any_fsp_splittable) {
+        const uint64_t req_meta =
+            AlignUpBytes(h_filter_sp_metas.size() * sizeof(DeviceChunkColMeta), 256ULL) +
+            AlignUpBytes(static_cast<uint64_t>(num_rgs), 256ULL) +
+            AlignUpBytes(static_cast<uint64_t>(ds_cap) * sizeof(uint32_t), 256ULL) * 2ULL + 1024ULL;
+        const uint64_t avail_for_fsp =
+            (slab_budget > min_slots_bytes + req_meta) ? (slab_budget - min_slots_bytes - req_meta) : 0ULL;
+        if (avail_for_fsp >= filter_sp_slot_stride) {
+            const uint64_t fsp_cap_budget = std::max<uint64_t>(filter_sp_slot_stride, avail_for_fsp / 4ULL);
+            num_fsp_slots = static_cast<uint32_t>(std::min<uint64_t>(
+                std::min<uint64_t>(total_subpages, std::min<uint32_t>(64u, std::max<uint32_t>(1u, max_f_by_ring * 2u))),
+                std::max<uint64_t>(1ULL, fsp_cap_budget / filter_sp_slot_stride)));
+            ffsp_cap = NextPow2U32(std::max<uint32_t>(16u, num_fsp_slots + 2u));
+            fsp_meta_extra = req_meta + AlignUpBytes(static_cast<uint64_t>(ffsp_cap) * sizeof(uint32_t), 256ULL);
+            const uint64_t fsp_pool_b = AlignUpBytes(static_cast<uint64_t>(num_fsp_slots) * filter_sp_slot_stride, 256ULL);
+            if (fsp_meta_extra + fsp_pool_b + min_slots_bytes <= slab_budget) {
+                slab_budget -= (fsp_meta_extra + fsp_pool_b);
+            } else {
+                num_fsp_slots = 0u;
+                ffsp_cap = 0u;
+                fsp_meta_extra = 0ULL;
+            }
+        }
+    }
+    const bool use_filter_sp = (num_fsp_slots > 0u);
+
     uint32_t num_filter_slots = 0u;
     uint32_t num_payload_slots = 0u;
     if (F > 0u && P > 0u) {
@@ -1699,8 +1986,9 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     const uint32_t fp_cap = NextPow2U32(std::max<uint32_t>(16u, num_payload_slots + 2u));
 
     const uint64_t total_arena_bytes =
-        fixed_meta_bytes +
+        fixed_meta_bytes + fsp_meta_extra +
         AlignUpBytes(static_cast<uint64_t>(num_filter_slots) * filter_slot_stride, 256ULL) +
+        AlignUpBytes(static_cast<uint64_t>(num_fsp_slots) * filter_sp_slot_stride, 256ULL) +
         AlignUpBytes(static_cast<uint64_t>(num_payload_slots) * payload_slot_stride, 256ULL);
 
     // 4. Allocate ONE transient VRAM slab arena via MemoryArbitrator (100% freed before return).
@@ -1756,9 +2044,11 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     h_state.computed_agg_is_float = comp_agg_is_float ? 1u : 0u;
     h_state.computed_agg_is_signed = comp_agg_is_signed ? 1u : 0u;
     h_state.filter_slot_stride = filter_slot_stride;
+    h_state.filter_sp_slot_stride = use_filter_sp ? filter_sp_slot_stride : 0ULL;
     h_state.payload_slot_stride = payload_slot_stride;
     h_state.max_inflight_filter =
-        (F > 0u) ? std::min<uint32_t>(filter_ring_cap, std::max<uint32_t>(F, num_filter_slots * F))
+        (F > 0u) ? std::min<uint32_t>(filter_ring_cap,
+                                      std::max<uint32_t>(F, std::max(num_filter_slots, num_fsp_slots) * F))
                  : 0u;
     h_state.max_inflight_payload =
         (P > 0u) ? std::min<uint32_t>(payload_ring_cap, std::max<uint32_t>(P, num_payload_slots * P))
@@ -1770,7 +2060,13 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     h_state.rg_slots = bump.Alloc<DeviceRgSlot>(num_rgs);
     h_state.sp_slots = bump.Alloc<DeviceSubPageSlot>(total_subpages);
     h_state.filter_metas = bump.Alloc<DeviceChunkColMeta>(std::max<size_t>(1u, h_filter_metas.size()));
+    h_state.filter_sp_metas = use_filter_sp ? bump.Alloc<DeviceChunkColMeta>(h_filter_sp_metas.size()) : nullptr;
     h_state.payload_metas = bump.Alloc<DeviceChunkColMeta>(std::max<size_t>(1u, h_payload_metas.size()));
+    h_state.filter_sp_stats = want_fsp_stats ? bump.Alloc<TzdbSubPageStatsEntry>(hydrated.filter_sp_stats.size()) : nullptr;
+    h_state.filter_sp_resets = any_filter_resets ? bump.Alloc<TzdbSubPageResetEntry>(hydrated.filter_sp_resets.size()) : nullptr;
+    h_state.payload_sp_resets = any_payload_resets ? bump.Alloc<TzdbSubPageResetEntry>(hydrated.payload_sp_resets.size()) : nullptr;
+    h_state.rg_fsp_splittable = use_filter_sp ? bump.Alloc<uint8_t>(num_rgs) : nullptr;
+    h_state.rg_sp_surv_mask = want_fsp_stats ? bump.Alloc<uint16_t>(num_rgs) : nullptr;
     h_state.preds = bump.Alloc<DevicePredSpec>(std::max<size_t>(1u, h_preds.size()));
     h_state.in_set_pool = bump.Alloc<int64_t>(std::max<size_t>(1u, h_in_set_pool.size()));
     h_state.aggs = bump.Alloc<WaveAggSpec>(desc->num_aggs);
@@ -1791,6 +2087,15 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     h_state.ready_payload_q.cap_mask = rp_cap - 1u;
     h_state.deferred_sp_q.items = bump.Alloc<uint32_t>(ds_cap);
     h_state.deferred_sp_q.cap_mask = ds_cap - 1u;
+    if (use_filter_sp) {
+        h_state.free_fsp_q.items = bump.Alloc<uint32_t>(ffsp_cap);
+        h_state.free_fsp_q.cap_mask = ffsp_cap - 1u;
+        h_state.free_fsp_q.tail = num_fsp_slots;
+        h_state.ready_fsp_q.items = bump.Alloc<uint32_t>(ds_cap);
+        h_state.ready_fsp_q.cap_mask = ds_cap - 1u;
+        h_state.deferred_fsp_q.items = bump.Alloc<uint32_t>(ds_cap);
+        h_state.deferred_fsp_q.cap_mask = ds_cap - 1u;
+    }
     h_state.ht_slots = bump.Alloc<GroupHashSlot>(ht_cap);
     h_state.agg_lo = bump.Alloc<uint64_t>(static_cast<size_t>(desc->num_aggs) * ht_cap);
     h_state.agg_hi = bump.Alloc<int64_t>(static_cast<size_t>(desc->num_aggs) * ht_cap);
@@ -1799,6 +2104,10 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
         (num_filter_slots > 0u && filter_slot_stride > 0ULL)
             ? static_cast<uint8_t *>(bump.AllocBytes(static_cast<size_t>(num_filter_slots) * filter_slot_stride))
             : nullptr;
+    h_state.filter_sp_pool =
+        use_filter_sp
+            ? static_cast<uint8_t *>(bump.AllocBytes(static_cast<size_t>(num_fsp_slots) * filter_sp_slot_stride))
+            : nullptr;
     h_state.payload_pool =
         (num_payload_slots > 0u && payload_slot_stride > 0ULL)
             ? static_cast<uint8_t *>(bump.AllocBytes(static_cast<size_t>(num_payload_slots) * payload_slot_stride))
@@ -1806,6 +2115,7 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
 
     if (d_state == nullptr || h_state.agg_non_null == nullptr ||
         (num_filter_slots > 0u && h_state.filter_pool == nullptr) ||
+        (use_filter_sp && h_state.filter_sp_pool == nullptr) ||
         (num_payload_slots > 0u && h_state.payload_pool == nullptr)) {
         comp_sync.Disarm();
         result_out->status = TENZZA_PRIM_ERR_DEVICE_ALLOC;
@@ -1819,6 +2129,9 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
     std::vector<uint32_t> init_rf(rf_cap, kQueueEmptySentinel);
     std::vector<uint32_t> init_rp(rp_cap, kQueueEmptySentinel);
     std::vector<uint32_t> init_ds(ds_cap, kQueueEmptySentinel);
+    std::vector<uint32_t> init_ffsp(use_filter_sp ? ffsp_cap : 0u, kQueueEmptySentinel);
+    for (uint32_t i = 0u; i < num_fsp_slots; ++i) init_ffsp[i] = i;
+    std::vector<uint16_t> init_surv_mask(want_fsp_stats ? num_rgs : 0u, 0xFFFFu);
 
     std::vector<uint64_t> init_agg_lo(static_cast<size_t>(desc->num_aggs) * ht_cap, 0ULL);
     for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
@@ -1872,6 +2185,24 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
         h2d_ok(h_state.ready_filter_q.items, init_rf.data(), init_rf.size() * sizeof(uint32_t)) &&
         h2d_ok(h_state.ready_payload_q.items, init_rp.data(), init_rp.size() * sizeof(uint32_t)) &&
         h2d_ok(h_state.deferred_sp_q.items, init_ds.data(), init_ds.size() * sizeof(uint32_t)) &&
+        (!want_fsp_stats ||
+         (h2d_ok(h_state.filter_sp_stats, hydrated.filter_sp_stats.data(),
+                 hydrated.filter_sp_stats.size() * sizeof(TzdbSubPageStatsEntry)) &&
+          h2d_ok(h_state.rg_sp_surv_mask, init_surv_mask.data(),
+                 init_surv_mask.size() * sizeof(uint16_t)))) &&
+        (!any_filter_resets ||
+         h2d_ok(h_state.filter_sp_resets, hydrated.filter_sp_resets.data(),
+                hydrated.filter_sp_resets.size() * sizeof(TzdbSubPageResetEntry))) &&
+        (!any_payload_resets ||
+         h2d_ok(h_state.payload_sp_resets, hydrated.payload_sp_resets.data(),
+                hydrated.payload_sp_resets.size() * sizeof(TzdbSubPageResetEntry))) &&
+        (!use_filter_sp ||
+         (h2d_ok(h_state.filter_sp_metas, h_filter_sp_metas.data(),
+                 h_filter_sp_metas.size() * sizeof(DeviceChunkColMeta)) &&
+          h2d_ok(h_state.rg_fsp_splittable, h_rg_fsp_splittable.data(), num_rgs) &&
+          h2d_ok(h_state.free_fsp_q.items, init_ffsp.data(), init_ffsp.size() * sizeof(uint32_t)) &&
+          h2d_ok(h_state.ready_fsp_q.items, init_ds.data(), init_ds.size() * sizeof(uint32_t)) &&
+          h2d_ok(h_state.deferred_fsp_q.items, init_ds.data(), init_ds.size() * sizeof(uint32_t)))) &&
         h2d_ok(h_state.agg_lo, init_agg_lo.data(), init_agg_lo.size() * sizeof(uint64_t)) &&
         (hipMemsetAsync(h_state.sp_bitmasks, 0,
                         static_cast<size_t>(total_subpages) * words_per_sp * sizeof(uint64_t),
@@ -1896,6 +2227,13 @@ int32_t RunScanAggWaveSessionEx(int32_t device_id,
 
     // 5. Register extended chunk assembly metadata & activate Host Proxy session.
     ext_meta.filter_col_slot_caps = std::move(filter_col_max_bytes);
+    if (use_filter_sp) {
+        ext_meta.num_payload_cols = P + F;
+        ext_meta.payload_chunks.insert(ext_meta.payload_chunks.end(),
+                                       fsp_proxy_chunks.begin(), fsp_proxy_chunks.end());
+        payload_col_max_bytes.insert(payload_col_max_bytes.end(),
+                                     filter_sp_col_max_bytes.begin(), filter_sp_col_max_bytes.end());
+    }
     ext_meta.payload_col_slot_caps = std::move(payload_col_max_bytes);
     ext_meta.sp_to_rg = sp_to_rg;
     ext_meta.sp_to_local = std::move(sp_to_local);

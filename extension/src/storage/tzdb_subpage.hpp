@@ -82,5 +82,59 @@ bool BuildTzdbGpuSchedColChunkMetas(const TzdbTableHandle &handle,
                                     std::vector<TenzzaGpuSchedColChunkMeta> &out_metas,
                                     std::string &err);
 
+// ============================================================================
+// Sub-Page v2 Reset Points & TZDB_SEC_SUBPAGE_STATS Builders / CPU Decoders
+// ============================================================================
+
+// Computes per-sub-page min/max/null stats (up to 16 entries) and optional 16-way v2 reset points
+// (for DELTA_FOR_BP, ZigZag BYTE_SPLIT, RLE, FIXED_REF_DELTA, and VARCHAR_REF_MASK) from an
+// uncompressed inner payload. `ref_inner`/`ref_cd` are optional (used for FIXED_REF_DELTA stats).
+void ComputeChunkSubPageStatsAndResets(const TzdbChunkDesc &cd, const uint8_t *inner,
+                                       uint32_t inner_len, const uint8_t *ref_inner,
+                                       uint32_t ref_inner_len, const TzdbChunkDesc *ref_cd,
+                                       TzdbSubPageStatsEntry out_stats[TZDB_SUBPAGES_PER_RG],
+                                       TzdbSubPageResetEntry out_resets[TZDB_SUBPAGES_PER_RG],
+                                       bool &out_has_resets);
+
+// Reframes stateful fixed codecs (DELTA_FOR_BP, ZigZag BYTE_SPLIT) into 16-way sub-page layouts
+// under the <= +2% per-RG inflation gate and computes exact per-sub-page stats & v2 reset points.
+void ReframeAndComputeChunkSubPageV2(TzdbChunkDesc &io_desc, std::vector<uint8_t> &io_bytes,
+                                     TzdbRgSubPageEntry &io_subpage,
+                                     const TzdbChunkDesc *ref_desc,
+                                     const std::vector<uint8_t> *ref_bytes,
+                                     TzdbSubPageStatsEntry out_stats[TZDB_SUBPAGES_PER_RG],
+                                     TzdbSubPageResetEntry out_resets[TZDB_SUBPAGES_PER_RG],
+                                     bool &out_has_resets);
+
+// Serializes and compresses per-column TzdbSubPageStatsEntry[num_rgs * 16] and optional
+// TzdbSubPageResetEntry[num_rgs * 16] blobs for the post-footer TZDB_SEC_SUBPAGE_STATS section.
+bool SerializeColumnSubPageStatsBlobs(
+    const std::vector<TzdbSubPageStatsEntry> &stats_entries,
+    const std::vector<TzdbSubPageResetEntry> &reset_entries, bool emit_resets,
+    uint32_t num_rgs, uint32_t meta_codec_pref, TzdbSubPageStatsColDirEntry &out_dir,
+    std::vector<uint8_t> &out_stats_blob, std::vector<uint8_t> &out_resets_blob,
+    std::string &err);
+
+// Bit-exact random-access CPU decoder for a single sub-page `sp_local` using v2 reset points
+// (DELTA_FOR_BP, ZigZag BYTE_SPLIT, RLE, FIXED_REF_DELTA, and standard fixed inner codecs).
+bool DecodeFixedSubPageV2Cpu(const TzdbChunkDesc &cd, const uint8_t *inner, uint32_t inner_len,
+                             const TzdbSubPageResetEntry &reset, uint32_t sp_row_start,
+                             uint32_t sp_rows, const uint8_t *ref_sp_values,
+                             const uint64_t *ref_sp_valid_bits, uint8_t *out_values,
+                             std::vector<uint64_t> &out_valid_bits, std::string &err);
+
+// Bit-exact random-access CPU decoder for a single sub-page `sp_local` of VARCHAR_REF_MASK
+// using its TzdbSubPageResetEntry (jumping directly to `exc_offset_before_sp` with zero scan
+// of prior sub-pages).
+bool DecodeVarcharRefMaskSubPageV2Cpu(const TzdbChunkDesc &cd, const uint8_t *inner,
+                                      uint32_t inner_len, const TzdbSubPageResetEntry &reset,
+                                      uint32_t sp_row_start, uint32_t sp_rows,
+                                      const std::vector<uint32_t> &ref_sp_offsets,
+                                      const std::vector<uint8_t> &ref_sp_bytes,
+                                      const std::vector<uint64_t> &ref_sp_valid_bits,
+                                      std::vector<uint32_t> &out_offsets,
+                                      std::vector<uint8_t> &out_bytes,
+                                      std::vector<uint64_t> &out_valid_bits, std::string &err);
+
 } // namespace tenzza
 } // namespace duckdb

@@ -2,6 +2,8 @@
 // Incremental RG column flattener, constant chunk emitters, stripe flusher, and footer writer.
 // Strict -std=c++11; zero patches to third_party/duckdb.
 #include "storage/tzdb_store_internal.hpp"
+#include "storage/tzdb_subpage.hpp"
+#include <array>
 
 namespace duckdb {
 namespace tenzza {
@@ -1210,6 +1212,26 @@ void FinalizeFlattenedColumn(FlattenedColumn &col) {
 // Stripe Column-Contiguous Flush, Footer Serialization & Superblock
 // ============================================================================
 
+namespace {
+
+struct PendingSubPageV2Meta {
+    std::vector<std::array<TzdbSubPageStatsEntry, TZDB_SUBPAGES_PER_RG>> chunk_stats;
+    std::vector<std::array<TzdbSubPageResetEntry, TZDB_SUBPAGES_PER_RG>> chunk_resets;
+    std::vector<uint8_t> chunk_has_resets;
+};
+
+struct PendingSubPageV2Registry {
+    std::mutex mu;
+    std::unordered_map<int, PendingSubPageV2Meta> by_fd;
+};
+
+PendingSubPageV2Registry &GetPendingSubPageV2Registry() {
+    static PendingSubPageV2Registry *reg = new PendingSubPageV2Registry();
+    return *reg;
+}
+
+} // namespace
+
 // Flushes one stripe column-contiguously to `fd` using up to 16 parallel pwrite threads.
 bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor,
                        std::vector<TzdbStripeDesc> &all_stripes,
@@ -1233,6 +1255,65 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
     std::vector<ColWritePlan> write_plans(num_cols);
 
     const uint32_t first_chunk_idx = static_cast<uint32_t>(all_chunks.size());
+
+    // Sub-Page v2: compute compact per-sub-page stats & 16-way reset points (and reframe
+    // DELTA_FOR_BP / ZigZag BYTE_SPLIT under the <= +2% per-RG gate) BEFORE offset layout.
+    std::vector<std::array<TzdbSubPageStatsEntry, TZDB_SUBPAGES_PER_RG>> stripe_sp_stats;
+    std::vector<std::array<TzdbSubPageResetEntry, TZDB_SUBPAGES_PER_RG>> stripe_sp_resets;
+    std::vector<uint8_t> stripe_sp_has_resets;
+    if (emit_subpage_index && all_subpages != nullptr) {
+        const size_t total_sc = static_cast<size_t>(num_cols) * stripe.num_rgs;
+        stripe_sp_stats.resize(total_sc);
+        stripe_sp_resets.resize(total_sc);
+        stripe_sp_has_resets.assign(total_sc, 0u);
+
+        auto process_col = [&](size_t c, bool ref_pass) {
+            for (uint32_t r = 0u; r < stripe.num_rgs; ++r) {
+                EncodedChunkItem &item = stripe.col_chunks[c][r];
+                const bool is_ref =
+                    (item.desc.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                     item.desc.inner_codec == TZDB_INNER_VARCHAR_REF_MASK);
+                if (is_ref != ref_pass) continue;
+                const TzdbChunkDesc *ref_d = nullptr;
+                const std::vector<uint8_t> *ref_b = nullptr;
+                if (item.desc.inner_codec == TZDB_INNER_FIXED_REF_DELTA &&
+                    item.desc.extra_u32_0 < c) {
+                    const EncodedChunkItem &rc = stripe.col_chunks[item.desc.extra_u32_0][r];
+                    ref_d = &rc.desc;
+                    ref_b = &rc.bytes;
+                }
+                const size_t idx = c * stripe.num_rgs + r;
+                bool hr = false;
+                ReframeAndComputeChunkSubPageV2(item.desc, item.bytes, item.subpage, ref_d, ref_b,
+                                                stripe_sp_stats[idx].data(),
+                                                stripe_sp_resets[idx].data(), hr);
+                stripe_sp_has_resets[idx] = hr ? 1u : 0u;
+            }
+        };
+        if (num_cols >= 4u) {
+            TzdbDecompPool().ParallelFor(num_cols, [&](size_t c) { process_col(c, false); });
+            TzdbDecompPool().ParallelFor(num_cols, [&](size_t c) { process_col(c, true); });
+        } else {
+            for (size_t c = 0u; c < num_cols; ++c) process_col(c, false);
+            for (size_t c = 0u; c < num_cols; ++c) process_col(c, true);
+        }
+
+        PendingSubPageV2Registry &reg = GetPendingSubPageV2Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (first_chunk_idx == 0u) reg.by_fd.erase(fd);
+        PendingSubPageV2Meta &pm = reg.by_fd[fd];
+        pm.chunk_stats.reserve(pm.chunk_stats.size() + total_sc);
+        pm.chunk_resets.reserve(pm.chunk_resets.size() + total_sc);
+        pm.chunk_has_resets.reserve(pm.chunk_has_resets.size() + total_sc);
+        pm.chunk_stats.insert(pm.chunk_stats.end(), stripe_sp_stats.begin(), stripe_sp_stats.end());
+        pm.chunk_resets.insert(pm.chunk_resets.end(), stripe_sp_resets.begin(), stripe_sp_resets.end());
+        pm.chunk_has_resets.insert(pm.chunk_has_resets.end(), stripe_sp_has_resets.begin(),
+                                   stripe_sp_has_resets.end());
+    } else if (first_chunk_idx == 0u) {
+        PendingSubPageV2Registry &reg = GetPendingSubPageV2Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.by_fd.erase(fd);
+    }
     all_chunks.reserve(all_chunks.size() + static_cast<size_t>(num_cols) * stripe.num_rgs);
     if (emit_agg_stats) {
         all_agg_stats.reserve(all_agg_stats.size() +
@@ -1440,6 +1521,22 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     const bool has_skip = (skip_idx != nullptr && skip_idx->size() == chunks.size());
     const bool has_subpage = (subpages != nullptr && subpages->size() == chunks.size());
 
+    // Retrieve any staged Sub-Page v2 stats & reset points collected during FlushStripeToFile.
+    PendingSubPageV2Meta pending_sp_v2;
+    bool has_sp_stats = false;
+    {
+        PendingSubPageV2Registry &reg = GetPendingSubPageV2Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        std::unordered_map<int, PendingSubPageV2Meta>::iterator pit = reg.by_fd.find(fd);
+        if (pit != reg.by_fd.end()) {
+            if (has_subpage && total_rgs > 0u && pit->second.chunk_stats.size() == chunks.size()) {
+                pending_sp_v2 = std::move(pit->second);
+                has_sp_stats = true;
+            }
+            reg.by_fd.erase(pit);
+        }
+    }
+
     const uint64_t col_chunks_raw_bytes =
         static_cast<uint64_t>(total_rgs) * sizeof(TzdbChunkDesc);
     const uint64_t col_agg_raw_bytes =
@@ -1458,6 +1555,9 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     std::vector<std::vector<TzdbRgAggStats>> col_aggs;
     std::vector<std::vector<TzdbRgSkipIndexData>> col_skips;
     std::vector<std::vector<TzdbRgSubPageEntry>> col_subpages;
+    std::vector<std::vector<TzdbSubPageStatsEntry>> col_sp_stats;
+    std::vector<std::vector<TzdbSubPageResetEntry>> col_sp_resets;
+    std::vector<uint8_t> col_has_sp_resets(num_cols, 0u);
     if (has_agg) {
         col_aggs.resize(num_cols);
     }
@@ -1466,6 +1566,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     }
     if (has_subpage) {
         col_subpages.resize(num_cols);
+    }
+    if (has_sp_stats) {
+        col_sp_stats.resize(num_cols);
+        col_sp_resets.resize(num_cols);
     }
     for (uint32_t c = 0u; c < num_cols; ++c) {
         col_chunks[c].resize(total_rgs);
@@ -1477,6 +1581,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
         }
         if (has_subpage) {
             col_subpages[c].resize(total_rgs);
+        }
+        if (has_sp_stats) {
+            col_sp_stats[c].resize(static_cast<size_t>(total_rgs) * TZDB_SUBPAGES_PER_RG);
+            col_sp_resets[c].resize(static_cast<size_t>(total_rgs) * TZDB_SUBPAGES_PER_RG);
         }
     }
     std::vector<uint64_t> col_comp_bytes(num_cols, 0ULL);
@@ -1515,6 +1623,18 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 }
                 if (has_subpage) {
                     col_subpages[c][global_rg] = (*subpages)[raw_idx];
+                }
+                if (has_sp_stats) {
+                    const size_t dst_base = static_cast<size_t>(global_rg) * TZDB_SUBPAGES_PER_RG;
+                    std::memcpy(col_sp_stats[c].data() + dst_base,
+                                pending_sp_v2.chunk_stats[raw_idx].data(),
+                                sizeof(TzdbSubPageStatsEntry) * TZDB_SUBPAGES_PER_RG);
+                    std::memcpy(col_sp_resets[c].data() + dst_base,
+                                pending_sp_v2.chunk_resets[raw_idx].data(),
+                                sizeof(TzdbSubPageResetEntry) * TZDB_SUBPAGES_PER_RG);
+                    if (pending_sp_v2.chunk_has_resets[raw_idx] != 0u) {
+                        col_has_sp_resets[c] = 1u;
+                    }
                 }
             }
         }
@@ -1557,6 +1677,18 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
         }
         subpage_blobs.resize(num_cols);
     }
+    std::vector<TzdbSubPageStatsColDirEntry> col_sp_stats_dirs;
+    std::vector<std::vector<uint8_t>> sp_stats_blobs;
+    std::vector<std::vector<uint8_t>> sp_resets_blobs;
+    if (has_sp_stats) {
+        col_sp_stats_dirs.resize(num_cols);
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            std::memset(&col_sp_stats_dirs[c], 0, sizeof(TzdbSubPageStatsColDirEntry));
+            col_sp_stats_dirs[c].num_rgs = total_rgs;
+        }
+        sp_stats_blobs.resize(num_cols);
+        sp_resets_blobs.resize(num_cols);
+    }
 
     if (total_rgs > 0u && num_cols > 0u) {
         std::atomic<bool> skip_failed(false);
@@ -1591,6 +1723,18 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 std::string lerr;
                 if (!SerializeColumnSubPageBlob(col_subpages[c], meta_codec_pref,
                                                 col_subpage_dirs[c], subpage_blobs[c], lerr)) {
+                    if (!skip_failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(skip_err_mu);
+                        skip_first_err = lerr;
+                    }
+                }
+            }
+            if (has_sp_stats && !skip_failed.load(std::memory_order_acquire)) {
+                std::string lerr;
+                if (!SerializeColumnSubPageStatsBlobs(
+                        col_sp_stats[c], col_sp_resets[c], col_has_sp_resets[c] != 0u, total_rgs,
+                        meta_codec_pref, col_sp_stats_dirs[c], sp_stats_blobs[c],
+                        sp_resets_blobs[c], lerr)) {
                     if (!skip_failed.exchange(true, std::memory_order_acq_rel)) {
                         std::lock_guard<std::mutex> lk(skip_err_mu);
                         skip_first_err = lerr;
@@ -1668,6 +1812,18 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 col_subpage_dirs[c].subpages_file_offset = cur;
                 cur += subpage_blobs[c].size();
             }
+            if (has_sp_stats) {
+                if (!sp_stats_blobs[c].empty()) {
+                    cur = tzdb_align_up_u64(cur, 8u);
+                    col_sp_stats_dirs[c].stats_file_offset = cur;
+                    cur += sp_stats_blobs[c].size();
+                }
+                if (!sp_resets_blobs[c].empty()) {
+                    cur = tzdb_align_up_u64(cur, 8u);
+                    col_sp_stats_dirs[c].resets_file_offset = cur;
+                    cur += sp_resets_blobs[c].size();
+                }
+            }
         }
     }
 
@@ -1708,6 +1864,19 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                                 subpage_blobs[c].data(), sd.subpages_compressed_bytes);
                 }
             }
+            if (has_sp_stats) {
+                const TzdbSubPageStatsColDirEntry &ssd = col_sp_stats_dirs[c];
+                if (ssd.stats_compressed_bytes > 0u) {
+                    std::memcpy(meta_buf.data() +
+                                    static_cast<size_t>(ssd.stats_file_offset - meta_start_offset),
+                                sp_stats_blobs[c].data(), ssd.stats_compressed_bytes);
+                }
+                if (ssd.resets_compressed_bytes > 0u) {
+                    std::memcpy(meta_buf.data() +
+                                    static_cast<size_t>(ssd.resets_file_offset - meta_start_offset),
+                                sp_resets_blobs[c].data(), ssd.resets_compressed_bytes);
+                }
+            }
         }
         if (!PwriteAll(fd, meta_buf.data(), meta_buf.size(), meta_start_offset, err)) {
             return false;
@@ -1724,7 +1893,8 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     fh.num_chunks = static_cast<uint32_t>(chunks.size());
     fh.flags = TZDB_FOOTER_FLAG_COL_INDEXED | (has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u) |
                (has_skip ? TZDB_FOOTER_FLAG_SKIP_INDEX : 0u) |
-               (has_subpage ? TZDB_FOOTER_FLAG_SUBPAGE_INDEX : 0u);
+               (has_subpage ? TZDB_FOOTER_FLAG_SUBPAGE_INDEX : 0u) |
+               ((has_sp_stats && num_cols > 0u) ? TZDB_FOOTER_FLAG_SUBPAGE_STATS : 0u);
     fh.total_rows = total_rows;
 
     const size_t cols_bytes = col_schemas.size() * sizeof(TzdbColSchema);
@@ -1794,7 +1964,36 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
         }
     }
 
-    return PwriteAll(fd, write_ptr, write_len, footer_offset, err);
+    if (!PwriteAll(fd, write_ptr, write_len, footer_offset, err)) {
+        return false;
+    }
+
+    // Append post-footer self-describing TZDB_SEC_SUBPAGE_STATS directory (8B-aligned) while
+    // keeping Base Footer [footer_offset .. footer_offset + out_footer_comp_bytes) untouched.
+    if (has_sp_stats && num_cols > 0u) {
+        const uint64_t footer_end = footer_offset + static_cast<uint64_t>(write_len);
+        const uint64_t ext_off = tzdb_align_up_u64(footer_end, 8u);
+        const size_t pad_len = static_cast<size_t>(ext_off - footer_end);
+        const size_t pay_bytes =
+            static_cast<size_t>(num_cols) * sizeof(TzdbSubPageStatsColDirEntry);
+        TzdbExtSectionHeader eh;
+        std::memset(&eh, 0, sizeof(eh));
+        eh.magic = TZDB_EXT_SEC_MAGIC;
+        eh.version = TZDB_EXT_SEC_VERSION;
+        eh.section_id = TZDB_SEC_SUBPAGE_STATS;
+        eh.entry_count = num_cols;
+        eh.payload_bytes = static_cast<uint32_t>(pay_bytes);
+        eh.flags = 0u;
+        eh.crc64 = tzdb_crc64(col_sp_stats_dirs.data(), pay_bytes);
+
+        std::vector<uint8_t> ext_buf(pad_len + sizeof(eh) + pay_bytes, 0u);
+        std::memcpy(ext_buf.data() + pad_len, &eh, sizeof(eh));
+        std::memcpy(ext_buf.data() + pad_len + sizeof(eh), col_sp_stats_dirs.data(), pay_bytes);
+        if (!PwriteAll(fd, ext_buf.data(), ext_buf.size(), footer_end, err)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void PopulateSuperblock(TzdbSuperblock &sb, uint32_t num_cols, uint32_t num_stripes,
@@ -1817,5 +2016,350 @@ void PopulateSuperblock(TzdbSuperblock &sb, uint32_t num_cols, uint32_t num_stri
 }
 
 } // namespace tzdb_detail
+
+// ============================================================================
+// Sub-Page v2 Blob Serializer & Random-Access Reset-Point CPU Decoders
+// ============================================================================
+
+namespace {
+
+inline void StoreElemLe(uint8_t *dst, uint32_t eb, uint64_t v) {
+    if (eb == 1u) { dst[0] = static_cast<uint8_t>(v & 0xFFULL); }
+    else if (eb == 2u) { const uint16_t t = static_cast<uint16_t>(v & 0xFFFFULL); std::memcpy(dst, &t, 2u); }
+    else if (eb == 4u) { const uint32_t t = static_cast<uint32_t>(v & 0xFFFFFFFFULL); std::memcpy(dst, &t, 4u); }
+    else if (eb == 8u) { std::memcpy(dst, &v, 8u); }
+}
+
+inline void SliceValidBits(const uint8_t *rg_vb, uint32_t r0, uint32_t cnt, std::vector<uint64_t> &out) {
+    out.clear();
+    if (!rg_vb || cnt == 0u) return;
+    const uint32_t words = (cnt + 63u) / 64u;
+    out.assign(words, 0ULL);
+    if ((r0 & 63u) == 0u) {
+        std::memcpy(out.data(), rg_vb + (r0 >> 3u), static_cast<size_t>(words) * 8u);
+        const uint32_t tail = cnt & 63u;
+        if (tail != 0u && words > 0u) out[words - 1u] &= (1ULL << tail) - 1ULL;
+    } else {
+        for (uint32_t r = 0u; r < cnt; ++r) {
+            const uint64_t w = tzdb_read_u64_le(rg_vb + static_cast<size_t>((r0 + r) >> 6u) * 8u);
+            if (((w >> ((r0 + r) & 63u)) & 1ULL) != 0ULL) out[r >> 6u] |= (1ULL << (r & 63u));
+        }
+    }
+}
+
+} // namespace
+
+bool SerializeColumnSubPageStatsBlobs(
+    const std::vector<TzdbSubPageStatsEntry> &stats_entries,
+    const std::vector<TzdbSubPageResetEntry> &reset_entries, bool emit_resets,
+    uint32_t num_rgs, uint32_t meta_codec_pref, TzdbSubPageStatsColDirEntry &out_dir,
+    std::vector<uint8_t> &out_stats_blob, std::vector<uint8_t> &out_resets_blob,
+    std::string &err) {
+    std::memset(&out_dir, 0, sizeof(out_dir));
+    out_stats_blob.clear();
+    out_resets_blob.clear();
+    out_dir.num_rgs = num_rgs;
+    out_dir.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+    if (num_rgs == 0u) return true;
+    const uint64_t sraw64 = static_cast<uint64_t>(stats_entries.size()) * sizeof(TzdbSubPageStatsEntry);
+    if (sraw64 > 0xFFFFFFFFULL) { err = "sub-page stats blob exceeds 32-bit limit"; return false; }
+    uint8_t sc = static_cast<uint8_t>(TENZZA_CODEC_NONE), rc = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+    if (sraw64 > 0ULL) {
+        const uint32_t sraw = static_cast<uint32_t>(sraw64);
+        std::vector<uint32_t> se(1u, sraw);
+        tzdb_detail::CompressOuterSubstreamsCpu(reinterpret_cast<const uint8_t *>(stats_entries.data()), sraw, se, meta_codec_pref, out_stats_blob, sc);
+        out_dir.stats_compressed_bytes = static_cast<uint32_t>(out_stats_blob.size());
+        out_dir.stats_uncompressed_bytes = sraw;
+        out_dir.stats_flags |= TZDB_SPS_COL_FLAG_HAS_STATS;
+    }
+    if (emit_resets && !reset_entries.empty()) {
+        const uint64_t rraw64 = static_cast<uint64_t>(reset_entries.size()) * sizeof(TzdbSubPageResetEntry);
+        if (rraw64 > 0xFFFFFFFFULL) { err = "sub-page resets blob exceeds 32-bit limit"; return false; }
+        const uint32_t rraw = static_cast<uint32_t>(rraw64);
+        std::vector<uint32_t> re(1u, rraw);
+        tzdb_detail::CompressOuterSubstreamsCpu(reinterpret_cast<const uint8_t *>(reset_entries.data()), rraw, re, meta_codec_pref, out_resets_blob, rc);
+        if (sc != rc) {
+            if (sc == TENZZA_CODEC_NONE) {
+                out_resets_blob.assign(reinterpret_cast<const uint8_t *>(reset_entries.data()),
+                                       reinterpret_cast<const uint8_t *>(reset_entries.data()) + rraw);
+                rc = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+            } else {
+                out_stats_blob.assign(reinterpret_cast<const uint8_t *>(stats_entries.data()),
+                                      reinterpret_cast<const uint8_t *>(stats_entries.data()) + out_dir.stats_uncompressed_bytes);
+                out_dir.stats_compressed_bytes = out_dir.stats_uncompressed_bytes;
+                sc = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+            }
+        }
+        out_dir.resets_compressed_bytes = static_cast<uint32_t>(out_resets_blob.size());
+        out_dir.resets_uncompressed_bytes = rraw;
+        out_dir.stats_flags |= TZDB_SPS_COL_FLAG_HAS_RESETS;
+    }
+    out_dir.outer_codec = (out_dir.stats_flags & TZDB_SPS_COL_FLAG_HAS_STATS) ? sc : rc;
+    return true;
+}
+
+bool DecodeFixedSubPageV2Cpu(const TzdbChunkDesc &cd, const uint8_t *inner, uint32_t inner_len,
+                             const TzdbSubPageResetEntry &reset, uint32_t sp_row_start,
+                             uint32_t sp_rows, const uint8_t *ref_sp_values,
+                             const uint64_t *ref_sp_valid_bits, uint8_t *out_values,
+                             std::vector<uint64_t> &out_valid_bits, std::string &err) {
+    (void)ref_sp_valid_bits;
+    out_valid_bits.clear();
+    if (sp_rows == 0u) return true;
+    const uint32_t n = cd.row_count;
+    if (sp_row_start + sp_rows > n) { err = "DecodeFixedSubPageV2Cpu: row range OOB"; return false; }
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL) { out_valid_bits.assign((sp_rows + 63u) / 64u, 0ULL); return true; }
+    if (!inner || inner_len == 0u) { err = "DecodeFixedSubPageV2Cpu: empty inner"; return false; }
+    const bool need_v = (cd.validity_mode == TZDB_VAL_BITMASK);
+    const uint32_t vbytes = need_v ? tzdb_valid_bitmask_bytes(n) : 0u;
+    auto extract_v = [&](uint32_t dend) -> bool {
+        if (!need_v) return true;
+        const uint32_t voff = tzdb_align_up_u32(dend, 8u);
+        if (voff > inner_len || vbytes > inner_len - voff) { err = "DecodeFixedSubPageV2Cpu: truncated validity"; return false; }
+        SliceValidBits(inner + voff, sp_row_start, sp_rows, out_valid_bits);
+        return true;
+    };
+    switch (static_cast<TzdbInnerCodec>(cd.inner_codec)) {
+    case TZDB_INNER_CONSTANT: {
+        const uint32_t eb = cd.extra_u32_1, db = (eb == 16u) ? 16u : 8u;
+        if (db > inner_len || !extract_v(db)) return false;
+        for (uint32_t r = 0u; r < sp_rows; ++r) std::memcpy(out_values + static_cast<size_t>(r) * eb, inner, eb);
+        return true;
+    }
+    case TZDB_INNER_RAW_FIXED: {
+        if (inner_len < sizeof(TzdbInnerRawFixedHeader)) return false;
+        TzdbInnerRawFixedHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint64_t dend = sizeof(h) + static_cast<uint64_t>(n) * h.elem_bytes;
+        if (dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        std::memcpy(out_values, inner + sizeof(h) + static_cast<size_t>(sp_row_start) * h.elem_bytes, static_cast<size_t>(sp_rows) * h.elem_bytes);
+        return true;
+    }
+    case TZDB_INNER_FOR_BP: {
+        if (inner_len < sizeof(TzdbInnerForBpHeader)) return false;
+        TzdbInnerForBpHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint64_t dend = sizeof(h) + tzdb_bitpack_bytes_u64(n, h.bit_width);
+        if (dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        const uint8_t *pk = inner + sizeof(h);
+        const uint64_t base_u = static_cast<uint64_t>(h.base_val);
+        for (uint32_t r = 0u; r < sp_rows; ++r) {
+            StoreElemLe(out_values + static_cast<size_t>(r) * h.elem_bytes, h.elem_bytes,
+                        base_u + tzdb_unpack_u64(pk, sp_row_start + r, h.bit_width));
+        }
+        return true;
+    }
+    case TZDB_INNER_DELTA_FOR_BP: {
+        if (inner_len < sizeof(TzdbInnerDeltaForBpHeader)) return false;
+        TzdbInnerDeltaForBpHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint32_t nd = (n > 1u) ? (n - 1u) : 0u;
+        const uint64_t dend = sizeof(h) + tzdb_bitpack_bytes_u64(nd, h.bit_width);
+        if (dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        const uint8_t *pk = inner + sizeof(h);
+        const uint64_t min_du = static_cast<uint64_t>(h.min_delta);
+        uint64_t cur = 0ULL;
+        if (reset.reset_kind == TZDB_SP_RESET_DELTA_FOR_BP && reset.sp_row_start == sp_row_start) {
+            cur = reset.seed_u64;
+        } else {
+            uint64_t s = 0ULL;
+            for (uint32_t k = 0u; k < sp_row_start; ++k) s += tzdb_unpack_u64(pk, k, h.bit_width);
+            cur = static_cast<uint64_t>(h.first_val) + static_cast<uint64_t>(sp_row_start) * min_du + s;
+        }
+        for (uint32_t r = 0u; r < sp_rows; ++r) {
+            StoreElemLe(out_values + static_cast<size_t>(r) * h.elem_bytes, h.elem_bytes, cur);
+            if (r + 1u < sp_rows && sp_row_start + r < nd) cur += min_du + tzdb_unpack_u64(pk, sp_row_start + r, h.bit_width);
+        }
+        return true;
+    }
+    case TZDB_INNER_BYTE_SPLIT: {
+        if (inner_len < sizeof(TzdbInnerByteSplitHeader)) return false;
+        TzdbInnerByteSplitHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint64_t dend = sizeof(h) + static_cast<uint64_t>(h.active_bytes) * n;
+        if (dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        const uint8_t *pl = inner + sizeof(h);
+        const uint64_t sc = ((h.flags & TZDB_BS_FLAG_SCALED) != 0u && h.scale_factor > 1ULL) ? h.scale_factor : 1ULL;
+        if ((h.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) != 0u) {
+            uint64_t acc = h.base_val;
+            if (reset.reset_kind == TZDB_SP_RESET_ZIGZAG_BS && reset.sp_row_start == sp_row_start) {
+                acc = reset.seed_u64;
+            } else {
+                for (uint32_t r = 1u; r <= sp_row_start; ++r) {
+                    uint64_t zz = 0ULL;
+                    for (uint32_t b = 0u; b < h.active_bytes; ++b) zz |= static_cast<uint64_t>(pl[static_cast<size_t>(b) * n + r]) << (b * 8u);
+                    acc += ((zz >> 1u) ^ (0ULL - (zz & 1ULL))) * sc;
+                }
+            }
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                if (r > 0u) {
+                    uint64_t zz = 0ULL;
+                    for (uint32_t b = 0u; b < h.active_bytes; ++b) zz |= static_cast<uint64_t>(pl[static_cast<size_t>(b) * n + (sp_row_start + r)]) << (b * 8u);
+                    acc += ((zz >> 1u) ^ (0ULL - (zz & 1ULL))) * sc;
+                }
+                StoreElemLe(out_values + static_cast<size_t>(r) * h.elem_bytes, h.elem_bytes, acc);
+            }
+        } else {
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                uint64_t d = 0ULL;
+                for (uint32_t b = 0u; b < h.active_bytes; ++b) d |= static_cast<uint64_t>(pl[static_cast<size_t>(b) * n + (sp_row_start + r)]) << (b * 8u);
+                StoreElemLe(out_values + static_cast<size_t>(r) * h.elem_bytes, h.elem_bytes, h.base_val + d * sc);
+            }
+        }
+        return true;
+    }
+    case TZDB_INNER_RLE: {
+        if (inner_len < sizeof(TzdbInnerRleHeader)) return false;
+        TzdbInnerRleHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint32_t eb = h.elem_bytes;
+        const uint64_t loff = sizeof(h) + tzdb_align_up_u32(h.num_runs * eb, 4u);
+        const uint64_t dend = loff + static_cast<uint64_t>(h.num_runs) * 4ULL;
+        if (h.num_runs == 0u || dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        const uint8_t *rv = inner + sizeof(h), *rl = inner + loff;
+        uint32_t ri = 0u, ioff = 0u;
+        if (reset.reset_kind == TZDB_SP_RESET_RLE && reset.sp_row_start == sp_row_start && reset.aux_u32_0 < h.num_runs) {
+            ri = reset.aux_u32_0; ioff = reset.aux_u32_1;
+        } else {
+            uint32_t pos = 0u;
+            while (ri + 1u < h.num_runs) {
+                const uint32_t rlv = tzdb_read_u32_le(rl + static_cast<size_t>(ri) * 4u);
+                if (pos + rlv > sp_row_start) break;
+                pos += rlv; ++ri;
+            }
+            ioff = sp_row_start - pos;
+        }
+        uint32_t done = 0u;
+        while (done < sp_rows && ri < h.num_runs) {
+            const uint32_t rlen = tzdb_read_u32_le(rl + static_cast<size_t>(ri) * 4u);
+            const uint32_t take = std::min<uint32_t>(sp_rows - done, (rlen > ioff) ? (rlen - ioff) : 0u);
+            const uint8_t *vp = rv + static_cast<size_t>(ri) * eb;
+            for (uint32_t k = 0u; k < take; ++k) std::memcpy(out_values + static_cast<size_t>(done + k) * eb, vp, eb);
+            done += take; ioff = 0u; ++ri;
+        }
+        return done == sp_rows;
+    }
+    case TZDB_INNER_DICT_BP: {
+        if (inner_len < sizeof(TzdbInnerDictBpHeader)) return false;
+        TzdbInnerDictBpHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint32_t eb = h.elem_bytes;
+        const uint64_t cs = sizeof(h) + tzdb_align_up_u64(static_cast<uint64_t>(h.num_dict) * eb, 4u);
+        const uint64_t dend = cs + tzdb_bitpack_bytes_u32(n, h.bit_width);
+        if (dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        const uint8_t *dv = inner + sizeof(h), *pk = inner + cs;
+        for (uint32_t r = 0u; r < sp_rows; ++r) {
+            const uint32_t c = tzdb_unpack_u32(pk, sp_row_start + r, h.bit_width);
+            if (c >= h.num_dict) return false;
+            std::memcpy(out_values + static_cast<size_t>(r) * eb, dv + static_cast<size_t>(c) * eb, eb);
+        }
+        return true;
+    }
+    case TZDB_INNER_DICT_BYTE_SPLIT: {
+        if (inner_len < sizeof(TzdbInnerDictBsHeader)) return false;
+        TzdbInnerDictBsHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint32_t eb = h.elem_bytes;
+        const uint64_t cs = sizeof(h) + tzdb_align_up_u64(static_cast<uint64_t>(h.num_dict) * eb, 8u);
+        const uint64_t dend = cs + static_cast<uint64_t>(h.code_bytes) * n;
+        if (dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        const uint8_t *dv = inner + sizeof(h), *cp = inner + cs;
+        for (uint32_t r = 0u; r < sp_rows; ++r) {
+            uint32_t c = cp[sp_row_start + r];
+            if (h.code_bytes >= 2u) c |= static_cast<uint32_t>(cp[static_cast<size_t>(n) + sp_row_start + r]) << 8u;
+            if (c >= h.num_dict) return false;
+            std::memcpy(out_values + static_cast<size_t>(r) * eb, dv + static_cast<size_t>(c) * eb, eb);
+        }
+        return true;
+    }
+    case TZDB_INNER_FIXED_REF_DELTA: {
+        if (!ref_sp_values || inner_len < sizeof(TzdbInnerFixedRefDeltaHeader)) return false;
+        TzdbInnerFixedRefDeltaHeader h; std::memcpy(&h, inner, sizeof(h));
+        const uint32_t eb = h.elem_bytes;
+        const uint64_t dend = sizeof(h) + static_cast<uint64_t>(h.residual_bytes);
+        if ((eb != 4u && eb != 8u) || dend > inner_len || !extract_v(static_cast<uint32_t>(dend))) return false;
+        TzdbChunkDesc rcd; std::memset(&rcd, 0, sizeof(rcd));
+        rcd.row_count = n; rcd.inner_codec = h.residual_codec; rcd.validity_mode = h.residual_val_mode; rcd.extra_u32_1 = eb;
+        TzdbSubPageResetEntry rr; std::memset(&rr, 0, sizeof(rr));
+        if (reset.reset_kind == TZDB_SP_RESET_FIXED_REF && reset.sp_row_start == sp_row_start) {
+            const uint8_t rk = static_cast<uint8_t>((reset.aux_u32_1 >> 8u) & 0xFFu);
+            rr.sp_row_start = sp_row_start; rr.reset_kind = rk;
+            if (rk == TZDB_SP_RESET_RLE) { rr.aux_u32_0 = static_cast<uint32_t>(reset.seed_u64); rr.aux_u32_1 = static_cast<uint32_t>(reset.seed_u64 >> 32u); }
+            else rr.seed_u64 = reset.seed_u64;
+        }
+        std::vector<uint8_t> rvals(static_cast<size_t>(sp_rows) * eb);
+        std::vector<uint64_t> rvb;
+        if (!DecodeFixedSubPageV2Cpu(rcd, inner + sizeof(h), h.residual_bytes, rr, sp_row_start, sp_rows, nullptr, nullptr, rvals.data(), rvb, err)) return false;
+        if (eb == 4u) {
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                const uint32_t s = tzdb_read_u32_le(ref_sp_values + static_cast<size_t>(r) * 4u) + tzdb_read_u32_le(rvals.data() + static_cast<size_t>(r) * 4u);
+                std::memcpy(out_values + static_cast<size_t>(r) * 4u, &s, 4u);
+            }
+        } else {
+            for (uint32_t r = 0u; r < sp_rows; ++r) {
+                const uint64_t s = tzdb_read_u64_le(ref_sp_values + static_cast<size_t>(r) * 8u) + tzdb_read_u64_le(rvals.data() + static_cast<size_t>(r) * 8u);
+                std::memcpy(out_values + static_cast<size_t>(r) * 8u, &s, 8u);
+            }
+        }
+        return true;
+    }
+    default:
+        err = "DecodeFixedSubPageV2Cpu: unsupported inner codec";
+        return false;
+    }
+}
+
+bool DecodeVarcharRefMaskSubPageV2Cpu(const TzdbChunkDesc &cd, const uint8_t *inner,
+                                      uint32_t inner_len, const TzdbSubPageResetEntry &reset,
+                                      uint32_t sp_row_start, uint32_t sp_rows,
+                                      const std::vector<uint32_t> &ref_sp_offsets,
+                                      const std::vector<uint8_t> &ref_sp_bytes,
+                                      const std::vector<uint64_t> &ref_sp_valid_bits,
+                                      std::vector<uint32_t> &out_offsets,
+                                      std::vector<uint8_t> &out_bytes,
+                                      std::vector<uint64_t> &out_valid_bits, std::string &err) {
+    (void)ref_sp_valid_bits;
+    out_offsets.clear(); out_bytes.clear(); out_valid_bits.clear();
+    if (cd.inner_codec != TZDB_INNER_VARCHAR_REF_MASK || inner_len < sizeof(TzdbInnerVarcharRefMaskHeader)) {
+        err = "DecodeVarcharRefMaskSubPageV2Cpu: invalid chunk"; return false;
+    }
+    TzdbInnerVarcharRefMaskHeader h; std::memcpy(&h, inner, sizeof(h));
+    const uint32_t n = cd.row_count, sel_pad = tzdb_align_up_u32((n + 3u) / 4u, 8u);
+    if (h.num_rows != n || sp_row_start + sp_rows > n ||
+        sizeof(h) + sel_pad + h.exc_inner_bytes > inner_len ||
+        ref_sp_offsets.size() < static_cast<size_t>(sp_rows) + 1u) {
+        err = "DecodeVarcharRefMaskSubPageV2Cpu: bounds invalid"; return false;
+    }
+    const uint8_t *sel = inner + sizeof(h);
+    uint32_t exc_pos = (reset.reset_kind == TZDB_SP_RESET_VARCHAR_REF && reset.sp_row_start == sp_row_start)
+                           ? reset.aux_u32_1
+                           : tzdb_detail::CountRefMaskExceptionsBefore(sel, sp_row_start);
+    std::vector<uint32_t> exc_offs; std::vector<uint8_t> exc_bytes; std::vector<uint64_t> exc_vb;
+    if (h.num_exceptions > 0u) {
+        TzdbChunkDesc ecd; std::memset(&ecd, 0, sizeof(ecd));
+        ecd.row_count = h.num_exceptions; ecd.inner_codec = h.exc_inner_codec;
+        ecd.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE); ecd.validity_mode = h.exc_val_mode;
+        ecd.uncompressed_bytes = h.exc_inner_bytes; ecd.compressed_bytes = h.exc_inner_bytes;
+        if (!DecodeTzdbVarcharChunkCpu(ecd, inner + sizeof(h) + sel_pad, exc_offs, exc_bytes, exc_vb, err, false)) return false;
+    }
+    out_offsets.resize(static_cast<size_t>(sp_rows) + 1u, 0u);
+    bool has_null = false;
+    for (uint32_t r = 0u; r < sp_rows; ++r) {
+        const uint32_t gr = sp_row_start + r;
+        const uint8_t code = (sel[gr >> 2u] >> ((gr & 3u) * 2u)) & 3u;
+        if (code == 0u) {
+            if (!has_null) { has_null = true; out_valid_bits.assign((sp_rows + 63u) / 64u, 0xFFFFFFFFFFFFFFFFULL); }
+            out_valid_bits[r >> 6u] &= ~(1ULL << (r & 63u));
+        } else if (code == 1u) {
+            const uint32_t ro0 = ref_sp_offsets[r], ro1 = ref_sp_offsets[r + 1u];
+            if (ro1 > ro0 && ro1 <= ref_sp_bytes.size()) out_bytes.insert(out_bytes.end(), ref_sp_bytes.data() + ro0, ref_sp_bytes.data() + ro1);
+        } else if (code == 3u) {
+            if (exc_pos + 1u >= exc_offs.size()) { err = "DecodeVarcharRefMaskSubPageV2Cpu: exc OOB"; return false; }
+            const uint32_t eo0 = exc_offs[exc_pos], eo1 = exc_offs[exc_pos + 1u];
+            ++exc_pos;
+            if (eo1 > eo0 && eo1 <= exc_bytes.size()) out_bytes.insert(out_bytes.end(), exc_bytes.data() + eo0, exc_bytes.data() + eo1);
+        }
+        out_offsets[r + 1u] = static_cast<uint32_t>(out_bytes.size());
+    }
+    if (has_null) {
+        const uint32_t tail = sp_rows & 63u;
+        if (tail != 0u && !out_valid_bits.empty()) out_valid_bits.back() &= (1ULL << tail) - 1ULL;
+    }
+    return true;
+}
+
 } // namespace tenzza
 } // namespace duckdb
