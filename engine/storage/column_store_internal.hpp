@@ -787,6 +787,81 @@ struct GpuStoreManager {
         garbage.clear();
     }
 
+    // Atomically installs a batch of columns under one Store().mu critical section.
+    // When `allow_evict` is false, fails closed without mutating Store() if budget is exceeded.
+    bool InsertAtomicBatch(
+        std::vector<std::pair<TenzzaColKey, std::shared_ptr<GpuColEntry>>> &entries,
+        uint64_t compressed_segs_delta, bool allow_evict) {
+        if (entries.empty()) return true;
+        size_t total_incoming = 0u;
+        for (const auto &kv : entries) {
+            if (!kv.second) return false;
+            if (kv.second->vram_bytes > std::numeric_limits<size_t>::max() - total_incoming) {
+                return false;
+            }
+            total_incoming += kv.second->vram_bytes;
+        }
+        const size_t base_lim = allow_evict ? BaseAdmissionLimit(total_incoming) : 0u;
+        std::vector<std::shared_ptr<void>> garbage;
+        bool installed = false;
+        {
+            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
+            std::unique_lock<std::shared_mutex> lk(mu);
+            const size_t share = Budget();
+            const size_t eff_lim =
+                (allow_evict && !arbitrator_budget_override) ? std::max(share, base_lim) : share;
+            size_t replaced_bytes = 0u;
+            for (const auto &kv : entries) {
+                auto it = cols.find(kv.first);
+                if (it != cols.end() && it->second) replaced_bytes += it->second->vram_bytes;
+            }
+            const size_t base_used =
+                (used_bytes >= replaced_bytes) ? (used_bytes - replaced_bytes) : 0u;
+            if (!allow_evict && (total_incoming > eff_lim || base_used > eff_lim - total_incoming)) {
+                return false;
+            }
+            struct PinCarry {
+                bool user_pinned = false;
+                uint32_t guard_pins = 0u;
+            };
+            std::vector<PinCarry> carries(entries.size());
+            for (size_t i = 0u; i < entries.size(); ++i) {
+                auto it = cols.find(entries[i].first);
+                if (it != cols.end()) {
+                    if (it->second) {
+                        carries[i].user_pinned = it->second->user_pinned;
+                        carries[i].guard_pins = it->second->guard_pin_count;
+                        used_bytes = (used_bytes >= it->second->vram_bytes)
+                                         ? (used_bytes - it->second->vram_bytes)
+                                         : 0u;
+                        garbage.push_back(std::move(it->second));
+                    }
+                    cols.erase(it);
+                }
+            }
+            if (allow_evict) {
+                EvictForLocked(total_incoming, garbage, base_lim);
+            }
+            for (size_t i = 0u; i < entries.size(); ++i) {
+                auto &ent = entries[i].second;
+                if ((carries[i].user_pinned || carries[i].guard_pins > 0u) &&
+                    PinnedBytesLocked() + ent->vram_bytes <= PinBudgetLocked()) {
+                    ent->user_pinned = carries[i].user_pinned;
+                    ent->guard_pin_count = carries[i].guard_pins;
+                    ent->SyncPinnedFlag();
+                }
+                ent->last_use.store(NextTick(), std::memory_order_relaxed);
+                used_bytes += ent->vram_bytes;
+                last_col_layout = static_cast<int32_t>(ent->layout);
+                cols.emplace(entries[i].first, std::move(ent));
+            }
+            compressed_segs_loaded += compressed_segs_delta;
+            installed = true;
+        }
+        garbage.clear();
+        return installed;
+    }
+
     std::shared_ptr<GpuSparseRgSlice> FindSparseRg(const SparseRgKey &key) {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::shared_lock<std::shared_mutex> lk(mu);

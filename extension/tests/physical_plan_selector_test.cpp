@@ -14,6 +14,7 @@
 #include "optimizer/cost/gpu_cost_profile.hpp"
 #include "abi/explain_analyze.hpp"
 #include "optimizer/optimizer_pipeline.hpp"
+#include "optimizer/physical/gpu_scheduler_eligibility.hpp"
 #include "optimizer/physical/physical_pass_manager.hpp"
 #include "optimizer/physical/physical_plan_selector.hpp"
 #include "plan/exec_ir.hpp"
@@ -2462,6 +2463,14 @@ void TestPostOptStampAndSignatureInvalidation() {
     const uint32_t b256 = SelectAdaptiveL2RadixPartBits(hw256, 4000000ULL, 64u, 2u, 10u);
     CHECK_TRUE(b128 < b64 && b256 < b128,
                "P3-5 AC-8.1: SelectAdaptiveL2RadixPartBits scales linearly past 64 MiB L2 (b256 < b128 < b64)");
+
+    // P4-4 AC-9.2: StageIR eligibility fails closed on non-.tzdb scans identically to baseline classifier.
+    auto p4_scan = MakeSyntheticScan(840, 1024ULL, {LogicalType::BIGINT});
+    const auto p4_base = ClassifyGpuSchedulerEligibility(nullptr, *p4_scan, 4ULL << 30);
+    const auto p4_stage = ClassifyGpuSchedulerStageIrEligibility(nullptr, *p4_scan, 4ULL << 30);
+    CHECK_TRUE(p4_base == GpuSchedulerRouteKind::CpuOnly && p4_stage == GpuSchedulerRouteKind::CpuOnly &&
+               !p4_scan->phys_plan.gpu_sched_ineligible_reason.empty(),
+               "P4-4 AC-9.2: ClassifyGpuSchedulerStageIrEligibility fails closed with [OWNER:OPTIMIZER_ROUTE]");
 }
 
 } // namespace

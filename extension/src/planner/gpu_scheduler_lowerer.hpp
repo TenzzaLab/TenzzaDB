@@ -24,6 +24,11 @@ struct GpuSchedulerQuickProbe {
     std::shared_ptr<TzdbTableHandle> tz_handle;
     std::vector<uint32_t> required_tzdb_cols;
     uint64_t total_rows = 0ULL;
+    GpuSchedulerRouteKind candidate_route = GpuSchedulerRouteKind::CpuOnly;
+    bool is_metadata_only_agg = false;
+    bool has_preds = false;
+    bool has_varchar_dict_group_key = false;
+    bool has_stage_ir_ext = false;
 };
 
 struct GpuSchedSipHostTables {
@@ -46,10 +51,11 @@ struct GpuSchedAggHostBufs {
 enum class GpuSchedAggOutKind : uint8_t { COUNT_STAR = 0, COUNT_COL, SUM_I128, SUM_F64, MIN_I64, MAX_I64, MIN_F64, MAX_F64, AVG_I128, AVG_F64 };
 
 struct GpuSchedGroupKeyOutSpec {
-    uint32_t payload_slot = 0u, spill_col_slot = 0u;
+    uint32_t payload_slot = 0u, spill_col_slot = 0u, tzdb_col_idx = 0u;
     LogicalType tzdb_type = LogicalType::BIGINT, output_type = LogicalType::BIGINT;
-    bool has_shell_delta = false, is_from_build = false;
+    bool has_shell_delta = false, is_from_build = false, is_varchar_dict = false;
     __int128 shell_delta = 0;
+    std::vector<std::string> varchar_dict_strings;
 };
 
 struct GpuSchedAggOutSpec {
@@ -71,8 +77,11 @@ struct GpuSchedSipPairOutColSpec {
 struct GpuSchedulerLoweredPlan {
     GpuSchedulerRouteKind route = GpuSchedulerRouteKind::CpuOnly;
     bool supports_spill = false, sip_pair_mode = false, sip_key_has_delta = false, sip_has_build_payload = false;
+    bool has_topn_order = false, has_computed_agg_expr = false, has_having_expr = false, has_varchar_dict_group_key = false;
+    bool warm_plan_valid = false;
     std::shared_ptr<TzdbTableHandle> tz_handle;
     uint32_t num_rgs = 0u, limit_k = 0u, order_agg_slot = 0u, sip_join_kind = TENZZA_GPUSCHED_JOIN_INNER;
+    uint64_t offset_m = 0ULL;
     uint8_t order_desc = 0u;
     std::vector<uint32_t> filter_tzdb_cols, payload_tzdb_cols, spill_input_tzdb_cols;
     std::vector<TenzzaGpuSchedColChunkMeta> filter_chunks, payload_chunks, spill_input_chunks;
@@ -83,6 +92,19 @@ struct GpuSchedulerLoweredPlan {
     std::vector<TenzzaGpuSchedAggSpec> agg_specs, spill_agg_specs;
     std::vector<GpuSchedGroupKeyOutSpec> group_key_outs;
     std::vector<GpuSchedAggOutSpec> agg_outs;
+    TenzzaExprProgramDesc computed_agg_expr{}, having_expr{};
+    std::vector<uint8_t> stage_ir_blob;
+    std::vector<uint32_t> fd_stripped_group_indices;
+
+    // Unified single-table column layout for TENZZA_MORSEL_WARM_STORE_REF.
+    std::vector<uint32_t> warm_tzdb_cols;
+    std::vector<TenzzaGpuSchedPredSpec> warm_preds;
+    std::vector<uint32_t> warm_pred_in_offsets, warm_pred_e3_indices, warm_group_key_slots;
+    std::vector<TenzzaExprProgramDesc> warm_e3_progs;
+    std::vector<TenzzaGpuSchedAggSpec> warm_agg_specs;
+    TenzzaExprProgramDesc warm_computed_agg_expr{};
+    std::vector<uint8_t> warm_stage_ir_blob;
+
     const ExecNode *sip_build_child = nullptr, *sip_join_node = nullptr, *core_node = nullptr;
     size_t sip_build_key_col_idx = 0u, sip_build_payload_col_idx = 0u;
     LogicalType sip_join_key_type = LogicalType::BIGINT, sip_build_payload_type = LogicalType::BIGINT;
@@ -100,6 +122,8 @@ uint32_t ComputeSafeSpillAggMaxGroups(uint64_t total_rows);
 
 void FillGpuSchedScanAggDesc(const GpuSchedulerLoweredPlan &p, uint64_t qid, uint64_t ctok,
                              uint32_t mg, GpuSchedAggHostBufs &b, TenzzaGpuSchedScanAggDesc &out);
+void FillGpuSchedWarmScanAggDesc(const GpuSchedulerLoweredPlan &p, uint64_t qid, uint64_t ctok,
+                                 uint32_t mg, GpuSchedAggHostBufs &b, TenzzaGpuSchedScanAggDesc &out);
 void FillGpuSchedSpillAggDesc(const GpuSchedulerLoweredPlan &p, uint64_t qid, uint64_t ctok,
                               uint64_t live_budget_bytes, uint32_t mg, GpuSchedAggHostBufs &b,
                               TenzzaGpuSchedSpillAggDesc &out);
@@ -111,7 +135,8 @@ void FillGpuSchedSipProbeDesc(const GpuSchedulerLoweredPlan &p, uint64_t qid, ui
 
 bool ProbeGpuSchedulerTzdbFootprint(ClientContext &ctx, const ExecNode &root, GpuSchedulerQuickProbe &out);
 bool LowerExecTreeForGpuScheduler(ClientContext &ctx, const ExecNode &root, GpuSchedulerRouteKind target_route,
-                                  bool supports_spill, bool prefer_direct_fd, GpuSchedulerLoweredPlan &out, std::string &err_out);
+                                  bool supports_spill, bool prefer_direct_fd, GpuSchedulerLoweredPlan &out,
+                                  std::string &err_out, bool allow_tier2_specializations = true);
 bool BuildSipHostTables(const GpuSchedulerLoweredPlan &plan, const ColumnDataCollection &build_coll,
                         GpuSchedSipHostTables &tables_out, bool &has_null_bp, std::string &err_out);
 bool EmitGpuSchedAggResultToCollection(ClientContext &ctx, const GpuSchedulerLoweredPlan &plan,
