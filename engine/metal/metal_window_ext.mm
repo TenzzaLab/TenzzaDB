@@ -6,6 +6,7 @@
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "runtime/temporal_average.hpp"
+#include "tenzza_primitives_api.h"
 #include "tenzza_window_api.h"
 #include <algorithm>
 #include <bit>
@@ -357,6 +358,226 @@ inline int gatherVarcharOut(const ColReader &val, const std::vector<uint32_t> &s
     return TENZZA_WIN_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Metal Compute Shader Dispatch Descriptors & Helpers (window.metal)
+// ---------------------------------------------------------------------------
+struct WinExtColDesc {
+    uint64_t data, offs, lens, valid, codes, dictValid, indexedIds;
+    uint32_t dtype, width, isDict, isVarchar, hasIndexed, physRows;
+};
+
+struct WinExtCfg {
+    uint32_t count, numParts, func, frame;
+    uint32_t outDtype, outWidth, outIsVarchar, excludeKind;
+    uint32_t ignoreNulls, filtered, hasDefault, integerAvg;
+    uint32_t startKind, endKind, offsetIsFloat, ordDesc;
+    uint32_t rangeHasOffset, hasPayloadBits;
+    int64_t lagLeadOffset;
+    uint64_t defaultBits, avgScaleBits;
+    int64_t startOffsetI64, endOffsetI64;
+    uint64_t startOffsetF64, endOffsetF64;
+    WinExtColDesc valCol, ordCol;
+};
+static_assert(sizeof(WinExtColDesc) == 80u && sizeof(WinExtCfg) == 288u);
+
+inline bool wextResSpan(const void *p, uint64_t &a) { return !p || resolveSpan(p, 1u, a); }
+
+inline bool fillWinCol(const ColReader &cr, WinExtColDesc &o) {
+    o = {};
+    o.dtype = uint32_t(cr.col.dtype);
+    o.width = cr.width;
+    o.isDict = cr.isDict ? 1u : 0u;
+    o.isVarchar = cr.isVarchar ? 1u : 0u;
+    o.hasIndexed = cr.col.d_indexed_row_ids ? 1u : 0u;
+    o.physRows = (cr.pin || cr.vpin) ? uint32_t(cr.physRows) : 0u;
+    return wextResSpan(cr.col.d_data, o.data) && wextResSpan(cr.col.d_offs, o.offs) &&
+           wextResSpan(cr.col.d_lens, o.lens) && wextResSpan(cr.col.d_valid_bits, o.valid) &&
+           (!cr.isDict || wextResSpan(cr.col.d_dict_codes, o.codes)) &&
+           (!cr.isDict || wextResSpan(cr.col.d_dict_valid_bits, o.dictValid)) &&
+           wextResSpan(cr.col.d_indexed_row_ids, o.indexedIds);
+}
+
+bool tryGpuWindowExtended(uint32_t count, const Spec *spec, const Ext *ext,
+                          bool needsVal, const ColReader &val, bool rangeHasOffset,
+                          const ColReader &ordCol, bool ordDesc, bool ignoreNulls,
+                          bool filtered, bool integerAvg, uint64_t avgScale,
+                          const void *idsData, const void *headsData,
+                          Column *out, int32_t &rcOut) {
+    const uint32_t func = uint32_t(spec->func_kind);
+    const uint32_t frame = uint32_t(spec->frame_kind);
+    const uint32_t excludeKind = ext ? uint32_t(ext->exclude_kind) : 0u;
+    const bool outIsVarchar = (out->dtype == TENZZA_DTYPE_VARCHAR);
+    const uint64_t *fValid = filtered ? ext->d_filter_valid_bits_or_null : nullptr;
+    const uint64_t *payloadBits = (ignoreNulls && ext && !filtered) ? ext->d_filter_valid_bits_or_null : nullptr;
+    const uint64_t *maskPtr = filtered ? fValid : payloadBits;
+
+    uint64_t dA = 0ull, oA = 0ull, lA = 0ull, vA = 0ull, mA = 0ull;
+    if (!wextResSpan(out->d_data, dA) || !wextResSpan(out->d_offs, oA) ||
+        !wextResSpan(out->d_lens, lA) || !wextResSpan(out->d_valid_bits, vA) ||
+        !wextResSpan(maskPtr, mA)) return false;
+
+    WinExtCfg wcfg{};
+    wcfg.count = count;
+    wcfg.func = func;
+    wcfg.frame = frame;
+    wcfg.outDtype = uint32_t(out->dtype);
+    wcfg.outWidth = outIsVarchar ? 0u : wWidth(out->dtype);
+    wcfg.outIsVarchar = outIsVarchar ? 1u : 0u;
+    wcfg.excludeKind = excludeKind;
+    wcfg.ignoreNulls = ignoreNulls ? 1u : 0u;
+    wcfg.filtered = filtered ? 1u : 0u;
+    wcfg.hasDefault = spec->has_default_value ? 1u : 0u;
+    wcfg.integerAvg = integerAvg ? 1u : 0u;
+    wcfg.startKind = ext ? uint32_t(ext->start_kind) : 0u;
+    wcfg.endKind = ext ? uint32_t(ext->end_kind) : 0u;
+    wcfg.offsetIsFloat = (ext && ext->offset_is_float) ? 1u : 0u;
+    wcfg.ordDesc = ordDesc ? 1u : 0u;
+    wcfg.rangeHasOffset = rangeHasOffset ? 1u : 0u;
+    wcfg.hasPayloadBits = payloadBits ? 1u : 0u;
+    wcfg.lagLeadOffset = spec->lag_lead_offset;
+    wcfg.defaultBits = uint64_t(spec->default_i64_or_bits);
+    wcfg.avgScaleBits = avgScale;
+    wcfg.startOffsetI64 = ext ? ext->start_offset_i64 : 0ll;
+    wcfg.endOffsetI64 = ext ? ext->end_offset_i64 : 0ll;
+    if (ext) {
+        std::memcpy(&wcfg.startOffsetF64, &ext->start_offset_f64, 8u);
+        std::memcpy(&wcfg.endOffsetF64, &ext->end_offset_f64, 8u);
+    }
+    if ((needsVal && !fillWinCol(val, wcfg.valCol)) || (rangeHasOffset && !fillWinCol(ordCol, wcfg.ordCol))) {
+        return false;
+    }
+
+    // Step 1: Compact partition start positions on GPU
+    WinTemp partFlags{size_t(count)}, partStarts{size_t(count) * 4u};
+    if (!partFlags.data || !partStarts.data) { rcOut = TENZZA_WIN_ERR_DEVICE_ALLOC; return true; }
+    if (!dispatch("win_ext_part_bounds", size_t(count), {headsData, partFlags.data}, &count, sizeof(count))) {
+        rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true;
+    }
+    uint64_t numParts64 = 0ull;
+    if (tenzza_prim_select_nonzero(static_cast<const uint8_t *>(partFlags.data), nullptr, count,
+                                   static_cast<uint32_t *>(partStarts.data), &numParts64, 0) != 0 ||
+        numParts64 == 0ull || numParts64 > uint64_t(count)) {
+        rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true;
+    }
+    wcfg.numParts = uint32_t(numParts64);
+
+    // Step 2: Execute optimal GPU tier for this window specification
+    WinTemp flagsBuf{size_t(count)}, errBuf{16u}, srcRowsBuf{outIsVarchar ? size_t(count) * 4u : 0u};
+    if (!flagsBuf.data || !errBuf.data || (outIsVarchar && !srcRowsBuf.data)) {
+        rcOut = TENZZA_WIN_ERR_DEVICE_ALLOC; return true;
+    }
+    const bool rowParallelOk =
+        (func == TENZZA_WIN_ROW_NUMBER) || (func == TENZZA_WIN_NTILE) ||
+        (!ignoreNulls && (func == TENZZA_WIN_LAG || func == TENZZA_WIN_LEAD ||
+                          func == TENZZA_WIN_LAG_ROW_ID || func == TENZZA_WIN_LEAD_ROW_ID)) ||
+        (!ignoreNulls && excludeKind == 0u &&
+         (func == TENZZA_WIN_FIRST_VALUE || func == TENZZA_WIN_LAST_VALUE) &&
+         (frame == TENZZA_WIN_FRAME_FULL_PARTITION ||
+          frame == TENZZA_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT ||
+          frame == TENZZA_WIN_FRAME_ROWS_BOUNDED));
+    const bool fullAggTgOk =
+        !rowParallelOk && frame == TENZZA_WIN_FRAME_FULL_PARTITION && excludeKind == 0u &&
+        (func == TENZZA_WIN_COUNT || func == TENZZA_WIN_COUNT_STAR ||
+         func == TENZZA_WIN_MIN || func == TENZZA_WIN_MAX ||
+         func == TENZZA_WIN_MIN_ROW_ID || func == TENZZA_WIN_MAX_ROW_ID ||
+         func == TENZZA_WIN_FIRST_VALUE || func == TENZZA_WIN_LAST_VALUE ||
+         func == TENZZA_WIN_SUM_F64 || func == TENZZA_WIN_AVG_TIME_TZ ||
+         ((func == TENZZA_WIN_SUM_I128 || func == TENZZA_WIN_AVG) && val.col.dtype != TENZZA_DTYPE_I128));
+
+    bool ok = false;
+    {
+        BatchScope batch;
+        ok = fillZero(errBuf.data, 4u);
+        if (ok) {
+            if (rowParallelOk) {
+                ok = dispatch("win_ext_row_parallel", size_t(count),
+                              {idsData, partStarts.data, out->d_data, srcRowsBuf.data, flagsBuf.data, errBuf.data},
+                              &wcfg, sizeof(wcfg));
+            } else if (fullAggTgOk) {
+                ok = dispatchGroups("win_ext_full_agg_tg", wcfg.numParts, 128u,
+                                    {idsData, partStarts.data, maskPtr, out->d_data, srcRowsBuf.data, flagsBuf.data, errBuf.data},
+                                    &wcfg, sizeof(wcfg));
+            } else {
+                ok = dispatch("win_ext_eval_parts", wcfg.numParts,
+                              {idsData, headsData, partStarts.data, maskPtr, out->d_data, srcRowsBuf.data, flagsBuf.data, errBuf.data},
+                              &wcfg, sizeof(wcfg));
+            }
+        }
+    }
+    if (!ok || (hasPendingWork() && !flush())) { rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true; }
+    const uint32_t err = *static_cast<const uint32_t *>(errBuf.data);
+    if (err != 0u) {
+        if (err == 8u) rcOut = TENZZA_WIN_ERR_OVERFLOW;
+        else if (err == 9u) rcOut = TENZZA_WIN_ERR_OFFSET_OVERFLOW;
+        else if (err == 10u) rcOut = TENZZA_WIN_ERR_INTERVAL_OVERFLOW;
+        else if (err == 11u) rcOut = TENZZA_WIN_ERR_BUCKET_COUNT;
+        else rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        return true;
+    }
+
+    // Step 3: Pack validity bitmask (& 2-pass VARCHAR gather if outIsVarchar) on GPU
+    const size_t validWords = (size_t(count) + 63u) / 64u;
+    WinTemp missingBuf(16u);
+    if (!missingBuf.data) { rcOut = TENZZA_WIN_ERR_DEVICE_ALLOC; return true; }
+    if (!outIsVarchar) {
+        {
+            BatchScope batch;
+            ok = fillZero(missingBuf.data, 4u) &&
+                 dispatch("win_valid", validWords, {flagsBuf.data, out->d_valid_bits, missingBuf.data}, &count, sizeof(count));
+        }
+        if (!ok || (hasPendingWork() && !flush())) { rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true; }
+        out->row_count = count;
+        out->has_nulls = (*static_cast<const uint32_t *>(missingBuf.data) != 0u) ? 1u : 0u;
+        rcOut = (out->has_nulls && !out->d_valid_bits) ? TENZZA_WIN_ERR_BUFFER_TOO_SMALL : TENZZA_WIN_OK;
+        return true;
+    }
+
+    const size_t entries = size_t(count) + 1u;
+    WinTemp sizesBuf(entries * 8u), startsBuf(entries * 8u), tmpLensBuf(out->d_lens ? 0u : size_t(count) * 4u);
+    if (!sizesBuf.data || !startsBuf.data || (!out->d_lens && !tmpLensBuf.data)) {
+        rcOut = TENZZA_WIN_ERR_DEVICE_ALLOC; return true;
+    }
+    void *lensPtr = out->d_lens ? static_cast<void *>(out->d_lens) : tmpLensBuf.data;
+    {
+        BatchScope batch;
+        ok = fillZero(missingBuf.data, 4u) &&
+             dispatch("win_ext_varchar_gather_len", size_t(count), {srcRowsBuf.data, flagsBuf.data, sizesBuf.data}, &wcfg, sizeof(wcfg));
+        if (ok) {
+            TenzzaColumnView inS{}; inS.dtype = TENZZA_DTYPE_U64; inS.row_count = entries; inS.byte_count = entries * 8u; inS.d_data = sizesBuf.data;
+            TenzzaColumnView outS = inS; outS.d_data = startsBuf.data;
+            ok = (tenzza_prim_prefix_sum(&inS, nullptr, 1, &outS, 0) == 0);
+        }
+        if (ok) {
+            ok = dispatch("win_valid", validWords, {flagsBuf.data, out->d_valid_bits, missingBuf.data}, &count, sizeof(count));
+        }
+    }
+    if (!ok || (hasPendingWork() && !flush())) { rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true; }
+    const uint64_t totalBytes = static_cast<const uint64_t *>(startsBuf.data)[count];
+    if (totalBytes > UINT32_MAX) {
+        out->row_count = count; out->byte_count = totalBytes;
+        rcOut = TENZZA_WIN_ERR_UNSUPPORTED_OP; return true;
+    }
+    if (!dispatch("str_offsets", entries, {sizesBuf.data, startsBuf.data, out->d_offs, lensPtr}, &count, sizeof(count)) || !flush()) {
+        rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true;
+    }
+    out->row_count = count;
+    out->has_nulls = (*static_cast<const uint32_t *>(missingBuf.data) != 0u) ? 1u : 0u;
+    if (out->has_nulls && !out->d_valid_bits) { rcOut = TENZZA_WIN_ERR_BUFFER_TOO_SMALL; return true; }
+    if (totalBytes > out->byte_count || (totalBytes > 0ull && !out->d_data)) {
+        out->byte_count = totalBytes; rcOut = TENZZA_WIN_ERR_BUFFER_TOO_SMALL; return true;
+    }
+    if (totalBytes > 0ull) {
+        if (!dispatch("win_ext_varchar_gather_copy", size_t(count),
+                      {srcRowsBuf.data, flagsBuf.data, startsBuf.data, lensPtr, out->d_data},
+                      &wcfg, sizeof(wcfg)) || !flush()) {
+            rcOut = TENZZA_WIN_ERR_KERNEL_LAUNCH; return true;
+        }
+    }
+    out->byte_count = totalBytes;
+    rcOut = TENZZA_WIN_OK;
+    return true;
+}
+
 } // namespace
 
 int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
@@ -652,6 +873,16 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                 std::vector<uint8_t> gpuFlags(fp, fp + count);
                 return packValidMask(*out, count, gpuFlags);
             }
+        }
+    }
+
+    // Metal GPU compute path for all general SQL window specs (non-float-minmax)
+    if (!isFloatMinMax) {
+        int32_t gpuRc = TENZZA_WIN_OK;
+        if (tryGpuWindowExtended(count, spec, ext, needsVal, val, rangeHasOffset, ordCol, ordDesc,
+                                 ignoreNulls, filtered, integerAvg, avgScale,
+                                 ids.data, heads.data, out, gpuRc)) {
+            return gpuRc;
         }
     }
 

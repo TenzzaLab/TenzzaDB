@@ -567,6 +567,77 @@ inline bool checkedAddI128(__int128 a, __int128 b, __int128 &out) {
     return !__builtin_add_overflow(a, b, &out);
 }
 
+// ---------------------------------------------------------------------------
+// Metal Compute Shader CSR Dispatch Descriptors & Helpers (agg.metal)
+// ---------------------------------------------------------------------------
+struct AggExtColDesc {
+    uint64_t data, offs, lens, valid, codes, dictValid, indexedIds;
+    uint32_t dtype, isDict, dictCard, isConstNull, valTransform, hasIndexed;
+};
+
+struct AggExtCsrCfg {
+    uint32_t groups, workers, op, outDtype;
+    uint32_t hasAggMask, hasOrd, allowNullVal, hasValidOut;
+    AggExtColDesc valCol, ordCol;
+};
+static_assert(sizeof(AggExtColDesc) == 80u && sizeof(AggExtCsrCfg) == 192u);
+
+inline bool aextResSpan(const void *p, uint64_t &a) { return !p || m8::resolveSpan(p, 1u, a); }
+
+inline bool fillAggCol(const ExtCol &col, AggExtColDesc &o) {
+    o = {};
+    o.dtype = uint32_t(col.view.dtype);
+    o.isDict = col.isDict ? 1u : 0u;
+    o.dictCard = col.view.dict_cardinality;
+    o.isConstNull = col.isConstNull ? 1u : 0u;
+    o.valTransform = uint32_t(col.valTransform);
+    o.hasIndexed = col.view.d_indexed_row_ids ? 1u : 0u;
+    if (col.isConstNull) return true;
+    return aextResSpan(col.view.d_data, o.data) && aextResSpan(col.view.d_offs, o.offs) &&
+           aextResSpan(col.view.d_lens, o.lens) && aextResSpan(col.view.d_valid_bits, o.valid) &&
+           (!col.isDict || aextResSpan(col.view.d_dict_codes, o.codes)) &&
+           (!col.isDict || aextResSpan(col.view.d_dict_valid_bits, o.dictValid)) &&
+           aextResSpan(col.view.d_indexed_row_ids, o.indexedIds);
+}
+
+inline uint32_t chooseCsrWorkers(uint64_t G, uint64_t totalRows) {
+    if (G == 1ull && totalRows >= 256ull) return 256u;
+    if (G <= 32ull && totalRows >= 256ull) return 32u;
+    if (G <= 512ull && totalRows >= 512ull) return 4u;
+    return 1u;
+}
+
+bool tryGpuAggCsr(bool isWelford, uint64_t G, uint32_t workers, uint64_t maskWords,
+                  const void *dGrpOffsets, const void *dGrpRows, const uint64_t *aggMask,
+                  const AggExtCsrCfg &cfg, TenzzaColumnView &dst, int32_t &rcOut) {
+    uint64_t aA = 0ull, dA = 0ull, vA = 0ull;
+    if (!aextResSpan(aggMask, aA) || !aextResSpan(dst.d_data, dA) || !aextResSpan(dst.d_valid_bits, vA)) return false;
+    DevBuf anyNull, errBuf;
+    if (!anyNull.alloc(4u) || !errBuf.alloc(4u)) { rcOut = TENZZA_AGG_ERR_DEVICE_ALLOC; return true; }
+    const uint64_t nBlocks = (G * uint64_t(workers) + 255ull) / 256ull;
+    bool ok = false;
+    {
+        m8::BatchScope batch;
+        ok = (!dst.d_valid_bits || !maskWords || m8::fillZero(dst.d_valid_bits, size_t(maskWords) * 8u)) &&
+             m8::fillZero(anyNull.ptr, 4u) && m8::fillZero(errBuf.ptr, 4u);
+        if (ok) {
+            ok = isWelford
+                ? m8::dispatchGroups("agg_ext_group_welford", nBlocks, 256u,
+                                     {dGrpOffsets, dGrpRows, aggMask, dst.d_data, dst.d_valid_bits, anyNull.ptr, errBuf.ptr},
+                                     &cfg, sizeof(cfg))
+                : m8::dispatchGroups("agg_ext_group_basic", nBlocks, 256u,
+                                     {dGrpOffsets, dGrpRows, aggMask, dst.d_data, dst.d_valid_bits, anyNull.ptr, errBuf.ptr},
+                                     &cfg, sizeof(cfg));
+        }
+    }
+    if (!ok || (m8::hasPendingWork() && !m8::flush())) { rcOut = TENZZA_AGG_ERR_KERNEL_LAUNCH; return true; }
+    if (*static_cast<const uint32_t *>(errBuf.ptr) != 0u) { rcOut = TENZZA_AGG_ERR_OVERFLOW; return true; }
+    dst.row_count = G;
+    dst.has_nulls = (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) ? 1u : 0u;
+    rcOut = TENZZA_AGG_OK;
+    return true;
+}
+
 } // namespace
 
 int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
@@ -780,6 +851,17 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
 
     const size_t maskWords = (size_t(G) + 63u) / 64u;
 
+    // Upload group CSR once for GPU compute dispatch across all plan->num_aggs
+    DevBuf dGrpOffsets, dGrpRows;
+    bool hasGpuCsr = false;
+    if (G > 0ull && G <= uint64_t(UINT32_MAX) &&
+        dGrpOffsets.alloc((size_t(G) + 1u) * sizeof(uint32_t)) &&
+        dGrpRows.alloc(std::max<size_t>(1u, grpRows.size()) * sizeof(uint32_t))) {
+        std::memcpy(dGrpOffsets.ptr, grpOffsets.data(), (size_t(G) + 1u) * sizeof(uint32_t));
+        if (!grpRows.empty()) std::memcpy(dGrpRows.ptr, grpRows.data(), grpRows.size() * sizeof(uint32_t));
+        hasGpuCsr = true;
+    }
+
     // Evaluate each aggregate column
     for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
         const auto &as = plan->aggs[a];
@@ -921,6 +1003,34 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                                 op == TENZZA_AGG_OP_ARG_MAX_NULL);
             const ExtCol &cmpCol = isArg ? ordCols[a] : vc;
 
+            if (hasGpuCsr) {
+                uint64_t aA = 0ull;
+                AggExtCsrCfg gcfg{};
+                gcfg.groups = uint32_t(G);
+                gcfg.workers = chooseCsrWorkers(G, grpRows.size());
+                gcfg.op = (op == TENZZA_AGG_OP_FIRST) ? 0u : ((op == TENZZA_AGG_OP_LAST) ? 1u
+                        : ((op == TENZZA_AGG_OP_ANY_VALUE) ? 2u : ((op == TENZZA_AGG_OP_MIN) ? 3u
+                        : ((op == TENZZA_AGG_OP_MAX) ? 4u : ((op == TENZZA_AGG_OP_ARG_MIN) ? 5u
+                        : ((op == TENZZA_AGG_OP_ARG_MAX) ? 6u : ((op == TENZZA_AGG_OP_ARG_MIN_NULL) ? 7u : 8u)))))));
+                gcfg.hasAggMask = aggMask ? 1u : 0u;
+                gcfg.hasOrd = isArg ? 1u : 0u;
+                gcfg.allowNullVal = allowNullVal ? 1u : 0u;
+                DevBuf winBuf;
+                if (aextResSpan(aggMask, aA) && fillAggCol(vc, gcfg.valCol) &&
+                    (!isArg || fillAggCol(ordCols[a], gcfg.ordCol)) &&
+                    winBuf.alloc(size_t(G) * sizeof(int32_t))) {
+                    const uint64_t nBlocks = (G * uint64_t(gcfg.workers) + 255ull) / 256ull;
+                    if (m8::dispatchGroups("agg_ext_group_winners", nBlocks, 256u,
+                                           {dGrpOffsets.ptr, dGrpRows.ptr, aggMask, winBuf.ptr},
+                                           &gcfg, sizeof(gcfg)) && m8::flush()) {
+                        std::memcpy(winners.data(), winBuf.ptr, size_t(G) * sizeof(int32_t));
+                        int32_t wrc = copyRowValuesToOut(vc, winners, dst);
+                        if (wrc != TENZZA_AGG_OK) return wrc;
+                        continue;
+                    }
+                }
+            }
+
             for (uint64_t g = 0; g < G; ++g) {
                 const uint32_t st = grpOffsets[g], en = grpOffsets[g + 1u];
                 int32_t best = -1;
@@ -996,6 +1106,77 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
 
         // Fixed-width scalar output aggregates
         if (G > 0 && !dst.d_data) return TENZZA_AGG_ERR_INVALID_ARG;
+
+        // Metal GPU compute dispatch for grouped & ungrouped CSR aggregates
+        if (hasGpuCsr && !ordered_float::Supported(op)) {
+            if (op == TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && as.val_transform == TENZZA_AGG_VAL_IDENTITY) {
+                uint64_t aA = 0ull;
+                AggExtCsrCfg gcfg{};
+                gcfg.groups = uint32_t(G); gcfg.workers = 64u; gcfg.hasAggMask = aggMask ? 1u : 0u;
+                DevBuf regsBuf;
+                if (aextResSpan(aggMask, aA) && fillAggCol(vc, gcfg.valCol) && regsBuf.alloc(size_t(G) * kHllM) &&
+                    m8::dispatchGroups("agg_ext_group_hll", G, 64u,
+                                       {dGrpOffsets.ptr, dGrpRows.ptr, aggMask, regsBuf.ptr},
+                                       &gcfg, sizeof(gcfg)) && m8::flush()) {
+                    if (dst.d_valid_bits && maskWords) std::memset(dst.d_valid_bits, 0, maskWords * 8u);
+                    const auto *allRegs = static_cast<const uint8_t *>(regsBuf.ptr);
+                    for (uint64_t g = 0; g < G; ++g) {
+                        writeIntOut(dst.d_data, dst.dtype, g, __int128(duckDbHllEstimate(allRegs + g * kHllM)));
+                        setOutBit(dst.d_valid_bits, g);
+                    }
+                    dst.row_count = G; dst.has_nulls = 0u;
+                    continue;
+                }
+            } else {
+                uint32_t gOp = 0xFFFFFFFFu;
+                bool isWelford = false, needFloatOut = false, seqOnly = false, needOrd = false;
+                if (op == TENZZA_AGG_OP_COUNT_STAR) gOp = 0u;
+                else if (op == TENZZA_AGG_OP_COUNT) gOp = 1u;
+                else if (op == TENZZA_AGG_OP_SUM_I128) gOp = 2u;
+                else if (op == TENZZA_AGG_OP_SUM_CHECKED_I128) { gOp = 3u; seqOnly = true; }
+                else if (op == TENZZA_AGG_OP_AVG) { gOp = isFloatDType(vc.effDType()) ? 8u : 4u; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_AVG_CHECKED_I128) { gOp = 5u; needFloatOut = true; seqOnly = true; }
+                else if (op == TENZZA_AGG_OP_AVG_DISCRETE) gOp = 6u;
+                else if (op == TENZZA_AGG_OP_SUM_F64) { gOp = 7u; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_PRODUCT) { gOp = 9u; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_BIT_AND) gOp = 10u;
+                else if (op == TENZZA_AGG_OP_BIT_OR) gOp = 11u;
+                else if (op == TENZZA_AGG_OP_BIT_XOR) gOp = 12u;
+                else if (op == TENZZA_AGG_OP_BOOL_AND) gOp = 13u;
+                else if (op == TENZZA_AGG_OP_BOOL_OR) gOp = 14u;
+                else if (op == TENZZA_AGG_OP_AVG_TIMETZ) gOp = 15u;
+                else if (op == TENZZA_AGG_OP_AVG_INTERVAL) { gOp = 16u; seqOnly = true; }
+                else if (op == TENZZA_AGG_OP_FSUM) { gOp = 17u; needFloatOut = true; seqOnly = true; }
+                else if (op == TENZZA_AGG_OP_FAVG) { gOp = 18u; needFloatOut = true; seqOnly = true; }
+                else if (op == TENZZA_AGG_OP_VAR_SAMP) { gOp = 0u; isWelford = true; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_VAR_POP) { gOp = 1u; isWelford = true; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_STDDEV_SAMP) { gOp = 2u; isWelford = true; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_STDDEV_POP) { gOp = 3u; isWelford = true; needFloatOut = true; }
+                else if (op == TENZZA_AGG_OP_CORR) { gOp = 4u; isWelford = true; needFloatOut = true; needOrd = true; }
+                else if (op == TENZZA_AGG_OP_COVAR_POP) { gOp = 5u; isWelford = true; needFloatOut = true; needOrd = true; }
+                else if (op == TENZZA_AGG_OP_COVAR_SAMP) { gOp = 6u; isWelford = true; needFloatOut = true; needOrd = true; }
+
+                if (gOp != 0xFFFFFFFFu && (!needFloatOut || isFloatDType(dst.dtype))) {
+                    AggExtCsrCfg gcfg{};
+                    gcfg.groups = uint32_t(G);
+                    gcfg.workers = seqOnly ? 1u : chooseCsrWorkers(G, grpRows.size());
+                    gcfg.op = gOp;
+                    gcfg.outDtype = uint32_t(dst.dtype);
+                    gcfg.hasAggMask = aggMask ? 1u : 0u;
+                    gcfg.hasOrd = needOrd ? 1u : 0u;
+                    gcfg.hasValidOut = dst.d_valid_bits ? 1u : 0u;
+                    if ((op == TENZZA_AGG_OP_COUNT_STAR || fillAggCol(vc, gcfg.valCol)) &&
+                        (!needOrd || fillAggCol(ordCols[a], gcfg.ordCol))) {
+                        int32_t grc = TENZZA_AGG_OK;
+                        if (tryGpuAggCsr(isWelford, G, gcfg.workers, maskWords, dGrpOffsets.ptr, dGrpRows.ptr, aggMask, gcfg, dst, grc)) {
+                            if (grc != TENZZA_AGG_OK) return grc;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         if (dst.d_valid_bits && maskWords) std::memset(dst.d_valid_bits, 0, maskWords * 8u);
         bool anyNull = false;
 

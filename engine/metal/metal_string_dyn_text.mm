@@ -1489,6 +1489,116 @@ int32_t evalRegexUnicode(const TenzzaColumnView *inputs, uint32_t opIn, const ch
         });
 }
 
+struct StrTextColDesc { uint64_t data, offs, lens, valid, codes, dictValid, indexedIds; uint32_t isDict, dictCard, isScalar, isConstNull, hasIndexed, pad; };
+struct StrTextNumDesc { uint64_t data, valid, indexedIds; uint32_t dtype, isScalar, isConstNull, hasIndexed; };
+struct StrTextFixedCfg { uint32_t rows, op, subArg, hasFilter, hasS1, hasS2, hasNum, pad; StrTextColDesc s0, s1, s2; StrTextNumDesc n0; };
+struct StrTextSliceCfg { uint32_t rows, op, subArg, hasFilter, hasS1, hasI1, hasI2, pad; StrTextColDesc s0, s1; StrTextNumDesc i1, i2; };
+struct StrTextGenCfg { uint32_t rows, op, subArg, hasFilter, hasS1, hasS2, hasN0, hasN1, hasN2, pad; StrTextColDesc s0, s1, s2; StrTextNumDesc n0, n1, n2; };
+static_assert(sizeof(StrTextColDesc) == 80u && sizeof(StrTextNumDesc) == 40u &&
+              sizeof(StrTextFixedCfg) == 312u && sizeof(StrTextSliceCfg) == 272u && sizeof(StrTextGenCfg) == 400u);
+
+inline bool resSpan(const void *p, uint64_t &a) { return !p || ::m8::resolveSpan(p, 1u, a); }
+
+bool fillStrCol(const StrReader &sr, StrTextColDesc &o) {
+    o = {}; o.isDict = sr.isDict ? 1u : 0u; o.dictCard = sr.view.dict_cardinality;
+    o.isScalar = (sr.rowCount == 1ull) ? 1u : 0u; o.isConstNull = sr.isConstNull ? 1u : 0u;
+    o.hasIndexed = sr.view.d_indexed_row_ids ? 1u : 0u;
+    if (sr.isConstNull) return true;
+    return resSpan(sr.view.d_data, o.data) && resSpan(sr.view.d_offs, o.offs) && resSpan(sr.view.d_lens, o.lens) &&
+           resSpan(sr.view.d_valid_bits, o.valid) && (!sr.isDict || resSpan(sr.view.d_dict_codes, o.codes)) &&
+           (!sr.isDict || resSpan(sr.view.d_dict_valid_bits, o.dictValid)) && resSpan(sr.view.d_indexed_row_ids, o.indexedIds);
+}
+
+bool fillNumCol(const FlatReader &fr, StrTextNumDesc &o) {
+    o = {}; o.dtype = uint32_t(fr.view.dtype); o.isScalar = (fr.rowCount == 1ull) ? 1u : 0u;
+    o.isConstNull = fr.isConstNull ? 1u : 0u; o.hasIndexed = fr.view.d_indexed_row_ids ? 1u : 0u;
+    return fr.isConstNull || (resSpan(fr.view.d_data, o.data) && resSpan(fr.view.d_valid_bits, o.valid) && resSpan(fr.view.d_indexed_row_ids, o.indexedIds));
+}
+
+int32_t tryGpuTextFixed(uint64_t rows, size_t esz, const uint64_t *fb, const StrTextFixedCfg &cfg, TenzzaColumnView *dstOut) {
+    uint64_t fbA = 0ull;
+    if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
+    const size_t mw = size_t((rows + 63ull) / 64ull);
+    DevBuf data, valid, anyNull, errBuf;
+    if (!data.alloc(size_t(rows) * esz) || !valid.alloc(mw * 8u) || !anyNull.alloc(4u) || !errBuf.alloc(4u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    bool ok = false;
+    {
+        ::m8::BatchScope batch;
+        ok = ::m8::fillZero(data.ptr, size_t(rows) * esz) && ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) &&
+             ::m8::dispatch("str_text_fixed_eval", mw * 64u, {fb, data.ptr, valid.ptr, anyNull.ptr, errBuf.ptr}, &cfg, sizeof(cfg));
+    }
+    if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    const uint32_t err = *static_cast<const uint32_t *>(errBuf.ptr);
+    if (err == 100u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    if (err != 0u) { dstOut->has_nulls = uint8_t(err); return TENZZA_STRING_ERR_INVALID_ARG; }
+    dstOut->d_data = data.release(); dstOut->row_count = rows; dstOut->byte_count = rows * esz;
+    if (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) { dstOut->d_valid_bits = static_cast<uint64_t *>(valid.release()); dstOut->has_nulls = 1u; }
+    return TENZZA_STRING_OK;
+}
+
+int32_t tryGpuTextVarchar2Pass(uint64_t rows, const uint64_t *fb, bool isSlice, const void *cfg, size_t cfgSz, TenzzaColumnView *dstOut) {
+    uint64_t fbA = 0ull;
+    if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
+    resetOut(dstOut, TENZZA_DTYPE_VARCHAR);
+    const size_t mw = size_t((rows + 63ull) / 64ull), entries = size_t(rows) + 1u;
+    DevBuf sizesBuf, startsBuf, offsBuf, lensBuf, validBuf, anyNull, auxBuf;
+    if (!sizesBuf.alloc(entries * 8u) || !startsBuf.alloc(entries * 8u) || !offsBuf.alloc(entries * 4u) ||
+        !lensBuf.alloc(size_t(rows) * 4u) || !validBuf.alloc(mw * 8u) || !anyNull.alloc(4u) ||
+        !auxBuf.alloc(isSlice ? (size_t(rows) * 4u) : 4u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    bool ok = false;
+    {
+        ::m8::BatchScope batch;
+        ok = ::m8::fillZero(anyNull.ptr, 4u) && (isSlice || ::m8::fillZero(auxBuf.ptr, 4u));
+        if (ok) {
+            ok = isSlice
+                ? ::m8::dispatch("str_text_slice_pass1", mw * 64u, {fb, sizesBuf.ptr, auxBuf.ptr, validBuf.ptr, anyNull.ptr}, cfg, cfgSz)
+                : ::m8::dispatch("str_text_gen_pass1", mw * 64u, {fb, sizesBuf.ptr, validBuf.ptr, anyNull.ptr, auxBuf.ptr}, cfg, cfgSz);
+        }
+        if (ok) {
+            TenzzaColumnView inS{}; inS.dtype = TENZZA_DTYPE_U64; inS.row_count = entries; inS.byte_count = entries * 8u; inS.d_data = sizesBuf.ptr;
+            TenzzaColumnView outS = inS; outS.d_data = startsBuf.ptr;
+            ok = (tenzza_prim_prefix_sum(&inS, nullptr, 1, &outS, 0) == 0);
+        }
+    }
+    if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    if (!isSlice) {
+        const uint32_t err = *static_cast<const uint32_t *>(auxBuf.ptr);
+        if (err == 200u) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+        if (err != 0u) { dstOut->has_nulls = uint8_t(err); return TENZZA_STRING_ERR_INVALID_ARG; }
+    }
+    const uint64_t totalBytes = static_cast<const uint64_t *>(startsBuf.ptr)[rows];
+    if (totalBytes > kMaxOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+    DevBuf dataBuf;
+    if (totalBytes > 0ull && !dataBuf.alloc(size_t(totalBytes))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    const uint32_t rows32 = uint32_t(rows);
+    {
+        ::m8::BatchScope batch;
+        ok = ::m8::dispatch("str_offsets", entries, {sizesBuf.ptr, startsBuf.ptr, offsBuf.ptr, lensBuf.ptr}, &rows32, sizeof(rows32));
+        if (ok && totalBytes > 0ull) {
+            ok = isSlice
+                ? ::m8::dispatch("str_text_slice_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, auxBuf.ptr, dataBuf.ptr}, cfg, cfgSz)
+                : ::m8::dispatch("str_text_gen_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, dataBuf.ptr}, cfg, cfgSz);
+        }
+    }
+    if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    dstOut->d_data = totalBytes > 0ull ? dataBuf.release() : nullptr;
+    dstOut->d_offs = static_cast<uint32_t *>(offsBuf.release());
+    dstOut->d_lens = static_cast<uint32_t *>(lensBuf.release());
+    if (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) { dstOut->d_valid_bits = static_cast<uint64_t *>(validBuf.release()); dstOut->has_nulls = 1u; }
+    dstOut->row_count = rows; dstOut->byte_count = totalBytes;
+    return TENZZA_STRING_OK;
+}
+
+int32_t tryGpuGen(uint64_t rows, uint32_t op, uint32_t sub, const uint64_t *fb,
+                  const StrReader *s0, const StrReader *s1, const StrReader *s2,
+                  const FlatReader *n0, const FlatReader *n1, const FlatReader *n2, TenzzaColumnView *dstOut) {
+    StrTextGenCfg c{}; c.rows = uint32_t(rows); c.op = op; c.subArg = sub; c.hasFilter = fb ? 1u : 0u;
+    c.hasS1 = s1 ? 1u : 0u; c.hasS2 = s2 ? 1u : 0u; c.hasN0 = n0 ? 1u : 0u; c.hasN1 = n1 ? 1u : 0u; c.hasN2 = n2 ? 1u : 0u;
+    if ((s0 && !fillStrCol(*s0, c.s0)) || (s1 && !fillStrCol(*s1, c.s1)) || (s2 && !fillStrCol(*s2, c.s2)) ||
+        (n0 && !fillNumCol(*n0, c.n0)) || (n1 && !fillNumCol(*n1, c.n1)) || (n2 && !fillNumCol(*n2, c.n2))) return 1;
+    return tryGpuTextVarchar2Pass(rows, fb, false, &c, sizeof(c), dstOut);
+}
+
 int32_t evalSimilarity(const TenzzaColumnView *inputs, uint32_t opIn, uint32_t simOp,
                        const uint64_t *fb, uint64_t fr, TenzzaColumnView *dstOut) {
     // Levenshtein and unknown similarity ops MUST return TENZZA_STRING_ERR_UNSUPPORTED_OP!
@@ -1505,6 +1615,15 @@ int32_t evalSimilarity(const TenzzaColumnView *inputs, uint32_t opIn, uint32_t s
     if (badBroadcast(s0.rowCount, rows) || badBroadcast(s1.rowCount, rows) ||
         (opIn == 3u && badBroadcast(cutR.rowCount, rows)) || (fb && fr != rows)) {
         return TENZZA_STRING_ERR_INVALID_ARG;
+    }
+    {
+        StrTextFixedCfg gcfg{};
+        gcfg.rows = uint32_t(rows); gcfg.op = 12u + simOp; gcfg.hasFilter = fb ? 1u : 0u;
+        gcfg.hasS1 = 1u; gcfg.hasNum = (opIn == 3u) ? 1u : 0u;
+        if (fillStrCol(s0, gcfg.s0) && fillStrCol(s1, gcfg.s1) && (opIn != 3u || fillNumCol(cutR, gcfg.n0))) {
+            const int32_t grc = tryGpuTextFixed(rows, 8u, fb, gcfg, dstOut);
+            if (grc <= 0) return grc;
+        }
     }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
@@ -1647,6 +1766,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         const uint64_t rows = std::max(cpR.rowCount, fr);
         if (cpR.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
         if (badBroadcast(cpR.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (const int32_t grc = tryGpuGen(rows, 13u, 0u, fb, nullptr, nullptr, nullptr, &cpR, nullptr, nullptr, dstOut); grc <= 0) return grc;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         return runVarcharOp(rows, dstOut,
             [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -1672,6 +1792,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         const uint64_t rows = std::max(in0.rowCount, fr);
         if (in0.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
         if (badBroadcast(in0.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (const int32_t grc = tryGpuGen(rows, 17u, sepLen, fb, nullptr, nullptr, nullptr, &in0, nullptr, nullptr, dstOut); grc <= 0) return grc;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         const bool biased = (sepLen != 0u);
         auto decomp = [&](uint64_t idx, uint8_t *dst) -> uint32_t {
@@ -1706,8 +1827,9 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         const uint64_t rows = std::max(in0.rowCount, fr);
         if (in0.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
         if (badBroadcast(in0.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
-        if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         const uint32_t shift = (mode == TENZZA_STR_DYN_BIN) ? 1u : 4u; const bool biased = (sepLen == 2u);
+        if (const int32_t grc = tryGpuGen(rows, 15u, shift | (biased ? 256u : 0u), fb, nullptr, nullptr, nullptr, &in0, nullptr, nullptr, dstOut); grc <= 0) return grc;
+        if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         auto readBits = [&](uint64_t idx, uint64_t &lo, uint64_t &hi, bool &is128) {
             hi = 0ull; is128 = false; const void *dp = in0.view.d_data;
             switch (in0.view.dtype) {
@@ -1772,6 +1894,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
             (hasMl && badBroadcast(mlR.rowCount, rows)) || (fb && fr != rows)) {
             return TENZZA_STRING_ERR_INVALID_ARG;
         }
+        if (const int32_t grc = tryGpuGen(rows, 16u, 0u, fb, nullptr, nullptr, nullptr, &numR, &radR, hasMl ? &mlR : nullptr, dstOut); grc <= 0) return grc;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         auto fmtBase = [](int64_t num, int64_t rad, int64_t ml, uint8_t *dst, bool &bad) -> uint32_t {
             if (num < 0ll || rad < 2ll || rad > 36ll || ml < 0ll || ml > 64ll) { bad = true; return 0u; }
@@ -1844,6 +1967,20 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (badBroadcast(src.rowCount, rows) || (hasS1 && badBroadcast(s1.rowCount, rows)) ||
             (hasS2 && badBroadcast(s2.rowCount, rows)) || (fb && fr != rows)) {
             return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        if (mode != TENZZA_STR_DYN_LENGTH_GRAPHEME) {
+            StrTextFixedCfg gcfg{};
+            gcfg.rows = uint32_t(rows); gcfg.subArg = sepLen; gcfg.hasFilter = fb ? 1u : 0u;
+            gcfg.hasS1 = hasS1 ? 1u : 0u; gcfg.hasS2 = hasS2 ? 1u : 0u;
+            gcfg.op = isLike ? uint32_t(mode - TENZZA_STR_DYN_LIKE_2COL)
+                    : (mode == TENZZA_STR_DYN_GLOB) ? 4u : (mode == TENZZA_STR_DYN_ASCII) ? 5u
+                    : (mode == TENZZA_STR_DYN_UNICODE) ? 6u : (mode == TENZZA_STR_DYN_HASH_STR) ? 7u
+                    : (mode == TENZZA_STR_DYN_SPLIT_LENGTH) ? 8u : (mode == TENZZA_STR_DYN_SPLIT_CONTAINS) ? 9u
+                    : (mode == TENZZA_STR_DYN_SPLIT_POSITION) ? 10u : isPathLen ? 11u : 16u;
+            if (fillStrCol(src, gcfg.s0) && (!hasS1 || fillStrCol(s1, gcfg.s1)) && (!hasS2 || fillStrCol(s2, gcfg.s2))) {
+                const int32_t grc = tryGpuTextFixed(rows, esz, fb, gcfg, dstOut);
+                if (grc <= 0) return grc;
+            }
         }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         FixedOut fo;
@@ -1937,6 +2074,19 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
             (hasI1 && badBroadcast(int1.rowCount, rows)) || (hasI2 && badBroadcast(int2.rowCount, rows)) ||
             (fb && fr != rows)) {
             return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        if (!isGrSlice) {
+            StrTextSliceCfg gcfg{};
+            gcfg.rows = uint32_t(rows); gcfg.subArg = sepLen; gcfg.hasFilter = fb ? 1u : 0u;
+            gcfg.hasS1 = hasS1 ? 1u : 0u; gcfg.hasI1 = hasI1 ? 1u : 0u; gcfg.hasI2 = hasI2 ? 1u : 0u;
+            gcfg.op = isTrim ? uint32_t(mode - TENZZA_STR_DYN_TRIM)
+                    : (mode == TENZZA_STR_DYN_SPLIT_PART) ? 3u : (mode == TENZZA_STR_DYN_SPLIT_EXTRACT) ? 4u
+                    : (mode == TENZZA_STR_DYN_PARSE_PATH) ? 5u : (mode == TENZZA_STR_DYN_PARSE_PATH_LIST_OP) ? 6u
+                    : (mode == TENZZA_STR_DYN_ARRAY_SLICE_STR) ? 7u : 8u;
+            if (fillStrCol(src, gcfg.s0) && (!hasS1 || fillStrCol(str1, gcfg.s1)) &&
+                (!hasI1 || fillNumCol(int1, gcfg.i1)) && (!hasI2 || fillNumCol(int2, gcfg.i2))) {
+                if (const int32_t grc = tryGpuTextVarchar2Pass(rows, fb, true, &gcfg, sizeof(gcfg), dstOut); grc <= 0) return grc;
+            }
         }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         std::vector<uint32_t> rels(size_t(rows), 0u);
@@ -2047,6 +2197,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (badBroadcast(src.rowCount, rows) || badBroadcast(s1.rowCount, rows) || badBroadcast(s2.rowCount, rows) || (fb && fr != rows)) {
             return TENZZA_STRING_ERR_INVALID_ARG;
         }
+        if (const int32_t grc = tryGpuGen(rows, (mode == TENZZA_STR_DYN_REPLACE) ? 0u : 1u, 0u, fb, &src, &s1, &s2, nullptr, nullptr, nullptr, dstOut); grc <= 0) return grc;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         return runVarcharOp(rows, dstOut,
             [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -2102,6 +2253,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (badBroadcast(src.rowCount, rows) || badBroadcast(lenR.rowCount, rows) || badBroadcast(padR.rowCount, rows) || (fb && fr != rows)) {
             return TENZZA_STRING_ERR_INVALID_ARG;
         }
+        if (const int32_t grc = tryGpuGen(rows, (mode == TENZZA_STR_DYN_RPAD) ? 3u : 2u, 0u, fb, &src, &padR, nullptr, &lenR, nullptr, nullptr, dstOut); grc <= 0) return grc;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         const bool isRpad = (mode == TENZZA_STR_DYN_RPAD);
         return runVarcharOp(rows, dstOut,
@@ -2142,6 +2294,16 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
     const uint64_t rows = std::max(src.rowCount, fr);
     if (src.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
     if (badBroadcast(src.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+    {
+        const uint32_t gop = (mode == TENZZA_STR_DYN_HEX) ? 4u : (mode == TENZZA_STR_DYN_UNHEX) ? 5u
+            : (mode == TENZZA_STR_DYN_BASE64_ENC) ? 6u : (mode == TENZZA_STR_DYN_BASE64_DEC) ? 7u
+            : (mode == TENZZA_STR_DYN_URL_ENCODE) ? 8u : (mode == TENZZA_STR_DYN_URL_DECODE) ? 9u
+            : (mode == TENZZA_STR_DYN_DECODE_UTF8) ? 10u : (mode == TENZZA_STR_DYN_REGEXP_ESCAPE) ? 11u
+            : (mode == TENZZA_STR_DYN_UNBIN) ? 12u : (mode == TENZZA_STR_DYN_MD5) ? 14u : 0xFFFFFFFFu;
+        if (gop != 0xFFFFFFFFu) {
+            if (const int32_t grc = tryGpuGen(rows, gop, 0u, fb, &src, nullptr, nullptr, nullptr, nullptr, nullptr, dstOut); grc <= 0) return grc;
+        }
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     return runVarcharOp(rows, dstOut,
         [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {

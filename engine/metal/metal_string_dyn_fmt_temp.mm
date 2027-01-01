@@ -530,6 +530,142 @@ inline void writeBlobParse(const uint8_t *p, uint32_t len, uint8_t *dst) {
 }
 
 // ---------------------------------------------------------------------------
+// Metal Compute Shader Dispatch Descriptors & Helpers
+// ---------------------------------------------------------------------------
+
+struct StrTextColDesc {
+    uint64_t data, offs, lens, valid, codes, dictValid, indexedIds;
+    uint32_t isDict, dictCard, isScalar, isConstNull, hasIndexed, pad;
+};
+struct StrTextNumDesc {
+    uint64_t data, valid, indexedIds;
+    uint32_t dtype, isScalar, isConstNull, hasIndexed;
+};
+struct StrFtTemporalCfg {
+    uint32_t rows, mode, p0, p1, p2, hasFilter, hasIn1, hasIn2;
+    StrTextNumDesc in0, in1, in2;
+    uint32_t outDtype, pad;
+};
+struct StrFtMathCastCfg {
+    uint32_t rows, mode, subop, p0;
+    int32_t p1;
+    uint32_t p2, hasFilter, hasIn1, outDtype, pad;
+    StrTextNumDesc in0, in1;
+};
+struct StrFtParseCfg {
+    uint32_t rows, op, tryMode, hasFilter;
+    StrTextColDesc src;
+    uint32_t pad0, pad1;
+};
+struct StrFtFmtCfg {
+    uint32_t rows, op, tryMode, hasFilter;
+    StrTextColDesc srcStr;
+    StrTextNumDesc srcNum;
+};
+static_assert(sizeof(StrTextColDesc) == 80u && sizeof(StrTextNumDesc) == 40u &&
+              sizeof(StrFtTemporalCfg) == 160u && sizeof(StrFtMathCastCfg) == 120u &&
+              sizeof(StrFtParseCfg) == 104u && sizeof(StrFtFmtCfg) == 136u);
+
+inline bool resSpan(const void *p, uint64_t &a) { return !p || ::m8::resolveSpan(p, 1u, a); }
+
+bool fillStrCol(const StrReader &sr, StrTextColDesc &o) {
+    o = {}; o.isDict = sr.isDict ? 1u : 0u; o.dictCard = sr.view.dict_cardinality;
+    o.isScalar = (sr.rowCount == 1ull) ? 1u : 0u; o.isConstNull = sr.isConstNull ? 1u : 0u;
+    o.hasIndexed = sr.view.d_indexed_row_ids ? 1u : 0u;
+    if (sr.isConstNull) return true;
+    return resSpan(sr.view.d_data, o.data) && resSpan(sr.view.d_offs, o.offs) && resSpan(sr.view.d_lens, o.lens) &&
+           resSpan(sr.view.d_valid_bits, o.valid) && (!sr.isDict || resSpan(sr.view.d_dict_codes, o.codes)) &&
+           (!sr.isDict || resSpan(sr.view.d_dict_valid_bits, o.dictValid)) && resSpan(sr.view.d_indexed_row_ids, o.indexedIds);
+}
+
+bool fillNumCol(const FlatReader &fr, StrTextNumDesc &o) {
+    o = {}; o.dtype = uint32_t(fr.view.dtype); o.isScalar = (fr.rowCount == 1ull) ? 1u : 0u;
+    o.isConstNull = fr.isConstNull ? 1u : 0u; o.hasIndexed = fr.view.d_indexed_row_ids ? 1u : 0u;
+    return fr.isConstNull || (resSpan(fr.view.d_data, o.data) && resSpan(fr.view.d_valid_bits, o.valid) &&
+                              resSpan(fr.view.d_indexed_row_ids, o.indexedIds));
+}
+
+int32_t tryGpuFtFixed(uint64_t rows, int32_t outDt, const uint64_t *fb, uint32_t kKind,
+                      const void *cfg, size_t cfgSz, TenzzaColumnView *dstOut) {
+    uint64_t fbA = 0ull;
+    if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
+    const size_t mw = size_t((rows + 63ull) / 64ull), esz = dtypeWidth(outDt);
+    DevBuf data, valid, anyNull, errBuf;
+    if (!data.alloc(size_t(rows) * esz) || !valid.alloc(mw * 8u) || !anyNull.alloc(4u) || !errBuf.alloc(4u)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    bool ok = false;
+    {
+        ::m8::BatchScope batch;
+        ok = ::m8::fillZero(data.ptr, size_t(rows) * esz) && ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u);
+        if (ok) {
+            if (kKind == 0u) {
+                ok = ::m8::dispatch("str_ft_temporal_eval", mw * 64u, {fb, data.ptr, valid.ptr, anyNull.ptr, errBuf.ptr}, cfg, cfgSz);
+            } else if (kKind == 1u) {
+                ok = ::m8::dispatch("str_ft_math_cast_eval", mw * 64u, {fb, data.ptr, valid.ptr, anyNull.ptr, errBuf.ptr}, cfg, cfgSz);
+            } else {
+                ok = ::m8::dispatch("str_ft_parse_scalar", mw * 64u, {fb, data.ptr, valid.ptr, anyNull.ptr, errBuf.ptr}, cfg, cfgSz);
+            }
+        }
+    }
+    if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    const uint32_t err = *static_cast<const uint32_t *>(errBuf.ptr);
+    if (err != 0u) { dstOut->has_nulls = uint8_t(err); return TENZZA_STRING_ERR_INVALID_ARG; }
+    dstOut->d_data = data.release(); dstOut->row_count = rows; dstOut->byte_count = rows * esz;
+    if (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) {
+        dstOut->d_valid_bits = static_cast<uint64_t *>(valid.release()); dstOut->has_nulls = 1u;
+    }
+    return TENZZA_STRING_OK;
+}
+
+int32_t tryGpuFtFmt2Pass(uint64_t rows, const uint64_t *fb, const StrFtFmtCfg &cfg, TenzzaColumnView *dstOut) {
+    uint64_t fbA = 0ull;
+    if (rows == 0ull || rows >= uint64_t(INT32_MAX) || !resSpan(fb, fbA)) return 1;
+    resetOut(dstOut, TENZZA_DTYPE_VARCHAR);
+    const size_t mw = size_t((rows + 63ull) / 64ull), entries = size_t(rows) + 1u;
+    DevBuf sizesBuf, startsBuf, offsBuf, lensBuf, validBuf, anyNull, errBuf;
+    if (!sizesBuf.alloc(entries * 8u) || !startsBuf.alloc(entries * 8u) || !offsBuf.alloc(entries * 4u) ||
+        !lensBuf.alloc(size_t(rows) * 4u) || !validBuf.alloc(mw * 8u) || !anyNull.alloc(4u) || !errBuf.alloc(4u)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    bool ok = false;
+    {
+        ::m8::BatchScope batch;
+        ok = ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) &&
+             ::m8::dispatch("str_ft_fmt_pass1", mw * 64u, {fb, sizesBuf.ptr, validBuf.ptr, anyNull.ptr, errBuf.ptr}, &cfg, sizeof(cfg));
+        if (ok) {
+            TenzzaColumnView inS{}; inS.dtype = TENZZA_DTYPE_U64; inS.row_count = entries; inS.byte_count = entries * 8u; inS.d_data = sizesBuf.ptr;
+            TenzzaColumnView outS = inS; outS.d_data = startsBuf.ptr;
+            ok = (tenzza_prim_prefix_sum(&inS, nullptr, 1, &outS, 0) == 0);
+        }
+    }
+    if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    const uint32_t err = *static_cast<const uint32_t *>(errBuf.ptr);
+    if (err != 0u) { dstOut->has_nulls = uint8_t(err); return TENZZA_STRING_ERR_INVALID_ARG; }
+    const uint64_t totalBytes = static_cast<const uint64_t *>(startsBuf.ptr)[rows];
+    if (totalBytes > kMaxOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+    DevBuf dataBuf;
+    if (totalBytes > 0ull && !dataBuf.alloc(size_t(totalBytes))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    const uint32_t rows32 = uint32_t(rows);
+    {
+        ::m8::BatchScope batch;
+        ok = ::m8::dispatch("str_offsets", entries, {sizesBuf.ptr, startsBuf.ptr, offsBuf.ptr, lensBuf.ptr}, &rows32, sizeof(rows32));
+        if (ok && totalBytes > 0ull) {
+            ok = ::m8::dispatch("str_ft_fmt_pass2", size_t(rows), {startsBuf.ptr, lensBuf.ptr, dataBuf.ptr}, &cfg, sizeof(cfg));
+        }
+    }
+    if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    dstOut->d_data = totalBytes > 0ull ? dataBuf.release() : nullptr;
+    dstOut->d_offs = static_cast<uint32_t *>(offsBuf.release());
+    dstOut->d_lens = static_cast<uint32_t *>(lensBuf.release());
+    if (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) {
+        dstOut->d_valid_bits = static_cast<uint64_t *>(validBuf.release()); dstOut->has_nulls = 1u;
+    }
+    dstOut->row_count = rows; dstOut->byte_count = totalBytes;
+    return TENZZA_STRING_OK;
+}
+
+// ---------------------------------------------------------------------------
 // Mode 37 & 38: IEEE-754 DOUBLE Math Unary / Binary
 // ---------------------------------------------------------------------------
 
@@ -547,6 +683,14 @@ int32_t evalMathF64(const TenzzaColumnView *inputs, uint32_t opIn, bool isBin,
     if ((in0.rowCount != rows && in0.rowCount != 1ull) ||
         (isBin && in1.rowCount != rows && in1.rowCount != 1ull) || (fb && fr != rows)) {
         return TENZZA_STRING_ERR_INVALID_ARG;
+    }
+    if (!isBin && (mathOp == 9u || mathOp == 10u)) {
+        StrFtMathCastCfg c{}; c.rows = uint32_t(rows); c.mode = (mathOp == 9u) ? 0u : 1u;
+        c.hasFilter = fb ? 1u : 0u; c.outDtype = uint32_t(TENZZA_DTYPE_F64);
+        if (fillNumCol(in0, c.in0)) {
+            const int32_t rc = tryGpuFtFixed(rows, TENZZA_DTYPE_F64, fb, 1u, &c, sizeof(c), dstOut);
+            if (rc != 1) return rc;
+        }
     }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
@@ -608,6 +752,14 @@ int32_t evalIntervalEpochOrDiff(const TenzzaColumnView *inputs, uint32_t opIn, u
     const uint64_t rows = std::max(in0.rowCount, fr);
     if (in0.rowCount == 0ull || rows == 0ull) return TENZZA_STRING_OK;
     if ((in0.rowCount != rows && in0.rowCount != 1ull) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+    {
+        StrFtTemporalCfg c{}; c.rows = uint32_t(rows); c.mode = isDiff ? 1u : 0u; c.p0 = sepLen;
+        c.hasFilter = fb ? 1u : 0u; c.outDtype = uint32_t(outDt);
+        if (fillNumCol(in0, c.in0)) {
+            const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &c, sizeof(c), dstOut);
+            if (rc != 1) return rc;
+        }
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
     if (!fo.init(rows, outDt)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -712,6 +864,37 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
     if (in0.rowCount == 0ull || (isBin && in1.rowCount == 0ull) || rows == 0ull) return TENZZA_STRING_OK;
     if (badBroadcast(in0.rowCount, rows) || (isBin && badBroadcast(in1.rowCount, rows)) || (fb && fr != rows)) {
         return TENZZA_STRING_ERR_INVALID_ARG;
+    }
+    {
+        const int32_t dt0g = in0.view.dtype, dt1g = isBin ? in1.view.dtype : 0;
+        if (subop == 27u && dt1g != TENZZA_DTYPE_F64) {
+            StrFtTemporalCfg tc{}; tc.rows = uint32_t(rows); tc.mode = 9u; tc.p0 = uint32_t(p0);
+            tc.p1 = uint32_t(p1); tc.p2 = uint32_t(p2); tc.hasFilter = fb ? 1u : 0u; tc.hasIn1 = 1u; tc.outDtype = uint32_t(outDt);
+            if (fillNumCol(in0, tc.in0) && fillNumCol(in1, tc.in1)) {
+                const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &tc, sizeof(tc), dstOut);
+                if (rc != 1) return rc;
+            }
+        } else {
+            uint32_t gMode = 0xFFFFFFFFu;
+            if (subop == 11u) gMode = 2u;
+            else if (subop == 15u) gMode = 3u;
+            else if (subop == 16u) gMode = 4u;
+            else if (subop == 17u) gMode = 5u;
+            else if (subop == 18u) gMode = 6u;
+            else if (subop == 19u) gMode = 7u;
+            else if (subop >= 20u && subop <= 23u && p0 >= 0 && p0 <= (dt0g == TENZZA_DTYPE_I64 ? 18 : 38)) gMode = 8u;
+            else if (subop == 24u || subop == 25u) gMode = 9u;
+            else if (subop == 26u) gMode = 10u;
+            if (gMode != 0xFFFFFFFFu) {
+                StrFtMathCastCfg mc{}; mc.rows = uint32_t(rows); mc.mode = gMode; mc.subop = subop;
+                mc.p0 = uint32_t(p0); mc.p1 = p1; mc.p2 = uint32_t(p2);
+                mc.hasFilter = fb ? 1u : 0u; mc.hasIn1 = isBin ? 1u : 0u; mc.outDtype = uint32_t(outDt);
+                if (fillNumCol(in0, mc.in0) && (!isBin || fillNumCol(in1, mc.in1))) {
+                    const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 1u, &mc, sizeof(mc), dstOut);
+                    if (rc != 1) return rc;
+                }
+            }
+        }
     }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
@@ -1008,6 +1191,27 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
     for (uint32_t i = 0u; i < opIn; ++i) {
         if (badBroadcast(ins[i].rowCount, rows)) return TENZZA_STRING_ERR_INVALID_ARG;
     }
+    {
+        uint32_t tMode = 0xFFFFFFFFu;
+        if (subop == 1u && opIn >= 2u) tMode = 2u;
+        else if (subop == 3u) tMode = 3u;
+        else if (subop == 6u && opIn >= 2u) tMode = 4u;
+        else if (subop == 7u) tMode = 5u;
+        else if (subop == 8u) tMode = 6u;
+        else if (subop == 9u && opIn >= 2u) tMode = 7u;
+        else if (subop == 10u && opIn >= 2u) tMode = 8u;
+        if (tMode != 0xFFFFFFFFu) {
+            StrFtTemporalCfg tc{}; tc.rows = uint32_t(rows); tc.mode = tMode;
+            tc.p0 = uint32_t(p0); tc.p1 = uint32_t(p1); tc.p2 = uint32_t(p2);
+            tc.hasFilter = fb ? 1u : 0u; tc.hasIn1 = (opIn >= 2u) ? 1u : 0u; tc.hasIn2 = (opIn >= 3u) ? 1u : 0u;
+            tc.outDtype = uint32_t(outDt);
+            if (fillNumCol(ins[0], tc.in0) && (!tc.hasIn1 || fillNumCol(ins[1], tc.in1)) &&
+                (!tc.hasIn2 || fillNumCol(ins[2], tc.in2))) {
+                const int32_t rc = tryGpuFtFixed(rows, outDt, fb, 0u, &tc, sizeof(tc), dstOut);
+                if (rc != 1) return rc;
+            }
+        }
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
     if (!fo.init(rows, outDt)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1176,6 +1380,14 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         const uint64_t rows = std::max(srcRows, fr);
         if (srcRows == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
         if (badBroadcast(srcRows, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+        {
+            StrFtFmtCfg fc{}; fc.rows = uint32_t(rows); fc.op = (subop == 1u) ? 0u : 1u;
+            fc.tryMode = (p0 != 0u) ? 1u : 0u; fc.hasFilter = fb ? 1u : 0u;
+            if ((subop == 1u && fillNumCol(ivIn, fc.srcNum)) || (subop == 4u && fillStrCol(strIn, fc.srcStr))) {
+                const int32_t rc = tryGpuFtFmt2Pass(rows, fb, fc, dstOut);
+                if (rc != 1) return rc;
+            }
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         return runVarcharOp(rows, dstOut,
             [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -1212,6 +1424,15 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         const uint64_t rows = std::max(src.rowCount, fr);
         if (src.rowCount == 0ull || rows == 0ull) return TENZZA_STRING_OK;
         if (badBroadcast(src.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (subop == 3u || subop == 5u || subop == 10u) {
+            StrFtParseCfg pc{}; pc.rows = uint32_t(rows);
+            pc.op = (subop == 3u) ? 0u : ((subop == 5u) ? 1u : 2u);
+            pc.tryMode = (p0 != 0u) ? 1u : 0u; pc.hasFilter = fb ? 1u : 0u;
+            if (fillStrCol(src, pc.src)) {
+                const int32_t rc = tryGpuFtFixed(rows, dt, fb, 2u, &pc, sizeof(pc), dstOut);
+                if (rc != 1) return rc;
+            }
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         FixedOut fo;
         if (!fo.init(rows, dt)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1249,6 +1470,16 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
     if (in0.rowCount == 0ull || (isBin && in1.rowCount == 0ull) || rows == 0ull) return TENZZA_STRING_OK;
     if (badBroadcast(in0.rowCount, rows) || (isBin && badBroadcast(in1.rowCount, rows)) || (fb && fr != rows)) {
         return TENZZA_STRING_ERR_INVALID_ARG;
+    }
+    if (subop != 7u || p1 == 0u || (in0.view.dtype != TENZZA_DTYPE_F32 && in0.view.dtype != TENZZA_DTYPE_F64)) {
+        StrFtMathCastCfg mc{}; mc.rows = uint32_t(rows);
+        mc.mode = (subop == 7u) ? 11u : ((subop == 11u) ? 13u : 12u);
+        mc.subop = subop; mc.p0 = p0; mc.p1 = int32_t(p1); mc.p2 = p2;
+        mc.hasFilter = fb ? 1u : 0u; mc.hasIn1 = isBin ? 1u : 0u; mc.outDtype = outDt;
+        if (fillNumCol(in0, mc.in0) && (!isBin || fillNumCol(in1, mc.in1))) {
+            const int32_t rc = tryGpuFtFixed(rows, int32_t(outDt), fb, 1u, &mc, sizeof(mc), dstOut);
+            if (rc != 1) return rc;
+        }
     }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
@@ -1395,6 +1626,30 @@ int32_t evalScalarTextTryCast(const TenzzaColumnView &src, int32_t target, Tenzz
     bool pending = false;
     if (!reader.init(src, pending)) return TENZZA_EXPR_ERR_UNSUPPORTED;
     const auto *filter = reinterpret_cast<const uint64_t *>(src._reserved_m2);
+    if (target == TENZZA_TRYCAST_BOOL && rows > 0ull && rows < uint64_t(INT32_MAX)) {
+        uint64_t dA = 0ull, fA = 0ull, vA = 0ull;
+        StrFtParseCfg pc{}; pc.rows = uint32_t(rows); pc.op = 3u; pc.tryMode = 1u; pc.hasFilter = filter ? 1u : 0u;
+        if (resSpan(dst.d_data, dA) && resSpan(filter, fA) && resSpan(dst.d_valid_bits, vA) && fillStrCol(reader, pc.src)) {
+            const size_t mw = size_t((rows + 63ull) / 64ull);
+            DevBuf tmpValid, anyNull, errBuf;
+            if ((!dst.d_valid_bits && !tmpValid.alloc(mw * 8u)) || !anyNull.alloc(4u) || !errBuf.alloc(4u)) {
+                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            }
+            void *validPtr = dst.d_valid_bits ? static_cast<void *>(dst.d_valid_bits) : tmpValid.ptr;
+            bool ok = false;
+            {
+                ::m8::BatchScope batch;
+                ok = ::m8::fillZero(anyNull.ptr, 4u) && ::m8::fillZero(errBuf.ptr, 4u) &&
+                     ::m8::dispatch("str_ft_parse_scalar", mw * 64u, {filter, dst.d_data, validPtr, anyNull.ptr, errBuf.ptr}, &pc, sizeof(pc));
+            }
+            if (!ok || (::m8::hasPendingWork() && !::m8::flush())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            dst.has_nulls = (*static_cast<const uint32_t *>(anyNull.ptr) != 0u) ? 1u : 0u;
+            dst._reserved_m2 = 0ULL;
+            dst.row_count = rows;
+            dst.byte_count = rows;
+            return TENZZA_EXPR_OK;
+        }
+    }
     if (!::m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     if (rows && dst.d_valid_bits) {
         std::memset(dst.d_valid_bits, 0, ((rows + 63u) / 64u) * sizeof(uint64_t));

@@ -1570,3 +1570,716 @@ kernel void agg_varchar_win(device const uchar* data [[buffer(0)]],
     }
     if (localLane == 0u && group < args.groups) winnersOut[group] = best;
 }
+
+// ============================================================================
+// Extended Grouped & Ungrouped CSR Aggregate Compute Shaders
+// (metal_agg_ext.mm -> Metal GPU; SoftF64 + bit-exact sqrt + MetalI128 + HLL++)
+// ============================================================================
+struct AggExtColDesc {
+    ulong data;
+    ulong offs;
+    ulong lens;
+    ulong valid;
+    ulong codes;
+    ulong dictValid;
+    ulong indexedIds;
+    uint dtype;
+    uint isDict;
+    uint dictCard;
+    uint isConstNull;
+    uint valTransform;
+    uint hasIndexed;
+};
+
+struct AggExtCsrCfg {
+    uint groups;
+    uint workers;
+    uint op;
+    uint outDtype;
+    uint hasAggMask;
+    uint hasOrd;
+    uint allowNullVal;
+    uint hasValidOut;
+    AggExtColDesc valCol;
+    AggExtColDesc ordCol;
+};
+
+constant long kAextI64Max = 9223372036854775807l;
+constant long kAextI64Min = (-9223372036854775807l - 1l);
+constant long kAextUsPerDay = 86400000000l;
+constant long kAextTimeTzBias = 57599l;
+
+inline bool aextBit(device const ulong *bits, uint r) {
+    return ((bits[r >> 6u] >> (r & 63u)) & 1ul) != 0ul;
+}
+
+inline bool aextSf64IsFinite(SoftF64 x) {
+    return (x.bits & ~sf64_sign) < sf64_inf;
+}
+
+inline SoftF64 aextSf64Canon(SoftF64 x) {
+    ulong m = x.bits & ~sf64_sign;
+    if (m == 0ul) return SoftF64{0ul};
+    if (m > sf64_inf) return SoftF64{sf64_nan};
+    return x;
+}
+
+// Bit-exact IEEE-754 binary64 round-to-nearest-even restoring square root (zero double).
+inline SoftF64 aextSf64Sqrt(SoftF64 x) {
+    ulong mag = x.bits & ~sf64_sign;
+    bool neg = (x.bits & sf64_sign) != 0ul;
+    if (mag > sf64_inf) return SoftF64{sf64_nan};
+    if (mag == 0ul) return x;
+    if (neg) return SoftF64{sf64_nan};
+    if (mag == sf64_inf) return SoftF64{sf64_inf};
+    Sf64Finite f = sf64_unpack(mag);
+    int odd = f.exponent & 1;
+    int outExp = (f.exponent - odd) / 2;
+    ulong m = f.sig << uint(odd);
+    ulong rem = 0ul, q = 0ul;
+    for (int i = 53; i >= 0; --i) {
+        ulong b2 = (i >= 27) ? ((m >> uint(2 * i - 54)) & 3ul) : 0ul;
+        rem = (rem << 2u) | b2;
+        ulong trial = (q << 2u) | 1ul;
+        q <<= 1u;
+        if (rem >= trial) { rem -= trial; q |= 1ul; }
+    }
+    return sf64_pack(0ul, outExp, (q << 2u) | ulong(rem != 0ul));
+}
+
+inline bool aextResolveRow(AggExtColDesc c, uint r, thread uint &entryOut) {
+    if (c.isConstNull) return false;
+    uint rr = r;
+    if (c.hasIndexed) {
+        int mapped = ((device const int *)c.indexedIds)[r];
+        if (mapped < 0) return false;
+        rr = uint(mapped);
+    }
+    if (c.valid && !aextBit((device const ulong *)c.valid, rr)) return false;
+    if (c.isDict) {
+        uint code = ((device const uint *)c.codes)[rr];
+        if (code == 0xFFFFFFFFu || code >= c.dictCard) return false;
+        if (c.dictValid && !aextBit((device const ulong *)c.dictValid, code)) return false;
+        entryOut = code;
+    } else {
+        entryOut = rr;
+    }
+    return true;
+}
+
+inline bool aextReadStr(AggExtColDesc c, uint r, thread device const uchar *&ptrOut, thread uint &lenOut) {
+    uint e = 0u;
+    if (!aextResolveRow(c, r, e)) return false;
+    device const uint *offs = (device const uint *)c.offs;
+    uint o = offs[e];
+    uint l = c.lens ? ((device const uint *)c.lens)[e] : (offs[e + 1u] - o);
+    ptrOut = (l > 0u && c.data) ? ((device const uchar *)c.data + o) : nullptr;
+    lenOut = l;
+    return true;
+}
+
+inline bool aextReadI128(AggExtColDesc c, uint r, thread MetalI128 &outVal) {
+    if (c.valTransform != 0u) {
+        device const uchar *sp = nullptr; uint sl = 0u;
+        if (!aextReadStr(c, r, sp, sl)) return false;
+        if (c.valTransform == 2u) { outVal = i128_from_u64(ulong(sl)); return true; }
+        ulong cp = 0ul;
+        for (uint i = 0u; i < sl; ++i) if ((sp[i] & 0xC0u) != 0x80u) ++cp;
+        outVal = i128_from_u64(cp);
+        return true;
+    }
+    uint e = 0u;
+    if (!aextResolveRow(c, r, e)) return false;
+    device const uchar *p = (device const uchar *)c.data;
+    switch (c.dtype) {
+        case 10u: outVal = i128_from_i64(p[e] != 0u ? 1l : 0l); return true;
+        case 0u:  outVal = i128_from_i64(long(((device const char *)p)[e])); return true;
+        case 1u:  outVal = i128_from_i64(long(((device const short *)p)[e])); return true;
+        case 2u:  outVal = i128_from_i64(long(((device const int *)p)[e])); return true;
+        case 3u:  outVal = i128_from_i64(((device const long *)p)[e]); return true;
+        case 4u:  outVal = i128_from_u64(ulong(p[e])); return true;
+        case 5u:  outVal = i128_from_u64(ulong(((device const ushort *)p)[e])); return true;
+        case 6u:  outVal = i128_from_u64(ulong(((device const uint *)p)[e])); return true;
+        case 7u:  outVal = i128_from_u64(((device const ulong *)p)[e]); return true;
+        case 12u: outVal = ((device const MetalI128 *)p)[e]; return true;
+        default:  return false;
+    }
+}
+
+inline bool aextReadF64(AggExtColDesc c, uint r, thread SoftF64 &outVal) {
+    if (c.valTransform != 0u) {
+        MetalI128 iv;
+        if (!aextReadI128(c, r, iv)) return false;
+        outVal = agg_double(iv); return true;
+    }
+    uint e = 0u;
+    if (!aextResolveRow(c, r, e)) return false;
+    device const uchar *p = (device const uchar *)c.data;
+    if (c.dtype == 8u) { outVal = f64_from_f32(((device const float *)p)[e]); return true; }
+    if (c.dtype == 9u) { outVal = SoftF64{((device const ulong *)p)[e]}; return true; }
+    if (c.dtype == 7u) { outVal = f64_from_u64(((device const ulong *)p)[e]); return true; }
+    MetalI128 iv;
+    if (!aextReadI128(c, r, iv)) return false;
+    outVal = agg_double(iv); return true;
+}
+
+inline int aextCmpRowsNonNull(AggExtColDesc c, uint r0, uint r1) {
+    uint dt = (c.valTransform != 0u) ? 3u : c.dtype;
+    if (dt == 11u) {
+        device const uchar *a = nullptr; device const uchar *b = nullptr;
+        uint la = 0u, lb = 0u;
+        aextReadStr(c, r0, a, la); aextReadStr(c, r1, b, lb);
+        uint mn = min(la, lb);
+        for (uint i = 0u; i < mn; ++i) {
+            if (a[i] != b[i]) return (a[i] < b[i]) ? -1 : 1;
+        }
+        return int(la > lb) - int(la < lb);
+    }
+    if (dt == 8u || dt == 9u) {
+        SoftF64 a = {0ul}, b = {0ul};
+        aextReadF64(c, r0, a); aextReadF64(c, r1, b);
+        return f64_cmp_total_order(a, b);
+    }
+    MetalI128 a = {0ul, 0l}, b = {0ul, 0l};
+    aextReadI128(c, r0, a); aextReadI128(c, r1, b);
+    return i128_cmp(a, b);
+}
+
+inline void aextZeroOut(device uchar *outData, uint dt, uint g) {
+    switch (dt) {
+        case 0u: case 4u: case 10u: outData[g] = 0u; break;
+        case 1u: case 5u: ((device ushort *)outData)[g] = 0u; break;
+        case 2u: case 6u: case 8u: ((device uint *)outData)[g] = 0u; break;
+        case 12u: ((device MetalI128 *)outData)[g] = MetalI128{0ul, 0l}; break;
+        default: ((device ulong *)outData)[g] = 0ul; break;
+    }
+}
+
+inline void aextWriteIntOut(device uchar *outData, uint dt, uint g, MetalI128 v) {
+    switch (dt) {
+        case 10u: outData[g] = (v.lo != 0ul || v.hi != 0l) ? 1u : 0u; break;
+        case 0u:  ((device char *)outData)[g] = char(v.lo); break;
+        case 4u:  outData[g] = uchar(v.lo); break;
+        case 1u:  ((device short *)outData)[g] = short(v.lo); break;
+        case 5u:  ((device ushort *)outData)[g] = ushort(v.lo); break;
+        case 2u:  ((device int *)outData)[g] = int(v.lo); break;
+        case 6u:  ((device uint *)outData)[g] = uint(v.lo); break;
+        case 3u:  ((device long *)outData)[g] = as_type<long>(v.lo); break;
+        case 7u:  ((device ulong *)outData)[g] = v.lo; break;
+        case 12u: ((device MetalI128 *)outData)[g] = v; break;
+        case 8u:  ((device float *)outData)[g] = f64_to_f32(agg_double(v)); break;
+        case 9u:  ((device ulong *)outData)[g] = agg_double(v).bits; break;
+        default: break;
+    }
+}
+
+inline void aextWriteF64Out(device uchar *outData, uint dt, uint g, SoftF64 v) {
+    if (dt == 8u) ((device float *)outData)[g] = f64_to_f32(v);
+    else ((device ulong *)outData)[g] = v.bits;
+}
+
+inline long aextAverageTicks(MetalI128 sum, ulong count) {
+    bool neg = (sum.hi < 0l);
+    MetalI128 mag = neg ? i128_neg(sum) : sum;
+    MetalI128 rem; bool ovf = false;
+    MetalI128 q = u128_divmod(mag, i128_from_u64(count), rem, ovf);
+    ulong res = neg ? (0ul - q.lo) : (q.lo + ulong(rem.lo > (count >> 1u)));
+    return as_type<long>(res);
+}
+
+inline long aextNormalizeTimeTz(ulong bits) {
+    long off = kAextTimeTzBias - long(bits & 0xFFFFFFul);
+    long utc = long(bits >> 24u) - off * 1000000l;
+    long t = utc % kAextUsPerDay;
+    return (t < 0l) ? (t + kAextUsPerDay) : t;
+}
+
+inline ulong aextEncodeTimeTzUtc(long ticks) {
+    return (as_type<ulong>(ticks) << 24u) | ulong(kAextTimeTzBias);
+}
+
+struct AextIvSum { int months; int days; long micros; };
+
+inline bool aextCheckedAddI32(int a, int b, thread int &out) {
+    long s = long(a) + long(b);
+    if (s < -2147483648l || s > 2147483647l) return false;
+    out = int(s); return true;
+}
+
+inline bool aextCheckedAddI64(long a, long b, thread long &out) {
+    if ((b > 0l && a > kAextI64Max - b) || (b < 0l && a < kAextI64Min - b)) return false;
+    out = as_type<long>(as_type<ulong>(a) + as_type<ulong>(b)); return true;
+}
+
+inline bool aextCheckedMulI64(long a, long b, thread long &out) {
+    bool ovf = false;
+    MetalI128 p = i128_mul(i128_from_i64(a), i128_from_i64(b), ovf);
+    if (ovf || p.hi != (as_type<long>(p.lo) >> 63)) return false;
+    out = as_type<long>(p.lo); return true;
+}
+
+inline bool aextAddInterval(thread AextIvSum &sum, MetalI128 iv) {
+    long up = long(as_type<ulong>(iv.hi) >> 32u);
+    long mo = (iv.hi < 0l) ? (up - 4294967296l) : up;
+    long da = long(uint(iv.hi)) - 2147483648l;
+    long mi = (iv.lo >= (1ul << 63u)) ? long(iv.lo - (1ul << 63u)) : (kAextI64Min + long(iv.lo));
+    AextIvSum nxt;
+    if (!aextCheckedAddI32(sum.months, int(mo), nxt.months) ||
+        !aextCheckedAddI32(sum.days, int(da), nxt.days) ||
+        !aextCheckedAddI64(sum.micros, mi, nxt.micros)) return false;
+    sum = nxt; return true;
+}
+
+inline bool aextAverageInterval(AextIvSum sum, ulong count, thread MetalI128 &out) {
+    if (count == 0ul || count > 0xFFFFFFFFul) return false;
+    long n = long(count);
+    long monthDays = (long(sum.months) % n) * 30l;
+    long days = long(sum.days) / n + monthDays / n;
+    long dayRem = long(sum.days) % n + monthDays % n;
+    long carry = 0l;
+    if (!aextCheckedMulI64(dayRem, kAextUsPerDay, carry)) return false;
+    long micros = 0l;
+    if (!aextCheckedAddI64(sum.micros / n, sum.micros % n, micros) ||
+        !aextCheckedAddI64(micros, carry / n, micros) ||
+        days < -2147483648l || days > 2147483647l) return false;
+    long bdays = long(int(days)) + 2147483648l;
+    out = MetalI128{as_type<ulong>(micros) ^ (1ul << 63u), long(int(long(sum.months) / n)) * 4294967296l + bdays};
+    return true;
+}
+
+inline ulong aextMurmur64(ulong x) {
+    x ^= x >> 32u; x *= 0xD6E8FEB86659FD93ul;
+    x ^= x >> 32u; x *= 0xD6E8FEB86659FD93ul;
+    return x ^ (x >> 32u);
+}
+
+inline ulong aextHashBytes64(device const uchar *p, uint len) {
+    ulong h = 0xE17A1465ul ^ (ulong(len) * 0xC6A4A7935BD1E995ul);
+    uint pos = 0u;
+    for (; pos + 8u <= len; pos += 8u) {
+        ulong w = ulong(p[pos]) | (ulong(p[pos + 1u]) << 8u) | (ulong(p[pos + 2u]) << 16u) |
+                  (ulong(p[pos + 3u]) << 24u) | (ulong(p[pos + 4u]) << 32u) |
+                  (ulong(p[pos + 5u]) << 40u) | (ulong(p[pos + 6u]) << 48u) |
+                  (ulong(p[pos + 7u]) << 56u);
+        h = (h ^ w) * 0xD6E8FEB86659FD93ul;
+    }
+    uint rem = len - pos;
+    if (rem > 0u) {
+        ulong hr = 0ul;
+        for (uint k = 0u; k < rem; ++k) hr |= ulong(p[pos + k]) << (k << 3u);
+        h = (h ^ hr) * 0xD6E8FEB86659FD93ul;
+    }
+    return aextMurmur64(h);
+}
+
+inline bool aextDuckDbHashRow(AggExtColDesc c, uint r, thread ulong &hOut) {
+    if (c.dtype == 11u && c.valTransform == 0u) {
+        device const uchar *sp = nullptr; uint sl = 0u;
+        if (!aextReadStr(c, r, sp, sl)) return false;
+        hOut = aextHashBytes64(sp, sl);
+        return true;
+    }
+    uint e = 0u;
+    if (!aextResolveRow(c, r, e)) return false;
+    device const uchar *p = (device const uchar *)c.data;
+    switch (c.dtype) {
+        case 10u: hOut = aextMurmur64(ulong(uint(int(p[e] != 0u ? 1 : 0)))); return true;
+        case 0u:  hOut = aextMurmur64(ulong(uint(int(((device const char *)p)[e])))); return true;
+        case 1u:  hOut = aextMurmur64(ulong(uint(int(((device const short *)p)[e])))); return true;
+        case 2u:  hOut = aextMurmur64(ulong(uint(((device const int *)p)[e]))); return true;
+        case 3u:  hOut = aextMurmur64(as_type<ulong>(((device const long *)p)[e])); return true;
+        case 4u:  hOut = aextMurmur64(ulong(p[e])); return true;
+        case 5u:  hOut = aextMurmur64(ulong(((device const ushort *)p)[e])); return true;
+        case 6u:  hOut = aextMurmur64(ulong(((device const uint *)p)[e])); return true;
+        case 7u:  hOut = aextMurmur64(((device const ulong *)p)[e]); return true;
+        case 12u: {
+            MetalI128 v = ((device const MetalI128 *)p)[e];
+            hOut = aextMurmur64(v.lo) ^ aextMurmur64(as_type<ulong>(v.hi));
+            return true;
+        }
+        case 8u: {
+            uint b = ((device const uint *)p)[e], mag = b & 0x7FFFFFFFu;
+            if (mag == 0u) b = 0u;
+            else if (mag > 0x7F800000u) b = 0x7FC00000u;
+            hOut = aextMurmur64(ulong(b)); return true;
+        }
+        case 9u: {
+            ulong b = ((device const ulong *)p)[e], mag = b & ~sf64_sign;
+            if (mag == 0ul) b = 0ul;
+            else if (mag > sf64_inf) b = sf64_nan;
+            hOut = aextMurmur64(b); return true;
+        }
+        default: return false;
+    }
+}
+
+inline bool aextWinBetter(AggExtColDesc cmpCol, uint op, int rA, uint pA, int rB, uint pB) {
+    if (rA < 0) return false;
+    if (rB < 0) return true;
+    if (op == 0u || op == 2u) return pA < pB;
+    if (op == 1u) return pA > pB;
+    int c = aextCmpRowsNonNull(cmpCol, uint(rA), uint(rB));
+    bool isMax = (op == 4u || op == 6u || op == 8u);
+    if (c != 0) return isMax ? (c > 0) : (c < 0);
+    return pA < pB;
+}
+
+kernel void agg_ext_group_winners(device const uint *grpOffsets [[buffer(0)]],
+                                  device const uint *grpRows [[buffer(1)]],
+                                  device const ulong *aggMask [[buffer(2)]],
+                                  device int *winnersOut [[buffer(3)]],
+                                  constant AggExtCsrCfg &cfg [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup int tgRow[256];
+    threadgroup uint tgPos[256];
+    uint group = gid / cfg.workers;
+    uint localLane = gid % cfg.workers;
+    bool isArg = (cfg.op >= 5u && cfg.op <= 8u);
+    AggExtColDesc cmpCol = isArg ? cfg.ordCol : cfg.valCol;
+    int bestRow = -1;
+    uint bestPos = (cfg.op == 1u) ? 0u : 0xFFFFFFFFu;
+    if (group < cfg.groups) {
+        uint st = grpOffsets[group], en = grpOffsets[group + 1u];
+        for (uint pos = st + localLane; pos < en; pos += cfg.workers) {
+            uint r = grpRows[pos];
+            if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+            if (cfg.op == 0u) { bestRow = int(r); bestPos = pos; break; }
+            if (cfg.op == 1u) { bestRow = int(r); bestPos = pos; continue; }
+            uint dummy = 0u;
+            if (cfg.op == 2u) {
+                if (aextResolveRow(cfg.valCol, r, dummy)) { bestRow = int(r); bestPos = pos; break; }
+                continue;
+            }
+            if (!aextResolveRow(cmpCol, r, dummy)) continue;
+            if (isArg && !cfg.allowNullVal && !aextResolveRow(cfg.valCol, r, dummy)) continue;
+            if (aextWinBetter(cmpCol, cfg.op, int(r), pos, bestRow, bestPos)) {
+                bestRow = int(r); bestPos = pos;
+            }
+        }
+    }
+    tgRow[lane] = bestRow;
+    tgPos[lane] = bestPos;
+    for (uint step = cfg.workers >> 1u; step != 0u; step >>= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (localLane < step) {
+            int rhsRow = tgRow[lane + step];
+            uint rhsPos = tgPos[lane + step];
+            if (aextWinBetter(cmpCol, cfg.op, rhsRow, rhsPos, bestRow, bestPos)) {
+                bestRow = rhsRow; bestPos = rhsPos;
+            }
+            tgRow[lane] = bestRow;
+            tgPos[lane] = bestPos;
+        }
+    }
+    if (localLane == 0u && group < cfg.groups) winnersOut[group] = bestRow;
+}
+
+struct AextBasicLane { ulong lo; ulong hi; ulong cnt; };
+
+kernel void agg_ext_group_basic(device const uint *grpOffsets [[buffer(0)]],
+                                device const uint *grpRows [[buffer(1)]],
+                                device const ulong *aggMask [[buffer(2)]],
+                                device uchar *outData [[buffer(3)]],
+                                device atomic_uint *outValidU32 [[buffer(4)]],
+                                device atomic_uint *anyNullFlag [[buffer(5)]],
+                                device atomic_uint *errCode [[buffer(6)]],
+                                constant AggExtCsrCfg &cfg [[buffer(7)]],
+                                uint gid [[thread_position_in_grid]],
+                                uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup AextBasicLane tg[256];
+    uint group = gid / cfg.workers;
+    uint localLane = gid % cfg.workers;
+    bool seqOnly = (cfg.op == 3u || cfg.op == 5u || cfg.op == 16u || cfg.op == 17u || cfg.op == 18u);
+    if (seqOnly) {
+        if (group >= cfg.groups || localLane != 0u) return;
+        uint st = grpOffsets[group], en = grpOffsets[group + 1u];
+        ulong cnt = 0ul;
+        if (cfg.op == 3u || cfg.op == 5u) {
+            MetalI128 sum = {0ul, 0l};
+            for (uint pos = st; pos < en; ++pos) {
+                uint r = grpRows[pos];
+                if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+                MetalI128 v;
+                if (!aextReadI128(cfg.valCol, r, v)) continue;
+                bool ovf = false;
+                sum = i128_add(sum, v, ovf);
+                if (ovf) { atomic_store_explicit(&errCode[0], 1u, memory_order_relaxed); return; }
+                ++cnt;
+            }
+            if (cnt == 0ul) {
+                aextZeroOut(outData, cfg.outDtype, group);
+                atomic_store_explicit(&anyNullFlag[0], 1u, memory_order_relaxed);
+            } else {
+                if (cfg.op == 5u) aextWriteF64Out(outData, cfg.outDtype, group, f64_div(agg_double(sum), f64_from_u64(cnt)));
+                else aextWriteIntOut(outData, cfg.outDtype, group, sum);
+                if (cfg.hasValidOut) atomic_fetch_or_explicit(&outValidU32[group >> 5u], 1u << (group & 31u), memory_order_relaxed);
+            }
+        } else if (cfg.op == 16u) {
+            AextIvSum sum = {0, 0, 0l};
+            for (uint pos = st; pos < en; ++pos) {
+                uint r = grpRows[pos];
+                if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+                uint e = 0u;
+                if (!aextResolveRow(cfg.valCol, r, e)) continue;
+                if (!aextAddInterval(sum, ((device const MetalI128 *)cfg.valCol.data)[e])) {
+                    atomic_store_explicit(&errCode[0], 1u, memory_order_relaxed); return;
+                }
+                ++cnt;
+            }
+            if (cnt == 0ul) {
+                aextZeroOut(outData, cfg.outDtype, group);
+                atomic_store_explicit(&anyNullFlag[0], 1u, memory_order_relaxed);
+            } else {
+                MetalI128 outIv = {0ul, 0l};
+                if (!aextAverageInterval(sum, cnt, outIv)) {
+                    atomic_store_explicit(&errCode[0], 1u, memory_order_relaxed); return;
+                }
+                ((device MetalI128 *)outData)[group] = outIv;
+                if (cfg.hasValidOut) atomic_fetch_or_explicit(&outValidU32[group >> 5u], 1u << (group & 31u), memory_order_relaxed);
+            }
+        } else {
+            // FSUM (17) / FAVG (18): exact DuckDB Kahan State + Finalize merge
+            SoftF64 val = {0ul}, err = {0ul};
+            for (uint pos = st; pos < en; ++pos) {
+                uint r = grpRows[pos];
+                if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+                SoftF64 x;
+                if (!aextReadF64(cfg.valCol, r, x)) continue;
+                SoftF64 diff = f64_sub(x, err);
+                SoftF64 nxt = f64_add(val, diff);
+                err = f64_sub(f64_sub(nxt, val), diff);
+                val = nxt;
+                ++cnt;
+            }
+            if (cnt == 0ul) {
+                aextZeroOut(outData, cfg.outDtype, group);
+                atomic_store_explicit(&anyNullFlag[0], 1u, memory_order_relaxed);
+            } else {
+                SoftF64 mv = {0ul}, me = {0ul};
+                SoftF64 d0 = f64_sub(val, me), n0 = f64_add(mv, d0); me = f64_sub(f64_sub(n0, mv), d0); mv = n0;
+                SoftF64 d1 = f64_sub(err, me), n1 = f64_add(mv, d1); me = f64_sub(f64_sub(n1, mv), d1); mv = n1;
+                SoftF64 res = (cfg.op == 18u) ? f64_add(f64_div(mv, f64_from_u64(cnt)), f64_div(me, f64_from_u64(cnt))) : mv;
+                aextWriteF64Out(outData, cfg.outDtype, group, aextSf64Canon(res));
+                if (cfg.hasValidOut) atomic_fetch_or_explicit(&outValidU32[group >> 5u], 1u << (group & 31u), memory_order_relaxed);
+            }
+        }
+        return;
+    }
+
+    AextBasicLane acc = {0ul, 0ul, 0ul};
+    if (cfg.op == 9u) acc.lo = 0x3FF0000000000000ul;
+    else if (cfg.op == 10u) { acc.lo = ~0ul; acc.hi = ~0ul; }
+    else if (cfg.op == 13u) acc.lo = 1ul;
+    if (group < cfg.groups) {
+        uint st = grpOffsets[group], en = grpOffsets[group + 1u];
+        for (uint pos = st + localLane; pos < en; pos += cfg.workers) {
+            uint r = grpRows[pos];
+            if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+            if (cfg.op == 0u) { ++acc.cnt; continue; }
+            if (cfg.op == 1u) { uint d = 0u; if (aextResolveRow(cfg.valCol, r, d)) ++acc.cnt; continue; }
+            if (cfg.op >= 7u && cfg.op <= 9u) {
+                SoftF64 x;
+                if (!aextReadF64(cfg.valCol, r, x)) continue;
+                acc.lo = (cfg.op == 9u) ? f64_mul(SoftF64{acc.lo}, x).bits : f64_add(SoftF64{acc.lo}, x).bits;
+                ++acc.cnt;
+            } else {
+                MetalI128 v;
+                if (!aextReadI128(cfg.valCol, r, v)) continue;
+                if (cfg.op == 15u) v = i128_from_i64(aextNormalizeTimeTz(v.lo));
+                if (cfg.op == 2u || cfg.op == 4u || cfg.op == 6u || cfg.op == 15u) {
+                    MetalI128 s = i128_add(u128_words(acc.lo, acc.hi), v);
+                    acc.lo = s.lo; acc.hi = as_type<ulong>(s.hi);
+                } else if (cfg.op == 10u) { acc.lo &= v.lo; acc.hi &= as_type<ulong>(v.hi); }
+                else if (cfg.op == 11u) { acc.lo |= v.lo; acc.hi |= as_type<ulong>(v.hi); }
+                else if (cfg.op == 12u) { acc.lo ^= v.lo; acc.hi ^= as_type<ulong>(v.hi); }
+                else if (cfg.op == 13u) { acc.lo &= ulong(v.lo != 0ul || v.hi != 0l); }
+                else if (cfg.op == 14u) { acc.lo |= ulong(v.lo != 0ul || v.hi != 0l); }
+                ++acc.cnt;
+            }
+        }
+    }
+    tg[lane] = acc;
+    for (uint step = cfg.workers >> 1u; step != 0u; step >>= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (localLane < step) {
+            AextBasicLane rhs = tg[lane + step];
+            if (cfg.op == 0u || cfg.op == 1u) {
+                acc.cnt += rhs.cnt;
+            } else if (rhs.cnt != 0ul) {
+                if (acc.cnt == 0ul) { acc = rhs; }
+                else {
+                    if (cfg.op == 7u || cfg.op == 8u) acc.lo = f64_add(SoftF64{acc.lo}, SoftF64{rhs.lo}).bits;
+                    else if (cfg.op == 9u) acc.lo = f64_mul(SoftF64{acc.lo}, SoftF64{rhs.lo}).bits;
+                    else if (cfg.op == 2u || cfg.op == 4u || cfg.op == 6u || cfg.op == 15u) {
+                        MetalI128 s = i128_add(u128_words(acc.lo, acc.hi), u128_words(rhs.lo, rhs.hi));
+                        acc.lo = s.lo; acc.hi = as_type<ulong>(s.hi);
+                    } else if (cfg.op == 10u) { acc.lo &= rhs.lo; acc.hi &= rhs.hi; }
+                    else if (cfg.op == 11u) { acc.lo |= rhs.lo; acc.hi |= rhs.hi; }
+                    else if (cfg.op == 12u) { acc.lo ^= rhs.lo; acc.hi ^= rhs.hi; }
+                    else if (cfg.op == 13u) { acc.lo &= rhs.lo; }
+                    else if (cfg.op == 14u) { acc.lo |= rhs.lo; }
+                    acc.cnt += rhs.cnt;
+                }
+            }
+            tg[lane] = acc;
+        }
+    }
+    if (localLane == 0u && group < cfg.groups) {
+        if (cfg.op == 0u || cfg.op == 1u) {
+            aextWriteIntOut(outData, cfg.outDtype, group, i128_from_u64(acc.cnt));
+            if (cfg.hasValidOut) atomic_fetch_or_explicit(&outValidU32[group >> 5u], 1u << (group & 31u), memory_order_relaxed);
+        } else if (acc.cnt == 0ul) {
+            aextZeroOut(outData, cfg.outDtype, group);
+            atomic_store_explicit(&anyNullFlag[0], 1u, memory_order_relaxed);
+        } else {
+            if (cfg.op == 7u || cfg.op == 9u) aextWriteF64Out(outData, cfg.outDtype, group, SoftF64{acc.lo});
+            else if (cfg.op == 8u) aextWriteF64Out(outData, cfg.outDtype, group, f64_div(SoftF64{acc.lo}, f64_from_u64(acc.cnt)));
+            else if (cfg.op == 4u) aextWriteF64Out(outData, cfg.outDtype, group, f64_div(agg_double(u128_words(acc.lo, acc.hi)), f64_from_u64(acc.cnt)));
+            else if (cfg.op == 6u) aextWriteIntOut(outData, cfg.outDtype, group, i128_from_i64(aextAverageTicks(u128_words(acc.lo, acc.hi), acc.cnt)));
+            else if (cfg.op == 15u) aextWriteIntOut(outData, cfg.outDtype, group, i128_from_i64(as_type<long>(aextEncodeTimeTzUtc(aextAverageTicks(u128_words(acc.lo, acc.hi), acc.cnt)))));
+            else if (cfg.op == 13u || cfg.op == 14u) aextWriteIntOut(outData, cfg.outDtype, group, i128_from_i64(acc.lo != 0ul ? 1l : 0l));
+            else aextWriteIntOut(outData, cfg.outDtype, group, u128_words(acc.lo, acc.hi));
+            if (cfg.hasValidOut) atomic_fetch_or_explicit(&outValidU32[group >> 5u], 1u << (group & 31u), memory_order_relaxed);
+        }
+    }
+}
+
+struct AextWelfordState { ulong cnt, mx, my, m2x, m2y, cxy; };
+
+inline AextWelfordState aextWelfordMerge(AextWelfordState a, AextWelfordState b, bool isBivar) {
+    if (b.cnt == 0ul) return a;
+    if (a.cnt == 0ul) return b;
+    ulong tot = a.cnt + b.cnt;
+    SoftF64 fa = f64_from_u64(a.cnt), fb = f64_from_u64(b.cnt), ft = f64_from_u64(tot);
+    SoftF64 wB = f64_div(fb, ft);
+    SoftF64 sc = f64_mul(fa, wB);
+    SoftF64 dx = f64_sub(SoftF64{b.mx}, SoftF64{a.mx});
+    AextWelfordState r;
+    r.cnt = tot;
+    r.mx = f64_add(SoftF64{a.mx}, f64_mul(dx, wB)).bits;
+    r.m2x = f64_add(f64_add(SoftF64{a.m2x}, SoftF64{b.m2x}), f64_mul(f64_mul(dx, dx), sc)).bits;
+    if (isBivar) {
+        SoftF64 dy = f64_sub(SoftF64{b.my}, SoftF64{a.my});
+        r.my = f64_add(SoftF64{a.my}, f64_mul(dy, wB)).bits;
+        r.m2y = f64_add(f64_add(SoftF64{a.m2y}, SoftF64{b.m2y}), f64_mul(f64_mul(dy, dy), sc)).bits;
+        r.cxy = f64_add(f64_add(SoftF64{a.cxy}, SoftF64{b.cxy}), f64_mul(f64_mul(dx, dy), sc)).bits;
+    } else {
+        r.my = 0ul; r.m2y = 0ul; r.cxy = 0ul;
+    }
+    return r;
+}
+
+kernel void agg_ext_group_welford(device const uint *grpOffsets [[buffer(0)]],
+                                  device const uint *grpRows [[buffer(1)]],
+                                  device const ulong *aggMask [[buffer(2)]],
+                                  device uchar *outData [[buffer(3)]],
+                                  device atomic_uint *outValidU32 [[buffer(4)]],
+                                  device atomic_uint *anyNullFlag [[buffer(5)]],
+                                  device atomic_uint *errCode [[buffer(6)]],
+                                  constant AggExtCsrCfg &cfg [[buffer(7)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup AextWelfordState tg[256];
+    uint group = gid / cfg.workers;
+    uint localLane = gid % cfg.workers;
+    bool isBivar = (cfg.op >= 4u);
+    AextWelfordState st = {0ul, 0ul, 0ul, 0ul, 0ul, 0ul};
+    if (group < cfg.groups) {
+        uint beg = grpOffsets[group], en = grpOffsets[group + 1u];
+        for (uint pos = beg + localLane; pos < en; pos += cfg.workers) {
+            uint r = grpRows[pos];
+            if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+            if (!isBivar) {
+                SoftF64 x;
+                if (!aextReadF64(cfg.valCol, r, x)) continue;
+                ++st.cnt;
+                SoftF64 d = f64_sub(x, SoftF64{st.mx});
+                SoftF64 nm = f64_add(SoftF64{st.mx}, f64_div(d, f64_from_u64(st.cnt)));
+                st.mx = nm.bits;
+                st.m2x = f64_add(SoftF64{st.m2x}, f64_mul(d, f64_sub(x, nm))).bits;
+            } else {
+                SoftF64 y, x;
+                if (!aextReadF64(cfg.valCol, r, y) || !aextReadF64(cfg.ordCol, r, x)) continue;
+                ++st.cnt;
+                SoftF64 fn = f64_from_u64(st.cnt);
+                SoftF64 dx = f64_sub(x, SoftF64{st.mx}), dy = f64_sub(y, SoftF64{st.my});
+                SoftF64 nmx = f64_add(SoftF64{st.mx}, f64_div(dx, fn));
+                SoftF64 nmy = f64_add(SoftF64{st.my}, f64_div(dy, fn));
+                SoftF64 dx2 = f64_sub(x, nmx), dy2 = f64_sub(y, nmy);
+                st.mx = nmx.bits; st.my = nmy.bits;
+                st.m2x = f64_add(SoftF64{st.m2x}, f64_mul(dx, dx2)).bits;
+                st.m2y = f64_add(SoftF64{st.m2y}, f64_mul(dy, dy2)).bits;
+                st.cxy = f64_add(SoftF64{st.cxy}, f64_mul(dx, dy2)).bits;
+            }
+        }
+    }
+    tg[lane] = st;
+    for (uint step = cfg.workers >> 1u; step != 0u; step >>= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (localLane < step) {
+            st = aextWelfordMerge(st, tg[lane + step], isBivar);
+            tg[lane] = st;
+        }
+    }
+    if (localLane == 0u && group < cfg.groups) {
+        bool isSamp = (cfg.op == 0u || cfg.op == 2u || cfg.op == 6u);
+        if (st.cnt == 0ul || (isSamp && st.cnt < 2ul)) {
+            aextZeroOut(outData, cfg.outDtype, group);
+            atomic_store_explicit(&anyNullFlag[0], 1u, memory_order_relaxed);
+            return;
+        }
+        SoftF64 outV = {0ul};
+        if (!isBivar) {
+            if (st.cnt == 1ul) {
+                outV = aextSf64IsFinite(SoftF64{st.mx}) ? SoftF64{0ul} : SoftF64{sf64_nan};
+            } else {
+                SoftF64 v = f64_div(SoftF64{st.m2x}, f64_from_u64(isSamp ? (st.cnt - 1ul) : st.cnt));
+                if (f64_cmp_total_order(v, SoftF64{0ul}) < 0 &&
+                    f64_cmp_total_order(v, SoftF64{0xbd719799812dea11ul}) > 0) v = SoftF64{0ul};
+                outV = (cfg.op == 2u || cfg.op == 3u) ? aextSf64Sqrt(v) : v;
+            }
+        } else if (st.cnt == 1ul) {
+            outV = (cfg.op == 4u || !aextSf64IsFinite(SoftF64{st.mx}) || !aextSf64IsFinite(SoftF64{st.my}))
+                 ? SoftF64{sf64_nan} : SoftF64{0ul};
+        } else if (cfg.op == 4u) {
+            if (!aextSf64IsFinite(SoftF64{st.m2x}) || !aextSf64IsFinite(SoftF64{st.m2y}) || !aextSf64IsFinite(SoftF64{st.cxy})) {
+                atomic_store_explicit(&errCode[0], 1u, memory_order_relaxed);
+                return;
+            }
+            SoftF64 den = aextSf64Sqrt(f64_mul(SoftF64{st.m2x}, SoftF64{st.m2y}));
+            outV = ((den.bits & ~sf64_sign) == 0ul || !aextSf64IsFinite(den))
+                 ? SoftF64{sf64_nan} : f64_div(SoftF64{st.cxy}, den);
+        } else {
+            outV = f64_div(SoftF64{st.cxy}, f64_from_u64(isSamp ? (st.cnt - 1ul) : st.cnt));
+        }
+        aextWriteF64Out(outData, cfg.outDtype, group, outV);
+        if (cfg.hasValidOut) atomic_fetch_or_explicit(&outValidU32[group >> 5u], 1u << (group & 31u), memory_order_relaxed);
+    }
+}
+
+kernel void agg_ext_group_hll(device const uint *grpOffsets [[buffer(0)]],
+                              device const uint *grpRows [[buffer(1)]],
+                              device const ulong *aggMask [[buffer(2)]],
+                              device uchar *outRegs [[buffer(3)]],
+                              constant AggExtCsrCfg &cfg [[buffer(4)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint tgRegs[64];
+    if (group >= cfg.groups) return;
+    atomic_store_explicit(&tgRegs[lane], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint st = grpOffsets[group], en = grpOffsets[group + 1u];
+    for (uint pos = st + lane; pos < en; pos += 64u) {
+        uint r = grpRows[pos];
+        if (cfg.hasAggMask && !aextBit(aggMask, r)) continue;
+        ulong h = 0ul;
+        if (!aextDuckDbHashRow(cfg.valCol, r, h)) continue;
+        uint regIdx = uint(h & 63ul);
+        ulong shifted = (h >> 6u) | (1ul << 58u);
+        uint z = uint(ctz(shifted)) + 1u;
+        atomic_fetch_max_explicit(&tgRegs[regIdx], z, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    outRegs[group * 64u + lane] = uchar(atomic_load_explicit(&tgRegs[lane], memory_order_relaxed));
+}
