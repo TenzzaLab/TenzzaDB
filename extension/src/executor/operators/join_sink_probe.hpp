@@ -48,11 +48,11 @@ inline ExecutionTier EffectiveJoinTier(const ExecRuntimeState &state, const Phys
 }
 inline bool IsJoinTier1Base(const ExecRuntimeState &state, const PhysicalNodePlan *plan_opt = nullptr) { return EffectiveJoinTier(state, plan_opt) == ExecutionTier::Tier1Base; }
 inline bool IsTier2OnlyJoinVariant(int32_t vh) {
-    return vh == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST || vh == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM || vh == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE;
+    return vh == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST || vh == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM;
 }
 inline bool IsTier2OnlyJoinForcedVariantId(const std::string &fv) {
     return fv == "join.j1_broadcast" || fv == "join.j1_smem_broadcast" || fv == "join.j4_semi_bloom" ||
-           fv == "join.j7_sort_merge_range" || fv == "join.j7_range_sort_merge" || fv == "join.partitioned_zeromat";
+           fv == "join.partitioned_zeromat";
 }
 inline bool IsJoinStrategyAuthorizedByPolicy(const AqeFallbackPolicy &policy, JoinStrategy cand) {
     return policy.allowed_join_strategies.empty() || AqeRuntimeDriver::IsJoinStrategyAuthorized(policy, cand);

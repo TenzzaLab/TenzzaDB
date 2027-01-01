@@ -585,6 +585,16 @@ SortTopNDispatchKind ResolveSortDispatch(SortStrategy s) {
     }
 }
 
+bool IsAllWindowExprsHashFast(const ExecNode &node) {
+    if (node.kind != ExecNodeKind::WINDOW || !node.window_lowering.has_scratch_facts ||
+        node.window_lowering.expr_scratch_facts.empty()) return false;
+    for (size_t i = 0u; i < node.window_lowering.expr_scratch_facts.size(); ++i) {
+        const WindowExprScratchFacts &f = node.window_lowering.expr_scratch_facts[i];
+        if (!f.valid_window || !f.is_unord_fast_agg_shape) return false;
+    }
+    return true;
+}
+
 WindowDispatchKind ResolveWindowDispatch(const ExecNode &node) {
     switch (node.phys_plan.window_strategy) {
     case WindowStrategy::QualifyTopK: return WindowDispatchKind::QualifyTopK;
@@ -593,7 +603,9 @@ WindowDispatchKind ResolveWindowDispatch(const ExecNode &node) {
         return HasWindowDistinctExpr(node) ? WindowDispatchKind::FramedDistinctWindow
                                            : WindowDispatchKind::StandardWindow;
     case WindowStrategy::GeneralPartitioned:
-    default: return WindowDispatchKind::StandardWindow;
+    default:
+        return IsAllWindowExprsHashFast(node) ? WindowDispatchKind::HashFastWindow
+                                              : WindowDispatchKind::StandardWindow;
     }
 }
 
@@ -863,11 +875,15 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 t1_has_varchar = true;
             }
         }
+        const DictPropagationMeta &dm = node.phys_plan.dict_meta;
+        const bool t1_dict_prop = (forced_variant != "str.s2_flat") &&
+            (dm.dict_output_mask != 0ULL || dm.dict_input_mask != 0ULL || dm.can_lift_agg_on_codes || dm.can_lift_filter_on_codes || dm.can_lift_join_on_codes);
         node.phys_plan.string_strategy =
             (t1_has_varchar &&
              est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
                 ? StringStrategy::ChunkedVarchar
-                : StringStrategy::FlatMaterialized;
+                : (t1_dict_prop ? StringStrategy::DictCodePropagated
+                                : StringStrategy::FlatMaterialized);
         if (node.phys_plan.shape_encoding_policy.empty()) {
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         }
@@ -934,17 +950,23 @@ void RunSelector4NodeRecursive(ExecNode &node,
             const uint64_t vram_budget =
                 EffectiveQueryVramBudgetBytes(hw, effective_vram_budget);
             const uint64_t est_scratch = EstimateBreakerVramBytes(node, node.est_stats);
+            const bool force_general_t1 = (forced_variant == "window.general_t1");
             if (AreAllWindowExprsPartitioned(node) &&
                 plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(vram_budget, est_rows,
                                                                         est_scratch)) {
                 node.phys_plan.window_strategy = WindowStrategy::ScratchPartitioned;
+                node.phys_plan.selected_variant = force_general_t1 ? "window.general_t1" : "window.native";
+            } else if (!force_general_t1 && node.has_qualify_topk) {
+                node.phys_plan.window_strategy = WindowStrategy::QualifyTopK;
+                node.phys_plan.selected_variant = "window.native";
             } else if (node.window_lowering.has_bounded_frame) {
                 node.phys_plan.window_strategy = WindowStrategy::BoundedRowsFrame;
+                node.phys_plan.selected_variant = "window.general_t1";
             } else {
                 node.phys_plan.window_strategy = WindowStrategy::GeneralPartitioned;
+                node.phys_plan.selected_variant = force_general_t1 ? "window.general_t1" : "window.native";
             }
             node.phys_plan.window_dispatch = ResolveWindowDispatch(node);
-            node.phys_plan.selected_variant = "window.general_t1";
             node.phys_plan.cost_selected = true;
             break;
         }

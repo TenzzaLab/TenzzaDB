@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Post-GPU Physical Rule 3: `DictPropagation`
 // Top-down binary-collated VARCHAR dictionary-as-integer demand propagation
-// (`opt_dict_output_mask` + `phys_plan.dict_meta`). Suppressed under Tier1Base.
+// (`opt_dict_output_mask` + `phys_plan.dict_meta`). Format-native in Tier1Base & Tier2Spec.
 // Strict -std=c++11; ZERO executor/ includes; SC-08 CanonicalFuncName compliant.
 
 #include "optimizer/physical/physical_pass_manager.hpp"
@@ -252,22 +252,6 @@ void ClassifyProjExprDictDemand(const Expression &expr, const ExecNode &child, b
         return;
     }
     CollectChildRefMask(expr, child, non_dict, 0);
-}
-
-void ClearDictMasksRecursive(ExecNode &node, int depth) {
-    if (depth > kMaxDictWalkDepth) {
-        return;
-    }
-    node.opt_dict_output_mask = 0ULL;
-    node.phys_plan.dict_meta = DictPropagationMeta();
-    if (node.phys_plan.string_strategy == StringStrategy::DictCodePropagated) {
-        node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
-    }
-    for (size_t c = 0u; c < node.children.size(); ++c) {
-        if (node.children[c]) {
-            ClearDictMasksRecursive(*node.children[c], depth + 1);
-        }
-    }
 }
 
 uint32_t PropagateDictDemandRecursive(ExecNode &node, uint64_t demand_mask, int depth) {
@@ -586,10 +570,7 @@ public:
     }
 
     bool Apply(ExecNode &root, PhysicalOptContext &ctx) override {
-        if (ctx.execution_tier == ExecutionTier::Tier1Base) {
-            ClearDictMasksRecursive(root, 0);
-            return false;
-        }
+        (void)ctx;
         const uint32_t annotated = PropagateDictDemandRecursive(root, 0ULL, 0);
         return annotated > 0u;
     }

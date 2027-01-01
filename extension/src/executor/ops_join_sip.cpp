@@ -506,7 +506,6 @@ bool ExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &lhs
 }
 
 bool CanExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node) {
-    if (IsJoinTier1Base(state, &node.phys_plan)) return false;
     if (node.phys_plan.cost_selected && !node.phys_plan.aqe_fallback.allow_runtime_sip) return false;
     if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u ||
         !node.children[0] || !node.children[1] || node.join_conditions.empty() ||
@@ -658,7 +657,8 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     // 2. Build equi-key columns + L2-bounded Blocked Bloom + ZoneMap ONLY when Bloom or multi-RG ZoneMap is active.
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
     const bool base_direct_probe_mask = CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
-    const bool want_tzdb_minmax = (active_tz != nullptr && active_tz->tz->rg_count() >= 2u);
+    const bool build_larger_than_tz = (active_tz != nullptr && eff_build_table.row_count >= active_tz->tz->total_rows());
+    const bool want_tzdb_minmax = (active_tz != nullptr && active_tz->tz->rg_count() >= 2u && !build_larger_than_tz);
     ColumnBinding live_sip_scan_bind; bool can_push_live_sip = false;
     if (can_prune_probe_rows && equi_cond_idxs.size() == 1u &&
         node.join_conditions[equi_cond_idxs[0]].comparison == ExpressionType::COMPARE_EQUAL &&
@@ -672,34 +672,41 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
             spexpr != nullptr && TraceScalarProbeKeyToScanBinding(node.children[probe_side].get(), *spexpr,
                                                  live_sip_scan_bind, false, state.dag_cte_cache)) { can_push_live_sip = true; }
     }
+    const bool is_tier1_sip = IsJoinTier1Base(state, &node.phys_plan);
     const bool build_is_filtered = !IsUnfilteredBaseScanSubtreeAst(node.children[build_side].get());
     const bool build_exceeds_l2 = ExceedsHardwareL2JoinBuildThreshold(
         hw, eff_build_table.row_count, static_cast<uint32_t>(equi_cond_idxs.size()));
-    const bool sip_bloom_eligible = (eff_build_table.row_count > 4096ULL) &&
-        (build_exceeds_l2 || (build_is_filtered && can_push_live_sip));
-    const bool build_bloom_filter = sip_bloom_eligible && (can_prune_probe_rows || is_anti_join || can_push_live_sip);
+    const bool t1_wide_bloom_cand = is_tier1_sip && build_is_filtered && can_prune_probe_rows &&
+        state.forced_variant.empty() && active_tz == nullptr && !build_exceeds_l2 && eff_build_table.row_count <= 65536ULL;
+    const bool sip_bloom_eligible = !build_larger_than_tz && (eff_build_table.row_count > 4096ULL) &&
+        (build_exceeds_l2 || (build_is_filtered && can_push_live_sip) || t1_wide_bloom_cand);
+    const bool build_bloom_pre = sip_bloom_eligible && can_push_live_sip;
     std::vector<DeviceColumn> build_key_cols; std::vector<TenzzaColumnView> build_key_views; std::vector<TenzzaJoinKeySpec> bloom_keys;
     ScopedSipBloomFilter bloom;
     std::vector<SipBuildKeyBounds> key_bounds(equi_cond_idxs.size());
-    if (build_bloom_filter || want_tzdb_minmax) {
+    auto ensure_build_keys = [&]() {
+        if (!bloom_keys.empty()) return;
         build_key_cols.reserve(equi_cond_idxs.size()); build_key_views.reserve(equi_cond_idxs.size()); bloom_keys.reserve(equi_cond_idxs.size());
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
             const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
-            const Expression &bexpr = (build_side == 0u) ? *cond.left : *cond.right;
-            DeviceColumn bk = EvaluateExprOnGpu(state, eff_build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+            DeviceColumn bk = EvaluateExprOnGpu(state, eff_build_table, (build_side == 0u) ? *cond.left : *cond.right, ExprLoweringSite::JOIN_RESIDUAL);
             if (bk.logical_type.id() == LogicalTypeId::INTERVAL) bk = MakeTemporalComparisonKey(state, bk);
             if (JoinNeedsFlatKey(bk, state.device_id, false)) EnsureFlatOnGpu(bk, state.device_id);
-            TenzzaJoinKeySpec ks{};
-            ks.build_col_idx = static_cast<uint32_t>(e); ks.probe_col_idx = static_cast<uint32_t>(e);
+            TenzzaJoinKeySpec ks{}; ks.build_col_idx = static_cast<uint32_t>(e); ks.probe_col_idx = static_cast<uint32_t>(e);
             ks.is_not_distinct_from = (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
             ks.cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ); bloom_keys.push_back(ks);
             build_key_views.push_back(bk.MakeViewAllowIndexed()); build_key_cols.push_back(std::move(bk));
         }
-        TenzzaTableDesc build_key_desc{};
-        build_key_desc.num_cols = static_cast<uint32_t>(build_key_views.size());
-        build_key_desc.row_count = eff_build_table.row_count; build_key_desc.cols = &build_key_views[0];
-        if (build_bloom_filter && api.join_bloom_build(&build_key_desc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()),
-                                 &bloom.handle, state.device_id) == TENZZA_JOIN_OK) { bloom.active = true; state.RecordKernelLaunch(1ULL); }
+    };
+    auto run_bloom_build = [&]() {
+        ensure_build_keys(); TenzzaTableDesc bd{}; bd.num_cols = static_cast<uint32_t>(build_key_views.size());
+        bd.row_count = eff_build_table.row_count; bd.cols = &build_key_views[0];
+        if (api.join_bloom_build(&bd, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()), &bloom.handle, state.device_id) == TENZZA_JOIN_OK) {
+            bloom.active = true; state.RecordKernelLaunch(1ULL);
+        }
+    };
+    if (build_bloom_pre || want_tzdb_minmax) {
+        ensure_build_keys(); if (build_bloom_pre) run_bloom_build();
         // 3. Extract build [min, max] bounds & check 0-non-null short-circuit on `=` keys.
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
             const bool is_ndf = (bloom_keys[e].is_not_distinct_from != 0u); const DeviceColumn &bk = build_key_cols[e];
@@ -719,7 +726,7 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
             }
         }
     }
-    const bool bloom_useful = bloom.active && (bloom.handle.bloom_fp_pct <= 50u);
+    bool bloom_useful = bloom.active && (bloom.handle.bloom_fp_pct <= 50u);
     // 4. Execute probe side with `.tzdb` ZoneMap RG pruning or live Mode F0 SIP Bloom pushdown.
     DeviceTable probe_table; std::unique_ptr<ScopedStoreRefPinGuard> probe_pin; bool loaded_via_pruned_tzdb = false;
     if (can_prune_probe_rows && want_tzdb_minmax && !bloom_keys.empty()) {
@@ -777,17 +784,22 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     const bool small_branch_direct = ShouldBypassHeavyJoinSetupForSmallBranch(
         hw, obs_build_rows, obs_probe_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool large_build_l2_miss = ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
-    const bool runtime_bloom_worth = !small_branch_direct && (ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) ||
-         (bloom_useful && large_build_l2_miss && obs_build_rows > 4096ULL && obs_probe_rows >= 16384ULL && obs_build_rows * 10ULL <= obs_probe_rows * 7ULL));
-    const bool anti_bloom_fast_accept = !small_branch_direct && is_anti_join && bloom_useful && bloom_keys_stable &&
-        obs_build_rows > 4096ULL && large_build_l2_miss && obs_probe_rows >= 16384ULL;
+    const bool t1_wide_bloom_worth = t1_wide_bloom_cand && obs_probe_rows >= obs_build_rows * 32ULL && probe_table.columns.size() >= 3u;
+    const bool post_bloom_cand = !small_branch_direct && (ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) || t1_wide_bloom_worth ||
+         (large_build_l2_miss && obs_build_rows > 4096ULL && obs_probe_rows >= 16384ULL && obs_build_rows * 10ULL <= obs_probe_rows * 7ULL));
+    const bool anti_bloom_cand = !small_branch_direct && is_anti_join && bloom_keys_stable && obs_build_rows > 4096ULL && large_build_l2_miss && obs_probe_rows >= 16384ULL;
+    if (!bloom.active && !live_sip_applied && !drop_bloom_for_runtime_swap && sip_bloom_eligible && (can_prune_probe_rows || is_anti_join) &&
+        obs_probe_rows > 0ULL && obs_build_rows < obs_probe_rows && (post_bloom_cand || anti_bloom_cand)) { run_bloom_build(); }
+    bloom_useful = bloom.active && (bloom.handle.bloom_fp_pct <= 50u);
+    const bool runtime_bloom_worth = post_bloom_cand && bloom_useful;
+    const bool anti_bloom_fast_accept = anti_bloom_cand && bloom_useful;
     const bool sparse_masked_probe = probe_table.has_filter_bitmask && ((probe_table.has_filter_surviving_count &&
           probe_table.filter_surviving_count * 4ULL < probe_table.row_count) || large_build_l2_miss);
     const bool direct_probe_mask = base_direct_probe_mask && !sparse_masked_probe && !drop_bloom_for_runtime_swap;
     const TenzzaJoinBloomFilterHandle *pass_bloom = (!live_sip_applied && !drop_bloom_for_runtime_swap && bloom_useful && bloom_keys_stable &&
          obs_build_rows > 4096ULL && (runtime_bloom_worth || anti_bloom_fast_accept)) ? &bloom.handle : nullptr;
     if (!live_sip_applied && !drop_bloom_for_runtime_swap && can_prune_probe_rows && bloom_useful &&
-        !direct_probe_mask && obs_probe_rows > 0ULL && runtime_bloom_worth) {
+        (!direct_probe_mask || (is_tier1_sip && (large_build_l2_miss || t1_wide_bloom_worth))) && obs_probe_rows > 0ULL && runtime_bloom_worth) {
         std::vector<DeviceColumn> pkeys; std::vector<TenzzaColumnView> pviews; bool pkeys_ok = true;
         for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
             const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
@@ -838,7 +850,9 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
             out_table = GpuJoinProbeOp::ExecuteJoinOnTables(state, node, pt, eff_build_table, exec_opts);
         } else { out_table = GpuJoinProbeOp::ExecuteJoinOnTables(state, node, eff_build_table, pt, exec_opts); }
     };
-    if (direct_probe_mask) { dispatch_probe(probe_table, nullptr); return true; }
+    const bool post_sip_sparse = probe_table.has_filter_bitmask && probe_table.has_filter_surviving_count &&
+        probe_table.filter_surviving_count * 4ULL < probe_table.row_count;
+    if (direct_probe_mask && !post_sip_sparse) { dispatch_probe(probe_table, nullptr); return true; }
     // 7. Late-probe payload materialization avoids compacting unreferenced wide payloads.
     if (probe_table.has_filter_bitmask && probe_table.columns.size() >= 2u) {
         if (probe_table.has_filter_surviving_count && probe_table.filter_surviving_count == 0ULL) {

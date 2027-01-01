@@ -751,7 +751,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         }
         has_transient_dict_key = false;
     };
-    const bool use_j7_range = !is_tier1 && api.HasJoinRangeSortMerge() && !wide_keys && !is_mark && !use_bitmask_out &&
+    const bool use_j7_range = api.HasJoinRangeSortMerge() && !wide_keys && !is_mark && !use_bitmask_out &&
         !has_inline_residual && !probe_src.has_filter_bitmask && all_non_equi_range &&
         (variant_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE ||
          (!has_forced_join && (phys_plan_.join_dispatch == JoinDispatchKind::RangeSortMerge || num_equi == 0u)));

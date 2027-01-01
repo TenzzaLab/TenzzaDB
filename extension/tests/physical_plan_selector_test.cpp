@@ -876,15 +876,20 @@ void TestPhysicalPassManagerAndThreeRules() {
         CHECK_TRUE((scan->opt_dict_output_mask & 2ULL) == 0ULL,
                    "DictPropagation never sets bit on INTEGER column 1");
 
-        // Tier1Base -> DictPropagation suppressed & cleared
+        // Tier1Base -> format-native DictPropagation fires cleanly without Tier-2 tags
+        filt->opt_dict_output_mask = 0ULL;
+        scan->opt_dict_output_mask = 0ULL;
         PhysicalOptContext ctx_t1(hw);
         ctx_t1.execution_tier = ExecutionTier::Tier1Base;
         ctx_t1.verify_plan_invariants = true;
         pm.Run(*agg, ctx_t1);
-        CHECK_TRUE(!ContainsRule(ctx_t1.fired_rules, "DictPropagation"),
-                   "DictPropagation suppressed under Tier1Base");
-        CHECK_TRUE(filt->opt_dict_output_mask == 0ULL && scan->opt_dict_output_mask == 0ULL,
-                   "Tier1Base clears opt_dict_output_mask");
+        CHECK_TRUE(ContainsRule(ctx_t1.fired_rules, "DictPropagation"),
+                   "DictPropagation fires format-natively under Tier1Base");
+        CHECK_TRUE((filt->opt_dict_output_mask & 1ULL) != 0ULL &&
+                       (scan->opt_dict_output_mask & 1ULL) != 0ULL,
+                   "Tier1Base propagates binary VARCHAR dict mask bit 0");
+        filt->opt_dict_output_mask = 0ULL;
+        scan->opt_dict_output_mask = 0ULL;
 
         // tenzza_disable_rule via live ClientContext skips DictPropagation cleanly
         CHECK_TRUE(!con.Query("SET tenzza_disable_rule = 'DictPropagation'")->HasError(),
@@ -1772,11 +1777,11 @@ void TestAqePolicyOptimizerPipelineAndWhiteBoxJson() {
             PhysicalPlanSelectionReport rep_t1;
             CHECK_TRUE(PhysicalPlanSelector::Select(*j, in_t1, rep_t1), "Join AQE T1 Select ok");
             CHECK_TRUE(j->phys_plan.aqe_fallback.allow_side_swap == expect_swap && !j->phys_plan.aqe_fallback.allow_runtime_sip,
-                       "Tier1Base swap invariant & allow_runtime_sip == false");
+                       "Tier1Base swap invariant & unfiltered L2 build suppresses runtime SIP");
             for (size_t s = 0u; s < j->phys_plan.aqe_fallback.allowed_join_strategies.size(); ++s) {
                 const JoinStrategy js = j->phys_plan.aqe_fallback.allowed_join_strategies[s];
-                CHECK_TRUE(js != JoinStrategy::HashJoinZeroMatStar && js != JoinStrategy::HashJoinSipPushdown,
-                           "Tier1Base allowed_join_strategies excludes Tier-2 strategies");
+                CHECK_TRUE(js != JoinStrategy::HashJoinZeroMatStar,
+                           "Tier1Base allowed_join_strategies excludes HashJoinZeroMatStar");
             }
         }
         auto l = MakeSyntheticScan(502, 100000ULL, t), r = MakeSyntheticScan(503, 500ULL, t), cp = make_shared_ptr<ExecNode>();

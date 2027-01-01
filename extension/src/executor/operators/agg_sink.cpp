@@ -56,6 +56,19 @@ using namespace ops_detail;
 
 namespace {
 
+struct ScopedTier1UngroupedVariant {
+    ExecRuntimeState &st; bool active; std::string sfv, spv, spf; std::vector<std::string> sv; GpuProfileCollector *sprof;
+    ScopedTier1UngroupedVariant(ExecRuntimeState &s, bool en) : st(s), active(en), sfv(s.forced_variant), spv(s.stats.primary_variant), spf(s.stats.primary_operator_family), sv(s.stats.executed_variants), sprof(s.profiler) {
+        if (active) { st.forced_variant = "agg.u4_ungrouped"; st.profiler = nullptr; }
+    }
+    void Commit() {
+        if (!active) return;
+        st.forced_variant = sfv; st.profiler = sprof; st.stats.executed_variants = sv; st.stats.primary_variant = spv; st.stats.primary_operator_family = spf;
+        if (st.profiler) st.profiler->RecordNdvOnActiveNode(1ULL, 1ULL);
+        st.RecordVariant("agg.u4_ungrouped", "ungrouped_aggregate_scan"); active = false;
+    }
+    ~ScopedTier1UngroupedVariant() { if (active) { st.forced_variant = sfv; st.profiler = sprof; } }
+};
 static const size_t kRollingMergeBatchCount = 8u;
 static const uint64_t kOverflowRetryMinMorselRows = 65536ULL;
 
@@ -505,7 +518,7 @@ DeviceTable ExecuteSingleShotWithHints(
                 std::unordered_map<const Expression *, uint32_t, CseExprKeyHash, CseExprKeyEqual> eval_cache;
                 std::unordered_map<uint32_t, uint32_t> vlen_cache;
                 std::unordered_map<const Expression *, size_t, CseExprKeyHash, CseExprKeyEqual> fmask_cache;
-                const bool all_v_dict_liftable = !is_tier1 && state.forced_variant.empty() && input.row_count >= 4096ULL &&
+                const bool all_v_dict_liftable = state.forced_variant.empty() && input.row_count >= 4096ULL &&
                     AreAllVarcharGroupKeysDictLiftable(state, agg_node, input, nullptr, nullptr,
                         has_hints ? &hints_opt->dict_lifted_input_slot_for_key : nullptr);
 
@@ -530,13 +543,14 @@ DeviceTable ExecuteSingleShotWithHints(
                         auto cit = eval_cache.find(&ke);
                         if (cit != eval_cache.end()) { key_col = ShareColumn(work_table.columns[cit->second]); hit_cse = true; }
                     }
-                    const bool allow_dl = !is_tier1 && state.forced_variant.empty() && input.row_count >= 4096ULL &&
+                    const bool allow_dl = state.forced_variant.empty() && input.row_count >= 4096ULL &&
+                                          (!is_tier1 || IsBareColumnOrBoundRef(ke)) &&
                                           k < agg_node.output_types.size() && agg_node.output_types[k] == ke.return_type &&
                                           !((eff_opts.sec_tiebreak_flags & 0x01u) != 0u &&
                                             eff_opts.sec_tiebreak_key_idx == k && num_keys > 1u);
                     const bool want_dict_out = (k < 64u) && ((agg_node.opt_dict_output_mask & (1ULL << k)) != 0ULL);
                     const bool prefer_local_dict_two_level =
-                        (num_keys == 1u && k == 0u && state.forced_variant.empty() && !want_dict_out &&
+                        (!is_tier1 && num_keys == 1u && k == 0u && state.forced_variant.empty() && !want_dict_out &&
                          IsSingleLocalDictKeyTwoLevelCandidate(agg_node) &&
                          InputKeyIsDirectVarcharNativeRef(agg_node, input));
                     const bool lift_this_key = !prefer_local_dict_two_level && allow_dl &&
@@ -748,8 +762,8 @@ DeviceTable ExecuteSingleShotWithHints(
                                 Value::BIGINT(static_cast<int64_t>(exact_cnt)),
                                 items[i].return_type, 1ULL, state.device_id));
                         }
-                        state.RecordVariant(is_tier1 ? "agg.a4_global_hash" : "agg.a0_tree_rle",
-                                            "ungrouped_count_star");
+                        state.RecordVariant(is_tier1 ? "agg.u4_ungrouped" : "agg.a0_tree_rle",
+                                            is_tier1 ? "ungrouped_aggregate_scan" : "ungrouped_count_star");
                         state.RecordKernelLaunch(1ULL);
                         return out;
                     }
@@ -806,12 +820,15 @@ DeviceTable ExecuteSingleShotWithHints(
             GroupedAggExecOptions run_opts = eff_opts;
             if (defer_dict_topk) agg_sink_detail::ClearAggLimitOptions(run_opts);
 
+            const bool use_t1_u4 = is_tier1 && key_specs.empty() && state.forced_variant != "agg.a4_global_hash";
             if (agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
+                ScopedTier1UngroupedVariant t1_u4(state, use_t1_u4);
                 agg_sink_detail::RunMultiBatchAggSplit(state, work_table, key_specs, agg_specs,
                                                        out_agg_types, out_agg_dtypes, out_agg_vcaps,
                                                        variant_hint, run_opts, vt_ptr, out_key_cols,
                                                        out_agg_cols, res_desc,
                                                        norm_temporal_gks ? &d_rep_row_ids : nullptr);
+                if (!vt_unsupported) t1_u4.Commit();
                 if (norm_temporal_gks && !vt_unsupported) {
                     out_key_cols.clear(); out_key_cols.reserve(key_specs.size());
                     for (size_t k = 0u; k < key_specs.size(); ++k) {
@@ -846,11 +863,13 @@ DeviceTable ExecuteSingleShotWithHints(
                 const bool defer_having = deferred_having_opt && !synthetic_count && !any_nested && !run_opts.has_limit &&
                     !key_specs.empty() && !IsInsideChunkedVarcharAgg() && work_table.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
                 const bool defer_rep_keys = defer_keys || norm_temporal_gks || defer_having;
+                { ScopedTier1UngroupedVariant t1_u4(state, use_t1_u4);
                 RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
                                        out_agg_dtypes, out_agg_vcaps,
                                        wide_keys && defer_keys && state.forced_variant.empty() ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED : variant_hint, !defer_rep_keys,
                                        &run_opts, d_rep_row_ids, out_key_cols, out_agg_cols,
                                        res_desc, nullptr, nullptr, nullptr, vt_ptr);
+                if (!vt_unsupported) t1_u4.Commit(); }
                 if (defer_rep_keys && !vt_unsupported) {
                     ScopedStoreRefPinGuard work_pin(work_table, nullptr);
                     if (synthetic_count) out_agg_cols.clear();
@@ -1440,13 +1459,22 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
                 }
                 ext_pre = agg_sink_detail::ApplyProjChain(state_, wd_plan.peeled_projs, std::move(btbl)); ep = &ext_pre;
             }
+            const bool t1_ext_u4 = is_tier1 && agg_node_.groups.empty() && !agg_node_.has_grouping_sets && state_.forced_variant != "agg.a4_global_hash";
+            auto run_ext = [&](DeviceTable *inp) -> bool {
+                const bool ok = run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, inp); });
+                if (ok && t1_ext_u4) {
+                    if (!state_.stats.executed_variants.empty() && state_.stats.executed_variants.back() == "agg.a4_global_hash") state_.stats.executed_variants.pop_back();
+                    state_.RecordVariant("agg.u4_ungrouped", "ungrouped_aggregate_scan");
+                }
+                return ok;
+            };
             if (agg_node_.has_extended_aggs || agg_node_.has_grouping_sets) {
                 const bool brk = !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
                 if (!is_tier1 && !ep && !brk && IsPureCheckedWideSumAvgExtAggNode(agg_node_) && ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast, &fb)) return RetDirectResult(std::move(fast), false, cap_out);
-                if (!run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, fb_or(ep)); })) throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported grouped aggregate contract");
+                if (!run_ext(fb_or(ep))) throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported grouped aggregate contract");
                 return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
             }
-            if (run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, ep); })) return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
+            if (run_ext(ep)) return RetDirectResult(apply_ext_topk(std::move(fast)), true, cap_out);
             return ExecuteStandardAggDirect(eff_ov, cap_out, ep);
         }
     case AggDispatchKind::TzdbMetadataCountStar:
@@ -1686,8 +1714,8 @@ bool ExecuteCompressedDomainWeightedAgg(ExecRuntimeState &state, const ExecNode 
                 const bool is_cnt = (it.kind == WeightedAggKind::COUNT_STAR || it.kind == WeightedAggKind::COUNT_EXPR || it.kind == WeightedAggKind::COUNT_DISTINCT_SINGLE_SHOT);
                 one.columns.push_back(is_cnt ? MakeConstantColumnOnGpu(Value::BIGINT(0), it.orig_return_type, 1ULL, dev) : MakeAllNullColumnOnGpu(it.orig_return_type, 1ULL, dev));
             }
-            const bool is_t1_z = IsAggTier1Base(state, &phys_plan);
-            RecordExecutedAggVariantCode(state, is_t1_z ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : TENZZA_AGG_VARIANT_A0_TREE_RLE);
+            if (IsAggTier1Base(state, &phys_plan)) state.RecordVariant("agg.u4_ungrouped", "ungrouped_aggregate_scan");
+            else RecordExecutedAggVariantCode(state, TENZZA_AGG_VARIANT_A0_TREE_RLE);
             out_table = std::move(one); return true;
         }
         RecordEmptyGroupedAggVariant(state, eff_ov); out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, dev); return true;
@@ -1854,7 +1882,8 @@ bool ExecuteFixedCompRleWeightedAgg(ExecRuntimeState &state, const ExecNode &agg
             const bool is_cnt = (plan.rle_items[i].agg_op == TENZZA_AGG_OP_COUNT_STAR || plan.rle_items[i].agg_op == TENZZA_AGG_OP_COUNT);
             one.columns.push_back(is_cnt ? MakeConstantColumnOnGpu(Value::BIGINT(0), plan.rle_items[i].orig_return_type, 1ULL, dev) : MakeAllNullColumnOnGpu(plan.rle_items[i].orig_return_type, 1ULL, dev));
         }
-        agg_sink_detail::RecordExecutedAggVariantCode(state, is_tier1 ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : TENZZA_AGG_VARIANT_A0_TREE_RLE);
+        if (is_tier1) state.RecordVariant("agg.u4_ungrouped", "ungrouped_aggregate_scan");
+        else agg_sink_detail::RecordExecutedAggVariantCode(state, TENZZA_AGG_VARIANT_A0_TREE_RLE);
         out_table = std::move(one); return true;
     }
     std::unordered_map<size_t, uint32_t> slot_to_vidx; std::vector<const DeviceColumn *> eff_cols; std::vector<TenzzaColumnView> wviews;
@@ -1919,7 +1948,8 @@ bool ExecuteFixedCompRleWeightedAgg(ExecRuntimeState &state, const ExecNode &agg
         for (size_t i = 0u; i < na; ++i) fin.columns.push_back(agg_sink_detail::CastAggColToReturnType(state, std::move(oac[i]), plan.rle_items[i].orig_return_type));
     }
     if (eff_ov && eff_ov->has_limit && !is_tier1) fin = ApplyDeferredDictTopKOnGpu(state, std::move(fin), agg_node, *eff_ov, nk, agg_node.expressions.size());
-    agg_sink_detail::RecordExecutedAggVariantCode(state, (is_tier1 && res.executed_variant != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : res.executed_variant);
+    if (is_tier1 && nk == 0u && state.forced_variant != "agg.a4_global_hash") state.RecordVariant("agg.u4_ungrouped", "ungrouped_aggregate_scan");
+    else agg_sink_detail::RecordExecutedAggVariantCode(state, (is_tier1 && res.executed_variant != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : res.executed_variant);
     state.RecordKernelLaunch(1ULL); out_table = std::move(fin); return true;
 }
 

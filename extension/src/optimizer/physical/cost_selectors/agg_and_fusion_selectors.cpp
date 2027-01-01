@@ -556,8 +556,7 @@ void RunSelector3Recursive(ClientContext *client_ctx,
     }
 
     // Ungrouped aggregation:
-    //   - Tier1Base: deterministic A4GlobalHash (1-value INT32 dummy-key A4 path in GpuAggSink)
-    //     so ungrouped aggs never rely on Tier-2 A0/metadata fast paths or runtime DS flags.
+    //   - Tier1Base: general ungrouped GPU reduction (agg.u4_ungrouped; A0/metadata/U1 bypassed).
     //   - Tier2Spec: UngroupedFast (A0 Tree/RLE / MetadataCountStar / StoreFilteredCountStar).
     (void)dag_summary;
     if (node.groups.empty() && !node.has_grouping_sets) {
@@ -567,13 +566,14 @@ void RunSelector3Recursive(ClientContext *client_ctx,
                 report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant +
                                "' is a Tier-2 specialization and cannot run under Tier1Base";
             }
-            if (forced_variant == "agg.u4_ungrouped") {
+            if (forced_variant == "agg.a4_global_hash") {
+                node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
+                node.phys_plan.selected_variant = "agg.a4_global_hash";
+                aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
+            } else {
                 node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
                 node.phys_plan.selected_variant = "agg.u4_ungrouped";
                 aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
-            } else {
-                node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
-                node.phys_plan.selected_variant = "agg.a4_global_hash";
                 aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
             }
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
@@ -877,6 +877,7 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
                                        const std::string &forced_variant,
                                        bool dict_propagation_disabled,
                                        uint32_t &classified_count,
+                                       uint32_t &dict_annotated_count,
                                        int depth) {
     if (depth > kMaxAggWalkDepth) {
         return;
@@ -889,13 +890,12 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
     node.phys_plan.pipeline_stage_id = node.opt_pipeline_stage_id;
     node.phys_plan.is_pipeline_breaker =
         node.opt_is_pipeline_breaker || IsExecNodePipelineBreaker(node.kind);
-    if (tier == ExecutionTier::Tier1Base || dict_propagation_disabled) {
+    if (dict_propagation_disabled) {
         node.opt_dict_output_mask = 0ULL;
-        node.phys_plan.dict_meta.dict_output_mask = 0ULL;
-        node.phys_plan.dict_meta.dict_input_mask = 0ULL;
-        node.phys_plan.dict_meta.can_lift_agg_on_codes = false;
-        node.phys_plan.dict_meta.can_lift_join_on_codes = false;
-        node.phys_plan.dict_meta.can_lift_filter_on_codes = false;
+        node.phys_plan.dict_meta = DictPropagationMeta();
+    } else if (tier == ExecutionTier::Tier1Base) {
+        node.opt_dict_output_mask = node.phys_plan.dict_meta.dict_output_mask;
+        if (node.opt_dict_output_mask != 0ULL) ++dict_annotated_count;
     } else {
         node.phys_plan.dict_meta.dict_output_mask = node.opt_dict_output_mask;
     }
@@ -1001,7 +1001,7 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
         if (node.children[c]) {
             SyncFusionAndStageFieldsRecursive(*node.children[c], tier, forced_variant,
                                               dict_propagation_disabled, classified_count,
-                                              depth + 1);
+                                              dict_annotated_count, depth + 1);
         }
     }
 }
@@ -1038,12 +1038,12 @@ void RunSelector5FusionBoundary(ExecNode &root,
     GpuFusionBoundaryStats fb_stats;
     RunGpuFusionBoundaryPlanner(root, hw, dag_summary, tier, forced_variant, &fb_stats);
     report.pipeline_stages_sliced = fb_stats.pipeline_stages_sliced;
-    report.dict_demand_nodes_annotated =
-        (tier1_base || dict_propagation_disabled) ? 0u : fb_stats.dict_demand_nodes_annotated;
-
     uint32_t classified_nodes = 0u;
+    uint32_t t1_dict_annotated = 0u;
     SyncFusionAndStageFieldsRecursive(root, tier, forced_variant, dict_propagation_disabled,
-                                      classified_nodes, 0);
+                                      classified_nodes, t1_dict_annotated, 0);
+    report.dict_demand_nodes_annotated =
+        dict_propagation_disabled ? 0u : (tier1_base ? t1_dict_annotated : fb_stats.dict_demand_nodes_annotated);
     const uint32_t legacy_classified =
         fb_stats.fusion_scan_expr_topn +
         fb_stats.fusion_whole_stage_e5_jit + fb_stats.fusion_lean_aot;
