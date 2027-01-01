@@ -33,6 +33,25 @@ bool HasBinaryCollationLocal(const LogicalType &lt) {
     return lt.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(lt).empty();
 }
 
+uint64_t QueryLiveArbitratorHeadroomLocal(int32_t device_id) {
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    TenzzaMemoryArbitratorStats st;
+    std::memset(&st, 0, sizeof(st));
+    if (!papi.library_loaded || !papi.mem_arbitrator_stats ||
+        papi.mem_arbitrator_stats(device_id, &st) != TENZZA_PRIM_OK ||
+        st.effective_budget_bytes == 0ULL) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    uint64_t used = st.store_live_bytes;
+    used = (st.query_live_bytes > std::numeric_limits<uint64_t>::max() - used)
+               ? std::numeric_limits<uint64_t>::max()
+               : (used + st.query_live_bytes);
+    used = (st.scratch_live_bytes > std::numeric_limits<uint64_t>::max() - used)
+               ? std::numeric_limits<uint64_t>::max()
+               : (used + st.scratch_live_bytes);
+    return (st.effective_budget_bytes > used) ? (st.effective_budget_bytes - used) : 0ULL;
+}
+
 // Local RAII column pin guard for resident store references (zero executor/ dependency).
 class ScopedResidentColPin {
 public:
@@ -110,6 +129,29 @@ bool MaterializeWeightedChunkBuffersOnGpu(const ScopedLocalDictWeightsHandle &ha
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (!papi.HasDeviceMemoryApi()) {
         return false;
+    }
+    // Fail closed before allocating when live MemoryArbitrator headroom cannot fit this flat chunk.
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomLocal(device_id);
+    if (live_hr != std::numeric_limits<uint64_t>::max()) {
+        const uint64_t safe_hr = (live_hr * 3ULL) / 4ULL;
+        const uint64_t val_bytes =
+            chunk_has_nulls ? (BitmaskWordCount(chunk_rows) * sizeof(uint64_t)) : 0ULL;
+        const uint64_t per_row_meta =
+            (chunk_rows > (std::numeric_limits<uint64_t>::max() / 16ULL - 1ULL))
+                ? std::numeric_limits<uint64_t>::max()
+                : ((chunk_rows + 1ULL) * sizeof(uint32_t) + chunk_rows * sizeof(uint32_t) +
+                   chunk_rows * sizeof(int64_t));
+        const uint64_t meta_bytes =
+            (val_bytes > std::numeric_limits<uint64_t>::max() - per_row_meta)
+                ? std::numeric_limits<uint64_t>::max()
+                : (per_row_meta + val_bytes);
+        const uint64_t need_bytes =
+            (chunk_bytes > std::numeric_limits<uint64_t>::max() - meta_bytes)
+                ? std::numeric_limits<uint64_t>::max()
+                : (chunk_bytes + meta_bytes);
+        if (need_bytes > safe_hr) {
+            return false;
+        }
     }
 
     DeviceColumn vals = AllocateDeviceColumn(logical_type, TENZZA_DTYPE_VARCHAR, chunk_rows,
@@ -252,9 +294,16 @@ bool PrepareLocalDictWeightsOnGpu(const DeviceColumn &src_col,
     }
 
     if (allow_streaming) {
-        plan_out._pad[0] = 1u;
-        plan_out.out_bytes =
+        uint64_t eff_chunk =
             (stream_chunk_bytes > 0ULL) ? stream_chunk_bytes : kDefaultStreamChunkBytes;
+        const uint64_t live_hr = QueryLiveArbitratorHeadroomLocal(device_id);
+        if (live_hr != std::numeric_limits<uint64_t>::max()) {
+            const uint64_t safe_hr = (live_hr * 3ULL) / 4ULL;
+            const uint64_t chunk_cap = std::max<uint64_t>(64ULL << 10, safe_hr / 2ULL);
+            if (chunk_cap < eff_chunk) eff_chunk = chunk_cap;
+        }
+        plan_out._pad[0] = 1u;
+        plan_out.out_bytes = eff_chunk;
     }
 
     void *raw_handle = nullptr;

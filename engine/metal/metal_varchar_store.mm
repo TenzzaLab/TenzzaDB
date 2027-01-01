@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -42,15 +43,36 @@ namespace {
 
 using StoreKey = std::tuple<uint64_t, uint64_t, uint32_t>;
 
+struct VarcharPinState {
+    bool userPinned = false;
+    uint32_t guardPinCount = 0u;
+    bool isPinned() const noexcept { return userPinned || (guardPinCount > 0u); }
+};
+
 struct VarcharStore {
     std::mutex mutex;
     uint64_t lruClock = 0;
     std::map<StoreKey, std::shared_ptr<VarcharEntry>> columns;
+    std::map<StoreKey, VarcharPinState> pinStates;
 };
 
 VarcharStore &store() {
     static VarcharStore instance;
     return instance;
+}
+
+void installVarcharLocked(VarcharStore &st, const StoreKey &sk, std::shared_ptr<VarcharEntry> entry) {
+    entry->lastUsed = m8::nextStoreLruTick();
+    if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
+    if (auto pit = st.pinStates.find(sk); pit != st.pinStates.end()) {
+        entry->pinned = pit->second.isPinned();
+    } else if (auto prev = st.columns.find(sk); prev != st.columns.end() && prev->second && prev->second->pinned) {
+        VarcharPinState ps;
+        ps.userPinned = true;
+        st.pinStates[sk] = ps;
+        entry->pinned = true;
+    }
+    st.columns[sk] = std::move(entry);
 }
 
 constexpr uint32_t kMaxDictCard = 65536u;
@@ -435,9 +457,7 @@ void installVarcharEntry(TenzzaColKey key, std::shared_ptr<VarcharEntry> entry, 
     {
         auto &st = store();
         std::lock_guard lock(st.mutex);
-        entry->lastUsed = m8::nextStoreLruTick();
-        if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
-        st.columns[{key.table_hash, key.row_count, key.col_idx}] = std::move(entry);
+        installVarcharLocked(st, {key.table_hash, key.row_count, key.col_idx}, std::move(entry));
     }
     m8::noteCompressedSegsLoaded(compSegsDelta, layout);
 }
@@ -552,6 +572,7 @@ void varcharClearAll() {
     auto &st = store();
     std::lock_guard lock(st.mutex);
     st.columns.clear();
+    st.pinStates.clear();
 }
 
 uint64_t varcharResidentBytes() {
@@ -571,13 +592,16 @@ uint64_t varcharInvalidateTable(uint64_t tableHash) {
         freed += kv.second->residentBytes;
         return true;
     });
+    std::erase_if(st.pinStates, [&](const auto &kv) {
+        return std::get<0>(kv.first) == tableHash;
+    });
     return freed;
 }
 
 uint64_t varcharSetTablePinned(uint64_t tableHash, const uint32_t *colIds, uint32_t numCols, int32_t pinned) {
     auto &st = store();
     std::lock_guard lock(st.mutex);
-    uint64_t bytes = 0;
+    uint64_t matched = 0u;
     for (auto &kv : st.columns) {
         if (std::get<0>(kv.first) != tableHash) continue;
         if (numCols && colIds) {
@@ -586,10 +610,21 @@ uint64_t varcharSetTablePinned(uint64_t tableHash, const uint32_t *colIds, uint3
                 if (colIds[i] == std::get<2>(kv.first)) { match = true; break; }
             if (!match) continue;
         }
-        kv.second->pinned = pinned != 0;
-        if (pinned) bytes += kv.second->residentBytes;
+        ++matched;
+        VarcharPinState &ps = st.pinStates[kv.first];
+        if (pinned == 2) {
+            if (ps.guardPinCount < std::numeric_limits<uint32_t>::max()) ++ps.guardPinCount;
+            kv.second->lastUsed = m8::nextStoreLruTick();
+        } else if (pinned == -2) {
+            if (ps.guardPinCount > 0u) --ps.guardPinCount;
+        } else {
+            ps.userPinned = (pinned != 0);
+            if (pinned != 0) kv.second->lastUsed = m8::nextStoreLruTick();
+        }
+        kv.second->pinned = ps.isPinned();
+        if (!kv.second->pinned) st.pinStates.erase(kv.first);
     }
-    return bytes;
+    return matched;
 }
 
 uint64_t varcharPinnedBytes() {
@@ -628,6 +663,7 @@ uint64_t varcharEvictUnpinned(uint64_t bytesNeeded) {
             freed += it->second->residentBytes + (it->second->softCache ? it->second->softCache->totalBytes() : 0ull);
             ++count;
             evicted.push_back(std::move(it->second));
+            st.pinStates.erase(it->first);
             st.columns.erase(it);
             if (freed >= bytesNeeded) break;
         }
@@ -842,9 +878,7 @@ int dictBuilderFinish(void *raw) try {
     {
         auto &st = store();
         std::lock_guard stLock(st.mutex);
-        entry->lastUsed = m8::nextStoreLruTick();
-        if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
-        st.columns[{b->key.table_hash, b->key.row_count, b->key.col_idx}] = std::move(entry);
+        installVarcharLocked(st, {b->key.table_hash, b->key.row_count, b->key.col_idx}, std::move(entry));
     }
     return 0;
 } catch (...) { return -1; }
@@ -1127,9 +1161,7 @@ int uploadVarcharFlat(TenzzaColKey key, const uint8_t *bytes, uint64_t nbytes,
     {
         auto &st = store();
         std::lock_guard lock(st.mutex);
-        entry->lastUsed = m8::nextStoreLruTick();
-        if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
-        st.columns[{key.table_hash, key.row_count, key.col_idx}] = std::move(entry);
+        installVarcharLocked(st, {key.table_hash, key.row_count, key.col_idx}, std::move(entry));
     }
     return 0;
 } catch (...) { return -1; }

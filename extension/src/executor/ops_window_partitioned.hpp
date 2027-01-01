@@ -67,6 +67,7 @@ private:
 #ifdef TENZZA_PACKED_VARCHAR_130
         api = NativeEngineBackend::FastGpuColumnStoreAPI();
         if (!api || !api->set_table_pinned) { api = nullptr; return; }
+        pinned_cols.reserve(tbl.columns.size());
         for (size_t c = 0u; c < tbl.columns.size(); ++c) {
             const bool pinnable = tbl.columns[c].IsGpuColumnStoreRef() ||
                                   (tbl.columns[c].IsTransientDict() && tbl.columns[c].ref_table_hash != 0ULL);

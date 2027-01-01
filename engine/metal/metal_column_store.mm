@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -59,9 +60,12 @@ struct FixedColumn {
     std::shared_ptr<StoreBuf> lazyFlat;
     std::map<int32_t, std::shared_ptr<StoreBuf>> widened;
     uint64_t bytes = 0;
-    bool pinned = false;
+    bool pinned = false;      // Cached invariant: userPinned || (guardPinCount > 0u)
+    bool userPinned = false;
+    uint32_t guardPinCount = 0u;
     uint64_t lastUsed = 0;
     uint64_t lastQueryEpoch = 0;
+    void syncPinnedFlag() noexcept { pinned = userPinned || (guardPinCount > 0u); }
 };
 
 using FixedKey = std::tuple<uint64_t, uint64_t, U32>;
@@ -161,7 +165,13 @@ int uploadFixed(TenzzaColKey key, const void *data, int32_t width, const uint8_t
         std::lock_guard lock(store.mutex);
         column->lastUsed = m8::nextStoreLruTick();
         if (uint64_t ep = m8::activeQueryEpoch()) column->lastQueryEpoch = ep;
-        store.columns[{key.table_hash, rows, key.col_idx}] = std::move(column);
+        const FixedKey fk{key.table_hash, rows, key.col_idx};
+        if (auto prev = store.columns.find(fk); prev != store.columns.end() && prev->second) {
+            column->userPinned = prev->second->userPinned;
+            column->guardPinCount = prev->second->guardPinCount;
+            column->syncPinnedFlag();
+        }
+        store.columns[fk] = std::move(column);
     }
     gLastColLayout.store(TENZZA_COL_FIXED, std::memory_order_relaxed);
     return 0;
@@ -305,7 +315,13 @@ int installGpuFixedColumn(TenzzaColKey key, void *&dFlatInOut, size_t flatBytes,
         std::lock_guard lock(store.mutex);
         column->lastUsed = m8::nextStoreLruTick();
         if (uint64_t ep = m8::activeQueryEpoch()) column->lastQueryEpoch = ep;
-        store.columns[{key.table_hash, totalRows, key.col_idx}] = std::move(column);
+        const FixedKey fk{key.table_hash, totalRows, key.col_idx};
+        if (auto prev = store.columns.find(fk); prev != store.columns.end() && prev->second) {
+            column->userPinned = prev->second->userPinned;
+            column->guardPinCount = prev->second->guardPinCount;
+            column->syncPinnedFlag();
+        }
+        store.columns[fk] = std::move(column);
     }
     noteCompressedSegsLoaded(compSegsDelta, reportedLayout);
     return 0;
@@ -716,7 +732,8 @@ const TenzzaColumnStoreAPI *residentStore() {
             return 0;
         };
         result.set_table_pinned = [](uint64_t hash, const uint32_t *colIds, uint32_t numCols,
-                                     int32_t pinned, uint64_t *pinnedOut) {
+                                     int32_t pinned, uint64_t *pinnedOut) -> int {
+            uint64_t matched = 0u;
             {
                 auto &store = fixedStore();
                 std::lock_guard lock(store.mutex);
@@ -728,12 +745,24 @@ const TenzzaColumnStoreAPI *residentStore() {
                             if (colIds[i] == std::get<2>(entry.first)) { match = true; break; }
                         if (!match) continue;
                     }
-                    entry.second->pinned = (pinned != 0);
+                    ++matched;
+                    if (pinned == 2) {
+                        if (entry.second->guardPinCount < std::numeric_limits<uint32_t>::max()) {
+                            ++entry.second->guardPinCount;
+                        }
+                        entry.second->lastUsed = m8::nextStoreLruTick();
+                    } else if (pinned == -2) {
+                        if (entry.second->guardPinCount > 0u) --entry.second->guardPinCount;
+                    } else {
+                        entry.second->userPinned = (pinned != 0);
+                        if (pinned != 0) entry.second->lastUsed = m8::nextStoreLruTick();
+                    }
+                    entry.second->syncPinnedFlag();
                 }
             }
-            (void)m8::varcharSetTablePinned(hash, colIds, numCols, pinned);
+            matched += m8::varcharSetTablePinned(hash, colIds, numCols, pinned);
             if (pinnedOut) *pinnedOut = m8::pinnedStoreBytes();
-            return 0;
+            return (pinned == 2) ? (matched > 0u ? 1 : 0) : 0;
         };
         result.pinned_bytes = []() -> uint64_t {
             return m8::pinnedStoreBytes();

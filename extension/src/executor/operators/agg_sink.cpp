@@ -1664,7 +1664,11 @@ bool ExecuteCompressedDomainWeightedAgg(ExecRuntimeState &state, const ExecNode 
     bool streaming = false, zero_rows = false;
     if (is_nref) {
         const uint64_t cap = wplan.all_decomposable ? ((btbl.row_count > 1ULL) ? (btbl.row_count / 2ULL + 1ULL) : 1ULL) : (btbl.row_count / 4ULL);
-        if (!PrepareLocalDictWeightsOnGpu(src, d_fm, btbl.row_count, cap, wplan.all_decomposable, 384ULL << 20, lplan, lhandle, dev) || lplan.out_rows > active_rows / 2ULL) return false;
+        const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(dev);
+        const uint64_t stream_cap = IsHeadroomKnown(live_hr)
+            ? std::min<uint64_t>(384ULL << 20, std::max<uint64_t>(64ULL << 10, ((live_hr * 3ULL) / 4ULL) / 2ULL))
+            : (384ULL << 20);
+        if (!PrepareLocalDictWeightsOnGpu(src, d_fm, btbl.row_count, cap, wplan.all_decomposable, stream_cap, lplan, lhandle, dev) || lplan.out_rows > active_rows / 2ULL) return false;
         if (!lplan.out_rows) zero_rows = true;
         else if (lplan._pad[0] == 1u) { if (!wplan.all_decomposable) return false; streaming = true; }
         else if (!MaterializeLocalDictWeightsSingleShotOnGpu(lhandle, lplan, src.logical_type, dev, single_ch)) return false;
