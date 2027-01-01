@@ -334,12 +334,17 @@ __device__ __forceinline__ uint32_t WaveFindOrInsertGroup(GroupHashSlot *ht_slot
                                                           uint32_t *d_num_groups_inserted,
                                                           uint32_t *d_group_overflow) {
     if (num_group_keys == 0u) return 0u;
+    if (tenzza_dev_atomic_load_u32(d_group_overflow) != 0u) return kQueueEmptySentinel;
     const uint64_t h = WaveHashGroupKey(keys, valid_mask, num_group_keys, fd_stripped_mask);
     const uint32_t active_mask = ~fd_stripped_mask;
     uint32_t probe = 0u;
+    uint32_t spins = 0u;
     bool done = false;
     uint32_t found_slot = kQueueEmptySentinel;
     while (!done && probe < ht_cap) {
+        if ((spins++ & 31u) == 0u && tenzza_dev_atomic_load_u32(d_group_overflow) != 0u) {
+            return kQueueEmptySentinel;
+        }
         const uint32_t slot = (static_cast<uint32_t>(h) + probe) & ht_mask;
         GroupHashSlot *gs = &ht_slots[slot];
         const uint32_t cur = tenzza_dev_atomic_load_u32(&gs->state);
@@ -366,6 +371,7 @@ __device__ __forceinline__ uint32_t WaveFindOrInsertGroup(GroupHashSlot *ht_slot
                 const uint32_t prev_cnt = atomicAdd(d_num_groups_inserted, 1u);
                 if (prev_cnt + 1u > max_groups) {
                     tenzza_dev_atomic_store_u32(d_group_overflow, 1u);
+                    return kQueueEmptySentinel;
                 }
                 found_slot = slot;
                 done = true;
@@ -378,9 +384,10 @@ __device__ __forceinline__ uint32_t WaveFindOrInsertGroup(GroupHashSlot *ht_slot
     return found_slot;
 }
 
+template <bool IsSmem = false>
 __device__ __forceinline__ void WaveAtomicAddF64(uint64_t *addr, double val) {
     auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
+    unsigned long long old_val = IsSmem ? atomicAdd(uaddr, 0ULL) : *uaddr;
     unsigned long long assumed = 0ULL;
     do {
         assumed = old_val;
@@ -391,10 +398,10 @@ __device__ __forceinline__ void WaveAtomicAddF64(uint64_t *addr, double val) {
     } while (assumed != old_val);
 }
 
-template <typename IntT, bool IsMax>
+template <typename IntT, bool IsMax, bool IsSmem = false>
 __device__ __forceinline__ void WaveAtomicMinMaxInt(uint64_t *addr, IntT val) {
     auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
+    unsigned long long old_val = IsSmem ? atomicAdd(uaddr, 0ULL) : *uaddr;
     while (IsMax ? (val > static_cast<IntT>(old_val)) : (val < static_cast<IntT>(old_val))) {
         const unsigned long long assumed = old_val;
         old_val = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(val));
@@ -402,12 +409,13 @@ __device__ __forceinline__ void WaveAtomicMinMaxInt(uint64_t *addr, IntT val) {
     }
 }
 
+template <bool IsSmem = false>
 __device__ __forceinline__ void WaveAtomicMinMaxF64(uint64_t *addr, double val, bool is_max) {
     const double canon = tenzza::common::semantics::CanonicalizeNaNF64(val);
     const uint64_t new_bits = tenzza::common::semantics::DoubleToBits(canon);
     const uint64_t new_key = tenzza::common::semantics::DoubleSignPreservingOrderKey(canon);
     auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
-    unsigned long long old_val = *uaddr;
+    unsigned long long old_val = IsSmem ? atomicAdd(uaddr, 0ULL) : *uaddr;
     while (true) {
         const uint64_t cur_bits = static_cast<uint64_t>(old_val);
         bool replace = (cur_bits == kUnusedF64Sentinel);
@@ -423,6 +431,7 @@ __device__ __forceinline__ void WaveAtomicMinMaxF64(uint64_t *addr, double val, 
     }
 }
 
+template <bool IsSmem = false>
 __device__ __forceinline__ void WaveAccumulateAggSlot(uint64_t *dst_lo,
                                                       int64_t *dst_hi,
                                                       uint32_t *dst_nn,
@@ -454,31 +463,31 @@ __device__ __forceinline__ void WaveAccumulateAggSlot(uint64_t *dst_lo,
             break;
         }
         case TENZZA_GPUSCHED_AGG_SUM_F64:
-            WaveAtomicAddF64(&dst_lo[idx], fv);
+            WaveAtomicAddF64<IsSmem>(&dst_lo[idx], fv);
             atomicAdd(&dst_nn[idx], 1u);
             break;
         case TENZZA_GPUSCHED_AGG_MIN_I64:
             if ((agg.flags & kWaveAggFlagInputU64) != 0u) {
-                WaveAtomicMinMaxInt<uint64_t, false>(&dst_lo[idx], static_cast<uint64_t>(iv));
+                WaveAtomicMinMaxInt<uint64_t, false, IsSmem>(&dst_lo[idx], static_cast<uint64_t>(iv));
             } else {
-                WaveAtomicMinMaxInt<int64_t, false>(&dst_lo[idx], iv);
+                WaveAtomicMinMaxInt<int64_t, false, IsSmem>(&dst_lo[idx], iv);
             }
             atomicAdd(&dst_nn[idx], 1u);
             break;
         case TENZZA_GPUSCHED_AGG_MAX_I64:
             if ((agg.flags & kWaveAggFlagInputU64) != 0u) {
-                WaveAtomicMinMaxInt<uint64_t, true>(&dst_lo[idx], static_cast<uint64_t>(iv));
+                WaveAtomicMinMaxInt<uint64_t, true, IsSmem>(&dst_lo[idx], static_cast<uint64_t>(iv));
             } else {
-                WaveAtomicMinMaxInt<int64_t, true>(&dst_lo[idx], iv);
+                WaveAtomicMinMaxInt<int64_t, true, IsSmem>(&dst_lo[idx], iv);
             }
             atomicAdd(&dst_nn[idx], 1u);
             break;
         case TENZZA_GPUSCHED_AGG_MIN_F64:
-            WaveAtomicMinMaxF64(&dst_lo[idx], fv, false);
+            WaveAtomicMinMaxF64<IsSmem>(&dst_lo[idx], fv, false);
             atomicAdd(&dst_nn[idx], 1u);
             break;
         case TENZZA_GPUSCHED_AGG_MAX_F64:
-            WaveAtomicMinMaxF64(&dst_lo[idx], fv, true);
+            WaveAtomicMinMaxF64<IsSmem>(&dst_lo[idx], fv, true);
             atomicAdd(&dst_nn[idx], 1u);
             break;
         default:

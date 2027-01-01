@@ -7,6 +7,8 @@
 
 #include "plan/func_alias_canonical.hpp"
 #include "planner/expr_program_lowerer.hpp"
+#include "storage/row_group_pruner.hpp"
+#include "storage/tzdb_rg_tristate_prune.hpp"
 #include "storage/tzdb_subpage.hpp"
 #include "storage/tzdb_table_function.hpp"
 
@@ -73,15 +75,23 @@ bool HasNonBinaryCollation(const LogicalType &lt) {
     return !c.empty() && c != "binary" && c != "posix" && c != "c";
 }
 bool IsTzdbVarcharDictEligible(const TzdbTableHandle &tz, uint32_t cidx) {
-    if (cidx >= tz.num_cols() || tz.ColumnHasRefChunks(cidx)) return false;
+    if (cidx >= tz.num_cols() || tz.rg_count() == 0u || tz.ColumnHasRefChunks(cidx)) return false;
     const LogicalType &lt = tz.duckdb_types()[cidx];
     if (lt.id() != LogicalTypeId::VARCHAR || HasNonBinaryCollation(lt)) return false;
+    uint64_t sum_ents = 0ULL, total_uncomp = 0ULL;
     for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
         const auto &ch = tz.chunk(cidx, rg);
-        if (ch.validity_mode == TZDB_VAL_ALL_NULL) continue;
+        if (ch.row_count == 0u || ch.validity_mode == TZDB_VAL_ALL_NULL) continue;
         if (ch.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM &&
             ch.inner_codec != TZDB_INNER_VARCHAR_SORTED_FC_DICT &&
             ch.inner_codec != TZDB_INNER_VARCHAR_CONSTANT) return false;
+        uint64_t de = (ch.zone_map.distinct_count > 0ULL) ? ch.zone_map.distinct_count
+                                                          : static_cast<uint64_t>(ch.extra_u32_0);
+        if (de == 0ULL) de = (ch.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) ? 1ULL : static_cast<uint64_t>(ch.row_count);
+        if (de > 65536ULL) return false;
+        sum_ents += de;
+        total_uncomp += ch.uncompressed_bytes;
+        if (sum_ents > 524288ULL || total_uncomp > (256ULL << 20)) return false;
     }
     return true;
 }
@@ -910,7 +920,175 @@ bool ProbeGpuSchedulerTzdbFootprint(ClientContext &ctx, const ExecNode &root, Gp
     const bool is_join = (b->kind == ExecNodeKind::COMPARISON_JOIN);
     if (!(is_join ? probe_join(*b) : probe_chain(*agg.children[0]))) return false;
 
-    bool all_zm = (!is_join && agg.groups.empty() && !having && !lim && !ord), all_cs = all_zm;
+    auto col_has_zm_minmax = [&](uint32_t cidx) -> bool {
+        const TzdbTableHandle &tz = *out.tz_handle;
+        for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
+            const uint32_t rc = tz.row_count(rg);
+            if (rc == 0u) continue;
+            const TzdbRgZoneMap &zm = tz.chunk(cidx, rg).zone_map;
+            if (!zm.has_min_max && zm.null_count < rc) return false;
+        }
+        return true;
+    };
+    auto preds_all_metadata_only = [&](const ExecNode &subroot, bool allow_filtered_count_star) -> bool {
+        const TzdbTableHandle &tz = *out.tz_handle;
+        std::vector<const ExecNode *> chain; const ExecNode *cur = &subroot;
+        for (int s = 0; cur && s < 128; ++s) {
+            chain.push_back(cur);
+            if (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) break;
+            if ((cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER) && cur->children.size() == 1u && cur->children[0]) { cur = cur->children[0].get(); continue; }
+            return false;
+        }
+        if (chain.empty() || (chain.back()->kind != ExecNodeKind::SEQ_SCAN && chain.back()->kind != ExecNodeKind::DIRECT_STORAGE_SCAN)) return false;
+        const ExecNode &scan = *chain.back();
+        const bool ds = (scan.kind == ExecNodeKind::DIRECT_STORAGE_SCAN);
+        const auto &cids = (ds && !scan.direct_storage.column_ids.empty()) ? scan.direct_storage.column_ids : scan.column_ids;
+        const auto &pids = (ds && !scan.direct_storage.projection_ids.empty()) ? scan.direct_storage.projection_ids : scan.projection_ids;
+        const TableFilterSet *tfs = (ds && scan.direct_storage.table_filters) ? scan.direct_storage.table_filters.get() : scan.table_filters.get();
+        const bool use_proj = !pids.empty() && (scan.table_function.projection_pushdown || pids.size() == scan.output_bindings.size());
+        constexpr idx_t kSynthTbl = 0xFFFFFFFDu;
+        std::vector<StoreColSpec> specs(tz.num_cols()); vector<ColumnBinding> sbinds; sbinds.reserve(tz.num_cols());
+        for (uint32_t c = 0u; c < tz.num_cols(); ++c) {
+            specs[c].cidx = c; specs[c].logical_type = tz.duckdb_types()[c];
+            specs[c].is_varchar = (tz.duckdb_types()[c].id() == LogicalTypeId::VARCHAR);
+            sbinds.push_back(ColumnBinding(kSynthTbl, c));
+        }
+        std::unordered_map<uint64_t, uint32_t> b2c;
+        for (size_t i = 0u; i < scan.output_bindings.size(); ++i) {
+            const idx_t rel = use_proj ? (i < pids.size() ? pids[i] : DConstants::INVALID_INDEX) : static_cast<idx_t>(i);
+            if (rel >= cids.size() || cids[rel].IsEmptyColumn() || cids[rel].IsRowIdColumn() || cids[rel].IsVirtualColumn()) continue;
+            const uint32_t cidx = static_cast<uint32_t>(cids[rel].GetPrimaryIndex());
+            if (cidx < tz.num_cols()) b2c[PackBindKey(scan.output_bindings[i])] = cidx;
+        }
+        std::function<bool(unique_ptr<Expression> &, const vector<ColumnBinding> &)> rw_to_synth =
+            [&](unique_ptr<Expression> &e, const vector<ColumnBinding> &cb) -> bool {
+                if (!e) return false;
+                const auto cls = e->GetExpressionClass();
+                if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
+                    ColumnBinding b;
+                    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+                        const auto &cr = e->Cast<BoundColumnRefExpression>();
+                        if (cr.depth != 0) return false;
+                        b = cr.binding;
+                    } else {
+                        const idx_t idx = e->Cast<BoundReferenceExpression>().index;
+                        if (idx >= cb.size()) return false;
+                        b = cb[idx];
+                    }
+                    auto it = b2c.find(PackBindKey(b));
+                    if (it == b2c.end()) return false;
+                    e = make_uniq<BoundColumnRefExpression>(tz.duckdb_types()[it->second], ColumnBinding(kSynthTbl, it->second));
+                    return true;
+                }
+                bool ok = true;
+                ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &ch) { if (ok && !rw_to_synth(ch, cb)) ok = false; });
+                return ok;
+            };
+        vector<unique_ptr<Expression>> preds;
+        if (tfs) {
+            for (auto it = tfs->filters.begin(); it != tfs->filters.end(); ++it) {
+                if (!it->second || it->first >= cids.size() || cids[it->first].IsRowIdColumn() || cids[it->first].IsVirtualColumn() || cids[it->first].IsEmptyColumn()) return false;
+                const uint32_t cidx = static_cast<uint32_t>(cids[it->first].GetPrimaryIndex());
+                if (cidx >= tz.num_cols()) return false;
+                const TableFilter *tfp = it->second.get();
+                while (tfp && tfp->filter_type == TableFilterType::OPTIONAL_FILTER) tfp = tfp->Cast<OptionalFilter>().child_filter.get();
+                if (!tfp) continue;
+                auto fe = tfp->ToExpression(BoundColumnRefExpression(tz.duckdb_types()[cidx], ColumnBinding(kSynthTbl, cidx)));
+                if (!fe) return false;
+                preds.push_back(std::move(fe));
+            }
+        }
+        for (size_t e = 0u; e < scan.expressions.size(); ++e) {
+            if (!scan.expressions[e]) continue;
+            auto cp = scan.expressions[e]->Copy();
+            if (!rw_to_synth(cp, scan.output_bindings)) return false;
+            preds.push_back(std::move(cp));
+        }
+        for (size_t idx = chain.size() - 1u; idx > 0u; --idx) {
+            const ExecNode &node = *chain[idx - 1u], &child = *chain[idx];
+            if (node.kind == ExecNodeKind::FILTER) {
+                for (size_t e = 0u; e < node.expressions.size(); ++e) {
+                    if (!node.expressions[e]) continue;
+                    auto cp = node.expressions[e]->Copy();
+                    if (!rw_to_synth(cp, child.output_bindings)) return false;
+                    preds.push_back(std::move(cp));
+                }
+                if (!node.projection_map.empty()) {
+                    std::unordered_map<uint64_t, uint32_t> nb;
+                    for (size_t p = 0u; p < node.projection_map.size() && p < node.output_bindings.size(); ++p) {
+                        const idx_t si = node.projection_map[p];
+                        if (si < child.output_bindings.size()) {
+                            auto it = b2c.find(PackBindKey(child.output_bindings[si]));
+                            if (it != b2c.end()) nb[PackBindKey(node.output_bindings[p])] = it->second;
+                        }
+                    }
+                    b2c.swap(nb);
+                }
+            } else if (node.kind == ExecNodeKind::PROJECTION) {
+                std::unordered_map<uint64_t, uint32_t> nb;
+                for (size_t p = 0u; p < node.expressions.size() && p < node.output_bindings.size(); ++p) {
+                    if (!node.expressions[p]) continue;
+                    const auto cls = node.expressions[p]->GetExpressionClass();
+                    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
+                        ColumnBinding b;
+                        if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+                            const auto &cr = node.expressions[p]->Cast<BoundColumnRefExpression>();
+                            if (cr.depth != 0) continue;
+                            b = cr.binding;
+                        } else {
+                            const idx_t si = node.expressions[p]->Cast<BoundReferenceExpression>().index;
+                            if (si >= child.output_bindings.size()) continue;
+                            b = child.output_bindings[si];
+                        }
+                        auto it = b2c.find(PackBindKey(b));
+                        if (it != b2c.end()) nb[PackBindKey(node.output_bindings[p])] = it->second;
+                    }
+                }
+                b2c.swap(nb);
+            }
+        }
+        if (preds.empty()) return true;
+        TzdbRgTriStateResult ts;
+        if (ClassifyTzdbRgsTriStateStoreExprs(tz, specs, sbinds, preds, ts) && ts.all_surviving_match()) return true;
+        if (allow_filtered_count_star && tz.has_agg_stats() && preds.size() == 1u && preds[0] &&
+            preds[0]->GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
+            const auto &cmp = preds[0]->Cast<BoundComparisonExpression>();
+            const Expression *lhs = cmp.left.get(), *rhs = cmp.right.get();
+            bool flip = false;
+            if (lhs && rhs && lhs->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                rhs->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                std::swap(lhs, rhs); flip = true;
+            }
+            if (lhs && rhs && lhs->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                rhs->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const auto &cr = lhs->Cast<BoundColumnRefExpression>();
+                const Value &cv = rhs->Cast<BoundConstantExpression>().value;
+                const uint32_t cidx = static_cast<uint32_t>(cr.binding.column_index);
+                int64_t cval = 0LL; double dfv = 0.0; uint32_t flg = 0u;
+                if (cr.binding.table_index == kSynthTbl && cidx < tz.num_cols() && !cv.IsNull() &&
+                    !IsFloatSqlType(tz.duckdb_types()[cidx]) &&
+                    ExtractFixedValueForPred(cv, tz.duckdb_types()[cidx], cval, dfv, flg)) {
+                    RgPredOp rop = RG_PRED_UNKNOWN_KEEP;
+                    const ExpressionType et = cmp.GetExpressionType();
+                    if (et == ExpressionType::COMPARE_EQUAL) rop = RG_PRED_EQ;
+                    else if (et == ExpressionType::COMPARE_NOTEQUAL) rop = RG_PRED_NE;
+                    else if (et == ExpressionType::COMPARE_LESSTHAN) rop = flip ? RG_PRED_GT : RG_PRED_LT;
+                    else if (et == ExpressionType::COMPARE_LESSTHANOREQUALTO) rop = flip ? RG_PRED_GE : RG_PRED_LE;
+                    else if (et == ExpressionType::COMPARE_GREATERTHAN) rop = flip ? RG_PRED_LT : RG_PRED_GT;
+                    else if (et == ExpressionType::COMPARE_GREATERTHANOREQUALTO) rop = flip ? RG_PRED_LE : RG_PRED_GE;
+                    uint64_t matched = 0ULL; uint32_t pruned_rgs = 0u;
+                    if (rop != RG_PRED_UNKNOWN_KEEP &&
+                        RowGroupPruner::ComputeFilteredCountTzdb(tz, cidx, tz.duckdb_types()[cidx], rop, cval, matched, pruned_rgs)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    bool all_zm = (!is_join && agg.groups.empty() && !having && !lim && !ord);
+    bool all_count_star = true;
     bool has_ext = (having != nullptr) || (lim && lim->has_offset && lim->offset_val > 0);
     const Expression *first_comp = nullptr; bool stage_ok = !((ord && ord->orders.size() != 1u) || (is_join && (ord || lim)));
     for (size_t g = 0u; g < agg.groups.size() && stage_ok; ++g) {
@@ -922,13 +1100,28 @@ bool ProbeGpuSchedulerTzdbFootprint(ClientContext &ctx, const ExecNode &root, Gp
         } else if (!IsFixedScalarType(agg.groups[g]->return_type)) stage_ok = false;
     }
     for (size_t i = 0u; i < agg.expressions.size(); ++i) {
-        if (!agg.expressions[i] || agg.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) { all_zm = all_cs = stage_ok = false; break; }
+        if (!agg.expressions[i] || agg.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) { all_zm = stage_ok = false; break; }
         const auto &ba = agg.expressions[i]->Cast<BoundAggregateExpression>(); const std::string cn = CanonicalFuncName(ba);
-        if (ba.IsDistinct() || ba.filter || (ba.order_bys && !ba.order_bys->orders.empty())) stage_ok = false;
+        if (ba.IsDistinct() || ba.filter || (ba.order_bys && !ba.order_bys->orders.empty())) { all_zm = stage_ok = false; }
         if (cn == "count_star" || (cn == "count" && ba.children.empty())) continue;
-        all_cs = false;
+        all_count_star = false;
         const bool is_ref = (ba.children.size() == 1u && ba.children[0] && (ba.children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF || ba.children[0]->GetExpressionClass() == ExpressionClass::BOUND_REF));
-        if (!((cn == "min" || cn == "max") && is_ref)) all_zm = false;
+        if (all_zm) {
+            ResolvedColSource zrs;
+            const bool ref_ok = is_ref && ResolveExprToColSource(*ba.children[0], bm, agg.children[0]->output_bindings, zrs) && !zrs.has_shell_delta;
+            if (!ref_ok) {
+                all_zm = false;
+            } else if (cn == "count") {
+                // ZoneMap null_count always resolves COUNT(col) without chunk reads.
+            } else if (cn == "min" || cn == "max") {
+                if (!col_has_zm_minmax(zrs.tzdb_col_idx)) all_zm = false;
+            } else if ((cn == "sum" || cn == "sum_no_overflow" || cn == "avg") && out.tz_handle->has_agg_stats() &&
+                       !IsFloatSqlType(zrs.src_type) && zrs.src_type.id() != LogicalTypeId::VARCHAR) {
+                // Opt-in AGG_STATS resolves SUM/AVG over fixed non-float types without chunk reads.
+            } else {
+                all_zm = false;
+            }
+        }
         if (!stage_ok) continue;
         if ((cn != "count" && cn != "sum" && cn != "sum_no_overflow" && cn != "min" && cn != "max" && cn != "avg") || ba.children.size() != 1u || !ba.children[0]) { stage_ok = false; continue; }
         if (!is_join) {
@@ -941,7 +1134,7 @@ bool ProbeGpuSchedulerTzdbFootprint(ClientContext &ctx, const ExecNode &root, Gp
             } else if (cn != "count" && !IsFixedScalarType(rs.src_type)) stage_ok = false;
         }
     }
-    if ((!out.has_preds && all_zm) || (out.has_preds && all_cs && out.tz_handle->has_agg_stats() && out.required_tzdb_cols.size() <= 1u)) out.is_metadata_only_agg = true;
+    if (all_zm && (!out.has_preds || preds_all_metadata_only(*agg.children[0], all_count_star))) out.is_metadata_only_agg = true;
     if (stage_ok) { out.has_stage_ir_ext = has_ext; out.candidate_route = is_join ? GpuSchedulerRouteKind::GpuSipProbe : GpuSchedulerRouteKind::GpuScanAgg; }
     return true;
 }

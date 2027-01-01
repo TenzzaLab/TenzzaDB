@@ -13,6 +13,7 @@
 #include "abi/primitives_loader.hpp"
 #include "common/config_flags.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "planner/gpu_scheduler_lowerer.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/tzdb_gpu_rg_loader.hpp"
@@ -213,10 +214,13 @@ bool DecodeColdVarcharDictColToGpu(const TzdbTableHandle &tz, uint32_t cidx, int
     dict_out.push_back(std::string());
     std::unordered_map<std::string, uint32_t> s2c; s2c.emplace(std::string(), 0u);
     std::vector<uint32_t> h_codes(static_cast<size_t>(total_rows), 0xFFFFFFFFu);
+    bool dict_cap_exceeded = false; uint64_t dict_bytes = 0ULL;
     auto intern = [&](const char *p, size_t len) -> uint32_t {
         if (len == 0u) return 0u;
         std::string s(p, len); auto it = s2c.find(s); if (it != s2c.end()) return it->second;
-        const uint32_t nc = static_cast<uint32_t>(dict_out.size()); s2c.emplace(s, nc); dict_out.push_back(std::move(s)); return nc;
+        if (dict_out.size() >= 65536u || dict_bytes + len > (16ULL << 20)) { dict_cap_exceeded = true; return 0xFFFFFFFFu; }
+        const uint32_t nc = static_cast<uint32_t>(dict_out.size());
+        dict_bytes += len; s2c.emplace(s, nc); dict_out.push_back(std::move(s)); return nc;
     };
     for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
         const TzdbChunkDesc &ch = tz.chunk(cidx, rg); const uint64_t r0 = tz.row_start(rg); const uint32_t rcnt = tz.row_count(rg);
@@ -227,7 +231,8 @@ bool DecodeColdVarcharDictColToGpu(const TzdbTableHandle &tz, uint32_t cidx, int
         if (used_d && dec.dict_vec) {
             const auto *dstr = FlatVector::GetData<string_t>(*dec.dict_vec); const auto &dval = FlatVector::Validity(*dec.dict_vec);
             std::vector<uint32_t> remap(dec.dict_entries, 0xFFFFFFFFu);
-            for (uint32_t e = 1u; e < dec.dict_entries; ++e) if (dval.RowIsValid(e)) remap[e] = intern(dstr[e].GetData(), dstr[e].GetSize());
+            for (uint32_t e = 1u; e < dec.dict_entries && !dict_cap_exceeded; ++e) if (dval.RowIsValid(e)) remap[e] = intern(dstr[e].GetData(), dstr[e].GetSize());
+            if (dict_cap_exceeded) return false;
             for (uint32_t r = 0u; r < rcnt && r < dec.codes.size(); ++r) h_codes[static_cast<size_t>(r0 + r)] = (dec.codes[r] < remap.size()) ? remap[dec.codes[r]] : 0xFFFFFFFFu;
         } else {
             std::vector<uint32_t> offs; std::vector<uint8_t> bytes; std::vector<uint64_t> vbits;
@@ -235,6 +240,7 @@ bool DecodeColdVarcharDictColToGpu(const TzdbTableHandle &tz, uint32_t cidx, int
             for (uint32_t r = 0u; r < rcnt; ++r) {
                 if (!vbits.empty() && !((vbits[r >> 6u] >> (r & 63u)) & 1ULL)) continue;
                 h_codes[static_cast<size_t>(r0 + r)] = intern(reinterpret_cast<const char *>(bytes.data() + offs[r]), offs[r + 1u] - offs[r]);
+                if (dict_cap_exceeded) return false;
             }
         }
     }
@@ -264,7 +270,8 @@ bool MaterializeWarmVarcharDictCol(const TzdbTableHandle &tz, uint32_t cidx, int
     if (sapi.expr_eval_transient_dict_string(&sv, &op, 1u, 0u, &dv, &owns, dev_i32) != TENZZA_EXPR_OK ||
         !AdoptIdentityTransientDictView(ref, sv, dv, owns, tz.total_rows(), dev_i32, col_out)) return false;
     const uint32_t m = col_out.dict_cardinality;
-    if (m == 0u || col_out.offsets.Empty() || col_out.lengths.Empty()) return false;
+    if (m == 0u || m > 65536u || col_out.byte_count > (16ULL << 20) ||
+        col_out.offsets.Empty() || col_out.lengths.Empty()) return false;
     std::vector<uint32_t> h_offs(static_cast<size_t>(m) + 1u, 0u), h_lens(m, 0u);
     col_out.offsets.CopyToHost(h_offs.data(), h_offs.size() * 4ULL); col_out.lengths.CopyToHost(h_lens.data(), h_lens.size() * 4ULL);
     std::vector<char> h_chars(static_cast<size_t>(col_out.byte_count));
@@ -280,6 +287,12 @@ TenzzaColumnView BuildWarmColumnView(const DeviceColumn &col) {
         v.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT; v.d_dict_codes = col.DictCodesPtr();
         v.d_offs = col.offsets.Empty() ? nullptr : col.offsets.As<uint32_t>(); v.d_lens = col.lengths.Empty() ? nullptr : col.lengths.As<uint32_t>();
         v.d_data = col.data.Empty() ? nullptr : col.data.Data(); v.byte_count = col.byte_count; v.dict_cardinality = col.dict_cardinality; v.has_nulls = 1u;
+        return v;
+    }
+    if (col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+        v.storage_kind = TENZZA_STORAGE_FIXED_COMP_REF;
+        v.store_table_hash = col.ref_table_hash; v.store_table_rows = col.ref_table_rows;
+        v.store_col_idx = col.ref_col_idx; v.has_nulls = col.has_nulls ? 1u : 0u;
         return v;
     }
     v.storage_kind = TENZZA_STORAGE_FLAT; v.d_data = col.data.Empty() ? nullptr : col.data.Data();
@@ -374,9 +387,11 @@ bool IngestColdColsToStore(const PrimitivesApiTable &papi, int32_t dev_i32, cons
 }
 
 uint32_t EstimateInitialMaxGroups(const GpuSchedulerLoweredPlan &plan, uint64_t total_rows, uint32_t ng,
-                                  uint32_t na, uint64_t live_budget, uint32_t &full_mg_out) {
+                                  uint32_t na, uint64_t live_budget, uint32_t &full_mg_out,
+                                  bool *proven_low_card_out = nullptr) {
+    if (proven_low_card_out) *proven_low_card_out = false;
     full_mg_out = ComputeSafeScanAggMaxGroups(total_rows, ng, na, live_budget);
-    if (ng == 0u) return 1u;
+    if (ng == 0u) { if (proven_low_card_out) *proven_low_card_out = true; return 1u; }
     if (ng == 1u && plan.tz_handle && !plan.group_key_outs[0].is_from_build && !plan.group_key_outs[0].is_varchar_dict) {
         const TzdbTableHandle &tz = *plan.tz_handle; const uint32_t cidx = plan.group_key_outs[0].tzdb_col_idx;
         bool ok = (tz.rg_count() > 0u), is_u = false;
@@ -391,7 +406,10 @@ uint32_t EstimateInitialMaxGroups(const GpuSchedulerLoweredPlan &plan, uint64_t 
         }
         if (ok) {
             const uint64_t span = is_u ? (umx >= umn ? umx - umn : 65536ULL) : (mx >= mn ? static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn) : 65536ULL);
-            if (span < 65536ULL) return std::min<uint32_t>(full_mg_out, std::max<uint32_t>(64u, static_cast<uint32_t>(span + 2ULL)));
+            if (span < 65536ULL) {
+                if (proven_low_card_out) *proven_low_card_out = true;
+                return std::min<uint32_t>(full_mg_out, std::max<uint32_t>(64u, static_cast<uint32_t>(span + 2ULL)));
+            }
         }
     }
     return std::min<uint32_t>(full_mg_out, 16384u);
@@ -421,9 +439,16 @@ bool PopulateColdColsAndRunWarmStage(const PrimitivesApiTable &papi, const PoolK
     DeviceTable wtbl; wtbl.row_count = total_rows; wtbl.device_id = dev_i32; std::vector<size_t> wf_slots;
     for (size_t wi = 0u; wi < warm_slots.size(); ++wi) {
         const size_t slot = warm_slots[wi]; const uint32_t cidx = plan.warm_tzdb_cols[slot];
-        if (tz.duckdb_types()[cidx].id() == LogicalTypeId::VARCHAR) { if (!MaterializeWarmVarcharDictCol(tz, cidx, dev_i32, cols[slot], vdicts[slot])) { cols.clear(); return false; } }
-        else { TenzzaDType dt = TENZZA_DTYPE_I64; if (!TryMapLogicalTypeToBridgeDType(tz.duckdb_types()[cidx], dt)) { cols.clear(); return false; }
-               wtbl.columns.push_back(MakeStoreRefColumn(tz.duckdb_types()[cidx], dt, TENZZA_STORAGE_FIXED_COMP_REF, tz.table_hash(), total_rows, cidx, TzdbColHasNulls(tz, cidx), dev_i32)); wf_slots.push_back(slot); }
+        const LogicalType &lt = tz.duckdb_types()[cidx];
+        if (lt.id() == LogicalTypeId::VARCHAR) {
+            if (!MaterializeWarmVarcharDictCol(tz, cidx, dev_i32, cols[slot], vdicts[slot])) { cols.clear(); return false; }
+        } else {
+            TenzzaDType pdt = TENZZA_DTYPE_I64, bdt = TENZZA_DTYPE_I64;
+            if (!ResolveTzdbIngestDTypes(lt, tz, cidx, pdt, bdt)) { cols.clear(); return false; }
+            DeviceColumn sref = MakeStoreRefColumn(lt, bdt, TENZZA_STORAGE_FIXED_COMP_REF, tz.table_hash(), total_rows, cidx, TzdbColHasNulls(tz, cidx), dev_i32);
+            if (pdt == bdt) { cols[slot] = std::move(sref); }
+            else { wtbl.columns.push_back(std::move(sref)); wf_slots.push_back(slot); }
+        }
     }
     if (!wf_slots.empty()) { EnsureTableFlatOnGpu(wtbl, dev_i32); for (size_t k = 0u; k < wf_slots.size(); ++k) cols[wf_slots[k]] = std::move(wtbl.columns[k]); }
     for (size_t k = 0u; k < plan.group_key_outs.size(); ++k) if (plan.group_key_outs[k].is_varchar_dict) {
@@ -431,24 +456,36 @@ bool PopulateColdColsAndRunWarmStage(const PrimitivesApiTable &papi, const PoolK
         plan.group_key_outs[k].varchar_dict_strings = vdicts[ws];
     }
 
-    std::vector<TenzzaColumnView> views(C); for (size_t i = 0u; i < C; ++i) views[i] = BuildWarmColumnView(cols[i]);
+    DeviceTable pin_tbl; pin_tbl.row_count = total_rows; pin_tbl.device_id = dev_i32; pin_tbl.columns = std::move(cols);
+    std::vector<TenzzaColumnView> views(C); for (size_t i = 0u; i < C; ++i) views[i] = BuildWarmColumnView(pin_tbl.columns[i]);
     TenzzaTableDesc tdesc{static_cast<uint32_t>(C), 0u, total_rows, views.data()};
     const uint32_t ng = static_cast<uint32_t>(plan.group_key_outs.size()), na = static_cast<uint32_t>(plan.warm_agg_specs.size());
     const uint32_t eflags = pop_any ? TENZZA_SCHED_STAGE_FLAG_STREAM_POPULATE : TENZZA_SCHED_STAGE_FLAG_NONE;
-    uint32_t full_mg = 1u, cur_mg = EstimateInitialMaxGroups(plan, total_rows, ng, na, live_budget, full_mg);
-    bool ran = false;
-    for (int pass = 0; pass < 2; ++pass) {
-        ran = RunGpuSchedAttempt(papi, pkey, cfg, dev_i32, live_budget, [&](uint64_t h) {
-            bufs_out.Allocate(ng, na, cur_mg);
-            TenzzaGpuSchedScanAggDesc sd; FillGpuSchedWarmScanAggDesc(plan, query_id, cancel_tok, cur_mg, bufs_out, sd);
-            TenzzaGpuSchedulerStageReq req;
-            FillStageReqCommon(plan, is_tier1, TENZZA_MORSEL_WARM_STORE_REF, TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE, &sd, sizeof(sd), plan.warm_stage_ir_blob, ingest_h, eflags, dev_i32, &tdesc, cur_mg, req);
-            sres_out = {}; return papi.gpu_scheduler_exec_stage(h, &req, &sres_out);
-        }, rc_out);
-        if (!ran || rc_out != TENZZA_PRIM_ERR_OVERFLOW || cur_mg >= full_mg) break;
-        cur_mg = full_mg;
+    uint32_t full_mg = 1u; bool proven_low_card = false;
+    uint32_t cur_mg = EstimateInitialMaxGroups(plan, total_rows, ng, na, live_budget, full_mg, &proven_low_card);
+    // High-NDV warm LIMIT queries over large resident tables (>16M rows) without a ZoneMap-proven
+    // low-cardinality key domain benefit directly from CpuScheduler A7 BloomTopK / A5 radix paths
+    // rather than overflowing WarmMorselAggWaveKernel twice.
+    if (!do_populate_cold && ng > 0u && total_rows > 16000000ULL && plan.limit_k > 0u && !proven_low_card) {
+        pin_tbl.columns.clear();
+        return false;
     }
-    cols.clear();
+    bool ran = false;
+    {
+        ops_detail::ScopedStoreRefPinGuard warm_pin_guard(pin_tbl, nullptr);
+        for (int pass = 0; pass < 2; ++pass) {
+            ran = RunGpuSchedAttempt(papi, pkey, cfg, dev_i32, live_budget, [&](uint64_t h) {
+                bufs_out.Allocate(ng, na, cur_mg);
+                TenzzaGpuSchedScanAggDesc sd; FillGpuSchedWarmScanAggDesc(plan, query_id, cancel_tok, cur_mg, bufs_out, sd);
+                TenzzaGpuSchedulerStageReq req;
+                FillStageReqCommon(plan, is_tier1, TENZZA_MORSEL_WARM_STORE_REF, TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE, &sd, sizeof(sd), plan.warm_stage_ir_blob, ingest_h, eflags, dev_i32, &tdesc, cur_mg, req);
+                sres_out = {}; return papi.gpu_scheduler_exec_stage(h, &req, &sres_out);
+            }, rc_out);
+            if (!ran || rc_out != TENZZA_PRIM_ERR_OVERFLOW || cur_mg >= full_mg) break;
+            cur_mg = full_mg;
+        }
+    }
+    pin_tbl.columns.clear();
     if (!ran) return false;
     if (rc_out == TENZZA_PRIM_OK && pop_any) { sres_out.populated_rgs = tz.rg_count(); sres_out.populated_bytes = comm_b; }
     return true;

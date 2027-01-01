@@ -1341,6 +1341,7 @@ inline bool InnerCodecNeedsHostMutation(uint8_t inner_codec, const uint8_t *raw,
     switch (inner_codec) {
         case TZDB_INNER_RLE:
         case TZDB_INNER_DELTA_FOR_BP:
+        case TZDB_INNER_ALP:
             return true;
         case TZDB_INNER_BYTE_SPLIT: {
             if (raw == nullptr || len < sizeof(TzdbInnerByteSplitHeader)) return true;
@@ -1814,6 +1815,7 @@ inline bool AssembleExtSqeItem(const ExtSqePlanItem &pl, SpanPtrFn &&span_ptr,
         const bool maybe_mutates = (cm.inner_codec == TZDB_INNER_RLE ||
                                     cm.inner_codec == TZDB_INNER_DELTA_FOR_BP ||
                                     cm.inner_codec == TZDB_INNER_BYTE_SPLIT ||
+                                    cm.inner_codec == TZDB_INNER_ALP ||
                                     cm.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM);
         if (!maybe_mutates) {
             uint64_t dec_bytes = 0ULL;

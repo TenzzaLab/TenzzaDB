@@ -883,6 +883,8 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                 }
 
                 for (uint32_t r = tid; r < sp_rows; r += blockDim.x) {
+                    if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u ||
+                        tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) break;
                     if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
                     const uint32_t row_in_rg = sp_info.sp_row_start + r;
 
@@ -910,7 +912,7 @@ __global__ void ScanAggWaveWorkerKernel(ScanAggKernelState *st,
                         st->ht_slots, st->ht_cap, st->ht_mask, st->num_group_keys, st->max_groups,
                         gkeys, gvalid_mask, st->fd_stripped_mask, &st->num_groups_inserted,
                         &st->group_overflow);
-                    if (gslot == kQueueEmptySentinel) continue;
+                    if (gslot == kQueueEmptySentinel) break;
 
                     uint32_t cidx = kQueueEmptySentinel;
                     if (use_smem) {

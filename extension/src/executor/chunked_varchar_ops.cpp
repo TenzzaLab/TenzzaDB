@@ -21,6 +21,7 @@
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "tenzza_storage_api.h"
 #include "tenzza_string_api.h"
@@ -393,6 +394,9 @@ bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const ExecNode &
     const size_t nk = an.groups.size(), na = an.expressions.size();
     std::vector<uint8_t> used; CollectChunkUsedCols(base, pc, &an, used);
     ExecNode pnode, mnode; pnode.kind = mnode.kind = ExecNodeKind::AGGREGATE;
+    pnode.phys_plan.execution_tier = an.phys_plan.execution_tier;
+    mnode.phys_plan.execution_tier = an.phys_plan.execution_tier;
+    pnode.has_agg_filters = an.has_agg_filters;
     for (size_t k = 0u; k < nk; ++k) {
         pnode.groups.push_back(an.groups[k]->Copy()); mnode.groups.push_back(make_uniq<BoundReferenceExpression>(an.output_types[k], k));
         pnode.output_types.push_back(an.output_types[k]); mnode.output_types.push_back(an.output_types[k]);
@@ -914,7 +918,12 @@ bool ExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state, const ExecNod
     std::vector<ChunkAggSpecInfo> infos;
     if (AnalyzeDecomposableAggs(an, infos)) return ExecutePureDecomposableChunkedAgg(state, an, pc, base, infos, out_table);
     if (an.groups.empty() && ExecuteUngroupedChunkedWithDistinct(state, an, pc, base, out_table)) return true;
-    if (!pc.empty() || an.has_grouping_sets || an.has_extended_aggs || an.expressions.empty()) return false;
+    if (!pc.empty() || an.has_grouping_sets || an.has_extended_aggs || an.expressions.empty() ||
+        NodeHasM4GeneralAggregates(an) || NeedsCustomDistinctAggExec(an)) return false;
+    if (base.has_filter_bitmask &&
+        (base.filter_bitmask.Empty() || base.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))) {
+        return false;
+    }
     const size_t nk = an.groups.size(), na = an.expressions.size();
     std::vector<size_t> di, ndi; std::vector<ChunkAggSpecInfo> dinfos;
     for (size_t a = 0u; a < na; ++a) {
@@ -928,16 +937,57 @@ bool ExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state, const ExecNod
         }
     }
     if (di.empty() || ndi.empty()) return false;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (papi.device_sync) (void)papi.device_sync(state.device_id);
+    std::vector<uint8_t> all_used; CollectChunkUsedCols(base, pc, &an, all_used);
+    ScopedStoreRefPinGuard pin_all(base, all_used);
+    ScopedSuppressDagCseGuard no_cse(state);
+    DeviceBuffer resolved_ids; const int32_t *d_act_ids = nullptr; uint64_t act_rows = base.row_count;
+    if (base.has_filter_bitmask) {
+        if (base.row_count == 0ULL) {
+            act_rows = 0ULL;
+        } else {
+            if (!papi.HasCorePrimitives() || papi.select_nonzero == nullptr) return false;
+            resolved_ids.Allocate(std::max<uint64_t>(1ULL, base.row_count) * sizeof(uint32_t), state.device_id);
+            CheckPrimStatus(papi.select_nonzero(nullptr, base.filter_bitmask.As<uint64_t>(), base.row_count,
+                                                resolved_ids.As<uint32_t>(), &act_rows, state.device_id),
+                            "MixedChunkedAgg:select_nonzero");
+            state.RecordKernelLaunch(1ULL);
+            d_act_ids = resolved_ids.As<int32_t>();
+        }
+        if (act_rows == 0ULL) {
+            if (nk > 0u) { out_table = gpu_micro::MakeEmptySchemaTable(an.output_types, an.output_bindings, state.device_id); return true; }
+            vector<LogicalType> bt; bt.reserve(base.columns.size());
+            for (size_t c = 0u; c < base.columns.size(); ++c) bt.push_back(base.columns[c].logical_type);
+            out_table = ExecuteAggregateNodeOnTable(state, an, gpu_micro::MakeEmptySchemaTable(bt, base.bindings, state.device_id));
+            return true;
+        }
+    }
     auto mk_sub = [&](const std::vector<size_t> &idx) {
         ExecNode s; s.kind = ExecNodeKind::AGGREGATE;
+        s.phys_plan.execution_tier = an.phys_plan.execution_tier;
         for (size_t k = 0u; k < nk; ++k) { s.groups.push_back(an.groups[k]->Copy()); s.output_types.push_back(an.output_types[k]); s.output_bindings.push_back(ColumnBinding(0, k)); }
-        for (size_t i = 0u; i < idx.size(); ++i) { s.expressions.push_back(an.expressions[idx[i]]->Copy()); s.output_types.push_back(an.output_types[nk + idx[i]]); s.output_bindings.push_back(ColumnBinding(0, nk + i)); }
+        for (size_t i = 0u; i < idx.size(); ++i) {
+            const auto &orig_a = an.expressions[idx[i]]->Cast<BoundAggregateExpression>();
+            if (orig_a.filter) s.has_agg_filters = true;
+            s.expressions.push_back(an.expressions[idx[i]]->Copy()); s.output_types.push_back(an.output_types[nk + idx[i]]); s.output_bindings.push_back(ColumnBinding(0, nk + i));
+        }
         return s;
     };
     ExecNode ndn = mk_sub(ndi), dn = mk_sub(di); DeviceTable rnd, rd;
-    try { rnd = ExecuteAggregateNodeOnTable(state, ndn, ShareTable(base)); } catch (const FlatVarcharOverflowException &) { return false; }
-    if (!ExecutePureDecomposableChunkedAgg(state, dn, {}, base, dinfos, rd)) return false;
-    if (rnd.row_count != rd.row_count) throw InternalException("[OWNER:EXECUTOR_EXEC] Mixed chunked aggregate group count mismatch");
+    DeviceTable ndn_in = ShareTable(base);
+    if (base.has_filter_bitmask) {
+        ndn_in.has_filter_surviving_count = true;
+        ndn_in.filter_surviving_count = act_rows;
+        ndn_in.filter_surviving_row_ids = resolved_ids.Share();
+    }
+    try { rnd = ExecuteAggregateNodeOnTable(state, ndn, std::move(ndn_in)); } catch (const FlatVarcharOverflowException &) { return false; }
+    if (papi.device_sync) (void)papi.device_sync(state.device_id);
+    if (!ExecutePureDecomposableChunkedAgg(state, dn, {}, base, dinfos, rd, 1u, 0u, d_act_ids, act_rows)) return false;
+    if (rnd.row_count != rd.row_count) {
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Mixed chunked aggregate group count mismatch (rnd=" +
+                                std::to_string(rnd.row_count) + ", rd=" + std::to_string(rd.row_count) + ")");
+    }
     if (nk > 0u && rd.row_count > 1ULL) {
         auto sort_k = [&](const ExecNode &sn, DeviceTable t) {
             ExecNode o; o.kind = ExecNodeKind::ORDER_BY; o.output_types = sn.output_types; o.output_bindings = sn.output_bindings;

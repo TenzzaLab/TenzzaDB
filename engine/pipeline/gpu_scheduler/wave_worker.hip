@@ -22,6 +22,7 @@
 #include "runtime/memory_arbitrator.hpp"
 #include "runtime/primitives_internal.hpp"
 #include "runtime/stream_scoped_buf.hpp"
+#include "storage/column_store_internal.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -94,7 +95,8 @@ constexpr uint32_t kWarmStageBlockThreads = 256u;
 constexpr uint32_t kWarmStageGridBlocks = 256u;
 constexpr uint32_t kWarmMorselRows = 65536u;
 constexpr uint32_t kWarmSmemAggCap = 128u;
-constexpr uint32_t kWarmSmemMaxAggs = 8u;
+constexpr uint32_t kWarmSmemMaxAggs = 7u;
+constexpr unsigned long long kWarmSmemEmptyKey64 = 0x8000000000000000ULL;
 constexpr uint32_t kWaveStageBlobMagic = 0x57535A54u; /* "TZSW" */
 
 struct WaveStageBlobHeader {
@@ -318,18 +320,273 @@ static __device__ __noinline__ bool EvalWarmE3PredRow(
     return (r.valid != 0u) && (r.val != 0ULL);
 }
 
+__device__ __forceinline__ uint64_t WarmInitAggFillLo(const WaveAggSpec &agg) {
+    const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
+    if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_I64) {
+        return is_u64 ? 0xFFFFFFFFFFFFFFFFULL : static_cast<uint64_t>(0x7FFFFFFFFFFFFFFFLL);
+    }
+    if (agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_I64) {
+        return is_u64 ? 0ULL : static_cast<uint64_t>(0x8000000000000000ULL);
+    }
+    if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_F64 || agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_F64) {
+        return kUnusedF64Sentinel;
+    }
+    return 0ULL;
+}
+
+__device__ __forceinline__ void WarmRegAccumOne(uint64_t &r_lo,
+                                                int64_t &r_hi,
+                                                uint32_t &r_nn,
+                                                const WaveAggSpec &agg,
+                                                bool is_signed,
+                                                int64_t iv,
+                                                double fv) {
+    switch (agg.agg_op) {
+        case TENZZA_GPUSCHED_AGG_COUNT_STAR:
+        case TENZZA_GPUSCHED_AGG_COUNT_COL:
+            ++r_lo;
+            break;
+        case TENZZA_GPUSCHED_AGG_SUM_I128: {
+            const uint64_t add_lo = static_cast<uint64_t>(iv);
+            const int64_t add_hi = (is_signed && iv < 0LL) ? -1LL : 0LL;
+            const uint64_t next_lo = r_lo + add_lo;
+            r_hi += add_hi + ((next_lo < r_lo) ? 1LL : 0LL);
+            r_lo = next_lo;
+            ++r_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_SUM_F64: {
+            const double nxt = (r_nn == 0u)
+                ? tenzza::common::semantics::CanonicalizeNaNF64(fv)
+                : tenzza::common::semantics::CanonicalizeNaNF64(
+                      tenzza::common::semantics::BitsToDouble(r_lo) + fv);
+            r_lo = tenzza::common::semantics::DoubleToBits(nxt);
+            ++r_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_MIN_I64: {
+            const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
+            if (r_nn == 0u || (is_u64 ? (static_cast<uint64_t>(iv) < r_lo)
+                                      : (iv < static_cast<int64_t>(r_lo)))) {
+                r_lo = static_cast<uint64_t>(iv);
+            }
+            ++r_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_MAX_I64: {
+            const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
+            if (r_nn == 0u || (is_u64 ? (static_cast<uint64_t>(iv) > r_lo)
+                                      : (iv > static_cast<int64_t>(r_lo)))) {
+                r_lo = static_cast<uint64_t>(iv);
+            }
+            ++r_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_MIN_F64:
+        case TENZZA_GPUSCHED_AGG_MAX_F64: {
+            const double canon = tenzza::common::semantics::CanonicalizeNaNF64(fv);
+            const uint64_t new_bits = tenzza::common::semantics::DoubleToBits(canon);
+            if (r_nn == 0u) {
+                r_lo = new_bits;
+            } else {
+                const uint64_t nk = tenzza::common::semantics::DoubleSignPreservingOrderKey(canon);
+                const uint64_t ck = tenzza::common::semantics::DoubleSignPreservingOrderKey(
+                    tenzza::common::semantics::BitsToDouble(r_lo));
+                const bool is_max = (agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_F64);
+                if (is_max ? (nk > ck) : (nk < ck)) r_lo = new_bits;
+            }
+            ++r_nn;
+            break;
+        }
+        default: break;
+    }
+}
+
+__device__ __forceinline__ void WarmCombinePartialPair(uint64_t &d_lo,
+                                                       int64_t &d_hi,
+                                                       uint32_t &d_nn,
+                                                       uint64_t o_lo,
+                                                       int64_t o_hi,
+                                                       uint32_t o_nn,
+                                                       const WaveAggSpec &agg) {
+    if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR || agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL) {
+        d_lo += o_lo;
+        return;
+    }
+    if (o_nn == 0u) return;
+    switch (agg.agg_op) {
+        case TENZZA_GPUSCHED_AGG_SUM_I128: {
+            const uint64_t next_lo = d_lo + o_lo;
+            d_hi += o_hi + ((next_lo < d_lo) ? 1LL : 0LL);
+            d_lo = next_lo;
+            d_nn += o_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_SUM_F64: {
+            if (d_nn == 0u) d_lo = o_lo;
+            else {
+                const double sum = tenzza::common::semantics::CanonicalizeNaNF64(
+                    tenzza::common::semantics::BitsToDouble(d_lo) +
+                    tenzza::common::semantics::BitsToDouble(o_lo));
+                d_lo = tenzza::common::semantics::DoubleToBits(sum);
+            }
+            d_nn += o_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_MIN_I64: {
+            const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
+            if (d_nn == 0u || (is_u64 ? (o_lo < d_lo)
+                                      : (static_cast<int64_t>(o_lo) < static_cast<int64_t>(d_lo)))) {
+                d_lo = o_lo;
+            }
+            d_nn += o_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_MAX_I64: {
+            const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
+            if (d_nn == 0u || (is_u64 ? (o_lo > d_lo)
+                                      : (static_cast<int64_t>(o_lo) > static_cast<int64_t>(d_lo)))) {
+                d_lo = o_lo;
+            }
+            d_nn += o_nn;
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_MIN_F64:
+        case TENZZA_GPUSCHED_AGG_MAX_F64: {
+            if (d_nn == 0u) {
+                d_lo = o_lo;
+            } else {
+                const uint64_t ok = tenzza::common::semantics::DoubleSignPreservingOrderKey(
+                    tenzza::common::semantics::BitsToDouble(o_lo));
+                const uint64_t dk = tenzza::common::semantics::DoubleSignPreservingOrderKey(
+                    tenzza::common::semantics::BitsToDouble(d_lo));
+                const bool is_max = (agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_F64);
+                if (is_max ? (ok > dk) : (ok < dk)) d_lo = o_lo;
+            }
+            d_nn += o_nn;
+            break;
+        }
+        default: break;
+    }
+}
+
+__device__ __forceinline__ void WarmFlushPartialToGlobal(uint64_t *g_lo,
+                                                         int64_t *g_hi,
+                                                         uint32_t *g_nn,
+                                                         uint32_t gidx,
+                                                         const WaveAggSpec &agg,
+                                                         uint64_t src_lo,
+                                                         int64_t src_hi,
+                                                         uint32_t src_nn) {
+    if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR || agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL) {
+        if (src_lo != 0ULL) {
+            atomicAdd(reinterpret_cast<unsigned long long *>(&g_lo[gidx]),
+                      static_cast<unsigned long long>(src_lo));
+        }
+        return;
+    }
+    if (src_nn == 0u) return;
+    switch (agg.agg_op) {
+        case TENZZA_GPUSCHED_AGG_SUM_I128: {
+            const unsigned long long old_lo = atomicAdd(
+                reinterpret_cast<unsigned long long *>(&g_lo[gidx]),
+                static_cast<unsigned long long>(src_lo));
+            const int64_t hi_delta = src_hi +
+                ((static_cast<uint64_t>(old_lo) + src_lo < static_cast<uint64_t>(old_lo)) ? 1LL : 0LL);
+            if (hi_delta != 0LL) {
+                atomicAdd(reinterpret_cast<unsigned long long *>(&g_hi[gidx]),
+                          static_cast<unsigned long long>(hi_delta));
+            }
+            atomicAdd(&g_nn[gidx], src_nn);
+            break;
+        }
+        case TENZZA_GPUSCHED_AGG_SUM_F64:
+            WaveAtomicAddF64(&g_lo[gidx], tenzza::common::semantics::BitsToDouble(src_lo));
+            atomicAdd(&g_nn[gidx], src_nn);
+            break;
+        case TENZZA_GPUSCHED_AGG_MIN_I64:
+            if ((agg.flags & kWaveAggFlagInputU64) != 0u)
+                WaveAtomicMinMaxInt<uint64_t, false>(&g_lo[gidx], src_lo);
+            else
+                WaveAtomicMinMaxInt<int64_t, false>(&g_lo[gidx], static_cast<int64_t>(src_lo));
+            atomicAdd(&g_nn[gidx], src_nn);
+            break;
+        case TENZZA_GPUSCHED_AGG_MAX_I64:
+            if ((agg.flags & kWaveAggFlagInputU64) != 0u)
+                WaveAtomicMinMaxInt<uint64_t, true>(&g_lo[gidx], src_lo);
+            else
+                WaveAtomicMinMaxInt<int64_t, true>(&g_lo[gidx], static_cast<int64_t>(src_lo));
+            atomicAdd(&g_nn[gidx], src_nn);
+            break;
+        case TENZZA_GPUSCHED_AGG_MIN_F64:
+            WaveAtomicMinMaxF64(&g_lo[gidx], tenzza::common::semantics::BitsToDouble(src_lo), false);
+            atomicAdd(&g_nn[gidx], src_nn);
+            break;
+        case TENZZA_GPUSCHED_AGG_MAX_F64:
+            WaveAtomicMinMaxF64(&g_lo[gidx], tenzza::common::semantics::BitsToDouble(src_lo), true);
+            atomicAdd(&g_nn[gidx], src_nn);
+            break;
+        default: break;
+    }
+}
+
 // Zero-I/O persistent work-stealing wave kernel over VRAM ReadyMorselQueue + DeviceMorselSlot[].
 __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
                                         MappedProgressTail *progress_tail,
                                         const volatile uint32_t *d_cancel_flag) {
     const uint32_t tid = threadIdx.x;
+    const uint32_t num_gkeys = st->num_group_keys;
+    const uint32_t num_aggs = st->num_aggs;
+    const uint32_t fd_stripped = st->fd_stripped_mask;
+    const bool use_ungrouped_reg = (num_gkeys == 0u && num_aggs <= kWarmSmemMaxAggs);
+    const bool use_grouped_smem = (num_gkeys > 0u && num_aggs <= kWarmSmemMaxAggs);
+    const bool use_smem_1key = (use_grouped_smem && num_gkeys == 1u && (fd_stripped & 1u) == 0u);
+
     __shared__ uint32_t s_slot;
-    __shared__ uint32_t s_use_smem;
+    __shared__ uint32_t s_try_smem;
     __shared__ DeviceMorselSlot s_ms;
-    __shared__ uint32_t s_gslot[kWarmSmemAggCap];
+    __shared__ uint32_t s_kstate[kWarmSmemAggCap];
+    __shared__ uint32_t s_kvalid[kWarmSmemAggCap];
+    __shared__ unsigned long long s_keys[kWarmSmemAggCap][kMaxGroupKeys];
     __shared__ uint64_t s_agg_lo[kWarmSmemMaxAggs * kWarmSmemAggCap];
     __shared__ int64_t  s_agg_hi[kWarmSmemMaxAggs * kWarmSmemAggCap];
     __shared__ uint32_t s_agg_nn[kWarmSmemMaxAggs * kWarmSmemAggCap];
+
+    uint64_t reg_lo[kWarmSmemMaxAggs];
+    int64_t  reg_hi[kWarmSmemMaxAggs];
+    uint32_t reg_nn[kWarmSmemMaxAggs];
+
+    if (use_ungrouped_reg) {
+        for (uint32_t a = 0u; a < num_aggs; ++a) {
+            reg_lo[a] = WarmInitAggFillLo(st->aggs[a]);
+            reg_hi[a] = 0LL;
+            reg_nn[a] = 0u;
+        }
+    } else if (use_grouped_smem) {
+        if (use_smem_1key) {
+            for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) {
+                s_keys[c][0] = kWarmSmemEmptyKey64;
+            }
+        } else {
+            for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) {
+                s_kstate[c] = 0u;
+                s_kvalid[c] = 0u;
+                for (uint32_t k = 0u; k < num_gkeys; ++k) s_keys[c][k] = 0ULL;
+            }
+        }
+        for (uint32_t a = 0u; a < num_aggs; ++a) {
+            const uint64_t fill_lo = WarmInitAggFillLo(st->aggs[a]);
+            const uint32_t base = a * kWarmSmemAggCap;
+            for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) {
+                s_agg_lo[base + c] = fill_lo;
+                s_agg_hi[base + c] = 0LL;
+                s_agg_nn[base + c] = 0u;
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t active_vmask = ~fd_stripped;
+    unsigned long long cta_local_matched = 0ULL;
 
     while (true) {
         if (tid == 0u) {
@@ -342,20 +599,19 @@ __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
                 ReadyMorselQueueTryPop(&st->ready_morsel_q, popped, &st->device_abort_seen,
                                        &st->group_overflow, &st->expr_overflow)) {
                 s_slot = popped;
-                s_use_smem =
-                    (st->num_aggs <= kWarmSmemMaxAggs &&
-                     (st->num_group_keys == 0u ||
-                      tenzza_dev_atomic_load_u32(&st->num_groups_inserted) <= kWarmSmemAggCap))
+                s_try_smem =
+                    (use_grouped_smem &&
+                     tenzza_dev_atomic_load_u32(&st->num_groups_inserted) <= kWarmSmemAggCap)
                         ? 1u
                         : 0u;
             } else {
                 s_slot = kMorselExitSentinel;
-                s_use_smem = 0u;
+                s_try_smem = 0u;
             }
         }
         __syncthreads();
         const uint32_t slot_idx = s_slot;
-        const bool use_smem = (s_use_smem != 0u);
+        const bool try_smem = (s_try_smem != 0u);
         if (slot_idx == kMorselExitSentinel || slot_idx == kQueueEmptySentinel) break;
 
         {
@@ -368,32 +624,16 @@ __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
         const DeviceMorselSlot &ms = s_ms;
         const uint64_t r0 = ms.row_offset;
         const uint64_t r_end = r0 + static_cast<uint64_t>(ms.row_count);
+        const uint32_t num_preds = st->num_preds;
 
-        if (use_smem) {
-            for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) s_gslot[c] = kQueueEmptySentinel;
-            for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-                const WaveAggSpec &agg = st->aggs[a];
-                uint64_t fill_lo = 0ULL;
-                const bool is_u64 = (agg.flags & kWaveAggFlagInputU64) != 0u;
-                if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_I64) {
-                    fill_lo = is_u64 ? 0xFFFFFFFFFFFFFFFFULL : static_cast<uint64_t>(0x7FFFFFFFFFFFFFFFLL);
-                } else if (agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_I64) {
-                    fill_lo = is_u64 ? 0ULL : static_cast<uint64_t>(0x8000000000000000ULL);
-                } else if (agg.agg_op == TENZZA_GPUSCHED_AGG_MIN_F64 || agg.agg_op == TENZZA_GPUSCHED_AGG_MAX_F64) {
-                    fill_lo = kUnusedF64Sentinel;
-                }
-                const uint32_t base = a * kWarmSmemAggCap;
-                for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) {
-                    s_agg_lo[base + c] = fill_lo; s_agg_hi[base + c] = 0LL; s_agg_nn[base + c] = 0u;
-                }
+        uint32_t iter = 0u;
+        for (uint64_t r = r0 + tid; r < r_end; r += blockDim.x, ++iter) {
+            if ((iter & 63u) == 0u) {
+                if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u ||
+                    tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) break;
             }
-            __syncthreads();
-        }
-
-        unsigned long long local_matched = 0ULL;
-        for (uint64_t r = r0 + tid; r < r_end; r += blockDim.x) {
             bool match = true;
-            for (uint32_t p = 0u; p < st->num_preds; ++p) {
+            for (uint32_t p = 0u; p < num_preds; ++p) {
                 const WarmPredSpec &pred = st->preds[p];
                 if (pred.e3_idx != kNoE3Idx) {
                     if (!EvalWarmE3PredRow(&st->e3_progs[pred.e3_idx], &st->e3_metas[pred.e3_idx],
@@ -407,42 +647,101 @@ __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
                 if (!EvalWarmPredRow(pred, v, iv, fv, st->in_set_pool)) { match = false; break; }
             }
             if (!match) continue;
-            ++local_matched;
+            ++cta_local_matched;
+
+            if (use_ungrouped_reg) {
+                for (uint32_t a = 0u; a < num_aggs; ++a) {
+                    const WaveAggSpec &agg = st->aggs[a];
+                    if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
+                        ++reg_lo[a];
+                        continue;
+                    }
+                    const uint32_t col =
+                        (agg.payload_col_slot == TENZZA_NO_COL) ? st->computed_col_slot : agg.payload_col_slot;
+                    int64_t iv = 0LL; double fv = 0.0; bool is_signed = true;
+                    if (!DecodeWarmMorselValue(ms, col, r, iv, fv, is_signed)) continue;
+                    WarmRegAccumOne(reg_lo[a], reg_hi[a], reg_nn[a], agg, is_signed, iv, fv);
+                }
+                continue;
+            }
 
             int64_t gkeys[kMaxGroupKeys] = {0LL, 0LL, 0LL, 0LL};
             uint32_t gvalid_mask = 0u;
-            for (uint32_t k = 0u; k < st->num_group_keys; ++k) {
+            for (uint32_t k = 0u; k < num_gkeys; ++k) {
                 int64_t kv = 0LL; double kfv = 0.0; bool ks = true;
                 if (DecodeWarmMorselValue(ms, st->group_key_col_slots[k], r, kv, kfv, ks)) {
                     gkeys[k] = kv; gvalid_mask |= (1u << k);
                 }
             }
-            const uint32_t gslot = WaveFindOrInsertGroup(
-                st->ht_slots, st->ht_cap, st->ht_mask, st->num_group_keys, st->max_groups,
-                gkeys, gvalid_mask, st->fd_stripped_mask, &st->num_groups_inserted, &st->group_overflow);
-            if (gslot == kQueueEmptySentinel) continue;
 
             uint32_t cidx = kQueueEmptySentinel;
-            if (use_smem) {
-                const uint32_t base = (gslot ^ (gslot >> 7u)) & (kWarmSmemAggCap - 1u);
-                for (uint32_t pr = 0u; pr < 8u; ++pr) {
-                    const uint32_t cand = (base + pr) & (kWarmSmemAggCap - 1u);
-                    const uint32_t cur = tenzza_dev_atomic_load_u32(&s_gslot[cand]);
-                    if (cur == gslot) { cidx = cand; break; }
-                    if (cur == kQueueEmptySentinel) {
-                        const uint32_t prev = atomicCAS(&s_gslot[cand], kQueueEmptySentinel, gslot);
-                        if (prev == kQueueEmptySentinel || prev == gslot) { cidx = cand; break; }
+            if (try_smem) {
+                if (use_smem_1key) {
+                    const unsigned long long ukey = static_cast<unsigned long long>(gkeys[0]);
+                    if (gvalid_mask == 1u && ukey != kWarmSmemEmptyKey64) {
+                        const uint64_t h = WaveHashGroupKey(gkeys, gvalid_mask, 1u, 0u);
+                        const uint32_t base = static_cast<uint32_t>(h) & (kWarmSmemAggCap - 1u);
+                        for (uint32_t pr = 0u; pr < 8u; ++pr) {
+                            const uint32_t cand = (base + pr) & (kWarmSmemAggCap - 1u);
+                            const unsigned long long cur = atomicAdd(&s_keys[cand][0], 0ULL);
+                            if (cur == ukey) { cidx = cand; break; }
+                            if (cur == kWarmSmemEmptyKey64) {
+                                const unsigned long long prev = atomicCAS(&s_keys[cand][0], kWarmSmemEmptyKey64, ukey);
+                                if (prev == kWarmSmemEmptyKey64 || prev == ukey) { cidx = cand; break; }
+                            }
+                        }
+                    }
+                } else {
+                    const uint64_t h = WaveHashGroupKey(gkeys, gvalid_mask, num_gkeys, fd_stripped);
+                    const uint32_t base = static_cast<uint32_t>(h) & (kWarmSmemAggCap - 1u);
+                    for (uint32_t pr = 0u; pr < 8u; ++pr) {
+                        const uint32_t cand = (base + pr) & (kWarmSmemAggCap - 1u);
+                        const uint32_t cur = atomicAdd(&s_kstate[cand], 0u);
+                        if (cur == 2u) {
+                            __threadfence_block();
+                            const uint32_t sv = atomicAdd(&s_kvalid[cand], 0u);
+                            bool eq = ((sv & active_vmask) == (gvalid_mask & active_vmask));
+                            for (uint32_t k = 0u; eq && k < num_gkeys; ++k) {
+                                if (((fd_stripped >> k) & 1u) != 0u) continue;
+                                const int64_t sk = static_cast<int64_t>(atomicAdd(&s_keys[cand][k], 0ULL));
+                                if (sk != gkeys[k]) eq = false;
+                            }
+                            if (eq) { cidx = cand; break; }
+                        } else if (cur == 0u) {
+                            if (atomicCAS(&s_kstate[cand], 0u, 1u) == 0u) {
+                                atomicExch(&s_kvalid[cand], gvalid_mask);
+                                for (uint32_t k = 0u; k < num_gkeys; ++k) {
+                                    atomicExch(&s_keys[cand][k], static_cast<unsigned long long>(gkeys[k]));
+                                }
+                                __threadfence_block();
+                                atomicExch(&s_kstate[cand], 2u);
+                                cidx = cand;
+                                break;
+                            }
+                            break;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
 
-            uint64_t *dst_lo = (cidx != kQueueEmptySentinel) ? s_agg_lo : st->agg_lo;
-            int64_t *dst_hi = (cidx != kQueueEmptySentinel) ? s_agg_hi : st->agg_hi;
-            uint32_t *dst_nn = (cidx != kQueueEmptySentinel) ? s_agg_nn : st->agg_non_null;
-            const uint32_t dst_stride = (cidx != kQueueEmptySentinel) ? kWarmSmemAggCap : st->ht_cap;
-            const uint32_t dst_slot = (cidx != kQueueEmptySentinel) ? cidx : gslot;
+            uint32_t gslot = kQueueEmptySentinel;
+            const bool to_smem = (cidx != kQueueEmptySentinel);
+            if (!to_smem) {
+                gslot = WaveFindOrInsertGroup(
+                    st->ht_slots, st->ht_cap, st->ht_mask, num_gkeys, st->max_groups,
+                    gkeys, gvalid_mask, fd_stripped, &st->num_groups_inserted, &st->group_overflow);
+                if (gslot == kQueueEmptySentinel) break;
+            }
 
-            for (uint32_t a = 0u; a < st->num_aggs; ++a) {
+            uint64_t *dst_lo = to_smem ? s_agg_lo : st->agg_lo;
+            int64_t *dst_hi = to_smem ? s_agg_hi : st->agg_hi;
+            uint32_t *dst_nn = to_smem ? s_agg_nn : st->agg_non_null;
+            const uint32_t dst_stride = to_smem ? kWarmSmemAggCap : st->ht_cap;
+            const uint32_t dst_slot = to_smem ? cidx : gslot;
+
+            for (uint32_t a = 0u; a < num_aggs; ++a) {
                 const WaveAggSpec &agg = st->aggs[a];
                 const uint32_t idx = a * dst_stride + dst_slot;
                 if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR) {
@@ -453,69 +752,75 @@ __global__ void WarmMorselAggWaveKernel(WarmAggKernelState *st,
                     (agg.payload_col_slot == TENZZA_NO_COL) ? st->computed_col_slot : agg.payload_col_slot;
                 int64_t iv = 0LL; double fv = 0.0; bool is_signed = true;
                 if (!DecodeWarmMorselValue(ms, col, r, iv, fv, is_signed)) continue;
-                WaveAccumulateAggSlot(dst_lo, dst_hi, dst_nn, idx, agg, is_signed, iv, fv);
-            }
-        }
-        if (local_matched > 0ULL) atomicAdd(&st->stat_matched_rows, local_matched);
-        __syncthreads();
-
-        if (use_smem) {
-            for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) {
-                const uint32_t gslot = s_gslot[c];
-                if (gslot == kQueueEmptySentinel) continue;
-                for (uint32_t a = 0u; a < st->num_aggs; ++a) {
-                    const WaveAggSpec &agg = st->aggs[a];
-                    const uint32_t sidx = a * kWarmSmemAggCap + c;
-                    const uint32_t gidx = a * st->ht_cap + gslot;
-                    if (agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_STAR || agg.agg_op == TENZZA_GPUSCHED_AGG_COUNT_COL) {
-                        const uint64_t cnt = s_agg_lo[sidx];
-                        if (cnt != 0ULL) atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_lo[gidx]),
-                                                   static_cast<unsigned long long>(cnt));
-                        continue;
-                    }
-                    const uint32_t nn = s_agg_nn[sidx];
-                    if (nn == 0u) continue;
-                    switch (agg.agg_op) {
-                        case TENZZA_GPUSCHED_AGG_SUM_I128: {
-                            const uint64_t lo_add = s_agg_lo[sidx];
-                            const int64_t hi_add = s_agg_hi[sidx];
-                            const unsigned long long old_lo = atomicAdd(
-                                reinterpret_cast<unsigned long long *>(&st->agg_lo[gidx]),
-                                static_cast<unsigned long long>(lo_add));
-                            const int64_t hi_delta = hi_add + ((static_cast<uint64_t>(old_lo) + lo_add < static_cast<uint64_t>(old_lo)) ? 1LL : 0LL);
-                            if (hi_delta != 0LL) atomicAdd(reinterpret_cast<unsigned long long *>(&st->agg_hi[gidx]),
-                                                           static_cast<unsigned long long>(hi_delta));
-                            atomicAdd(&st->agg_non_null[gidx], nn);
-                            break;
-                        }
-                        case TENZZA_GPUSCHED_AGG_SUM_F64:
-                            WaveAtomicAddF64(&st->agg_lo[gidx], tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]));
-                            atomicAdd(&st->agg_non_null[gidx], nn); break;
-                        case TENZZA_GPUSCHED_AGG_MIN_I64:
-                            if ((agg.flags & kWaveAggFlagInputU64) != 0u) WaveAtomicMinMaxInt<uint64_t, false>(&st->agg_lo[gidx], s_agg_lo[sidx]);
-                            else WaveAtomicMinMaxInt<int64_t, false>(&st->agg_lo[gidx], static_cast<int64_t>(s_agg_lo[sidx]));
-                            atomicAdd(&st->agg_non_null[gidx], nn); break;
-                        case TENZZA_GPUSCHED_AGG_MAX_I64:
-                            if ((agg.flags & kWaveAggFlagInputU64) != 0u) WaveAtomicMinMaxInt<uint64_t, true>(&st->agg_lo[gidx], s_agg_lo[sidx]);
-                            else WaveAtomicMinMaxInt<int64_t, true>(&st->agg_lo[gidx], static_cast<int64_t>(s_agg_lo[sidx]));
-                            atomicAdd(&st->agg_non_null[gidx], nn); break;
-                        case TENZZA_GPUSCHED_AGG_MIN_F64:
-                            WaveAtomicMinMaxF64(&st->agg_lo[gidx], tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]), false);
-                            atomicAdd(&st->agg_non_null[gidx], nn); break;
-                        case TENZZA_GPUSCHED_AGG_MAX_F64:
-                            WaveAtomicMinMaxF64(&st->agg_lo[gidx], tenzza::common::semantics::BitsToDouble(s_agg_lo[sidx]), true);
-                            atomicAdd(&st->agg_non_null[gidx], nn); break;
-                        default: break;
-                    }
+                if (to_smem) {
+                    WaveAccumulateAggSlot<true>(dst_lo, dst_hi, dst_nn, idx, agg, is_signed, iv, fv);
+                } else {
+                    WaveAccumulateAggSlot<false>(dst_lo, dst_hi, dst_nn, idx, agg, is_signed, iv, fv);
                 }
             }
-            __syncthreads();
         }
+        __syncthreads();
         if (tid == 0u) atomicAdd(&st->morsels_completed, 1u);
         __syncthreads();
     }
 
+    if (cta_local_matched > 0ULL) atomicAdd(&st->stat_matched_rows, cta_local_matched);
     __syncthreads();
+
+    if (use_ungrouped_reg) {
+        const bool ok_flush = (tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u &&
+                               tenzza_dev_atomic_load_u32(&st->device_abort_seen) == 0u);
+        for (uint32_t a = 0u; a < num_aggs; ++a) {
+            const WaveAggSpec &agg = st->aggs[a];
+            s_agg_lo[tid] = reg_lo[a];
+            s_agg_hi[tid] = reg_hi[a];
+            s_agg_nn[tid] = reg_nn[a];
+            __syncthreads();
+            for (uint32_t off = blockDim.x >> 1u; off > 0u; off >>= 1u) {
+                if (tid < off) {
+                    WarmCombinePartialPair(s_agg_lo[tid], s_agg_hi[tid], s_agg_nn[tid],
+                                           s_agg_lo[tid + off], s_agg_hi[tid + off], s_agg_nn[tid + off],
+                                           agg);
+                }
+                __syncthreads();
+            }
+            if (tid == 0u && ok_flush) {
+                WarmFlushPartialToGlobal(st->agg_lo, st->agg_hi, st->agg_non_null,
+                                         a * st->ht_cap, agg, s_agg_lo[0], s_agg_hi[0], s_agg_nn[0]);
+            }
+            __syncthreads();
+        }
+    } else if (use_grouped_smem) {
+        if (tenzza_dev_atomic_load_u32(&st->group_overflow) == 0u &&
+            tenzza_dev_atomic_load_u32(&st->expr_overflow) == 0u &&
+            tenzza_dev_atomic_load_u32(&st->device_abort_seen) == 0u) {
+            for (uint32_t c = tid; c < kWarmSmemAggCap; c += blockDim.x) {
+                int64_t fkeys[kMaxGroupKeys] = {0LL, 0LL, 0LL, 0LL};
+                uint32_t fvalid = 0u;
+                if (use_smem_1key) {
+                    const unsigned long long uk = s_keys[c][0];
+                    if (uk == kWarmSmemEmptyKey64) continue;
+                    fkeys[0] = static_cast<int64_t>(uk);
+                    fvalid = 1u;
+                } else {
+                    if (s_kstate[c] != 2u) continue;
+                    for (uint32_t k = 0u; k < num_gkeys; ++k) fkeys[k] = static_cast<int64_t>(s_keys[c][k]);
+                    fvalid = s_kvalid[c];
+                }
+                const uint32_t gslot = WaveFindOrInsertGroup(
+                    st->ht_slots, st->ht_cap, st->ht_mask, num_gkeys, st->max_groups,
+                    fkeys, fvalid, fd_stripped, &st->num_groups_inserted, &st->group_overflow);
+                if (gslot == kQueueEmptySentinel) continue;
+                for (uint32_t a = 0u; a < num_aggs; ++a) {
+                    const uint32_t sidx = a * kWarmSmemAggCap + c;
+                    WarmFlushPartialToGlobal(st->agg_lo, st->agg_hi, st->agg_non_null,
+                                             a * st->ht_cap + gslot, st->aggs[a],
+                                             s_agg_lo[sidx], s_agg_hi[sidx], s_agg_nn[sidx]);
+                }
+            }
+        }
+        __syncthreads();
+    }
     if (tid == 0u) {
         __threadfence();
         if (atomicAdd(&st->wave_ctas_exited, 1u) + 1u == gridDim.x) {
@@ -819,9 +1124,58 @@ int32_t RunWarmStoreStageWaveSession(int32_t device_id,
         return fail(TENZZA_PRIM_ERR_INVALID_ARG);
     }
 
+    // Pin resolved GpuColumnStore entries for the full stream lifetime (destroyed after comp_sync).
+    std::vector<std::shared_ptr<tenzza::storage::internal::GpuColEntry>> pinned_store_entries;
+    std::vector<TenzzaColumnView> resolved_cols(C);
     for (uint32_t c = 0u; c < C; ++c) {
-        const TenzzaColumnView &v = table.cols[c];
+        TenzzaColumnView v = table.cols[c];
         if (v.row_count != row_count) return fail(TENZZA_PRIM_ERR_INVALID_ARG);
+        if (v.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+            const uint8_t eb = WarmDTypeBytes(v.dtype);
+            if (device_id != 0 || v.d_indexed_row_ids != nullptr || eb == 0u) {
+                return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
+            }
+            if (row_count > 0ULL) {
+                const uint64_t ref_rows = (v.store_table_rows != 0ULL) ? v.store_table_rows : row_count;
+                auto entry = tenzza::storage::internal::Store().Find(
+                    TenzzaColKey{v.store_table_hash, ref_rows, v.store_col_idx, 0u});
+                if (!entry || entry->layout != TENZZA_COL_FIXED_COMP || !entry->fixed_comp ||
+                    entry->fixed_comp->num_segs != 1u || entry->fixed_comp->h_segs.size() != 1u ||
+                    entry->fixed_comp->total_rows < row_count || entry->fixed_comp->d_payload == nullptr) {
+                    return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
+                }
+                const auto &fc = *entry->fixed_comp;
+                const auto &seg = fc.h_segs[0];
+                if (seg.encoding != TENZZA_FIXED_SEG_UNCOMPRESSED || seg.row_start != 0ULL ||
+                    static_cast<uint64_t>(seg.row_count) < row_count || fc.src_width != eb) {
+                    return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
+                }
+                if (v.dtype != TENZZA_DTYPE_F32 && v.dtype != TENZZA_DTYPE_F64) {
+                    const bool want_signed =
+                        (v.dtype == TENZZA_DTYPE_I8 || v.dtype == TENZZA_DTYPE_I16 ||
+                         v.dtype == TENZZA_DTYPE_I32 || v.dtype == TENZZA_DTYPE_I64);
+                    if (fc.is_signed != want_signed) return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
+                }
+                if (seg.valid_kind == TENZZA_VALID_ALL_VALID) {
+                    v.d_valid_bits = nullptr;
+                    v.has_nulls = 0u;
+                } else if (seg.valid_kind == TENZZA_VALID_BITMASK && fc.d_valid_bits != nullptr) {
+                    v.d_valid_bits = reinterpret_cast<uint64_t *>(
+                        reinterpret_cast<uint8_t *>(fc.d_valid_bits) + seg.valid_off);
+                    v.has_nulls = 1u;
+                } else {
+                    return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
+                }
+                v.storage_kind = TENZZA_STORAGE_FLAT;
+                v.d_data = fc.d_payload + seg.payload_off;
+                pinned_store_entries.push_back(std::move(entry));
+            } else {
+                v.storage_kind = TENZZA_STORAGE_FLAT;
+                v.d_data = nullptr;
+                v.d_valid_bits = nullptr;
+                v.has_nulls = 0u;
+            }
+        }
         const bool is_dict = (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
                               v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT);
         if (v.storage_kind != TENZZA_STORAGE_FLAT && !is_dict) return fail(TENZZA_PRIM_ERR_UNSUPPORTED);
@@ -829,6 +1183,7 @@ int32_t RunWarmStoreStageWaveSession(int32_t device_id,
         if (row_count > 0ULL && (is_dict ? (v.d_dict_codes == nullptr) : (v.d_data == nullptr))) {
             return fail(TENZZA_PRIM_ERR_INVALID_ARG);
         }
+        resolved_cols[c] = v;
     }
     for (uint32_t k = 0u; k < desc.num_group_keys; ++k) {
         if (desc.group_key_payload_slots[k] >= C || desc.out_group_keys[k] == nullptr) {
@@ -883,7 +1238,7 @@ int32_t RunWarmStoreStageWaveSession(int32_t device_id,
     uint32_t total_cols = C;
     uint32_t computed_col_slot = TENZZA_NO_COL;
     if (uses_computed && computed_expr != nullptr) {
-        const int32_t prc = RunStageIrExprProjectWave(device_id, s_comp, *computed_expr, table.cols,
+        const int32_t prc = RunStageIrExprProjectWave(device_id, s_comp, *computed_expr, resolved_cols.data(),
                                                       C, row_count, d_cancel_flag, comp_expr_buf,
                                                       computed_view);
         if (prc != TENZZA_PRIM_OK) return fail(prc);
@@ -892,7 +1247,7 @@ int32_t RunWarmStoreStageWaveSession(int32_t device_id,
     }
 
     std::vector<TenzzaColumnView> all_views(total_cols);
-    for (uint32_t c = 0u; c < C; ++c) all_views[c] = table.cols[c];
+    for (uint32_t c = 0u; c < C; ++c) all_views[c] = resolved_cols[c];
     if (computed_col_slot != TENZZA_NO_COL) all_views[computed_col_slot] = computed_view;
 
     // Validate predicates & optional E3 bytecode filters.
@@ -1050,8 +1405,10 @@ int32_t RunWarmStoreStageWaveSession(int32_t device_id,
         h2d(d_state, &h_state, sizeof(WarmAggKernelState));
     if (!up_ok) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
 
+    static std::once_flag warm_carveout_once;
+    std::call_once(warm_carveout_once, []() { tenzzaPreferMaxSharedCarveout(WarmMorselAggWaveKernel); });
     const uint32_t grid = std::min<uint32_t>(std::max<uint32_t>(1u, num_morsels),
-                                             ResolveWarmWaveGridBlocks(device_id, kWarmStageGridBlocks, 2u));
+                                             ResolveWarmWaveGridBlocks(device_id, 384u, 3u));
     WarmMorselAggWaveKernel<<<dim3(grid), dim3(kWarmStageBlockThreads), 0u, s_comp>>>(
         d_state, progress_buf.DevicePtr(), d_cancel_flag);
     if (hipGetLastError() != hipSuccess) return fail(TENZZA_PRIM_ERR_KERNEL_LAUNCH);

@@ -1031,6 +1031,7 @@ __global__ void SpillPhaseBMergeWaveKernel(SpillAggKernelState *st, MappedRingHe
         const int64_t *sl_k = reinterpret_cast<const int64_t *>(sl_vv + sc);
         const uint64_t *sl_v = reinterpret_cast<const uint64_t *>(sl_k + static_cast<size_t>(K) * sc);
         for (uint32_t i = tid; i < sh.row_count; i += blockDim.x) {
+            if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u) break;
             const uint32_t gvalid = sl_gv[i];
             const uint32_t vvalid = sl_vv[i];
 
@@ -1039,7 +1040,7 @@ __global__ void SpillPhaseBMergeWaveKernel(SpillAggKernelState *st, MappedRingHe
             const uint32_t gslot = WaveFindOrInsertGroup(
                 st->ht_slots, ht_cap, ht_mask, K, st->part_max_groups, gkeys, gvalid,
                 st->fd_stripped_mask, &st->num_groups_inserted, &st->group_overflow);
-            if (gslot == kQueueEmptySentinel) continue;
+            if (gslot == kQueueEmptySentinel) break;
 
             for (uint32_t a = 0u; a < A; ++a) {
                 const WaveAggSpec &agg = st->aggs[a];

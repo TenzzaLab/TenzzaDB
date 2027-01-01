@@ -313,6 +313,8 @@ __device__ __forceinline__ void ProbeHtAndEmitRow(SipProbeKernelState *st, uint3
     const uint64_t start = WaveMix64(static_cast<uint64_t>(jk) ^ st->bloom_hash_seed) & st->ht_slot_mask;
     uint32_t hits = 0u;
     for (uint64_t p = 0ULL; p < st->ht_slot_count; ++p) {
+        if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u ||
+            tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) return;
         const uint64_t slot = (start + p) & st->ht_slot_mask;
         if (st->d_ht_occupied[slot] == 0u) break;
         if (st->d_ht_keys[slot] == jk) {
@@ -620,6 +622,8 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                 const uint8_t *pbase = st->payload_pool + static_cast<uint64_t>(pslot) * st->payload_slot_stride;
                 const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * st->words_per_sp;
                 for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
+                    if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u ||
+                        tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) break;
                     if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
                     ProbeHtAndEmitRow(st, rg, sp_info.sp_local, sp_info.sp_row_start + r, r, kbase, pbase);
                 }
@@ -719,6 +723,8 @@ __global__ void SipProbeWaveWorkerKernel(SipProbeKernelState *st, MappedRingHead
                         const DeviceSubPageSlot sp_info = st->sp_slots[sp_id];
                         const uint64_t *mask = st->sp_bitmasks + static_cast<uint64_t>(sp_id) * wps;
                         for (uint32_t r = tid; r < sp_info.sp_rows; r += blockDim.x) {
+                            if (tenzza_dev_atomic_load_u32(&st->group_overflow) != 0u ||
+                                tenzza_dev_atomic_load_u32(&st->expr_overflow) != 0u) break;
                             if (((mask[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) continue;
                             ProbeHtAndEmitRow(st, rg, sp_local, sp_info.sp_row_start + r, r, kbase, nullptr);
                         }

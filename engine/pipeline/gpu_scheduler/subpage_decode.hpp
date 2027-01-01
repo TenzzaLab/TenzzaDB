@@ -383,6 +383,8 @@ inline bool IsSupportedScanAggInnerCodec(uint8_t inner_codec, uint8_t elem_bytes
         case TZDB_INNER_BYTE_SPLIT:
         case TZDB_INNER_DICT_BYTE_SPLIT:
             return elem_bytes == 1u || elem_bytes == 2u || elem_bytes == 4u || elem_bytes == 8u;
+        case TZDB_INNER_ALP:
+            return elem_bytes == 4u || elem_bytes == 8u;
         case TZDB_INNER_VARCHAR_CONSTANT:
         case TZDB_INNER_VARCHAR_SORTED_FC_DICT:
         case TZDB_INNER_VARCHAR_RAW:
@@ -703,6 +705,7 @@ TENZZA_HD TENZZA_FORCEINLINE bool DecodeFixedRawRow(
                                     meta.elem_bytes);
             return true;
         }
+        case TZDB_INNER_ALP:
         case TZDB_INNER_RAW_FIXED: {
             const uint8_t *data = nullptr;
             const uint8_t *val_p = nullptr;
@@ -1199,6 +1202,49 @@ inline bool PreprocessWholeRgInPlace(std::vector<uint8_t> &buf, uint8_t inner_co
             const uint64_t dp = SpAlignUp8U64(static_cast<uint64_t>(h.num_dict) * elem_bytes);
             return span_ok(32ULL + dp + static_cast<uint64_t>(h.code_bytes) * row_count);
         }
+        case TZDB_INNER_ALP: {
+            if ((elem_bytes != 4u && elem_bytes != 8u) || buf.size() < sizeof(TzdbInnerAlpHeader)) return false;
+            TzdbInnerAlpHeader h{};
+            std::memcpy(&h, buf.data(), sizeof(h));
+            if (h.num_rows != row_count || h.elem_bytes != elem_bytes || h.bit_width > 64u ||
+                h.exp_e > TZDB_ALP_MAX_EXP || h.fac_f > TZDB_ALP_MAX_EXP ||
+                h.num_exceptions > row_count || h.sub_mode > TZDB_ALP_SUBMODE_DELTA_FOR_BP) return false;
+            const uint32_t cnt = (h.sub_mode == TZDB_ALP_SUBMODE_FOR_BP) ? row_count : ((row_count > 1u) ? (row_count - 1u) : 0u);
+            if (h.packed_bytes != tzdb_bitpack_bytes_u64(cnt, h.bit_width)) return false;
+            const uint64_t off_p = sizeof(h), off_ep = off_p + SpAlignUp8U64(h.packed_bytes);
+            const uint64_t off_ev = off_ep + SpAlignUp8U64(static_cast<uint64_t>(h.num_exceptions) * 4ULL);
+            const uint64_t data_end = off_ev + static_cast<uint64_t>(h.num_exceptions) * elem_bytes;
+            if (!span_ok(data_end)) return false;
+            const uint64_t raw_end = 16ULL + static_cast<uint64_t>(row_count) * elem_bytes;
+            const uint64_t out_sz = (vbytes > 0ULL) ? (SpAlignUp8U64(raw_end) + vbytes) : raw_end;
+            std::vector<uint8_t> raw_out(static_cast<size_t>(out_sz), 0u);
+            TzdbInnerRawFixedHeader rh{row_count, elem_bytes, 0u, 0u};
+            std::memcpy(raw_out.data(), &rh, sizeof(rh));
+            uint8_t *dst = raw_out.data() + 16u;
+            const uint8_t *packed = buf.data() + off_p;
+            uint64_t base_u = 0ULL;
+            std::memcpy(&base_u, &h.base_val, 8u);
+            auto put_alp = [&](uint32_t r, int64_t enc) {
+                if (elem_bytes == 4u) { const float fv = tzdb_alp_decode_f32(enc, h.exp_e, h.fac_f); std::memcpy(dst + static_cast<size_t>(r) * 4u, &fv, 4u); }
+                else { const double dv = tzdb_alp_decode_f64(enc, h.exp_e, h.fac_f); std::memcpy(dst + static_cast<size_t>(r) * 8u, &dv, 8u); }
+            };
+            if (h.sub_mode == TZDB_ALP_SUBMODE_FOR_BP) {
+                for (uint32_t r = 0u; r < row_count; ++r) put_alp(r, static_cast<int64_t>(base_u + tzdb_unpack_u64(packed, r, h.bit_width)));
+            } else {
+                uint64_t min_du = 0ULL; std::memcpy(&min_du, &h.min_delta, 8u);
+                uint64_t acc = base_u; put_alp(0u, static_cast<int64_t>(acc));
+                for (uint32_t r = 1u; r < row_count; ++r) { acc += min_du + tzdb_unpack_u64(packed, r - 1u, h.bit_width); put_alp(r, static_cast<int64_t>(acc)); }
+            }
+            const uint8_t *ep = buf.data() + off_ep, *ev = buf.data() + off_ev;
+            for (uint32_t e = 0u; e < h.num_exceptions; ++e) {
+                const uint32_t pos = tzdb_read_u32_le(ep + static_cast<size_t>(e) * 4u);
+                if (pos >= row_count) return false;
+                std::memcpy(dst + static_cast<size_t>(pos) * elem_bytes, ev + static_cast<size_t>(e) * elem_bytes, elem_bytes);
+            }
+            if (vbytes > 0ULL) std::memcpy(raw_out.data() + SpAlignUp8U64(raw_end), buf.data() + SpAlignUp8U64(data_end), static_cast<size_t>(vbytes));
+            buf.swap(raw_out);
+            return true;
+        }
         case TZDB_INNER_VARCHAR_CONSTANT: {
             if (buf.size() < sizeof(TzdbInnerVarcharConstHeader)) return false;
             TzdbInnerVarcharConstHeader h{};
@@ -1475,6 +1521,11 @@ inline uint64_t ComputeWholeRgSlotUpperBound(const TenzzaGpuSchedColChunkMeta &m
         const uint64_t max_expand =
             std::min<uint64_t>(base, (static_cast<uint64_t>(m.row_count) + 2ULL) * 2ULL) + 16ULL;
         base += max_expand;
+    } else if (m.inner_codec == TZDB_INNER_ALP) {
+        const uint64_t raw_end = 16ULL + static_cast<uint64_t>(m.row_count) * m.elem_bytes;
+        const uint64_t raw_need = CodecHasTrailingValidityBitmask(m.inner_codec, m.validity_mode)
+                                      ? (SpAlignUp8U64(raw_end) + SpValidBitmaskBytes(m.row_count)) : raw_end;
+        if (raw_need > base) base = raw_need;
     }
     return (base + kSlotPadBytes + 15ULL) & ~15ULL;
 }

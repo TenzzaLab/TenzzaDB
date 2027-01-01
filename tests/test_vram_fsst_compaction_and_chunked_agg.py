@@ -712,3 +712,133 @@ def test_dict_fsst_s1_empty_slice_filter_neq_empty_parity(
             )
         finally:
             con.close()
+
+
+def test_mixed_chunked_agg_repeated_parity_ds0_ds1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N1 regression: repeated mixed chunked aggregate (>4M rows with IndexedStoreRef VARCHAR,
+    COUNT(DISTINCT) / STDDEV_SAMP + decomposable VARCHAR MIN/MAX & SUM/AVG, WHERE bitmask,
+    agg FILTER (WHERE ...), and LEFT JOIN NULL keys) must match DuckDB across 10x runs in
+    both DS=0 and DS=1 with zero group count mismatches and zero CPU fallbacks.
+    """
+    ref_db = tmp_path / "mixed_chunked_ref.duckdb"
+    shell_db = tmp_path / "mixed_chunked_shell.duckdb"
+
+    ref = duckdb.connect(str(ref_db), config={"threads": "4"})
+    try:
+        ref.execute(
+            """
+            CREATE TABLE dim_items AS
+            SELECT
+                i::INTEGER AS item_sk,
+                ('item_' || lpad(CAST(i AS VARCHAR), 6, '0') || '_' || repeat('desc', 10))::VARCHAR AS item_desc,
+                ('cat_' || CAST(i % 25 AS VARCHAR))::VARCHAR AS item_cat
+            FROM range(0, 2000) t(i)
+            """
+        )
+        ref.execute(
+            """
+            CREATE TABLE fact_sales AS
+            SELECT
+                (i % 2000)::INTEGER AS item_sk,
+                (i % 40)::INTEGER AS store_sk,
+                (i % 10000)::INTEGER AS cust_sk,
+                ((i * 7) % 100)::INTEGER AS qty,
+                (CAST((i * 13) % 500 AS DOUBLE) * 0.5)::DOUBLE AS price
+            FROM range(0, 4200000) t(i)
+            """
+        )
+        ref.execute("CHECKPOINT")
+    finally:
+        ref.close()
+
+    _create_shell_db(shell_db, ref_db, ["dim_items", "fact_sales"])
+    writer = tenzza.connect(str(ref_db), mode="auto", device=_GPU_DEVICE, cpu_threads=4)
+    try:
+        for tbl in ("dim_items", "fact_sales"):
+            tz_p = shell_db.with_name(f"{shell_db.stem}.{tbl}.tzdb")
+            writer.execute(
+                f"COPY (SELECT * FROM {tbl}) TO '{tz_p}' (FORMAT tenzza, RG_SIZE 65536)"
+            )
+    finally:
+        writer.close()
+
+    queries = [
+        (
+            "mixed_cd_minv_sum",
+            """
+            SELECT f.store_sk, f.item_sk % 200 AS ik,
+                   COUNT(DISTINCT f.cust_sk) AS cd_cust,
+                   MIN(d.item_desc) AS min_d,
+                   MAX(d.item_desc) AS max_d,
+                   SUM(f.qty) AS sum_q,
+                   AVG(f.price) AS avg_p,
+                   COUNT(*) AS cnt
+            FROM fact_sales f
+            JOIN dim_items d ON f.item_sk = d.item_sk
+            WHERE f.qty > 15
+            GROUP BY f.store_sk, f.item_sk % 200
+            ORDER BY cnt DESC, f.store_sk, ik
+            LIMIT 25
+            """,
+        ),
+        (
+            "mixed_stddev_filter_leftjoin",
+            """
+            SELECT f.store_sk, d.item_cat,
+                   COUNT(DISTINCT f.cust_sk) FILTER (WHERE f.qty > 50) AS cd_hi,
+                   STDDEV_SAMP(f.price) AS sd_p,
+                   MIN(d.item_desc) FILTER (WHERE f.qty <= 50) AS min_lo,
+                   SUM(f.qty) AS sum_q
+            FROM fact_sales f
+            LEFT JOIN dim_items d ON f.item_sk = d.item_sk AND d.item_sk < 1800
+            GROUP BY f.store_sk, d.item_cat
+            ORDER BY sum_q DESC, f.store_sk, d.item_cat
+            LIMIT 25
+            """,
+        ),
+        (
+            "mixed_empty_filtered",
+            """
+            SELECT f.store_sk,
+                   COUNT(DISTINCT f.cust_sk) AS cd_cust,
+                   MIN(d.item_desc) AS min_d,
+                   SUM(f.qty) AS sum_q
+            FROM fact_sales f
+            JOIN dim_items d ON f.item_sk = d.item_sk
+            WHERE f.qty > 999
+            GROUP BY f.store_sk
+            ORDER BY f.store_sk
+            """,
+        ),
+    ]
+
+    ref = duckdb.connect(str(ref_db), read_only=True, config={"threads": "4"})
+    try:
+        expected = {name: ref.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        ref.close()
+
+    for disable_spec in ("0", "1"):
+        if disable_spec == "1":
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        con = tenzza.connect(
+            str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True, cpu_threads=4
+        )
+        try:
+            for it in range(10):
+                for name, sql in queries:
+                    st0 = tenzza.status(con)
+                    got = con.execute(sql).fetchall()
+                    st1 = tenzza.status(con)
+                    assert int(st1["native_query_executions"]) > int(st0["native_query_executions"]), (
+                        f"Fallback on ds={disable_spec} it={it} {name}: {st1}"
+                    )
+                    _assert_rows_equal(got, expected[name], f"[ds={disable_spec} it={it}] {name}")
+            st_final = tenzza.status(con)
+            assert int(st_final.get("eviction_count", 0)) == 0, st_final
+        finally:
+            con.close()

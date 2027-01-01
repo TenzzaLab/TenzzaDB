@@ -962,3 +962,205 @@ print("HAVING_SCALE_PARITY_OK")
     res = _run_isolated_python(script)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert "HAVING_SCALE_PARITY_OK" in res.stdout
+
+
+def test_wave_overflow_fast_abort_alp_none_and_warm_zero_copy(tmp_path: Path) -> None:
+    """P4-FIX regression covering:
+    1. B1: WaveFindOrInsertGroup fast-abort when actual_groups >> max_groups (no GPU spin/hang).
+    2. B2: CODEC 'none' FLOAT64 (TZDB_INNER_ALP) executing on GpuScheduler with DuckDB parity.
+    3. N2 + R1 racecheck: Warm WARM_STORE_REF 1-key, NULL/INT64_MIN sentinel, multi-key,
+       heavy-collision SMEM->global spillover, and 7-agg ungrouped execution with 0 NVMe re-reads.
+    """
+    gpu_device = _resolve_gpu_device()
+    if gpu_device is None:
+        pytest.skip("GPU device required")
+
+    ref_db, shell_db, tzdb_path = _write_tzdb_table(
+        tmp_path,
+        stem="p4fix_alp_ovf",
+        table_name="alp_ovf_t",
+        create_sql=(
+            "CREATE TABLE alp_ovf_t AS "
+            "SELECT i::BIGINT AS id, "
+            "       (i % 64)::INTEGER AS grp, "
+            "       (i % 200000)::BIGINT AS hi_k, "
+            "       (CAST(i % 1000 AS DOUBLE) * 0.25 + 1.5)::DOUBLE AS val_f64, "
+            "       (i % 5000)::BIGINT AS val_i64, "
+            "       CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 48)::INTEGER END AS grp_null, "
+            "       CASE WHEN i % 23 = 0 THEN NULL "
+            "            WHEN i % 29 = 0 THEN (-9223372036854775807::BIGINT - 1::BIGINT) "
+            "            ELSE (i % 19)::BIGINT END AS k2, "
+            "       (i % 512)::INTEGER AS k_spill "
+            "FROM range(0, 300000) t(i)"
+        ),
+        shell_ddl=(
+            "CREATE TABLE alp_ovf_t ("
+            "id BIGINT, grp INTEGER, hi_k BIGINT, val_f64 DOUBLE, val_i64 BIGINT, "
+            "grp_null INTEGER, k2 BIGINT, k_spill INTEGER)"
+        ),
+        codec="none",
+    )
+
+    common_queries = f"""
+import time
+import duckdb, tenzza
+
+ref = duckdb.connect({str(ref_db)!r}, read_only=True)
+q_grp = (
+    "SELECT grp, COUNT(*), SUM(val_f64), MIN(val_f64), MAX(val_f64), SUM(val_i64) "
+    "FROM alp_ovf_t GROUP BY grp"
+)
+q_ung = (
+    "SELECT COUNT(*), SUM(val_f64), MIN(val_f64), MAX(val_f64), SUM(val_i64), MIN(val_i64), MAX(val_i64) "
+    "FROM alp_ovf_t"
+)
+q_1key_null_min = (
+    "SELECT k2, COUNT(*), SUM(val_f64), MIN(val_f64), MAX(val_f64), MIN(val_i64), MAX(val_i64) "
+    "FROM alp_ovf_t GROUP BY k2"
+)
+q_multikey_spill = (
+    "SELECT grp_null, k2, COUNT(*), SUM(val_f64), MIN(val_i64), MAX(val_f64) "
+    "FROM alp_ovf_t GROUP BY grp_null, k2"
+)
+q_1key_spill = (
+    "SELECT k_spill, COUNT(*), SUM(val_f64), SUM(val_i64) "
+    "FROM alp_ovf_t GROUP BY k_spill"
+)
+q_hi = (
+    "SELECT hi_k, COUNT(*) AS c, SUM(val_f64) AS sf "
+    "FROM alp_ovf_t GROUP BY hi_k ORDER BY c DESC, hi_k LIMIT 10"
+)
+q_hi_all = (
+    "SELECT hi_k, COUNT(*) AS c, SUM(val_f64) AS sf "
+    "FROM alp_ovf_t GROUP BY hi_k"
+)
+exp_grp = ref.execute(q_grp).fetchall()
+exp_ung = ref.execute(q_ung).fetchall()
+exp_1key_nm = ref.execute(q_1key_null_min).fetchall()
+exp_mk_spill = ref.execute(q_multikey_spill).fetchall()
+exp_1key_spill = ref.execute(q_1key_spill).fetchall()
+exp_hi = ref.execute(q_hi).fetchall()
+exp_hi_all = ref.execute(q_hi_all).fetchall()
+ref.close()
+"""
+
+    script_gpu = (
+        _HELPERS
+        + common_queries
+        + f"""
+# 1. Verify CODEC 'none' wrote TZDB_INNER_ALP for val_f64 and executes on GpuScheduler,
+#    and high-NDV overflow fast-aborts cleanly without hanging.
+with tenzza.connect({str(shell_db)!r}, mode="gpu", device={gpu_device!r}, scheduler="gpu", read_only=True, cpu_threads=4) as con:
+    info_rows = con.execute("SELECT column_name, inner_codecs FROM tenzza_tzdb_info(?)", [{str(tzdb_path)!r}]).fetchall()
+    val_codecs = [str(r[1]) for r in info_rows if str(r[0]) == "val_f64"]
+    assert any("ALP" in c.upper() for c in val_codecs), f"Expected TZDB_INNER_ALP for CODEC 'none' val_f64, got {{val_codecs}}"
+
+    got_grp = con.execute(q_grp).fetchall()
+    sc_grp = tenzza.scheduler_stats(con)
+    assert sc_grp.active_scheduler == "gpu", sc_grp
+    assert sc_grp.gpu_fallback_to_cpu_count == 0, sc_grp
+    assert sc_grp.waves_executed > 0, sc_grp
+    assert_rows_equal(got_grp, exp_grp, label="gpu:alp_none_grp")
+
+    got_ung = con.execute(q_ung).fetchall()
+    sc_ung = tenzza.scheduler_stats(con)
+    assert sc_ung.active_scheduler == "gpu", sc_ung
+    assert sc_ung.gpu_fallback_to_cpu_count == 0, sc_ung
+    assert sc_ung.waves_executed > 0, sc_ung
+    assert_rows_equal(got_ung, exp_ung, label="gpu:alp_none_ung")
+
+    # High-NDV query (200K groups > initial max_groups=16384): must fast-abort overflow & finish quickly!
+    t_hi0 = time.perf_counter()
+    got_hi_all = con.execute(q_hi_all).fetchall()
+    hi_all_elapsed = time.perf_counter() - t_hi0
+    assert hi_all_elapsed < 15.0, f"High-NDV overflow (full) took too long ({{hi_all_elapsed:.2f}}s)"
+    assert_rows_equal(got_hi_all, exp_hi_all, label="gpu:hi_ndv_overflow_all")
+
+    t_hi1 = time.perf_counter()
+    got_hi = con.execute(q_hi).fetchall()
+    hi_elapsed = time.perf_counter() - t_hi1
+    assert hi_elapsed < 15.0, f"High-NDV overflow (topn) took too long ({{hi_elapsed:.2f}}s)"
+    assert_rows_equal(got_hi, exp_hi, ordered=True, label="gpu:hi_ndv_overflow_topn")
+    arb = arb_stats(0)
+    assert arb.query_live_bytes == 0 and arb.store_pinned_bytes == 0, arb
+print("GPU_ALP_OVF_OK")
+"""
+    )
+    res_gpu = _run_isolated_python(script_gpu, timeout=180)
+    assert res_gpu.returncode == 0, f"stdout:\n{res_gpu.stdout}\nstderr:\n{res_gpu.stderr}"
+    assert "GPU_ALP_OVF_OK" in res_gpu.stdout
+
+    script_auto = (
+        _HELPERS
+        + common_queries
+        + f"""
+# 2. Fresh process: verify 'auto' cold Stream-While-Populate -> warm WARM_STORE_REF (0 NVMe re-reads)
+#    across 1-key, NULL+INT64_MIN sentinel, multi-key heavy collision/spill, and 7-agg ungrouped paths.
+with tenzza.connect({str(shell_db)!r}, mode="gpu", device={gpu_device!r}, scheduler="auto", read_only=True, cpu_threads=4) as con:
+    con.execute("SELECT tenzza_warmup()").fetchall()
+    assert tenzza.storage_stats(con)["resident_bytes"] == 0
+    got1 = con.execute(q_grp).fetchall()
+    sc1 = tenzza.scheduler_stats(con)
+    ss1 = tenzza.storage_stats(con)
+    assert sc1.active_scheduler == "gpu", sc1
+    assert sc1.gpu_fallback_to_cpu_count == 0, sc1
+    assert sc1.waves_executed > 0, sc1
+    assert ss1["resident_bytes"] > 0, ss1
+    assert ss1["rg_loaded"] > 0, ss1
+    assert_rows_equal(got1, exp_grp, label="auto:cold_q1")
+
+    io_before = read_proc_io_read_bytes()
+    got2 = con.execute(q_grp).fetchall()
+    io_after = read_proc_io_read_bytes()
+    sc2 = tenzza.scheduler_stats(con)
+    ss2 = tenzza.storage_stats(con)
+    assert sc2.active_scheduler == "gpu", sc2
+    assert sc2.gpu_fallback_to_cpu_count == 0, sc2
+    assert sc2.waves_executed > 0, sc2
+    assert sc2.subpages_read == 0, sc2
+    assert sc2.coalesced_ios == 0, sc2
+    assert ss2["rg_loaded"] == 0, ss2
+    if io_before is not None and io_after is not None:
+        assert io_after == io_before, f"Warm Q2 re-read {{io_after - io_before}} bytes from disk!"
+    assert_rows_equal(got2, exp_grp, label="auto:warm_q2")
+
+    got_ung2 = con.execute(q_ung).fetchall()
+    sc_ung2 = tenzza.scheduler_stats(con)
+    ss_ung2 = tenzza.storage_stats(con)
+    assert sc_ung2.active_scheduler == "gpu", sc_ung2
+    assert sc_ung2.gpu_fallback_to_cpu_count == 0, sc_ung2
+    assert sc_ung2.waves_executed > 0, sc_ung2
+    assert sc_ung2.subpages_read == 0, sc_ung2
+    assert ss_ung2["rg_loaded"] == 0, ss_ung2
+    assert_rows_equal(got_ung2, exp_ung, label="auto:warm_ung")
+
+    # Populate & then run warm WARM_STORE_REF for NULL/INT64_MIN 1-key, multi-key+collision/spill, and 1-key spill.
+    for lbl, qsql, qexp in (
+        ("1key_null_i64min", q_1key_null_min, exp_1key_nm),
+        ("multikey_null_spill", q_multikey_spill, exp_mk_spill),
+        ("1key_spill_512", q_1key_spill, exp_1key_spill),
+    ):
+        g_cold = con.execute(qsql).fetchall()
+        assert_rows_equal(g_cold, qexp, label=f"auto:cold_{{lbl}}")
+        g_warm = con.execute(qsql).fetchall()
+        sc_w = tenzza.scheduler_stats(con)
+        ss_w = tenzza.storage_stats(con)
+        assert sc_w.active_scheduler == "gpu", (lbl, sc_w)
+        assert sc_w.gpu_fallback_to_cpu_count == 0, (lbl, sc_w)
+        assert sc_w.waves_executed > 0, (lbl, sc_w)
+        assert sc_w.subpages_read == 0, (lbl, sc_w)
+        assert ss_w["rg_loaded"] == 0, (lbl, ss_w)
+        assert_rows_equal(g_warm, qexp, label=f"auto:warm_{{lbl}}")
+
+    t_hi0 = time.perf_counter()
+    got_hi2 = con.execute(q_hi).fetchall()
+    assert (time.perf_counter() - t_hi0) < 15.0
+    assert_rows_equal(got_hi2, exp_hi, ordered=True, label="auto:hi_ndv_limit")
+    arb = arb_stats(0)
+    assert arb.query_live_bytes == 0 and arb.store_pinned_bytes == 0, arb
+print("AUTO_WARM_ALP_OK")
+"""
+    )
+    res_auto = _run_isolated_python(script_auto, timeout=180)
+    assert res_auto.returncode == 0, f"stdout:\n{res_auto.stdout}\nstderr:\n{res_auto.stderr}"
+    assert "AUTO_WARM_ALP_OK" in res_auto.stdout
