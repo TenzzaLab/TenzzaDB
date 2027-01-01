@@ -212,8 +212,12 @@ static bool PrepareWorkTableViewsImpl(ExecRuntimeState &state, const DeviceTable
     size_t flat_idx_cnt = 0u;
     for (size_t c = 0u; c < n; ++c) {
         const DeviceColumn &col = wtbl.columns[c];
+        if (col.IsNativeNested()) {
+            if (!allow_nested) return false;
+            continue;
+        }
+        if (col.IsTransientDict()) continue;
         const bool is_cnt_only = (cnt_only[c] != 0u && nonkey[c] == 0u);
-        if (col.IsNativeNested() || col.IsTransientDict()) continue;
         if (col.IsIndexedStoreRef() && is_cnt_only && !force_flat_idx && !col.has_nulls &&
             !col.indexed_allow_null_sentinel && !col.indexed_row_ids.Empty()) continue;
         if (col.IsIndexedStoreRef() && (force_flat_idx || nonkey[c] || !col.CanUseIndexedFlexStr())) {

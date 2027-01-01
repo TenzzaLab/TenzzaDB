@@ -1579,3 +1579,135 @@ print(json.dumps(out))
         ms = run_data["mstats"]
         assert int(ms["query_live_bytes"]) == 0, f"[ds={ds}] query_live_bytes leak: {ms}"
         assert int(ms["store_pinned_bytes"]) == 0, ms
+def test_tzdb_wide_varchar_join_agg_stays_deferred_no_overflow_or_budget_overrun(
+    tmp_path: Path,
+) -> None:
+    """Regression (P2-FIX-B R2): joining a .tzdb VARCHAR_NATIVE_REF (~2.2 KB strings) with a
+    fanout dimension into GROUP BY / COUNT(long_s) (~4.5 GiB unpacked > 4 GiB flat offset limit,
+    and under TENZZA_VRAM_BUDGET_MB=128) must NOT eagerly unpack StoreRef VARCHARs during join
+    assembly, preserving exact DuckDB parity with zero FlatVarcharOverflow crashes and zero leaks
+    in both DS=0 and DS=1.
+    """
+    ref_db = tmp_path / "wide_join_agg_ref.db"
+    shell_db = tmp_path / "wide_join_agg_tzdb.db"
+
+    con = duckdb.connect(str(ref_db), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE wide_fact AS
+            SELECT
+                (i % 1000)::INTEGER AS k,
+                (i % 97)::BIGINT AS v,
+                CASE
+                    WHEN i % 43 = 0 THEN NULL
+                    ELSE 'wide_payload_' || printf('%04d', i % 1500) || '_' || repeat('w', 2180)
+                END AS long_s
+            FROM range(64000) t(i);
+
+            CREATE TABLE fanout_dim AS
+            SELECT
+                (i % 1000)::INTEGER AS dk,
+                (i % 19)::BIGINT AS dv
+            FROM range(32000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    _export_companion_tzdb(ref_db, shell_db, "wide_fact", _GPU_DEVICE, rg_size=16384)
+    # Also copy fanout_dim into the shell DB so the join runs natively over .tzdb wide_fact + dim.
+    sh = duckdb.connect(str(shell_db), config={"threads": "2"})
+    try:
+        sh.execute(f"ATTACH '{ref_db}' AS ref_src (READ_ONLY)")
+        sh.execute("CREATE TABLE fanout_dim AS SELECT * FROM ref_src.fanout_dim")
+        sh.execute("DETACH ref_src")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    queries = [
+        (
+            "count_long_s",
+            "SELECT COUNT(f.long_s), COUNT(*), SUM(f.v + d.dv) "
+            "FROM wide_fact f INNER JOIN fanout_dim d ON f.k = d.dk",
+        ),
+        (
+            "groupby_long_s",
+            "SELECT f.long_s, COUNT(*) AS cnt, SUM(f.v + d.dv) AS s "
+            "FROM wide_fact f INNER JOIN fanout_dim d ON f.k = d.dk "
+            "GROUP BY f.long_s ORDER BY cnt DESC, f.long_s ASC NULLS LAST LIMIT 20",
+        ),
+    ]
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        expected = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    worker = """
+import json, os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+db_path = sys.argv[2]
+device = sys.argv[3]
+queries = json.loads(sys.argv[4])
+sys.path.insert(0, str(root / "python"))
+sys.path.insert(0, str(root))
+import tenzza
+
+out = {}
+for ds in ("0", "1"):
+    if ds == "1":
+        os.environ["TENZZA_DISABLE_SPECIALIZATIONS"] = "1"
+    else:
+        os.environ.pop("TENZZA_DISABLE_SPECIALIZATIONS", None)
+    con = tenzza.connect(db_path, mode="gpu", device=device, read_only=True, require_native=True, cpu_threads=2)
+    try:
+        con.execute("SET tenzza_disable_specializations = " + ("true" if ds == "1" else "false"))
+        res = {}
+        for name, sql in queries:
+            rows = con.execute(sql).fetchall()
+            res[name] = [list(r) for r in rows]
+        st = tenzza.status(con)
+        mcols = [d[0] for d in con.execute("SELECT * FROM tenzza_memory_stats()").description]
+        mrow = con.execute("SELECT * FROM tenzza_memory_stats()").fetchone()
+        mstats = {mcols[i]: int(mrow[i]) for i in range(len(mcols))}
+        out[ds] = {"results": res, "status": st, "mstats": mstats}
+    finally:
+        con.close()
+print(json.dumps(out))
+"""
+    env = dict(os.environ)
+    env["TENZZA_VRAM_BUDGET_MB"] = "128"
+    env.pop("TENZZA_GPU_STORE_BUDGET_BYTES", None)
+    env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT / "python"), str(PROJECT_ROOT)])
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            worker,
+            str(PROJECT_ROOT),
+            str(shell_db),
+            _GPU_DEVICE,
+            json.dumps(queries),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    for ds in ("0", "1"):
+        run = payload[ds]
+        for name, _sql in queries:
+            got = [tuple(r) for r in run["results"][name]]
+            _assert_rows_equal(got, expected[name], f"[ds={ds}] {name}")
+        assert int(run["status"]["cpu_fallback_executions"]) == 0, run["status"]
+        assert int(run["status"]["native_query_executions"]) >= len(queries), run["status"]
+        assert int(run["mstats"]["query_live_bytes"]) == 0, run["mstats"]
+        assert int(run["mstats"]["store_pinned_bytes"]) == 0, run["mstats"]

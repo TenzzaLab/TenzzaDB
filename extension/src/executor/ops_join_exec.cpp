@@ -254,8 +254,10 @@ void CollectEagerMaterializeJoins(const ExecNode &node, bool has_downstream_row_
     case ExecNodeKind::DELIM_JOIN:
     case ExecNodeKind::ASOF_JOIN:
         if (!has_downstream_row_prune) eager_out.insert(&node);
+        // Joins themselves filter/prune rows of their child subtrees, so child joins stay
+        // deferred and let the outer join materialize carried payloads in one composed pass.
         for (size_t i = 0u; i < node.children.size(); ++i) {
-            if (node.children[i]) CollectEagerMaterializeJoins(*node.children[i], has_downstream_row_prune, eager_out);
+            if (node.children[i]) CollectEagerMaterializeJoins(*node.children[i], true, eager_out);
         }
         return;
     default:
@@ -268,9 +270,11 @@ void CollectEagerMaterializeJoins(const ExecNode &node, bool has_downstream_row_
 } // namespace
 
 ScopedEagerJoinSetGuard::ScopedEagerJoinSetGuard(const ExecNode &root)
-    : prev_(std::move(g_tl_eager_join_nodes)), prev_active_(g_tl_eager_join_active) {
-    g_tl_eager_join_nodes.clear();
-    CollectEagerMaterializeJoins(root, true, g_tl_eager_join_nodes);
+    : prev_(), prev_active_(g_tl_eager_join_active) {
+    std::unordered_set<const ExecNode *> next;
+    CollectEagerMaterializeJoins(root, true, next);
+    prev_.swap(g_tl_eager_join_nodes);
+    g_tl_eager_join_nodes.swap(next);
     g_tl_eager_join_active = true;
 }
 
@@ -298,14 +302,42 @@ bool ShouldEagerMaterializeJoinOutput(const ExecNode &node, const DeviceTable &l
             if (idx >= t.columns.size()) return false;
             const DeviceColumn &col = t.columns[idx];
             if (col.IsNativeNested()) return false;
-            if (col.dtype == TENZZA_DTYPE_VARCHAR) {
-                uint64_t avg_len = 24ULL;
-                if (col.IsFlat() && col.row_count > 0ULL) {
-                    avg_len = (col.byte_count + col.row_count - 1ULL) / col.row_count;
-                    if (avg_len > (agg_bound ? 256ULL : 48ULL)) return false;
-                } else if (!agg_bound) {
+            if (col.IsDeferredLineage()) {
+                if (!col.deferred_source || !col.deferred_source->base_table ||
+                    col.deferred_col_idx >= col.deferred_source->base_table->columns.size()) {
                     return false;
                 }
+                if (col.deferred_source->base_table->columns[col.deferred_col_idx].IsNativeNested()) {
+                    return false;
+                }
+            }
+            if (col.dtype == TENZZA_DTYPE_VARCHAR) {
+                // Never eagerly unpack compressed StoreRef VARCHARs (VARCHAR_NATIVE_REF /
+                // VARCHAR_DICT_REF) inside join assembly: preserve CanUseIndexedFlexStr(),
+                // is_cnt_only, dict-ref, and agg_sink FlatVarcharOverflowException recovery.
+                if (col.IsGpuColumnStoreRef()) return false;
+                if (col.IsTransientDict()) {
+                    // GatherBaseColumnEagerOnGpu preserves VARCHAR_DICT_TRANSIENT (u32 codes).
+                    est_row_bytes += 4ULL;
+                    continue;
+                }
+                const DeviceColumn *flat_src = nullptr;
+                if (col.IsFlat()) {
+                    flat_src = &col;
+                } else if (col.IsDeferredLineage()) {
+                    const DeviceColumn &base =
+                        col.deferred_source->base_table->columns[col.deferred_col_idx];
+                    if (base.IsGpuColumnStoreRef()) return false;
+                    if (base.IsTransientDict()) {
+                        est_row_bytes += 4ULL;
+                        continue;
+                    }
+                    if (base.IsFlat()) flat_src = &base;
+                }
+                if (flat_src == nullptr || flat_src->row_count == 0ULL) return false;
+                const uint64_t avg_len =
+                    (flat_src->byte_count + flat_src->row_count - 1ULL) / flat_src->row_count;
+                if (avg_len > (agg_bound ? 256ULL : 48ULL)) return false;
                 if (avg_len > 0ULL && out_rows > (0xE0000000ULL / avg_len)) return false;
                 est_row_bytes += avg_len + 8ULL;
             } else {
