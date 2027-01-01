@@ -2452,6 +2452,16 @@ void TestPostOptStampAndSignatureInvalidation() {
     rp_probe->children.push_back(rp_probe_heavy_child);
     CHECK_TRUE(CollectStampedWorkingSetBytes(*rp_join) == (8192ULL + 32768ULL + 16384ULL),
                "P0-5: CollectStampedWorkingSetBytes mirrors Selector 6 RowIdPointLookup point-fetch branch");
+
+    // P3-5 AC-8.1: Unclamped >64 MiB L2 scaling in SelectAdaptiveL2RadixPartBits (B200 128 MiB / MI300X 256 MiB).
+    GpuHardwareCostProfile hw64 = MakeTestDiscreteGpuHw(80ULL); hw64.l2_cache_bytes = 64ULL << 20;
+    GpuHardwareCostProfile hw128 = MakeTestDiscreteGpuHw(192ULL); hw128.l2_cache_bytes = 128ULL << 20;
+    GpuHardwareCostProfile hw256 = MakeTestDiscreteGpuHw(192ULL); hw256.l2_cache_bytes = 256ULL << 20;
+    const uint32_t b64 = SelectAdaptiveL2RadixPartBits(hw64, 4000000ULL, 64u, 2u, 10u);
+    const uint32_t b128 = SelectAdaptiveL2RadixPartBits(hw128, 4000000ULL, 64u, 2u, 10u);
+    const uint32_t b256 = SelectAdaptiveL2RadixPartBits(hw256, 4000000ULL, 64u, 2u, 10u);
+    CHECK_TRUE(b128 < b64 && b256 < b128,
+               "P3-5 AC-8.1: SelectAdaptiveL2RadixPartBits scales linearly past 64 MiB L2 (b256 < b128 < b64)");
 }
 
 } // namespace

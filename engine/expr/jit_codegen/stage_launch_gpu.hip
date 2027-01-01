@@ -42,60 +42,26 @@ constexpr size_t kAlign = 256u;
 constexpr int32_t kFixedSegByteSplit = 5;
 
 inline size_t AlignUp(size_t n, size_t a = kAlign) noexcept { return (n + a - 1u) & ~(a - 1u); }
-
-inline bool HipFail(hipError_t e) noexcept {
-    if (e == hipSuccess) return false;
-    (void)hipGetLastError();
-    return true;
-}
-
+inline bool HipFail(hipError_t e) noexcept { if (e == hipSuccess) return false; (void)hipGetLastError(); return true; }
 inline uint64_t NextPow2U64(uint64_t v) noexcept {
     if (v <= 1ULL) return 1ULL;
-    --v;
-    v |= v >> 1u; v |= v >> 2u; v |= v >> 4u; v |= v >> 8u; v |= v >> 16u; v |= v >> 32u;
-    return v + 1ULL;
+    --v; v |= v >> 1u; v |= v >> 2u; v |= v >> 4u; v |= v >> 8u; v |= v >> 16u; v |= v >> 32u; return v + 1ULL;
 }
-
-inline uint64_t PrevPow2U64(uint64_t v) noexcept {
-    if (v <= 1ULL) return 1ULL;
-    const uint64_t np = NextPow2U64(v);
-    return (np == v) ? v : (np >> 1u);
-}
-
+inline uint64_t PrevPow2U64(uint64_t v) noexcept { if (v <= 1ULL) return 1ULL; const uint64_t np = NextPow2U64(v); return (np == v) ? v : (np >> 1u); }
 inline uint32_t GridFor(uint64_t n, uint32_t max_blocks = 65535u) noexcept {
-    if (n == 0ULL) return 1u;
-    const uint64_t b = (n + kStageBlockThreads - 1ULL) / kStageBlockThreads;
-    return static_cast<uint32_t>(b > max_blocks ? max_blocks : b);
+    if (!n) return 1u;
+    const uint64_t b = (n + kStageBlockThreads - 1ULL) / kStageBlockThreads; return static_cast<uint32_t>(b > max_blocks ? max_blocks : b);
 }
-
-inline uint32_t HardwareGridCap(const tenzza::runtime::hw::GpuDeviceProfile &prof) noexcept {
-    return std::max<uint32_t>(256u, prof.multiprocessor_count * 8u);
-}
-
-inline bool IsScalarColDType(int32_t dt) noexcept {
-    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL) || dt == TENZZA_DTYPE_I128;
-}
-
-inline bool IsFixed64ColDType(int32_t dt) noexcept {
-    return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL;
-}
-
-inline bool IsSignedIntDType(int32_t dt) noexcept {
-    return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64;
-}
-
-inline bool IsIntLikeDType(int32_t dt) noexcept {
-    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) || dt == TENZZA_DTYPE_BOOL;
-}
-
-inline bool ProgHasMissingStringPred(const TenzzaExprProgramDesc *prog,
-                                     const uint8_t *d_string_preds, uint32_t num_spreds) noexcept {
+inline uint32_t HardwareGridCap(const tenzza::runtime::hw::GpuDeviceProfile &prof) noexcept { return std::max<uint32_t>(256u, prof.multiprocessor_count * 8u); }
+inline bool IsScalarColDType(int32_t dt) noexcept { return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL) || dt == TENZZA_DTYPE_I128; }
+inline bool IsFixed64ColDType(int32_t dt) noexcept { return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_BOOL; }
+inline bool IsSignedIntDType(int32_t dt) noexcept { return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64; }
+inline bool IsIntLikeDType(int32_t dt) noexcept { return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) || dt == TENZZA_DTYPE_BOOL; }
+inline bool ProgHasMissingStringPred(const TenzzaExprProgramDesc *prog, const uint8_t *d_string_preds, uint32_t num_spreds) noexcept {
     if (!prog) return false;
     const uint16_t n = std::min<uint16_t>(prog->num_instructions, TENZZA_EXPR_MAX_INSTRUCTIONS);
-    for (uint16_t i = 0u; i < n; ++i) {
-        if (prog->instructions[i].opcode == TENZZA_EOP_STRING_PRED_REF &&
-            (!d_string_preds || prog->instructions[i].src0_reg >= num_spreds)) return true;
-    }
+    for (uint16_t i = 0u; i < n; ++i)
+        if (prog->instructions[i].opcode == TENZZA_EOP_STRING_PRED_REF && (!d_string_preds || prog->instructions[i].src0_reg >= num_spreds)) return true;
     return false;
 }
 
@@ -117,73 +83,30 @@ __global__ void RadixNarrowRidsKernel(const uint64_t *d_src, uint32_t n, uint32_
         d_dst[i] = static_cast<uint32_t>(d_src[i]);
 }
 
-struct RestoreActiveDevice {
-    int prev = -1;
-    bool restore = false;
-    ~RestoreActiveDevice() {
-        if (restore) (void)hipSetDevice(prev);
-    }
-};
-
+struct RestoreActiveDevice { int prev = -1; bool restore = false; ~RestoreActiveDevice() { if (restore) (void)hipSetDevice(prev); } };
 inline bool ResolveArchHint(int32_t device_id, std::string &arch_out) {
     arch_out.clear();
 #ifdef TENZZA_GPU_BACKEND_ROCM
-    hipDeviceProp_t prop{};
-    if (HipFail(hipGetDeviceProperties(&prop, device_id))) return false;
+    hipDeviceProp_t prop{}; if (HipFail(hipGetDeviceProperties(&prop, device_id))) return false;
     arch_out = prop.gcnArchName;
 #else
     (void)device_id;
 #endif
     return true;
 }
-
-inline bool AllocAlignedDeviceBuf(StreamScopedDeviceBuf &buf, size_t &bytes_out,
-                                  size_t nbytes, int32_t device_id,
-                                  hipStream_t stream, bool bind_stream = true) {
-    bytes_out = 0u;
-    const size_t req = (nbytes == 0u) ? kAlign : AlignUp(nbytes);
-    const bool ok = bind_stream ? buf.Alloc(static_cast<uint64_t>(req), device_id, stream)
-                                : buf.Alloc(static_cast<uint64_t>(req), device_id);
-    if (!ok) return false;
-    bytes_out = req;
-    return true;
+inline bool AllocAlignedDeviceBuf(StreamScopedDeviceBuf &buf, size_t &bytes_out, size_t nbytes, int32_t device_id, hipStream_t stream, bool bind_stream = true) {
+    bytes_out = 0u; const size_t req = nbytes ? AlignUp(nbytes) : kAlign;
+    if (!(bind_stream ? buf.Alloc(static_cast<uint64_t>(req), device_id, stream) : buf.Alloc(static_cast<uint64_t>(req), device_id))) return false;
+    bytes_out = req; return true;
 }
-
 struct BumpAlloc {
-    uint8_t *base = nullptr;
-    size_t cap = 0u;
-    size_t off = 0u;
+    uint8_t *base = nullptr; size_t cap = 0u, off = 0u;
     BumpAlloc(uint8_t *b, size_t c) : base(b), cap(c), off(0u) {}
-
-    template <typename T>
-    T *Alloc(size_t count) {
-        const size_t need = AlignUp(count * sizeof(T));
-        if (need > cap - off) return nullptr;
-        T *p = reinterpret_cast<T *>(base + off);
-        off += need;
-        return p;
-    }
-
-    void *AllocBytes(size_t nbytes) {
-        const size_t need = AlignUp(nbytes);
-        if (need > cap - off) return nullptr;
-        void *p = base + off;
-        off += need;
-        return p;
-    }
+    void *AllocBytes(size_t nbytes) { const size_t need = AlignUp(nbytes); if (need > cap - off) return nullptr; void *p = base + off; off += need; return p; }
+    template <typename T> T *Alloc(size_t count) { return reinterpret_cast<T *>(AllocBytes(count * sizeof(T))); }
 };
-
-struct StageFilterStatusDev {
-    uint64_t popcount;
-    uint32_t flags[2]; // [0]=ovf, [1]=fb
-};
-
-struct StageVarcharFlatDescDev {
-    const uint8_t *d_bytes;
-    const uint32_t *d_offs;
-    const uint32_t *d_lens;
-    uint64_t byte_count;
-};
+struct StageFilterStatusDev { uint64_t popcount; uint32_t flags[2]; };
+struct StageVarcharFlatDescDev { const uint8_t *d_bytes; const uint32_t *d_offs; const uint32_t *d_lens; uint64_t byte_count; };
 
 __global__ void ShortStr128LensKernel(const uint64_t *__restrict__ d_k128, uint64_t n,
                                       uint32_t *__restrict__ d_lens_scan,
@@ -1085,7 +1008,8 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
     if (!reuse_shared_ht) {
         if (is_direct) ht_cap = std::max<uint64_t>(1ULL, c.direct_range);
         else {
-            ht_cap = c.est_ndv ? std::max<uint64_t>(is_smem_hash ? 32768ULL : 65536ULL, NextPow2U64(c.est_ndv * 4ULL)) : 65536ULL;
+            const uint64_t min_cap = (c.est_ndv >= 512ULL && rows >= 524288ULL) ? 131072ULL : (is_smem_hash ? 32768ULL : 65536ULL);
+            ht_cap = c.est_ndv ? std::max<uint64_t>(min_cap, NextPow2U64(c.est_ndv * 4ULL)) : 65536ULL;
             if (any_checked_i128 && ht_cap < c.max_ht_cap) ht_cap = std::min<uint64_t>(c.max_ht_cap, ht_cap * 2ULL);
             if (ht_cap > c.max_ht_cap) ht_cap = c.max_ht_cap;
         }
@@ -1139,7 +1063,8 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
             kargs[nk++] = &dmin_arg; kargs[nk++] = &drng_arg; kargs[nk++] = &d_flags; kargs[nk++] = &d_abort_flag; kargs[nk++] = &d_string_preds; kargs[nk++] = &smem_reps_arg;
             if (num_probes) kargs[nk++] = &d_probes;
             if (num_spreds) kargs[nk++] = &d_spreds;
-            launched = module->Launch(grid, kStageBlockThreads, stream, kargs, dsp.dyn_smem_bytes);
+            const bool optin_ok = (dsp.dyn_smem_bytes <= 49152u) || module->SetMaxDynamicSharedMemoryBytes(dsp.dyn_smem_bytes);
+            if (optin_ok) launched = module->Launch(grid, kStageBlockThreads, stream, kargs, dsp.dyn_smem_bytes);
             if (!launched && smem_reps_arg) { smem_reps_arg = 0u; launched = module->Launch(grid, kStageBlockThreads, stream, kargs, 0u); }
         } else {
             kargs[nk++] = &d_ht_k0; kargs[nk++] = &d_ht_k1; kargs[nk++] = &d_ht_k2; kargs[nk++] = &d_ht_rep; kargs[nk++] = &d_soa_dev;
@@ -1150,7 +1075,8 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
                 kargs[nk++] = &smem_reps_arg; kargs[nk++] = &smem_cap_arg;
                 if (num_probes) kargs[nk++] = &d_probes;
                 if (num_spreds) kargs[nk++] = &d_spreds;
-                launched = module->Launch(grid, kStageBlockThreads, stream, kargs, shp.dyn_smem_bytes);
+                const bool optin_ok = (shp.dyn_smem_bytes <= 49152u) || module->SetMaxDynamicSharedMemoryBytes(shp.dyn_smem_bytes);
+                if (optin_ok) launched = module->Launch(grid, kStageBlockThreads, stream, kargs, shp.dyn_smem_bytes);
                 if (!launched && smem_reps_arg) { smem_reps_arg = smem_cap_arg = 0u; launched = module->Launch(grid, kStageBlockThreads, stream, kargs, 0u); }
             } else {
                 if (num_probes) kargs[nk++] = &d_probes;

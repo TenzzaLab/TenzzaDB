@@ -680,33 +680,30 @@ __global__ void GatherVarcharMetaKernel(const uint32_t *src_offsets, const uint3
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
 }
 
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-// Warp-cooperative coalesced flat byte copy for strings >= 16 bytes.
-// Caller MUST invoke with all 32 lanes of each warp converged (warp-uniform loop condition).
+// Warp-cooperative coalesced flat byte copy for strings >= 16 bytes (Wave32 + Wave64 portable).
+// Caller MUST invoke with all lanes of each warp converged (warp-uniform loop condition).
 __device__ __forceinline__ void WarpCooperativeFlatCopy(const uint8_t *flat_src, uint8_t *flat_dst,
                                                         uint32_t flat_len, bool need_warp_copy) {
-    const uint32_t lane_id = threadIdx.x & 31u;
-    uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, need_warp_copy);
-    while (active_mask != 0u) {
-        const int src_lane = __ffs(static_cast<int>(active_mask)) - 1;
-        active_mask &= (active_mask - 1u);
+    const uint32_t lane_id = tenzza::runtime::WarpLaneId();
+    const uint32_t lane_cnt = tenzza::runtime::WarpLaneCount();
+    uint64_t active_mask = tenzza::runtime::WarpBallot(need_warp_copy);
+    while (active_mask != 0ULL) {
+        const int src_lane = static_cast<int>(tenzza::runtime::WarpFirstLane(active_mask));
+        active_mask &= (active_mask - 1ULL);
 
-        const unsigned long long s_addr = __shfl_sync(
-            0xFFFFFFFFu, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(flat_src)),
-            src_lane);
-        const unsigned long long d_addr = __shfl_sync(
-            0xFFFFFFFFu, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(flat_dst)),
-            src_lane);
-        const uint32_t n = __shfl_sync(0xFFFFFFFFu, flat_len, src_lane);
+        const uint64_t s_addr = tenzza::runtime::WarpShfl(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(flat_src)), src_lane);
+        const uint64_t d_addr = tenzza::runtime::WarpShfl(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(flat_dst)), src_lane);
+        const uint32_t n = tenzza::runtime::WarpShfl(flat_len, src_lane);
 
         const uint8_t *src_p = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(s_addr));
         uint8_t *dst_p = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(d_addr));
-        for (uint32_t j = lane_id; j < n; j += 32u) {
-            dst_p[j] = __ldg(src_p + j);
+        for (uint32_t j = lane_id; j < n; j += lane_cnt) {
+            dst_p[j] = LdgScalar(src_p + j);
         }
     }
 }
-#endif
 
 constexpr uint32_t kGatherCopyTileBytes = 4096u;
 constexpr uint32_t kGatherCopySmemRows = 512u;
@@ -1828,7 +1825,6 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
                 s_fsst.Load(scol.vn.d_fsst_syms, scol.vn.d_fsst_slens, cand, loaded_fseg);
             }
         }
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         const uint8_t *flat_src = nullptr;
         uint8_t *flat_dst = nullptr;
         uint32_t flat_len = 0u;
@@ -1845,7 +1841,7 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
             } else if (sp.len < 16u) {
                 uint8_t *dp = dst_chars + dst_off;
                 const uint8_t *src_p = sp.ptr;
-                for (uint32_t j = 0u; j < sp.len; ++j) dp[j] = __ldg(src_p + j);
+                for (uint32_t j = 0u; j < sp.len; ++j) dp[j] = LdgScalar(src_p + j);
             } else {
                 flat_src = sp.ptr;
                 flat_dst = dst_chars + dst_off;
@@ -1854,16 +1850,6 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
             }
         }
         WarpCooperativeFlatCopy(flat_src, flat_dst, flat_len, need_warp_copy);
-#else
-        if (has_work) {
-            const bool use_smem =
-                (sp.is_fsst != 0u && my_fseg == loaded_fseg &&
-                 loaded_fseg < tenzza::storage::BlockFsstSymCache::kClearedSeg);
-            (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
-                sp, use_smem ? s_fsst.sym : sym, use_smem ? s_fsst.slen : slen,
-                dst_chars, dst_offsets[row]);
-        }
-#endif
     }
 }
 

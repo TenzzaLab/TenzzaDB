@@ -27,7 +27,7 @@ __global__ void LocalDictSliceCmsPass1Kernel(NativeS1View v, const SegTile *__re
     __shared__ uint32_t s_cms_h0[kCmsSmemSlots];
     __shared__ uint32_t s_cms_cnt[kCmsSmemSlots];
     __shared__ uint32_t s_stage_h0[kCmsSmemSlots];
-    __shared__ uint32_t s_warp_fail[kBlockThreads / 32u];
+    __shared__ uint64_t s_warp_fail[kBlockThreads / 32u];
     __shared__ uint64_t s_seg_woff;
 
     const uint32_t tid = threadIdx.x;
@@ -152,30 +152,23 @@ __global__ void LocalDictSliceCmsPass1Kernel(NativeS1View v, const SegTile *__re
                     fail = true;
                 }
             }
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            const uint32_t wsize = tenzza::runtime::WarpLaneCount();
+            const uint32_t nwarps = kBlockThreads / wsize;
             {
-                const uint32_t fmask = __ballot_sync(0xFFFFFFFFu, fail);
-                if ((tid & 31u) == 0u) {
-                    s_warp_fail[tid >> 5u] = fmask;
+                const uint64_t fmask = tenzza::runtime::WarpBallot(fail);
+                if (tenzza::runtime::WarpLaneId() == 0u) {
+                    s_warp_fail[tid / wsize] = fmask;
                 }
             }
             __syncthreads();
             uint32_t sub_hi = batch;
-#pragma unroll
-            for (uint32_t w = 0u; w < (kBlockThreads / 32u); ++w) {
-                const uint32_t m = s_warp_fail[w];
-                if (m != 0u) {
-                    sub_hi = (w << 5u) + static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+            for (uint32_t w = 0u; w < nwarps; ++w) {
+                const uint64_t m = s_warp_fail[w];
+                if (m != 0ULL) {
+                    sub_hi = w * wsize + tenzza::runtime::WarpFirstLane(m);
                     break;
                 }
             }
-#else
-            if (tid == 0u) s_warp_fail[0] = batch;
-            __syncthreads();
-            if (fail) atomicMin(&s_warp_fail[0], tid);
-            __syncthreads();
-            const uint32_t sub_hi = s_warp_fail[0];
-#endif
 
             if (sub_hi == 0u) {
                 if (tid == 0u) {

@@ -312,50 +312,53 @@ __device__ __forceinline__ bool packShortStrKey128(const StageVarcharFlatDesc* d
 )rtc";
 
 constexpr char kDevWarpMatch[] = R"rtc(
+__device__ __forceinline__ uint32_t warpLaneId() { return threadIdx.x & (uint32_t(warpSize) - 1u); }
+__device__ __forceinline__ uint32_t warpFirstLane(Word m) { return uint32_t(__ffsll(static_cast<long long>(m)) - 1); }
+__device__ __forceinline__ uint32_t warpBitCount(Word m) { return uint32_t(__popcll(m)); }
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ Word warpBallot(bool a) { return Word(__ballot(a ? 1 : 0)); }
 __device__ __forceinline__ Word warpMatchAnyMask(Word am, Word val) {
-    Word eq = 0ULL;
+    Word rem = am, eq = 0ULL;
     #pragma unroll 1
-    for (uint32_t s = 0u, w = uint32_t(warpSize); s < w; ++s) {
-        const Word v = Word(__shfl(static_cast<unsigned long long>(val), static_cast<int>(s)));
-        if (((am >> s) & 1ULL) != 0ULL && v == val) eq |= (1ULL << s);
+    while (rem != 0ULL) {
+        const uint32_t s = warpFirstLane(rem);
+        const Word lv = Word(__shfl(static_cast<unsigned int>(val), static_cast<int>(s))) |
+                        (Word(__shfl(static_cast<unsigned int>(val >> 32u), static_cast<int>(s))) << 32u);
+        const bool m = (lv == val);
+        const Word gm = warpBallot(m) & rem;
+        if (m) eq = gm;
+        rem &= ~(gm | (1ULL << s));
     }
-    return eq & am;
+    return eq;
 }
-__device__ __forceinline__ bool warpDedupLeader(bool a, Word v) {
-    const Word am = Word(__ballot(a ? 1 : 0)); if (!am) return false;
-    const Word pm = warpMatchAnyMask(am, v);
-    return a && ((threadIdx.x & (uint32_t(warpSize) - 1u)) == uint32_t(__ffsll(static_cast<long long>(pm)) - 1));
-}
-__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word k0, Word k1) {
-    const Word am = Word(__ballot(a ? 1 : 0)); if (!am) return false;
-    const Word pm = warpMatchAnyMask(am, k0) & warpMatchAnyMask(am, k1);
-    return a && ((threadIdx.x & (uint32_t(warpSize) - 1u)) == uint32_t(__ffsll(static_cast<long long>(pm)) - 1));
-}
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-__device__ __forceinline__ Word warpMatchAnyMask(Word am, Word val) { return Word(__match_any_sync(uint32_t(am), val)); }
-__device__ __forceinline__ bool warpDedupLeader(bool a, Word v) {
-    const uint32_t am = __ballot_sync(~0u, a ? 1 : 0); if (!a) return false;
-    return (threadIdx.x & 31u) == uint32_t(__ffs(static_cast<int>(uint32_t(warpMatchAnyMask(Word(am), v)))) - 1);
-}
-__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word k0, Word k1) {
-    const uint32_t am = __ballot_sync(~0u, a ? 1 : 0); if (!a) return false;
-    const uint32_t pm = uint32_t(warpMatchAnyMask(Word(am), k0)) & uint32_t(warpMatchAnyMask(Word(am), k1));
-    return (threadIdx.x & 31u) == uint32_t(__ffs(static_cast<int>(pm)) - 1);
-}
+__device__ __forceinline__ Word warpMatchAnyAll(Word val) { return warpMatchAnyMask(warpBallot(true), val); }
 #else
-__device__ __forceinline__ Word warpMatchAnyMask(Word am, Word) { (void)am; return 1ULL << (threadIdx.x & 31u); }
-__device__ __forceinline__ bool warpDedupLeader(bool a, Word) { return a; }
-__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word, Word) { return a; }
+__device__ __forceinline__ Word warpBallot(bool a) { return Word(__ballot_sync(~0u, a ? 1 : 0)); }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+__device__ __forceinline__ Word warpMatchAnyMask(Word am, Word val) { return Word(__match_any_sync(uint32_t(am), val)); }
+__device__ __forceinline__ Word warpMatchAnyAll(Word val) { return Word(__match_any_sync(~0u, val)); }
+#else
+__device__ __forceinline__ Word warpMatchAnyMask(Word, Word) { return 1ULL << warpLaneId(); }
+__device__ __forceinline__ Word warpMatchAnyAll(Word) { return 1ULL << warpLaneId(); }
 #endif
+#endif
+__device__ __forceinline__ bool warpDedupLeader(bool a, Word v) {
+    const Word am = warpBallot(a); if (!am) return false;
+    const Word pm = warpMatchAnyAll(v) & am;
+    return a && (warpLaneId() == warpFirstLane(pm));
+}
+__device__ __forceinline__ bool warpDedupLeaderPair(bool a, Word k0, Word k1) {
+    const Word am = warpBallot(a); if (!am) return false;
+    const Word pm = warpMatchAnyAll(k0) & warpMatchAnyAll(k1) & am;
+    return a && (warpLaneId() == warpFirstLane(pm));
+}
 )rtc";
 
 constexpr char kDevBlockChunk[] = R"rtc(
 __device__ __forceinline__ void computeBlockChunk(Word num_rows, Word tile_rows, Word& begin_out, Word& end_out) {
     const Word total_tiles = (num_rows + tile_rows - 1ULL) / tile_rows;
     const Word per_blk = (total_tiles + Word(gridDim.x) - 1ULL) / Word(gridDim.x);
-    const Word t0 = Word(blockIdx.x) * per_blk;
-    const Word t1 = (t0 + per_blk < total_tiles) ? (t0 + per_blk) : total_tiles;
+    const Word t0 = Word(blockIdx.x) * per_blk, t1 = (t0 + per_blk < total_tiles) ? (t0 + per_blk) : total_tiles;
     begin_out = t0 * tile_rows;
     const Word raw_end = t1 * tile_rows;
     end_out = (raw_end < num_rows) ? raw_end : num_rows;
@@ -368,32 +371,16 @@ __device__ __forceinline__ void packBlockBits256(uint32_t* s_wmask, int pred, Wo
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
     if (warpSize == 64) {
         const Word w64 = Word(__ballot(pred));
-        if ((tid & 63u) == 0u) {
-            const Word wi = (block_row >> 6u) + Word(tid >> 6u);
-            if ((wi << 6u) < num_rows) dst_bits[wi] = w64;
-        }
-    } else {
-        const uint32_t m = uint32_t(__ballot(pred));
-        if ((tid & 31u) == 0u) s_wmask[tid >> 5u] = m;
-        __syncthreads();
-        if (tid < 4u) {
-            const Word wi = (block_row >> 6u) + Word(tid);
-            if ((wi << 6u) < num_rows) {
-                dst_bits[wi] = Word(s_wmask[tid * 2u]) | (Word(s_wmask[tid * 2u + 1u]) << 32u);
-            }
-        }
+        if ((tid & 63u) == 0u) { const Word wi = (block_row >> 6u) + Word(tid >> 6u); if ((wi << 6u) < num_rows) dst_bits[wi] = w64; }
+        return;
     }
+    const uint32_t m = uint32_t(__ballot(pred));
 #else
     const uint32_t m = __ballot_sync(~0u, pred);
+#endif
     if ((tid & 31u) == 0u) s_wmask[tid >> 5u] = m;
     __syncthreads();
-    if (tid < 4u) {
-        const Word wi = (block_row >> 6u) + Word(tid);
-        if ((wi << 6u) < num_rows) {
-            dst_bits[wi] = Word(s_wmask[tid * 2u]) | (Word(s_wmask[tid * 2u + 1u]) << 32u);
-        }
-    }
-#endif
+    if (tid < 4u) { const Word wi = (block_row >> 6u) + Word(tid); if ((wi << 6u) < num_rows) dst_bits[wi] = Word(s_wmask[tid * 2u]) | (Word(s_wmask[tid * 2u + 1u]) << 32u); }
 }
 )rtc";
 
@@ -467,41 +454,33 @@ template<class T, int Op> __device__ __forceinline__ Cell<T> fastDivModInt(T lhs
 constexpr char kDevLaneRefill[] = R"rtc(
 struct LaneRefillSmem { uint32_t row_off[512]; uint32_t warp_cnt[8]; uint32_t count; };
 __device__ __forceinline__ void initLaneRefill(LaneRefillSmem& lr) { if (threadIdx.x == 0u) lr.count = 0u; }
-__device__ __forceinline__ uint32_t laneRefillPush(LaneRefillSmem& lr, bool active, uint32_t row_off_val, uint32_t tid) {
-    const uint32_t base = lr.count; uint32_t lane = 0u, wid = 0u, nwarps = 8u, rank = 0u;
+__device__ __forceinline__ void laneRefillTally(LaneRefillSmem& lr, bool active, uint32_t tid, uint32_t& woff, uint32_t& rank, uint32_t& added) {
+    const uint32_t ws = (warpSize == 64) ? 64u : 32u, lane = tid & (ws - 1u), wid = tid / ws, nwarps = 256u / ws;
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
-    if (warpSize == 64) {
-        const Word m = Word(__ballot(active ? 1 : 0)); lane = tid & 63u; wid = tid >> 6u; nwarps = 4u;
-        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popcll(m));
-        rank = uint32_t(__popcll(lane ? (m & ((1ULL << lane) - 1ULL)) : 0ULL));
-    } else {
-        const uint32_t m = uint32_t(__ballot(active ? 1 : 0)); lane = tid & 31u; wid = tid >> 5u;
-        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m));
-        rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u));
-    }
+    const Word m = Word(__ballot(active ? 1 : 0));
 #else
-    const uint32_t m = __ballot_sync(~0u, active ? 1 : 0); lane = tid & 31u; wid = tid >> 5u;
-    if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m));
-    rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u));
+    const Word m = Word(__ballot_sync(~0u, active ? 1 : 0));
 #endif
+    if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popcll(m));
+    rank = uint32_t(__popcll(m & ((1ULL << lane) - 1ULL)));
     __syncthreads();
-    uint32_t woff = 0u, added = 0u;
+    woff = 0u; added = 0u;
     for (uint32_t w = 0u; w < nwarps; ++w) { if (w < wid) woff += lr.warp_cnt[w]; added += lr.warp_cnt[w]; }
+}
+__device__ __forceinline__ uint32_t laneRefillPush(LaneRefillSmem& lr, bool active, uint32_t row_off_val, uint32_t tid) {
+    const uint32_t base = lr.count; uint32_t woff = 0u, rank = 0u, added = 0u;
+    laneRefillTally(lr, active, tid, woff, rank, added);
     if (active) lr.row_off[base + woff + rank] = row_off_val;
     if (tid == 0u) lr.count = base + added;
-    __syncthreads();
-    return base + added;
+    __syncthreads(); return base + added;
 }
 __device__ __forceinline__ void laneRefillPop(LaneRefillSmem& lr, uint32_t n_take, uint32_t tid) {
     const uint32_t rem = (lr.count > n_take) ? (lr.count - n_take) : 0u;
     if (n_take > 0u && rem > 0u) {
         #pragma unroll 1
         for (uint32_t base = 0u; base < rem; base += 256u) {
-            const uint32_t i = base + tid;
-            const uint32_t v = (i < rem) ? lr.row_off[n_take + i] : 0u;
-            __syncthreads();
-            if (i < rem) lr.row_off[i] = v;
-            __syncthreads();
+            const uint32_t i = base + tid, v = (i < rem) ? lr.row_off[n_take + i] : 0u;
+            __syncthreads(); if (i < rem) lr.row_off[i] = v; __syncthreads();
         }
     } else {
         __syncthreads();
@@ -510,19 +489,8 @@ __device__ __forceinline__ void laneRefillPop(LaneRefillSmem& lr, uint32_t n_tak
     __syncthreads();
 }
 __device__ __forceinline__ bool laneRefillStep(LaneRefillSmem& lr, bool active, Word row, uint32_t tid, Word& run_r) {
-    uint32_t lane = 0u, wid = 0u, nwarps = 8u, rank = 0u;
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
-    if (warpSize == 64) { const Word m = Word(__ballot(active ? 1 : 0)); lane = tid & 63u; wid = tid >> 6u; nwarps = 4u;
-        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popcll(m)); rank = uint32_t(__popcll(lane ? (m & ((1ULL << lane) - 1ULL)) : 0ULL)); }
-    else { const uint32_t m = uint32_t(__ballot(active ? 1 : 0)); lane = tid & 31u; wid = tid >> 5u;
-        if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m)); rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u)); }
-#else
-    const uint32_t m = __ballot_sync(~0u, active ? 1 : 0); lane = tid & 31u; wid = tid >> 5u;
-    if (lane == 0u) lr.warp_cnt[wid] = uint32_t(__popc(m)); rank = uint32_t(__popc(lane ? (m & ((1u << lane) - 1u)) : 0u));
-#endif
-    __syncthreads(); uint32_t woff = 0u, added = 0u;
-    for (uint32_t w = 0u; w < nwarps; ++w) { if (w < wid) woff += lr.warp_cnt[w]; added += lr.warp_cnt[w]; }
-    __syncthreads();
+    uint32_t woff = 0u, rank = 0u, added = 0u;
+    laneRefillTally(lr, active, tid, woff, rank, added); __syncthreads();
     if (added >= 192u) { run_r = row; return active; }
     if (added == 0u) return false;
     const uint32_t base = lr.count; if (active) lr.row_off[base + woff + rank] = uint32_t(row);
@@ -1476,189 +1444,85 @@ std::string CudaHipDialect::ScalarTypeName(int32_t dtype) const {
     }
 }
 
-std::string CudaHipDialect::WideTypeName() const {
-    return "Wide";
+std::string CudaHipDialect::WideTypeName() const { return "Wide"; }
+std::string CudaHipDialect::GlobalPtr(const std::string &type, bool is_const, bool restrict_qual) const {
+    return (is_const ? ("const " + type + "*") : (type + "*")) + (restrict_qual ? " __restrict__" : "");
 }
-
-std::string CudaHipDialect::GlobalPtr(const std::string &type,
-                                      bool is_const,
-                                      bool restrict_qual) const {
-    string res = is_const ? ("const " + type + "*") : (type + "*");
-    if (restrict_qual) res += " __restrict__";
-    return res;
-}
-
-std::string CudaHipDialect::ConstPtr(const std::string &type, bool restrict_qual) const {
-    return GlobalPtr(type, /*is_const=*/true, restrict_qual);
-}
-
-std::string CudaHipDialect::SharedDecl(const std::string &type,
-                                       const std::string &name,
-                                       const std::string &array_suffix) const {
+std::string CudaHipDialect::ConstPtr(const std::string &type, bool restrict_qual) const { return GlobalPtr(type, true, restrict_qual); }
+std::string CudaHipDialect::SharedDecl(const std::string &type, const std::string &name, const std::string &array_suffix) const {
     return "__shared__ " + type + " " + name + array_suffix + ";";
 }
-
 std::string CudaHipDialect::KernelAttr(uint32_t block_threads, uint32_t min_blocks) const {
-    return "extern \"C\" __global__ __launch_bounds__(" + to_string(block_threads) + ", " +
-           to_string(min_blocks) + ")";
+    return "extern \"C\" __global__ __launch_bounds__(" + to_string(block_threads) + ", " + to_string(min_blocks) + ")";
 }
-
-std::string CudaHipDialect::KernelEntryHeader(const std::string &entry_name,
-                                              uint32_t block_threads,
-                                              uint32_t min_blocks,
-                                              const std::vector<std::string> &params) const {
+std::string CudaHipDialect::KernelEntryHeader(const std::string &entry_name, uint32_t block_threads, uint32_t min_blocks, const std::vector<std::string> &params) const {
     string hdr = KernelAttr(block_threads, min_blocks) + " void " + entry_name + "(\n";
-    for (std::size_t i = 0u; i < params.size(); ++i) {
-        hdr += "    " + params[i];
-        hdr += (i + 1u < params.size()) ? ",\n" : ") {\n";
-    }
-    if (params.empty()) hdr += ") {\n";
-    return hdr;
+    for (std::size_t i = 0u; i < params.size(); ++i) hdr += "    " + params[i] + ((i + 1u < params.size()) ? ",\n" : ") {\n");
+    return params.empty() ? (hdr + ") {\n") : hdr;
 }
-
 std::string CudaHipDialect::ThreadIdxX() const { return "threadIdx.x"; }
 std::string CudaHipDialect::BlockIdxX() const { return "blockIdx.x"; }
 std::string CudaHipDialect::BlockDimX() const { return "blockDim.x"; }
 std::string CudaHipDialect::GridDimX() const { return "gridDim.x"; }
-
 std::string CudaHipDialect::BlockBarrier() const { return "__syncthreads();"; }
 
-void CudaHipDialect::EmitWaveBallot64(const std::string &pred_expr,
-                                      const std::string &dst_word_var,
-                                      const std::string &s_wmask_expr,
-                                      const std::string &tid_expr,
-                                      const std::string &indent,
-                                      std::string &out) const {
-    out += indent + "Word " + dst_word_var + " = 0ULL;\n";
-    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n";
-    out += indent + "if (warpSize == 64) {\n";
-    out += indent + "    " + dst_word_var + " = Word(__ballot(" + pred_expr + "));\n";
-    out += indent + "} else {\n";
-    out += indent + "    const uint32_t _wb_m = uint32_t(__ballot(" + pred_expr + "));\n";
-    out += indent + "    if ((" + tid_expr + " & 31u) == 0u) (" + s_wmask_expr + ")[" + tid_expr + " >> 5u] = _wb_m;\n";
-    out += indent + "    __syncthreads();\n";
-    out += indent + "    const uint32_t _wb_pair = (" + tid_expr + " >> 6u) * 2u;\n";
-    out += indent + "    " + dst_word_var + " = Word((" + s_wmask_expr + ")[_wb_pair]) | (Word((" + s_wmask_expr + ")[_wb_pair + 1u]) << 32u);\n";
-    out += indent + "    __syncthreads();\n";
-    out += indent + "}\n";
-    out += "#else\n";
-    out += indent + "{\n";
-    out += indent + "    const uint32_t _wb_m = __ballot_sync(~0u, " + pred_expr + ");\n";
-    out += indent + "    if ((" + tid_expr + " & 31u) == 0u) (" + s_wmask_expr + ")[" + tid_expr + " >> 5u] = _wb_m;\n";
-    out += indent + "    __syncthreads();\n";
-    out += indent + "    const uint32_t _wb_pair = (" + tid_expr + " >> 6u) * 2u;\n";
-    out += indent + "    " + dst_word_var + " = Word((" + s_wmask_expr + ")[_wb_pair]) | (Word((" + s_wmask_expr + ")[_wb_pair + 1u]) << 32u);\n";
-    out += indent + "    __syncthreads();\n";
-    out += indent + "}\n";
-    out += "#endif\n";
+void CudaHipDialect::EmitWaveBallot64(const std::string &pred_expr, const std::string &dst_word_var,
+                                      const std::string &s_wmask_expr, const std::string &tid_expr,
+                                      const std::string &indent, std::string &out) const {
+    auto w32 = [&](const string &bal) {
+        return indent + "    const uint32_t _wb_m = " + bal + ";\n" +
+               indent + "    if ((" + tid_expr + " & 31u) == 0u) (" + s_wmask_expr + ")[" + tid_expr + " >> 5u] = _wb_m;\n" +
+               indent + "    __syncthreads();\n" + indent + "    const uint32_t _wb_pair = (" + tid_expr + " >> 6u) * 2u;\n" +
+               indent + "    " + dst_word_var + " = Word((" + s_wmask_expr + ")[_wb_pair]) | (Word((" + s_wmask_expr + ")[_wb_pair + 1u]) << 32u);\n" +
+               indent + "    __syncthreads();\n";
+    };
+    out += indent + "Word " + dst_word_var + " = 0ULL;\n#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n" +
+           indent + "if (warpSize == 64) { " + dst_word_var + " = Word(__ballot(" + pred_expr + ")); } else {\n" +
+           w32("uint32_t(__ballot(" + pred_expr + "))") + indent + "}\n#else\n" + indent + "{\n" +
+           w32("__ballot_sync(~0u, " + pred_expr + ")") + indent + "}\n#endif\n";
 }
 
-void CudaHipDialect::EmitFilterSubTileZeroSkip(const std::string &u_expr,
-                                               const std::string &sw0_expr,
-                                               const std::string &swe_expr,
-                                               const std::string &tid_expr,
-                                               const std::string &indent,
-                                               std::string &out) const {
-    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n";
-    out += indent + "if (warpSize == 64) { if (" + tid_expr + " < uint32_t(" + swe_expr + " - " +
-           sw0_expr + ")) d_dst_bits[" + sw0_expr + " + " + tid_expr + "] = 0ULL; }\n";
-    out += indent + "else { if ((" + tid_expr + " & 31u) == 0u) s_wmask[" + u_expr + "][" +
-           tid_expr + " >> 5u] = 0u; }\n";
-    out += "#else\n";
-    out += indent + "if ((" + tid_expr + " & 31u) == 0u) s_wmask[" + u_expr + "][" + tid_expr +
-           " >> 5u] = 0u;\n";
-    out += "#endif\n";
+void CudaHipDialect::EmitFilterSubTileZeroSkip(const std::string &u_expr, const std::string &sw0_expr,
+                                               const std::string &swe_expr, const std::string &tid_expr,
+                                               const std::string &indent, std::string &out) const {
+    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n" +
+           indent + "if (warpSize == 64) { if (" + tid_expr + " < uint32_t(" + swe_expr + " - " + sw0_expr + ")) d_dst_bits[" + sw0_expr + " + " + tid_expr + "] = 0ULL; } else\n#endif\n" +
+           indent + "if ((" + tid_expr + " & 31u) == 0u) s_wmask[" + u_expr + "][" + tid_expr + " >> 5u] = 0u;\n";
 }
 
-void CudaHipDialect::EmitFilterSubTileBallot(const std::string &pred_expr,
-                                             const std::string &u_expr,
-                                             const std::string &sub_row_expr,
-                                             const std::string &tid_expr,
-                                             const std::string &indent,
-                                             std::string &out) const {
-    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n";
-    out += indent + "if (warpSize == 64) {\n";
-    out += indent + "    const Word w64 = Word(__ballot(" + pred_expr + "));\n";
-    out += indent + "    if ((" + tid_expr + " & 63u) == 0u) {\n";
-    out += indent + "        const Word wi = (" + sub_row_expr + " >> 6u) + Word(" + tid_expr + " >> 6u);\n";
-    out += indent + "        if ((wi << 6u) < num_rows) { d_dst_bits[wi] = w64; if (w64 != 0ULL) local_pop += Word(__popcll(w64)); }\n";
-    out += indent + "    }\n";
-    out += indent + "} else {\n";
-    out += indent + "    const uint32_t m = uint32_t(__ballot(" + pred_expr + "));\n";
-    out += indent + "    if ((" + tid_expr + " & 31u) == 0u) s_wmask[" + u_expr + "][" + tid_expr + " >> 5u] = m;\n";
-    out += indent + "}\n";
-    out += "#else\n";
-    out += indent + "{\n";
-    out += indent + "    const uint32_t m = __ballot_sync(~0u, " + pred_expr + ");\n";
-    out += indent + "    if ((" + tid_expr + " & 31u) == 0u) s_wmask[" + u_expr + "][" + tid_expr + " >> 5u] = m;\n";
-    out += indent + "}\n";
-    out += "#endif\n";
+void CudaHipDialect::EmitFilterSubTileBallot(const std::string &pred_expr, const std::string &u_expr,
+                                             const std::string &sub_row_expr, const std::string &tid_expr,
+                                             const std::string &indent, std::string &out) const {
+    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n" +
+           indent + "if (warpSize == 64) { const Word w64 = Word(__ballot(" + pred_expr + "));\n" +
+           indent + "    if ((" + tid_expr + " & 63u) == 0u) { const Word wi = (" + sub_row_expr + " >> 6u) + Word(" + tid_expr + " >> 6u); if ((wi << 6u) < num_rows) { d_dst_bits[wi] = w64; if (w64 != 0ULL) local_pop += Word(__popcll(w64)); } } } else\n#endif\n" +
+           indent + "{ const uint32_t m =\n#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n" +
+           indent + "    uint32_t(__ballot(" + pred_expr + "));\n#else\n" +
+           indent + "    __ballot_sync(~0u, " + pred_expr + ");\n#endif\n" +
+           indent + "    if ((" + tid_expr + " & 31u) == 0u) s_wmask[" + u_expr + "][" + tid_expr + " >> 5u] = m; }\n";
 }
 
-void CudaHipDialect::EmitFilterTileFlushWmask(const std::string &w0_expr,
-                                              const std::string &we_expr,
-                                              const std::string &tid_expr,
-                                              const std::string &indent,
+void CudaHipDialect::EmitFilterTileFlushWmask(const std::string &w0_expr, const std::string &we_expr,
+                                              const std::string &tid_expr, const std::string &indent,
                                               std::string &out) const {
-    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n";
-    out += indent + "if (warpSize != 64) {\n";
-    out += indent + "    __syncthreads();\n";
-    out += indent + "    if (" + tid_expr + " < uint32_t(" + we_expr + " - " + w0_expr + ")) {\n";
-    out += indent + "        const uint32_t su = " + tid_expr + " >> 2u, sw = (" + tid_expr + " & 3u) * 2u;\n";
-    out += indent + "        const Word w64 = Word(s_wmask[su][sw]) | (Word(s_wmask[su][sw + 1u]) << 32u);\n";
-    out += indent + "        d_dst_bits[" + w0_expr + " + " + tid_expr + "] = w64;\n";
-    out += indent + "        if (w64 != 0ULL) local_pop += Word(__popcll(w64));\n";
-    out += indent + "    }\n";
-    out += indent + "    __syncthreads();\n";
-    out += indent + "}\n";
-    out += "#else\n";
-    out += indent + "__syncthreads();\n";
-    out += indent + "if (" + tid_expr + " < uint32_t(" + we_expr + " - " + w0_expr + ")) {\n";
-    out += indent + "    const uint32_t su = " + tid_expr + " >> 2u, sw = (" + tid_expr + " & 3u) * 2u;\n";
-    out += indent + "    const Word w64 = Word(s_wmask[su][sw]) | (Word(s_wmask[su][sw + 1u]) << 32u);\n";
-    out += indent + "    d_dst_bits[" + w0_expr + " + " + tid_expr + "] = w64;\n";
-    out += indent + "    if (w64 != 0ULL) local_pop += Word(__popcll(w64));\n";
-    out += indent + "}\n";
-    out += indent + "__syncthreads();\n";
-    out += "#endif\n";
+    out += "#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)\n" +
+           indent + "if (warpSize != 64)\n#endif\n" +
+           indent + "{ __syncthreads(); if (" + tid_expr + " < uint32_t(" + we_expr + " - " + w0_expr + ")) {\n" +
+           indent + "    const uint32_t su = " + tid_expr + " >> 2u, sw = (" + tid_expr + " & 3u) * 2u;\n" +
+           indent + "    const Word w64 = Word(s_wmask[su][sw]) | (Word(s_wmask[su][sw + 1u]) << 32u);\n" +
+           indent + "    d_dst_bits[" + w0_expr + " + " + tid_expr + "] = w64; if (w64 != 0ULL) local_pop += Word(__popcll(w64)); } __syncthreads(); }\n";
 }
 
-std::string CudaHipDialect::AtomicAddU64(const std::string &ptr_expr,
-                                         const std::string &val_expr) const {
-    return "atomicAddU64(" + ptr_expr + ", " + val_expr + ")";
+std::string CudaHipDialect::AtomicAddU64(const std::string &p, const std::string &v) const { return "atomicAddU64(" + p + ", " + v + ")"; }
+std::string CudaHipDialect::AtomicOrU32(const std::string &p, const std::string &v) const { return "atomicOr(" + p + ", " + v + ")"; }
+std::string CudaHipDialect::AtomicAddF64(const std::string &p, const std::string &v) const { return "atomicAddF64(" + p + ", " + v + ")"; }
+std::string CudaHipDialect::BitsToFloatExpr(const std::string &b) const { return "asFloat(" + b + ")"; }
+std::string CudaHipDialect::BitsToDoubleExpr(const std::string &b) const { return "asDouble(" + b + ")"; }
+std::string CudaHipDialect::CanonicalizeNegZeroExpr(int32_t dt, const std::string &v) const {
+    return (dt == TENZZA_DTYPE_F32) ? ("canonNegZeroF32(" + v + ")") : ((dt == TENZZA_DTYPE_F64) ? ("canonNegZeroF64(" + v + ")") : v);
 }
-
-std::string CudaHipDialect::AtomicOrU32(const std::string &ptr_expr,
-                                        const std::string &val_expr) const {
-    return "atomicOr(" + ptr_expr + ", " + val_expr + ")";
-}
-
-std::string CudaHipDialect::AtomicAddF64(const std::string &ptr_expr,
-                                         const std::string &val_expr) const {
-    return "atomicAddF64(" + ptr_expr + ", " + val_expr + ")";
-}
-
-std::string CudaHipDialect::BitsToFloatExpr(const std::string &bits_expr) const {
-    return "asFloat(" + bits_expr + ")";
-}
-
-std::string CudaHipDialect::BitsToDoubleExpr(const std::string &bits_expr) const {
-    return "asDouble(" + bits_expr + ")";
-}
-
-std::string CudaHipDialect::CanonicalizeNegZeroExpr(int32_t dtype,
-                                                    const std::string &val_expr) const {
-    if (dtype == TENZZA_DTYPE_F32) return "canonNegZeroF32(" + val_expr + ")";
-    if (dtype == TENZZA_DTYPE_F64) return "canonNegZeroF64(" + val_expr + ")";
-    return val_expr;
-}
-
-std::string CudaHipDialect::CanonicalizeNaNExpr(int32_t dtype,
-                                                const std::string &val_expr) const {
-    if (dtype == TENZZA_DTYPE_F32 || dtype == TENZZA_DTYPE_F64) {
-        return "canonicalNaN(" + val_expr + ")";
-    }
-    return val_expr;
+std::string CudaHipDialect::CanonicalizeNaNExpr(int32_t dt, const std::string &v) const {
+    return (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64) ? ("canonicalNaN(" + v + ")") : v;
 }
 
 void CudaHipDialect::EmitPrelude(const StagePreludeFlags &raw_flags, std::string &out) const {

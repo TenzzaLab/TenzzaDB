@@ -39,6 +39,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -54,62 +57,51 @@ static const uint64_t kMinMorselRows = 65536ULL;
 static const uint64_t kMaxMorselRows = 4194304ULL;
 static const uint64_t kMinPlanVramFloorBytes = (64ULL << 10);
 
-double ClampDouble(double v, double lo, double hi) {
-    if (v < lo) {
-        return lo;
-    }
-    if (v > hi) {
-        return hi;
-    }
-    return v;
-}
-
-uint64_t ClampU64(uint64_t v, uint64_t lo, uint64_t hi) {
-    if (v < lo) {
-        return lo;
-    }
-    if (v > hi) {
-        return hi;
-    }
-    return v;
-}
-
+double ClampDouble(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+uint64_t ClampU64(uint64_t v, uint64_t lo, uint64_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
 uint64_t SaturatingAdd(uint64_t a, uint64_t b) {
-    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
-    if (a > max_u64 - b) {
-        return max_u64;
-    }
-    return a + b;
+    const uint64_t m = std::numeric_limits<uint64_t>::max();
+    return (a > m - b) ? m : (a + b);
 }
-
 uint64_t SaturatingMul(uint64_t a, uint64_t b) {
-    if (a == 0ULL || b == 0ULL) {
-        return 0ULL;
-    }
-    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
-    if (a > max_u64 / b) {
-        return max_u64;
-    }
-    return a * b;
+    const uint64_t m = std::numeric_limits<uint64_t>::max();
+    return (a == 0ULL || b == 0ULL) ? 0ULL : ((a > m / b) ? m : (a * b));
 }
+uint64_t ClampRows(uint64_t rows) { return rows > kMaxCostModelRows ? kMaxCostModelRows : rows; }
 
-uint64_t ClampRows(uint64_t rows) {
-    return rows > kMaxCostModelRows ? kMaxCostModelRows : rows;
+double QueryRealHardwareMemBwGbps(int32_t backend_kind, int32_t device_id) {
+#if defined(__linux__)
+    if (backend_kind == TENZZA_BACKEND_CUDA) {
+        void *h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            typedef int (*InitFn)(unsigned int); typedef int (*DevFn)(int *, int); typedef int (*AttrFn)(int *, int, int);
+            InitFn f_init = nullptr; DevFn f_dev = nullptr; AttrFn f_attr = nullptr;
+            void *p0 = dlsym(h, "cuInit"), *p1 = dlsym(h, "cuDeviceGet"), *p2 = dlsym(h, "cuDeviceGetAttribute");
+            if (p0) std::memcpy(&f_init, &p0, sizeof(f_init));
+            if (p1) std::memcpy(&f_dev, &p1, sizeof(f_dev));
+            if (p2) std::memcpy(&f_attr, &p2, sizeof(f_attr));
+            int dev = 0, clk = 0, bus = 0; double bw = 0.0;
+            if (f_init && f_dev && f_attr && f_init(0u) == 0 && f_dev(&dev, device_id) == 0 &&
+                f_attr(&clk, 36, dev) == 0 && f_attr(&bus, 37, dev) == 0 && clk > 0 && bus > 0) {
+                bw = 2.0 * static_cast<double>(clk) * (static_cast<double>(bus) / 8.0) / 1.0e6;
+            }
+            dlclose(h); return bw;
+        }
+    }
+#endif
+    (void)backend_kind; (void)device_id; return 0.0;
 }
 
 void DeriveHardwareBandwidths(GpuHardwareCostProfile &prof) {
-    const double vram_gib =
-        static_cast<double>(prof.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0);
+    const double vram_gib = static_cast<double>(prof.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0);
     const double l2_mb = static_cast<double>(prof.l2_cache_bytes) / (1024.0 * 1024.0);
     const double sms = static_cast<double>(prof.sm_count);
-
     if (prof.unified_memory) {
         prof.est_hbm_bw_gbps = ClampDouble(60.0 + sms * 6.0 + vram_gib * 1.5, 100.0, 800.0);
         prof.est_pcie_bw_gbps = prof.est_hbm_bw_gbps * 0.80;
     } else {
-        const double l2_term = std::sqrt(std::max(1.0, l2_mb)) * 15.0;
-        prof.est_hbm_bw_gbps =
-            ClampDouble(sms * 6.5 + vram_gib * 10.0 + l2_term + 80.0, 150.0, 5000.0);
+        prof.est_hbm_bw_gbps = ClampDouble(sms * 6.5 + vram_gib * 10.0 + std::sqrt(std::max(1.0, l2_mb)) * 15.0 + 80.0, 150.0, 10000.0);
         prof.est_pcie_bw_gbps = ClampDouble(12.0 + vram_gib * 0.45 + sms * 0.08, 14.0, 64.0);
     }
 }
@@ -1317,6 +1309,8 @@ GpuHardwareCostProfile QueryGpuHardwareCostProfile(int32_t device_id) {
         prof.max_shared_mem_bytes = 49152u;
     }
     DeriveHardwareBandwidths(prof);
+    const double real_bw = QueryRealHardwareMemBwGbps(prof.backend_kind, dev);
+    if (real_bw > 10.0) prof.est_hbm_bw_gbps = real_bw;
 
     {
         std::lock_guard<std::mutex> lk(cache.mu);
@@ -1576,8 +1570,8 @@ uint32_t SelectAdaptiveL2RadixPartBits(const GpuHardwareCostProfile &hw,
     }
     const uint64_t l2 =
         hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
-    const uint64_t l2_target = ClampU64((l2 / 100ULL) * 55ULL + ((l2 % 100ULL) * 55ULL) / 100ULL,
-                                        2ULL << 20, 64ULL << 20);
+    const uint64_t l2_cap = (hw.total_vram_bytes > 0ULL) ? std::max<uint64_t>(2ULL << 20, hw.total_vram_bytes / 4ULL) : std::numeric_limits<uint64_t>::max();
+    const uint64_t l2_target = ClampU64((l2 / 100ULL) * 55ULL + ((l2 % 100ULL) * 55ULL) / 100ULL, 2ULL << 20, l2_cap);
     // Preserve large-L2 discrete GPU per-partition L2 target while allowing 16-32 MiB L2 / UMA
     // GPUs to keep each partition table resident inside L2 without excessive fanout.
     const uint64_t part_l2_budget =

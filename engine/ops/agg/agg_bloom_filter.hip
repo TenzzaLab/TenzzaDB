@@ -7,7 +7,7 @@ namespace tenzza::agg {
 namespace {
 
 __device__ __forceinline__ void BloomStreamStoreU32(uint32_t *ptr, uint32_t val) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     __stcs(ptr, val);
 #else
     *ptr = val;
@@ -382,14 +382,8 @@ __global__ void A7BloomFilterCandidatesKernel(const GaggKeySet *__restrict__ d_k
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
-    constexpr bool kWarpDirectCompact =
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        (kHashMode != 0);
-#else
-        false;
-#endif
+    constexpr bool kWarpDirectCompact = (kHashMode != 0);
     if constexpr (kWarpDirectCompact) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         const BloomFastFixedCol fc0 = MakeBloomFastFixedCol(s_kcol0);
         BloomFastFixedCol fc1{nullptr, 0u};
         const GaggDeviceCol *col1_ptr = &s_kcol0;
@@ -398,8 +392,8 @@ __global__ void A7BloomFilterCandidatesKernel(const GaggKeySet *__restrict__ d_k
             col1_ptr = &s_kcol1;
         }
         const GaggDeviceCol &col1_ref = *col1_ptr;
-        const uint32_t lane = tid & 31u;
-        const uint32_t lane_mask = (1u << lane) - 1u;
+        const uint32_t lane = tenzza::runtime::WarpLaneId();
+        const uint64_t lane_mask = tenzza::runtime::WarpBelowMask();
         constexpr uint64_t kStep2 = static_cast<uint64_t>(kBlockThreads) * 2ULL;
         // Barrier-free 2x-unrolled warp-ballot compaction with streaming candidate stores.
         for (uint64_t base = row_begin; base < row_end; base += kStep2) {
@@ -438,20 +432,20 @@ __global__ void A7BloomFilterCandidatesKernel(const GaggKeySet *__restrict__ d_k
             const bool keep0 = v0 && ((b2_0 & m2_0) == m2_0);
             const bool keep1 = v1 && ((b2_1 & m2_1) == m2_1);
 
-            const uint32_t km0 = __ballot_sync(0xFFFFFFFFu, keep0);
-            const uint32_t km1 = __ballot_sync(0xFFFFFFFFu, keep1);
-            const uint32_t wc0 = static_cast<uint32_t>(__popc(km0));
-            const uint32_t wc1 = static_cast<uint32_t>(__popc(km1));
+            const uint64_t km0 = tenzza::runtime::WarpBallot(keep0);
+            const uint64_t km1 = tenzza::runtime::WarpBallot(keep1);
+            const uint32_t wc0 = tenzza::runtime::WarpBitCount(km0);
+            const uint32_t wc1 = tenzza::runtime::WarpBitCount(km1);
             const uint32_t wc_tot = wc0 + wc1;
             if (wc_tot != 0u) {
                 uint32_t warp_base = 0u;
                 if (lane == 0u) {
                     warp_base = atomicAdd(d_cand_cnt, wc_tot);
                 }
-                warp_base = __shfl_sync(0xFFFFFFFFu, warp_base, 0);
+                warp_base = tenzza::runtime::WarpShfl(warp_base, 0);
                 if (keep0) {
                     const uint32_t pos =
-                        warp_base + static_cast<uint32_t>(__popc(km0 & lane_mask));
+                        warp_base + tenzza::runtime::WarpBitCount(km0 & lane_mask);
                     if (pos < cand_rows_cap) BloomStreamStoreU32(&d_cand_rows[pos], r0);
                     if constexpr (!kStage2) {
                         if (d_cand_hashes_or_null != nullptr && pos < hash_cache_cap) {
@@ -463,7 +457,7 @@ __global__ void A7BloomFilterCandidatesKernel(const GaggKeySet *__restrict__ d_k
                 }
                 if (keep1) {
                     const uint32_t pos =
-                        warp_base + wc0 + static_cast<uint32_t>(__popc(km1 & lane_mask));
+                        warp_base + wc0 + tenzza::runtime::WarpBitCount(km1 & lane_mask);
                     if (pos < cand_rows_cap) BloomStreamStoreU32(&d_cand_rows[pos], r1);
                     if constexpr (!kStage2) {
                         if (d_cand_hashes_or_null != nullptr && pos < hash_cache_cap) {
@@ -475,7 +469,6 @@ __global__ void A7BloomFilterCandidatesKernel(const GaggKeySet *__restrict__ d_k
                 }
             }
         }
-#endif
     } else {
         for (uint64_t base = row_begin; base < row_end; base += kBlockThreads) {
             if constexpr (kHashMode == 0) {
@@ -521,25 +514,19 @@ __global__ void A7BloomFilterCandidatesKernel(const GaggKeySet *__restrict__ d_k
                     }
                 }
             }
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             {
-                const uint32_t keep_mask = __ballot_sync(0xFFFFFFFFu, keep);
-                const uint32_t warp_cnt = static_cast<uint32_t>(__popc(keep_mask));
+                const uint64_t keep_mask = tenzza::runtime::WarpBallot(keep);
+                const uint32_t warp_cnt = tenzza::runtime::WarpBitCount(keep_mask);
                 uint32_t warp_base = 0u;
-                if ((tid & 31u) == 0u && warp_cnt != 0u) {
+                if (tenzza::runtime::WarpLaneId() == 0u && warp_cnt != 0u) {
                     warp_base = atomicAdd(&s_tile_cnt, warp_cnt);
                 }
-                warp_base = __shfl_sync(0xFFFFFFFFu, warp_base, 0);
+                warp_base = tenzza::runtime::WarpShfl(warp_base, 0);
                 if (keep) {
-                    const uint32_t lane_mask = (1u << (tid & 31u)) - 1u;
-                    local_off = warp_base + static_cast<uint32_t>(__popc(keep_mask & lane_mask));
+                    local_off =
+                        warp_base + tenzza::runtime::WarpBitCount(keep_mask & tenzza::runtime::WarpBelowMask());
                 }
             }
-#else
-            if (keep) {
-                local_off = atomicAdd(&s_tile_cnt, 1u);
-            }
-#endif
             __syncthreads();
             if (tid == 0u && s_tile_cnt != 0u) {
                 s_tile_base = atomicAdd(d_cand_cnt, s_tile_cnt);
@@ -645,17 +632,12 @@ __global__ void A7BloomFilterHashOnlyKernel(const uint32_t *__restrict__ d_in_ro
                                             uint32_t *__restrict__ d_out_rows,
                                             uint32_t *__restrict__ d_out_cnt) {
     const uint32_t tid = threadIdx.x;
-#if !(defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700)
-    __shared__ uint32_t s_tile_cnt;
-    __shared__ uint32_t s_tile_base;
-#endif
 
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_cands, row_begin, row_end);
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    const uint32_t lane = tid & 31u;
-    const uint32_t lane_mask = (1u << lane) - 1u;
+    const uint32_t lane = tenzza::runtime::WarpLaneId();
+    const uint64_t lane_mask = tenzza::runtime::WarpBelowMask();
     constexpr uint64_t kStep2 = static_cast<uint64_t>(kBlockThreads) * 2ULL;
     for (uint64_t base = row_begin; base < row_end; base += kStep2) {
         const uint64_t idx0 = base + tid;
@@ -680,60 +662,28 @@ __global__ void A7BloomFilterHashOnlyKernel(const uint32_t *__restrict__ d_in_ro
         const uint64_t b2_1 = v1 ? ReadOnlyLoadU64(&d_bloom2[w2_1]) : 0ULL;
         const bool keep0 = v0 && ((b2_0 & m2_0) == m2_0);
         const bool keep1 = v1 && ((b2_1 & m2_1) == m2_1);
-        const uint32_t km0 = __ballot_sync(0xFFFFFFFFu, keep0);
-        const uint32_t km1 = __ballot_sync(0xFFFFFFFFu, keep1);
-        const uint32_t wc0 = static_cast<uint32_t>(__popc(km0));
-        const uint32_t wc1 = static_cast<uint32_t>(__popc(km1));
+        const uint64_t km0 = tenzza::runtime::WarpBallot(keep0);
+        const uint64_t km1 = tenzza::runtime::WarpBallot(keep1);
+        const uint32_t wc0 = tenzza::runtime::WarpBitCount(km0);
+        const uint32_t wc1 = tenzza::runtime::WarpBitCount(km1);
         const uint32_t wc_tot = wc0 + wc1;
         if (wc_tot != 0u) {
             uint32_t warp_base = 0u;
             if (lane == 0u) {
                 warp_base = atomicAdd(d_out_cnt, wc_tot);
             }
-            warp_base = __shfl_sync(0xFFFFFFFFu, warp_base, 0);
+            warp_base = tenzza::runtime::WarpShfl(warp_base, 0);
             if (keep0) {
-                const uint32_t pos = warp_base + static_cast<uint32_t>(__popc(km0 & lane_mask));
+                const uint32_t pos = warp_base + tenzza::runtime::WarpBitCount(km0 & lane_mask);
                 BloomStreamStoreU32(&d_out_rows[pos], StreamLoadU32(&d_in_rows[idx0]));
             }
             if (keep1) {
                 const uint32_t pos =
-                    warp_base + wc0 + static_cast<uint32_t>(__popc(km1 & lane_mask));
+                    warp_base + wc0 + tenzza::runtime::WarpBitCount(km1 & lane_mask);
                 BloomStreamStoreU32(&d_out_rows[pos], StreamLoadU32(&d_in_rows[idx1]));
             }
         }
     }
-#else
-    for (uint64_t base = row_begin; base < row_end; base += kBlockThreads) {
-        __syncthreads();
-        if (tid == 0u) s_tile_cnt = 0u;
-        __syncthreads();
-        const uint64_t idx = base + tid;
-        bool keep = false;
-        uint32_t r_keep = 0u;
-        uint32_t local_off = 0u;
-        if (idx < row_end) {
-            const uint64_t h64 = SplitMix64(
-                static_cast<uint64_t>(StreamLoadU32(&d_cand_hashes[idx])) ^ kBloomStage2Seed);
-            uint32_t w2 = 0u;
-            uint64_t m2 = 0ULL;
-            BloomWordAndMaskL2Part4(BloomLevel2Hash(h64), l2_word_mask, w2, m2);
-            if ((ReadOnlyLoadU64(&d_bloom2[w2]) & m2) == m2) {
-                keep = true;
-                r_keep = StreamLoadU32(&d_in_rows[idx]);
-                local_off = atomicAdd(&s_tile_cnt, 1u);
-            }
-        }
-        __syncthreads();
-        if (tid == 0u && s_tile_cnt != 0u) {
-            s_tile_base = atomicAdd(d_out_cnt, s_tile_cnt);
-        }
-        __syncthreads();
-        const uint32_t tile_base = s_tile_base;
-        if (keep) {
-            BloomStreamStoreU32(&d_out_rows[tile_base + local_off], r_keep);
-        }
-    }
-#endif
 }
 
 

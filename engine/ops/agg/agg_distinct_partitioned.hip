@@ -895,9 +895,7 @@ __global__ void FastDistBatchDedupKernel(
         for (uint64_t base = row_begin; base < row_end; base += kBlockThreads, ++iter) {
             if ((iter & 15u) == 0u) {
                 uint32_t ov = *reinterpret_cast<const volatile uint32_t *>(d_overflow);
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                ov = __any_sync(0xFFFFFFFFu, ov != 0u) ? 1u : 0u;
-#endif
+                ov = tenzza::runtime::WarpAny(ov != 0u) ? 1u : 0u;
                 if (ov != 0u) {
                     aborted = true;
                     break;
@@ -923,20 +921,18 @@ __global__ void FastDistBatchDedupKernel(
                     prev_gid = gid;
                 }
             }
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             {
-                const uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, active);
+                const uint64_t active_mask = tenzza::runtime::WarpBallot(active);
                 if (active) {
-                    uint32_t match_mask = __match_any_sync(active_mask, k0);
+                    uint64_t match_mask = tenzza::runtime::WarpMatchAny(active_mask, k0);
                     if constexpr (kMode == 1) {
-                        match_mask &= __match_any_sync(active_mask, gid);
+                        match_mask &= tenzza::runtime::WarpMatchAny(
+                            active_mask, static_cast<uint64_t>(gid));
                     }
-                    const uint32_t leader =
-                        static_cast<uint32_t>(__ffs(static_cast<int>(match_mask)) - 1);
-                    if ((tid & 31u) != leader) active = false;
+                    const uint32_t leader = tenzza::runtime::WarpFirstLane(match_mask);
+                    if (tenzza::runtime::WarpLaneId() != leader) active = false;
                 }
             }
-#endif
             bool lane_ovf = false;
             if (active) {
                 if constexpr (kMode == 0) {
@@ -1032,17 +1028,10 @@ __global__ void FastDistBatchDedupKernel(
                     }
                 }
             }
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            if (__any_sync(0xFFFFFFFFu, lane_ovf)) {
+            if (tenzza::runtime::WarpAny(lane_ovf)) {
                 aborted = true;
                 break;
             }
-#else
-            if (lane_ovf) {
-                aborted = true;
-                break;
-            }
-#endif
         }
     } else {
     for (uint64_t li = row_begin + tid; li < row_end; li += kBlockThreads, ++iter) {

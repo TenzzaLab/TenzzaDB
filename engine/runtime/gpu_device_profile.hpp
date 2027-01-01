@@ -18,18 +18,37 @@ struct GpuDeviceProfile {
     uint32_t multiprocessor_count = 32u;
     uint32_t warp_size = 32u;
     uint32_t max_shared_mem_per_block = 48u << 10;
+    uint32_t max_shared_mem_per_block_default = 48u << 10;
+    uint32_t max_shared_mem_per_block_optin = 48u << 10;
+    uint32_t memory_clock_khz = 0u;
+    uint32_t memory_bus_width_bits = 0u;
+    double mem_bandwidth_gbps = 0.0;
     uint8_t unified_memory = 0u;
     uint8_t _pad[3] = {0u, 0u, 0u};
 
-    // Target L2-resident partition working set: clamp(55% * L2, 2 MiB, 64 MiB).
+    // Usable per-block dynamic shared memory ceiling (opt-in on SM 8.9/9.0/10.0, LDS on ROCm).
+    uint32_t EffectiveMaxDynamicSmemBytes() const noexcept {
+        return std::max<uint32_t>(max_shared_mem_per_block_default,
+                                  max_shared_mem_per_block_optin);
+    }
+    // Target L2-resident partition working set: 55% * L2 (>= 2 MiB floor, <= VRAM / 4 cap).
+    // Scales linearly across H100 (50 MiB), B200 (128+ MiB), and MI300X (256 MiB).
     uint64_t L2PartitionTargetBytes() const noexcept {
         const uint64_t raw = (l2_cache_bytes / 100ULL) * 55ULL +
                              ((l2_cache_bytes % 100ULL) * 55ULL) / 100ULL;
-        return std::clamp<uint64_t>(raw, 2ULL << 20, 64ULL << 20);
+        const uint64_t floored = std::max<uint64_t>(raw, 2ULL << 20);
+        if (total_vram_bytes > 0ULL) {
+            return std::min<uint64_t>(floored, std::max<uint64_t>(2ULL << 20, total_vram_bytes / 4ULL));
+        }
+        return floored;
     }
-    // Maximum L2-resident SIP Bloom filter size: clamp(L2 / 2, 1 MiB, 48 MiB).
+    // Maximum L2-resident SIP Bloom filter size: 50% * L2 (>= 1 MiB floor, <= VRAM / 4 cap).
     uint64_t SipBloomMaxBytes() const noexcept {
-        return std::clamp<uint64_t>(l2_cache_bytes / 2ULL, 1ULL << 20, 48ULL << 20);
+        const uint64_t floored = std::max<uint64_t>(l2_cache_bytes / 2ULL, 1ULL << 20);
+        if (total_vram_bytes > 0ULL) {
+            return std::min<uint64_t>(floored, std::max<uint64_t>(1ULL << 20, total_vram_bytes / 4ULL));
+        }
+        return floored;
     }
     // Minimum safety VRAM reserve kept free for driver and concurrent launches.
     uint64_t ScratchReserveBytes() const noexcept {
@@ -77,8 +96,23 @@ inline bool QueryDeviceProfile(int32_t device_id, GpuDeviceProfile &out) {
 #endif
     const int w = attr(hipDeviceAttributeWarpSize, kDefaultWarp);
     out.warp_size = static_cast<uint32_t>((w == 32 || w == 64) ? w : kDefaultWarp);
-    out.max_shared_mem_per_block =
+    out.max_shared_mem_per_block_default =
         static_cast<uint32_t>(attr(hipDeviceAttributeMaxSharedMemoryPerBlock, 48 << 10));
+    const int optin_smem = attr(hipDeviceAttributeMaxSharedMemoryPerBlockOptin,
+                                static_cast<int>(out.max_shared_mem_per_block_default));
+    out.max_shared_mem_per_block_optin = std::max<uint32_t>(
+        out.max_shared_mem_per_block_default, static_cast<uint32_t>(optin_smem));
+    out.max_shared_mem_per_block = out.EffectiveMaxDynamicSmemBytes();
+
+    const int mem_clk = attr(hipDeviceAttributeMemoryClockRate, 0);
+    const int bus_bits = attr(hipDeviceAttributeMemoryBusWidth, 0);
+    out.memory_clock_khz = (mem_clk > 0) ? static_cast<uint32_t>(mem_clk) : 0u;
+    out.memory_bus_width_bits = (bus_bits > 0) ? static_cast<uint32_t>(bus_bits) : 0u;
+    if (out.memory_clock_khz > 0u && out.memory_bus_width_bits > 0u) {
+        out.mem_bandwidth_gbps =
+            2.0 * static_cast<double>(out.memory_clock_khz) *
+            (static_cast<double>(out.memory_bus_width_bits) / 8.0) / 1.0e6;
+    }
 
     int integrated = 0;
     if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device_id) == hipSuccess) {

@@ -7,6 +7,8 @@
 #ifndef TENZZA_GPU_BACKEND_ROCM
 #define TENZZA_GPU_BACKEND_ROCM 1
 #endif
+constexpr hipDeviceAttribute_t hipDeviceAttributeMaxSharedMemoryPerBlockOptin =
+    hipDeviceAttributeMaxSharedMemoryPerBlock;
 template <class Fn>
 inline void tenzzaPreferMaxSharedCarveout(Fn) {}
 
@@ -126,6 +128,7 @@ using hipEvent_t = cudaEvent_t;
 using hipStreamCaptureStatus = cudaStreamCaptureStatus;
 using hipDeviceAttribute_t = cudaDeviceAttr;
 using hipDeviceProp_t = cudaDeviceProp;
+using hipFuncAttribute = cudaFuncAttribute;
 
 constexpr hipError_t hipSuccess = cudaSuccess;
 constexpr hipError_t hipErrorOutOfMemory = cudaErrorMemoryAllocation;
@@ -136,11 +139,17 @@ constexpr hipDeviceAttribute_t hipDeviceAttributeMultiprocessorCount =
 constexpr hipDeviceAttribute_t hipDeviceAttributeWarpSize = cudaDevAttrWarpSize;
 constexpr hipDeviceAttribute_t hipDeviceAttributeMaxSharedMemoryPerBlock =
     cudaDevAttrMaxSharedMemoryPerBlock;
+constexpr hipDeviceAttribute_t hipDeviceAttributeMaxSharedMemoryPerBlockOptin =
+    cudaDevAttrMaxSharedMemoryPerBlockOptin;
 constexpr hipDeviceAttribute_t hipDeviceAttributeMaxThreadsPerBlock =
     cudaDevAttrMaxThreadsPerBlock;
 constexpr hipDeviceAttribute_t hipDeviceAttributeIntegrated = cudaDevAttrIntegrated;
 constexpr hipDeviceAttribute_t hipDeviceAttributeClockRate = cudaDevAttrClockRate;
+constexpr hipDeviceAttribute_t hipDeviceAttributeMemoryClockRate = cudaDevAttrMemoryClockRate;
+constexpr hipDeviceAttribute_t hipDeviceAttributeMemoryBusWidth = cudaDevAttrGlobalMemoryBusWidth;
 constexpr hipDeviceAttribute_t hipDeviceAttributeCanMapHostMemory = cudaDevAttrCanMapHostMemory;
+constexpr hipFuncAttribute hipFuncAttributeMaxDynamicSharedMemorySize =
+    cudaFuncAttributeMaxDynamicSharedMemorySize;
 constexpr unsigned int hipStreamNonBlocking = cudaStreamNonBlocking;
 constexpr unsigned int hipEventDisableTiming = cudaEventDisableTiming;
 constexpr cudaMemcpyKind hipMemcpyHostToDevice = cudaMemcpyHostToDevice;
@@ -224,11 +233,117 @@ inline hipError_t hipEventElapsedTime(float *ms, hipEvent_t start, hipEvent_t en
     return cudaEventElapsedTime(ms, start, end);
 }
 template <class Fn>
+inline hipError_t hipFuncSetAttribute(Fn fn, hipFuncAttribute attr, int value) {
+    return cudaFuncSetAttribute(fn, attr, value);
+}
+template <class Fn>
 inline void tenzzaPreferMaxSharedCarveout(Fn fn) {
     (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
 }
 #endif
+
+namespace tenzza::runtime {
+
+// Opts a kernel into >default dynamic shared memory (e.g. >48 KiB on SM 8.9/9.0/10.0) when needed.
+template <class Fn>
+inline hipError_t EnableDynamicSmemOptIn(Fn kernel_fn, uint32_t dyn_smem_bytes,
+                                         uint32_t default_smem_bytes = 49152u) {
+    if (dyn_smem_bytes <= default_smem_bytes) return hipSuccess;
+    return hipFuncSetAttribute(kernel_fn, hipFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(dyn_smem_bytes));
+}
+
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
+
+__device__ __forceinline__ uint32_t WarpLaneCount() {
+    return static_cast<uint32_t>(warpSize);
+}
+
+__device__ __forceinline__ uint32_t WarpLaneId() {
+    return threadIdx.x & (static_cast<uint32_t>(warpSize) - 1u);
+}
+
+__device__ __forceinline__ uint64_t WarpBelowMask() {
+    return (1ULL << WarpLaneId()) - 1ULL;
+}
+
+__device__ __forceinline__ uint32_t WarpFirstLane(uint64_t mask) {
+    return static_cast<uint32_t>(__ffsll(static_cast<long long>(mask)) - 1);
+}
+
+__device__ __forceinline__ uint32_t WarpBitCount(uint64_t mask) {
+    return static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(mask)));
+}
+
+__device__ __forceinline__ uint64_t WarpActiveMask() {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint64_t>(__ballot(1));
+#else
+    return static_cast<uint64_t>(__activemask());
+#endif
+}
+
+__device__ __forceinline__ uint64_t WarpBallot(bool pred) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint64_t>(__ballot(pred ? 1 : 0));
+#else
+    return static_cast<uint64_t>(__ballot_sync(0xFFFFFFFFu, pred ? 1 : 0));
+#endif
+}
+
+__device__ __forceinline__ bool WarpAny(bool pred) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return __any(pred ? 1 : 0) != 0;
+#else
+    return __any_sync(0xFFFFFFFFu, pred ? 1 : 0) != 0;
+#endif
+}
+
+template <class T>
+__device__ __forceinline__ T WarpShfl(T val, int src_lane) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if constexpr (sizeof(T) == 8u) {
+        uint64_t bits = 0ULL;
+        __builtin_memcpy(&bits, &val, sizeof(bits));
+        const uint32_t lo =
+            static_cast<uint32_t>(__shfl(static_cast<unsigned int>(bits), src_lane));
+        const uint32_t hi =
+            static_cast<uint32_t>(__shfl(static_cast<unsigned int>(bits >> 32u), src_lane));
+        const uint64_t out_bits =
+            static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+        T out{};
+        __builtin_memcpy(&out, &out_bits, sizeof(out));
+        return out;
+    } else {
+        return __shfl(val, src_lane);
+    }
+#else
+    return __shfl_sync(0xFFFFFFFFu, val, src_lane);
+#endif
+}
+
+__device__ __forceinline__ uint64_t WarpMatchAny(uint64_t active_mask, uint64_t val) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return static_cast<uint64_t>(__match_any_sync(static_cast<unsigned int>(active_mask), val));
+#else
+    uint64_t rem = active_mask;
+    uint64_t result = 0ULL;
+    while (rem != 0ULL) {
+        const int leader = static_cast<int>(WarpFirstLane(rem));
+        const uint64_t lv = WarpShfl(val, leader);
+        const bool eq = (lv == val);
+        const uint64_t gm = WarpBallot(eq) & rem;
+        if (eq) result = gm;
+        rem &= ~(gm | (1ULL << static_cast<uint32_t>(leader)));
+    }
+    return result;
+#endif
+}
+
+#endif // device compile
+
+} // namespace tenzza::runtime
 
 inline void ClearHipNotReadyLastError() noexcept {
     if (hipPeekAtLastError() == hipErrorNotReady) {
