@@ -374,8 +374,9 @@ __device__ inline void A4CountCombAdd256(uint32_t *s_slot, uint64_t *s_cnt, uint
     const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
     const uint64_t sum_delta = AggWarpPeerReduceSumU64(peer, delta);
     if (!AggWarpPeerIsLeader(peer) || sum_delta == 0ULL) return;
-    constexpr uint32_t kSubSlots = kA4CountCombSlots / 8u;
-    const uint32_t sub_base = (threadIdx.x >> 5u) * kSubSlots;
+    constexpr uint32_t kReps = kAggCombMaxWaveReps;
+    constexpr uint32_t kSubSlots = kA4CountCombSlots / kReps;
+    const uint32_t sub_base = AggCombSubRepId(kReps) * kSubSlots;
     uint32_t off = (slot ^ (slot >> 5u)) & (kSubSlots - 1u);
     #pragma unroll
     for (uint32_t step = 0u; step < 4u; ++step) {

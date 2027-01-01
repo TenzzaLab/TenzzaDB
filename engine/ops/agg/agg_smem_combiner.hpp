@@ -6,6 +6,13 @@
 
 namespace tenzza::agg {
 
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+// Cap SMEM sub-replicas at 4 (256/64) on ROCm so every wave64 lane maps to one sub-replica.
+constexpr uint32_t kAggCombMaxWaveReps = 4u;
+#else
+constexpr uint32_t kAggCombMaxWaveReps = 8u;
+#endif
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 
 // ---------------------------------------------------------------------------
@@ -227,15 +234,17 @@ __device__ __forceinline__ void AggWarpPeerReduceMinMaxU64(AggWarpMask peer, uin
 }
 
 __device__ __forceinline__ uint32_t AggCombSubRepCount(uint32_t comb_slots) {
-    return (comb_slots >= 256u) ? 8u
-         : ((comb_slots >= 64u) ? 4u
-         : ((comb_slots >= 32u) ? 2u : 1u));
+    const uint32_t raw = (comb_slots >= 256u) ? 8u
+                       : ((comb_slots >= 64u) ? 4u
+                       : ((comb_slots >= 32u) ? 2u : 1u));
+    return (raw > kAggCombMaxWaveReps) ? kAggCombMaxWaveReps : raw;
 }
 
 __device__ __forceinline__ uint32_t AggCombSubRepId(uint32_t reps) {
-    return (reps == 8u) ? (threadIdx.x >> 5u)
-         : ((reps == 4u) ? (threadIdx.x >> 6u)
-         : ((reps == 2u) ? (threadIdx.x >> 7u) : 0u));
+    const uint32_t eff = (reps > kAggCombMaxWaveReps) ? kAggCombMaxWaveReps : reps;
+    return (eff == 8u) ? (threadIdx.x >> 5u)
+         : ((eff == 4u) ? (threadIdx.x >> 6u)
+         : ((eff == 2u) ? (threadIdx.x >> 7u) : 0u));
 }
 
 
@@ -373,7 +382,7 @@ __device__ inline uint32_t SmemCombSetupDyn(const GaggAggSet &aggs, uint32_t *s_
     if (num_groups_hint > 0ULL && num_groups_hint <= static_cast<uint64_t>(kSmemCombMaxRepGroups)) {
         const uint32_t stride = static_cast<uint32_t>(num_groups_hint);
         uint32_t reps = 0u;
-        if (8u * stride * words_per_slot <= pool_words) reps = 8u;
+        if (kAggCombMaxWaveReps >= 8u && 8u * stride * words_per_slot <= pool_words) reps = 8u;
         else if (4u * stride * words_per_slot <= pool_words) reps = 4u;
         else if (2u * stride * words_per_slot <= pool_words) reps = 2u;
         else if (stride * words_per_slot <= pool_words) reps = 1u;
@@ -1163,6 +1172,11 @@ __device__ inline void RegCoalFlushToSoa(const GaggAggSet &aggs, const AggSoaSet
 __device__ inline void AccumulateVarcharMmWithCursor(const GaggAggSet &aggs, const AggSoaSet &soa,
                                                      int32_t first_vn_mm_agg, uint32_t dst_idx,
                                                      uint32_t r, VNativePrefCursor &vn_pref_cur) {
+    // Hoist warp peer matching before the agg loop so all peer lanes stay in strict lockstep
+    // across every agg index under Volta+/Ada ITS (never reconverging different agg ops).
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, dst_idx);
+    const int leader = static_cast<int>(AggWarpFirstLane(peer));
     bool first_vn_loaded = false;
     bool first_vn_ok = false;
     uint64_t first_vn_p0 = 0ULL;
@@ -1172,30 +1186,29 @@ __device__ inline void AccumulateVarcharMmWithCursor(const GaggAggSet &aggs, con
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = aggs.aggs[a];
         if (!IsVarcharMinMaxAgg(ad)) continue;
-        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+        const bool pass_filt = (ad.has_filter == 0u || RowIsValid(ad.filter_bits, r));
         uint64_t p0 = 0ULL;
         uint64_t p1 = 0ULL;
         bool ok = false;
-        if (first_vn_mm_agg >= 0 && ad.val_col.is_flex_varchar == 1u &&
-            ad.val_col.d_flex == first_vn_flex) {
-            if (!first_vn_loaded) {
-                first_vn_ok = ReadVarcharBe128PrefixWithCursor(ad.val_col, r, vn_pref_cur,
-                                                               first_vn_p0, first_vn_p1);
-                first_vn_loaded = true;
+        if (pass_filt) {
+            if (first_vn_mm_agg >= 0 && ad.val_col.is_flex_varchar == 1u &&
+                ad.val_col.d_flex == first_vn_flex) {
+                if (!first_vn_loaded) {
+                    first_vn_ok = ReadVarcharBe128PrefixWithCursor(ad.val_col, r, vn_pref_cur,
+                                                                   first_vn_p0, first_vn_p1);
+                    first_vn_loaded = true;
+                }
+                ok = first_vn_ok;
+                p0 = first_vn_p0;
+                p1 = first_vn_p1;
+            } else {
+                ok = ReadVarcharBe128PrefixAndValid(ad.val_col, r, p0, p1);
             }
-            ok = first_vn_ok;
-            p0 = first_vn_p0;
-            p1 = first_vn_p1;
-        } else {
-            ok = ReadVarcharBe128PrefixAndValid(ad.val_col, r, p0, p1);
         }
         const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
-        const AggWarpMask am = AggWarpActiveMask();
-        const AggWarpMask peer = AggWarpMatchAnyU32(am, dst_idx);
         uint64_t bp0 = ok ? p0 : (is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL);
         uint64_t btag = ok ? 1ULL : 0ULL;
         AggWarpPeerReduceMinMaxU64(peer, bp0, btag, is_min);
-        const int leader = static_cast<int>(AggWarpFirstLane(peer));
         const uint64_t win_p0 = AggWarpShflU64(peer, bp0, leader);
         const bool cand_p0 = ok && (p0 == win_p0);
         uint64_t bp1 = cand_p0 ? p1 : (is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL);
@@ -1262,8 +1275,9 @@ __device__ inline uint32_t FusedMultiCombSetup(const GaggAggSet &aggs, uint32_t 
 
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
 __device__ inline uint32_t FusedMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
-    constexpr uint32_t kReps =
+    constexpr uint32_t kRawReps =
         (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 64u) ? 4u : ((kCombSlots >= 32u) ? 2u : 1u));
+    constexpr uint32_t kReps = (kRawReps > kAggCombMaxWaveReps) ? kAggCombMaxWaveReps : kRawReps;
     constexpr uint32_t kSubSlots = kCombSlots / kReps;
     constexpr uint32_t kShift =
         (kSubSlots >= 64u) ? 6u : ((kSubSlots >= 32u) ? 5u : 4u);

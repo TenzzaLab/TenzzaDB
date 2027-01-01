@@ -113,7 +113,7 @@ inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *mod
         }
         return false;
     };
-    if (try_reps(8u, kPreAggTier1MaxNdv, 16u, 64u)) return lay;
+    if (kAggCombMaxWaveReps >= 8u && try_reps(8u, kPreAggTier1MaxNdv, 16u, 64u)) return lay;
     if (try_reps(4u, 128u, 16u, 256u)) return lay;
     if (try_reps(2u, 256u, 32u, 512u)) return lay;
     const uint32_t max_cap = (is_128 || generic_meta_bytes > 0u) ? 1024u : 2048u;

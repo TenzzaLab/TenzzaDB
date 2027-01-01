@@ -146,8 +146,9 @@ __device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narr
 // eliminating cross-warp SMEM atomic contention under heavy-hitter skew).
 template <uint32_t kCombSlots>
 __device__ inline uint32_t LocalMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
-    constexpr uint32_t kReps =
+    constexpr uint32_t kRawReps =
         (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 64u) ? 4u : ((kCombSlots >= 32u) ? 2u : 1u));
+    constexpr uint32_t kReps = (kRawReps > kAggCombMaxWaveReps) ? kAggCombMaxWaveReps : kRawReps;
     constexpr uint32_t kSubSlots = kCombSlots / kReps;
     constexpr uint32_t kShift =
         (kSubSlots >= 64u) ? 6u : ((kSubSlots >= 32u) ? 5u : 4u);

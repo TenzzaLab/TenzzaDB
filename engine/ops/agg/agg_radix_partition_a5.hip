@@ -338,7 +338,7 @@ int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
             AlignUp(std::max<size_t>(scan_tmp_full, kScratchAlign)) + 512ULL;
         if (full_need > rem) {
             const uint64_t fit = (rem > 65536ULL) ? ((rem - 65536ULL) / 16ULL) : 256ULL;
-            batch_cap = std::max<uint64_t>(256ULL, (std::min<uint64_t>(n, fit) / 256ULL) * 256ULL);
+            batch_cap = std::min<uint64_t>(n, std::max<uint64_t>(256ULL, (std::min<uint64_t>(n, fit) / 256ULL) * 256ULL));
         }
     }
     size_t scan_tmp_bytes = scan_tmp_full;
@@ -443,7 +443,7 @@ int32_t A5StreamGatherFixed(hipStream_t stream, const GaggDeviceCol &src,
         const uint64_t need = AlignUp(static_cast<size_t>(n) * sizeof(uint32_t)) + 512ULL;
         if (need > rem) {
             const uint64_t fit = (rem > 4096ULL) ? ((rem - 4096ULL) / 4ULL) : 256ULL;
-            batch_cap = std::max<uint64_t>(256ULL, (std::min<uint64_t>(n, fit) / 256ULL) * 256ULL);
+            batch_cap = std::min<uint64_t>(n, std::max<uint64_t>(256ULL, (std::min<uint64_t>(n, fit) / 256ULL) * 256ULL));
         }
     }
     DeviceBuf d_rids, d_any_null;

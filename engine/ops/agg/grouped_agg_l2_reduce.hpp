@@ -1230,6 +1230,15 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         }
         if (!batch_alloc_ok) break;
 
+        // Allocate d_compact_args and arm StreamSyncGuard BEFORE launching any async memsets/copies
+        // so early returns cannot free d_batch_*/d_meta/d_compact_args while stream work is in flight.
+        DeviceBuf d_compact_args;
+        if (!d_compact_args.Alloc(sizeof(L2CompactArgs), &tracker)) {
+            return TENZZA_AGG_OK;
+        }
+        StreamSyncGuard batch_guard;
+        batch_guard.Arm(stream);
+
         if (HipFail(hipMemsetAsync(d_meta.ptr, 0, meta_count * sizeof(uint32_t), stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
@@ -1269,7 +1278,6 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         // Stage L2CompactArgs once per attempt using fixed batch_cnt * slot_stride SoA layout
         // so L2RadixBatchCompactFinalizeKernel uses 0 stack spill and tiny constant param space.
         const uint64_t total_soa_slots_all = static_cast<uint64_t>(batch_cnt) * slot_stride;
-        DeviceBuf d_compact_args;
         L2CompactArgs h_compact_args{};
         h_compact_args.keys = ctx.keys;
         h_compact_args.aggs = part_aggs;
@@ -1279,17 +1287,14 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             BumpAlloc init_ba(d_batch_soa.As<uint8_t>(), d_batch_soa.bytes);
             if (!AllocAndInitAggSoa(part_aggs, total_soa_slots_all, init_ba, stream,
                                     h_compact_args.batch_soa, false, true) ||
-                !d_compact_args.Alloc(sizeof(L2CompactArgs), &tracker) ||
                 HipFail(hipMemcpyAsync(d_compact_args.ptr, &h_compact_args, sizeof(L2CompactArgs),
                                        hipMemcpyHostToDevice, stream))) {
-                return TENZZA_AGG_OK;
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
         }
 
         // Launch partition batches asynchronously on stream; isolate heavily skewed partitions
         // onto full-GPU multi-CTA launches instead of throttling them to 2-4 CTAs inside a 64-part batch.
-        StreamSyncGuard batch_guard;
-        batch_guard.Arm(stream);
         auto is_heavy_part = [&](uint32_t pidx) -> bool {
             const uint32_t p_np = h_part_off[pidx + 1u] - h_part_off[pidx];
             return p_np >= 65536u && p_np > avg_part_rows * 2u;

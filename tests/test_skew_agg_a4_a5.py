@@ -511,6 +511,93 @@ def test_a5_tight_vram_and_varchar_gather_graceful(
             # Outer query is a small ungrouped agg over inner A5 grouped agg; verify 0 CPU fallback & 0 leaks.
             _assert_gpu_clean(gpu, ev0, disabled, None, f"{name}[DS={disabled}]")
             _assert_rows_equal(actual, expected, f"{name}[DS={disabled}]")
+@pytest.mark.parametrize("disabled", [0, 1], ids=["DS0", "DS1"])
+def test_varchar_minmax_filtered_and_long_its_stress(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """Regression test for Volta+/Ada ITS warp reconvergence in AccumulateVarcharMmWithCursor:
+    repeatedly runs 100% and 90% heavy-hitter filtered MIN/MAX VARCHAR (disjoint per-agg FILTER
+    predicates) and unfiltered long-string (>16B shared prefix) MIN/MAX across A4 and A5 for 10
+    consecutive iterations in both DS=0 and DS=1, asserting exact DuckDB CPU parity every time.
+    """
+    dev = _require_gpu()
+    td = tmp_path_factory.mktemp(f"vmm_its_ds{disabled}")
+    create_sql = """
+        CREATE TABLE vmm_s (
+            g_const INTEGER NOT NULL,
+            g_heavy INTEGER NOT NULL,
+            flt INTEGER NOT NULL,
+            s_col VARCHAR,
+            long_s VARCHAR
+        )
+    """
+    insert_sql = """
+        INSERT INTO vmm_s
+        SELECT
+            1 AS g_const,
+            CASE WHEN (((i * 2246822519) >> 5) % 10) < 9 THEN 7
+                 ELSE CAST(((i * 2654435761) >> 2) % 4096 AS INTEGER) END AS g_heavy,
+            CAST(i % 2 AS INTEGER) AS flt,
+            CASE WHEN i % 101 = 0 THEN NULL
+                 ELSE 'tok_' || LPAD(CAST(((i * 1103515245 + 12345) & 65535) AS VARCHAR), 5, '0') END AS s_col,
+            CASE WHEN i % 131 = 0 THEN NULL
+                 ELSE 'shared_16b_pfx__' || LPAD(CAST(((i * 1664525 + 1013904223) & 65535) AS VARCHAR), 6, '0') || '_tail' END AS long_s
+        FROM range(120000) t(i)
+    """
+    src, shell = _build_tzdb(td, dev, "vmm_s", create_sql, insert_sql)
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
+    monkeypatch.delenv("TENZZA_VRAM_BUDGET_MB", raising=False)
+
+    queries = [
+        (
+            "const_filtered_vmm",
+            """
+            SELECT g_const, COUNT(*) AS c,
+                   MIN(s_col) FILTER (WHERE flt = 0) AS mn_s,
+                   MAX(s_col) FILTER (WHERE flt = 1) AS mx_s
+            FROM vmm_s GROUP BY 1 ORDER BY 1
+            """,
+        ),
+        (
+            "heavy_filtered_vmm",
+            """
+            SELECT g_heavy, COUNT(*) AS c,
+                   MIN(s_col) FILTER (WHERE flt = 0) AS mn_s,
+                   MAX(s_col) FILTER (WHERE flt = 1) AS mx_s
+            FROM vmm_s GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 128
+            """,
+        ),
+        (
+            "const_long_unfiltered_vmm",
+            """
+            SELECT g_const, COUNT(*) AS c, MIN(long_s) AS mn_l, MAX(long_s) AS mx_l
+            FROM vmm_s GROUP BY 1 ORDER BY 1
+            """,
+        ),
+        (
+            "heavy_long_unfiltered_vmm",
+            """
+            SELECT g_heavy, COUNT(*) AS c, MIN(long_s) AS mn_l, MAX(long_s) AS mx_l
+            FROM vmm_s GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 128
+            """,
+        ),
+    ]
+
+    with duckdb.connect(str(src), read_only=True, config={"threads": 4}) as cpu:
+        expected_map = {name: cpu.execute(sql).fetchall() for name, sql in queries}
+
+    for variant in ("agg.a4_global_hash", "agg.a5_radix_partitioned"):
+        monkeypatch.setenv("TENZZA_FORCE_VARIANT", variant)
+        with tenzza.connect(str(shell), device=dev, mode="gpu", require_native=True, read_only=True, cpu_threads=4) as gpu:
+            for name, sql in queries:
+                ev0 = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
+                for it in range(10):
+                    actual = gpu.execute(sql).fetchall()
+                    _assert_gpu_clean(gpu, ev0, disabled, variant, f"{name}[{variant},DS={disabled},it={it}]")
+                    _assert_rows_equal(actual, expected_map[name], f"{name}[{variant},DS={disabled},it={it}]")
+
 
 
 def test_skew_parity_and_latency_a1_a2_ds0(
