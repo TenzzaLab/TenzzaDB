@@ -130,6 +130,7 @@ struct VarcharProbeEntry {
     const uint32_t *dst_d_lens = nullptr;
     const uint64_t *dst_d_valid_bits = nullptr;
     uint64_t total_bytes = 0ULL;
+    uint32_t max_len = 0u;
 };
 
 struct VarcharProbeCache {
@@ -154,7 +155,8 @@ struct VarcharProbeCache {
                     const void *expected_store_entry_ptr, const int32_t *d_indices,
                     uint64_t out_count, uint8_t allow_null_sentinel,
                     const TenzzaColumnView *dst_out, int32_t device_id, uint64_t &total_bytes_out,
-                    uint8_t &has_nulls_out, bool &undersized_out) {
+                    uint8_t &has_nulls_out, bool &undersized_out,
+                    uint32_t *max_len_out = nullptr) {
         if ((token & kGatherTagMask) != kGatherVarcharProbePrefix) return false;
         const uint64_t ref_rows =
             (src->store_table_rows != 0u) ? src->store_table_rows : src->row_count;
@@ -199,6 +201,7 @@ struct VarcharProbeCache {
                 }
                 total_bytes_out = e.total_bytes;
                 has_nulls_out = e.has_nulls;
+                if (max_len_out != nullptr) *max_len_out = e.max_len;
                 const bool check_cap = is_store_ref || (dst_out->byte_count > 0u);
                 if (check_cap && e.total_bytes > dst_out->byte_count) {
                     undersized_out = true;
@@ -705,52 +708,221 @@ __device__ __forceinline__ void WarpCooperativeFlatCopy(const uint8_t *flat_src,
 }
 #endif
 
-__global__ void CopyVarcharGatherKernel(const uint8_t *src_chars, const uint32_t *src_offsets,
-                                        const int32_t *indices, const uint32_t *dst_offsets,
-                                        const uint32_t *dst_lengths, uint64_t out_count,
-                                        uint8_t *dst_chars) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * blockDim.x;
-         block_row < out_count; block_row += block_stride) {
-        const uint64_t row = block_row + threadIdx.x;
-        const uint8_t *flat_src = nullptr;
-        uint8_t *flat_dst = nullptr;
-        uint32_t flat_len = 0u;
-        bool need_warp_copy = false;
-        if (row < out_count) {
-            const uint32_t len = (dst_lengths != nullptr)
-                                     ? dst_lengths[row]
-                                     : (dst_offsets[row + 1ULL] - dst_offsets[row]);
-            if (len > 0u) {
-                const uint8_t *sp = src_chars + src_offsets[static_cast<uint64_t>(indices[row])];
-                uint8_t *dp = dst_chars + dst_offsets[row];
-                if (len < 16u) {
-                    for (uint32_t k = 0u; k < len; ++k) dp[k] = __ldg(sp + k);
-                } else {
-                    flat_src = sp;
-                    flat_dst = dp;
-                    flat_len = len;
-                    need_warp_copy = true;
+constexpr uint32_t kGatherCopyTileBytes = 4096u;
+constexpr uint32_t kGatherCopySmemRows = 512u;
+constexpr uint32_t kGatherCopyLongThresh = 256u;
+constexpr uint32_t kGatherCopyMaxLongList = 32u;
+
+__device__ __forceinline__ uint64_t BucketizeDstRowInRange(const uint32_t *dst_offsets,
+                                                           uint64_t lo_row, uint64_t hi_row,
+                                                           uint32_t byte_pos) {
+    uint64_t lo = lo_row;
+    uint64_t hi = hi_row + 1ULL;
+    while (lo < hi) {
+        const uint64_t mid = lo + ((hi - lo) >> 1u);
+        if (dst_offsets[mid] <= byte_pos) lo = mid + 1ULL;
+        else hi = mid;
+    }
+    return (lo > lo_row) ? (lo - 1ULL) : lo_row;
+}
+
+__device__ __forceinline__ void CopyBytesAlignedThread(uint8_t *__restrict__ dp,
+                                                       const uint8_t *__restrict__ sp,
+                                                       uint32_t len) {
+    uint32_t j = 0u;
+    if (len >= 16u) {
+        const uint32_t mis = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dp) & 7u);
+        if (mis != 0u) {
+            const uint32_t head = 8u - mis;
+            for (; j < head; ++j) dp[j] = sp[j];
+        }
+        for (; j + 8u <= len; j += 8u) {
+            uint64_t w8 = 0ULL;
+            __builtin_memcpy(&w8, sp + j, 8u);
+            *reinterpret_cast<uint64_t *>(dp + j) = w8;
+        }
+    }
+    if (j + 4u <= len && (reinterpret_cast<uintptr_t>(dp + j) & 3u) == 0u) {
+        for (; j + 4u <= len; j += 4u) {
+            uint32_t w4 = 0u;
+            __builtin_memcpy(&w4, sp + j, 4u);
+            *reinterpret_cast<uint32_t *>(dp + j) = w4;
+        }
+    }
+    for (; j < len; ++j) dp[j] = sp[j];
+}
+
+__device__ __forceinline__ void CoopCopyBytesBulk(uint8_t *__restrict__ dst,
+                                                  const uint8_t *__restrict__ src, uint32_t len,
+                                                  uint32_t tid) {
+    if (len < 32u) {
+        for (uint32_t i = tid; i < len; i += kBlockThreads) dst[i] = src[i];
+        return;
+    }
+    const uint32_t head =
+        static_cast<uint32_t>((8u - (reinterpret_cast<uintptr_t>(dst) & 7u)) & 7u);
+    if (tid < head) dst[tid] = src[tid];
+    const uint32_t rem = len - head;
+    const uint32_t body_bytes = rem & ~7u;
+    for (uint32_t off = tid * 8u; off < body_bytes; off += kBlockThreads * 8u) {
+        uint64_t w8 = 0ULL;
+        __builtin_memcpy(&w8, src + head + off, 8u);
+        *reinterpret_cast<uint64_t *>(dst + head + off) = w8;
+    }
+    const uint32_t tail_off = head + body_bytes;
+    const uint32_t tail_len = len - tail_off;
+    if (tid < tail_len) dst[tail_off + tid] = src[tail_off + tid];
+}
+
+// Skew-resistant Byte-Tiled CTA Merge-Path flat VARCHAR gather copy.
+// Splits large outlier strings (e.g. 64 KB) across multiple CTAs with zero warp divergence.
+__global__ void CopyVarcharGatherByteTiledKernel(
+    const uint8_t *__restrict__ src_chars, const uint32_t *__restrict__ src_offsets,
+    const int32_t *__restrict__ indices, const uint32_t *__restrict__ dst_offsets,
+    uint64_t out_count, uint64_t total_bytes, uint8_t *__restrict__ dst_chars) {
+    __shared__ uint64_t s_row_lo;
+    __shared__ uint64_t s_row_hi;
+    __shared__ uint32_t s_dst_off[kGatherCopySmemRows + 1u];
+    __shared__ uint32_t s_src_off[kGatherCopySmemRows];
+    __shared__ uint32_t s_long_idx[kGatherCopyMaxLongList];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_long_ovf;
+
+    if (out_count == 0ULL || total_bytes == 0ULL) return;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) / kGatherCopyTileBytes;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kGatherCopyTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kGatherCopyTileBytes) < total_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kGatherCopyTileBytes))
+                : total_bytes;
+
+        __syncthreads();
+        if (tid == 0u) {
+            s_row_lo = BucketizeDstRowInRange(dst_offsets, 0ULL, out_count - 1ULL,
+                                              static_cast<uint32_t>(tile_b0));
+        } else if (tid == 1u) {
+            s_row_hi = BucketizeDstRowInRange(dst_offsets, 0ULL, out_count - 1ULL,
+                                              static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+
+        const uint64_t r_lo = s_row_lo;
+        const uint64_t r_hi = s_row_hi;
+        if (r_lo >= out_count || r_hi >= out_count || r_lo > r_hi) continue;
+
+        const uint64_t tile_rows = r_hi - r_lo + 1ULL;
+        if (tile_rows == 1ULL) {
+            const uint32_t d0 = dst_offsets[r_lo];
+            const uint32_t s0 = src_offsets[static_cast<uint64_t>(indices[r_lo])];
+            const uint32_t copy_len = static_cast<uint32_t>(tile_b1 - tile_b0);
+            const uint32_t src_off = s0 + static_cast<uint32_t>(tile_b0 - static_cast<uint64_t>(d0));
+            CoopCopyBytesBulk(dst_chars + tile_b0, src_chars + src_off, copy_len, tid);
+            continue;
+        }
+
+        const uint32_t tb0_u32 = static_cast<uint32_t>(tile_b0);
+        const uint32_t tb1_u32 = static_cast<uint32_t>(tile_b1);
+        if (tile_rows > 2048ULL) {
+            for (uint64_t pos = tile_b0 + static_cast<uint64_t>(tid) * 16ULL; pos < tile_b1;
+                 pos += static_cast<uint64_t>(kBlockThreads) * 16ULL) {
+                const uint64_t chunk_end = (pos + 16ULL < tile_b1) ? (pos + 16ULL) : tile_b1;
+                uint64_t cur_p = pos;
+                while (cur_p < chunk_end) {
+                    const uint64_t r = BucketizeDstRowInRange(
+                        dst_offsets, r_lo, r_hi, static_cast<uint32_t>(cur_p));
+                    const uint32_t d0 = dst_offsets[r];
+                    const uint32_t d1 = dst_offsets[r + 1ULL];
+                    const uint32_t seg_end =
+                        (static_cast<uint64_t>(d1) < chunk_end) ? d1 : static_cast<uint32_t>(chunk_end);
+                    if (seg_end <= static_cast<uint32_t>(cur_p)) break;
+                    const uint32_t clen = seg_end - static_cast<uint32_t>(cur_p);
+                    const uint32_t s0 = src_offsets[static_cast<uint64_t>(indices[r])];
+                    CopyBytesAlignedThread(dst_chars + cur_p,
+                                           src_chars + s0 + (static_cast<uint32_t>(cur_p) - d0),
+                                           clen);
+                    cur_p = static_cast<uint64_t>(seg_end);
                 }
             }
+            continue;
         }
-        WarpCooperativeFlatCopy(flat_src, flat_dst, flat_len, need_warp_copy);
+
+        for (uint64_t rb = r_lo; rb <= r_hi; rb += kGatherCopySmemRows) {
+            const uint32_t batch_rows = static_cast<uint32_t>(
+                (static_cast<uint64_t>(kGatherCopySmemRows) < (r_hi - rb + 1ULL))
+                    ? static_cast<uint64_t>(kGatherCopySmemRows)
+                    : (r_hi - rb + 1ULL));
+            for (uint32_t i = tid; i <= batch_rows; i += kBlockThreads) {
+                s_dst_off[i] = dst_offsets[rb + static_cast<uint64_t>(i)];
+            }
+            if (tid == 0u) {
+                s_long_cnt = 0u;
+                s_long_ovf = 0u;
+            }
+            __syncthreads();
+
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                const uint32_t d0 = s_dst_off[i];
+                const uint32_t d1 = s_dst_off[i + 1u];
+                s_src_off[i] = (d1 > d0)
+                                   ? src_offsets[static_cast<uint64_t>(indices[rb + i])]
+                                   : 0u;
+            }
+            __syncthreads();
+
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                const uint32_t d0 = s_dst_off[i];
+                const uint32_t d1 = s_dst_off[i + 1u];
+                const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                if (out_lo >= out_hi) continue;
+                const uint32_t len = out_hi - out_lo;
+                if (len >= kGatherCopyLongThresh) {
+                    const uint32_t lpos = atomicAdd(&s_long_cnt, 1u);
+                    if (lpos < kGatherCopyMaxLongList) s_long_idx[lpos] = i;
+                    else atomicOr(&s_long_ovf, 1u);
+                } else {
+                    const uint32_t src_lo = s_src_off[i] + (out_lo - d0);
+                    CopyBytesAlignedThread(dst_chars + out_lo, src_chars + src_lo, len);
+                }
+            }
+            __syncthreads();
+
+            const uint32_t n_long = s_long_cnt;
+            if (n_long > 0u) {
+                if (s_long_ovf == 0u) {
+                    for (uint32_t k = 0u; k < n_long; ++k) {
+                        const uint32_t i = s_long_idx[k];
+                        const uint32_t d0 = s_dst_off[i];
+                        const uint32_t d1 = s_dst_off[i + 1u];
+                        const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                        const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                        const uint32_t src_lo = s_src_off[i] + (out_lo - d0);
+                        CoopCopyBytesBulk(dst_chars + out_lo, src_chars + src_lo, out_hi - out_lo, tid);
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < batch_rows; ++i) {
+                        const uint32_t d0 = s_dst_off[i];
+                        const uint32_t d1 = s_dst_off[i + 1u];
+                        const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                        const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                        if (out_lo < out_hi && (out_hi - out_lo) >= kGatherCopyLongThresh) {
+                            const uint32_t src_lo = s_src_off[i] + (out_lo - d0);
+                            CoopCopyBytesBulk(dst_chars + out_lo, src_chars + src_lo,
+                                              out_hi - out_lo, tid);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
-#else
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         row < out_count; row += stride) {
-        const uint32_t len = (dst_lengths != nullptr)
-                                 ? dst_lengths[row]
-                                 : (dst_offsets[row + 1ULL] - dst_offsets[row]);
-        if (len == 0u) continue;
-        const uint8_t *sp = src_chars + src_offsets[static_cast<uint64_t>(indices[row])];
-        uint8_t *dp = dst_chars + dst_offsets[row];
-        for (uint32_t k = 0u; k < len; ++k) dp[k] = sp[k];
-    }
-#endif
 }
+
+
 
 template <typename T>
 void LaunchGatherFixedOnStream(const TenzzaColumnView *src, const int32_t *d_indices,
@@ -906,10 +1078,14 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
                 if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
                 hipStream_t stream = sc.stream();
                 if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-                const uint32_t grid = GridBlocksFor(out_count);
-                CopyVarcharGatherKernel<<<grid, kBlockThreads, 0, stream>>>(
+                const uint64_t n_tiles =
+                    (cached_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) /
+                    kGatherCopyTileBytes;
+                const uint32_t tgrid = static_cast<uint32_t>(
+                    n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+                CopyVarcharGatherByteTiledKernel<<<tgrid, kBlockThreads, 0, stream>>>(
                     static_cast<const uint8_t *>(src->d_data), src->d_offs, d_indices,
-                    dst_out->d_offs, dst_out->d_lens, out_count,
+                    dst_out->d_offs, out_count, cached_bytes,
                     static_cast<uint8_t *>(dst_out->d_data));
                 if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
             }
@@ -1033,9 +1209,14 @@ int32_t DispatchGatherVarchar(const TenzzaColumnView *src, const int32_t *d_indi
 
     if (total_bytes > 0u) {
         if (!src->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
-        CopyVarcharGatherKernel<<<grid, kBlockThreads, 0, stream>>>(
+        const uint64_t n_tiles =
+            (total_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) /
+            kGatherCopyTileBytes;
+        const uint32_t tgrid = static_cast<uint32_t>(
+            n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+        CopyVarcharGatherByteTiledKernel<<<tgrid, kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(src->d_data), src->d_offs, d_indices, dst_out->d_offs,
-            d_len, out_count, static_cast<uint8_t *>(dst_out->d_data));
+            out_count, total_bytes, static_cast<uint8_t *>(dst_out->d_data));
         if (HipFail(hipGetLastError())) {
             return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         }
@@ -1497,7 +1678,8 @@ __global__ void GatherStoreVarcharMetaKernel(tenzza::storage::internal::FlexStrC
                                              uint32_t *__restrict__ dst_lengths,
                                              uint64_t *__restrict__ dst_valid,
                                              uint32_t *__restrict__ d_flags,
-                                             unsigned long long *__restrict__ d_total_bytes) {
+                                             unsigned long long *__restrict__ d_total_bytes,
+                                             uint32_t *__restrict__ d_max_len) {
     __shared__ uint32_t s_valid[8];
     __shared__ uint64_t s_bytes[kBlockThreads];
     __shared__ tenzza::storage::BlockFsstLenCache s_fsst;
@@ -1569,6 +1751,7 @@ __global__ void GatherStoreVarcharMetaKernel(tenzza::storage::internal::FlexStrC
                      loaded_fseg < tenzza::storage::BlockFsstLenCache::kClearedSeg)
                         ? s_fsst.slen : slen;
                 len = tenzza::storage::internal::VNativeRowDecodedLenDev(sp, eff_slen);
+                if (len >= 512u && d_max_len != nullptr) atomicMax(d_max_len, len);
                 valid_flag = 1u;
                 thread_bytes += static_cast<uint64_t>(len);
             }
@@ -1684,6 +1867,199 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
     }
 }
 
+// Skew-resistant Byte-Tiled CTA Merge-Path copy from resident FlexStrColDev store.
+// Uncompressed/Dict rows split across multiple 4 KB CTAs; any FSST row is decoded once
+// by the tile covering its output start offset d0.
+__global__ void CopyStoreVarcharByteTiledKernel(
+    tenzza::storage::internal::FlexStrColDev scol, uint64_t src_rows,
+    const int32_t *__restrict__ indices_or_null, const uint32_t *__restrict__ dst_offsets,
+    uint64_t out_count, uint64_t total_bytes, uint8_t *__restrict__ dst_chars) {
+    __shared__ uint64_t s_row_lo;
+    __shared__ uint64_t s_row_hi;
+    __shared__ uint32_t s_dst_off[kGatherCopySmemRows + 1u];
+    __shared__ uint32_t s_long_idx[kGatherCopyMaxLongList];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_long_ovf;
+
+    if (out_count == 0ULL || total_bytes == 0ULL) return;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) / kGatherCopyTileBytes;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kGatherCopyTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kGatherCopyTileBytes) < total_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kGatherCopyTileBytes))
+                : total_bytes;
+
+        __syncthreads();
+        if (tid == 0u) {
+            s_row_lo = BucketizeDstRowInRange(dst_offsets, 0ULL, out_count - 1ULL,
+                                              static_cast<uint32_t>(tile_b0));
+        } else if (tid == 1u) {
+            s_row_hi = BucketizeDstRowInRange(dst_offsets, 0ULL, out_count - 1ULL,
+                                              static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+
+        const uint64_t r_lo = s_row_lo;
+        const uint64_t r_hi = s_row_hi;
+        if (r_lo >= out_count || r_hi >= out_count || r_lo > r_hi) continue;
+
+        const uint64_t tile_rows = r_hi - r_lo + 1ULL;
+        const uint32_t tb0_u32 = static_cast<uint32_t>(tile_b0);
+        const uint32_t tb1_u32 = static_cast<uint32_t>(tile_b1);
+        if (tile_rows == 1ULL) {
+            const uint32_t d0 = dst_offsets[r_lo];
+            const uint64_t uidx = (indices_or_null != nullptr)
+                                      ? static_cast<uint64_t>(indices_or_null[r_lo])
+                                      : r_lo;
+            if (uidx < src_rows) {
+                const uint64_t *sym = nullptr;
+                const uint8_t *slen = nullptr;
+                const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                    if (sp.is_fsst == 0u) {
+                        const uint32_t copy_len = static_cast<uint32_t>(tile_b1 - tile_b0);
+                        const uint32_t rel = tb0_u32 - d0;
+                        CoopCopyBytesBulk(dst_chars + tile_b0, sp.ptr + rel, copy_len, tid);
+                    } else if (tid == 0u && d0 >= tb0_u32 && d0 < tb1_u32) {
+                        (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
+                            sp, sym, slen, dst_chars, d0);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (tile_rows > 2048ULL) {
+            for (uint64_t pos = tile_b0 + static_cast<uint64_t>(tid) * 16ULL; pos < tile_b1;
+                 pos += static_cast<uint64_t>(kBlockThreads) * 16ULL) {
+                const uint64_t chunk_end = (pos + 16ULL < tile_b1) ? (pos + 16ULL) : tile_b1;
+                uint64_t cur_p = pos;
+                while (cur_p < chunk_end) {
+                    const uint64_t r = BucketizeDstRowInRange(
+                        dst_offsets, r_lo, r_hi, static_cast<uint32_t>(cur_p));
+                    const uint32_t d0 = dst_offsets[r];
+                    const uint32_t d1 = dst_offsets[r + 1ULL];
+                    const uint32_t seg_end =
+                        (static_cast<uint64_t>(d1) < chunk_end) ? d1 : static_cast<uint32_t>(chunk_end);
+                    if (seg_end <= static_cast<uint32_t>(cur_p)) break;
+                    const uint64_t uidx = (indices_or_null != nullptr)
+                                              ? static_cast<uint64_t>(indices_or_null[r])
+                                              : r;
+                    if (uidx < src_rows) {
+                        const uint64_t *sym = nullptr;
+                        const uint8_t *slen = nullptr;
+                        const auto sp =
+                            tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                        if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                            if (sp.is_fsst == 0u) {
+                                const uint32_t clen = seg_end - static_cast<uint32_t>(cur_p);
+                                CopyBytesAlignedThread(
+                                    dst_chars + cur_p,
+                                    sp.ptr + (static_cast<uint32_t>(cur_p) - d0), clen);
+                            } else if (static_cast<uint32_t>(cur_p) == d0) {
+                                (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
+                                    sp, sym, slen, dst_chars, d0);
+                            }
+                        }
+                    }
+                    cur_p = static_cast<uint64_t>(seg_end);
+                }
+            }
+            continue;
+        }
+
+        for (uint64_t rb = r_lo; rb <= r_hi; rb += kGatherCopySmemRows) {
+            const uint32_t batch_rows = static_cast<uint32_t>(
+                (static_cast<uint64_t>(kGatherCopySmemRows) < (r_hi - rb + 1ULL))
+                    ? static_cast<uint64_t>(kGatherCopySmemRows)
+                    : (r_hi - rb + 1ULL));
+            for (uint32_t i = tid; i <= batch_rows; i += kBlockThreads) {
+                s_dst_off[i] = dst_offsets[rb + static_cast<uint64_t>(i)];
+            }
+            if (tid == 0u) {
+                s_long_cnt = 0u;
+                s_long_ovf = 0u;
+            }
+            __syncthreads();
+
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                const uint32_t d0 = s_dst_off[i];
+                const uint32_t d1 = s_dst_off[i + 1u];
+                const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                if (out_lo >= out_hi) continue;
+                const uint32_t len = out_hi - out_lo;
+                if (len >= kGatherCopyLongThresh) {
+                    const uint32_t lpos = atomicAdd(&s_long_cnt, 1u);
+                    if (lpos < kGatherCopyMaxLongList) s_long_idx[lpos] = i;
+                    else atomicOr(&s_long_ovf, 1u);
+                } else {
+                    const uint64_t r = rb + static_cast<uint64_t>(i);
+                    const uint64_t uidx = (indices_or_null != nullptr)
+                                              ? static_cast<uint64_t>(indices_or_null[r])
+                                              : r;
+                    if (uidx < src_rows) {
+                        const uint64_t *sym = nullptr;
+                        const uint8_t *slen = nullptr;
+                        const auto sp =
+                            tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                        if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                            if (sp.is_fsst == 0u) {
+                                CopyBytesAlignedThread(dst_chars + out_lo, sp.ptr + (out_lo - d0),
+                                                       len);
+                            } else if (d0 >= tb0_u32 && d0 < tb1_u32) {
+                                (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
+                                    sp, sym, slen, dst_chars, d0);
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            const uint32_t n_long = s_long_cnt;
+            if (n_long > 0u) {
+                auto handle_long = [&](uint32_t i) {
+                    const uint32_t d0 = s_dst_off[i];
+                    const uint32_t d1 = s_dst_off[i + 1u];
+                    const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                    const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                    if (out_lo >= out_hi || (out_hi - out_lo) < kGatherCopyLongThresh) return;
+                    const uint64_t r = rb + static_cast<uint64_t>(i);
+                    const uint64_t uidx = (indices_or_null != nullptr)
+                                              ? static_cast<uint64_t>(indices_or_null[r])
+                                              : r;
+                    if (uidx < src_rows) {
+                        const uint64_t *sym = nullptr;
+                        const uint8_t *slen = nullptr;
+                        const auto sp =
+                            tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                        if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                            if (sp.is_fsst == 0u) {
+                                CoopCopyBytesBulk(dst_chars + out_lo, sp.ptr + (out_lo - d0),
+                                                  out_hi - out_lo, tid);
+                            } else if (tid == 0u && d0 >= tb0_u32 && d0 < tb1_u32) {
+                                (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
+                                    sp, sym, slen, dst_chars, d0);
+                            }
+                        }
+                    }
+                };
+                if (s_long_ovf == 0u) {
+                    for (uint32_t k = 0u; k < n_long; ++k) handle_long(s_long_idx[k]);
+                } else {
+                    for (uint32_t i = 0u; i < batch_rows; ++i) handle_long(i);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_t *d_indices,
                                        uint64_t out_count, uint8_t allow_null_sentinel,
                                        TenzzaColumnView *dst_out, int32_t device_id) {
@@ -1715,10 +2091,11 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
         uint64_t cached_bytes = 0ULL;
         uint8_t cached_nulls = 0u;
         bool undersized = false;
+        uint32_t cached_max_len = 0u;
         if (GetVarcharProbeCache().TryConsume(dst_out->_reserved_m2, src, /*is_store_ref=*/true,
                                               entry.get(), d_indices, out_count,
                                               allow_null_sentinel, dst_out, device_id, cached_bytes,
-                                              cached_nulls, undersized)) {
+                                              cached_nulls, undersized, &cached_max_len)) {
             if (undersized) {
                 dst_out->row_count = out_count;
                 dst_out->byte_count = cached_bytes;
@@ -1735,10 +2112,23 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
                 if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
                 hipStream_t stream = sc.stream();
                 if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-                const uint32_t grid = GridBlocksFor(out_count);
-                CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
-                    scol, ref_rows, d_indices, dst_out->d_offs, dst_out->d_lens, out_count,
-                    static_cast<uint8_t *>(dst_out->d_data));
+                const bool has_fsst_col = (scol.kind == 1 && scol.vn.d_fsst_syms != nullptr &&
+                                           scol.vn.d_fsst_slens != nullptr && scol.vn.num_segs > 0u);
+                if (!has_fsst_col || cached_max_len >= 512u) {
+                    const uint64_t n_tiles =
+                        (cached_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) /
+                        kGatherCopyTileBytes;
+                    const uint32_t tgrid = static_cast<uint32_t>(
+                        n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+                    CopyStoreVarcharByteTiledKernel<<<tgrid, kBlockThreads, 0, stream>>>(
+                        scol, ref_rows, d_indices, dst_out->d_offs, out_count, cached_bytes,
+                        static_cast<uint8_t *>(dst_out->d_data));
+                } else {
+                    const uint32_t grid = GridBlocksFor(out_count);
+                    CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
+                        scol, ref_rows, d_indices, dst_out->d_offs, dst_out->d_lens, out_count,
+                        static_cast<uint8_t *>(dst_out->d_data));
+                }
                 if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
             }
             dst_out->row_count = out_count;
@@ -1778,8 +2168,10 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     struct VarcharMetaDev {
         uint32_t flags[2];
         unsigned long long total_bytes;
+        uint32_t max_len;
+        uint32_t _pad;
     };
-    static_assert(sizeof(VarcharMetaDev) == 16u, "VarcharMetaDev layout");
+    static_assert(sizeof(VarcharMetaDev) == 24u, "VarcharMetaDev layout");
 
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
@@ -1799,7 +2191,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     GatherStats().varchar_store_meta_passes.fetch_add(1ULL, std::memory_order_relaxed);
     GatherStoreVarcharMetaKernel<<<grid, kBlockThreads, 0, stream>>>(
         scol, ref_rows, d_indices, out_count, allow_null_sentinel, d_len, dst_out->d_lens,
-        dst_out->d_valid_bits, d_meta->flags, &d_meta->total_bytes);
+        dst_out->d_valid_bits, d_meta->flags, &d_meta->total_bytes, &d_meta->max_len);
     if (HipFail(hipGetLastError())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     // Overlap ExclusiveSum with D2H metadata readback so Mode A probe & empty results need 1 sync.
@@ -1849,6 +2241,7 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
             pe.dst_d_lens = dst_out->d_lens;
             pe.dst_d_valid_bits = dst_out->d_valid_bits;
             pe.total_bytes = total_bytes;
+            pe.max_len = h_meta->max_len;
             dst_out->_reserved_m2 = GetVarcharProbeCache().Record(std::move(pe));
         }
         return TENZZA_PRIM_OK;
@@ -1864,9 +2257,22 @@ int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_
     }
 
     if (total_bytes > 0u) {
-        CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
-            scol, ref_rows, d_indices, dst_out->d_offs, d_len, out_count,
-            static_cast<uint8_t *>(dst_out->d_data));
+        const bool has_fsst_col = (scol.kind == 1 && scol.vn.d_fsst_syms != nullptr &&
+                                   scol.vn.d_fsst_slens != nullptr && scol.vn.num_segs > 0u);
+        if (!has_fsst_col || h_meta->max_len >= 512u) {
+            const uint64_t n_tiles =
+                (total_bytes + static_cast<uint64_t>(kGatherCopyTileBytes) - 1ULL) /
+                kGatherCopyTileBytes;
+            const uint32_t tgrid = static_cast<uint32_t>(
+                n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+            CopyStoreVarcharByteTiledKernel<<<tgrid, kBlockThreads, 0, stream>>>(
+                scol, ref_rows, d_indices, dst_out->d_offs, out_count, total_bytes,
+                static_cast<uint8_t *>(dst_out->d_data));
+        } else {
+            CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
+                scol, ref_rows, d_indices, dst_out->d_offs, d_len, out_count,
+                static_cast<uint8_t *>(dst_out->d_data));
+        }
         if (HipFail(hipGetLastError())) {
             return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         }

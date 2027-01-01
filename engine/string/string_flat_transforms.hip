@@ -461,10 +461,24 @@ __global__ void StrLenBytesKernel(const uint32_t *offsets, const uint32_t *lengt
     }
 }
 
+constexpr uint32_t kLongStrTileBytes = 4096u;
+constexpr uint32_t kLongStrRowThresh = 256u;
+
+template <typename OutT>
+__device__ __forceinline__ void AtomicAddOutLenDev(OutT *addr, uint32_t delta) {
+    if constexpr (sizeof(OutT) == 4u) {
+        atomicAdd(reinterpret_cast<unsigned int *>(addr), static_cast<unsigned int>(delta));
+    } else {
+        atomicAdd(reinterpret_cast<unsigned long long *>(addr),
+                  static_cast<unsigned long long>(delta));
+    }
+}
+
 template <typename OutT>
 __global__ void LengthUtf8Kernel(const uint8_t *char_arr, const uint32_t *offsets,
                                  const uint32_t *lengths, const uint64_t *valid_bits,
-                                 uint64_t row_count, OutT *dst_out) {
+                                 uint64_t row_count, OutT *dst_out, uint32_t *d_has_long) {
+    uint32_t local_long = 0u;
     TENZZA_S2_GRID_STRIDE(r, row_count) {
         if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) {
             dst_out[r] = OutT{0};
@@ -473,8 +487,106 @@ __global__ void LengthUtf8Kernel(const uint8_t *char_arr, const uint32_t *offset
         uint32_t beg = 0u;
         uint32_t len = 0u;
         LoadRowSpan(offsets, lengths, r, beg, len);
+        if (len >= kLongStrRowThresh) {
+            dst_out[r] = OutT{0};
+            local_long = 1u;
+            continue;
+        }
         const uint32_t cp = (len > 0u) ? CountUtf8CodepointsDev(char_arr + beg, len) : 0u;
         dst_out[r] = static_cast<OutT>(cp);
+    }
+    if (local_long != 0u) atomicOr(d_has_long, 1u);
+}
+
+// 17-probe Byte-Tiled CTA Merge-Path UTF-8 codepoint counter for long outlier rows (>= 256B).
+// Any row >= 256B intersecting a 4 KB tile MUST cover at least one of the 17 probe positions
+// (tile_b0 + k*256 for k=0..15, or tile_b1-1), making discovery O(1) even with 10M NULL rows.
+template <typename OutT>
+__global__ void LengthUtf8LongByteTiledKernel(
+    const uint8_t *__restrict__ char_arr, const uint32_t *__restrict__ offsets,
+    const uint32_t *__restrict__ lengths, const uint64_t *__restrict__ valid_bits,
+    uint64_t row_count, uint64_t total_src_bytes, const uint32_t *__restrict__ d_has_long,
+    OutT *__restrict__ dst_out) {
+    if (*d_has_long == 0u || row_count == 0ULL || total_src_bytes == 0ULL) return;
+    __shared__ uint64_t s_cands[17];
+    __shared__ uint32_t s_ncands;
+    __shared__ uint32_t s_red[kBlockThreads];
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_src_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) / kLongStrTileBytes;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kLongStrTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kLongStrTileBytes) < total_src_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kLongStrTileBytes))
+                : total_src_bytes;
+
+        if (tid < 17u) {
+            uint64_t probe = (tid < 16u) ? (tile_b0 + static_cast<uint64_t>(tid) * 256ULL)
+                                         : (tile_b1 - 1ULL);
+            if (probe >= tile_b1) probe = tile_b1 - 1ULL;
+            s_cands[tid] = BucketizeRowByBytePos(offsets, row_count, static_cast<uint32_t>(probe));
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t n_u = 0u;
+            for (uint32_t k = 0u; k < 17u; ++k) {
+                const uint64_t r = s_cands[k];
+                if (r >= row_count) continue;
+                if (n_u > 0u && s_cands[n_u - 1u] == r) continue;
+                if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) continue;
+                uint32_t beg = 0u, len = 0u;
+                LoadRowSpan(offsets, lengths, r, beg, len);
+                if (len < kLongStrRowThresh) continue;
+                if (static_cast<uint64_t>(beg) + static_cast<uint64_t>(len) <= tile_b0 ||
+                    static_cast<uint64_t>(beg) >= tile_b1) {
+                    continue;
+                }
+                s_cands[n_u++] = r;
+            }
+            s_ncands = n_u;
+        }
+        __syncthreads();
+
+        const uint32_t n_u = s_ncands;
+        for (uint32_t c = 0u; c < n_u; ++c) {
+            const uint64_t r = s_cands[c];
+            uint32_t beg = 0u, len = 0u;
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            const uint64_t row_end = static_cast<uint64_t>(beg) + static_cast<uint64_t>(len);
+            const uint64_t slo = (static_cast<uint64_t>(beg) > tile_b0) ? static_cast<uint64_t>(beg) : tile_b0;
+            const uint64_t shi = (row_end < tile_b1) ? row_end : tile_b1;
+            const uint32_t slen = static_cast<uint32_t>(shi - slo);
+
+            uint32_t local_cp = 0u;
+            const uint32_t body8 = slen & ~7u;
+            for (uint32_t off = tid * 8u; off < body8; off += kBlockThreads * 8u) {
+                uint64_t w = 0ULL;
+                __builtin_memcpy(&w, char_arr + slo + off, 8u);
+                if ((w & 0x8080808080808080ULL) == 0ULL) {
+                    local_cp += 8u;
+                } else {
+                    const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+                    local_cp += 8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+                }
+            }
+            for (uint32_t off = body8 + tid; off < slen; off += kBlockThreads) {
+                if ((char_arr[slo + off] & 0xC0u) != 0x80u) ++local_cp;
+            }
+            s_red[tid] = local_cp;
+            __syncthreads();
+            for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                __syncthreads();
+            }
+            if (tid == 0u && s_red[0] > 0u) {
+                AtomicAddOutLenDev<OutT>(&dst_out[r], s_red[0]);
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -660,6 +772,29 @@ __global__ void CopySpansByteCoalescedKernel(const uint8_t *__restrict__ src_cha
 
         const uint32_t tb0_u32 = static_cast<uint32_t>(tile_b0);
         const uint32_t tb1_u32 = static_cast<uint32_t>(tile_b1);
+        if (tile_rows > 2048ULL) {
+            for (uint64_t pos = tile_b0 + static_cast<uint64_t>(tid) * 16ULL; pos < tile_b1;
+                 pos += static_cast<uint64_t>(kBlockThreads) * 16ULL) {
+                const uint64_t chunk_end = (pos + 16ULL < tile_b1) ? (pos + 16ULL) : tile_b1;
+                uint64_t cur_p = pos;
+                while (cur_p < chunk_end) {
+                    const uint64_t r = BucketizeRowByBytePos(
+                        dst_offsets, row_count, static_cast<uint32_t>(cur_p));
+                    if (r >= row_count) break;
+                    const uint32_t d0 = dst_offsets[r];
+                    const uint32_t d1 = dst_offsets[r + 1ULL];
+                    const uint32_t seg_end =
+                        (static_cast<uint64_t>(d1) < chunk_end) ? d1 : static_cast<uint32_t>(chunk_end);
+                    if (seg_end <= static_cast<uint32_t>(cur_p)) break;
+                    const uint32_t clen = seg_end - static_cast<uint32_t>(cur_p);
+                    CopyBytesBulkAligned(dst_chars + cur_p,
+                                         src_chars + src_span_beg[r] + (static_cast<uint32_t>(cur_p) - d0),
+                                         clen);
+                    cur_p = static_cast<uint64_t>(seg_end);
+                }
+            }
+            continue;
+        }
         for (uint64_t rb = r_lo; rb <= r_hi; rb += kCopySmemRows) {
             const uint32_t batch_rows = static_cast<uint32_t>(
                 (static_cast<uint64_t>(kCopySmemRows) < (r_hi - rb + 1ULL))
@@ -842,18 +977,132 @@ __global__ void LeftRightSpanPassKernel(const uint8_t *char_arr, const uint32_t 
     }
 }
 
+// Pure-ASCII 8-byte SWAR case fold (precondition: (w & 0x8080808080808080ULL) == 0ULL).
+template <bool ToUpper>
+__device__ __forceinline__ uint64_t SwarAsciiCaseFold64(uint64_t w) {
+    if constexpr (ToUpper) {
+        const uint64_t a = w + 0x1F1F1F1F1F1F1F1FULL; // bit7 set iff b >= 'a' (0x61)
+        const uint64_t b = w + 0x0505050505050505ULL; // bit7 set iff b >  'z' (0x7A)
+        const uint64_t mask = (a & ~b) & 0x8080808080808080ULL;
+        return w ^ (mask >> 2u);
+    } else {
+        const uint64_t a = w + 0x3F3F3F3F3F3F3F3FULL; // bit7 set iff b >= 'A' (0x41)
+        const uint64_t b = w + 0x2525252525252525ULL; // bit7 set iff b >  'Z' (0x5A)
+        const uint64_t mask = (a & ~b) & 0x8080808080808080ULL;
+        return w | (mask >> 2u);
+    }
+}
+
+template <bool ToUpper>
+__device__ __forceinline__ bool MeasureUtf8LeadCodepointDev(
+    const uint8_t *row_ptr, uint32_t row_len, uint32_t pos, uint32_t &in_len_out,
+    uint32_t &out_len_out) {
+    const uint8_t b0 = row_ptr[pos];
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (pos + 1u >= row_len) return false;
+        const uint8_t b1 = row_ptr[pos + 1u];
+        if ((b1 & 0xC0u) != 0x80u) return false;
+        in_len_out = 2u;
+        if constexpr (!ToUpper) {
+            if (b0 == 0xC4u && b1 == 0xB0u) out_len_out = 1u;
+            else if (b0 == 0xC8u && (b1 == 0xBAu || b1 == 0xBEu)) out_len_out = 3u;
+            else out_len_out = 2u;
+        } else {
+            if (b0 > 0xCAu) {
+                out_len_out = 2u;
+            } else {
+                const uint32_t cp =
+                    (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
+                if (cp == 0x00DFu || cp == 0x0131u || cp == 0x017Fu ||
+                    (cp >= 0x023Fu && cp <= 0x029Eu)) {
+                    out_len_out = tenzza::string::utf8_case::Utf8CodepointBytes(
+                        tenzza::string::utf8_case::LookupUnicodeCase<true>(cp));
+                } else {
+                    out_len_out = 2u;
+                }
+            }
+        }
+        return true;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (pos + 2u >= row_len) return false;
+        const uint8_t b1 = row_ptr[pos + 1u];
+        const uint8_t b2 = row_ptr[pos + 2u];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+        if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) return false;
+        in_len_out = 3u;
+        if constexpr (!ToUpper) {
+            if (b0 != 0xE1u && b0 != 0xE2u && b0 != 0xEAu) {
+                out_len_out = 3u;
+            } else {
+                const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                    static_cast<uint32_t>(b2 & 0x3Fu);
+                if (cp == 0x1E9Eu || (cp >= 0x2126u && cp <= 0x212Bu) ||
+                    (cp >= 0x2C62u && cp <= 0x2C7Fu) || (cp >= 0xA78Du && cp <= 0xA7C5u)) {
+                    out_len_out = tenzza::string::utf8_case::Utf8CodepointBytes(
+                        tenzza::string::utf8_case::LookupUnicodeCase<false>(cp));
+                } else {
+                    out_len_out = 3u;
+                }
+            }
+        } else {
+            if (b0 != 0xE1u && b0 != 0xE2u) {
+                out_len_out = 3u;
+            } else {
+                const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                    static_cast<uint32_t>(b2 & 0x3Fu);
+                out_len_out = ((cp >= 0x1C80u && cp <= 0x1C87u) || cp == 0x1FBEu || cp == 0x2C65u ||
+                               cp == 0x2C66u)
+                                  ? 2u
+                                  : 3u;
+            }
+        }
+        return true;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (pos + 3u >= row_len) return false;
+        const uint8_t b1 = row_ptr[pos + 1u];
+        const uint8_t b2 = row_ptr[pos + 2u];
+        const uint8_t b3 = row_ptr[pos + 3u];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+        if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) return false;
+        in_len_out = 4u;
+        out_len_out = 4u;
+        return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ bool IsValidUtf8ContByteDev(const uint8_t *row_ptr, uint32_t pos) {
+    if (pos == 0u) return false;
+    uint32_t k = 1u;
+    while (k <= 3u && k <= pos && (row_ptr[pos - k] & 0xC0u) == 0x80u) ++k;
+    if (k > 3u || k > pos) return false;
+    const uint8_t lb = row_ptr[pos - k];
+    if (lb >= 0xC2u && lb <= 0xDFu) return k == 1u;
+    if (lb >= 0xE0u && lb <= 0xEFu) return k <= 2u;
+    if (lb >= 0xF0u && lb <= 0xF4u) return k <= 3u;
+    return false;
+}
+
 template <bool ToUpper>
 __global__ void Utf8BmpCasePassKernel(const uint8_t *char_arr, const uint32_t *offsets,
                                       const uint32_t *lengths, const uint64_t *valid_bits,
                                       uint64_t row_count, uint32_t *d_span_beg,
                                       uint32_t *d_span_len, uint32_t *dst_lengths,
-                                      uint32_t *d_unsupported, unsigned long long *d_total_bytes) {
+                                      uint32_t *d_unsupported, uint32_t *d_has_long,
+                                      uint32_t *d_has_len_chg,
+                                      unsigned long long *d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_span_len[row_count] = 0u;
 
     uint64_t local_bytes = 0ULL;
     uint32_t local_unsup = 0u;
+    uint32_t local_long = 0u;
+    uint32_t local_lchg = 0u;
     TENZZA_S2_GRID_STRIDE(r, row_count) {
         uint32_t out_beg = 0u;
         uint32_t out_len = 0u;
@@ -862,10 +1111,16 @@ __global__ void Utf8BmpCasePassKernel(const uint8_t *char_arr, const uint32_t *o
             uint32_t len = 0u;
             LoadRowSpan(offsets, lengths, r, beg, len);
             out_beg = beg;
-            if (len > 0u) {
-                if (!tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(char_arr + beg, len, out_len)) {
+            if (len >= kLongStrRowThresh) {
+                local_long = 1u;
+                out_len = 0u;
+            } else if (len > 0u) {
+                if (!tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(char_arr + beg, len,
+                                                                             out_len)) {
                     local_unsup = 1u;
                     out_len = 0u;
+                } else if (out_len != len) {
+                    local_lchg = 1u;
                 }
             }
             local_bytes += static_cast<uint64_t>(out_len);
@@ -885,6 +1140,340 @@ __global__ void Utf8BmpCasePassKernel(const uint8_t *char_arr, const uint32_t *o
         atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
     }
     if (local_unsup != 0u) atomicOr(d_unsupported, 1u);
+    if (local_long != 0u) atomicOr(d_has_long, 1u);
+    if (local_lchg != 0u) atomicOr(d_has_len_chg, 1u);
+}
+
+// Byte-Tiled CTA Merge-Path UTF-8 validation & output-length measurement for rows >= 256B.
+template <bool ToUpper>
+__global__ void Utf8BmpCaseMeasureLongByteTiledKernel(
+    const uint8_t *__restrict__ char_arr, const uint32_t *__restrict__ offsets,
+    const uint32_t *__restrict__ lengths, const uint64_t *__restrict__ valid_bits,
+    uint64_t row_count, uint64_t total_src_bytes, const uint32_t *__restrict__ d_has_long,
+    uint32_t *__restrict__ d_span_len, uint32_t *__restrict__ dst_lengths,
+    uint32_t *__restrict__ d_unsupported, uint32_t *__restrict__ d_has_len_chg,
+    unsigned long long *__restrict__ d_total_bytes) {
+    if (*d_has_long == 0u || row_count == 0ULL || total_src_bytes == 0ULL) return;
+    __shared__ uint64_t s_cands[17];
+    __shared__ uint32_t s_ncands;
+    __shared__ uint32_t s_red[kBlockThreads];
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_src_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) / kLongStrTileBytes;
+    uint32_t local_unsup = 0u;
+    uint32_t local_lchg = 0u;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kLongStrTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kLongStrTileBytes) < total_src_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kLongStrTileBytes))
+                : total_src_bytes;
+
+        if (tid < 17u) {
+            uint64_t probe = (tid < 16u) ? (tile_b0 + static_cast<uint64_t>(tid) * 256ULL)
+                                         : (tile_b1 - 1ULL);
+            if (probe >= tile_b1) probe = tile_b1 - 1ULL;
+            s_cands[tid] = BucketizeRowByBytePos(offsets, row_count, static_cast<uint32_t>(probe));
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t n_u = 0u;
+            for (uint32_t k = 0u; k < 17u; ++k) {
+                const uint64_t r = s_cands[k];
+                if (r >= row_count) continue;
+                if (n_u > 0u && s_cands[n_u - 1u] == r) continue;
+                if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) continue;
+                uint32_t beg = 0u, len = 0u;
+                LoadRowSpan(offsets, lengths, r, beg, len);
+                if (len < kLongStrRowThresh) continue;
+                if (static_cast<uint64_t>(beg) + static_cast<uint64_t>(len) <= tile_b0 ||
+                    static_cast<uint64_t>(beg) >= tile_b1) {
+                    continue;
+                }
+                s_cands[n_u++] = r;
+            }
+            s_ncands = n_u;
+        }
+        __syncthreads();
+
+        const uint32_t n_u = s_ncands;
+        for (uint32_t c = 0u; c < n_u; ++c) {
+            const uint64_t r = s_cands[c];
+            uint32_t beg = 0u, len = 0u;
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            const uint64_t row_end = static_cast<uint64_t>(beg) + static_cast<uint64_t>(len);
+            const uint64_t slo = (static_cast<uint64_t>(beg) > tile_b0) ? static_cast<uint64_t>(beg) : tile_b0;
+            const uint64_t shi = (row_end < tile_b1) ? row_end : tile_b1;
+            const uint32_t rel_lo = static_cast<uint32_t>(slo - static_cast<uint64_t>(beg));
+            const uint32_t rel_hi = static_cast<uint32_t>(shi - static_cast<uint64_t>(beg));
+            const uint32_t slen = rel_hi - rel_lo;
+            const uint32_t per_t = (slen + kBlockThreads - 1u) / kBlockThreads;
+            const uint32_t sub_lo = rel_lo + tid * per_t;
+            const uint32_t sub_hi = (sub_lo + per_t < rel_hi) ? (sub_lo + per_t) : rel_hi;
+            const uint8_t *rptr = char_arr + beg;
+
+            uint32_t acc = 0u;
+            uint32_t p = sub_lo;
+            while (p < sub_hi) {
+                if (p + 8u <= sub_hi) {
+                    uint64_t w = 0ULL;
+                    __builtin_memcpy(&w, rptr + p, 8u);
+                    if ((w & 0x8080808080808080ULL) == 0ULL) {
+                        acc += 8u;
+                        p += 8u;
+                        continue;
+                    }
+                }
+                const uint8_t b0 = rptr[p];
+                if (b0 < 0x80u) {
+                    ++acc;
+                    ++p;
+                } else if ((b0 & 0xC0u) == 0x80u) {
+                    if (!IsValidUtf8ContByteDev(rptr, p)) local_unsup = 1u;
+                    ++p;
+                } else {
+                    uint32_t in_b = 1u, out_b = 1u;
+                    if (!MeasureUtf8LeadCodepointDev<ToUpper>(rptr, len, p, in_b, out_b)) {
+                        local_unsup = 1u;
+                        ++p;
+                    } else {
+                        if (out_b != in_b) local_lchg = 1u;
+                        acc += out_b;
+                        p += in_b;
+                    }
+                }
+            }
+
+            s_red[tid] = acc;
+            __syncthreads();
+            for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                __syncthreads();
+            }
+            if (tid == 0u && s_red[0] > 0u) {
+                atomicAdd(&d_span_len[r], s_red[0]);
+                if (dst_lengths != nullptr) atomicAdd(&dst_lengths[r], s_red[0]);
+                atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_red[0]));
+            }
+            __syncthreads();
+        }
+    }
+    if (local_unsup != 0u) atomicOr(d_unsupported, 1u);
+    if (local_lchg != 0u) atomicOr(d_has_len_chg, 1u);
+}
+
+// In-place 1:1 byte-length-preserving UTF-8 case fold on sub-range [sub_lo, sub_hi) of a row.
+template <bool ToUpper>
+__device__ __forceinline__ void FoldUtf8SameLenSubrangeDev(
+    const uint8_t *__restrict__ rsrc, uint8_t *__restrict__ rdst, uint32_t sub_lo,
+    uint32_t sub_hi) {
+    uint32_t p = sub_lo;
+    while (p < sub_hi) {
+        if (p + 8u <= sub_hi) {
+            uint64_t w = 0ULL;
+            __builtin_memcpy(&w, rsrc + p, 8u);
+            if ((w & 0x8080808080808080ULL) == 0ULL) {
+                const uint64_t f = SwarAsciiCaseFold64<ToUpper>(w);
+                __builtin_memcpy(rdst + p, &f, 8u);
+                p += 8u;
+                continue;
+            }
+        }
+        const uint8_t b0 = rsrc[p];
+        if (b0 < 0x80u) {
+            if constexpr (ToUpper) {
+                rdst[p] = (b0 >= static_cast<uint8_t>('a') && b0 <= static_cast<uint8_t>('z'))
+                              ? static_cast<uint8_t>(b0 ^ 0x20u)
+                              : b0;
+            } else {
+                rdst[p] = (b0 >= static_cast<uint8_t>('A') && b0 <= static_cast<uint8_t>('Z'))
+                              ? static_cast<uint8_t>(b0 | 0x20u)
+                              : b0;
+            }
+            ++p;
+        } else if ((b0 & 0xC0u) == 0x80u) {
+            ++p; // Owned and written by the thread covering the lead byte.
+        } else {
+            uint32_t cp = 0u, seq = 1u;
+            if (b0 >= 0xC2u && b0 <= 0xDFu) {
+                cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
+                     static_cast<uint32_t>(rsrc[p + 1u] & 0x3Fu);
+                seq = 2u;
+            } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+                cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                     (static_cast<uint32_t>(rsrc[p + 1u] & 0x3Fu) << 6u) |
+                     static_cast<uint32_t>(rsrc[p + 2u] & 0x3Fu);
+                seq = 3u;
+            } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+                cp = (static_cast<uint32_t>(b0 & 0x07u) << 18u) |
+                     (static_cast<uint32_t>(rsrc[p + 1u] & 0x3Fu) << 12u) |
+                     (static_cast<uint32_t>(rsrc[p + 2u] & 0x3Fu) << 6u) |
+                     static_cast<uint32_t>(rsrc[p + 3u] & 0x3Fu);
+                seq = 4u;
+            } else {
+                rdst[p++] = b0;
+                continue;
+            }
+            (void)tenzza::string::utf8_case::WriteUtf8Codepoint(
+                rdst + p, tenzza::string::utf8_case::LookupUnicodeCase<ToUpper>(cp));
+            p += seq;
+        }
+    }
+}
+
+template <bool ToUpper>
+__device__ __forceinline__ void CoopFoldUtf8SameLenSliceDev(
+    const uint8_t *__restrict__ rsrc, uint8_t *__restrict__ rdst, uint32_t rel_lo, uint32_t rel_hi,
+    uint32_t tid) {
+    const uint32_t slen = rel_hi - rel_lo;
+    const uint32_t per_t = (slen + kBlockThreads - 1u) / kBlockThreads;
+    const uint32_t sub_lo = rel_lo + tid * per_t;
+    if (sub_lo >= rel_hi) return;
+    const uint32_t sub_hi = (sub_lo + per_t < rel_hi) ? (sub_lo + per_t) : rel_hi;
+    FoldUtf8SameLenSubrangeDev<ToUpper>(rsrc, rdst, sub_lo, sub_hi);
+}
+
+// Byte-Tiled CTA Merge-Path UTF-8 UPPER/LOWER (for 1:1 byte-length-preserving inputs).
+template <bool ToUpper>
+__global__ void CopyUtf8BmpCaseByteTiledKernel(
+    const uint8_t *__restrict__ src_chars, const uint32_t *__restrict__ src_span_beg,
+    const uint32_t *__restrict__ dst_offsets, uint64_t row_count, uint64_t total_out_bytes,
+    uint8_t *__restrict__ dst_chars) {
+    __shared__ uint64_t s_row_lo;
+    __shared__ uint64_t s_row_hi;
+    __shared__ uint32_t s_dst_off[kCopySmemRows + 1u];
+    __shared__ uint32_t s_src_beg[kCopySmemRows];
+    __shared__ uint32_t s_long_idx[32];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_long_ovf;
+
+    if (row_count == 0ULL || total_out_bytes == 0ULL) return;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_out_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) / kLongStrTileBytes;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kLongStrTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kLongStrTileBytes) < total_out_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kLongStrTileBytes))
+                : total_out_bytes;
+
+        __syncthreads();
+        if (tid == 0u) {
+            s_row_lo = BucketizeRowByBytePos(dst_offsets, row_count, static_cast<uint32_t>(tile_b0));
+        } else if (tid == 1u) {
+            s_row_hi =
+                BucketizeRowByBytePos(dst_offsets, row_count, static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+
+        const uint64_t r_lo = s_row_lo;
+        const uint64_t r_hi = s_row_hi;
+        if (r_lo >= row_count || r_hi >= row_count || r_lo > r_hi) continue;
+
+        const uint64_t tile_rows = r_hi - r_lo + 1ULL;
+        const uint32_t tb0_u32 = static_cast<uint32_t>(tile_b0);
+        const uint32_t tb1_u32 = static_cast<uint32_t>(tile_b1);
+        if (tile_rows == 1ULL) {
+            const uint32_t d0 = dst_offsets[r_lo];
+            const uint32_t sb = src_span_beg[r_lo];
+            CoopFoldUtf8SameLenSliceDev<ToUpper>(src_chars + sb, dst_chars + d0, tb0_u32 - d0,
+                                                 tb1_u32 - d0, tid);
+            continue;
+        }
+
+        if (tile_rows > 2048ULL) {
+            for (uint64_t pos = tile_b0 + static_cast<uint64_t>(tid) * 16ULL; pos < tile_b1;
+                 pos += static_cast<uint64_t>(kBlockThreads) * 16ULL) {
+                const uint64_t chunk_end = (pos + 16ULL < tile_b1) ? (pos + 16ULL) : tile_b1;
+                uint64_t cur_p = pos;
+                while (cur_p < chunk_end) {
+                    const uint64_t r = BucketizeRowByBytePos(
+                        dst_offsets, row_count, static_cast<uint32_t>(cur_p));
+                    if (r >= row_count) break;
+                    const uint32_t d0 = dst_offsets[r];
+                    const uint32_t d1 = dst_offsets[r + 1ULL];
+                    const uint32_t seg_end =
+                        (static_cast<uint64_t>(d1) < chunk_end) ? d1 : static_cast<uint32_t>(chunk_end);
+                    if (seg_end <= static_cast<uint32_t>(cur_p)) break;
+                    FoldUtf8SameLenSubrangeDev<ToUpper>(
+                        src_chars + src_span_beg[r], dst_chars + d0,
+                        static_cast<uint32_t>(cur_p) - d0, seg_end - d0);
+                    cur_p = static_cast<uint64_t>(seg_end);
+                }
+            }
+            continue;
+        }
+
+        for (uint64_t rb = r_lo; rb <= r_hi; rb += kCopySmemRows) {
+            const uint32_t batch_rows = static_cast<uint32_t>(
+                (static_cast<uint64_t>(kCopySmemRows) < (r_hi - rb + 1ULL))
+                    ? static_cast<uint64_t>(kCopySmemRows)
+                    : (r_hi - rb + 1ULL));
+            for (uint32_t i = tid; i <= batch_rows; i += kBlockThreads) {
+                s_dst_off[i] = dst_offsets[rb + static_cast<uint64_t>(i)];
+            }
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                s_src_beg[i] = src_span_beg[rb + static_cast<uint64_t>(i)];
+            }
+            if (tid == 0u) {
+                s_long_cnt = 0u;
+                s_long_ovf = 0u;
+            }
+            __syncthreads();
+
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                const uint32_t d0 = s_dst_off[i];
+                const uint32_t d1 = s_dst_off[i + 1u];
+                const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                if (out_lo >= out_hi) continue;
+                const uint32_t len = out_hi - out_lo;
+                if (len >= kLongStrRowThresh) {
+                    const uint32_t lpos = atomicAdd(&s_long_cnt, 1u);
+                    if (lpos < 32u) s_long_idx[lpos] = i;
+                    else atomicOr(&s_long_ovf, 1u);
+                } else {
+                    FoldUtf8SameLenSubrangeDev<ToUpper>(src_chars + s_src_beg[i], dst_chars + d0,
+                                                        out_lo - d0, out_hi - d0);
+                }
+            }
+            __syncthreads();
+
+            const uint32_t n_long = s_long_cnt;
+            if (n_long > 0u) {
+                if (s_long_ovf == 0u) {
+                    for (uint32_t k = 0u; k < n_long; ++k) {
+                        const uint32_t i = s_long_idx[k];
+                        const uint32_t d0 = s_dst_off[i];
+                        const uint32_t d1 = s_dst_off[i + 1u];
+                        const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                        const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                        CoopFoldUtf8SameLenSliceDev<ToUpper>(src_chars + s_src_beg[i],
+                                                             dst_chars + d0, out_lo - d0,
+                                                             out_hi - d0, tid);
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < batch_rows; ++i) {
+                        const uint32_t d0 = s_dst_off[i];
+                        const uint32_t d1 = s_dst_off[i + 1u];
+                        const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                        const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                        if (out_lo < out_hi && (out_hi - out_lo) >= kLongStrRowThresh) {
+                            CoopFoldUtf8SameLenSliceDev<ToUpper>(src_chars + s_src_beg[i],
+                                                                 dst_chars + d0, out_lo - d0,
+                                                                 out_hi - d0, tid);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
 }
 
 template <bool ToUpper>
@@ -939,20 +1528,36 @@ int32_t DispatchLengthTyped(const TenzzaColumnView *str_col, bool is_utf8,
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
+    uint64_t scan_bytes = 0ULL;
     if (is_utf8) {
-        uint64_t scan_bytes = 0ULL;
         const int32_t brc = ResolveScanBytes(str_col, stream, sc.h_meta(), scan_bytes);
         if (brc != TENZZA_STRING_OK) return brc;
     }
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_any_null = ba.Alloc<uint32_t>(1u);
-    if (!d_any_null) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    if (!d_flags) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    uint32_t *d_any_null = d_flags;
+    uint32_t *d_has_long = d_flags + 1u;
 
     if (is_utf8) {
+        if (HipFail(hipMemsetAsync(d_has_long, 0, sizeof(uint32_t), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
         LengthUtf8Kernel<OutT><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
-            str_col->d_valid_bits, rows, static_cast<OutT *>(dst_out->d_data));
+            str_col->d_valid_bits, rows, static_cast<OutT *>(dst_out->d_data), d_has_long);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        if (scan_bytes >= static_cast<uint64_t>(kLongStrRowThresh)) {
+            const uint64_t n_tiles =
+                (scan_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) / kLongStrTileBytes;
+            const uint32_t tgrid = static_cast<uint32_t>(
+                n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+            LengthUtf8LongByteTiledKernel<OutT><<<tgrid, kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
+                str_col->d_valid_bits, rows, scan_bytes, d_has_long,
+                static_cast<OutT *>(dst_out->d_data));
+        }
     } else {
         StrLenBytesKernel<OutT><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             str_col->d_offs, str_col->d_lens, str_col->d_valid_bits, rows,
@@ -1055,7 +1660,7 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
     }
 
     size_t need = 0u;
-    if (!AddAlignedBytes(&need, sizeof(uint32_t) * 2u) ||
+    if (!AddAlignedBytes(&need, sizeof(uint32_t) * 4u) ||
         !AddAlignedBytes(&need, sizeof(unsigned long long)) ||
         !AddAlignedCount(&need, static_cast<size_t>(rows), sizeof(uint32_t)) ||
         !AddAlignedCount(&need, scan_count, sizeof(uint32_t)) ||
@@ -1075,9 +1680,11 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
     if (brc != TENZZA_STRING_OK) return brc;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    uint32_t *d_flags = ba.Alloc<uint32_t>(4u);
     uint32_t *d_any_null = d_flags;
     uint32_t *d_unsupported = d_flags ? (d_flags + 1u) : nullptr;
+    uint32_t *d_has_long = d_flags ? (d_flags + 2u) : nullptr;
+    uint32_t *d_has_len_chg = d_flags ? (d_flags + 3u) : nullptr;
     auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
     uint32_t *d_span_beg = ba.Alloc<uint32_t>(static_cast<size_t>(rows));
     uint32_t *d_span_len = ba.Alloc<uint32_t>(scan_count);
@@ -1088,7 +1695,7 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
     }
 
     guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 4u, stream)) ||
         HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
@@ -1123,12 +1730,34 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
         Utf8BmpCasePassKernel<false><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
             str_col->d_valid_bits, rows, d_span_beg, d_span_len, dst_out->d_lens, d_unsupported,
-            d_total_bytes);
+            d_has_long, d_has_len_chg, d_total_bytes);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        if (src_bytes >= static_cast<uint64_t>(kLongStrRowThresh)) {
+            const uint64_t n_tiles =
+                (src_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) / kLongStrTileBytes;
+            const uint32_t tgrid = static_cast<uint32_t>(
+                n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+            Utf8BmpCaseMeasureLongByteTiledKernel<false><<<tgrid, kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
+                str_col->d_valid_bits, rows, src_bytes, d_has_long, d_span_len, dst_out->d_lens,
+                d_unsupported, d_has_len_chg, d_total_bytes);
+        }
     } else if (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP) {
         Utf8BmpCasePassKernel<true><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
             str_col->d_valid_bits, rows, d_span_beg, d_span_len, dst_out->d_lens, d_unsupported,
-            d_total_bytes);
+            d_has_long, d_has_len_chg, d_total_bytes);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        if (src_bytes >= static_cast<uint64_t>(kLongStrRowThresh)) {
+            const uint64_t n_tiles =
+                (src_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) / kLongStrTileBytes;
+            const uint32_t tgrid = static_cast<uint32_t>(
+                n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+            Utf8BmpCaseMeasureLongByteTiledKernel<true><<<tgrid, kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
+                str_col->d_valid_bits, rows, src_bytes, d_has_long, d_span_len, dst_out->d_lens,
+                d_unsupported, d_has_len_chg, d_total_bytes);
+        }
     } else {
         HostExtractSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
@@ -1139,22 +1768,24 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
 
     struct Pass1Meta {
         unsigned long long total_bytes;
-        uint32_t unsupported;
-        uint32_t _pad;
+        uint32_t flags[4];
     };
     auto *h_p1 = reinterpret_cast<Pass1Meta *>(sc.h_meta());
     h_p1->total_bytes = 0ULL;
-    h_p1->unsupported = 0u;
+    h_p1->flags[0] = 0u;
+    h_p1->flags[1] = 0u;
+    h_p1->flags[2] = 0u;
+    h_p1->flags[3] = 0u;
     if (HipFail(hipMemcpyAsync(&h_p1->total_bytes, d_total_bytes, sizeof(unsigned long long),
                                hipMemcpyDeviceToHost, stream)) ||
         (is_utf8_bmp_case &&
-         HipFail(hipMemcpyAsync(&h_p1->unsupported, d_unsupported, sizeof(uint32_t),
+         HipFail(hipMemcpyAsync(h_p1->flags, d_flags, sizeof(uint32_t) * 4u,
                                 hipMemcpyDeviceToHost, stream))) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
-    if (is_utf8_bmp_case && h_p1->unsupported != 0u) {
+    if (is_utf8_bmp_case && h_p1->flags[1] != 0u) {
         return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     }
 
@@ -1182,14 +1813,32 @@ int32_t DispatchVarcharTransform(const TenzzaColumnView *str_col, int32_t op_kin
 
     // Pass 2: Coalesced copy (or 1:1 BMP UTF-8 case-folding copy) into contiguous dst_out->data.
     if (total_out_bytes > 0u) {
-        if (op_kind == TENZZA_STR_OP_LOWER_UTF8_BMP) {
-            CopyUtf8BmpCaseRowsKernel<false><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-                static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
-                d_span_len, rows, static_cast<uint8_t *>(dst_out->d_data));
-        } else if (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP) {
-            CopyUtf8BmpCaseRowsKernel<true><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-                static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
-                d_span_len, rows, static_cast<uint8_t *>(dst_out->d_data));
+        if (op_kind == TENZZA_STR_OP_LOWER_UTF8_BMP || op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP) {
+            const bool to_upper = (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP);
+            if (h_p1->flags[3] == 0u) {
+                const uint64_t ctiles =
+                    (total_out_bytes + static_cast<uint64_t>(kLongStrTileBytes) - 1ULL) /
+                    kLongStrTileBytes;
+                const uint32_t cgrid = static_cast<uint32_t>(
+                    ctiles > 4096ULL ? 4096ULL : (ctiles == 0ULL ? 1ULL : ctiles));
+                if (to_upper) {
+                    CopyUtf8BmpCaseByteTiledKernel<true><<<cgrid, kBlockThreads, 0, stream>>>(
+                        static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
+                        rows, total_out_bytes, static_cast<uint8_t *>(dst_out->d_data));
+                } else {
+                    CopyUtf8BmpCaseByteTiledKernel<false><<<cgrid, kBlockThreads, 0, stream>>>(
+                        static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
+                        rows, total_out_bytes, static_cast<uint8_t *>(dst_out->d_data));
+                }
+            } else if (to_upper) {
+                CopyUtf8BmpCaseRowsKernel<true><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+                    static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
+                    d_span_len, rows, static_cast<uint8_t *>(dst_out->d_data));
+            } else {
+                CopyUtf8BmpCaseRowsKernel<false><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+                    static_cast<const uint8_t *>(str_col->d_data), d_span_beg, dst_out->d_offs,
+                    d_span_len, rows, static_cast<uint8_t *>(dst_out->d_data));
+            }
         } else {
             const uint64_t copy_tiles =
                 (total_out_bytes + static_cast<uint64_t>(kCopyTileBytes) - 1ULL) / kCopyTileBytes;

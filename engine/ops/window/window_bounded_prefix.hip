@@ -605,53 +605,448 @@ inline int32_t BuildRmqTable(const StateT *d_vals, uint64_t n, uint64_t num_bloc
 }
 
 
+// ---------------------------------------------------------------------------
+// Full-GPU Multi-CTA 2-Pass Block-Prefix Segmented Scan (Portable CUDA/ROCm)
+// & Shared-Memory Halo-Tiled Bounded Sliding Window Evaluators
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kPrefixTileThreads = 256u;
+constexpr uint32_t kPrefixItemsPerThread = 4u;
+constexpr uint32_t kPrefixTileItems = kPrefixTileThreads * kPrefixItemsPerThread;
+constexpr uint32_t kBoundedHaloMaxRadiusSum = 128u;
+constexpr uint32_t kBoundedHaloSmemCap = kBlockThreads + kBoundedHaloMaxRadiusSum;
+
+template <typename StateT>
+inline size_t TwoPassBlockPrefixTempBytes(size_t n) {
+    size_t total = 0u;
+    size_t cur = n;
+    while (cur > kPrefixTileItems) {
+        const size_t tiles = (cur + kPrefixTileItems - 1u) / kPrefixTileItems;
+        total += AlignUp(tiles * sizeof(uint32_t)) + AlignUp(tiles * sizeof(StateT));
+        cur = tiles;
+    }
+    return total;
+}
+
+template <typename StateT, typename CombineOp>
+__global__ void TwoPassBlockPrefixPass1Kernel(const uint32_t *d_keys, StateT *d_vals, uint64_t n,
+                                              uint32_t *d_blk_keys, StateT *d_blk_totals,
+                                              CombineOp op) {
+    __shared__ uint32_t s_key[2][kPrefixTileThreads];
+    __shared__ StateT s_val[2][kPrefixTileThreads];
+
+    const uint32_t t = threadIdx.x;
+    const uint64_t num_tiles = (n + kPrefixTileItems - 1ULL) / kPrefixTileItems;
+    for (uint64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+        const uint64_t tile_base = tile * static_cast<uint64_t>(kPrefixTileItems);
+        const uint64_t tile_len =
+            (n - tile_base < kPrefixTileItems) ? (n - tile_base) : kPrefixTileItems;
+        const uint32_t last_t = static_cast<uint32_t>((tile_len - 1ULL) >> 2u);
+        const uint64_t t_base = tile_base + static_cast<uint64_t>(t) * kPrefixItemsPerThread;
+        const uint32_t m = (t_base < n)
+                               ? static_cast<uint32_t>((n - t_base < kPrefixItemsPerThread)
+                                                           ? (n - t_base)
+                                                           : kPrefixItemsPerThread)
+                               : 0u;
+
+        uint32_t lk[kPrefixItemsPerThread];
+        StateT lv[kPrefixItemsPerThread];
+        for (uint32_t j = 0u; j < m; ++j) {
+            lk[j] = d_keys[t_base + j];
+            lv[j] = d_vals[t_base + j];
+            if (j > 0u && lk[j] == lk[j - 1u]) {
+                lv[j] = op(lv[j - 1u], lv[j]);
+            }
+        }
+
+        uint32_t cur = 0u;
+        if (m > 0u) {
+            s_key[0][t] = lk[m - 1u];
+            s_val[0][t] = lv[m - 1u];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t offset = 1u; offset < kPrefixTileThreads; offset <<= 1u) {
+            const uint32_t nxt = cur ^ 1u;
+            if (m > 0u) {
+                const uint32_t my_k = s_key[cur][t];
+                StateT my_v = s_val[cur][t];
+                if (t >= offset && s_key[cur][t - offset] == my_k) {
+                    my_v = op(s_val[cur][t - offset], my_v);
+                }
+                s_key[nxt][t] = my_k;
+                s_val[nxt][t] = my_v;
+            }
+            cur = nxt;
+            __syncthreads();
+        }
+
+        if (m > 0u) {
+            if (t > 0u) {
+                const uint32_t ck = s_key[cur][t - 1u];
+                const StateT cv = s_val[cur][t - 1u];
+                for (uint32_t j = 0u; j < m; ++j) {
+                    if (lk[j] == ck) lv[j] = op(cv, lv[j]);
+                    else break;
+                }
+            }
+            for (uint32_t j = 0u; j < m; ++j) {
+                d_vals[t_base + j] = lv[j];
+            }
+        }
+        if (d_blk_keys != nullptr && t == last_t) {
+            d_blk_keys[tile] = s_key[cur][last_t];
+            d_blk_totals[tile] = s_val[cur][last_t];
+        }
+        __syncthreads();
+    }
+}
+
+template <typename StateT, typename CombineOp>
+__global__ void TwoPassBlockPrefixPass2Kernel(const uint32_t *d_keys, StateT *d_vals, uint64_t n,
+                                              const uint32_t *d_blk_keys,
+                                              const StateT *d_blk_totals, CombineOp op) {
+    const uint32_t t = threadIdx.x;
+    const uint64_t num_tiles = (n + kPrefixTileItems - 1ULL) / kPrefixTileItems;
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x) + 1ULL; tile < num_tiles;
+         tile += gridDim.x) {
+        const uint64_t tile_base = tile * static_cast<uint64_t>(kPrefixTileItems);
+        const uint32_t carry_k = d_blk_keys[tile - 1ULL];
+        if (d_keys[tile_base] != carry_k) continue;
+        const StateT carry_v = d_blk_totals[tile - 1ULL];
+        #pragma unroll
+        for (uint32_t j = 0u; j < kPrefixItemsPerThread; ++j) {
+            const uint64_t idx = tile_base + static_cast<uint64_t>(j) * kPrefixTileThreads + t;
+            if (idx < n && d_keys[idx] == carry_k) {
+                d_vals[idx] = op(carry_v, d_vals[idx]);
+            }
+        }
+    }
+}
+
+template <typename StateT, typename CombineOp>
+inline hipError_t RunTwoPassBlockPrefix(const uint32_t *d_keys, StateT *d_vals, size_t n,
+                                        CombineOp op, void *d_temp, size_t temp_cap,
+                                        hipStream_t stream) {
+    if (n == 0u) return hipSuccess;
+    if (n <= kPrefixTileItems) {
+        TwoPassBlockPrefixPass1Kernel<StateT, CombineOp><<<1u, kPrefixTileThreads, 0, stream>>>(
+            d_keys, d_vals, static_cast<uint64_t>(n), nullptr, nullptr, op);
+        return hipGetLastError();
+    }
+    const size_t need = TwoPassBlockPrefixTempBytes<StateT>(n);
+    if (!d_temp || temp_cap < need) {
+        size_t avail = temp_cap;
+        return tenzza::runtime::prim::InclusiveScanByKey(d_temp, avail, d_keys, d_vals, d_vals,
+                                                         op, n, stream);
+    }
+    const size_t num_tiles = (n + kPrefixTileItems - 1u) / kPrefixTileItems;
+    const size_t k_bytes = AlignUp(num_tiles * sizeof(uint32_t));
+    const size_t v_bytes = AlignUp(num_tiles * sizeof(StateT));
+    auto *base = static_cast<uint8_t *>(d_temp);
+    auto *d_blk_keys = reinterpret_cast<uint32_t *>(base);
+    auto *d_blk_totals = reinterpret_cast<StateT *>(base + k_bytes);
+    void *next_temp = base + k_bytes + v_bytes;
+    const size_t next_cap = temp_cap - (k_bytes + v_bytes);
+
+    const uint32_t g1 = static_cast<uint32_t>(
+        num_tiles > kMaxGridBlocks ? kMaxGridBlocks : num_tiles);
+    TwoPassBlockPrefixPass1Kernel<StateT, CombineOp><<<g1, kPrefixTileThreads, 0, stream>>>(
+        d_keys, d_vals, static_cast<uint64_t>(n), d_blk_keys, d_blk_totals, op);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    err = RunTwoPassBlockPrefix<StateT, CombineOp>(d_blk_keys, d_blk_totals, num_tiles, op,
+                                                   next_temp, next_cap, stream);
+    if (err != hipSuccess) return err;
+
+    const uint32_t g2 = static_cast<uint32_t>(
+        (num_tiles - 1u) > kMaxGridBlocks ? kMaxGridBlocks : (num_tiles - 1u));
+    TwoPassBlockPrefixPass2Kernel<StateT, CombineOp><<<g2, kPrefixTileThreads, 0, stream>>>(
+        d_keys, d_vals, static_cast<uint64_t>(n), d_blk_keys, d_blk_totals, op);
+    return hipGetLastError();
+}
+
+inline bool ExtractSmallStaticBoundedOffsets(int32_t frame_kind,
+                                             const TenzzaWindowBoundedFrameSpec &bounds,
+                                             uint32_t max_radius_sum, uint32_t &left_off_out,
+                                             uint32_t &right_off_out) {
+    if (frame_kind != TENZZA_WIN_FRAME_ROWS_BOUNDED) return false;
+    int64_t s_rel = 0LL, e_rel = 0LL;
+    if (bounds.start_kind == TENZZA_WIN_BOUND_PRECEDING) s_rel = -bounds.start_offset;
+    else if (bounds.start_kind == TENZZA_WIN_BOUND_CURRENT_ROW) s_rel = 0LL;
+    else if (bounds.start_kind == TENZZA_WIN_BOUND_FOLLOWING) s_rel = bounds.start_offset;
+    else return false;
+    if (bounds.end_kind == TENZZA_WIN_BOUND_PRECEDING) e_rel = -bounds.end_offset;
+    else if (bounds.end_kind == TENZZA_WIN_BOUND_CURRENT_ROW) e_rel = 0LL;
+    else if (bounds.end_kind == TENZZA_WIN_BOUND_FOLLOWING) e_rel = bounds.end_offset;
+    else return false;
+    if (s_rel > e_rel) return false;
+    const int64_t left_off = (s_rel < 0LL) ? -s_rel : 0LL;
+    const int64_t right_off = (e_rel > 0LL) ? e_rel : 0LL;
+    if (left_off > static_cast<int64_t>(max_radius_sum) ||
+        right_off > static_cast<int64_t>(max_radius_sum) ||
+        (left_off + right_off) > static_cast<int64_t>(max_radius_sum)) {
+        return false;
+    }
+    left_off_out = static_cast<uint32_t>(left_off);
+    right_off_out = static_cast<uint32_t>(right_off);
+    return true;
+}
+
+__global__ void EvalFloatSmallBoundedTiledKernel(
+    bool is_avg, TenzzaWindowBoundedFrameSpec bounds, uint32_t left_off, uint32_t right_off,
+    const uint32_t *sorted_rows, const uint32_t *part_ids, const uint32_t *part_starts,
+    WinDeviceCol val_col, uint64_t n, int32_t out_dtype, void *dst_data,
+    uint8_t *out_valid_flags) {
+    __shared__ double s_val[kBoundedHaloSmemCap];
+    __shared__ uint8_t s_tag[kBoundedHaloSmemCap]; // 0=NULL, 1=finite, 2=NaN, 3=+Inf, 4=-Inf
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles = (n + kBlockThreads - 1ULL) / kBlockThreads;
+    for (uint64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+        const uint64_t tile_s0 = tile * static_cast<uint64_t>(kBlockThreads);
+        const uint64_t tile_s1 =
+            (tile_s0 + kBlockThreads < n) ? (tile_s0 + kBlockThreads) : n;
+        const uint64_t halo_lo = (tile_s0 > left_off) ? (tile_s0 - left_off) : 0ULL;
+        const uint64_t halo_hi =
+            (tile_s1 + right_off < n) ? (tile_s1 + right_off) : n;
+        const uint32_t halo_len = static_cast<uint32_t>(halo_hi - halo_lo);
+
+        for (uint32_t j = tid; j < halo_len; j += kBlockThreads) {
+            const uint32_t r = sorted_rows[halo_lo + j];
+            if (!WinColRowValid(val_col, r)) {
+                s_val[j] = 0.0;
+                s_tag[j] = 0u;
+            } else {
+                const double v = LoadWinColAsDouble(val_col, r);
+                s_val[j] = v;
+                if (tenzza::runtime::semantics::IsNaNF64(v)) s_tag[j] = 2u;
+                else if (IsPosInfF64(v)) s_tag[j] = 3u;
+                else if (IsNegInfF64(v)) s_tag[j] = 4u;
+                else s_tag[j] = 1u;
+            }
+        }
+        __syncthreads();
+
+        const uint64_t s = tile_s0 + tid;
+        if (s < tile_s1) {
+            const uint32_t orig_row = sorted_rows[s];
+            uint64_t part_lo = 0ULL, lo = 0ULL, hi = 0ULL;
+            const bool ok = ComputeFrameBounds(TENZZA_WIN_FRAME_ROWS_BOUNDED, bounds, s, part_ids,
+                                               part_starts, nullptr, nullptr, part_lo, lo, hi);
+            if (!ok) {
+                WriteZeroFixed(dst_data, out_dtype, orig_row);
+                out_valid_flags[orig_row] = 0u;
+            } else {
+                uint64_t cnt_valid = 0ULL;
+                uint32_t cnt_nan = 0u, cnt_pinf = 0u, cnt_ninf = 0u;
+                double sum = 0.0;
+                const uint32_t i0 = static_cast<uint32_t>(lo - halo_lo);
+                const uint32_t i1 = static_cast<uint32_t>(hi - halo_lo);
+                for (uint32_t i = i0; i <= i1; ++i) {
+                    const uint8_t tg = s_tag[i];
+                    if (tg == 0u) continue;
+                    ++cnt_valid;
+                    if (tg == 1u) sum += s_val[i];
+                    else if (tg == 2u) ++cnt_nan;
+                    else if (tg == 3u) ++cnt_pinf;
+                    else ++cnt_ninf;
+                }
+                if (cnt_valid == 0ULL) {
+                    WriteZeroFixed(dst_data, out_dtype, orig_row);
+                    out_valid_flags[orig_row] = 0u;
+                } else {
+                    double res = 0.0;
+                    if (cnt_nan > 0u || (cnt_pinf > 0u && cnt_ninf > 0u)) res = QuietNaNF64();
+                    else if (cnt_pinf > 0u) res = PosInfF64();
+                    else if (cnt_ninf > 0u) res = NegInfF64();
+                    else res = is_avg ? tenzza::common::semantics::FloatingMean(sum, cnt_valid) : sum;
+                    if (out_dtype == TENZZA_DTYPE_F32) {
+                        static_cast<float *>(dst_data)[orig_row] =
+                            tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(res));
+                    } else {
+                        static_cast<double *>(dst_data)[orig_row] =
+                            tenzza::runtime::semantics::CanonicalizeNaNF64(res);
+                    }
+                    out_valid_flags[orig_row] = 1u;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void EvalMinMaxSmallBoundedTiledU64Kernel(
+    bool is_max, TenzzaWindowBoundedFrameSpec bounds, uint32_t left_off, uint32_t right_off,
+    const uint32_t *sorted_rows, const uint32_t *part_ids, const uint32_t *part_starts,
+    WinDeviceCol val_col, uint64_t n, void *dst_data, uint8_t *out_valid_flags) {
+    __shared__ ValidState<uint64_t> s_st[kBoundedHaloSmemCap];
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles = (n + kBlockThreads - 1ULL) / kBlockThreads;
+    for (uint64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+        const uint64_t tile_s0 = tile * static_cast<uint64_t>(kBlockThreads);
+        const uint64_t tile_s1 =
+            (tile_s0 + kBlockThreads < n) ? (tile_s0 + kBlockThreads) : n;
+        const uint64_t halo_lo = (tile_s0 > left_off) ? (tile_s0 - left_off) : 0ULL;
+        const uint64_t halo_hi =
+            (tile_s1 + right_off < n) ? (tile_s1 + right_off) : n;
+        const uint32_t halo_len = static_cast<uint32_t>(halo_hi - halo_lo);
+
+        for (uint32_t j = tid; j < halo_len; j += kBlockThreads) {
+            const uint32_t r = sorted_rows[halo_lo + j];
+            s_st[j] = WinColRowValid(val_col, r) ? MakeWinMinMaxStateU64(val_col, r)
+                                                 : ValidState<uint64_t>{0ULL, 0ULL};
+        }
+        __syncthreads();
+
+        const uint64_t s = tile_s0 + tid;
+        if (s < tile_s1) {
+            const uint32_t orig_row = sorted_rows[s];
+            uint64_t part_lo = 0ULL, lo = 0ULL, hi = 0ULL;
+            const bool ok = ComputeFrameBounds(TENZZA_WIN_FRAME_ROWS_BOUNDED, bounds, s, part_ids,
+                                               part_starts, nullptr, nullptr, part_lo, lo, hi);
+            if (!ok) {
+                WriteZeroFixed(dst_data, val_col.dtype, orig_row);
+                out_valid_flags[orig_row] = 0u;
+            } else {
+                ValidState<uint64_t> best{0ULL, 0ULL};
+                const uint32_t i0 = static_cast<uint32_t>(lo - halo_lo);
+                const uint32_t i1 = static_cast<uint32_t>(hi - halo_lo);
+                for (uint32_t i = i0; i <= i1; ++i) {
+                    const ValidState<uint64_t> st = s_st[i];
+                    if (st.has_val == 0ULL) continue;
+                    if (best.has_val == 0ULL ||
+                        (is_max ? (st.val > best.val) : (st.val < best.val))) {
+                        best = st;
+                    }
+                }
+                if (best.has_val != 0ULL) {
+                    DecodeWinMinMaxStateU64(dst_data, val_col.dtype, orig_row, best);
+                    out_valid_flags[orig_row] = 1u;
+                } else {
+                    WriteZeroFixed(dst_data, val_col.dtype, orig_row);
+                    out_valid_flags[orig_row] = 0u;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void EvalMinMaxSmallBoundedTiledI128Kernel(
+    bool is_max, TenzzaWindowBoundedFrameSpec bounds, uint32_t left_off, uint32_t right_off,
+    const uint32_t *sorted_rows, const uint32_t *part_ids, const uint32_t *part_starts,
+    WinDeviceCol val_col, uint64_t n, void *dst_data, uint8_t *out_valid_flags) {
+    __shared__ ValidState<TenzzaI128> s_st[kBoundedHaloSmemCap];
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles = (n + kBlockThreads - 1ULL) / kBlockThreads;
+    for (uint64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+        const uint64_t tile_s0 = tile * static_cast<uint64_t>(kBlockThreads);
+        const uint64_t tile_s1 =
+            (tile_s0 + kBlockThreads < n) ? (tile_s0 + kBlockThreads) : n;
+        const uint64_t halo_lo = (tile_s0 > left_off) ? (tile_s0 - left_off) : 0ULL;
+        const uint64_t halo_hi =
+            (tile_s1 + right_off < n) ? (tile_s1 + right_off) : n;
+        const uint32_t halo_len = static_cast<uint32_t>(halo_hi - halo_lo);
+
+        for (uint32_t j = tid; j < halo_len; j += kBlockThreads) {
+            const uint32_t r = sorted_rows[halo_lo + j];
+            s_st[j] = WinColRowValid(val_col, r)
+                          ? ValidState<TenzzaI128>{LoadWinColAsI128(val_col, r), 1ULL}
+                          : ValidState<TenzzaI128>{TenzzaI128{0ULL, 0LL}, 0ULL};
+        }
+        __syncthreads();
+
+        const uint64_t s = tile_s0 + tid;
+        if (s < tile_s1) {
+            const uint32_t orig_row = sorted_rows[s];
+            uint64_t part_lo = 0ULL, lo = 0ULL, hi = 0ULL;
+            const bool ok = ComputeFrameBounds(TENZZA_WIN_FRAME_ROWS_BOUNDED, bounds, s, part_ids,
+                                               part_starts, nullptr, nullptr, part_lo, lo, hi);
+            if (!ok) {
+                static_cast<TenzzaI128 *>(dst_data)[orig_row] = TenzzaI128{0ULL, 0LL};
+                out_valid_flags[orig_row] = 0u;
+            } else {
+                bool has_best = false;
+                TenzzaI128 best{0ULL, 0LL};
+                const uint32_t i0 = static_cast<uint32_t>(lo - halo_lo);
+                const uint32_t i1 = static_cast<uint32_t>(hi - halo_lo);
+                for (uint32_t i = i0; i <= i1; ++i) {
+                    const ValidState<TenzzaI128> st = s_st[i];
+                    if (st.has_val == 0ULL) continue;
+                    if (!has_best ||
+                        (is_max ? (CompareI128Vals(st.val, best) > 0)
+                                : (CompareI128Vals(st.val, best) < 0))) {
+                        best = st.val;
+                        has_best = true;
+                    }
+                }
+                if (has_best) {
+                    static_cast<TenzzaI128 *>(dst_data)[orig_row] = best;
+                    out_valid_flags[orig_row] = 1u;
+                } else {
+                    static_cast<TenzzaI128 *>(dst_data)[orig_row] = TenzzaI128{0ULL, 0LL};
+                    out_valid_flags[orig_row] = 0u;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void ScatterMinMaxU64PrefixKernel(const uint32_t *sorted_rows,
+                                             const ValidState<uint64_t> *prefix, uint64_t n,
+                                             int32_t out_dtype, void *dst_data,
+                                             uint8_t *out_valid_flags) {
+    TENZZA_WIN_GRID_STRIDE(s, n) {
+        const uint32_t orig_row = sorted_rows[s];
+        const ValidState<uint64_t> best = prefix[s];
+        if (best.has_val != 0ULL) {
+            DecodeWinMinMaxStateU64(dst_data, out_dtype, orig_row, best);
+            out_valid_flags[orig_row] = 1u;
+        } else {
+            WriteZeroFixed(dst_data, out_dtype, orig_row);
+            out_valid_flags[orig_row] = 0u;
+        }
+    }
+}
+
+__global__ void ScatterMinMaxI128PrefixKernel(const uint32_t *sorted_rows,
+                                              const ValidState<TenzzaI128> *prefix, uint64_t n,
+                                              void *dst_data, uint8_t *out_valid_flags) {
+    TENZZA_WIN_GRID_STRIDE(s, n) {
+        const uint32_t orig_row = sorted_rows[s];
+        const ValidState<TenzzaI128> best = prefix[s];
+        if (best.has_val != 0ULL) {
+            static_cast<TenzzaI128 *>(dst_data)[orig_row] = best.val;
+            out_valid_flags[orig_row] = 1u;
+        } else {
+            static_cast<TenzzaI128 *>(dst_data)[orig_row] = TenzzaI128{0ULL, 0LL};
+            out_valid_flags[orig_row] = 0u;
+        }
+    }
+}
+
 } // namespace
 
 int32_t QueryWindowPrefixScanTempBytes(bool use_interval_prefix, bool use_i64_fast_sum,
                                        bool use_i64_valid_fast_sum, bool use_i128_prefix,
                                        bool use_float_prefix, size_t n_sz,
                                        size_t &max_temp_inout) {
-    size_t t = 0u;
     if (use_interval_prefix) {
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, t, static_cast<const uint32_t *>(nullptr),
-                static_cast<const IntervalPrefix *>(nullptr),
-                static_cast<IntervalPrefix *>(nullptr), AddIntervalPrefix{}, n_sz, nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        max_temp_inout = std::max(max_temp_inout, t);
+        max_temp_inout = std::max(max_temp_inout, TwoPassBlockPrefixTempBytes<IntervalPrefix>(n_sz));
     } else if (use_i64_fast_sum) {
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, t, static_cast<const uint32_t *>(nullptr),
-                static_cast<const int64_t *>(nullptr), static_cast<int64_t *>(nullptr),
-                PlusI64Op{}, n_sz, nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        max_temp_inout = std::max(max_temp_inout, t);
+        max_temp_inout = std::max(max_temp_inout, TwoPassBlockPrefixTempBytes<int64_t>(n_sz));
     } else if (use_i64_valid_fast_sum) {
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, t, static_cast<const uint32_t *>(nullptr),
-                static_cast<const I64SumValidState *>(nullptr),
-                static_cast<I64SumValidState *>(nullptr), PlusI64SumValidOp{}, n_sz, nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        max_temp_inout = std::max(max_temp_inout, t);
+        max_temp_inout = std::max(max_temp_inout, TwoPassBlockPrefixTempBytes<I64SumValidState>(n_sz));
     } else if (use_i128_prefix) {
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, t, static_cast<const uint32_t *>(nullptr),
-                static_cast<const I128SumState *>(nullptr), static_cast<I128SumState *>(nullptr),
-                PlusI128SumOp{}, n_sz, nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        max_temp_inout = std::max(max_temp_inout, t);
+        max_temp_inout = std::max(max_temp_inout, TwoPassBlockPrefixTempBytes<I128SumState>(n_sz));
     } else if (use_float_prefix) {
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, t, static_cast<const uint32_t *>(nullptr),
-                static_cast<const FloatSumState *>(nullptr),
-                static_cast<FloatSumState *>(nullptr), PlusFloatSumOp{}, n_sz, nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        max_temp_inout = std::max(max_temp_inout, t);
+        max_temp_inout = std::max(max_temp_inout, TwoPassBlockPrefixTempBytes<FloatSumState>(n_sz));
     }
     return TENZZA_WIN_OK;
 }
@@ -664,8 +1059,8 @@ int32_t EvalRunningSumI64Window(const WindowOrder &order, const WinDeviceCol &va
     const WinFixedColLight light = MakeWinFixedColLight(value);
     PrepI64RunningSumKernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, light, n, prefix);
     if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::InclusiveScanByKey(temp, capacity, order.parts, prefix, prefix,
-                                                  PlusI64Op{}, static_cast<size_t>(n), stream))) {
+        HipFail(RunTwoPassBlockPrefix<int64_t, PlusI64Op>(
+            order.parts, prefix, static_cast<size_t>(n), PlusI64Op{}, temp, capacity, stream))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     ScatterI64RunningSumToI128Kernel<<<grid, kBlockThreads, 0, stream>>>(
@@ -681,9 +1076,9 @@ int32_t EvalRunningSumI64ValidWindow(const WindowOrder &order, const WinDeviceCo
     const WinFixedColLight light = MakeWinFixedColLight(value);
     PrepI64ValidRunningSumKernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, light, n, prefix);
     if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::InclusiveScanByKey(temp, capacity, order.parts, prefix, prefix,
-                                                  PlusI64SumValidOp{}, static_cast<size_t>(n),
-                                                  stream))) {
+        HipFail(RunTwoPassBlockPrefix<I64SumValidState, PlusI64SumValidOp>(
+            order.parts, prefix, static_cast<size_t>(n), PlusI64SumValidOp{}, temp, capacity,
+            stream))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     ScatterI64ValidRunningSumToI128Kernel<<<grid, kBlockThreads, 0, stream>>>(
@@ -705,9 +1100,11 @@ int32_t EvalIntegralWindow(const WindowOrder &order, const TenzzaWindowSpec &spe
             order.rows, value, n, static_cast<uint64_t>(INT64_MAX) / n,
             spec.func_kind == TENZZA_WIN_AVG_TIME_TZ, prefix);
         if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::InclusiveScanByKey(temp, capacity, order.parts, prefix, prefix,
-                                                      PlusI128SumOp{}, static_cast<size_t>(n), stream)))
+            HipFail(RunTwoPassBlockPrefix<I128SumState, PlusI128SumOp>(
+                order.parts, prefix, static_cast<size_t>(n), PlusI128SumOp{}, temp, capacity,
+                stream))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        }
     }
     auto launch = [&](auto wide) {
         EvalI128PrefixBoundedKernel<decltype(wide)::value><<<grid, kBlockThreads, 0, stream>>>(
@@ -733,11 +1130,10 @@ int32_t EvalIntervalWindow(const WindowOrder &order, const TenzzaWindowSpec &spe
         PrepareIntervalPrefixKernel<<<grid, kBlockThreads, 0, stream>>>(
             order.rows, value, n, INT32_MAX / static_cast<int64_t>(n),
             INT64_MAX / static_cast<int64_t>(n), prefix);
-        size_t available = capacity;
         if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                temp, available, order.parts, prefix, prefix, AddIntervalPrefix{},
-                static_cast<size_t>(n), stream))) {
+            HipFail(RunTwoPassBlockPrefix<IntervalPrefix, AddIntervalPrefix>(
+                order.parts, prefix, static_cast<size_t>(n), AddIntervalPrefix{}, temp, capacity,
+                stream))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
     }
@@ -755,13 +1151,20 @@ int32_t EvalFloatWindow(const WindowOrder &order, const TenzzaWindowSpec &spec,
     const auto stream = order.lease.stream();
     if (!reuse_prefix) {
         PrepFloatSumKernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, value, n, prefix);
-        if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        size_t exec_temp = capacity;
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                temp, exec_temp, order.parts, prefix, prefix, PlusFloatSumOp{},
-                static_cast<size_t>(n), stream))) {
+        if (HipFail(hipGetLastError()) ||
+            HipFail(RunTwoPassBlockPrefix<FloatSumState, PlusFloatSumOp>(
+                order.parts, prefix, static_cast<size_t>(n), PlusFloatSumOp{}, temp, capacity,
+                stream))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
+    }
+    uint32_t left_off = 0u, right_off = 0u;
+    if (ExtractSmallStaticBoundedOffsets(spec.frame_kind, bounds, kBoundedHaloMaxRadiusSum,
+                                         left_off, right_off)) {
+        EvalFloatSmallBoundedTiledKernel<<<grid, kBlockThreads, 0, stream>>>(
+            spec.func_kind == TENZZA_WIN_AVG, bounds, left_off, right_off, order.rows, order.parts,
+            order.part_starts, value, n, dst.dtype, dst.d_data, valid);
+        return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
     }
     EvalFloatPrefixBoundedKernel<<<grid, kBlockThreads, 0, stream>>>(
         spec.func_kind == TENZZA_WIN_AVG, spec.frame_kind, bounds, order.rows, order.parts,
@@ -817,9 +1220,75 @@ int32_t EvalMinMaxFixedWindow(const WindowOrder &order, const TenzzaWindowSpec &
     const uint32_t grid = GridBlocksFor(n);
     const auto stream = order.lease.stream();
     const int32_t dev_id = order.lease.raw() ? order.lease.raw()->device_id : 0;
+    const bool is_float_val =
+        (value.dtype == TENZZA_DTYPE_F32 || value.dtype == TENZZA_DTYPE_F64);
+    uint32_t left_off = 0u, right_off = 0u;
+    const uint32_t max_halo = is_float_val ? 15u : kBoundedHaloMaxRadiusSum;
+    if (ExtractSmallStaticBoundedOffsets(spec.frame_kind, bounds, max_halo, left_off, right_off)) {
+        if (value.dtype == TENZZA_DTYPE_I128) {
+            EvalMinMaxSmallBoundedTiledI128Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                is_max, bounds, left_off, right_off, order.rows, order.parts, order.part_starts,
+                value, n, dst.d_data, valid);
+        } else {
+            EvalMinMaxSmallBoundedTiledU64Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                is_max, bounds, left_off, right_off, order.rows, order.parts, order.part_starts,
+                value, n, dst.d_data, valid);
+        }
+        return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
+    }
+    if (!use_rmq) {
+        EvalMinMaxSmallFixedKernel<<<grid, kBlockThreads, 0, stream>>>(
+            is_max, bounds, order.rows, order.parts, order.part_starts,
+            value, n, dst.d_data, valid);
+        return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
+    }
+    const bool is_running_unbounded =
+        (spec.frame_kind == TENZZA_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT) ||
+        (spec.frame_kind == TENZZA_WIN_FRAME_ROWS_BOUNDED &&
+         bounds.start_kind == TENZZA_WIN_BOUND_UNBOUNDED_PRECEDING &&
+         bounds.end_kind == TENZZA_WIN_BOUND_CURRENT_ROW);
+    if (!is_float_val && is_running_unbounded) {
+        const size_t n_sz = static_cast<size_t>(n);
+        if (value.dtype == TENZZA_DTYPE_I128) {
+            const size_t pref_cap = n_sz * sizeof(ValidState<TenzzaI128>);
+            if (pref_cap >= TwoPassBlockPrefixTempBytes<ValidState<TenzzaI128>>(n_sz)) {
+                auto *vals = static_cast<ValidState<TenzzaI128> *>(d_rmq_vals);
+                PrepRmqI128Kernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, value, n, vals);
+                if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                const hipError_t err =
+                    is_max ? RunTwoPassBlockPrefix<ValidState<TenzzaI128>, MaxI128ValidOp>(
+                                 order.parts, vals, n_sz, MaxI128ValidOp{}, d_rmq_pref, pref_cap,
+                                 stream)
+                           : RunTwoPassBlockPrefix<ValidState<TenzzaI128>, MinI128ValidOp>(
+                                 order.parts, vals, n_sz, MinI128ValidOp{}, d_rmq_pref, pref_cap,
+                                 stream);
+                if (HipFail(err)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                ScatterMinMaxI128PrefixKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    order.rows, vals, n, dst.d_data, valid);
+                return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
+            }
+        } else {
+            const size_t pref_cap = n_sz * sizeof(ValidState<uint64_t>);
+            if (pref_cap >= TwoPassBlockPrefixTempBytes<ValidState<uint64_t>>(n_sz)) {
+                auto *vals = static_cast<ValidState<uint64_t> *>(d_rmq_vals);
+                PrepRmqU64Kernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, value, n, vals);
+                if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                const hipError_t err =
+                    is_max ? RunTwoPassBlockPrefix<ValidState<uint64_t>, MaxU64ValidOp>(
+                                 order.parts, vals, n_sz, MaxU64ValidOp{}, d_rmq_pref, pref_cap,
+                                 stream)
+                           : RunTwoPassBlockPrefix<ValidState<uint64_t>, MinU64ValidOp>(
+                                 order.parts, vals, n_sz, MinU64ValidOp{}, d_rmq_pref, pref_cap,
+                                 stream);
+                if (HipFail(err)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                ScatterMinMaxU64PrefixKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    order.rows, vals, n, dst.dtype, dst.d_data, valid);
+                return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
+            }
+        }
+    }
     const bool need_tree_offs =
-        (order.num_part_keys > 0u) &&
-        (value.dtype == TENZZA_DTYPE_F32 || value.dtype == TENZZA_DTYPE_F64) &&
+        (order.num_part_keys > 0u) && is_float_val &&
         (use_rmq && spec.frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION);
     tenzza::runtime::StreamScopedDeviceBuf tree_offs;
     if (need_tree_offs) {
@@ -827,12 +1296,6 @@ int32_t EvalMinMaxFixedWindow(const WindowOrder &order, const TenzzaWindowSpec &
             order.d_keys, order.num_part_keys, order.rows, order.parts, order.part_starts, n,
             tree_offs, stream, dev_id);
         if (trc != TENZZA_WIN_OK) return trc;
-    }
-    if (!use_rmq) {
-        EvalMinMaxSmallFixedKernel<<<grid, kBlockThreads, 0, stream>>>(
-            is_max, bounds, order.rows, order.parts, order.part_starts,
-            value, n, dst.d_data, valid);
-        return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
     }
     if (value.dtype == TENZZA_DTYPE_I128) {
         auto *vals = static_cast<ValidState<TenzzaI128> *>(d_rmq_vals);

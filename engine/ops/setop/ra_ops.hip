@@ -879,6 +879,166 @@ inline size_t WindowAggStateSize(int32_t fn, int32_t val_dtype) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Full-GPU Multi-CTA 2-Pass Block-Prefix Segmented Scan (Portable CUDA/ROCm)
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kPrefixTileThreads = 256u;
+constexpr uint32_t kPrefixItemsPerThread = 4u;
+constexpr uint32_t kPrefixTileItems = kPrefixTileThreads * kPrefixItemsPerThread;
+
+template <typename StateT>
+inline size_t TwoPassBlockPrefixTempBytesRa(size_t n) {
+    size_t total = 0u;
+    size_t cur = n;
+    while (cur > kPrefixTileItems) {
+        const size_t tiles = (cur + kPrefixTileItems - 1u) / kPrefixTileItems;
+        total += AlignUp(tiles * sizeof(uint32_t)) + AlignUp(tiles * sizeof(StateT));
+        cur = tiles;
+    }
+    return total;
+}
+
+template <typename StateT, typename CombineOp>
+__global__ void TwoPassPrefixPass1RaKernel(const uint32_t *d_keys, StateT *d_vals, uint64_t n,
+                                           uint32_t *d_blk_keys, StateT *d_blk_totals,
+                                           CombineOp op) {
+    __shared__ uint32_t s_key[2][kPrefixTileThreads];
+    __shared__ StateT s_val[2][kPrefixTileThreads];
+
+    const uint32_t t = threadIdx.x;
+    const uint64_t num_tiles = (n + kPrefixTileItems - 1ULL) / kPrefixTileItems;
+    for (uint64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+        const uint64_t tile_base = tile * static_cast<uint64_t>(kPrefixTileItems);
+        const uint64_t tile_len =
+            (n - tile_base < kPrefixTileItems) ? (n - tile_base) : kPrefixTileItems;
+        const uint32_t last_t = static_cast<uint32_t>((tile_len - 1ULL) >> 2u);
+        const uint64_t t_base = tile_base + static_cast<uint64_t>(t) * kPrefixItemsPerThread;
+        const uint32_t m = (t_base < n)
+                               ? static_cast<uint32_t>((n - t_base < kPrefixItemsPerThread)
+                                                           ? (n - t_base)
+                                                           : kPrefixItemsPerThread)
+                               : 0u;
+
+        uint32_t lk[kPrefixItemsPerThread];
+        StateT lv[kPrefixItemsPerThread];
+        for (uint32_t j = 0u; j < m; ++j) {
+            lk[j] = d_keys[t_base + j];
+            lv[j] = d_vals[t_base + j];
+            if (j > 0u && lk[j] == lk[j - 1u]) {
+                lv[j] = op(lv[j - 1u], lv[j]);
+            }
+        }
+
+        uint32_t cur = 0u;
+        if (m > 0u) {
+            s_key[0][t] = lk[m - 1u];
+            s_val[0][t] = lv[m - 1u];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t offset = 1u; offset < kPrefixTileThreads; offset <<= 1u) {
+            const uint32_t nxt = cur ^ 1u;
+            if (m > 0u) {
+                const uint32_t my_k = s_key[cur][t];
+                StateT my_v = s_val[cur][t];
+                if (t >= offset && s_key[cur][t - offset] == my_k) {
+                    my_v = op(s_val[cur][t - offset], my_v);
+                }
+                s_key[nxt][t] = my_k;
+                s_val[nxt][t] = my_v;
+            }
+            cur = nxt;
+            __syncthreads();
+        }
+
+        if (m > 0u) {
+            if (t > 0u) {
+                const uint32_t ck = s_key[cur][t - 1u];
+                const StateT cv = s_val[cur][t - 1u];
+                for (uint32_t j = 0u; j < m; ++j) {
+                    if (lk[j] == ck) lv[j] = op(cv, lv[j]);
+                    else break;
+                }
+            }
+            for (uint32_t j = 0u; j < m; ++j) {
+                d_vals[t_base + j] = lv[j];
+            }
+        }
+        if (d_blk_keys != nullptr && t == last_t) {
+            d_blk_keys[tile] = s_key[cur][last_t];
+            d_blk_totals[tile] = s_val[cur][last_t];
+        }
+        __syncthreads();
+    }
+}
+
+template <typename StateT, typename CombineOp>
+__global__ void TwoPassPrefixPass2RaKernel(const uint32_t *d_keys, StateT *d_vals, uint64_t n,
+                                           const uint32_t *d_blk_keys, const StateT *d_blk_totals,
+                                           CombineOp op) {
+    const uint32_t t = threadIdx.x;
+    const uint64_t num_tiles = (n + kPrefixTileItems - 1ULL) / kPrefixTileItems;
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x) + 1ULL; tile < num_tiles;
+         tile += gridDim.x) {
+        const uint64_t tile_base = tile * static_cast<uint64_t>(kPrefixTileItems);
+        const uint32_t carry_k = d_blk_keys[tile - 1ULL];
+        if (d_keys[tile_base] != carry_k) continue;
+        const StateT carry_v = d_blk_totals[tile - 1ULL];
+        #pragma unroll
+        for (uint32_t j = 0u; j < kPrefixItemsPerThread; ++j) {
+            const uint64_t idx = tile_base + static_cast<uint64_t>(j) * kPrefixTileThreads + t;
+            if (idx < n && d_keys[idx] == carry_k) {
+                d_vals[idx] = op(carry_v, d_vals[idx]);
+            }
+        }
+    }
+}
+
+template <typename StateT, typename CombineOp>
+inline hipError_t RunTwoPassBlockPrefixRa(const uint32_t *d_keys, StateT *d_vals, size_t n,
+                                          CombineOp op, void *d_temp, size_t temp_cap,
+                                          hipStream_t stream) {
+    if (n == 0u) return hipSuccess;
+    if (n <= kPrefixTileItems) {
+        TwoPassPrefixPass1RaKernel<StateT, CombineOp><<<1u, kPrefixTileThreads, 0, stream>>>(
+            d_keys, d_vals, static_cast<uint64_t>(n), nullptr, nullptr, op);
+        return hipGetLastError();
+    }
+    const size_t need = TwoPassBlockPrefixTempBytesRa<StateT>(n);
+    if (!d_temp || temp_cap < need) {
+        size_t avail = temp_cap;
+        return tenzza::runtime::prim::InclusiveScanByKey(d_temp, avail, d_keys, d_vals, d_vals,
+                                                         op, n, stream);
+    }
+    const size_t num_tiles = (n + kPrefixTileItems - 1u) / kPrefixTileItems;
+    const size_t k_bytes = AlignUp(num_tiles * sizeof(uint32_t));
+    const size_t v_bytes = AlignUp(num_tiles * sizeof(StateT));
+    auto *base = static_cast<uint8_t *>(d_temp);
+    auto *d_blk_keys = reinterpret_cast<uint32_t *>(base);
+    auto *d_blk_totals = reinterpret_cast<StateT *>(base + k_bytes);
+    void *next_temp = base + k_bytes + v_bytes;
+    const size_t next_cap = temp_cap - (k_bytes + v_bytes);
+
+    const uint32_t g1 = static_cast<uint32_t>(
+        num_tiles > kMaxGridBlocks ? kMaxGridBlocks : num_tiles);
+    TwoPassPrefixPass1RaKernel<StateT, CombineOp><<<g1, kPrefixTileThreads, 0, stream>>>(
+        d_keys, d_vals, static_cast<uint64_t>(n), d_blk_keys, d_blk_totals, op);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    err = RunTwoPassBlockPrefixRa<StateT, CombineOp>(d_blk_keys, d_blk_totals, num_tiles, op,
+                                                     next_temp, next_cap, stream);
+    if (err != hipSuccess) return err;
+
+    const uint32_t g2 = static_cast<uint32_t>(
+        (num_tiles - 1u) > kMaxGridBlocks ? kMaxGridBlocks : (num_tiles - 1u));
+    TwoPassPrefixPass2RaKernel<StateT, CombineOp><<<g2, kPrefixTileThreads, 0, stream>>>(
+        d_keys, d_vals, static_cast<uint64_t>(n), d_blk_keys, d_blk_totals, op);
+    return hipGetLastError();
+}
+
 template <typename StateT, typename CombineOp>
 int32_t QueryWindowAggTemp(int32_t frame_kind, size_t n, CombineOp op, size_t &max_temp) {
     size_t t = 0u;
@@ -893,14 +1053,7 @@ int32_t QueryWindowAggTemp(int32_t frame_kind, size_t n, CombineOp op, size_t &m
         max_temp = std::max(max_temp, t);
     }
     if (frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION) {
-        t = 0u;
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, t, static_cast<const uint32_t *>(nullptr),
-                static_cast<const StateT *>(nullptr), static_cast<StateT *>(nullptr), op, n,
-                nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        max_temp = std::max(max_temp, t);
+        max_temp = std::max(max_temp, TwoPassBlockPrefixTempBytesRa<StateT>(n));
     }
     return TENZZA_WIN_OK;
 }
@@ -933,10 +1086,8 @@ int32_t ExecuteWindowAgg(int32_t frame_kind, uint64_t n, uint64_t num_peers,
         d_final = d_b;
         d_idx_map = d_part_id;
     } else if (frame_kind == TENZZA_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT) {
-        // The prefix consumes each prepared value once. CUB and rocPRIM support
-        // identical input/output value pointers, with disjoint partition IDs.
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(d_temp, exec_temp, d_part_id, d_a, d_a, op,
-                                                      static_cast<size_t>(n), stream))) {
+        if (HipFail(RunTwoPassBlockPrefixRa<StateT, CombineOp>(
+                d_part_id, d_a, static_cast<size_t>(n), op, d_temp, temp_alloc, stream))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
         d_final = d_a;
@@ -946,20 +1097,12 @@ int32_t ExecuteWindowAgg(int32_t frame_kind, uint64_t n, uint64_t num_peers,
                                                stream))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
-        size_t req_scan = 0u;
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(
-                nullptr, req_scan, d_peer_part_id, d_b, d_a, op, static_cast<size_t>(num_peers),
-                stream)) ||
-            req_scan > temp_alloc) {
+        if (HipFail(RunTwoPassBlockPrefixRa<StateT, CombineOp>(
+                d_peer_part_id, d_b, static_cast<size_t>(num_peers), op, d_temp, temp_alloc,
+                stream))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
-        exec_temp = temp_alloc;
-        if (HipFail(tenzza::runtime::prim::InclusiveScanByKey(d_temp, exec_temp, d_peer_part_id, d_b, d_a,
-                                                      op, static_cast<size_t>(num_peers),
-                                                      stream))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        d_final = d_a;
+        d_final = d_b;
         d_idx_map = d_peer_id;
     }
 
@@ -1626,6 +1769,8 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs_table,
     if (dev_rc != TENZZA_SETOP_OK) return dev_rc;
 
     OwnedFlatGuard flat_guard(device_id);
+    TenzzaColumnView h_lhs_views[TENZZA_SETOP_MAX_COLS]{};
+    TenzzaColumnView h_rhs_views[TENZZA_SETOP_MAX_COLS]{};
     RaDeviceCol h_lhs_cols[TENZZA_SETOP_MAX_COLS]{};
     RaDeviceCol h_rhs_cols[TENZZA_SETOP_MAX_COLS]{};
 
@@ -1674,6 +1819,8 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs_table,
                 if (vrc != TENZZA_SETOP_OK) return vrc;
             }
         }
+        h_lhs_views[c] = lhs_v;
+        h_rhs_views[c] = rhs_v;
         h_lhs_cols[c] = MakeDeviceCol(lhs_v);
         h_rhs_cols[c] = MakeDeviceCol(rhs_v);
     }
@@ -1714,10 +1861,14 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs_table,
         return TENZZA_SETOP_OK;
     }
 
-    if (spec->setop_kind == TENZZA_SETOP_INTERSECT || spec->setop_kind == TENZZA_SETOP_EXCEPT) {
+    if (spec->setop_kind == TENZZA_SETOP_UNION ||
+        spec->setop_kind == TENZZA_SETOP_INTERSECT ||
+        spec->setop_kind == TENZZA_SETOP_INTERSECT_ALL ||
+        spec->setop_kind == TENZZA_SETOP_EXCEPT ||
+        spec->setop_kind == TENZZA_SETOP_EXCEPT_ALL) {
         int32_t hash_rc = TENZZA_SETOP_OK;
         if (tenzza::setop::hash::TryExecuteHashSetOp(
-                lhs_table->cols, lhs_n, rhs_table->cols, rhs_n, num_cols,
+                h_lhs_views, lhs_n, h_rhs_views, rhs_n, num_cols,
                 spec->setop_kind, result_inout, device_id, &hash_rc)) {
             return hash_rc;
         }

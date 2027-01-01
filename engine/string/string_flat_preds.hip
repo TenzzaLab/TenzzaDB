@@ -339,7 +339,7 @@ __device__ __forceinline__ int CompareBytesLexDev(const uint8_t *a, uint32_t la,
 // Warp-cooperative multi-segment LIKE matcher (wildcard-free) for long strings (>= 256 bytes).
 // All lanes in the wave participate uniformly in lockstep to eliminate warp divergence.
 __device__ __forceinline__ bool WarpCoopMatchMultiSegLikeDev(const uint8_t *str, uint32_t str_len,
-                                                             const uint8_t *pat,
+                                                             const uint8_t *pat, const uint8_t *wc,
                                                              const DeviceLikeMeta &meta,
                                                              uint32_t lane, uint32_t wave_size) {
     if (str_len < meta.min_total_len) return false;
@@ -348,6 +348,173 @@ __device__ __forceinline__ bool WarpCoopMatchMultiSegLikeDev(const uint8_t *str,
         return (meta.anchored_start != 0u && meta.anchored_end != 0u) ? (str_len == 0u) : true;
     }
     const uint8_t ci = meta.case_insensitive;
+    if (meta.has_wildcard != 0u && wc != nullptr) {
+        using namespace tenzza::string_ops::flat_utf8_like;
+        if (k == 1u && meta.anchored_start != 0u && meta.anchored_end != 0u) {
+            uint32_t ok_u = 0u;
+            if (lane == 0u) {
+                uint32_t ep = 0u;
+                ok_u = (MatchSegUtf8AtDev(str, str_len, 0u, pat, wc, meta.seg_offsets[0],
+                                          meta.seg_lengths[0], ci, ep) &&
+                        ep == str_len)
+                           ? 1u
+                           : 0u;
+            }
+            return WaveShflU32(ok_u, 0) != 0u;
+        }
+        uint32_t pos = 0u;
+        uint32_t first_mid = 0u;
+        if (meta.anchored_start != 0u) {
+            uint32_t ok_u = 0u;
+            if (lane == 0u) {
+                ok_u = MatchSegUtf8AtDev(str, str_len, 0u, pat, wc, meta.seg_offsets[0],
+                                         meta.seg_lengths[0], ci, pos)
+                           ? 1u
+                           : 0u;
+            }
+            if (WaveShflU32(ok_u, 0) == 0u) return false;
+            pos = WaveShflU32(pos, 0);
+            first_mid = 1u;
+        }
+        const uint32_t last_mid = (meta.anchored_end != 0u) ? (k - 1u) : k;
+        for (uint32_t s = first_mid; s < last_mid; ++s) {
+            const uint32_t soff = meta.seg_offsets[s];
+            const uint32_t slen = meta.seg_lengths[s];
+            if (slen == 0u) continue;
+            if (pos > str_len || str_len - pos < slen) return false;
+            const uint32_t scan_end = str_len - slen + 1u;
+            const bool lead_wc = (wc[soff] != 0u);
+            bool matched = false;
+            if (!lead_wc) {
+                const uint8_t lead_lit = ci ? AsciiToLower(pat[soff]) : pat[soff];
+                const uint64_t splat_l = static_cast<uint64_t>(lead_lit) * 0x0101010101010101ULL;
+                const bool l_alpha =
+                    (ci != 0u) &&
+                    (lead_lit >= static_cast<uint8_t>('a') && lead_lit <= static_cast<uint8_t>('z'));
+                const uint32_t swar_stride = wave_size * 8u;
+                for (uint32_t base = pos; base < scan_end; base += swar_stride) {
+                    const uint32_t p0 = base + lane * 8u;
+                    uint32_t my_end = 0xFFFFFFFFu;
+                    if (p0 < scan_end) {
+                        if (p0 + 8u <= scan_end) {
+                            uint64_t w = LoadU64Unaligned(str + p0);
+                            if (l_alpha) w |= 0x2020202020202020ULL;
+                            uint64_t hm = SwarEqZeroMask(w ^ splat_l);
+                            while (hm != 0ULL) {
+                                const uint32_t bit = static_cast<uint32_t>(
+                                    __ffsll(static_cast<long long>(hm)) - 1);
+                                hm &= (hm - 1ULL);
+                                const uint32_t p = p0 + (bit >> 3u);
+                                uint32_t ep = 0u;
+                                if (MatchSegUtf8AtDev(str, str_len, p, pat, wc, soff, slen, ci,
+                                                      ep)) {
+                                    my_end = ep;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (uint32_t p = p0; p < scan_end; ++p) {
+                                const uint8_t sb = ci ? AsciiToLower(str[p]) : str[p];
+                                uint32_t ep = 0u;
+                                if (sb == lead_lit &&
+                                    MatchSegUtf8AtDev(str, str_len, p, pat, wc, soff, slen, ci,
+                                                      ep)) {
+                                    my_end = ep;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const uint64_t hit_mask = WaveBallot64(my_end != 0xFFFFFFFFu ? 1 : 0);
+                    if (hit_mask != 0ULL) {
+                        const int first_lane = __ffsll(static_cast<long long>(hit_mask)) - 1;
+                        pos = WaveShflU32(my_end, first_lane);
+                        matched = true;
+                        break;
+                    }
+                }
+            } else {
+                for (uint32_t base = pos; base < scan_end; base += wave_size) {
+                    const uint32_t p = base + lane;
+                    uint32_t my_end = 0xFFFFFFFFu;
+                    if (p < scan_end && !(p > 0u && (str[p] & 0xC0u) == 0x80u)) {
+                        uint32_t ep = 0u;
+                        if (MatchSegUtf8AtDev(str, str_len, p, pat, wc, soff, slen, ci, ep)) {
+                            my_end = ep;
+                        }
+                    }
+                    const uint64_t hit_mask = WaveBallot64(my_end != 0xFFFFFFFFu ? 1 : 0);
+                    if (hit_mask != 0ULL) {
+                        const int first_lane = __ffsll(static_cast<long long>(hit_mask)) - 1;
+                        pos = WaveShflU32(my_end, first_lane);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) return false;
+        }
+        if (meta.anchored_end == 0u) return true;
+        const uint32_t soff = meta.seg_offsets[k - 1u];
+        const uint32_t slen = meta.seg_lengths[k - 1u];
+        if (slen == 0u) return true;
+        if (pos > str_len || str_len - pos < slen) return false;
+        const uint32_t scan_end = str_len - slen + 1u;
+        const bool lead_wc = (wc[soff] != 0u);
+        const uint8_t lead_lit = lead_wc ? 0u : (ci ? AsciiToLower(pat[soff]) : pat[soff]);
+        const uint64_t splat_l = static_cast<uint64_t>(lead_lit) * 0x0101010101010101ULL;
+        const bool l_alpha =
+            !lead_wc && (ci != 0u) &&
+            (lead_lit >= static_cast<uint8_t>('a') && lead_lit <= static_cast<uint8_t>('z'));
+        const uint32_t stride = lead_wc ? wave_size : (wave_size * 8u);
+        for (uint32_t base = pos; base < scan_end; base += stride) {
+            bool hit = false;
+            if (!lead_wc) {
+                const uint32_t p0 = base + lane * 8u;
+                if (p0 < scan_end) {
+                    if (p0 + 8u <= scan_end) {
+                        uint64_t w = LoadU64Unaligned(str + p0);
+                        if (l_alpha) w |= 0x2020202020202020ULL;
+                        uint64_t hm = SwarEqZeroMask(w ^ splat_l);
+                        while (hm != 0ULL) {
+                            const uint32_t bit = static_cast<uint32_t>(
+                                __ffsll(static_cast<long long>(hm)) - 1);
+                            hm &= (hm - 1ULL);
+                            const uint32_t p = p0 + (bit >> 3u);
+                            uint32_t ep = 0u;
+                            if (MatchSegUtf8AtDev(str, str_len, p, pat, wc, soff, slen, ci, ep) &&
+                                ep == str_len) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        for (uint32_t p = p0; p < scan_end; ++p) {
+                            const uint8_t sb = ci ? AsciiToLower(str[p]) : str[p];
+                            uint32_t ep = 0u;
+                            if (sb == lead_lit &&
+                                MatchSegUtf8AtDev(str, str_len, p, pat, wc, soff, slen, ci, ep) &&
+                                ep == str_len) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                const uint32_t p = base + lane;
+                if (p < scan_end && !(p > 0u && (str[p] & 0xC0u) == 0x80u)) {
+                    uint32_t ep = 0u;
+                    if (MatchSegUtf8AtDev(str, str_len, p, pat, wc, soff, slen, ci, ep) &&
+                        ep == str_len) {
+                        hit = true;
+                    }
+                }
+            }
+            if (WaveBallot64(hit ? 1 : 0) != 0ULL) return true;
+        }
+        return false;
+    }
     auto coop_match_at = [&](uint32_t pos, uint32_t soff, uint32_t slen) -> bool {
         bool lane_ok = true;
         for (uint32_t j = lane; j < slen; j += wave_size) {
@@ -405,25 +572,52 @@ __device__ __forceinline__ bool WarpCoopMatchMultiSegLikeDev(const uint8_t *str,
         const uint8_t h_byte = meta.seg_head_byte[s];
         const uint8_t t_byte = meta.seg_tail_byte[s];
         bool matched = false;
-        for (uint32_t base = cursor; base <= max_pos; base += wave_size) {
-            const uint32_t p = base + lane;
-            bool lane_hit = false;
-            if (p <= max_pos) {
-                const uint8_t hb = ci ? AsciiToLower(str[p + h_idx]) : str[p + h_idx];
-                if (hb == h_byte) {
-                    const bool tail_ok =
-                        (h_idx == t_idx) ||
-                        ((ci ? AsciiToLower(str[p + t_idx]) : str[p + t_idx]) == t_byte);
-                    if (tail_ok && MatchAtDev(str, p, pat, nullptr, soff, slen, ci)) {
-                        lane_hit = true;
+        const uint64_t splat_h = static_cast<uint64_t>(h_byte) * 0x0101010101010101ULL;
+        const bool h_is_alpha =
+            (ci != 0u) && (h_byte >= static_cast<uint8_t>('a') && h_byte <= static_cast<uint8_t>('z'));
+        const uint32_t swar_stride = wave_size * 8u;
+        const uint32_t scan_end = max_pos + 1u;
+        for (uint32_t base = cursor; base < scan_end; base += swar_stride) {
+            const uint32_t p0 = base + lane * 8u;
+            uint32_t my_hit = 0xFFFFFFFFu;
+            if (p0 < scan_end) {
+                if (p0 + 8u <= scan_end) {
+                    uint64_t w = LoadU64Unaligned(str + p0 + h_idx);
+                    if (h_is_alpha) w |= 0x2020202020202020ULL;
+                    uint64_t hm = SwarEqZeroMask(w ^ splat_h);
+                    while (hm != 0ULL) {
+                        const uint32_t bit =
+                            static_cast<uint32_t>(__ffsll(static_cast<long long>(hm)) - 1);
+                        hm &= (hm - 1ULL);
+                        const uint32_t p = p0 + (bit >> 3u);
+                        const bool tail_ok =
+                            (h_idx == t_idx) ||
+                            ((ci ? AsciiToLower(str[p + t_idx]) : str[p + t_idx]) == t_byte);
+                        if (tail_ok && MatchAtDev(str, p, pat, nullptr, soff, slen, ci)) {
+                            my_hit = p;
+                            break;
+                        }
+                    }
+                } else {
+                    for (uint32_t p = p0; p < scan_end; ++p) {
+                        const uint8_t hb = ci ? AsciiToLower(str[p + h_idx]) : str[p + h_idx];
+                        if (hb == h_byte) {
+                            const bool tail_ok =
+                                (h_idx == t_idx) ||
+                                ((ci ? AsciiToLower(str[p + t_idx]) : str[p + t_idx]) == t_byte);
+                            if (tail_ok && MatchAtDev(str, p, pat, nullptr, soff, slen, ci)) {
+                                my_hit = p;
+                                break;
+                            }
+                        }
                     }
                 }
             }
-            const uint64_t hit_mask = WaveBallot64(lane_hit ? 1 : 0);
+            const uint64_t hit_mask = WaveBallot64(my_hit != 0xFFFFFFFFu ? 1 : 0);
             if (hit_mask != 0ULL) {
-                const uint32_t first_lane =
-                    static_cast<uint32_t>(__ffsll(static_cast<long long>(hit_mask)) - 1);
-                cursor = base + first_lane + slen;
+                const int first_lane = __ffsll(static_cast<long long>(hit_mask)) - 1;
+                const uint32_t best_p = WaveShflU32(my_hit, first_lane);
+                cursor = best_p + slen;
                 rem_len -= slen;
                 matched = true;
                 break;
@@ -575,62 +769,215 @@ __global__ void EvalLengthBoundBoolKernel(const uint32_t *offsets, const uint32_
     }
 }
 
+__device__ __forceinline__ bool CoopCompareEqualBytesDev(
+    const uint8_t *a, const uint8_t *b, uint32_t len, uint8_t ci, uint32_t tid,
+    uint32_t *s_flag) {
+    if (tid == 0u) *s_flag = 0u;
+    __syncthreads();
+    uint32_t local_diff = 0u;
+    const uint32_t body8 = len & ~7u;
+    if (ci == 0u) {
+        for (uint32_t j = tid * 8u; j < body8; j += kBlockThreads * 8u) {
+            if (LoadU64Unaligned(a + j) != LoadU64Unaligned(b + j)) {
+                local_diff = 1u;
+                break;
+            }
+        }
+        if (local_diff == 0u) {
+            for (uint32_t j = body8 + tid; j < len; j += kBlockThreads) {
+                if (a[j] != b[j]) {
+                    local_diff = 1u;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (uint32_t j = tid * 8u; j < body8; j += kBlockThreads * 8u) {
+            if (SwarAsciiLowerU64Safe(LoadU64Unaligned(a + j)) !=
+                SwarAsciiLowerU64Safe(LoadU64Unaligned(b + j))) {
+                local_diff = 1u;
+                break;
+            }
+        }
+        if (local_diff == 0u) {
+            for (uint32_t j = body8 + tid; j < len; j += kBlockThreads) {
+                if (AsciiToLower(a[j]) != AsciiToLower(b[j])) {
+                    local_diff = 1u;
+                    break;
+                }
+            }
+        }
+    }
+    if (local_diff != 0u) atomicOr(s_flag, 1u);
+    __syncthreads();
+    return (*s_flag == 0u);
+}
+
+__device__ __forceinline__ int CoopCompareLexBytesDev(
+    const uint8_t *a, uint32_t la, const uint8_t *b, uint32_t lb, uint32_t tid,
+    uint32_t *s_min_diff) {
+    const uint32_t common = (la < lb) ? la : lb;
+    if (tid == 0u) *s_min_diff = 0xFFFFFFFFu;
+    __syncthreads();
+    uint32_t my_diff = 0xFFFFFFFFu;
+    const uint32_t body8 = common & ~7u;
+    for (uint32_t j = tid * 8u; j < body8; j += kBlockThreads * 8u) {
+        const uint64_t d = LoadU64Unaligned(a + j) ^ LoadU64Unaligned(b + j);
+        if (d != 0ULL) {
+            my_diff = j + (static_cast<uint32_t>(__ffsll(static_cast<long long>(d)) - 1) >> 3u);
+            break;
+        }
+    }
+    if (my_diff == 0xFFFFFFFFu) {
+        for (uint32_t j = body8 + tid; j < common; j += kBlockThreads) {
+            if (a[j] != b[j]) {
+                my_diff = j;
+                break;
+            }
+        }
+    }
+    if (my_diff != 0xFFFFFFFFu) atomicMin(s_min_diff, my_diff);
+    __syncthreads();
+    const uint32_t first = *s_min_diff;
+    if (first < common) {
+        return (a[first] < b[first]) ? -1 : 1;
+    }
+    return (la < lb) ? -1 : ((la > lb) ? 1 : 0);
+}
+
 __global__ void CompareScalarOpKernel(const uint8_t *char_arr, const uint32_t *offsets,
                                       const uint32_t *lengths, const uint64_t *valid_bits,
                                       uint64_t row_count, int32_t op_kind, const uint8_t *pat,
                                       const uint8_t *wc, uint32_t pat_off, uint32_t pat_len,
                                       uint8_t negated, uint8_t case_insensitive,
                                       uint8_t *dst_bool) {
-    TENZZA_S2_GRID_STRIDE(r, row_count) {
-        if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) {
-            dst_bool[r] = 0u;
-            continue;
+    __shared__ uint64_t s_long_r[32];
+    __shared__ uint32_t s_long_beg[32];
+    __shared__ uint32_t s_long_len[32];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_coop_tmp;
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const bool allow_coop = (wc == nullptr && pat_len >= 128u);
+    const uint8_t *lit_ptr = (pat_len > 0u) ? (pat + pat_off) : nullptr;
+
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        if (allow_coop) {
+            if (tid == 0u) s_long_cnt = 0u;
+            __syncthreads();
         }
-        uint32_t beg = 0u;
-        uint32_t len = 0u;
-        LoadRowSpan(offsets, lengths, r, beg, len);
-        const uint8_t *row_ptr = (len > 0u) ? (char_arr + beg) : nullptr;
-        const uint8_t *lit_ptr = (pat_len > 0u) ? (pat + pat_off) : nullptr;
-        bool res = false;
-        switch (op_kind) {
-        case TENZZA_STR_OP_EQ:
-            res = (len == pat_len) && (pat_len == 0u || MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len));
-            break;
-        case TENZZA_STR_OP_NEQ:
-            res = (len != pat_len) || (pat_len > 0u && !MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len));
-            break;
-        case TENZZA_STR_OP_LT:
-            res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) < 0;
-            break;
-        case TENZZA_STR_OP_LE:
-            res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) <= 0;
-            break;
-        case TENZZA_STR_OP_GT:
-            res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) > 0;
-            break;
-        case TENZZA_STR_OP_GE:
-            res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) >= 0;
-            break;
-        case TENZZA_STR_OP_PREFIX: {
-            uint32_t ep = 0u;
-            res = (len >= pat_len) && (pat_len == 0u ||
-                  (wc ? tenzza::string_ops::flat_utf8_like::MatchSegUtf8AtDev(
-                            row_ptr, len, 0u, pat, wc, pat_off, pat_len, case_insensitive, ep)
-                      : MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len, case_insensitive)));
-            break;
+        const uint64_t r = br + tid;
+        if (r < row_count) {
+            if (!tenzza::runtime::prim::BitmaskRowValid(valid_bits, r)) {
+                dst_bool[r] = 0u;
+            } else {
+                uint32_t beg = 0u;
+                uint32_t len = 0u;
+                LoadRowSpan(offsets, lengths, r, beg, len);
+                const bool defer_long =
+                    allow_coop && (len >= 128u) &&
+                    ((op_kind == TENZZA_STR_OP_EQ || op_kind == TENZZA_STR_OP_NEQ)
+                         ? (len == pat_len)
+                         : ((op_kind == TENZZA_STR_OP_PREFIX || op_kind == TENZZA_STR_OP_SUFFIX)
+                                ? (len >= pat_len)
+                                : true));
+                bool deferred = false;
+                if (defer_long) {
+                    const uint32_t q = atomicAdd(&s_long_cnt, 1u);
+                    if (q < 32u) {
+                        s_long_r[q] = r;
+                        s_long_beg[q] = beg;
+                        s_long_len[q] = len;
+                        deferred = true;
+                    }
+                }
+                if (!deferred) {
+                    const uint8_t *row_ptr = (len > 0u) ? (char_arr + beg) : nullptr;
+                    bool res = false;
+                    switch (op_kind) {
+                    case TENZZA_STR_OP_EQ:
+                        res = (len == pat_len) &&
+                              (pat_len == 0u || MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len));
+                        break;
+                    case TENZZA_STR_OP_NEQ:
+                        res = (len != pat_len) ||
+                              (pat_len > 0u && !MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len));
+                        break;
+                    case TENZZA_STR_OP_LT:
+                        res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) < 0;
+                        break;
+                    case TENZZA_STR_OP_LE:
+                        res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) <= 0;
+                        break;
+                    case TENZZA_STR_OP_GT:
+                        res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) > 0;
+                        break;
+                    case TENZZA_STR_OP_GE:
+                        res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) >= 0;
+                        break;
+                    case TENZZA_STR_OP_PREFIX: {
+                        uint32_t ep = 0u;
+                        res = (len >= pat_len) &&
+                              (pat_len == 0u ||
+                               (wc ? tenzza::string_ops::flat_utf8_like::MatchSegUtf8AtDev(
+                                         row_ptr, len, 0u, pat, wc, pat_off, pat_len,
+                                         case_insensitive, ep)
+                                   : MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len,
+                                                case_insensitive)));
+                        break;
+                    }
+                    case TENZZA_STR_OP_SUFFIX:
+                        res = (len >= pat_len) &&
+                              (pat_len == 0u ||
+                               (wc ? tenzza::string_ops::flat_utf8_like::MatchAnchoredEndSegUtf8Dev(
+                                         row_ptr, len, 0u, pat, wc, pat_off, pat_len,
+                                         case_insensitive)
+                                   : MatchAtDev(row_ptr, len - pat_len, pat, nullptr, pat_off,
+                                                pat_len, case_insensitive)));
+                        break;
+                    default:
+                        res = false;
+                        break;
+                    }
+                    if (negated != 0u) res = !res;
+                    dst_bool[r] = res ? 1u : 0u;
+                }
+            }
         }
-        case TENZZA_STR_OP_SUFFIX:
-            res = (len >= pat_len) && (pat_len == 0u ||
-                  (wc ? tenzza::string_ops::flat_utf8_like::MatchAnchoredEndSegUtf8Dev(
-                            row_ptr, len, 0u, pat, wc, pat_off, pat_len, case_insensitive)
-                      : MatchAtDev(row_ptr, len - pat_len, pat, nullptr, pat_off, pat_len, case_insensitive)));
-            break;
-        default:
-            res = false;
-            break;
+        if (allow_coop) {
+            __syncthreads();
+            const uint32_t n_long = (s_long_cnt < 32u) ? s_long_cnt : 32u;
+            for (uint32_t k = 0u; k < n_long; ++k) {
+                const uint64_t lr = s_long_r[k];
+                const uint8_t *rp = char_arr + s_long_beg[k];
+                const uint32_t rlen = s_long_len[k];
+                bool res = false;
+                if (op_kind == TENZZA_STR_OP_EQ) {
+                    res = CoopCompareEqualBytesDev(rp, lit_ptr, pat_len, 0u, tid, &s_coop_tmp);
+                } else if (op_kind == TENZZA_STR_OP_NEQ) {
+                    res = !CoopCompareEqualBytesDev(rp, lit_ptr, pat_len, 0u, tid, &s_coop_tmp);
+                } else if (op_kind == TENZZA_STR_OP_PREFIX) {
+                    res = CoopCompareEqualBytesDev(rp, lit_ptr, pat_len, case_insensitive, tid,
+                                                   &s_coop_tmp);
+                } else if (op_kind == TENZZA_STR_OP_SUFFIX) {
+                    res = CoopCompareEqualBytesDev(rp + (rlen - pat_len), lit_ptr, pat_len,
+                                                   case_insensitive, tid, &s_coop_tmp);
+                } else {
+                    const int c = CoopCompareLexBytesDev(rp, rlen, lit_ptr, pat_len, tid, &s_coop_tmp);
+                    if (op_kind == TENZZA_STR_OP_LT) res = (c < 0);
+                    else if (op_kind == TENZZA_STR_OP_LE) res = (c <= 0);
+                    else if (op_kind == TENZZA_STR_OP_GT) res = (c > 0);
+                    else res = (c >= 0);
+                }
+                if (tid == 0u) {
+                    if (negated != 0u) res = !res;
+                    dst_bool[lr] = res ? 1u : 0u;
+                }
+            }
+            __syncthreads();
         }
-        if (negated != 0u) res = !res;
-        dst_bool[r] = res ? 1u : 0u;
     }
 }
 
@@ -1059,7 +1406,7 @@ __global__ void StepLikeAllRowsKernel(const uint8_t *char_arr, const uint32_t *o
     const uint32_t wave_size = WaveSizeDev();
     const uint32_t lane = tid & (wave_size - 1u);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    const bool allow_coop = (meta.has_wildcard == 0u);
+    const bool allow_coop = true;
 
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += block_stride) {
@@ -1089,7 +1436,7 @@ __global__ void StepLikeAllRowsKernel(const uint8_t *char_arr, const uint32_t *o
             const uint32_t o_beg = WaveShflU32(beg, owner);
             const uint32_t o_len = WaveShflU32(len, owner);
             const uint64_t o_row = WaveShflU64(r, owner);
-            bool ok = WarpCoopMatchMultiSegLikeDev(char_arr + o_beg, o_len, pat, meta, lane,
+            bool ok = WarpCoopMatchMultiSegLikeDev(char_arr + o_beg, o_len, pat, wc, meta, lane,
                                                    wave_size);
             if (static_cast<int>(lane) == owner) {
                 if (meta.negated != 0u) ok = !ok;
@@ -1108,7 +1455,7 @@ __global__ void StepLikeCandidateRowsKernel(const uint8_t *char_arr, const uint3
     const uint32_t wave_size = WaveSizeDev();
     const uint32_t lane = tid & (wave_size - 1u);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    const bool allow_coop = (meta.has_wildcard == 0u);
+    const bool allow_coop = true;
 
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < num_cands;
          br += block_stride) {
@@ -1136,7 +1483,7 @@ __global__ void StepLikeCandidateRowsKernel(const uint8_t *char_arr, const uint3
             const uint32_t o_beg = WaveShflU32(beg, owner);
             const uint32_t o_len = WaveShflU32(len, owner);
             const uint64_t o_row = WaveShflU64(r, owner);
-            const bool ok = WarpCoopMatchMultiSegLikeDev(char_arr + o_beg, o_len, pat, meta, lane,
+            const bool ok = WarpCoopMatchMultiSegLikeDev(char_arr + o_beg, o_len, pat, wc, meta, lane,
                                                          wave_size);
             if (static_cast<int>(lane) == owner && ok) {
                 dst_bool[o_row] = 1u;

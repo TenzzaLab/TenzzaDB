@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lock-free GPU Hash SetOp fast path for INTERSECT / EXCEPT (DISTINCT) on
-// fixed integer/bool columns with SQL IS NOT DISTINCT FROM (NULL == NULL) semantics.
+// Lock-free GPU Hash SetOp fast path for UNION (DISTINCT), INTERSECT [ALL], and
+// EXCEPT [ALL] across flat columns (integers, bool, float/double, I128, VARCHAR,
+// arbitrary column width) with SQL IS NOT DISTINCT FROM (NULL == NULL) semantics.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
@@ -10,8 +11,8 @@
 
 namespace tenzza::setop::hash {
 
-// Attempts to evaluate INTERSECT or EXCEPT (DISTINCT) on fixed integer/bool
-// flat columns via lock-free open-addressed GPU hash sets with zero sorting.
+// Attempts to evaluate UNION (DISTINCT), INTERSECT [ALL], or EXCEPT [ALL] on flat
+// columns via lock-free open-addressed GPU hash tables without MergeSortPairs.
 //
 // Returns true iff this fast path handled the set operation completely (setting
 // *status_out to TENZZA_SETOP_OK or a terminal ABI error such as

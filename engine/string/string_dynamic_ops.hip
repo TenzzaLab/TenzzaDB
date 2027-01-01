@@ -414,6 +414,11 @@ __device__ __forceinline__ void ComputeLeftRightSpanDev(const uint8_t *p, uint32
 // 1. 2-Column String Predicates & Position (CONTAINS / STRPOS / PREFIX / SUFFIX)
 // ---------------------------------------------------------------------------
 
+constexpr uint32_t kDynLongRowThresh = 256u;
+constexpr uint32_t kDynLongQueueCap = 65536u;
+constexpr uint32_t kDynCopyTileBytes = 4096u;
+constexpr uint32_t kDynCopySmemRows = 512u;
+
 template <bool HayFsst, bool NdlFsst>
 __global__ void DynamicBinaryStrPredKernel(ExtStrInputDev hay, ExtStrInputDev ndl,
                                            const uint64_t *__restrict__ d_filter_bits,
@@ -421,7 +426,9 @@ __global__ void DynamicBinaryStrPredKernel(ExtStrInputDev hay, ExtStrInputDev nd
                                            uint8_t *__restrict__ dst_bool,
                                            int64_t *__restrict__ dst_i64,
                                            uint64_t *__restrict__ dst_valid,
-                                           uint32_t *__restrict__ d_flags) {
+                                           uint32_t *__restrict__ d_flags,
+                                           uint32_t *__restrict__ d_long_rows,
+                                           uint32_t *__restrict__ d_long_cnt) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ BlockVNativeSegCache s_hay_cache;
     __shared__ BlockVNativeSegCache s_ndl_cache;
@@ -484,24 +491,52 @@ __global__ void DynamicBinaryStrPredKernel(ExtStrInputDev hay, ExtStrInputDev nd
                             l_unsup = 1u;
                             if (dst_bool) dst_bool[row] = 0u;
                             if (dst_i64) dst_i64[row] = 0LL;
-                        } else if (mode == TENZZA_STR_DYN_PREFIX_2COL) {
-                            dst_bool[row] =
-                                (nlen <= hlen && BytesEqDev(hptr, nptr, nlen)) ? 1u : 0u;
-                        } else if (mode == TENZZA_STR_DYN_SUFFIX_2COL) {
-                            dst_bool[row] =
-                                (nlen <= hlen && BytesEqDev(hptr + (hlen - nlen), nptr, nlen))
-                                    ? 1u
-                                    : 0u;
-                        } else if (mode == TENZZA_STR_DYN_CONTAINS_2COL) {
-                            dst_bool[row] =
-                                (FindNeedleBytePosDev(hptr, hlen, nptr, nlen) >= 0LL) ? 1u : 0u;
                         } else {
-                            const int64_t mpos = FindNeedleBytePosDev(hptr, hlen, nptr, nlen);
-                            dst_i64[row] =
-                                (mpos < 0LL)
-                                    ? 0LL
-                                    : (CountUtf8CodepointsDev(hptr, static_cast<uint32_t>(mpos)) +
-                                       1LL);
+                            const bool can_defer =
+                                (!hsp.is_fsst && !nsp.is_fsst && d_long_rows != nullptr &&
+                                 d_long_cnt != nullptr && nlen <= hlen &&
+                                 (((mode == TENZZA_STR_DYN_CONTAINS_2COL ||
+                                    mode == TENZZA_STR_DYN_STRPOS_2COL) &&
+                                   hlen >= kDynLongRowThresh) ||
+                                  ((mode == TENZZA_STR_DYN_PREFIX_2COL ||
+                                    mode == TENZZA_STR_DYN_SUFFIX_2COL) &&
+                                   nlen >= kDynLongRowThresh)));
+                            bool deferred = false;
+                            if (can_defer) {
+                                const uint32_t q = atomicAdd(d_long_cnt, 1u);
+                                if (q < kDynLongQueueCap) {
+                                    d_long_rows[q] = static_cast<uint32_t>(row);
+                                    if (dst_bool) dst_bool[row] = 0u;
+                                    if (dst_i64) dst_i64[row] = 0LL;
+                                    deferred = true;
+                                }
+                            }
+                            if (!deferred) {
+                                if (mode == TENZZA_STR_DYN_PREFIX_2COL) {
+                                    dst_bool[row] =
+                                        (nlen <= hlen && BytesEqDev(hptr, nptr, nlen)) ? 1u : 0u;
+                                } else if (mode == TENZZA_STR_DYN_SUFFIX_2COL) {
+                                    dst_bool[row] =
+                                        (nlen <= hlen &&
+                                         BytesEqDev(hptr + (hlen - nlen), nptr, nlen))
+                                            ? 1u
+                                            : 0u;
+                                } else if (mode == TENZZA_STR_DYN_CONTAINS_2COL) {
+                                    dst_bool[row] =
+                                        (FindNeedleBytePosDev(hptr, hlen, nptr, nlen) >= 0LL)
+                                            ? 1u
+                                            : 0u;
+                                } else {
+                                    const int64_t mpos =
+                                        FindNeedleBytePosDev(hptr, hlen, nptr, nlen);
+                                    dst_i64[row] =
+                                        (mpos < 0LL)
+                                            ? 0LL
+                                            : (CountUtf8CodepointsDev(
+                                                   hptr, static_cast<uint32_t>(mpos)) +
+                                               1LL);
+                                }
+                            }
                         }
                     }
                 }
@@ -511,6 +546,140 @@ __global__ void DynamicBinaryStrPredKernel(ExtStrInputDev hay, ExtStrInputDev nd
     }
     if (l_null) atomicOr(&d_flags[0], 1u);
     if (l_unsup) atomicOr(&d_flags[1], kExtFlagUnsup);
+}
+
+// CTA-cooperative 8-byte SWAR predicate/STRPOS kernel for queued long outlier rows (>= 256B).
+// Returns immediately on cycle 1 when *d_long_cnt == 0 (zero extra host sync).
+__global__ void DynamicBinaryStrPredLongCtaKernel(
+    ExtStrInputDev hay, ExtStrInputDev ndl, uint8_t mode, const uint32_t *__restrict__ d_long_rows,
+    const uint32_t *__restrict__ d_long_cnt, uint8_t *__restrict__ dst_bool,
+    int64_t *__restrict__ dst_i64) {
+    const uint32_t raw_cnt = *d_long_cnt;
+    if (raw_cnt == 0u) return;
+    const uint32_t n_long = (raw_cnt < kDynLongQueueCap) ? raw_cnt : kDynLongQueueCap;
+
+    __shared__ uint32_t s_min_pos;
+    __shared__ uint32_t s_cp[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+
+    for (uint32_t q = blockIdx.x; q < n_long; q += gridDim.x) {
+        const uint64_t row = static_cast<uint64_t>(d_long_rows[q]);
+        ExtStrRowRawOrFsst hsp{}, nsp{};
+        const bool ok = ReadExtStrRowSpanDev(hay, row, hsp) && ReadExtStrRowSpanDev(ndl, row, nsp);
+        if (!ok || hsp.is_fsst || nsp.is_fsst) continue;
+        const uint8_t *hptr = hsp.ptr;
+        const uint8_t *nptr = nsp.ptr;
+        const uint32_t hlen = hsp.len;
+        const uint32_t nlen = nsp.len;
+        if (nlen == 0u || nlen > hlen) continue;
+
+        if (mode == TENZZA_STR_DYN_PREFIX_2COL || mode == TENZZA_STR_DYN_SUFFIX_2COL) {
+            if (tid == 0u) s_min_pos = 0u;
+            __syncthreads();
+            const uint8_t *hp = (mode == TENZZA_STR_DYN_SUFFIX_2COL) ? (hptr + (hlen - nlen)) : hptr;
+            uint32_t diff = 0u;
+            const uint32_t body8 = nlen & ~7u;
+            for (uint32_t j = tid * 8u; j < body8; j += kBlockThreads * 8u) {
+                if (DynReadU64(hp + j) != DynReadU64(nptr + j)) {
+                    diff = 1u;
+                    break;
+                }
+            }
+            if (diff == 0u) {
+                for (uint32_t j = body8 + tid; j < nlen; j += kBlockThreads) {
+                    if (hp[j] != nptr[j]) {
+                        diff = 1u;
+                        break;
+                    }
+                }
+            }
+            if (diff != 0u) atomicOr(&s_min_pos, 1u);
+            __syncthreads();
+            if (tid == 0u && dst_bool != nullptr) dst_bool[row] = (s_min_pos == 0u) ? 1u : 0u;
+            __syncthreads();
+            continue;
+        }
+
+        if (tid == 0u) s_min_pos = 0xFFFFFFFFu;
+        __syncthreads();
+        const uint32_t scan_end = hlen - nlen + 1u;
+        const uint8_t n0 = nptr[0];
+        const uint8_t nlast = nptr[nlen - 1u];
+        const uint32_t mid_len = (nlen >= 2u) ? (nlen - 2u) : 0u;
+        const uint64_t splat0 = static_cast<uint64_t>(n0) * 0x0101010101010101ULL;
+        constexpr uint32_t kChunkStride = kBlockThreads * 8u;
+
+        for (uint32_t base = 0u; base < scan_end; base += kChunkStride) {
+            const uint32_t p0 = base + tid * 8u;
+            uint32_t my_hit = 0xFFFFFFFFu;
+            if (p0 < scan_end) {
+                if (p0 + 8u <= scan_end) {
+                    uint64_t m = DynSwarEqZeroMask(DynReadU64(hptr + p0) ^ splat0);
+                    while (m != 0ULL) {
+                        const uint32_t bit =
+                            static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+                        m &= (m - 1ULL);
+                        const uint32_t cand = p0 + (bit >> 3u);
+                        if (nlen == 1u ||
+                            (hptr[cand + nlen - 1u] == nlast &&
+                             (mid_len == 0u || BytesEqDev(hptr + cand + 1u, nptr + 1u, mid_len)))) {
+                            my_hit = cand;
+                            break;
+                        }
+                    }
+                } else {
+                    for (uint32_t cand = p0; cand < scan_end; ++cand) {
+                        if (hptr[cand] == n0 &&
+                            (nlen == 1u ||
+                             (hptr[cand + nlen - 1u] == nlast &&
+                              (mid_len == 0u || BytesEqDev(hptr + cand + 1u, nptr + 1u, mid_len))))) {
+                            my_hit = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (my_hit != 0xFFFFFFFFu) atomicMin(&s_min_pos, my_hit);
+            __syncthreads();
+            if (s_min_pos != 0xFFFFFFFFu) break;
+        }
+
+        const uint32_t hit = s_min_pos;
+        if (mode == TENZZA_STR_DYN_CONTAINS_2COL) {
+            if (tid == 0u && dst_bool != nullptr) dst_bool[row] = (hit != 0xFFFFFFFFu) ? 1u : 0u;
+            __syncthreads();
+        } else {
+            if (hit == 0xFFFFFFFFu) {
+                if (tid == 0u && dst_i64 != nullptr) dst_i64[row] = 0LL;
+                __syncthreads();
+            } else {
+                uint32_t lcp = 0u;
+                const uint32_t body8 = hit & ~7u;
+                for (uint32_t off = tid * 8u; off < body8; off += kBlockThreads * 8u) {
+                    const uint64_t w = DynReadU64(hptr + off);
+                    if ((w & 0x8080808080808080ULL) == 0ULL) {
+                        lcp += 8u;
+                    } else {
+                        const uint64_t cont = ((~w) << 1u) & w & 0x8080808080808080ULL;
+                        lcp += 8u - static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(cont)));
+                    }
+                }
+                for (uint32_t off = body8 + tid; off < hit; off += kBlockThreads) {
+                    if ((hptr[off] & 0xC0u) != 0x80u) ++lcp;
+                }
+                s_cp[tid] = lcp;
+                __syncthreads();
+                for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+                    if (tid < s) s_cp[tid] += s_cp[tid + s];
+                    __syncthreads();
+                }
+                if (tid == 0u && dst_i64 != nullptr) {
+                    dst_i64[row] = static_cast<int64_t>(s_cp[0]) + 1LL;
+                }
+                __syncthreads();
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +784,199 @@ __global__ void DynamicSliceCopyKernel(ExtStrInputDev src, const uint32_t *__res
         const uint32_t len = d_row_len[row];
         if (len == 0u) continue;
         CopyExtStrRowSliceDev(src, row, d_rel_off[row], len, dst_chars + dst_offsets[row]);
+    }
+}
+
+__device__ __forceinline__ uint64_t DynBucketizeDstRow(const uint32_t *dst_offsets,
+                                                       uint64_t lo_row, uint64_t hi_row,
+                                                       uint32_t byte_pos) {
+    uint64_t lo = lo_row;
+    uint64_t hi = hi_row + 1ULL;
+    while (lo < hi) {
+        const uint64_t mid = lo + ((hi - lo) >> 1u);
+        if (dst_offsets[mid] <= byte_pos) lo = mid + 1ULL;
+        else hi = mid;
+    }
+    return (lo > lo_row) ? (lo - 1ULL) : lo_row;
+}
+
+__device__ __forceinline__ void DynCoopCopyBytesBulk(uint8_t *__restrict__ dst,
+                                                     const uint8_t *__restrict__ src, uint32_t len,
+                                                     uint32_t tid) {
+    if (len < 32u) {
+        for (uint32_t i = tid; i < len; i += kBlockThreads) dst[i] = src[i];
+        return;
+    }
+    const uint32_t head =
+        static_cast<uint32_t>((8u - (reinterpret_cast<uintptr_t>(dst) & 7u)) & 7u);
+    if (tid < head) dst[tid] = src[tid];
+    const uint32_t rem = len - head;
+    const uint32_t body_bytes = rem & ~7u;
+    for (uint32_t off = tid * 8u; off < body_bytes; off += kBlockThreads * 8u) {
+        uint64_t w8 = 0ULL;
+        __builtin_memcpy(&w8, src + head + off, 8u);
+        *reinterpret_cast<uint64_t *>(dst + head + off) = w8;
+    }
+    const uint32_t tail_off = head + body_bytes;
+    const uint32_t tail_len = len - tail_off;
+    if (tid < tail_len) dst[tail_off + tid] = src[tail_off + tid];
+}
+
+__global__ void DynamicSliceCopyByteTiledKernel(
+    ExtStrInputDev src, const uint32_t *__restrict__ d_rel_off,
+    const uint32_t *__restrict__ dst_offsets, const uint32_t *__restrict__ d_row_len,
+    uint64_t row_count, uint64_t total_bytes, uint8_t *__restrict__ dst_chars) {
+    __shared__ uint64_t s_row_lo;
+    __shared__ uint64_t s_row_hi;
+    __shared__ uint32_t s_dst_off[kDynCopySmemRows + 1u];
+    __shared__ uint32_t s_long_idx[32];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_long_ovf;
+
+    if (row_count == 0ULL || total_bytes == 0ULL) return;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t num_tiles =
+        (total_bytes + static_cast<uint64_t>(kDynCopyTileBytes) - 1ULL) / kDynCopyTileBytes;
+
+    for (uint64_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const uint64_t tile_b0 = t * static_cast<uint64_t>(kDynCopyTileBytes);
+        const uint64_t tile_b1 =
+            (static_cast<uint64_t>(kDynCopyTileBytes) < total_bytes - tile_b0)
+                ? (tile_b0 + static_cast<uint64_t>(kDynCopyTileBytes))
+                : total_bytes;
+
+        __syncthreads();
+        if (tid == 0u) {
+            s_row_lo = DynBucketizeDstRow(dst_offsets, 0ULL, row_count - 1ULL,
+                                          static_cast<uint32_t>(tile_b0));
+        } else if (tid == 1u) {
+            s_row_hi = DynBucketizeDstRow(dst_offsets, 0ULL, row_count - 1ULL,
+                                          static_cast<uint32_t>(tile_b1 - 1ULL));
+        }
+        __syncthreads();
+
+        const uint64_t r_lo = s_row_lo;
+        const uint64_t r_hi = s_row_hi;
+        if (r_lo >= row_count || r_hi >= row_count || r_lo > r_hi) continue;
+
+        const uint64_t tile_rows = r_hi - r_lo + 1ULL;
+        const uint32_t tb0_u32 = static_cast<uint32_t>(tile_b0);
+        const uint32_t tb1_u32 = static_cast<uint32_t>(tile_b1);
+        if (tile_rows == 1ULL) {
+            const uint32_t d0 = dst_offsets[r_lo];
+            ExtStrRowRawOrFsst sp{};
+            if (ReadExtStrRowSpanDev(src, r_lo, sp)) {
+                if (!sp.is_fsst) {
+                    const uint32_t src_off = d_rel_off[r_lo] + (tb0_u32 - d0);
+                    DynCoopCopyBytesBulk(dst_chars + tile_b0, sp.ptr + src_off,
+                                         static_cast<uint32_t>(tile_b1 - tile_b0), tid);
+                } else if (tid == 0u && d0 >= tb0_u32 && d0 < tb1_u32) {
+                    CopyExtStrRowSliceDev(src, r_lo, d_rel_off[r_lo], d_row_len[r_lo],
+                                          dst_chars + d0);
+                }
+            }
+            continue;
+        }
+
+        if (tile_rows > 2048ULL) {
+            for (uint64_t pos = tile_b0 + static_cast<uint64_t>(tid) * 16ULL; pos < tile_b1;
+                 pos += static_cast<uint64_t>(kBlockThreads) * 16ULL) {
+                const uint64_t chunk_end = (pos + 16ULL < tile_b1) ? (pos + 16ULL) : tile_b1;
+                uint64_t cur_p = pos;
+                while (cur_p < chunk_end) {
+                    const uint64_t r = DynBucketizeDstRow(
+                        dst_offsets, r_lo, r_hi, static_cast<uint32_t>(cur_p));
+                    const uint32_t d0 = dst_offsets[r];
+                    const uint32_t d1 = dst_offsets[r + 1ULL];
+                    const uint32_t seg_end =
+                        (static_cast<uint64_t>(d1) < chunk_end) ? d1 : static_cast<uint32_t>(chunk_end);
+                    if (seg_end <= static_cast<uint32_t>(cur_p)) break;
+                    ExtStrRowRawOrFsst sp{};
+                    if (ReadExtStrRowSpanDev(src, r, sp)) {
+                        if (!sp.is_fsst) {
+                            const uint32_t clen = seg_end - static_cast<uint32_t>(cur_p);
+                            CopyBytesSimple(
+                                dst_chars + cur_p,
+                                sp.ptr + d_rel_off[r] + (static_cast<uint32_t>(cur_p) - d0), clen);
+                        } else if (static_cast<uint32_t>(cur_p) == d0) {
+                            CopyExtStrRowSliceDev(src, r, d_rel_off[r], d_row_len[r], dst_chars + d0);
+                        }
+                    }
+                    cur_p = static_cast<uint64_t>(seg_end);
+                }
+            }
+            continue;
+        }
+
+        for (uint64_t rb = r_lo; rb <= r_hi; rb += kDynCopySmemRows) {
+            const uint32_t batch_rows = static_cast<uint32_t>(
+                (static_cast<uint64_t>(kDynCopySmemRows) < (r_hi - rb + 1ULL))
+                    ? static_cast<uint64_t>(kDynCopySmemRows)
+                    : (r_hi - rb + 1ULL));
+            for (uint32_t i = tid; i <= batch_rows; i += kBlockThreads) {
+                s_dst_off[i] = dst_offsets[rb + static_cast<uint64_t>(i)];
+            }
+            if (tid == 0u) {
+                s_long_cnt = 0u;
+                s_long_ovf = 0u;
+            }
+            __syncthreads();
+
+            for (uint32_t i = tid; i < batch_rows; i += kBlockThreads) {
+                const uint32_t d0 = s_dst_off[i];
+                const uint32_t d1 = s_dst_off[i + 1u];
+                const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                if (out_lo >= out_hi) continue;
+                const uint32_t len = out_hi - out_lo;
+                if (len >= kDynLongRowThresh) {
+                    const uint32_t lpos = atomicAdd(&s_long_cnt, 1u);
+                    if (lpos < 32u) s_long_idx[lpos] = i;
+                    else atomicOr(&s_long_ovf, 1u);
+                } else {
+                    const uint64_t r = rb + static_cast<uint64_t>(i);
+                    ExtStrRowRawOrFsst sp{};
+                    if (ReadExtStrRowSpanDev(src, r, sp)) {
+                        if (!sp.is_fsst) {
+                            CopyBytesSimple(dst_chars + out_lo,
+                                            sp.ptr + d_rel_off[r] + (out_lo - d0), len);
+                        } else if (d0 >= tb0_u32 && d0 < tb1_u32) {
+                            CopyExtStrRowSliceDev(src, r, d_rel_off[r], d_row_len[r], dst_chars + d0);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            const uint32_t n_long = s_long_cnt;
+            if (n_long > 0u) {
+                auto do_long = [&](uint32_t i) {
+                    const uint32_t d0 = s_dst_off[i];
+                    const uint32_t d1 = s_dst_off[i + 1u];
+                    const uint32_t out_lo = (d0 > tb0_u32) ? d0 : tb0_u32;
+                    const uint32_t out_hi = (d1 < tb1_u32) ? d1 : tb1_u32;
+                    if (out_lo >= out_hi || (out_hi - out_lo) < kDynLongRowThresh) return;
+                    const uint64_t r = rb + static_cast<uint64_t>(i);
+                    ExtStrRowRawOrFsst sp{};
+                    if (ReadExtStrRowSpanDev(src, r, sp)) {
+                        if (!sp.is_fsst) {
+                            DynCoopCopyBytesBulk(dst_chars + out_lo,
+                                                 sp.ptr + d_rel_off[r] + (out_lo - d0),
+                                                 out_hi - out_lo, tid);
+                        } else if (tid == 0u && d0 >= tb0_u32 && d0 < tb1_u32) {
+                            CopyExtStrRowSliceDev(src, r, d_rel_off[r], d_row_len[r],
+                                                  dst_chars + d0);
+                        }
+                    }
+                };
+                if (s_long_ovf == 0u) {
+                    for (uint32_t k = 0u; k < n_long; ++k) do_long(s_long_idx[k]);
+                } else {
+                    for (uint32_t i = 0u; i < batch_rows; ++i) do_long(i);
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -1289,10 +1651,13 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
 
-        const size_t need = kScratchAlign;
+        size_t need = kScratchAlign * 2u;
+        if (!AddAligned(need, static_cast<size_t>(kDynLongQueueCap), sizeof(uint32_t))) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
         DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
-            tenzza::runtime::arena_pool::ExecLane::FAST, need, device_id);
+            LaneForBytes(need), need, device_id);
         if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) {
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
@@ -1302,10 +1667,13 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
 
         BumpAlloc ba(sc.d_base(), sc.d_cap());
         auto *d_meta = ba.Alloc<DynStringMeasureMeta>(1u);
-        if (!d_meta) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        auto *d_long_cnt = ba.Alloc<uint32_t>(1u);
+        auto *d_long_rows = ba.Alloc<uint32_t>(kDynLongQueueCap);
+        if (!d_meta || !d_long_cnt || !d_long_rows) return TENZZA_STRING_ERR_DEVICE_ALLOC;
 
         guard.dirty = true;
-        if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream))) {
+        if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
+            HipFail(hipMemsetAsync(d_long_cnt, 0, sizeof(uint32_t), stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const uint32_t grid = GridBlocksFor(total_rows);
@@ -1316,20 +1684,23 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
         if (!hay_fsst && !ndl_fsst) {
             DynamicBinaryStrPredKernel<false, false><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, ndl_dev, d_filter_bits, mode, total_rows, dst_b, dst_i,
-                b_valid.As<uint64_t>(), d_meta->flags);
+                b_valid.As<uint64_t>(), d_meta->flags, d_long_rows, d_long_cnt);
         } else if (hay_fsst && !ndl_fsst) {
             DynamicBinaryStrPredKernel<true, false><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, ndl_dev, d_filter_bits, mode, total_rows, dst_b, dst_i,
-                b_valid.As<uint64_t>(), d_meta->flags);
+                b_valid.As<uint64_t>(), d_meta->flags, d_long_rows, d_long_cnt);
         } else if (!hay_fsst && ndl_fsst) {
             DynamicBinaryStrPredKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, ndl_dev, d_filter_bits, mode, total_rows, dst_b, dst_i,
-                b_valid.As<uint64_t>(), d_meta->flags);
+                b_valid.As<uint64_t>(), d_meta->flags, d_long_rows, d_long_cnt);
         } else {
             DynamicBinaryStrPredKernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, ndl_dev, d_filter_bits, mode, total_rows, dst_b, dst_i,
-                b_valid.As<uint64_t>(), d_meta->flags);
+                b_valid.As<uint64_t>(), d_meta->flags, d_long_rows, d_long_cnt);
         }
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        DynamicBinaryStrPredLongCtaKernel<<<256u, kBlockThreads, 0, stream>>>(
+            src_dev, ndl_dev, mode, d_long_rows, d_long_cnt, dst_b, dst_i);
 
         auto *hm = reinterpret_cast<DynStringMeasureMeta *>(sc.h_meta());
         if (HipFail(hipGetLastError()) ||
@@ -1503,8 +1874,13 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
     if (total_bytes > 0ULL) {
         guard.dirty = true;
         if (is_slice_op) {
-            DynamicSliceCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_rel_off, d_offsets, d_row_len, total_rows, b_data.As<uint8_t>());
+            const uint64_t n_tiles =
+                (total_bytes + static_cast<uint64_t>(kDynCopyTileBytes) - 1ULL) / kDynCopyTileBytes;
+            const uint32_t tgrid = static_cast<uint32_t>(
+                n_tiles > 4096ULL ? 4096ULL : (n_tiles == 0ULL ? 1ULL : n_tiles));
+            DynamicSliceCopyByteTiledKernel<<<tgrid, kBlockThreads, 0, stream>>>(
+                src_dev, d_rel_off, d_offsets, d_row_len, total_rows, total_bytes,
+                b_data.As<uint8_t>());
         } else if (mode == TENZZA_STR_DYN_REVERSE) {
             if (!src_fsst) {
                 DynamicReverseCopyKernel<false><<<grid, kBlockThreads, 0, stream>>>(
