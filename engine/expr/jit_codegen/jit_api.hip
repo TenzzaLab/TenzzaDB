@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Public C ABI entrypoints for StageIR Expression JIT + EXPR_PROJECT GPU executor.
 // Exports: tenzza_expr_jit_compute_signature, tenzza_expr_jit_eval,
-//          tenzza_expr_jit_stats, tenzza_expr_jit_clear_cache.
+//          tenzza_expr_jit_stats, tenzza_expr_jit_clear_cache,
+//          tenzza_stage_exec_{post_agg_topk,hash_build,multi_sink}.
 // Detached from legacy structural_ir / jit_cache / cuda_hip_emitter / fused_agg_jit.
 
 #include "expr/expr_bytecode_vm.hpp"
@@ -328,3 +329,49 @@ extern "C" int32_t tenzza_expr_jit_stats(TenzzaExprJitStats *stats) {
 extern "C" void tenzza_expr_jit_clear_cache() {
     tenzza::jit::ClearStageRuntimeCache(tenzza::jit::ShouldClearJitDiskCacheOnClearCall());
 }
+
+#ifndef TENZZA_INTERNAL_EXPORT
+#if defined(__GNUC__) || defined(__clang__)
+#define TENZZA_INTERNAL_EXPORT __attribute__((visibility("default")))
+#else
+#define TENZZA_INTERNAL_EXPORT
+#endif
+#endif
+
+namespace {
+template <typename ResultT>
+inline int32_t FailClosedStageExec(const void *desc, ResultT *result_out) {
+    if (result_out != nullptr) {
+        std::memset(result_out, 0, sizeof(*result_out));
+        result_out->struct_size = static_cast<uint32_t>(sizeof(*result_out));
+    }
+    if (desc == nullptr || result_out == nullptr) {
+        if (result_out != nullptr) result_out->status = TENZZA_EXPR_ERR_INVALID_ARG;
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
+    result_out->status = TENZZA_EXPR_ERR_UNSUPPORTED;
+    return TENZZA_EXPR_ERR_UNSUPPORTED;
+}
+} // namespace
+
+extern "C" {
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_post_agg_topk(
+    const TenzzaStagePostAggTopkDesc *desc,
+    TenzzaStagePostAggTopkResult *result_out) {
+    return FailClosedStageExec(desc, result_out);
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_hash_build(
+    const TenzzaStageHashBuildDesc *desc,
+    TenzzaStageHashBuildResult *result_out) {
+    return FailClosedStageExec(desc, result_out);
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_multi_sink(
+    const TenzzaStageMultiSinkDesc *desc,
+    TenzzaStageMultiSinkResult *result_out) {
+    return FailClosedStageExec(desc, result_out);
+}
+
+} // extern "C"

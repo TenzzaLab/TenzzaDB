@@ -1355,3 +1355,51 @@ extern "C" const TenzzaColumnStoreAPI *tenzza_storage_column_store_api(void) {
     };
     return &api;
 }
+
+#ifndef TENZZA_INTERNAL_EXPORT
+#if defined(__GNUC__) || defined(__clang__)
+#define TENZZA_INTERNAL_EXPORT __attribute__((visibility("default")))
+#else
+#define TENZZA_INTERNAL_EXPORT
+#endif
+#endif
+
+extern "C" {
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_begin_rg_ingest(
+    const TenzzaStorageRgIngestBeginDesc *desc,
+    uint64_t *ingest_handle_out) {
+    if (ingest_handle_out != nullptr) *ingest_handle_out = 0ULL;
+    if (desc == nullptr || ingest_handle_out == nullptr) {
+        return TENZZA_ERR_INVALID_ARG;
+    }
+    return TENZZA_ERR_UNSUPPORTED;
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_publish_rg_chunk(
+    uint64_t ingest_handle,
+    const TenzzaStorageRgChunkPublishDesc *chunk) {
+    if (ingest_handle == 0ULL || chunk == nullptr) {
+        return TENZZA_ERR_INVALID_ARG;
+    }
+    return TENZZA_ERR_UNSUPPORTED;
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_commit_rg_ingest(
+    uint64_t ingest_handle,
+    uint8_t commit_flag,
+    TenzzaStorageRgIngestCommitResult *result_out) {
+    if (result_out != nullptr) {
+        std::memset(result_out, 0, sizeof(*result_out));
+        result_out->struct_size = static_cast<uint32_t>(sizeof(*result_out));
+    }
+    (void)commit_flag;
+    if (ingest_handle == 0ULL || result_out == nullptr) {
+        if (result_out != nullptr) result_out->status = TENZZA_ERR_INVALID_ARG;
+        return TENZZA_ERR_INVALID_ARG;
+    }
+    result_out->status = TENZZA_ERR_UNSUPPORTED;
+    return TENZZA_ERR_UNSUPPORTED;
+}
+
+} // extern "C"

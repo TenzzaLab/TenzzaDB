@@ -492,39 +492,10 @@ int32_t tenzza_parquet_decode_page_batch(const TenzzaParquetPageDecodeReq *pages
 extern "C" {
 
 // ============================================================================
-// Phase 4 Additive Pure-C11 Fail-Closed Stubs (8 symbols; 191 -> 199 lockstep)
-// Non-scheduler stubs are relocated into their owning runtime/storage/expr TUs
-// in follow-up wiring while preserving exact 199-export ABI parity here.
+// Phase 4 Additive Pure-C11 Fail-Closed Stubs (6 symbols: 3 storage + 3 stage)
+// Scheduler & UMA stubs live in metal_gpu_scheduler.mm and metal_memory.mm;
+// remaining storage/stage stubs keep exact 199-export Metal ABI parity here.
 // ============================================================================
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
-    uint64_t handle,
-    const TenzzaGpuSchedulerStageReq *req,
-    TenzzaGpuSchedulerStageResult *out) {
-    if (out != nullptr) {
-        std::memset(out, 0, sizeof(*out));
-        out->struct_size = static_cast<uint32_t>(sizeof(*out));
-    }
-    if (req == nullptr || out == nullptr) {
-        if (out != nullptr) out->status = TENZZA_PRIM_ERR_INVALID_ARG;
-        return TENZZA_PRIM_ERR_INVALID_ARG;
-    }
-    (void)handle;
-    out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
-    return TENZZA_PRIM_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_device_wrap_host_uma(void *host_ptr,
-                                                           uint64_t bytes,
-                                                           int32_t device_id,
-                                                           void **d_ptr_out) {
-    if (d_ptr_out != nullptr) *d_ptr_out = nullptr;
-    if (host_ptr == nullptr || d_ptr_out == nullptr || bytes == 0ULL) {
-        return TENZZA_PRIM_ERR_INVALID_ARG;
-    }
-    (void)device_id;
-    return TENZZA_PRIM_ERR_UNSUPPORTED;
-}
 
 TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_begin_rg_ingest(
     const TenzzaStorageRgIngestBeginDesc *desc,

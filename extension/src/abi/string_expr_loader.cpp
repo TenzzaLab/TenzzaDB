@@ -171,6 +171,9 @@ struct ApiLoaderState {
     TenzzaExprJitEvalAccessorFn expr_jit_eval;
     TenzzaExprJitStatsAccessorFn expr_jit_stats;
     TenzzaExprJitClearCacheAccessorFn expr_jit_clear_cache;
+    TenzzaStageExecPostAggTopkAccessorFn stage_exec_post_agg_topk;
+    TenzzaStageExecHashBuildAccessorFn stage_exec_hash_build;
+    TenzzaStageExecMultiSinkAccessorFn stage_exec_multi_sink;
     TenzzaStringPackShortKey128AccessorFn string_pack_short_key128;
 
     ApiLoaderState()
@@ -184,6 +187,9 @@ struct ApiLoaderState {
           expr_jit_eval(nullptr),
           expr_jit_stats(nullptr),
           expr_jit_clear_cache(nullptr),
+          stage_exec_post_agg_topk(nullptr),
+          stage_exec_hash_build(nullptr),
+          stage_exec_multi_sink(nullptr),
           string_pack_short_key128(nullptr) {}
 };
 
@@ -217,6 +223,9 @@ void LoadApiLocked(ApiLoaderState &state) {
     state.expr_jit_eval = nullptr;
     state.expr_jit_stats = nullptr;
     state.expr_jit_clear_cache = nullptr;
+    state.stage_exec_post_agg_topk = nullptr;
+    state.stage_exec_hash_build = nullptr;
+    state.stage_exec_multi_sink = nullptr;
     state.string_pack_short_key128 = nullptr;
     state.initialized = true;
     g_string_expr_engine_loaded.store(false, std::memory_order_release);
@@ -332,6 +341,12 @@ void LoadApiLocked(ApiLoaderState &state) {
         loaded, "tenzza_expr_jit_stats");
     state.expr_jit_clear_cache = ResolveSym<TenzzaExprJitClearCacheAccessorFn>(
         loaded, "tenzza_expr_jit_clear_cache");
+    state.stage_exec_post_agg_topk = ResolveSym<TenzzaStageExecPostAggTopkAccessorFn>(
+        loaded, "tenzza_stage_exec_post_agg_topk");
+    state.stage_exec_hash_build = ResolveSym<TenzzaStageExecHashBuildAccessorFn>(
+        loaded, "tenzza_stage_exec_hash_build");
+    state.stage_exec_multi_sink = ResolveSym<TenzzaStageExecMultiSinkAccessorFn>(
+        loaded, "tenzza_stage_exec_multi_sink");
 
     if (state.table.expr_abi_version_fn != nullptr) {
         state.table.expr_abi_version = state.table.expr_abi_version_fn();
@@ -528,6 +543,33 @@ TenzzaExprJitClearCacheAccessorFn GetExprJitClearCacheFn() {
         LoadApiLocked(state);
     }
     return state.expr_jit_clear_cache;
+}
+
+TenzzaStageExecPostAggTopkAccessorFn GetStageExecPostAggTopkFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.stage_exec_post_agg_topk;
+}
+
+TenzzaStageExecHashBuildAccessorFn GetStageExecHashBuildFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.stage_exec_hash_build;
+}
+
+TenzzaStageExecMultiSinkAccessorFn GetStageExecMultiSinkFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.stage_exec_multi_sink;
 }
 
 TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn() {

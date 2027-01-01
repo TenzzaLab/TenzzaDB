@@ -63,6 +63,16 @@ typedef int32_t (*TenzzaExprJitEvalAccessorFn)(const TenzzaExprProgramDesc *prog
 typedef int32_t (*TenzzaExprJitStatsAccessorFn)(TenzzaExprJitStats *stats_out);
 typedef void (*TenzzaExprJitClearCacheAccessorFn)(void);
 
+typedef int32_t (*TenzzaStageExecPostAggTopkAccessorFn)(
+    const TenzzaStagePostAggTopkDesc *desc,
+    TenzzaStagePostAggTopkResult *result_out);
+typedef int32_t (*TenzzaStageExecHashBuildAccessorFn)(
+    const TenzzaStageHashBuildDesc *desc,
+    TenzzaStageHashBuildResult *result_out);
+typedef int32_t (*TenzzaStageExecMultiSinkAccessorFn)(
+    const TenzzaStageMultiSinkDesc *desc,
+    TenzzaStageMultiSinkResult *result_out);
+
 typedef int32_t (*TenzzaStringPackShortKey128AccessorFn)(const TenzzaColumnView *str_col,
                                                          const uint64_t *d_filter_bits_or_null,
                                                          uint64_t *d_out_hi,
@@ -84,6 +94,9 @@ TenzzaExprEvalTinyAluAccessorFn GetExprEvalTinyAluFn();
 TenzzaExprJitEvalAccessorFn GetExprJitEvalFn();
 TenzzaExprJitStatsAccessorFn GetExprJitStatsFn();
 TenzzaExprJitClearCacheAccessorFn GetExprJitClearCacheFn();
+TenzzaStageExecPostAggTopkAccessorFn GetStageExecPostAggTopkFn();
+TenzzaStageExecHashBuildAccessorFn GetStageExecHashBuildFn();
+TenzzaStageExecMultiSinkAccessorFn GetStageExecMultiSinkFn();
 TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn();
 
 inline bool ValidateRegexNfaWithEngine(const std::string &pat, const std::string *rew,

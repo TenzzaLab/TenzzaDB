@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Apple Silicon Metal UMA Backend for TenzzaDB GPU-Based Scheduler (7 C ABI exports).
+// Apple Silicon Metal UMA Backend for TenzzaDB GPU-Based Scheduler (8 C ABI exports).
 // Supports all 12 standalone `.tzdb` inner codecs, all 6 TzdbSubPageLayoutKind layouts,
 // compressed outer frames (LZ4_RAW/RANS_32/LZ4_RANS/ZSTD), optional E3 predicates,
 // DuckDB 1.3.0 exact aggregates, and deterministic Top-N (`limit_k > 0`) sorting.
@@ -2458,6 +2458,22 @@ int32_t tenzza_gpu_scheduler_exec_scan_agg(uint64_t handle,
     result_out->stats = qstats;
     result_out->status = TENZZA_PRIM_OK;
     return TENZZA_PRIM_OK;
+}
+
+int32_t tenzza_gpu_scheduler_exec_stage(uint64_t handle,
+                                        const TenzzaGpuSchedulerStageReq *req,
+                                        TenzzaGpuSchedulerStageResult *out) {
+    if (out != nullptr) {
+        std::memset(out, 0, sizeof(*out));
+        out->struct_size = static_cast<uint32_t>(sizeof(*out));
+    }
+    if (req == nullptr || out == nullptr) {
+        if (out != nullptr) out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+    (void)handle;
+    out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
+    return TENZZA_PRIM_ERR_UNSUPPORTED;
 }
 
 } // extern "C"

@@ -155,7 +155,7 @@ struct PrimitivesApiTable {
     // M3 Fast Pinned D2H Batch Transfer (1 symbol)
     decltype(&tenzza_memcpy_d2h_pinned_batch) memcpy_d2h_pinned_batch;
 
-    // GPU-Based Scheduler (7 symbols)
+    // GPU-Based Scheduler (8 symbols)
     decltype(&tenzza_gpu_scheduler_probe) gpu_scheduler_probe;
     decltype(&tenzza_gpu_scheduler_create) gpu_scheduler_create;
     decltype(&tenzza_gpu_scheduler_destroy) gpu_scheduler_destroy;
@@ -163,6 +163,15 @@ struct PrimitivesApiTable {
     decltype(&tenzza_gpu_scheduler_exec_sip_probe) gpu_scheduler_exec_sip_probe;
     decltype(&tenzza_gpu_scheduler_exec_spill_agg) gpu_scheduler_exec_spill_agg;
     decltype(&tenzza_gpu_scheduler_stats) gpu_scheduler_stats;
+    decltype(&tenzza_gpu_scheduler_exec_stage) gpu_scheduler_exec_stage;
+
+    // UMA Zero-Copy Host Wrapping (1 symbol)
+    decltype(&tenzza_device_wrap_host_uma) device_wrap_host_uma;
+
+    // Stream-While-Populate RG Ingestion (3 symbols)
+    decltype(&tenzza_storage_begin_rg_ingest) storage_begin_rg_ingest;
+    decltype(&tenzza_storage_publish_rg_chunk) storage_publish_rg_chunk;
+    decltype(&tenzza_storage_commit_rg_ingest) storage_commit_rg_ingest;
 
     PrimitivesApiTable()
         : library_loaded(false),
@@ -241,7 +250,12 @@ struct PrimitivesApiTable {
           gpu_scheduler_exec_scan_agg(nullptr),
           gpu_scheduler_exec_sip_probe(nullptr),
           gpu_scheduler_exec_spill_agg(nullptr),
-          gpu_scheduler_stats(nullptr) {}
+          gpu_scheduler_stats(nullptr),
+          gpu_scheduler_exec_stage(nullptr),
+          device_wrap_host_uma(nullptr),
+          storage_begin_rg_ingest(nullptr),
+          storage_publish_rg_chunk(nullptr),
+          storage_commit_rg_ingest(nullptr) {}
 
     bool HasDeviceMemoryApi() const {
         return library_loaded && device_alloc != nullptr && device_free != nullptr &&
@@ -317,6 +331,20 @@ struct PrimitivesApiTable {
                gpu_scheduler_exec_sip_probe != nullptr &&
                gpu_scheduler_exec_spill_agg != nullptr &&
                gpu_scheduler_stats != nullptr;
+    }
+
+    bool HasGpuSchedulerStageApi() const {
+        return HasGpuSchedulerApi() && gpu_scheduler_exec_stage != nullptr;
+    }
+
+    bool HasDeviceWrapHostUmaApi() const {
+        return library_loaded && device_wrap_host_uma != nullptr;
+    }
+
+    bool HasStorageRgIngestApi() const {
+        return library_loaded && storage_begin_rg_ingest != nullptr &&
+               storage_publish_rg_chunk != nullptr &&
+               storage_commit_rg_ingest != nullptr;
     }
 };
 

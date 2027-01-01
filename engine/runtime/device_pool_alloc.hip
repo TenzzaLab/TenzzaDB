@@ -709,3 +709,15 @@ extern "C" int32_t tenzza_device_vram_stats(uint64_t *live_bytes_out,
     tenzza::runtime::GetGlobalDeviceVramStats(live_bytes_out, peak_bytes_out);
     return TENZZA_PRIM_OK;
 }
+
+extern "C" TENZZA_INTERNAL_EXPORT int32_t tenzza_device_wrap_host_uma(void *host_ptr,
+                                                                      uint64_t bytes,
+                                                                      int32_t device_id,
+                                                                      void **d_ptr_out) {
+    if (d_ptr_out != nullptr) *d_ptr_out = nullptr;
+    if (host_ptr == nullptr || d_ptr_out == nullptr || bytes == 0ULL) {
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+    (void)device_id;
+    return TENZZA_PRIM_ERR_UNSUPPORTED;
+}

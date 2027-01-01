@@ -239,7 +239,7 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
         ResolveSym<decltype(state.table.memcpy_d2h_pinned_batch)>(
             loaded, "tenzza_memcpy_d2h_pinned_batch");
 
-    // GPU-Based Scheduler (7 symbols)
+    // GPU-Based Scheduler (8 symbols)
     state.table.gpu_scheduler_probe = ResolveSym<decltype(state.table.gpu_scheduler_probe)>(
         loaded, "tenzza_gpu_scheduler_probe");
     state.table.gpu_scheduler_create = ResolveSym<decltype(state.table.gpu_scheduler_create)>(
@@ -257,6 +257,24 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
             loaded, "tenzza_gpu_scheduler_exec_spill_agg");
     state.table.gpu_scheduler_stats = ResolveSym<decltype(state.table.gpu_scheduler_stats)>(
         loaded, "tenzza_gpu_scheduler_stats");
+    state.table.gpu_scheduler_exec_stage =
+        ResolveSym<decltype(state.table.gpu_scheduler_exec_stage)>(
+            loaded, "tenzza_gpu_scheduler_exec_stage");
+
+    // UMA Zero-Copy Host Wrapping (1 symbol)
+    state.table.device_wrap_host_uma = ResolveSym<decltype(state.table.device_wrap_host_uma)>(
+        loaded, "tenzza_device_wrap_host_uma");
+
+    // Stream-While-Populate RG Ingestion (3 symbols)
+    state.table.storage_begin_rg_ingest =
+        ResolveSym<decltype(state.table.storage_begin_rg_ingest)>(
+            loaded, "tenzza_storage_begin_rg_ingest");
+    state.table.storage_publish_rg_chunk =
+        ResolveSym<decltype(state.table.storage_publish_rg_chunk)>(
+            loaded, "tenzza_storage_publish_rg_chunk");
+    state.table.storage_commit_rg_ingest =
+        ResolveSym<decltype(state.table.storage_commit_rg_ingest)>(
+            loaded, "tenzza_storage_commit_rg_ingest");
 
     g_primitives_engine_loaded.store(true, std::memory_order_release);
 #endif

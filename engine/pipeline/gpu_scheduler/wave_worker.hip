@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GPU-Based Scheduler Pure-C11 Exports (7 symbols) & Handle Lifecycle Registry.
+// GPU-Based Scheduler Pure-C11 Exports (8 symbols) & Handle Lifecycle Registry.
 // Delegates `exec_scan_agg`, `exec_sip_probe`, and `exec_spill_agg` into dedicated
 // wave-worker TUs (`scan_agg_wave.hip`, `sip_probe_wave.hip`, `spill_agg_wave.hip`)
 // keeping every TU well below the 1,500 LOC soft cap while retaining `probe`/
@@ -13,8 +13,6 @@
 #include "runtime/memory_arbitrator.hpp"
 #include "runtime/primitives_internal.hpp"
 #include "runtime/stream_scoped_buf.hpp"
-#include "tenzza_expr_api.h"
-#include "tenzza_storage_api.h"
 
 #include <algorithm>
 #include <atomic>
@@ -301,9 +299,7 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_scan_agg(
 }
 
 // ============================================================================
-// Phase 4 Additive Pure-C11 Fail-Closed Stubs (8 symbols; 191 -> 199 lockstep)
-// Non-scheduler stubs are relocated into their owning runtime/storage/expr TUs
-// in follow-up wiring while preserving exact 199-export ABI parity here.
+// GPU-Based Scheduler Stage Execution Entrypoint (8th scheduler symbol)
 // ============================================================================
 
 TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
@@ -321,99 +317,6 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_gpu_scheduler_exec_stage(
     (void)handle;
     out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
     return TENZZA_PRIM_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_device_wrap_host_uma(void *host_ptr,
-                                                           uint64_t bytes,
-                                                           int32_t device_id,
-                                                           void **d_ptr_out) {
-    if (d_ptr_out != nullptr) *d_ptr_out = nullptr;
-    if (host_ptr == nullptr || d_ptr_out == nullptr || bytes == 0ULL) {
-        return TENZZA_PRIM_ERR_INVALID_ARG;
-    }
-    (void)device_id;
-    return TENZZA_PRIM_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_begin_rg_ingest(
-    const TenzzaStorageRgIngestBeginDesc *desc,
-    uint64_t *ingest_handle_out) {
-    if (ingest_handle_out != nullptr) *ingest_handle_out = 0ULL;
-    if (desc == nullptr || ingest_handle_out == nullptr) {
-        return TENZZA_ERR_INVALID_ARG;
-    }
-    return TENZZA_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_publish_rg_chunk(
-    uint64_t ingest_handle,
-    const TenzzaStorageRgChunkPublishDesc *chunk) {
-    if (ingest_handle == 0ULL || chunk == nullptr) {
-        return TENZZA_ERR_INVALID_ARG;
-    }
-    return TENZZA_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_storage_commit_rg_ingest(
-    uint64_t ingest_handle,
-    uint8_t commit_flag,
-    TenzzaStorageRgIngestCommitResult *result_out) {
-    if (result_out != nullptr) {
-        std::memset(result_out, 0, sizeof(*result_out));
-        result_out->struct_size = static_cast<uint32_t>(sizeof(*result_out));
-    }
-    (void)commit_flag;
-    if (ingest_handle == 0ULL || result_out == nullptr) {
-        if (result_out != nullptr) result_out->status = TENZZA_ERR_INVALID_ARG;
-        return TENZZA_ERR_INVALID_ARG;
-    }
-    result_out->status = TENZZA_ERR_UNSUPPORTED;
-    return TENZZA_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_post_agg_topk(
-    const TenzzaStagePostAggTopkDesc *desc,
-    TenzzaStagePostAggTopkResult *result_out) {
-    if (result_out != nullptr) {
-        std::memset(result_out, 0, sizeof(*result_out));
-        result_out->struct_size = static_cast<uint32_t>(sizeof(*result_out));
-    }
-    if (desc == nullptr || result_out == nullptr) {
-        if (result_out != nullptr) result_out->status = TENZZA_EXPR_ERR_INVALID_ARG;
-        return TENZZA_EXPR_ERR_INVALID_ARG;
-    }
-    result_out->status = TENZZA_EXPR_ERR_UNSUPPORTED;
-    return TENZZA_EXPR_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_hash_build(
-    const TenzzaStageHashBuildDesc *desc,
-    TenzzaStageHashBuildResult *result_out) {
-    if (result_out != nullptr) {
-        std::memset(result_out, 0, sizeof(*result_out));
-        result_out->struct_size = static_cast<uint32_t>(sizeof(*result_out));
-    }
-    if (desc == nullptr || result_out == nullptr) {
-        if (result_out != nullptr) result_out->status = TENZZA_EXPR_ERR_INVALID_ARG;
-        return TENZZA_EXPR_ERR_INVALID_ARG;
-    }
-    result_out->status = TENZZA_EXPR_ERR_UNSUPPORTED;
-    return TENZZA_EXPR_ERR_UNSUPPORTED;
-}
-
-TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_multi_sink(
-    const TenzzaStageMultiSinkDesc *desc,
-    TenzzaStageMultiSinkResult *result_out) {
-    if (result_out != nullptr) {
-        std::memset(result_out, 0, sizeof(*result_out));
-        result_out->struct_size = static_cast<uint32_t>(sizeof(*result_out));
-    }
-    if (desc == nullptr || result_out == nullptr) {
-        if (result_out != nullptr) result_out->status = TENZZA_EXPR_ERR_INVALID_ARG;
-        return TENZZA_EXPR_ERR_INVALID_ARG;
-    }
-    result_out->status = TENZZA_EXPR_ERR_UNSUPPORTED;
-    return TENZZA_EXPR_ERR_UNSUPPORTED;
 }
 
 } // extern "C"
