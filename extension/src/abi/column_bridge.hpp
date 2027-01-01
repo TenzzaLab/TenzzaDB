@@ -418,6 +418,11 @@ DeviceTable MaterializeTableSliceOnGpu(const DeviceTable &src,
                                        int32_t device_id,
                                        std::vector<uint8_t> *materialized_mask_out = nullptr);
 
+void MaterializeSelectedColsToFlatOnGpu(const DeviceTable &src,
+                                        const std::vector<uint8_t> &need_mask,
+                                        int32_t device_id,
+                                        std::vector<DeviceColumn> &out_cols);
+
 // Zero-copy ref-counted column / table views (shares immutable device buffers).
 DeviceColumn ShareColumn(const DeviceColumn &src);
 DeviceTable ShareTable(const DeviceTable &src);

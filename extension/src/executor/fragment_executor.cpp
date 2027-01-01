@@ -16,6 +16,7 @@
 #include "executor/expr_eval.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/operators/join_sink_probe.hpp"
 #include "executor/pipeline_executor.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/gpu_cost_model.hpp"
@@ -300,9 +301,15 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     }
     uint64_t est_vram_bytes = 0ULL, rec_morsel_rows = 0ULL; bool prefer_morsel = false;
     if (root.phys_plan.cost_selected) {
-        if (root.kind != ExecNodeKind::EMPTY_RESULT) est_vram_bytes = std::max<uint64_t>(CollectStampedWorkingSetBytes(root), 4ULL << 20);
+        if (root.kind != ExecNodeKind::EMPTY_RESULT) {
+            est_vram_bytes = std::max<uint64_t>(CollectStampedWorkingSetBytes(root), 4ULL << 20);
+            const GpuCostEstimate walk_est = EstimateExecTreeGpuCost(root, device_id);
+            est_vram_bytes = std::max<uint64_t>(est_vram_bytes, walk_est.estimated_vram_bytes);
+            prefer_morsel = walk_est.prefer_morsel_pipeline;
+        }
         const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);
-        prefer_morsel = (est_vram_bytes > (((hw.total_vram_bytes ? hw.total_vram_bytes : (8ULL << 30)) * 75ULL) / 100ULL));
+        prefer_morsel = prefer_morsel ||
+                        (est_vram_bytes > (((hw.total_vram_bytes ? hw.total_vram_bytes : (8ULL << 30)) * 75ULL) / 100ULL));
         rec_morsel_rows = (root.phys_plan.use_morsel_streaming && root.phys_plan.initial_morsel_rows > 0ULL) ? root.phys_plan.initial_morsel_rows : 1966080ULL;
     } else {
         const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
@@ -367,6 +374,7 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
 
     GpuPipelineExecOutcome outcome;
     try {
+        join_sink_detail::ScopedEagerJoinSetGuard eager_join_guard(root);
         outcome = GpuPipelineExecutor::Execute(
             exec_ctx, graph, &root, TenzzaExecutionMode::GPU, static_cast<DeviceId>(device_id),
             out_collection, stats_out, hook_state, profiler_owner.get(), pipe_opts);

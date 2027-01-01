@@ -1879,6 +1879,76 @@ DeviceTable MaterializeTableSliceOnGpu(const DeviceTable &src,
     return dst;
 }
 
+void MaterializeSelectedColsToFlatOnGpu(const DeviceTable &src,
+                                        const std::vector<uint8_t> &need_mask,
+                                        int32_t device_id,
+                                        std::vector<DeviceColumn> &out_cols) {
+    const size_t ncols = src.columns.size();
+    if (out_cols.size() < ncols) {
+        out_cols.resize(ncols);
+    }
+    std::vector<size_t> sel_indices;
+    sel_indices.reserve(ncols);
+    for (size_t c = 0u; c < ncols && c < need_mask.size(); ++c) {
+        if (need_mask[c] == 0u) continue;
+        const DeviceColumn &scol = src.columns[c];
+        if (scol.IsFlat() || scol.IsNativeNested() ||
+            scol.logical_type.id() == LogicalTypeId::SQLNULL) {
+            out_cols[c] = ShareColumn(scol);
+            continue;
+        }
+        if (scol.IsTransientDict()) {
+            out_cols[c] = MaterializeTransientDictToFlatOnGpu(scol, device_id);
+            continue;
+        }
+        if (src.row_count == 0ULL || scol.row_count == 0ULL) {
+            out_cols[c] = AllocateDeviceColumn(scol.logical_type, scol.dtype, 0ULL, 0ULL, false,
+                                               device_id);
+            continue;
+        }
+        sel_indices.push_back(c);
+    }
+    if (sel_indices.empty()) {
+        return;
+    }
+
+    const uint64_t count = src.row_count;
+    std::vector<ResolvedMaterializeCol> plan(sel_indices.size());
+    for (size_t i = 0u; i < sel_indices.size(); ++i) {
+        const DeviceColumn &scol = src.columns[sel_indices[i]];
+        ResolvedMaterializeCol &p = plan[i];
+        p.logical_type = scol.logical_type;
+        if (scol.IsDeferredLineage()) {
+            const DeviceColumn &base = ResolveDeferredBaseCol(scol);
+            p.root_col = &base;
+            p.d_ids = scol.indexed_row_ids.As<int32_t>();
+            p.allow_null_sentinel = scol.indexed_allow_null_sentinel;
+            p.use_base_store_view = false;
+            p.is_batch_fixed = IsFixedBatchRootCandidate(base, count);
+        } else if (scol.IsIndexedStoreRef()) {
+            p.root_col = &scol;
+            p.d_ids = scol.indexed_row_ids.As<int32_t>();
+            p.allow_null_sentinel = scol.indexed_allow_null_sentinel;
+            p.use_base_store_view = true;
+            p.is_batch_fixed = IsFixedBatchRootCandidate(scol, count);
+        } else {
+            p.root_col = &scol;
+            p.d_ids = nullptr;
+            p.allow_null_sentinel = false;
+            p.use_base_store_view = true;
+            p.is_batch_fixed = IsFixedBatchRootCandidate(scol, count);
+        }
+    }
+
+    DeviceTable tmp_dst;
+    tmp_dst.row_count = count;
+    tmp_dst.device_id = device_id;
+    ExecuteMaterializedGatherPlanOnGpu(plan, count, device_id, true, tmp_dst);
+    for (size_t i = 0u; i < sel_indices.size(); ++i) {
+        out_cols[sel_indices[i]] = std::move(tmp_dst.columns[i]);
+    }
+}
+
 DeviceTable GatherTable(const DeviceTable &src, const int32_t *d_row_ids,
                               uint64_t out_rows, bool allow_null_sentinel, int32_t device_id) {
     const vector<idx_t> empty_pm;

@@ -845,11 +845,15 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
                 ? (flipped_sides ? opts.late_override->d_rhs_orig_ids : opts.late_override->d_lhs_orig_ids) : nullptr;
         const uint64_t ov_rows = (opts.late_override != nullptr)
                 ? (flipped_sides ? opts.late_override->rhs_compacted_rows : opts.late_override->lhs_compacted_rows) : 0ULL;
+        auto should_eager_semi = [&](const DeviceTable &src_t) -> bool {
+            return (opts.late_mat_opt == nullptr) &&
+                   ShouldEagerMaterializeJoinOutput(node_, src_t, pmap, nullptr, vector<idx_t>(), out_n, state_.device_id);
+        };
         if (ov_tbl != nullptr && ov_ids != nullptr) {
             DeviceBuffer d_mapped = MapCompactedJoinRowIdsOnGpu(state_, *ov_ids, ov_rows, d_probe_ids.As<int32_t>(), out_n, false);
-            out = GatherTableProjected(*ov_tbl, pmap, d_mapped.Empty() ? nullptr : &d_mapped, d_mapped.As<int32_t>(), out_n, false, state_.device_id, false);
+            out = GatherTableProjected(*ov_tbl, pmap, d_mapped.Empty() ? nullptr : &d_mapped, d_mapped.As<int32_t>(), out_n, false, state_.device_id, should_eager_semi(*ov_tbl));
         } else {
-            out = GatherTableProjected(base_side, pmap, d_probe_ids.Empty() ? nullptr : &d_probe_ids, d_probe_ids.As<int32_t>(), out_n, false, state_.device_id, false);
+            out = GatherTableProjected(base_side, pmap, d_probe_ids.Empty() ? nullptr : &d_probe_ids, d_probe_ids.As<int32_t>(), out_n, false, state_.device_id, should_eager_semi(base_side));
         }
         out.bindings = node_.output_bindings;
         return out;

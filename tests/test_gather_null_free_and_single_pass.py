@@ -264,6 +264,14 @@ def test_sql_null_free_wide_gather_and_left_join_parity(
         ORDER BY f2 DESC, k0 ASC
         LIMIT 250
     """
+    # Exercises Mode B single-pass .tzdb VARCHAR gather when ORDER BY requires flat VARCHAR key.
+    q_wide_topn_str_sort = """
+        SELECT k0, f1, s0, s1, s2, s3
+        FROM wide_nonnull
+        WHERE f1 > 2000 AND f3 < 100
+        ORDER BY s0 DESC, k0 ASC
+        LIMIT 250
+    """
     q_wide_distinct = """
         SELECT DISTINCT k0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15,
                s0, s1, s2, s3
@@ -299,6 +307,7 @@ def test_sql_null_free_wide_gather_and_left_join_parity(
     try:
         exp_wide_filter = sorted(ref_con.execute(q_wide_filter).fetchall())
         exp_wide_topn = ref_con.execute(q_wide_topn).fetchall()
+        exp_wide_topn_str_sort = ref_con.execute(q_wide_topn_str_sort).fetchall()
         exp_wide_distinct = sorted(ref_con.execute(q_wide_distinct).fetchall())
         exp_inner_join = ref_con.execute(q_inner_join).fetchall()
         exp_lj = ref_con.execute(q_left_join_duck).fetchall()
@@ -394,6 +403,7 @@ def test_sql_null_free_wide_gather_and_left_join_parity(
         assert sorted(tz_con.execute(q_wide_filter).fetchall()) == exp_wide_filter
         assert tz_con.execute(q_wide_topn).fetchall() == exp_wide_topn
         assert sorted(tz_con.execute(q_wide_distinct).fetchall()) == exp_wide_distinct
+        assert tz_con.execute(q_wide_topn_str_sort).fetchall() == exp_wide_topn_str_sort
         _assert_clean_gpu_exec(tz_con, lib, ev_tz)
         nf_tz_after = (
             _gather_stat(lib, _STAT_NULL_FREE_FIXED_LAUNCHES)

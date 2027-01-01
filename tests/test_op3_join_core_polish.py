@@ -87,7 +87,7 @@ def _open_pair(db_path: Path, device: str):
     cpu_copy = db_path.with_suffix(".cpu.duckdb")
     shutil.copy2(db_path, cpu_copy)
     g = tenzza.connect(str(db_path), device=device)
-    c = duckdb.connect(str(cpu_copy))
+    c = duckdb.connect(str(cpu_copy), config={"threads": 2})
     return g, c
 
 
@@ -95,7 +95,7 @@ def _open_pair(db_path: Path, device: str):
 def test_edge_sentinel_keys_across_j1_j3_j6_j7(tmp_path: Path, disable_spec: bool) -> None:
     dev = _require_gpu()
     db_path = tmp_path / f"edge_keys_ds{int(disable_spec)}.duckdb"
-    init = duckdb.connect(str(db_path))
+    init = duckdb.connect(str(db_path), config={"threads": 2})
     init.execute(
         """
         CREATE TABLE b_i64(k BIGINT, v BIGINT);
@@ -172,7 +172,7 @@ def test_edge_sentinel_keys_across_j1_j3_j6_j7(tmp_path: Path, disable_spec: boo
 def test_neq_algebraic_reduction_all_three_regimes(tmp_path: Path, disable_spec: bool) -> None:
     dev = _require_gpu()
     db_path = tmp_path / f"neq_reduction_ds{int(disable_spec)}.duckdb"
-    init = duckdb.connect(str(db_path))
+    init = duckdb.connect(str(db_path), config={"threads": 2})
     # Build table with > 1024 rows to ensure residual extremal rewrite activates cleanly across:
     #   - t_all_same: every group has min_v == max_v (all identical v within each k)
     #   - t_all_diff: every group has min_v != max_v (multiple distinct v per k)
@@ -291,7 +291,7 @@ def test_neq_algebraic_reduction_all_three_regimes(tmp_path: Path, disable_spec:
 def test_j3_large_multi_match_and_null_free_gather_parity(tmp_path: Path, disable_spec: bool) -> None:
     dev = _require_gpu()
     db_path = tmp_path / f"j3_gather_ds{int(disable_spec)}.duckdb"
-    init = duckdb.connect(str(db_path))
+    init = duckdb.connect(str(db_path), config={"threads": 2})
     init.execute(
         """
         CREATE TABLE b_big AS

@@ -897,7 +897,18 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                     if (ba.filter) fused_stage_op::CollectExprColRefs(input, *ba.filter, nd, nullptr);
                     for (size_t c = 0u; c < ic; ++c) refs[c] += nd[c] ? 1u : 0u;
                 }
-                for (size_t c = 0u; c < ic; ++c) if (refs[c] >= 2u && preflat(input.columns[c])) EnsureFlatOnGpu(input.columns[c], state.device_id);
+                std::vector<uint8_t> pf_mask(ic, 0u);
+                bool any_pf = false;
+                for (size_t c = 0u; c < ic; ++c) {
+                    if (refs[c] >= 2u && preflat(input.columns[c])) { pf_mask[c] = 1u; any_pf = true; }
+                }
+                if (any_pf) {
+                    std::vector<DeviceColumn> flats;
+                    MaterializeSelectedColsToFlatOnGpu(input, pf_mask, state.device_id, flats);
+                    for (size_t c = 0u; c < ic; ++c) {
+                        if (pf_mask[c] != 0u) input.columns[c] = std::move(flats[c]);
+                    }
+                }
             }
         }
         for (size_t a = 0u; a < na; ++a) {
@@ -1250,6 +1261,39 @@ bool ExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state, const ExecN
     if (eff_sets.empty()) { GroupingSet full; for (idx_t g = 0; g < G; ++g) full.insert(g); eff_sets.push_back(std::move(full)); }
     if (!has_m4 && ExecuteFinestSetRollup(state, node, input, eff_sets, cache, out_table)) return true;
     if (has_m4) EnsureCompactedOnGpu(input, state.device_id);
+    if (eff_sets.size() > 1u && input.row_count > 0ULL && !input.has_filter_bitmask && !input.columns.empty()) {
+        const size_t ic = input.columns.size();
+        std::vector<uint8_t> ref_mask(ic, 0u), pf_mask(ic, 0u);
+        for (size_t g = 0u; g < node.groups.size(); ++g) {
+            if (node.groups[g]) fused_stage_op::CollectExprColRefs(input, *node.groups[g], ref_mask, nullptr);
+        }
+        for (size_t a = 0u; a < node.expressions.size(); ++a) {
+            if (node.expressions[a]) fused_stage_op::CollectExprColRefs(input, *node.expressions[a], ref_mask, nullptr);
+        }
+        uint64_t est_bytes = 0ULL;
+        bool any_pf = false;
+        for (size_t c = 0u; c < ic; ++c) {
+            if (ref_mask[c] == 0u) continue;
+            const DeviceColumn &col = input.columns[c];
+            if ((col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) ||
+                (col.IsDirectStoreRef() && col.dtype == TENZZA_DTYPE_I128)) {
+                if (col.dtype == TENZZA_DTYPE_VARCHAR) continue;
+                pf_mask[c] = 1u;
+                any_pf = true;
+                est_bytes = fused_stage_op::SaturatingAddU64(
+                    est_bytes, fused_stage_op::SaturatingMulU64(input.row_count, std::max<uint64_t>(8ULL, DTypeElementBytes(col.dtype))));
+            }
+        }
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        const bool fits_hr = !agg_sink_detail::IsHeadroomKnown(hr) || input.row_count <= 262144ULL || est_bytes <= hr / 2ULL;
+        if (any_pf && fits_hr) {
+            std::vector<DeviceColumn> flats;
+            MaterializeSelectedColsToFlatOnGpu(input, pf_mask, state.device_id, flats);
+            for (size_t c = 0u; c < ic; ++c) {
+                if (pf_mask[c] != 0u) input.columns[c] = std::move(flats[c]);
+            }
+        }
+    }
     std::vector<DeviceTable> per_set; per_set.reserve(eff_sets.size());
     for (const auto &gset : eff_sets) {
         std::vector<idx_t> act; std::unordered_map<idx_t, size_t> pos; BuildActiveGroupMap(gset, act, pos);

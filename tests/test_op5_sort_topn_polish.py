@@ -92,7 +92,7 @@ def _assert_rows_equal(
 @pytest.fixture(scope="module")
 def op5_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     db_path = tmp_path_factory.mktemp("op5_sort_db") / "op5_sort.duckdb"
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": 2})
     try:
         # 75,000-row table (> kTopKMinRows = 65536) for fixed, float, varchar, sparse filter, and tie tests
         con.execute(
@@ -192,7 +192,7 @@ def op5_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _run_dual_mode_queries(db_path: Path, queries: list[tuple[str, str]]) -> None:
-    cpu_con = duckdb.connect(str(db_path), read_only=True)
+    cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": 2})
     try:
         expected_map = {name: cpu_con.execute(sql).fetchall() for name, sql in queries}
     finally:

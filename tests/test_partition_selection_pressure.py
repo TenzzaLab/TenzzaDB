@@ -23,7 +23,9 @@ def test_partitioned_distinct_selection_pressure(tmp_path, monkeypatch):
     rows = (16 << 20) + 37
     source = f"""
         SELECT (i % 1019)::SMALLINT AS g,
-               CASE WHEN i % 13 <> 0 THEN ((i * 37) % 211)::INTEGER END AS v
+               -- Domain span > 255 so both DS=0 and DS=1 exercise PartitionedDistinct
+               -- rather than the verified <=255 bitmask-distinct metadata shortcut.
+               CASE WHEN i % 13 <> 0 THEN ((i * 37) % 263)::INTEGER END AS v
         FROM range({rows}) t(i)
     """
     query = """

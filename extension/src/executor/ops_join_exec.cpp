@@ -12,14 +12,17 @@
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/dict_propagation.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/column_type.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "storage/tzdb_store.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -223,6 +226,104 @@ DeviceBuffer MapCompactedJoinRowIdsOnGpu(ExecRuntimeState &st, const DeviceBuffe
     tmp.data = std::move(dm); tmp.valid_bits = std::move(dv_bits);
     return std::move(EvalColConstOpOnGpu(st, tmp, TENZZA_EOP_COALESCE, -1LL, TENZZA_DTYPE_I32, TENZZA_DTYPE_I32, LogicalType::INTEGER).data);
 }
+namespace {
+thread_local std::unordered_set<const ExecNode *> g_tl_eager_join_nodes;
+thread_local bool g_tl_eager_join_active = false;
+
+void CollectEagerMaterializeJoins(const ExecNode &node, bool has_downstream_row_prune,
+                                  std::unordered_set<const ExecNode *> &eager_out) {
+    switch (node.kind) {
+    case ExecNodeKind::TOP_N:
+    case ExecNodeKind::LIMIT:
+    case ExecNodeKind::ORDER_BY:
+    case ExecNodeKind::FILTER:
+    case ExecNodeKind::WINDOW:
+        for (size_t i = 0u; i < node.children.size(); ++i) {
+            if (node.children[i]) CollectEagerMaterializeJoins(*node.children[i], true, eager_out);
+        }
+        return;
+    case ExecNodeKind::AGGREGATE:
+    case ExecNodeKind::DISTINCT:
+        for (size_t i = 0u; i < node.children.size(); ++i) {
+            if (node.children[i]) CollectEagerMaterializeJoins(*node.children[i], false, eager_out);
+        }
+        return;
+    case ExecNodeKind::COMPARISON_JOIN:
+    case ExecNodeKind::ANY_JOIN:
+    case ExecNodeKind::CROSS_PRODUCT:
+    case ExecNodeKind::DELIM_JOIN:
+    case ExecNodeKind::ASOF_JOIN:
+        if (!has_downstream_row_prune) eager_out.insert(&node);
+        for (size_t i = 0u; i < node.children.size(); ++i) {
+            if (node.children[i]) CollectEagerMaterializeJoins(*node.children[i], has_downstream_row_prune, eager_out);
+        }
+        return;
+    default:
+        for (size_t i = 0u; i < node.children.size(); ++i) {
+            if (node.children[i]) CollectEagerMaterializeJoins(*node.children[i], has_downstream_row_prune, eager_out);
+        }
+        return;
+    }
+}
+} // namespace
+
+ScopedEagerJoinSetGuard::ScopedEagerJoinSetGuard(const ExecNode &root)
+    : prev_(std::move(g_tl_eager_join_nodes)), prev_active_(g_tl_eager_join_active) {
+    g_tl_eager_join_nodes.clear();
+    CollectEagerMaterializeJoins(root, true, g_tl_eager_join_nodes);
+    g_tl_eager_join_active = true;
+}
+
+ScopedEagerJoinSetGuard::~ScopedEagerJoinSetGuard() noexcept {
+    g_tl_eager_join_nodes = std::move(prev_);
+    g_tl_eager_join_active = prev_active_;
+}
+
+bool ShouldEagerMaterializeJoinOutput(const ExecNode &node, const DeviceTable &ls, const vector<idx_t> &lpm,
+                                      const DeviceTable *rs_opt, const vector<idx_t> &rpm,
+                                      uint64_t out_rows, int32_t dev_id) {
+    if (out_rows == 0ULL) return false;
+    const bool agg_bound = g_tl_eager_join_active && (g_tl_eager_join_nodes.find(&node) != g_tl_eager_join_nodes.end());
+    const size_t ln = lpm.empty() ? ls.columns.size() : lpm.size();
+    const size_t rn = rs_opt ? (rpm.empty() ? rs_opt->columns.size() : rpm.size()) : 0u;
+    const size_t total_cols = ln + rn;
+    if (total_cols == 0u) return false;
+    if (!agg_bound) {
+        if (total_cols > 3u) return false;
+    }
+    uint64_t est_row_bytes = 0ULL;
+    auto inspect_side = [&](const DeviceTable &t, const vector<idx_t> &pm, size_t n) -> bool {
+        for (size_t i = 0u; i < n; ++i) {
+            const idx_t idx = pm.empty() ? static_cast<idx_t>(i) : pm[i];
+            if (idx >= t.columns.size()) return false;
+            const DeviceColumn &col = t.columns[idx];
+            if (col.IsNativeNested()) return false;
+            if (col.dtype == TENZZA_DTYPE_VARCHAR) {
+                uint64_t avg_len = 24ULL;
+                if (col.IsFlat() && col.row_count > 0ULL) {
+                    avg_len = (col.byte_count + col.row_count - 1ULL) / col.row_count;
+                    if (avg_len > (agg_bound ? 256ULL : 48ULL)) return false;
+                } else if (!agg_bound) {
+                    return false;
+                }
+                if (avg_len > 0ULL && out_rows > (0xE0000000ULL / avg_len)) return false;
+                est_row_bytes += avg_len + 8ULL;
+            } else {
+                const uint64_t eb = DTypeElementBytes(col.dtype);
+                est_row_bytes += (eb > 0ULL ? eb : 8ULL);
+            }
+        }
+        return true;
+    };
+    if (!inspect_side(ls, lpm, ln)) return false;
+    if (rs_opt != nullptr && !inspect_side(*rs_opt, rpm, rn)) return false;
+    if (!agg_bound && est_row_bytes > 48ULL) return false;
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(dev_id);
+    if (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown) {
+        if (est_row_bytes > 0ULL && out_rows > (hr / 4ULL) / est_row_bytes) return false;
+    }
+    return true;
+}
 DeviceTable AssembleJoinOutputWithLateMat(ExecRuntimeState &st, const ExecNode &node, JoinLateMatContext *lmo, const DeviceTable &ls, const DeviceTable &rs,
                                           const DeviceBuffer &lhs_ids_buf, const int32_t *li, const DeviceBuffer &rhs_ids_buf, const int32_t *ri, uint64_t on, bool ln, bool rn) {
     if (lmo != nullptr && lmo->target_join_node == &node && on > 0ULL) {
@@ -231,9 +332,12 @@ DeviceTable AssembleJoinOutputWithLateMat(ExecRuntimeState &st, const ExecNode &
         lmo->d_lhs_ids = (!lhs_ids_buf.Empty() && lhs_ids_buf.Data() == static_cast<const void *>(li)) ? lhs_ids_buf.Share() : DeviceBuffer();
         lmo->d_rhs_ids = (!rhs_ids_buf.Empty() && rhs_ids_buf.Data() == static_cast<const void *>(ri)) ? rhs_ids_buf.Share() : DeviceBuffer();
     }
+    const bool eager_out =
+        (lmo == nullptr) &&
+        ShouldEagerMaterializeJoinOutput(node, ls, node.left_projection_map, &rs, node.right_projection_map, on, st.device_id);
     DeviceTable out; out.row_count = on; out.device_id = st.device_id; out.bindings = node.output_bindings;
-    DeviceTable lpart = GatherTableProjected(ls, node.left_projection_map, lhs_ids_buf.Empty() ? nullptr : &lhs_ids_buf, li, on, ln, st.device_id, false);
-    DeviceTable rpart = GatherTableProjected(rs, node.right_projection_map, rhs_ids_buf.Empty() ? nullptr : &rhs_ids_buf, ri, on, rn, st.device_id, false);
+    DeviceTable lpart = GatherTableProjected(ls, node.left_projection_map, lhs_ids_buf.Empty() ? nullptr : &lhs_ids_buf, li, on, ln, st.device_id, eager_out);
+    DeviceTable rpart = GatherTableProjected(rs, node.right_projection_map, rhs_ids_buf.Empty() ? nullptr : &rhs_ids_buf, ri, on, rn, st.device_id, eager_out);
     out.columns.reserve(lpart.columns.size() + rpart.columns.size());
     for (size_t i = 0u; i < lpart.columns.size(); ++i) out.columns.push_back(std::move(lpart.columns[i]));
     for (size_t i = 0u; i < rpart.columns.size(); ++i) out.columns.push_back(std::move(rpart.columns[i]));
@@ -296,7 +400,9 @@ DeviceTable FinishPostFilterNonInnerJoinOnGpu(ExecRuntimeState &st, const ExecNo
         const int32_t *sp_ids = d_sp.As<int32_t>(); DeviceBuffer dm;
         if (lo) RemapSideOverrideIds(st, flipped ? lo->orig_rhs : lo->orig_lhs, flipped ? lo->d_rhs_orig_ids : lo->d_lhs_orig_ids, flipped ? lo->rhs_compacted_rows : lo->lhs_compacted_rows, false, false, base, dm, sp_ids, sn);
         const DeviceBuffer &own = !dm.Empty() ? dm : d_sp;
-        DeviceTable out = GatherTableProjected(*base, pm, own.Empty() ? nullptr : &own, sp_ids, sn, false, st.device_id, false);
+        const bool eager_semi = (lmo == nullptr) &&
+                                ShouldEagerMaterializeJoinOutput(node, *base, pm, nullptr, vector<idx_t>(), sn, st.device_id);
+        DeviceTable out = GatherTableProjected(*base, pm, own.Empty() ? nullptr : &own, sp_ids, sn, false, st.device_id, eager_semi);
         out.bindings = node.output_bindings;
         return out;
     }
@@ -347,6 +453,20 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     if (!ast_analysis::WalkStarJoinChain(state.exec_ctx.client, agg, pprojs, pbf, pjf, stages, probe_node) || pjf) return false;
     const size_t P = stages.size();
     if (!P || P > 6u || !probe_node || (P == 1u ? !api.join_partitioned_zeromat_eval : !api.join_chained_probe)) return false;
+    if (P == 1u && (stages[0].join_kind == TENZZA_JOIN_SEMI ||
+                    (stages[0].join_kind == TENZZA_JOIN_INNER &&
+                     stages[0].join_node->phys_plan.join_dispatch == JoinDispatchKind::SipHash))) {
+        const ExecNode *pscan = probe_node;
+        for (int hop = 0; hop < 8 && pscan != nullptr &&
+                          (pscan->kind == ExecNodeKind::PROJECTION || pscan->kind == ExecNodeKind::FILTER) &&
+                          pscan->children.size() == 1u; ++hop) {
+            pscan = pscan->children[0].get();
+        }
+        if (pscan != nullptr && pscan->kind == ExecNodeKind::SEQ_SCAN) {
+            std::shared_ptr<TzdbTableHandle> ptz = ast_analysis::ResolveTzdbHandleForScan(state.exec_ctx.client, *pscan);
+            if (ptz && ptz->rg_count() >= 2u) return false;
+        }
+    }
     for (size_t s = 0u; s < P; ++s) {
         const ExecNode &jn = *stages[s].join_node;
         if (IsJoinTier1Base(state, &jn.phys_plan) || jn.join_conditions.size() != 1u ||

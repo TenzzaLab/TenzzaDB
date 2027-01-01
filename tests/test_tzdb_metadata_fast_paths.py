@@ -242,7 +242,7 @@ def test_default_tzdb_zonemap_metadata_zero_chunk_reads(
         "SELECT COUNT(*), COUNT(signed_i64), MIN(signed_i64), MAX(signed_i64) FROM empty_metrics",
     ]
 
-    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in zero_read_queries + scan_required_queries + empty_queries}
     finally:
@@ -297,7 +297,7 @@ def test_optin_agg_stats_sum_avg_zero_chunk_reads(
         "SELECT SUM(signed_i64), AVG(signed_i64), COUNT(*) FROM metrics WHERE rg_key BETWEEN 2 AND 5",
         "SELECT SUM(signed_i64), AVG(signed_i64), COUNT(*) FROM metrics WHERE rg_key > 100",
     ]
-    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in queries}
     finally:
@@ -341,7 +341,7 @@ def test_tristate_all_match_rg_skip_and_vram_hygiene(
         "SELECT signed_i64, txt FROM metrics WHERE rg_key BETWEEN 2 AND 5 ORDER BY rg_key, signed_i64 NULLS LAST, txt NULLS LAST LIMIT 50",
         "SELECT COUNT(*) FROM (SELECT signed_i64, txt FROM metrics WHERE rg_key BETWEEN 2 AND 5 LIMIT 50)",
     ]
-    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in queries}
     finally:
@@ -379,7 +379,7 @@ def test_tzdb_cpu_ungrouped_metadata_and_tristate_parity(
         "SELECT SUM(signed_i64), AVG(signed_i64), COUNT(*) FROM metrics WHERE rg_key BETWEEN 2 AND 5",
         "SELECT SUM(signed_i64), COUNT(*), MIN(signed_i64), MAX(signed_i64) FROM metrics WHERE d_date BETWEEN DATE '2020-04-15' AND DATE '2021-07-15'",
     ]
-    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in queries}
     finally:
@@ -453,7 +453,7 @@ def test_a1_direct_array_and_bitmask_distinct_verified_metadata(
         "SELECT pos_u32, COUNT(DISTINCT dist_neg), COUNT(DISTINCT dist_u16), COUNT(*) FROM a1_t GROUP BY pos_u32 ORDER BY pos_u32",
         "SELECT neg_key, COUNT(DISTINCT dist_neg), SUM(val_i64) FROM a1_t GROUP BY neg_key ORDER BY neg_key",
     ]
-    ref = duckdb.connect(str(ref_db), read_only=True)
+    ref = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in queries}
     finally:
@@ -649,7 +649,7 @@ def test_op5_fixed_comp_ref_sort_edge_cases_sql_parity(
         "SELECT id, wide_u64 FROM sort_edges ORDER BY wide_u64 ASC, id ASC LIMIT 100 OFFSET 39950",
         "SELECT id, f64_nan FROM sort_edges ORDER BY f64_nan DESC, id ASC LIMIT 100",
     ]
-    ref = duckdb.connect(str(ref_db), read_only=True)
+    ref = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in queries}
     finally:
@@ -911,7 +911,7 @@ def test_tristate_negative_throw_parity(
         "SELECT COUNT(*) FROM throw_t WHERE (txt LIKE 'a%' ESCAPE txt) OR (rg_key BETWEEN 4 AND 6)",
     ]
 
-    ref = duckdb.connect(str(ref_db), read_only=True)
+    ref = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     gpu = tenzza.connect(str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True)
     try:
         gpu.execute("SELECT tenzza_warmup()").fetchall()
@@ -970,7 +970,7 @@ def test_tristate_warm_resident_mixed_all_match_and_partial(
         ),
     ]
 
-    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
+    ref = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp = {q: ref.execute(q).fetchall() for q in mixed_queries}
     finally:
@@ -1155,8 +1155,8 @@ def test_disable_specializations_no_variant_token_leak(
         "SELECT pos_u32, COUNT(DISTINCT dist_neg), COUNT(*) FROM ds1_a1 GROUP BY pos_u32 ORDER BY pos_u32",
     ]
 
-    ref_m = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True)
-    ref_a = duckdb.connect(str(a1_ref), read_only=True)
+    ref_m = duckdb.connect(str(meta_tzdb_env["ref_db"]), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    ref_a = duckdb.connect(str(a1_ref), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
         exp_m = {q: ref_m.execute(q).fetchall() for q in opt_queries}
         exp_a = {q: ref_a.execute(q).fetchall() for q in a1_queries}

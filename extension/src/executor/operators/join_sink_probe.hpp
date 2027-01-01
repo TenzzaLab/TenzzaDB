@@ -61,6 +61,22 @@ struct JoinLateMatContext {
     const ExecNode *target_join_node = nullptr; std::unordered_set<uint64_t> needed_binds; bool captured = false; uint64_t out_n = 0ULL;
     bool lhs_nullable = false, rhs_nullable = false; DeviceTable lhs_src, rhs_src; DeviceBuffer d_lhs_ids, d_rhs_ids;
 };
+// RAII scope marking joins with no downstream row-pruning consumer (e.g. direct AGGREGATE/DISTINCT
+// subtrees) so GatherTableProjected materializes eagerly in one batched pass instead of deferring
+// columns that every downstream row consumes at full cardinality.
+class ScopedEagerJoinSetGuard {
+public:
+    explicit ScopedEagerJoinSetGuard(const ExecNode &root);
+    ~ScopedEagerJoinSetGuard() noexcept;
+    ScopedEagerJoinSetGuard(const ScopedEagerJoinSetGuard &) = delete;
+    ScopedEagerJoinSetGuard &operator=(const ScopedEagerJoinSetGuard &) = delete;
+private:
+    std::unordered_set<const ExecNode *> prev_;
+    bool prev_active_;
+};
+bool ShouldEagerMaterializeJoinOutput(const ExecNode &node, const DeviceTable &ls, const vector<idx_t> &lpm,
+                                      const DeviceTable *rs_opt, const vector<idx_t> &rpm,
+                                      uint64_t out_rows, int32_t dev_id);
 struct JoinAqeBreakerDecision {
     uint64_t actual_build_rows = 0ULL, actual_build_bytes = 0ULL, measured_build_ndv = 0ULL;
     bool swap_sides_authorized = false, use_sip_bloom = false, aqe_sip_activated = false;

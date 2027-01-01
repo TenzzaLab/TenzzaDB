@@ -208,6 +208,22 @@ static bool PrepareWorkTableViewsImpl(ExecRuntimeState &state, const DeviceTable
         return v;
     };
     mh.clear(); mh.resize(n); enc.assign(n, 0u); ec.assign(n, nullptr); wv.clear(); wv.reserve(n);
+    std::vector<uint8_t> flat_idx_mask(n, 0u);
+    size_t flat_idx_cnt = 0u;
+    for (size_t c = 0u; c < n; ++c) {
+        const DeviceColumn &col = wtbl.columns[c];
+        const bool is_cnt_only = (cnt_only[c] != 0u && nonkey[c] == 0u);
+        if (col.IsNativeNested() || col.IsTransientDict()) continue;
+        if (col.IsIndexedStoreRef() && is_cnt_only && !force_flat_idx && !col.has_nulls &&
+            !col.indexed_allow_null_sentinel && !col.indexed_row_ids.Empty()) continue;
+        if (col.IsIndexedStoreRef() && (force_flat_idx || nonkey[c] || !col.CanUseIndexedFlexStr())) {
+            flat_idx_mask[c] = 1u;
+            ++flat_idx_cnt;
+        }
+    }
+    if (flat_idx_cnt > 0u) {
+        MaterializeSelectedColsToFlatOnGpu(wtbl, flat_idx_mask, state.device_id, mh);
+    }
     for (size_t c = 0u; c < n; ++c) {
         const DeviceColumn &col = wtbl.columns[c];
         const bool is_cnt_only = (cnt_only[c] != 0u && nonkey[c] == 0u);
@@ -227,8 +243,8 @@ static bool PrepareWorkTableViewsImpl(ExecRuntimeState &state, const DeviceTable
             else { ec[c] = &col; wv.push_back(col.MakeView()); }
         } else if (col.IsIndexedStoreRef() && is_cnt_only && !force_flat_idx && !col.has_nulls && !col.indexed_allow_null_sentinel && !col.indexed_row_ids.Empty()) {
             ec[c] = &col; wv.push_back(mk_valid_u8(col.indexed_row_ids.Data(), nullptr, col.row_count, false));
-        } else if (col.IsIndexedStoreRef() && (force_flat_idx || nonkey[c] || !col.CanUseIndexedFlexStr())) {
-            mh[c] = MaterializeStoreRefToFlatOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView());
+        } else if (flat_idx_mask[c] != 0u) {
+            ec[c] = &mh[c]; wv.push_back(mh[c].MakeView());
         } else { ec[c] = &col; wv.push_back(col.MakeViewAllowIndexed()); }
     }
     return true;

@@ -440,9 +440,11 @@ def test_cross_rg_localdict_compaction_parity_and_eviction_truthfulness(
                          "FROM compact_tbl GROUP BY grp ORDER BY grp"),
     ]
 
+    fixed_sums_sql = "SELECT SUM(id), SUM(metric_a), SUM(metric_b), SUM(metric_c) FROM compact_tbl"
     oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
     try:
         expected = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+        expected_fixed_sums = [int(x) for x in oracle.execute(fixed_sums_sql).fetchone()]
     finally:
         oracle.close()
 
@@ -462,9 +464,13 @@ try:
     results = {}
     for name, sql in queries:
         results[name] = [list(r) for r in con.execute(sql).fetchall()]
-    # Touch fixed columns too so resident footprint exceeds 16 MiB and stresses tiny budgets truthfully.
-    sums = con.execute(
+    # Touch fixed columns across two queries so resident footprint + next cold load exceeds 16 MiB
+    # and truthfully triggers base-column eviction under tight budgets while staying 0 under 1024 MiB.
+    con.execute(
         "SELECT SUM(metric_a), SUM(metric_b), SUM(metric_c) FROM compact_tbl"
+    ).fetchone()
+    sums = con.execute(
+        "SELECT SUM(id), SUM(metric_a), SUM(metric_b), SUM(metric_c) FROM compact_tbl"
     ).fetchone()
     results["fixed_sums"] = [int(x) for x in sums]
     sstats = tenzza.storage_stats(con)
@@ -506,6 +512,7 @@ finally:
     for name, _sql in queries:
         got = [tuple(r) for r in generous["results"][name]]
         _assert_rows_equal(got, expected[name], f"[budget=1024MB] {name}")
+    assert generous["results"]["fixed_sums"] == expected_fixed_sums
     gen_stats = generous["storage_stats"]
     assert int(gen_stats["eviction_count"]) == 0, f"Expected 0 evictions under 1024MB: {gen_stats}"
     assert int(gen_stats["resident_bytes"]) > 0, f"Expected resident GPU columns: {gen_stats}"
@@ -519,6 +526,7 @@ finally:
     for name, _sql in queries:
         got = [tuple(r) for r in tiny["results"][name]]
         _assert_rows_equal(got, expected[name], f"[budget=16MB] {name}")
+    assert tiny["results"]["fixed_sums"] == expected_fixed_sums
     tiny_stats = tiny["storage_stats"]
     assert int(tiny_stats["eviction_count"]) > 0, (
         f"Anti-faking check: expected truthful eviction_count > 0 under tiny 16MB budget, "

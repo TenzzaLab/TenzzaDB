@@ -86,7 +86,10 @@ def _assert_multiset_parity(
 def _compute_cpu_refs(
     db_path: Path, queries: dict[str, str], threads: int = 2
 ) -> dict[str, list[tuple[Any, ...]]]:
-    cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": threads})
+    if threads >= 4:
+        cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": 4})
+    else:
+        cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": 2})
     try:
         return {k: cpu_con.execute(sql).fetchall() for k, sql in queries.items()}
     finally:
