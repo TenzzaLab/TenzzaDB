@@ -1325,7 +1325,7 @@ kernel void metal_sched_eval_preds(
         }
     }
     rowMask[gid] = keep ? 1u : 0u;
-    if (keep && cfg.rows_per_sp > 0u) {
+    if (keep && cfg.rows_per_sp > 0u && cfg.num_sps > 0u) {
         uint sp = gid / cfg.rows_per_sp;
         if (sp >= cfg.num_sps) sp = cfg.num_sps - 1u;
         atomic_fetch_add_explicit(&spHits[sp], 1u, memory_order_relaxed);
@@ -1369,9 +1369,10 @@ kernel void metal_sched_sip_probe(
     constant MetalSchedSipCfg &cfg [[buffer(11)]],
     uint gid [[thread_position_in_grid]]) {
     if (gid >= cfg.num_rows || rowMask[gid] == 0u) return;
-    uint sp = (cfg.rows_per_sp > 0u) ? (gid / cfg.rows_per_sp) : 0u;
-    if (sp >= cfg.num_sps) sp = cfg.num_sps - 1u;
-    atomic_fetch_add_explicit(&spStats[sp * 3u + 0u], 1u, memory_order_relaxed);
+    bool trackSp = (cfg.num_sps > 0u);
+    uint sp = (trackSp && cfg.rows_per_sp > 0u) ? (gid / cfg.rows_per_sp) : 0u;
+    if (trackSp && sp >= cfg.num_sps) sp = cfg.num_sps - 1u;
+    if (trackSp) atomic_fetch_add_explicit(&spStats[sp * 3u + 0u], 1u, memory_order_relaxed);
     MetalSchedColGpu k0 = keyCols[0];
     bool kv = ms_valid_bit(k0.valid_gpu_addr, gid);
     long jk = long(ms_load_u64(k0.vals_gpu_addr, gid));
@@ -1379,7 +1380,7 @@ kernel void metal_sched_sip_probe(
     if (kv) {
         bloomHit = (cfg.bloom_enabled == 0u) ||
                    ms_sip_bloom_test(bloomBits, cfg.bloom_mask, cfg.bloom_seed, jk);
-        if (bloomHit) atomic_fetch_add_explicit(&spStats[sp * 3u + 1u], 1u, memory_order_relaxed);
+        if (bloomHit && trackSp) atomic_fetch_add_explicit(&spStats[sp * 3u + 1u], 1u, memory_order_relaxed);
     }
     uint emitted = 0u;
     if (cfg.join_kind == 2u) {
@@ -1420,8 +1421,9 @@ kernel void metal_sched_sip_probe(
                              cfg.max_pairs, gid, false, 0ul);
         }
     }
-    if (emitted > 0u) atomic_fetch_add_explicit(&spStats[sp * 3u + 2u], emitted, memory_order_relaxed);
-    else rowMask[gid] = 0u;
+    if (emitted > 0u) {
+        if (trackSp) atomic_fetch_add_explicit(&spStats[sp * 3u + 2u], emitted, memory_order_relaxed);
+    } else rowMask[gid] = 0u;
 }
 
 kernel void metal_sched_wave_agg_grouped(
@@ -1460,7 +1462,9 @@ kernel void metal_sched_wave_agg_grouped(
             } else {
                 MetalSchedColGpu kc = cols[cs];
                 if (ms_valid_bit(kc.valid_gpu_addr, srcRow)) {
-                    gkeys[k] = ms_load_u64(kc.vals_gpu_addr, srcRow);
+                    gkeys[k] = (kc.pfx8_gpu_addr != 0ul)
+                                   ? ms_load_u64(kc.pfx8_gpu_addr, srcRow)
+                                   : ms_load_u64(kc.vals_gpu_addr, srcRow);
                     gvalid |= (1u << k);
                 }
             }

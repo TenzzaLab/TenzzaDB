@@ -56,6 +56,7 @@ bool dispatchIndirect(const char *kernel, const void *indirectArgsPtr, size_t gr
                       std::initializer_list<const void *> buffers,
                       const void *params = nullptr, size_t bytes = 0, bool barrier = true);
 
+id<MTLComputePipelineState> getPipeline(const char *name);
 id<MTLComputePipelineState> findCompiledKernel(const std::string &cacheKey);
 id<MTLComputePipelineState> compileKernel(const std::string &cacheKey, const char *mslSource,
                                           const char *fnName, bool *cacheHitOut = nullptr);

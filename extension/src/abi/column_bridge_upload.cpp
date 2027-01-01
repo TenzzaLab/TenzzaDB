@@ -1638,10 +1638,10 @@ DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
     }
 
     const uint64_t words = BitmaskWordCount(count);
-    std::vector<uint64_t> host_valid(static_cast<size_t>(words), 0ULL);
     bool has_nulls = false;
 
     if (dtype == TENZZA_DTYPE_VARCHAR) {
+        std::vector<uint64_t> host_valid(static_cast<size_t>(words), 0ULL);
         VarcharIngressState vs;
         vs.allow_dict_preserve = (logical_type.id() == LogicalTypeId::VARCHAR);
         std::vector<uint32_t> host_offsets;
@@ -1669,6 +1669,7 @@ DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
     }
 
     std::vector<uint8_t> host_bytes(static_cast<size_t>(data_bytes), 0u);
+    std::vector<uint64_t> host_valid(static_cast<size_t>(words), 0ULL);
     UploadSingleFixedChunk(src_vec, count, 0ULL, logical_type, dtype, host_bytes.data(),
                            host_valid.data(), has_nulls);
 

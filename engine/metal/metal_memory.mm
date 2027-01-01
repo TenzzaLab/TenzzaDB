@@ -1575,12 +1575,13 @@ int32_t tenzza_device_wrap_host_uma(void *host_ptr, uint64_t bytes,
     }
 
     auto hasOverlapLocked = [&](uintptr_t startAddr, uint64_t len) -> bool {
+        if (len > UINTPTR_MAX - startAddr) return true;
         auto it = memory.active.upper_bound(startAddr);
         if (it != memory.active.begin()) {
             auto prev = std::prev(it);
-            if (prev->first + prev->second.bytes > startAddr) return true;
+            if (prev->second.bytes > startAddr - prev->first) return true;
         }
-        return (it != memory.active.end() && it->first < startAddr + len);
+        return (it != memory.active.end() && it->first < startAddr + static_cast<uintptr_t>(len));
     };
     {
         std::shared_lock slock(memory.mutex);

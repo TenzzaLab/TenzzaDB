@@ -14,7 +14,6 @@
 
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
-#include "metal_source.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "expr/jit_codegen/metal_dialect.hpp"
 #include "expr/jit_codegen/stage_emitter.hpp"
@@ -177,34 +176,17 @@ struct MetalWavePipelines {
 const MetalWavePipelines &GetMetalWavePipelines() {
     static std::mutex mu;
     static MetalWavePipelines pipes;
-    static bool initialized = false;
     std::lock_guard<std::mutex> lk(mu);
-    if (initialized) return pipes;
-    initialized = true;
+    if (pipes.ok) return pipes;
     @autoreleasepool {
-        id<MTLDevice> dev = m8::device();
-        if (!dev) return pipes;
-        std::string fullSrc(softMathPreamble);
-        if (const char *tzBeg = std::strstr(source, "#line 1 \"tzdb_decode.metal\"")) {
-            const char *nextFile = std::strstr(tzBeg + 28, "\n#line 1 \"");
-            fullSrc.append("\n");
-            if (nextFile) fullSrc.append(tzBeg, static_cast<size_t>(nextFile - tzBeg));
-            else fullSrc.append(tzBeg);
-        }
-        NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:fullSrc.c_str()] options:nil error:&err];
-        if (!lib) return pipes;
-        auto loadFn = [&](const char *name) -> id<MTLComputePipelineState> {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-            NSError *perr = nil;
-            return fn ? [dev newComputePipelineStateWithFunction:fn error:&perr] : nil;
-        };
-        pipes.eval_preds = loadFn("metal_sched_eval_preds");
-        pipes.sip_probe = loadFn("metal_sched_sip_probe");
-        pipes.agg_grouped = loadFn("metal_sched_wave_agg_grouped");
-        pipes.radix_partition = loadFn("metal_sched_radix_partition");
-        pipes.radix_prefix = loadFn("metal_sched_radix_prefix");
-        pipes.ok = (pipes.eval_preds && pipes.sip_probe && pipes.agg_grouped && pipes.radix_partition && pipes.radix_prefix);
+        if (!m8::device()) return pipes;
+        pipes.eval_preds = m8::getPipeline("metal_sched_eval_preds");
+        pipes.sip_probe = m8::getPipeline("metal_sched_sip_probe");
+        pipes.agg_grouped = m8::getPipeline("metal_sched_wave_agg_grouped");
+        pipes.radix_partition = m8::getPipeline("metal_sched_radix_partition");
+        pipes.radix_prefix = m8::getPipeline("metal_sched_radix_prefix");
+        pipes.ok = (pipes.eval_preds && pipes.sip_probe && pipes.agg_grouped &&
+                    pipes.radix_partition && pipes.radix_prefix);
     }
     return pipes;
 }
@@ -253,12 +235,12 @@ struct MetalWaveSlot {
 class MetalWaveRing {
 public:
     explicit MetalWaveRing(id<MTLCommandQueue> q) : queue_(q) {}
-    ~MetalWaveRing() { (void)drainAll(); }
+    ~MetalWaveRing() { (void)drainAll(false); }
     MetalWaveRing(const MetalWaveRing &) = delete;
     MetalWaveRing &operator=(const MetalWaveRing &) = delete;
     id<MTLCommandQueue> queue() const noexcept { return queue_; }
 
-    MetalWaveSlot *acquireSlot(uint32_t slotIdx, bool &okOut) {
+    MetalWaveSlot *acquireSlot(uint32_t slotIdx, bool &okOut, bool invoke_callbacks = true) {
         okOut = true;
         MetalWaveSlot &s = slots_[slotIdx & 1u];
         dispatch_semaphore_wait(s.sem, DISPATCH_TIME_FOREVER);
@@ -268,7 +250,7 @@ public:
                 if (s.cmd_buf.status != MTLCommandBufferStatusCompleted) s.failed.store(true, std::memory_order_release);
             }
             if (s.failed.load(std::memory_order_acquire)) okOut = false;
-            if (okOut && s.on_drain) s.on_drain();
+            if (invoke_callbacks && okOut && s.on_drain) s.on_drain();
             s.on_drain = nullptr; s.cmd_buf = nil; s.keep_alive.clear(); s.in_flight = false;
         }
         s.failed.store(false, std::memory_order_relaxed);
@@ -283,6 +265,12 @@ public:
 
     void submitSlotAsync(uint32_t slotIdx, id<MTLCommandBuffer> cmdBuf, std::function<void()> onDrain = nullptr) {
         MetalWaveSlot &s = slots_[slotIdx & 1u];
+        if (cmdBuf == nil) {
+            s.failed.store(true, std::memory_order_release);
+            s.on_drain = nullptr; s.keep_alive.clear(); s.in_flight = false;
+            dispatch_semaphore_signal(s.sem);
+            return;
+        }
         s.cmd_buf = cmdBuf; s.in_flight = true; s.on_drain = std::move(onDrain);
         dispatch_semaphore_t sem = s.sem;
         std::atomic<bool> *errPtr = &s.failed;
@@ -293,11 +281,11 @@ public:
         [cmdBuf commit];
     }
 
-    bool drainAll() {
+    bool drainAll(bool invoke_callbacks = true) {
         bool ok = true;
         for (uint32_t i = 0u; i < kMetalWaveRingSlots; ++i) {
             bool slot_ok = true;
-            (void)acquireSlot(i, slot_ok);
+            (void)acquireSlot(i, slot_ok, invoke_callbacks);
             releaseUnusedSlot(i);
             if (!slot_ok) ok = false;
         }
@@ -307,6 +295,36 @@ public:
 private:
     id<MTLCommandQueue> queue_ = nil;
     std::array<MetalWaveSlot, kMetalWaveRingSlots> slots_;
+};
+
+struct ScopedWaveSlot {
+    MetalWaveRing &ring;
+    uint32_t slot_idx = 0u;
+    MetalWaveSlot *slot = nullptr;
+    bool armed = true;
+
+    ScopedWaveSlot(MetalWaveRing &r, uint32_t idx, bool &okOut)
+        : ring(r), slot_idx(idx), slot(r.acquireSlot(idx, okOut)) {}
+    ~ScopedWaveSlot() { if (armed) ring.releaseUnusedSlot(slot_idx); }
+    ScopedWaveSlot(const ScopedWaveSlot &) = delete;
+    ScopedWaveSlot &operator=(const ScopedWaveSlot &) = delete;
+
+    MetalWaveSlot *operator->() const noexcept { return slot; }
+    MetalWaveSlot &operator*() const noexcept { return *slot; }
+    void submitAsync(id<MTLCommandBuffer> cmd, std::function<void()> onDrain = nullptr) {
+        armed = false;
+        ring.submitSlotAsync(slot_idx, cmd, std::move(onDrain));
+    }
+};
+
+struct ScopedRingCancelGuard {
+    MetalWaveRing &ring;
+    bool armed = true;
+    explicit ScopedRingCancelGuard(MetalWaveRing &r) : ring(r) {}
+    ~ScopedRingCancelGuard() { if (armed) (void)ring.drainAll(false); }
+    void disarm() noexcept { armed = false; }
+    ScopedRingCancelGuard(const ScopedRingCancelGuard &) = delete;
+    ScopedRingCancelGuard &operator=(const ScopedRingCancelGuard &) = delete;
 };
 
 // ============================================================================
@@ -608,15 +626,17 @@ bool RgZoneMapMayMatchUma(const TenzzaGpuSchedPredSpec *preds, uint32_t np,
 }
 
 void StageDecodedColumnForGpu(const uint8_t *raw, const TenzzaGpuSchedColChunkMeta &m, uint8_t eff,
-                              uint32_t r0, uint32_t r1, uint64_t *vals, uint64_t *pfx8, uint64_t *vbits) {
+                              uint32_t r0, uint32_t r1, uint64_t *vals, uint64_t *pfx8, uint64_t *vbits,
+                              bool canonical_float_vals = false) {
     const CodecDecodeMeta dm = MakeDecodeMetaUma(m, eff);
     const bool is_f = (m.is_floating && !IsVarcharInnerCodec(m.inner_codec)), is_v = IsVarcharInnerCodec(m.inner_codec);
     for (uint32_t r = r0; r < r1; ++r) {
         int64_t iv = 0LL; double fv = 0.0; uint64_t p8 = 0ULL;
         if (DecodeSlotValue(raw, dm, r, r - r0, iv, fv, nullptr, is_v ? &p8 : nullptr)) {
             vbits[r >> 6u] |= (1ULL << (r & 63u));
-            vals[r] = is_f ? tenzza::common::semantics::DoubleToBits(fv) : static_cast<uint64_t>(iv);
-            if (pfx8) pfx8[r] = p8;
+            vals[r] = (is_f && !canonical_float_vals) ? tenzza::common::semantics::DoubleToBits(fv)
+                                                      : static_cast<uint64_t>(iv);
+            if (pfx8) pfx8[r] = is_f ? static_cast<uint64_t>(iv) : p8;
         } else { vals[r] = 0ULL; if (pfx8) pfx8[r] = 0ULL; }
     }
 }
@@ -860,13 +880,17 @@ int32_t LoadAndStagePayloadWaveUma(const TenzzaGpuSchedColChunkMeta *p_chunks, c
                 sp_ptrs[hi] = uma + cursor; cursor = tzdb_align_up_u64(cursor + written, 16ULL);
             }
         }
-        const size_t b = static_cast<size_t>(pc) * cstr, vo = b + tzdb_align_up_u64(static_cast<uint64_t>(rg_rows) * 16ULL, 64ULL);
+        const size_t b = static_cast<size_t>(pc) * cstr, po = b + static_cast<size_t>(rg_rows) * 8u;
+        const size_t vo = b + tzdb_align_up_u64(static_cast<uint64_t>(rg_rows) * 16ULL, 64ULL);
+        const bool is_f = (pm.is_floating && !IsVarcharInnerCodec(pm.inner_codec));
         std::memset(vp + vo, 0, static_cast<size_t>(vw) * 8u);
         for (size_t hi = 0u; hi < hits.size(); ++hi) {
             const uint32_t s = hits[hi], r0 = s * rps, r1 = (s + 1u == nsp) ? rg_rows : std::min<uint32_t>(rg_rows, r0 + rps);
-            StageDecodedColumnForGpu(sp_ptrs[hi], pm, eff, r0, r1, reinterpret_cast<uint64_t *>(vp + b), nullptr, reinterpret_cast<uint64_t *>(vp + vo));
+            StageDecodedColumnForGpu(sp_ptrs[hi], pm, eff, r0, r1, reinterpret_cast<uint64_t *>(vp + b),
+                                     is_f ? reinterpret_cast<uint64_t *>(vp + po) : nullptr,
+                                     reinterpret_cast<uint64_t *>(vp + vo));
         }
-        cd[pc] = {slot.wave_vals.gpuAddress + b, 0ULL, slot.wave_vals.gpuAddress + vo};
+        cd[pc] = {slot.wave_vals.gpuAddress + b, is_f ? (slot.wave_vals.gpuAddress + po) : 0ULL, slot.wave_vals.gpuAddress + vo};
     }
     return TENZZA_PRIM_OK;
 }
@@ -885,6 +909,20 @@ struct MetalStageIrPlan {
 
 int64_t DecodeMslOrd32Back(int32_t dt, uint32_t ord) noexcept {
     return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64) ? static_cast<int64_t>(static_cast<int32_t>(ord ^ 0x80000000u)) : static_cast<int64_t>(ord);
+}
+
+bool FitsInMetalDType(int32_t dt, int64_t val, bool is_unsigned_pred) noexcept {
+    switch (dt) {
+        case TENZZA_DTYPE_I8:  return !is_unsigned_pred && val >= std::numeric_limits<int8_t>::min() && val <= std::numeric_limits<int8_t>::max();
+        case TENZZA_DTYPE_I16: return !is_unsigned_pred && val >= std::numeric_limits<int16_t>::min() && val <= std::numeric_limits<int16_t>::max();
+        case TENZZA_DTYPE_I32: return !is_unsigned_pred && val >= std::numeric_limits<int32_t>::min() && val <= std::numeric_limits<int32_t>::max();
+        case TENZZA_DTYPE_I64: return !is_unsigned_pred;
+        case TENZZA_DTYPE_U8:  return (is_unsigned_pred || val >= 0LL) && static_cast<uint64_t>(val) <= std::numeric_limits<uint8_t>::max();
+        case TENZZA_DTYPE_U16: return (is_unsigned_pred || val >= 0LL) && static_cast<uint64_t>(val) <= std::numeric_limits<uint16_t>::max();
+        case TENZZA_DTYPE_U32: return (is_unsigned_pred || val >= 0LL) && static_cast<uint64_t>(val) <= std::numeric_limits<uint32_t>::max();
+        case TENZZA_DTYPE_U64: return is_unsigned_pred || val >= 0LL;
+        default: return false;
+    }
 }
 
 bool TryBuildScanAggMetalStagePlan(const TenzzaGpuSchedScanAggDesc *d, uint32_t fd_mask, MetalStageIrPlan &out) {
@@ -921,10 +959,14 @@ bool TryBuildScanAggMetalStagePlan(const TenzzaGpuSchedScanAggDesc *d, uint32_t 
         const uint16_t cid = add_col(true, pr.col_slot, fm0);
         if (cid == kStageInvalidLoadId) return false;
         const int32_t dt = InferMetalDType(fm0);
+        const bool is_u = (pr.flags & kPredFlagIsUnsigned) != 0u;
         if (pr.op == TENZZA_GPUSCHED_PRED_IN_SET) {
             if (!pr.in_set_count || pr.in_set_count > kStageMaxInListValues) return false;
             StageInListSpec il{}; il.load_id = cid; il.dtype = dt; il.num_values = static_cast<uint16_t>(pr.in_set_count);
-            for (uint32_t i = 0u; i < pr.in_set_count; ++i) il.raw_values.push_back(static_cast<uint64_t>(pr.in_set_vals[i]));
+            for (uint32_t i = 0u; i < pr.in_set_count; ++i) {
+                if (!FitsInMetalDType(dt, pr.in_set_vals[i], is_u)) return false;
+                il.raw_values.push_back(static_cast<uint64_t>(pr.in_set_vals[i]));
+            }
             il.use_bitset = CanUseInListBitset(dt, il.raw_values) ? 1u : 0u;
             const uint16_t ii = static_cast<uint16_t>(raw.in_lists.size()); raw.in_lists.push_back(std::move(il));
             raw.filters.push_back({static_cast<uint8_t>(StageFilterKind::IN_LIST), 0u, kStageNoReg, ii, 0u, 0u});
@@ -934,9 +976,11 @@ bool TryBuildScanAggMetalStagePlan(const TenzzaGpuSchedScanAggDesc *d, uint32_t 
             if (pr.op == TENZZA_GPUSCHED_PRED_IS_NULL || pr.op == TENZZA_GPUSCHED_PRED_IS_NOT_NULL) {
                 push_f(emit_i((pr.op == TENZZA_GPUSCHED_PRED_IS_NULL) ? TENZZA_EOP_IS_NULL : TENZZA_EOP_IS_NOT_NULL, cr, 0u, TENZZA_DTYPE_BOOL, kStageInvalidLoadId, 0LL));
             } else if (pr.op == TENZZA_GPUSCHED_PRED_BETWEEN) {
+                if (!FitsInMetalDType(dt, pr.lo_i64, is_u) || !FitsInMetalDType(dt, pr.hi_i64, is_u)) return false;
                 push_f(emit_i(TENZZA_EOP_GREATER_THAN_OR_EQUAL, cr, emit_i(TENZZA_EOP_CONSTANT, 0u, 0u, dt, kStageInvalidLoadId, pr.lo_i64), TENZZA_DTYPE_BOOL, kStageInvalidLoadId, 0LL));
                 push_f(emit_i(TENZZA_EOP_LESS_THAN_OR_EQUAL, cr, emit_i(TENZZA_EOP_CONSTANT, 0u, 0u, dt, kStageInvalidLoadId, pr.hi_i64), TENZZA_DTYPE_BOOL, kStageInvalidLoadId, 0LL));
             } else {
+                if (!FitsInMetalDType(dt, pr.lo_i64, is_u)) return false;
                 static constexpr uint8_t kOps[6] = {TENZZA_EOP_EQUAL, TENZZA_EOP_NOT_EQUAL, TENZZA_EOP_LESS_THAN,
                                                     TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_EOP_GREATER_THAN, TENZZA_EOP_GREATER_THAN_OR_EQUAL};
                 push_f(emit_i(kOps[pr.op], cr, emit_i(TENZZA_EOP_CONSTANT, 0u, 0u, dt, kStageInvalidLoadId, pr.lo_i64), TENZZA_DTYPE_BOOL, kStageInvalidLoadId, 0LL));
@@ -960,7 +1004,7 @@ bool TryBuildScanAggMetalStagePlan(const TenzzaGpuSchedScanAggDesc *d, uint32_t 
             const auto &pm0 = d->payload_chunks[as.payload_col_slot * d->num_rgs];
             if (IsVarcharInnerCodec(pm0.inner_codec) || pm0.is_floating) return false;
             const int32_t vdt = InferMetalDType(pm0);
-            if (!grouped && as.agg_op == TENZZA_GPUSCHED_AGG_SUM_I128 && pm0.elem_bytes > 4u) return false;
+            if (as.agg_op == TENZZA_GPUSCHED_AGG_SUM_I128 && (vdt == TENZZA_DTYPE_U64 || (!grouped && pm0.elem_bytes > 4u))) return false;
             if ((as.agg_op == TENZZA_GPUSCHED_AGG_MIN_I64 || as.agg_op == TENZZA_GPUSCHED_AGG_MAX_I64) &&
                 ((!grouped && vdt == TENZZA_DTYPE_U64) || (grouped && pm0.elem_bytes > 4u))) return false;
             const uint16_t cid = add_col(false, as.payload_col_slot, pm0); if (cid == kStageInvalidLoadId) return false;
@@ -1098,6 +1142,7 @@ int32_t ExecuteScanAggStageIRWaves(MetalWaveRing &ring, const TenzzaGpuSchedScan
 
     const uint32_t s_aggs = plan.num_stage_aggs, g_cap = plan.is_ungrouped ? 1u : NextPow2Uma(std::max<uint32_t>(64u, desc->max_groups * 2u)), g_slots = g_cap + 2u;
     MaterializedGroupRow total{}; std::vector<uint64_t> total_cnt(s_aggs, 0ULL); bool a0_flag_err = false;
+    ScopedRingCancelGuard cancel_guard(ring);
     for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
         if (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_MIN_I64) total.agg_lo[a] = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
         else if (desc->aggs[a].agg_op == TENZZA_GPUSCHED_AGG_MAX_I64) total.agg_lo[a] = static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
@@ -1131,22 +1176,24 @@ int32_t ExecuteScanAggStageIRWaves(MetalWaveRing &ring, const TenzzaGpuSchedScan
         if (desc->num_preds && !RgZoneMapMayMatchUma(desc->preds, desc->num_preds, desc->filter_chunks, desc->num_rgs, rg)) { qstats.subpages_skipped += nsp; continue; }
         ++qstats.waves_executed; qstats.subpages_read += nsp;
         const uint32_t si = rg & 1u; bool ok = true;
-        MetalWaveSlot *slot = ring.acquireSlot(si, ok);
-        if (!ok || a0_flag_err) { ring.releaseUnusedSlot(si); return a0_flag_err ? TENZZA_PRIM_ERR_OVERFLOW : TENZZA_PRIM_ERR_KERNEL_LAUNCH; }
+        ScopedWaveSlot slot(ring, si, ok);
+        if (!ok || a0_flag_err) return a0_flag_err ? TENZZA_PRIM_ERR_OVERFLOW : TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const uint32_t vw = (rg_rows + 63u) / 64u, ntg = std::min<uint32_t>(256u, std::max<uint32_t>(1u, (rg_rows + 255u) / 256u));
         const size_t col_s = tzdb_align_up_u64(static_cast<uint64_t>(rg_rows) * 8ULL, 64ULL) + tzdb_align_up_u64(static_cast<uint64_t>(vw) * 8ULL, 64ULL);
         const size_t pb = static_cast<size_t>(ntg) * s_aggs * sizeof(MetalStageA0Partial);
         if (!slot->ensureBuf(slot->wave_vals, std::max<size_t>(1u, plan.num_cols) * col_s) || !slot->ensureBuf(slot->wave_mask, pb + 64u) ||
             !slot->ensureBuf(slot->wave_meta, 128u + std::max<size_t>(1u, plan.num_cols) * sizeof(StageFlatColArg))) {
-            ring.releaseUnusedSlot(si); return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+            return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         }
         auto *fa = reinterpret_cast<StageFlatColArg *>(static_cast<uint8_t *>(slot->wave_meta.contents) + 128u);
         auto *vb = static_cast<uint8_t *>(slot->wave_vals.contents);
         for (uint32_t c = 0u; c < plan.num_cols; ++c) {
-            const auto &m = plan.col_from_filter[c] ? desc->filter_chunks[plan.col_src_idx[c] * desc->num_rgs + rg]
-                                                    : desc->payload_chunks[plan.col_src_idx[c] * desc->num_rgs + rg];
+            const uint16_t orig = plan.canon_ir.col_loads.entries[c].orig_col_idx;
+            if (orig >= plan.col_from_filter.size() || orig >= plan.col_src_idx.size()) return TENZZA_PRIM_ERR_INVALID_ARG;
+            const auto &m = plan.col_from_filter[orig] ? desc->filter_chunks[plan.col_src_idx[orig] * desc->num_rgs + rg]
+                                                       : desc->payload_chunks[plan.col_src_idx[orig] * desc->num_rgs + rg];
             std::vector<uint8_t> dec;
-            if (!ReadAndDecodeWholeRgUma(m, dec)) { ring.releaseUnusedSlot(si); ++qstats.io_error_count; return TENZZA_PRIM_ERR_IO; }
+            if (!ReadAndDecodeWholeRgUma(m, dec)) { ++qstats.io_error_count; return TENZZA_PRIM_ERR_IO; }
             const size_t co = static_cast<size_t>(c) * col_s, vo = co + tzdb_align_up_u64(static_cast<uint64_t>(rg_rows) * 8ULL, 64ULL);
             std::memset(vb + vo, 0, static_cast<size_t>(vw) * 8u);
             StageTypedColumnForStageIR(dec.data(), m, rg_rows, vb + co, reinterpret_cast<uint64_t *>(vb + vo));
@@ -1156,7 +1203,8 @@ int32_t ExecuteScanAggStageIRWaves(MetalWaveRing &ring, const TenzzaGpuSchedScan
         std::memcpy(slot->wave_meta.contents, &kc, sizeof(kc)); std::memset(slot->wave_mask.contents, 0, pb + 64u);
 
         id<MTLCommandBuffer> cmd = [ring.queue() commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!cmd || !enc) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         EncodeUseIndirectResources(enc, {slot->wave_vals, slot->wave_meta, slot->wave_mask});
         BindStageCommonBuffers(enc, plan.kernel.pipeline, slot->wave_meta, consts_buf, dummy_buf, rg_rows);
         if (plan.is_ungrouped) {
@@ -1164,7 +1212,7 @@ int32_t ExecuteScanAggStageIRWaves(MetalWaveRing &ring, const TenzzaGpuSchedScan
             [enc setBuffer:dummy_buf offset:0 atIndex:6]; [enc setBuffer:dummy_buf offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; [enc endEncoding];
             id<MTLBuffer> partBuf = slot->wave_mask;
-            ring.submitSlotAsync(si, cmd, [&, partBuf, ntg, pb, s_aggs]() {
+            slot.submitAsync(cmd, [&, partBuf, ntg, pb, s_aggs]() {
                 const auto *fl = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(partBuf.contents) + pb);
                 if (fl[0] || fl[1]) { a0_flag_err = true; return; }
                 const auto *pts = static_cast<const MetalStageA0Partial *>(partBuf.contents);
@@ -1187,10 +1235,11 @@ int32_t ExecuteScanAggStageIRWaves(MetalWaveRing &ring, const TenzzaGpuSchedScan
             [enc setBytes:&g_cap length:4 atIndex:4]; [enc setBuffer:g_ht offset:0 atIndex:5]; [enc setBuffer:g_su offset:0 atIndex:6];
             [enc setBuffer:g_as offset:0 atIndex:7]; [enc setBuffer:g_fl offset:0 atIndex:8]; [enc setBuffer:dummy_buf offset:0 atIndex:9]; [enc setBuffer:dummy_buf offset:0 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; [enc endEncoding];
-            ring.submitSlotAsync(si, cmd);
+            slot.submitAsync(cmd);
         }
     }
-    if (!ring.drainAll() || !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    cancel_guard.disarm();
+    if (!ring.drainAll(true) || !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     if (a0_flag_err) return TENZZA_PRIM_ERR_OVERFLOW;
     if (plan.is_ungrouped) {
         for (uint32_t a = 0u; a < desc->num_aggs; ++a) {
@@ -1270,6 +1319,7 @@ int32_t ExecuteScanAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSca
         if (!tbl.init(desc->num_group_keys, desc->num_aggs, desc->max_groups, desc->aggs,
                       BuildMetalAggSpecs(desc->aggs, desc->num_aggs, desc->payload_chunks, desc->num_rgs, desc->num_payload_cols)) || !dummy_buf)
             return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
+        ScopedRingCancelGuard gen_guard(ring);
         std::memset(dummy_buf.contents, 0, 64u);
         const uint32_t max_c = std::max<uint32_t>(1u, std::max<uint32_t>(desc->num_filter_cols, desc->num_payload_cols));
         for (uint32_t rg = 0u; rg < desc->num_rgs; ++rg) {
@@ -1280,45 +1330,50 @@ int32_t ExecuteScanAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSca
             if (desc->num_preds && !RgZoneMapMayMatchUma(desc->preds, desc->num_preds, desc->filter_chunks, desc->num_rgs, rg)) { qstats.subpages_skipped += nsp; continue; }
             ++qstats.waves_executed;
             const uint32_t si = rg & 1u; bool ok = true;
-            MetalWaveSlot *slot = ring.acquireSlot(si, ok);
-            if (!ok) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH); }
+            ScopedWaveSlot slot(ring, si, ok);
+            if (!ok) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
             const uint32_t vw = (rg_rows + 63u) / 64u;
             const size_t cstr = tzdb_align_up_u64(static_cast<uint64_t>(rg_rows) * 16ULL, 64ULL) + tzdb_align_up_u64(static_cast<uint64_t>(vw) * 8ULL, 64ULL);
             const size_t moff = tzdb_align_up_u64(rg_rows, 64ULL);
             if (!slot->ensureBuf(slot->uma_staging, pool_need) || !slot->ensureBuf(slot->wave_vals, static_cast<size_t>(max_c) * cstr) ||
                 !slot->ensureBuf(slot->wave_mask, moff + 256u) || !slot->ensureBuf(slot->wave_meta, 4096u)) {
-                ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
+                return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
             }
             auto *rm = static_cast<uint8_t *>(slot->wave_mask.contents); auto *sph = reinterpret_cast<uint32_t *>(rm + moff);
             std::memset(rm, 1, rg_rows); std::memset(sph, 0, TZDB_SUBPAGES_PER_RG * 4u);
             uint64_t cursor = 0ULL; id<MTLBuffer> pb = nil, ib = nil; uint32_t gp_cnt = 0u; bool any_e3 = false;
             if (int32_t rc = StageWaveFilterColsUma(desc->filter_chunks, desc->num_filter_cols, desc->num_rgs, desc->preds, desc->num_preds,
                                                     rg, rg_rows, vw, cstr, pool_need, *slot, cursor, pb, ib, gp_cnt, any_e3, qstats)) {
-                ring.releaseUnusedSlot(si); return finish_err(rc);
+                return finish_err(rc);
             }
             if (gp_cnt || any_e3) {
-                id<MTLCommandBuffer> fc = [ring.queue() commandBuffer]; id<MTLComputeCommandEncoder> fe = [fc computeCommandEncoder];
+                id<MTLCommandBuffer> fc = [ring.queue() commandBuffer];
+                id<MTLComputeCommandEncoder> fe = fc ? [fc computeCommandEncoder] : nil;
+                if (!fc || !fe) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
                 EncodeUseIndirectResources(fe, {slot->wave_vals, slot->wave_meta});
                 EncodeEvalPredsPass(fe, pipes.eval_preds, *slot, pb, ib, moff, MetalSchedPredCfg{rg_rows, gp_cnt, rps, nsp, any_e3 ? 1u : 0u, 0u});
                 [fe endEncoding]; [fc commit]; [fc waitUntilCompleted];
-                if (fc.status != MTLCommandBufferStatusCompleted) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH); }
+                if (fc.status != MTLCommandBufferStatusCompleted) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
             } else {
                 for (uint32_t s = 0u; s < nsp; ++s) { const uint32_t r0 = s * rps, r1 = (s + 1u == nsp) ? rg_rows : std::min<uint32_t>(rg_rows, r0 + rps); sph[s] = (r1 > r0) ? (r1 - r0) : 0u; }
             }
             std::vector<uint32_t> hits;
             for (uint32_t s = 0u; s < nsp; ++s) { matched_rows += sph[s]; if (!sph[s]) ++qstats.subpages_skipped; else hits.push_back(s); }
-            if (hits.empty()) { ring.releaseUnusedSlot(si); continue; }
+            if (hits.empty()) continue;
             if (int32_t rc = LoadAndStagePayloadWaveUma(desc->payload_chunks, eff_layouts, desc->num_rgs, desc->num_payload_cols, rg, rg_rows,
                                                         rps, nsp, vw, cstr, hits, inst.cfg.enable_coalescing != 0u, *slot, pool_need, cursor, qstats)) {
-                ring.releaseUnusedSlot(si); return finish_err(rc);
+                return finish_err(rc);
             }
             MetalSchedAggCfg acfg{rg_rows, desc->num_group_keys, desc->num_aggs, tbl.ht_cap, desc->max_groups, 0u, {0u, 0u, 0u, 0u}, fd_strip_mask, 0u};
             for (uint32_t k = 0u; k < desc->num_group_keys; ++k) acfg.key_slots[k] = desc->group_key_payload_slots[k];
-            id<MTLCommandBuffer> ac = [ring.queue() commandBuffer]; id<MTLComputeCommandEncoder> ae = [ac computeCommandEncoder];
+            id<MTLCommandBuffer> ac = [ring.queue() commandBuffer];
+            id<MTLComputeCommandEncoder> ae = ac ? [ac computeCommandEncoder] : nil;
+            if (!ac || !ae) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
             tbl.encodePass(ae, pipes.agg_grouped, slot->wave_meta, slot->wave_vals, slot->wave_mask, dummy_buf, dummy_buf, dummy_buf, acfg);
-            [ae endEncoding]; ring.submitSlotAsync(si, ac);
+            [ae endEncoding]; slot.submitAsync(ac);
         }
-        if (!ring.drainAll() || !m8::flush()) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
+        gen_guard.disarm();
+        if (!ring.drainAll(true) || !m8::flush()) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
         if (tbl.overflowed()) return finish_err(TENZZA_PRIM_ERR_OVERFLOW);
         tbl.extractRows(desc->aggs, final_rows);
     }
@@ -1426,8 +1481,8 @@ int32_t ExecuteSipProbeMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSi
         if (desc->num_probe_preds && !RgZoneMapMayMatchUma(desc->probe_preds, desc->num_probe_preds, desc->probe_key_chunks, nr, rg)) { qstats.subpages_skipped += nsp; continue; }
         ++qstats.waves_executed;
         const uint32_t si = rg & 1u; bool ok = true;
-        MetalWaveSlot *slot = ring.acquireSlot(si, ok);
-        if (!ok) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH); }
+        ScopedWaveSlot slot(ring, si, ok);
+        if (!ok) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
         const uint32_t vw = (rg_rows + 63u) / 64u, max_wp = pair_mode ? desc->max_groups : std::max<uint32_t>(rg_rows * 4u, 4096u);
         const size_t cstr = tzdb_align_up_u64(static_cast<uint64_t>(rg_rows) * 16ULL, 64ULL) + tzdb_align_up_u64(static_cast<uint64_t>(vw) * 8ULL, 64ULL);
         const size_t moff = tzdb_align_up_u64(rg_rows, 64ULL);
@@ -1435,35 +1490,52 @@ int32_t ExecuteSipProbeMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSi
         id<MTLBuffer> bv_b = AllocSharedMetalBuf(max_wp), pm_b = AllocSharedMetalBuf(16u);
         if (!pr_b || !bp_b || !bv_b || !pm_b || !slot->ensureBuf(slot->uma_staging, pool_need) ||
             !slot->ensureBuf(slot->wave_vals, static_cast<size_t>(max_c) * cstr) || !slot->ensureBuf(slot->wave_mask, moff + 512u) ||
-            !slot->ensureBuf(slot->wave_meta, 4096u)) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC); }
+            !slot->ensureBuf(slot->wave_meta, 4096u)) return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
         std::memset(pm_b.contents, 0, 16u);
         auto *rm = static_cast<uint8_t *>(slot->wave_mask.contents); auto *sps = reinterpret_cast<uint32_t *>(rm + moff);
         std::memset(rm, 1, rg_rows); std::memset(sps, 0, TZDB_SUBPAGES_PER_RG * 12u);
         uint64_t cursor = 0ULL; id<MTLBuffer> pb = nil, ib = nil; uint32_t gp_cnt = 0u; bool any_e3 = false;
         if (int32_t rc = StageWaveFilterColsUma(desc->probe_key_chunks, K, nr, desc->probe_preds, desc->num_probe_preds,
                                                 rg, rg_rows, vw, cstr, pool_need, *slot, cursor, pb, ib, gp_cnt, any_e3, qstats)) {
-            ring.releaseUnusedSlot(si); return finish_err(rc);
+            return finish_err(rc);
         }
-        id<MTLCommandBuffer> pc_cmd = [ring.queue() commandBuffer]; id<MTLComputeCommandEncoder> pe = [pc_cmd computeCommandEncoder];
-        EncodeUseIndirectResources(pe, {slot->wave_vals, slot->wave_meta});
-        if (gp_cnt) EncodeEvalPredsPass(pe, pipes.eval_preds, *slot, pb, ib, moff, MetalSchedPredCfg{rg_rows, gp_cnt, 0u, nsp, any_e3 ? 1u : 0u, 0u});
-        MetalSchedSipCfg scfg{bloom_on ? (desc->bloom_num_bits - 1ULL) : 0ULL, desc->bloom_hash_seed, desc->ht_slot_count,
-                              desc->probe_key_chunks[rg].row_start, rg_rows, rps, nsp, desc->join_kind, bloom_on ? 1u : 0u,
-                              desc->d_ht_payloads ? 1u : 0u, pair_mode ? 1u : 0u, max_wp};
-        [pe setComputePipelineState:pipes.sip_probe];
-        [pe setBuffer:slot->wave_meta offset:0 atIndex:0]; [pe setBuffer:b_buf offset:b_off atIndex:1];
-        [pe setBuffer:hk_buf offset:hk_off atIndex:2]; [pe setBuffer:ho_buf offset:ho_off atIndex:3];
-        [pe setBuffer:hp_buf offset:hp_off atIndex:4]; [pe setBuffer:slot->wave_mask offset:0 atIndex:5];
-        [pe setBuffer:slot->wave_mask offset:moff atIndex:6]; [pe setBuffer:pr_b offset:0 atIndex:7];
-        [pe setBuffer:bp_b offset:0 atIndex:8]; [pe setBuffer:bv_b offset:0 atIndex:9];
-        [pe setBuffer:pm_b offset:0 atIndex:10]; [pe setBytes:&scfg length:sizeof(scfg) atIndex:11];
-        const uint32_t nt = std::max<uint32_t>(1u, (rg_rows + kMetalWaveThreadsPerTg - 1u) / kMetalWaveThreadsPerTg);
-        [pe dispatchThreadgroups:MTLSizeMake(nt, 1, 1) threadsPerThreadgroup:MTLSizeMake(kMetalWaveThreadsPerTg, 1, 1)];
-        [pe endEncoding]; [pc_cmd commit]; [pc_cmd waitUntilCompleted];
-        if (pc_cmd.status != MTLCommandBufferStatusCompleted) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH); }
+        auto run_sip = [&](uint32_t cap_pairs, uint32_t track_sps, bool run_preds) -> int32_t {
+            id<MTLCommandBuffer> pc_cmd = [ring.queue() commandBuffer];
+            id<MTLComputeCommandEncoder> pe = pc_cmd ? [pc_cmd computeCommandEncoder] : nil;
+            if (!pc_cmd || !pe) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+            EncodeUseIndirectResources(pe, {slot->wave_vals, slot->wave_meta});
+            if (run_preds && gp_cnt) EncodeEvalPredsPass(pe, pipes.eval_preds, *slot, pb, ib, moff, MetalSchedPredCfg{rg_rows, gp_cnt, 0u, nsp, any_e3 ? 1u : 0u, 0u});
+            MetalSchedSipCfg scfg{bloom_on ? (desc->bloom_num_bits - 1ULL) : 0ULL, desc->bloom_hash_seed, desc->ht_slot_count,
+                                  desc->probe_key_chunks[rg].row_start, rg_rows, rps, track_sps, desc->join_kind, bloom_on ? 1u : 0u,
+                                  desc->d_ht_payloads ? 1u : 0u, pair_mode ? 1u : 0u, cap_pairs};
+            [pe setComputePipelineState:pipes.sip_probe];
+            [pe setBuffer:slot->wave_meta offset:0 atIndex:0]; [pe setBuffer:b_buf offset:b_off atIndex:1];
+            [pe setBuffer:hk_buf offset:hk_off atIndex:2]; [pe setBuffer:ho_buf offset:ho_off atIndex:3];
+            [pe setBuffer:hp_buf offset:hp_off atIndex:4]; [pe setBuffer:slot->wave_mask offset:0 atIndex:5];
+            [pe setBuffer:slot->wave_mask offset:moff atIndex:6]; [pe setBuffer:pr_b offset:0 atIndex:7];
+            [pe setBuffer:bp_b offset:0 atIndex:8]; [pe setBuffer:bv_b offset:0 atIndex:9];
+            [pe setBuffer:pm_b offset:0 atIndex:10]; [pe setBytes:&scfg length:sizeof(scfg) atIndex:11];
+            const uint32_t nt = std::max<uint32_t>(1u, (rg_rows + kMetalWaveThreadsPerTg - 1u) / kMetalWaveThreadsPerTg);
+            [pe dispatchThreadgroups:MTLSizeMake(nt, 1, 1) threadsPerThreadgroup:MTLSizeMake(kMetalWaveThreadsPerTg, 1, 1)];
+            [pe endEncoding]; [pc_cmd commit]; [pc_cmd waitUntilCompleted];
+            return (pc_cmd.status == MTLCommandBufferStatusCompleted) ? TENZZA_PRIM_OK : TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        };
+        if (int32_t rc = run_sip(max_wp, nsp, true)) return finish_err(rc);
         const auto *pm = static_cast<const uint32_t *>(pm_b.contents);
-        if (pm[1]) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_OVERFLOW); }
-        const uint32_t npairs = pm[0]; matched += npairs;
+        const uint32_t npairs = pm[0];
+        if (pm[1]) {
+            if (pair_mode) return finish_err(TENZZA_PRIM_ERR_OVERFLOW);
+            // Agg mode: high build-side fanout (>4x) — resize pair staging buffers to exact count and re-probe.
+            if (!npairs) return finish_err(TENZZA_PRIM_ERR_OVERFLOW);
+            pr_b = AllocSharedMetalBuf(static_cast<size_t>(npairs) * 4u);
+            bp_b = AllocSharedMetalBuf(static_cast<size_t>(npairs) * 8u);
+            bv_b = AllocSharedMetalBuf(npairs);
+            if (!pr_b || !bp_b || !bv_b) return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
+            std::memset(pm_b.contents, 0, 16u);
+            if (int32_t rc = run_sip(npairs, 0u, false)) return finish_err(rc);
+            if (pm[1] || pm[0] != npairs) return finish_err(TENZZA_PRIM_ERR_OVERFLOW);
+        }
+        matched += npairs;
         std::vector<uint32_t> hits;
         for (uint32_t s = 0u; s < nsp; ++s) {
             if (!sps[s * 3u + 2u]) {
@@ -1472,24 +1544,26 @@ int32_t ExecuteSipProbeMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSi
                     sps[s * 3u] && !sps[s * 3u + 1u]) ++bloom_pruned;
             } else hits.push_back(s);
         }
-        if (hits.empty() || !npairs) { ring.releaseUnusedSlot(si); continue; }
+        if (hits.empty() || !npairs) continue;
         if (pair_mode) {
-            if (out_rids.size() + npairs > desc->max_groups) { ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_OVERFLOW); }
+            if (out_rids.size() + npairs > desc->max_groups) return finish_err(TENZZA_PRIM_ERR_OVERFLOW);
             const auto *rids = static_cast<const uint32_t *>(pr_b.contents); const auto *bp = static_cast<const uint64_t *>(bp_b.contents);
             const auto *bv = static_cast<const uint8_t *>(bv_b.contents); const uint64_t rb = desc->probe_key_chunks[rg].row_start;
             for (uint32_t i = 0u; i < npairs; ++i) { out_rids.push_back(static_cast<int64_t>(rb + rids[i])); out_bpay.push_back(bp[i]); out_bval.push_back(bv[i]); }
-            ring.releaseUnusedSlot(si); continue;
+            continue;
         }
         if (int32_t rc = LoadAndStagePayloadWaveUma(desc->probe_payload_chunks, eff_layouts, nr, P, rg, rg_rows, rps, nsp, vw, cstr,
                                                     hits, inst.cfg.enable_coalescing != 0u, *slot, pool_need, cursor, qstats)) {
-            ring.releaseUnusedSlot(si); return finish_err(rc);
+            return finish_err(rc);
         }
         slot->keep_alive.insert(slot->keep_alive.end(), {pr_b, bp_b, bv_b});
         MetalSchedAggCfg acfg{npairs, desc->num_group_keys, desc->num_aggs, tbl.ht_cap, desc->max_groups, 1u, {0u, 0u, 0u, 0u}, fd_strip_mask, 0u};
         for (uint32_t k = 0u; k < desc->num_group_keys; ++k) acfg.key_slots[k] = desc->group_key_payload_slots[k];
-        id<MTLCommandBuffer> ac = [ring.queue() commandBuffer]; id<MTLComputeCommandEncoder> ae = [ac computeCommandEncoder];
+        id<MTLCommandBuffer> ac = [ring.queue() commandBuffer];
+        id<MTLComputeCommandEncoder> ae = ac ? [ac computeCommandEncoder] : nil;
+        if (!ac || !ae) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
         tbl.encodePass(ae, pipes.agg_grouped, slot->wave_meta, slot->wave_vals, slot->wave_mask, pr_b, bp_b, bv_b, acfg);
-        [ae endEncoding]; ring.submitSlotAsync(si, ac);
+        [ae endEncoding]; slot.submitAsync(ac);
     }
     if (!ring.drainAll() || !m8::flush()) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
     if (pair_mode) {
@@ -1515,7 +1589,8 @@ bool IsSupportedResidentDTypeUma(int32_t dt) noexcept {
     return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_F64) || dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_VARCHAR;
 }
 
-void StageResidentSliceForGpu(const TenzzaColumnView &v, uint64_t off, uint32_t cnt, uint64_t *vals, uint64_t *vbits) {
+void StageResidentSliceForGpu(const TenzzaColumnView &v, uint64_t off, uint32_t cnt,
+                              uint64_t *vals, uint64_t *vbits, bool as_group_key = false) {
     for (uint32_t i = 0u; i < cnt; ++i) {
         const uint64_t r = off + i;
         if (v.d_valid_bits && !((v.d_valid_bits[r >> 6u] >> (r & 63u)) & 1ULL)) { vals[i] = 0ULL; continue; }
@@ -1530,8 +1605,20 @@ void StageResidentSliceForGpu(const TenzzaColumnView &v, uint64_t off, uint32_t 
             case TENZZA_DTYPE_U16: vals[i] = static_cast<const uint16_t *>(v.d_data)[r]; break;
             case TENZZA_DTYPE_U32: vals[i] = static_cast<const uint32_t *>(v.d_data)[r]; break;
             case TENZZA_DTYPE_U64: vals[i] = static_cast<const uint64_t *>(v.d_data)[r]; break;
-            case TENZZA_DTYPE_F32: vals[i] = tenzza::common::semantics::DoubleToBits(static_cast<double>(static_cast<const float *>(v.d_data)[r])); break;
-            case TENZZA_DTYPE_F64: vals[i] = tenzza::common::semantics::DoubleToBits(static_cast<const double *>(v.d_data)[r]); break;
+            case TENZZA_DTYPE_F32: {
+                const float fv32 = static_cast<const float *>(v.d_data)[r];
+                vals[i] = as_group_key
+                              ? static_cast<uint64_t>(tenzza::common::semantics::FloatToBits(
+                                    tenzza::common::semantics::CanonicalizeF32(fv32)))
+                              : tenzza::common::semantics::DoubleToBits(static_cast<double>(fv32));
+                break;
+            }
+            case TENZZA_DTYPE_F64: {
+                const double fv64 = static_cast<const double *>(v.d_data)[r];
+                vals[i] = tenzza::common::semantics::DoubleToBits(
+                    as_group_key ? tenzza::common::semantics::CanonicalizeF64(fv64) : fv64);
+                break;
+            }
             case TENZZA_DTYPE_VARCHAR: vals[i] = SpHashTwoPieceBytes64(static_cast<const uint8_t *>(v.d_data) + v.d_offs[r], v.d_offs[r + 1u] - v.d_offs[r], nullptr, 0u); break;
             default: vals[i] = 0ULL; break;
         }
@@ -1639,19 +1726,27 @@ int32_t ExecuteSpillAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSp
     UmaSpillStore store(P, inst.cfg);
     TenzzaGpuSchedulerStats qstats{}; qstats.transport_kind = TENZZA_GPUSCHED_TRANSPORT_METAL_UMA;
     qstats.vram_pool_bytes = std::max<uint64_t>(rg_max, 4096ULL) + static_cast<uint64_t>(P) * 8192ULL;
-    auto finish_err = [&](int32_t c) { store.closeAll(); inst.last_stats = qstats; result_out->stats = qstats; return result_out->status = c; };
+    bool io_fail = false;
+    MetalWaveRing ring(inst.wave_queue);
+    ScopedRingCancelGuard cancel_guard(ring);
+    auto finish_err = [&](int32_t c) {
+        cancel_guard.disarm();
+        (void)ring.drainAll(false);
+        store.closeAll();
+        inst.last_stats = qstats;
+        result_out->stats = qstats;
+        return result_out->status = c;
+    };
 
     // Phase A: Double-Buffered Async GPU Radix Partition Waves
     const uint32_t nwaves = is_res ? static_cast<uint32_t>((res_rows + kMetalWarmWaveRows - 1ULL) / kMetalWarmWaveRows) : nr;
-    MetalWaveRing ring(inst.wave_queue);
-    bool io_fail = false;
     for (uint32_t w = 0u; w < nwaves; ++w) {
         if (IsUmaCancelled(desc->cancel_token_handle)) return finish_err(TENZZA_PRIM_ERR_CANCELLED);
         if (io_fail) return finish_err(TENZZA_PRIM_ERR_IO);
         ++qstats.waves_executed; if (!is_res) ++qstats.subpages_read;
         const uint32_t si = w & 1u; bool ok = true;
-        MetalWaveSlot *slot = ring.acquireSlot(si, ok);
-        if (!ok || io_fail) { ring.releaseUnusedSlot(si); return finish_err(io_fail ? TENZZA_PRIM_ERR_IO : TENZZA_PRIM_ERR_KERNEL_LAUNCH); }
+        ScopedWaveSlot slot(ring, si, ok);
+        if (!ok || io_fail) return finish_err(io_fail ? TENZZA_PRIM_ERR_IO : TENZZA_PRIM_ERR_KERNEL_LAUNCH);
         const uint32_t wr = is_res ? static_cast<uint32_t>(std::min<uint64_t>(kMetalWarmWaveRows, res_rows - static_cast<uint64_t>(w) * kMetalWarmWaveRows)) : desc->input_chunks[w].row_count;
         const uint32_t vw = (wr + 63u) / 64u, nku = std::max<uint32_t>(1u, K + U);
         const size_t cstr = tzdb_align_up_u64(static_cast<uint64_t>(wr) * 8ULL, 64ULL) + tzdb_align_up_u64(static_cast<uint64_t>(vw) * 8ULL, 64ULL);
@@ -1659,26 +1754,28 @@ int32_t ExecuteSpillAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSp
         id<MTLBuffer> pc = AllocSharedMetalBuf(static_cast<size_t>(P + 1u) * 4u), po = AllocSharedMetalBuf(static_cast<size_t>(P + 1u) * 4u);
         id<MTLBuffer> orec = AllocSharedMetalBuf(static_cast<size_t>(wr) * rbytes);
         if (!rp || !rs || !pc || !po || !orec || !slot->ensureBuf(slot->wave_vals, static_cast<size_t>(nku) * cstr) || !slot->ensureBuf(slot->wave_meta, 2048u)) {
-            ring.releaseUnusedSlot(si); return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
+            return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
         }
         std::memset(pc.contents, 0, pc.length); std::memset(po.contents, 0, po.length);
         auto *vp = static_cast<uint8_t *>(slot->wave_vals.contents);
         auto *kd = static_cast<MetalSchedColGpu *>(slot->wave_meta.contents), *vd = kd + std::max<uint32_t>(1u, K);
-        auto stage_c = [&](uint32_t ds, uint32_t ci, MetalSchedColGpu &od) -> bool {
+        auto stage_c = [&](uint32_t ds, uint32_t ci, bool as_gkey, MetalSchedColGpu &od) -> bool {
             const size_t b = static_cast<size_t>(ds) * cstr, vo = b + tzdb_align_up_u64(static_cast<uint64_t>(wr) * 8ULL, 64ULL);
             std::memset(vp + vo, 0, static_cast<size_t>(vw) * 8u);
-            if (is_res) StageResidentSliceForGpu(desc->resident_cols[ci], static_cast<uint64_t>(w) * kMetalWarmWaveRows, wr, reinterpret_cast<uint64_t *>(vp + b), reinterpret_cast<uint64_t *>(vp + vo));
+            if (is_res) StageResidentSliceForGpu(desc->resident_cols[ci], static_cast<uint64_t>(w) * kMetalWarmWaveRows, wr, reinterpret_cast<uint64_t *>(vp + b), reinterpret_cast<uint64_t *>(vp + vo), as_gkey);
             else {
                 std::vector<uint8_t> dec;
                 if (!ReadAndDecodeWholeRgUma(desc->input_chunks[ci * nr + w], dec)) return false;
-                StageDecodedColumnForGpu(dec.data(), desc->input_chunks[ci * nr + w], TZDB_SP_LAYOUT_WHOLE_RG, 0u, wr, reinterpret_cast<uint64_t *>(vp + b), nullptr, reinterpret_cast<uint64_t *>(vp + vo));
+                StageDecodedColumnForGpu(dec.data(), desc->input_chunks[ci * nr + w], TZDB_SP_LAYOUT_WHOLE_RG, 0u, wr, reinterpret_cast<uint64_t *>(vp + b), nullptr, reinterpret_cast<uint64_t *>(vp + vo), as_gkey);
             }
             od = {slot->wave_vals.gpuAddress + b, 0ULL, slot->wave_vals.gpuAddress + vo}; return true;
         };
-        for (uint32_t k = 0u; k < K; ++k) if (!stage_c(k, desc->group_key_col_slots[k], kd[k])) { ring.releaseUnusedSlot(si); ++qstats.io_error_count; return finish_err(TENZZA_PRIM_ERR_IO); }
-        for (uint32_t u = 0u; u < U; ++u) if (!stage_c(K + u, val_cols[u], vd[u])) { ring.releaseUnusedSlot(si); ++qstats.io_error_count; return finish_err(TENZZA_PRIM_ERR_IO); }
+        for (uint32_t k = 0u; k < K; ++k) if (!stage_c(k, desc->group_key_col_slots[k], true, kd[k])) { ++qstats.io_error_count; return finish_err(TENZZA_PRIM_ERR_IO); }
+        for (uint32_t u = 0u; u < U; ++u) if (!stage_c(K + u, val_cols[u], false, vd[u])) { ++qstats.io_error_count; return finish_err(TENZZA_PRIM_ERR_IO); }
 
-        id<MTLCommandBuffer> cmd = [ring.queue() commandBuffer]; id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLCommandBuffer> cmd = [ring.queue() commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!cmd || !enc) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
         EncodeUseIndirectResources(enc, {slot->wave_vals, slot->wave_meta});
         const uint32_t nt = std::max<uint32_t>(1u, (wr + kMetalWaveThreadsPerTg - 1u) / kMetalWaveThreadsPerTg);
         const size_t vdo = std::max<uint32_t>(1u, K) * sizeof(MetalSchedColGpu);
@@ -1698,14 +1795,15 @@ int32_t ExecuteSpillAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSp
             [enc dispatchThreadgroups:MTLSizeMake(nt, 1, 1) threadsPerThreadgroup:MTLSizeMake(kMetalWaveThreadsPerTg, 1, 1)];
         }
         [enc endEncoding]; slot->keep_alive.insert(slot->keep_alive.end(), {rp, rs, pc, po, orec});
-        ring.submitSlotAsync(si, cmd, [&, pc, po, orec]() {
+        slot.submitAsync(cmd, [&, pc, po, orec]() {
             const auto *cnts = static_cast<const uint32_t *>(pc.contents), *offs = static_cast<const uint32_t *>(po.contents);
             const auto *recs = static_cast<const uint8_t *>(orec.contents);
             for (uint32_t p = 0u; p < P; ++p)
                 if (cnts[p] && !store.put(p, recs + static_cast<size_t>(offs[p]) * rbytes, cnts[p], rbytes, qstats)) { io_fail = true; break; }
         });
     }
-    if (!ring.drainAll() || !m8::flush()) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
+    cancel_guard.disarm();
+    if (!ring.drainAll(true) || !m8::flush()) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
     if (io_fail) return finish_err(TENZZA_PRIM_ERR_IO);
 
     // Phase B: Per-Partition Unspill & GPU Aggregation
@@ -1752,7 +1850,9 @@ int32_t ExecuteSpillAggMetalWaves(MetalSchedHandle &inst, const TenzzaGpuSchedSp
         MetalGpuAggTable ptbl;
         if (!ptbl.init(K, desc->num_aggs, std::min<uint32_t>(rem, pr), desc->aggs, gaggs)) return finish_err(TENZZA_PRIM_ERR_DEVICE_ALLOC);
         MetalSchedAggCfg acfg{pr, K, desc->num_aggs, ptbl.ht_cap, rem, 0u, {0u, 1u, 2u, 3u}, fd_strip_mask, 0u};
-        id<MTLCommandBuffer> pcmd = [inst.wave_queue commandBuffer]; id<MTLComputeCommandEncoder> penc = [pcmd computeCommandEncoder];
+        id<MTLCommandBuffer> pcmd = [inst.wave_queue commandBuffer];
+        id<MTLComputeCommandEncoder> penc = pcmd ? [pcmd computeCommandEncoder] : nil;
+        if (!pcmd || !penc) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
         ptbl.encodePass(penc, pipes.agg_grouped, pmb, pvb, pmk, dummy_buf, dummy_buf, dummy_buf, acfg);
         [penc endEncoding]; [pcmd commit]; [pcmd waitUntilCompleted];
         if (pcmd.status != MTLCommandBufferStatusCompleted) return finish_err(TENZZA_PRIM_ERR_KERNEL_LAUNCH);
@@ -1789,10 +1889,16 @@ int32_t ExecuteWarmStoreStageIRWaves(MetalSchedHandle &inst, const TenzzaGpuSche
     if (!LowerExprProgramToStageIR(*prog, table->cols, table->num_cols, prog->output_dtype, raw_ir, raw_lits, err)) return out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
     const bool is_filter = (prog->output_dtype == TENZZA_DTYPE_BOOL && (req->stage_op_kind & TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG) != 0u);
     if (is_filter) {
+        if (raw_ir.sink.num_project_cols == 0u) return out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
+        const uint8_t pred_ssa = raw_ir.sink.project_regs[0];
         raw_ir.kind = raw_ir.sink.kind = StageKind::FILTER_BITMASK; raw_ir.sink.num_project_cols = 0u;
-        raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, prog->output_reg, kStageNoSlot, 0u, 0u});
+        raw_ir.filters.push_back({static_cast<uint8_t>(StageFilterKind::EXPR_PRED), 0u, pred_ssa, kStageNoSlot, 0u, 0u});
     }
-    if (!CanonicalizeStageIR(raw_ir, &raw_lits, canon_ir, bindings, sig, err) || !ValidateMetalStageSupport(canon_ir, err)) return out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
+    if (!CanonicalizeStageIR(raw_ir, &raw_lits, canon_ir, bindings, sig, err) ||
+        !ValidateMetalStageSupport(canon_ir, err) ||
+        canon_ir.num_string_preds > 0u || !canon_ir.inline_str_preds.empty() || !canon_ir.probes.empty()) {
+        return out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
+    }
     MetalStageKernelEntry kernel{};
     if (!MetalStageKernelCache::Instance().GetOrCompile(canon_ir, sig, kernel, err)) return out->status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
@@ -1801,14 +1907,17 @@ int32_t ExecuteWarmStoreStageIRWaves(MetalSchedHandle &inst, const TenzzaGpuSche
              : (dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_U16) ? 2ULL
              : (dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_F32) ? 4ULL : 8ULL;
     };
+    const size_t mask_bytes = static_cast<size_t>(((table->row_count + 63ULL) / 64ULL) * 8ULL);
     std::vector<id<MTLBuffer>> ind_res; std::vector<StageFlatColArg> fargs(canon_ir.col_loads.entries.size());
     for (size_t i = 0u; i < canon_ir.col_loads.entries.size(); ++i) {
         const uint16_t ci = canon_ir.col_loads.entries[i].orig_col_idx;
+        if (ci >= table->num_cols) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+        const size_t in_bytes = static_cast<size_t>(table->row_count * elem_b(canon_ir.col_loads.entries[i].dtype));
         m8::ResolvedAlloc dra{}, vra{};
-        if (ci >= table->num_cols || !m8::resolveAlloc(table->cols[ci].d_data, dra)) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+        if (!m8::resolveAlloc(table->cols[ci].d_data, dra, std::max<size_t>(in_bytes, 1u))) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
         ind_res.push_back(dra.buffer); fargs[i].data = reinterpret_cast<const void *>(dra.buffer.gpuAddress + dra.offset);
         if (table->cols[ci].d_valid_bits) {
-            if (!m8::resolveAlloc(table->cols[ci].d_valid_bits, vra)) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+            if (!m8::resolveAlloc(table->cols[ci].d_valid_bits, vra, std::max<size_t>(mask_bytes, 1u))) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
             ind_res.push_back(vra.buffer); fargs[i].valid = reinterpret_cast<const void *>(vra.buffer.gpuAddress + vra.offset);
         }
     }
@@ -1818,20 +1927,26 @@ int32_t ExecuteWarmStoreStageIRWaves(MetalSchedHandle &inst, const TenzzaGpuSche
     for (id<MTLBuffer> b : {db, popb, flb}) std::memset(b.contents, 0, 64u);
 
     m8::ResolvedAlloc dst_ra{}, ov_ra{}; bool has_ov = false; uint64_t oeb = 8ULL;
-    if (is_filter) { if (!m8::resolveAlloc(req->aux_desc, dst_ra)) return out->status = TENZZA_PRIM_ERR_INVALID_ARG; }
-    else {
+    if (is_filter) {
+        if (!m8::resolveAlloc(req->aux_desc, dst_ra, std::max<size_t>(mask_bytes, 1u))) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+    } else {
         const auto *ov = static_cast<const TenzzaColumnView *>(req->aux_desc);
-        if (!m8::resolveAlloc(ov->d_data, dst_ra)) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
-        ind_res.push_back(dst_ra.buffer); oeb = elem_b(ov->dtype);
-        if (ov->d_valid_bits && m8::resolveAlloc(ov->d_valid_bits, ov_ra)) { ind_res.push_back(ov_ra.buffer); has_ov = true; }
+        oeb = elem_b(ov->dtype);
+        const size_t out_bytes = static_cast<size_t>(table->row_count * oeb);
+        if (!m8::resolveAlloc(ov->d_data, dst_ra, std::max<size_t>(out_bytes, 1u))) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+        ind_res.push_back(dst_ra.buffer);
+        if (ov->d_valid_bits != nullptr) {
+            if (!m8::resolveAlloc(ov->d_valid_bits, ov_ra, std::max<size_t>(mask_bytes, 1u))) return out->status = TENZZA_PRIM_ERR_INVALID_ARG;
+            ind_res.push_back(ov_ra.buffer); has_ov = true;
+        }
     }
     MetalWaveRing ring(inst.wave_queue);
     const uint32_t nw = static_cast<uint32_t>((table->row_count + kMetalWarmWaveRows - 1ULL) / kMetalWarmWaveRows);
     const size_t po = 128u + std::max<size_t>(1u, fargs.size()) * sizeof(StageFlatColArg), msz = po + sizeof(StageProjectOutArg) + 64u;
     for (uint32_t w = 0u; w < nw; ++w) {
         const uint32_t si = w & 1u; bool ok = true;
-        MetalWaveSlot *slot = ring.acquireSlot(si, ok);
-        if (!ok || !slot->ensureBuf(slot->wave_meta, msz)) { ring.releaseUnusedSlot(si); return out->status = ok ? TENZZA_PRIM_ERR_DEVICE_ALLOC : TENZZA_PRIM_ERR_KERNEL_LAUNCH; }
+        ScopedWaveSlot slot(ring, si, ok);
+        if (!ok || !slot->ensureBuf(slot->wave_meta, msz)) return out->status = ok ? TENZZA_PRIM_ERR_DEVICE_ALLOC : TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const uint64_t ro = static_cast<uint64_t>(w) * kMetalWarmWaveRows, wr = std::min<uint64_t>(kMetalWarmWaveRows, table->row_count - ro);
         auto *wf = reinterpret_cast<StageFlatColArg *>(static_cast<uint8_t *>(slot->wave_meta.contents) + 128u);
         for (size_t i = 0u; i < fargs.size(); ++i) {
@@ -1845,7 +1960,9 @@ int32_t ExecuteWarmStoreStageIRWaves(MetalSchedHandle &inst, const TenzzaGpuSche
             if (has_ov) oa.valid_bits = reinterpret_cast<uint64_t *>(ov_ra.buffer.gpuAddress + ov_ra.offset + (ro >> 6u) * 8ULL);
             std::memcpy(static_cast<uint8_t *>(slot->wave_meta.contents) + po, &oa, sizeof(oa));
         }
-        id<MTLCommandBuffer> cmd = [ring.queue() commandBuffer]; id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLCommandBuffer> cmd = [ring.queue() commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!cmd || !enc) return out->status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         EncodeUseIndirectResources(enc, ind_res);
         [enc useResource:slot->wave_meta usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
         BindStageCommonBuffers(enc, kernel.pipeline, slot->wave_meta, cb, db, wr);
@@ -1854,10 +1971,12 @@ int32_t ExecuteWarmStoreStageIRWaves(MetalSchedHandle &inst, const TenzzaGpuSche
         [enc setBuffer:flb offset:0 atIndex:6]; [enc setBuffer:db offset:0 atIndex:7]; [enc setBuffer:db offset:0 atIndex:8];
         const uint32_t ntg = std::min<uint32_t>(256u, std::max<uint32_t>(1u, static_cast<uint32_t>((wr + 1023ULL) / 1024ULL)));
         [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; ring.submitSlotAsync(si, cmd);
+        [enc endEncoding]; slot.submitAsync(cmd);
     }
-    if (!ring.drainAll() || !m8::flush()) return out->status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    if (static_cast<const uint32_t *>(flb.contents)[0]) return out->status = TENZZA_PRIM_ERR_OVERFLOW;
+    if (!ring.drainAll(true) || !m8::flush()) return out->status = TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    const auto *fl = static_cast<const uint32_t *>(flb.contents);
+    if (fl[0] != 0u) return out->status = TENZZA_PRIM_ERR_OVERFLOW;
+    if (fl[1] != 0u) return out->status = TENZZA_PRIM_ERR_UNSUPPORTED;
     out->rows_processed = table->row_count; out->rows_emitted = is_filter ? *static_cast<const uint64_t *>(popb.contents) : table->row_count;
     out->stats.waves_executed = nw; out->stats.transport_kind = TENZZA_GPUSCHED_TRANSPORT_METAL_UMA;
     out->executed_morsel_kind = TENZZA_MORSEL_WARM_STORE_REF;

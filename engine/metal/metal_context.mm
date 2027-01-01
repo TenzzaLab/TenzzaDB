@@ -86,10 +86,13 @@ using Buffers = std::array<id<MTLBuffer>, 31>;
 using Offsets = std::array<size_t, 31>;
 
 static Pipeline pipeline(const char *name) {
-    static auto library = compile();
+    if (!name || !name[0]) return nil;
     static std::mutex lock;
+    static id<MTLLibrary> library = nil;
     static std::unordered_map<std::string, Pipeline> cache;
     std::lock_guard guard(lock);
+    if (!library) library = compile();
+    if (!library) return nil;
     auto &state = cache[name];
     if (!state) {
         auto function = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
@@ -99,6 +102,10 @@ static Pipeline pipeline(const char *name) {
         if (!state) NSLog(@"Metal pipeline: %@", error);
     }
     return state;
+}
+
+Pipeline getPipeline(const char *name) {
+    return pipeline(name);
 }
 
 static thread_local uint32_t t_disable_specializations = 0u;
