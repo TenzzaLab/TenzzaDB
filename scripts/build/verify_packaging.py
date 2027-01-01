@@ -6,7 +6,7 @@
      on libtenzza_engine.so, tenzza.duckdb_extension, and tenzza_server.
      (Note: CUDA builds use CUDA_RUNTIME_LIBRARY Static, so libcudart.so is NOT
       required in DT_NEEDED.)
-  3. Complete exported C ABI surface (>= 163 tenzza_* exports covering version,
+  3. Complete exported C ABI surface (>= 199 tenzza_* exports covering version,
      primitives incl. M3 cancellation/admission/morsel/stream-ring/pinned-D2H,
      storage, expr incl. M5 TinyAlu, string incl. M4 2-pass Unicode & NFA regex
      & M5 ShortStrKey128, agg incl. 3 resident fixed-agg fast paths, M4
@@ -44,7 +44,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 191
+MIN_EXPORTED_TENZZA_SYMBOLS = 199
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -89,20 +89,28 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_gpu_scheduler_exec_sip_probe",
     "tenzza_gpu_scheduler_exec_spill_agg",
     "tenzza_gpu_scheduler_stats",
+    "tenzza_gpu_scheduler_exec_stage",
+    "tenzza_device_wrap_host_uma",
     # Pure storage & codecs (tenzza_storage_api.h)
     "tenzza_storage_column_store_api",
     "tenzza_storage_arena_pool_stats",
+    "tenzza_storage_begin_rg_ingest",
+    "tenzza_storage_publish_rg_chunk",
+    "tenzza_storage_commit_rg_ingest",
     "tenzza_codec_probe",
     "tenzza_codec_decompress_batch",
     "tenzza_tzdb_decode_fixed_batch",
     "tenzza_tzdb_decode_varchar_batch",
-    # Expression engine (tenzza_expr_api.h)
+    # Expression engine & StageIR fusion (tenzza_expr_api.h)
     "tenzza_expr_abi_version",
     "tenzza_expr_eval_lift",
     "tenzza_expr_eval_aot",
     "tenzza_expr_eval_vm",
     "tenzza_expr_eval_microtile",
     "tenzza_expr_eval_tiny_alu",
+    "tenzza_stage_exec_post_agg_topk",
+    "tenzza_stage_exec_hash_build",
+    "tenzza_stage_exec_multi_sink",
     # String engine (tenzza_string_api.h)
     "tenzza_string_abi_version",
     "tenzza_string_eval_compressed",

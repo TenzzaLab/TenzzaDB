@@ -191,12 +191,12 @@ def _line_number(text: str, offset: int) -> int:
 
 
 # ---------------------------------------------------------------------------
-# SC-01: C ABI Freeze (12 headers, 27 ColumnStore vtable slots, 191 exports)
+# SC-01: C ABI Freeze (12 headers, 27 ColumnStore vtable slots, 199 exports)
 # ---------------------------------------------------------------------------
 
 EXPECTED_ABI_HEADER_COUNT = 12
 EXPECTED_COLUMN_STORE_API_SLOTS = 27
-EXPECTED_EXPORTED_TENZZA_SYMS = 191
+EXPECTED_EXPORTED_TENZZA_SYMS = 199
 
 
 def _parse_header_tenzza_declarations(headers: list[Path]) -> set[str]:

@@ -189,3 +189,57 @@ static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_exec_spill_agg),
                                          TenzzaGpuSchedSpillAggResult *)>);
 static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_stats),
                              int32_t (*)(uint64_t, TenzzaGpuSchedulerStats *)>);
+
+// Phase 4 Additive Pure-C11 ABI Contract Lock checks (191 -> 199 exports)
+static_assert(sizeof(TenzzaDeviceInfo) == 168u);
+static_assert(std::to_underlying(TENZZA_STORAGE_FIXED_DICT_TRANSIENT) == 9);
+static_assert(std::to_underlying(TENZZA_STORAGE_TRANSIENT_RLE) == 10);
+
+static_assert(std::to_underlying(TENZZA_MORSEL_COLD_SUBPAGE) == 0);
+static_assert(std::to_underlying(TENZZA_MORSEL_COLD_WHOLE_RG) == 1);
+static_assert(std::to_underlying(TENZZA_MORSEL_WARM_STORE_REF) == 2);
+static_assert(std::to_underlying(TENZZA_MORSEL_SPILL_SLAB) == 3);
+static_assert(static_cast<uint32_t>(TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG) == (1u << 0));
+static_assert(static_cast<uint32_t>(TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG) == (1u << 1));
+static_assert(static_cast<uint32_t>(TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG) == (1u << 2));
+static_assert(static_cast<uint32_t>(TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE) == (1u << 3));
+static_assert(static_cast<uint32_t>(TENZZA_SCHED_STAGE_OP_TOP_N) == (1u << 4));
+static_assert(static_cast<uint32_t>(TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING) == (1u << 5));
+static_assert(TENZZA_SCHED_STAGE_FLAG_STREAM_POPULATE == (1u << 0));
+static_assert(TENZZA_SCHED_STAGE_FLAG_TRANSIENT_SUBPAGE == (1u << 1));
+static_assert(TENZZA_SCHED_STAGE_FLAG_DISABLE_SPECIALIZATIONS == (1u << 2));
+
+static_assert(sizeof(TenzzaGpuSchedulerStageReq) == 144u);
+static_assert(sizeof(TenzzaGpuSchedulerStageResult) == 168u);
+static_assert(sizeof(TenzzaStorageRgIngestBeginDesc) == 88u);
+static_assert(sizeof(TenzzaStorageRgChunkPublishDesc) == 112u);
+static_assert(sizeof(TenzzaStorageRgIngestCommitResult) == 48u);
+static_assert(sizeof(TenzzaStagePostAggTopkDesc) == 152u);
+static_assert(sizeof(TenzzaStagePostAggTopkResult) == 80u);
+static_assert(sizeof(TenzzaStageHashBuildDesc) == 184u);
+static_assert(sizeof(TenzzaStageHashBuildResult) == 80u);
+static_assert(sizeof(TenzzaStageMultiSinkItem) == 72u);
+static_assert(sizeof(TenzzaStageMultiSinkDesc) == 120u);
+static_assert(sizeof(TenzzaStageMultiSinkResult) == 72u);
+
+static_assert(std::is_same_v<decltype(&tenzza_gpu_scheduler_exec_stage),
+                             int32_t (*)(uint64_t, const TenzzaGpuSchedulerStageReq *,
+                                         TenzzaGpuSchedulerStageResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_device_wrap_host_uma),
+                             int32_t (*)(void *, uint64_t, int32_t, void **)>);
+static_assert(std::is_same_v<decltype(&tenzza_storage_begin_rg_ingest),
+                             int32_t (*)(const TenzzaStorageRgIngestBeginDesc *, uint64_t *)>);
+static_assert(std::is_same_v<decltype(&tenzza_storage_publish_rg_chunk),
+                             int32_t (*)(uint64_t, const TenzzaStorageRgChunkPublishDesc *)>);
+static_assert(std::is_same_v<decltype(&tenzza_storage_commit_rg_ingest),
+                             int32_t (*)(uint64_t, uint8_t,
+                                         TenzzaStorageRgIngestCommitResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_stage_exec_post_agg_topk),
+                             int32_t (*)(const TenzzaStagePostAggTopkDesc *,
+                                         TenzzaStagePostAggTopkResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_stage_exec_hash_build),
+                             int32_t (*)(const TenzzaStageHashBuildDesc *,
+                                         TenzzaStageHashBuildResult *)>);
+static_assert(std::is_same_v<decltype(&tenzza_stage_exec_multi_sink),
+                             int32_t (*)(const TenzzaStageMultiSinkDesc *,
+                                         TenzzaStageMultiSinkResult *)>);

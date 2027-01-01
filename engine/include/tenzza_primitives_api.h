@@ -851,6 +851,93 @@ int32_t tenzza_gpu_scheduler_exec_spill_agg(uint64_t handle,
 /* Queries last-execution telemetry counters for handle. */
 int32_t tenzza_gpu_scheduler_stats(uint64_t handle, TenzzaGpuSchedulerStats *stats_out);
 
+/* --- Unified GpuScheduler x StageIR Wave Execution & UMA Zero-Copy Host Wrapping --- */
+
+typedef enum TenzzaGpuSchedMorselKind {
+    TENZZA_MORSEL_COLD_SUBPAGE = 0,
+    TENZZA_MORSEL_COLD_WHOLE_RG = 1,
+    TENZZA_MORSEL_WARM_STORE_REF = 2,
+    TENZZA_MORSEL_SPILL_SLAB = 3
+} TenzzaGpuSchedMorselKind;
+
+typedef enum TenzzaGpuSchedStageOpKind {
+    TENZZA_SCHED_STAGE_OP_NONE = 0u,
+    TENZZA_SCHED_STAGE_OP_SCAN_FILTER_AGG = 1u << 0,
+    TENZZA_SCHED_STAGE_OP_SIP_PROBE_AGG = 1u << 1,
+    TENZZA_SCHED_STAGE_OP_SPILL_RADIX_AGG = 1u << 2,
+    TENZZA_SCHED_STAGE_OP_WARM_STORE_STAGE = 1u << 3,
+    TENZZA_SCHED_STAGE_OP_TOP_N = 1u << 4,
+    TENZZA_SCHED_STAGE_OP_POST_AGG_HAVING = 1u << 5
+} TenzzaGpuSchedStageOpKind;
+
+#define TENZZA_SCHED_STAGE_FLAG_NONE                    0u
+#define TENZZA_SCHED_STAGE_FLAG_STREAM_POPULATE         (1u << 0)
+#define TENZZA_SCHED_STAGE_FLAG_TRANSIENT_SUBPAGE       (1u << 1)
+#define TENZZA_SCHED_STAGE_FLAG_DISABLE_SPECIALIZATIONS (1u << 2)
+
+typedef struct TenzzaGpuSchedulerStageReq {
+    uint32_t struct_size;                  /* sizeof(TenzzaGpuSchedulerStageReq) */
+    uint32_t flags;                        /* TENZZA_SCHED_STAGE_FLAG_* bitmask */
+    uint32_t morsel_kind;                  /* TenzzaGpuSchedMorselKind */
+    uint32_t stage_op_kind;                /* TenzzaGpuSchedStageOpKind bitmask */
+    const void *stage_plan_desc;           /* Opaque stage/scheduler plan descriptor */
+    uint64_t stage_plan_bytes;             /* Byte size of *stage_plan_desc */
+    const void *stage_ir_blob;             /* Optional serialized StageIR payload */
+    uint64_t stage_ir_blob_bytes;          /* Byte size of *stage_ir_blob */
+    uint64_t ingest_handle;                /* Optional Stream-While-Populate handle (0 = transient) */
+    const uint32_t *fd_stripped_group_indices; /* Optional functional-dependency stripped group indices */
+    uint32_t num_fd_stripped_groups;       /* Count of fd_stripped_group_indices */
+    uint32_t max_groups_hint;              /* Caller output group capacity hint (0 = auto) */
+    uint64_t limit_k;                      /* Optional bounded Top-K / LIMIT */
+    uint64_t offset_m;                     /* Optional OFFSET */
+    TenzzaStream stream;                   /* Compute stream (NULL = default/pool stream) */
+    int32_t device_id;                     /* Target GPU device ordinal */
+    uint32_t _pad0;
+    void *aux_desc;                        /* Optional auxiliary descriptor pointer */
+    uint64_t reserved[4];                  /* Reserved for future additive fields (0) */
+} TenzzaGpuSchedulerStageReq;              /* 144 bytes */
+
+typedef struct TenzzaGpuSchedulerStageResult {
+    uint32_t struct_size;                  /* sizeof(TenzzaGpuSchedulerStageResult) */
+    int32_t status;                        /* TenzzaPrimStatus */
+    uint64_t rows_processed;
+    uint64_t rows_emitted;
+    uint64_t out_num_groups;
+    uint64_t populated_rgs;                /* Row groups published via Stream-While-Populate */
+    uint64_t populated_bytes;              /* Store bytes published via Stream-While-Populate */
+    uint32_t executed_morsel_kind;         /* Actual TenzzaGpuSchedMorselKind executed */
+    uint32_t flags_out;                    /* Output telemetry / capability flags */
+    TenzzaGpuSchedulerStats stats;         /* 72-byte scheduler wave/IO telemetry */
+    void *out_payload;                     /* Optional stage-specific output payload pointer */
+    uint64_t reserved[4];                  /* Reserved for future additive fields (0) */
+} TenzzaGpuSchedulerStageResult;           /* 168 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaGpuSchedulerStageReq) == 144u,
+              "TenzzaGpuSchedulerStageReq must be 144 bytes");
+static_assert(sizeof(TenzzaGpuSchedulerStageResult) == 168u,
+              "TenzzaGpuSchedulerStageResult must be 168 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaGpuSchedulerStageReq) == 144u,
+               "TenzzaGpuSchedulerStageReq must be 144 bytes");
+_Static_assert(sizeof(TenzzaGpuSchedulerStageResult) == 168u,
+               "TenzzaGpuSchedulerStageResult must be 168 bytes");
+#endif
+
+/* Executes a unified GpuScheduler x StageIR wave request across cold sub-page,
+ * cold whole-RG, warm StoreRef, or spill-slab morsels. */
+int32_t tenzza_gpu_scheduler_exec_stage(uint64_t handle,
+                                        const TenzzaGpuSchedulerStageReq *req,
+                                        TenzzaGpuSchedulerStageResult *out);
+
+/* Wraps host_ptr zero-copy on Unified Memory Architecture (UMA) backends such as
+ * Apple Metal MTLResourceStorageModeShared without DMA copies.
+ * Returns TENZZA_PRIM_ERR_UNSUPPORTED (-9) on discrete GPUs. */
+int32_t tenzza_device_wrap_host_uma(void *host_ptr,
+                                    uint64_t bytes,
+                                    int32_t device_id,
+                                    void **d_ptr_out);
+
 #ifdef __cplusplus
 }
 #endif

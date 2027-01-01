@@ -231,8 +231,8 @@ def test_operator_support_matrix_covers_all_12_c_abi_headers_and_exports():
             f"Public C ABI exports from {rel_header} missing from support matrix: {missing_abi}"
         )
 
-    assert len(exported_total) == 191, (
-        f"Expected exact 191 exported tenzza_* C ABI declarations, found {len(exported_total)}"
+    assert len(exported_total) == 199, (
+        f"Expected exact 199 exported tenzza_* C ABI declarations, found {len(exported_total)}"
     )
     for key_sym in (
         "tenzza_device_count",
@@ -252,6 +252,14 @@ def test_operator_support_matrix_covers_all_12_c_abi_headers_and_exports():
         "tenzza_gpu_scheduler_exec_sip_probe",
         "tenzza_gpu_scheduler_exec_spill_agg",
         "tenzza_gpu_scheduler_stats",
+        "tenzza_gpu_scheduler_exec_stage",
+        "tenzza_device_wrap_host_uma",
+        "tenzza_storage_begin_rg_ingest",
+        "tenzza_storage_publish_rg_chunk",
+        "tenzza_storage_commit_rg_ingest",
+        "tenzza_stage_exec_post_agg_topk",
+        "tenzza_stage_exec_hash_build",
+        "tenzza_stage_exec_multi_sink",
         "tenzza_string_abi_version",
         "tenzza_string_eval_flat",
         "tenzza_expr_abi_version",
@@ -275,19 +283,21 @@ def test_dual_scheduler_and_vnext_subpage_docs_stay_in_sync():
     engine_agents = (PROJECT_ROOT / "engine/AGENTS.md").read_text(encoding="utf-8")
     ext_agents = (PROJECT_ROOT / "extension/AGENTS.md").read_text(encoding="utf-8")
 
-    # Lock exact 191 C ABI export count and forbid stale 184 totals across all synced docs.
+    # Lock exact 199 C ABI export count and forbid stale 184/191 totals across all synced docs.
+    agents_root = (PROJECT_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     for rel_path, text in (
+        ("AGENTS.md", agents_root),
         ("docs/architecture.md", architecture),
         ("docs/operator-support-matrix.md", matrix),
         ("engine/AGENTS.md", engine_agents),
         ("extension/AGENTS.md", ext_agents),
     ):
-        assert "191" in text, f"{rel_path} must document exact 191 tenzza_* exports"
-        assert not re.search(r"\b184\b", text), (
-            f"{rel_path} still references stale 184 export count"
+        assert "199" in text, f"{rel_path} must document exact 199 tenzza_* exports"
+        assert not re.search(r"\b(?:184|191)\b", text), (
+            f"{rel_path} still references stale 184/191 export count"
         )
-    assert not re.search(r"\b184\b", sql_interface), (
-        "docs/sql-interface.md still references stale 184 export count"
+    assert not re.search(r"\b(?:184|191)\b", sql_interface), (
+        "docs/sql-interface.md still references stale 184/191 export count"
     )
 
     # Pure LF endings and zero banned sprint-numbered wave tokens in all 4 updated docs.

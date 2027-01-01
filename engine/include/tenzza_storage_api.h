@@ -664,6 +664,84 @@ int32_t tenzza_parquet_decode_page_batch(const TenzzaParquetPageDecodeReq *pages
                                          TenzzaStream stream,
                                          int32_t device_id);
 
+/* ============================================================================
+ * Stream-While-Populate RG Ingestion C ABI (TENZZA_MEM_POOL_STORE)
+ * Standalone extern "C" entrypoints; TenzzaColumnStoreAPI remains exact 27 slots.
+ * ============================================================================ */
+
+#define TENZZA_RG_INGEST_FLAG_NONE        0u
+#define TENZZA_RG_INGEST_FLAG_PIN_STORE   (1u << 0)
+#define TENZZA_RG_INGEST_FLAG_ALLOW_EVICT (1u << 1)
+
+typedef struct TenzzaStorageRgIngestBeginDesc {
+    uint32_t struct_size;             /* sizeof(TenzzaStorageRgIngestBeginDesc) */
+    uint32_t flags;                   /* TENZZA_RG_INGEST_FLAG_* bitmask */
+    uint64_t table_id;                /* Stable table/snapshot identity hash */
+    uint32_t num_columns;             /* Number of columns participating in ingest */
+    uint32_t num_row_groups;          /* Total row groups in table snapshot */
+    const uint32_t *column_ids;       /* [num_columns] physical column indices */
+    const uint32_t *column_dtypes;    /* [num_columns] TenzzaDType values */
+    uint64_t total_rows;              /* Total logical row count across row groups */
+    int32_t device_id;                /* Target GPU device ordinal */
+    uint32_t _pad0;
+    uint64_t reserved[4];             /* Reserved for future additive fields (0) */
+} TenzzaStorageRgIngestBeginDesc;     /* 88 bytes */
+
+typedef struct TenzzaStorageRgChunkPublishDesc {
+    uint32_t struct_size;             /* sizeof(TenzzaStorageRgChunkPublishDesc) */
+    uint32_t flags;                   /* Reserved chunk flags (0) */
+    uint32_t rg_index;                /* 0-based row-group index */
+    uint32_t col_index;               /* Physical column index within table */
+    uint32_t storage_kind;            /* TenzzaColumnStorageKind */
+    uint32_t dtype;                   /* TenzzaDType */
+    uint64_t row_offset;              /* Starting logical row offset */
+    uint64_t row_count;               /* Row count covered by this RG chunk */
+    const TenzzaColumnView *chunk_view; /* Decoded or transient GPU chunk descriptor */
+    const void *comp_meta_ptr;        /* Optional compressed-segment metadata pointer */
+    uint64_t comp_meta_bytes;         /* Byte size of *comp_meta_ptr */
+    uint64_t store_bytes;             /* VRAM bytes attributed to TENZZA_MEM_POOL_STORE */
+    TenzzaStream stream;              /* Compute/transfer stream (NULL = default/pool) */
+    uint64_t reserved[4];             /* Reserved for future additive fields (0) */
+} TenzzaStorageRgChunkPublishDesc;    /* 112 bytes */
+
+typedef struct TenzzaStorageRgIngestCommitResult {
+    uint32_t struct_size;             /* sizeof(TenzzaStorageRgIngestCommitResult) */
+    int32_t status;                   /* TenzzaStatus */
+    uint64_t committed_rgs;           /* Number of row groups committed to store */
+    uint64_t committed_bytes;         /* Total bytes committed to TENZZA_MEM_POOL_STORE */
+    uint64_t resident_bytes_after;    /* Store resident bytes following commit/abort */
+    uint64_t reserved[2];             /* Reserved for future additive fields (0) */
+} TenzzaStorageRgIngestCommitResult;  /* 48 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaStorageRgIngestBeginDesc) == 88u,
+              "TenzzaStorageRgIngestBeginDesc must be 88 bytes");
+static_assert(sizeof(TenzzaStorageRgChunkPublishDesc) == 112u,
+              "TenzzaStorageRgChunkPublishDesc must be 112 bytes");
+static_assert(sizeof(TenzzaStorageRgIngestCommitResult) == 48u,
+              "TenzzaStorageRgIngestCommitResult must be 48 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaStorageRgIngestBeginDesc) == 88u,
+               "TenzzaStorageRgIngestBeginDesc must be 88 bytes");
+_Static_assert(sizeof(TenzzaStorageRgChunkPublishDesc) == 112u,
+               "TenzzaStorageRgChunkPublishDesc must be 112 bytes");
+_Static_assert(sizeof(TenzzaStorageRgIngestCommitResult) == 48u,
+               "TenzzaStorageRgIngestCommitResult must be 48 bytes");
+#endif
+
+/* Begins a Stream-While-Populate RG ingestion session into TENZZA_MEM_POOL_STORE. */
+int32_t tenzza_storage_begin_rg_ingest(const TenzzaStorageRgIngestBeginDesc *desc,
+                                       uint64_t *ingest_handle_out);
+
+/* Publishes a single decoded or compressed RG column chunk into an active ingest session. */
+int32_t tenzza_storage_publish_rg_chunk(uint64_t ingest_handle,
+                                        const TenzzaStorageRgChunkPublishDesc *chunk);
+
+/* Commits (commit_flag != 0) or aborts (commit_flag == 0) an active RG ingest session. */
+int32_t tenzza_storage_commit_rg_ingest(uint64_t ingest_handle,
+                                        uint8_t commit_flag,
+                                        TenzzaStorageRgIngestCommitResult *result_out);
+
 #ifdef __cplusplus
 }
 #endif

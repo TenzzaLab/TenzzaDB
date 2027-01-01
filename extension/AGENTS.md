@@ -16,7 +16,7 @@ DuckDB LogicalPlan
   -> extension/src/planner/    [OWNER:PLANNER_LOWER]   One-time `PhysicalExprPlan`, `GpuPipelineGraph`, & stateless `gpu_scheduler_lowerer.*`
   -> extension/src/executor/   [OWNER:EXECUTOR_EXEC]   Dual-Scheduler (`CpuScheduler` + `gpu_scheduler_adapter.*`) + AQE + 3-Facet Operators + ExprOp Table
        |-> aqe_runtime.*       [OWNER:AQE_RUNTIME]     ONLY runtime adaptive & dual-scheduler decision maker (`SelectActiveScheduler`)
-       |-> abi/                Pure-C11 dynamic loader bridge to libtenzza_engine (191 symbols, exact 12 headers, 27 ColumnStore slots)
+       |-> abi/                Pure-C11 dynamic loader bridge to libtenzza_engine (199 symbols, exact 12 headers, 27 ColumnStore slots)
        `-> storage/            [OWNER:STORAGE_IO]      .tzdb vNext (`tzdb_subpage.*` 16-way Sub-Page index) / DuckDB / Parquet / Vortex adapters
 ```
 

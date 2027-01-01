@@ -477,6 +477,184 @@ int32_t tenzza_expr_eval_bitmask_sip(const TenzzaExprProgramDesc *program,
                                      uint64_t *h_popcount_out_or_null,
                                      int32_t device_id);
 
+/* ============================================================================
+ * Additive StageIR SQL Fusion Entrypoints (Post-Agg/HAVING/TopK, HashBuild, MultiSink)
+ * ============================================================================ */
+
+#define TENZZA_STAGE_POST_AGG_FLAG_NONE                    0u
+#define TENZZA_STAGE_POST_AGG_FLAG_HAS_LIMIT               (1u << 0)
+#define TENZZA_STAGE_POST_AGG_FLAG_STABLE_TIEBREAK         (1u << 1)
+#define TENZZA_STAGE_POST_AGG_FLAG_DISABLE_SPECIALIZATIONS (1u << 2)
+
+#define TENZZA_STAGE_HASH_BUILD_FLAG_NONE                    0u
+#define TENZZA_STAGE_HASH_BUILD_FLAG_DEDUP_KEYS              (1u << 0)
+#define TENZZA_STAGE_HASH_BUILD_FLAG_BUILD_BLOOM             (1u << 1)
+#define TENZZA_STAGE_HASH_BUILD_FLAG_DISABLE_SPECIALIZATIONS (1u << 2)
+
+#define TENZZA_STAGE_MULTI_SINK_FLAG_NONE                    0u
+#define TENZZA_STAGE_MULTI_SINK_FLAG_ROLLUP                  (1u << 0)
+#define TENZZA_STAGE_MULTI_SINK_FLAG_CUBE                    (1u << 1)
+#define TENZZA_STAGE_MULTI_SINK_FLAG_DISABLE_SPECIALIZATIONS (1u << 2)
+
+typedef struct TenzzaStagePostAggTopkDesc {
+    uint32_t struct_size;                 /* sizeof(TenzzaStagePostAggTopkDesc) */
+    uint32_t flags;                       /* TENZZA_STAGE_POST_AGG_FLAG_* bitmask */
+    uint64_t input_group_count;           /* Finalized input group row count */
+    uint32_t num_input_cols;              /* Grouped key + agg column count */
+    uint32_t num_order_keys;              /* ORDER BY key count (0 = HAVING-only) */
+    const TenzzaColumnView *input_cols;   /* [num_input_cols] finalized grouped columns */
+    const TenzzaExprProgramDesc *having_expr_or_null; /* Optional HAVING BOOL filter program */
+    const uint32_t *order_key_col_indices; /* [num_order_keys] indices into input_cols */
+    const uint32_t *order_key_flags;      /* [num_order_keys] TenzzaOrderFlags bitmasks */
+    const TenzzaExprProgramDesc *const *order_key_exprs_or_null; /* Optional [num_order_keys] exprs */
+    const uint64_t *d_in_valid_bits_or_null; /* Optional active-group bitmask */
+    uint64_t limit_k;                     /* Bounded Top-K limit */
+    uint64_t offset_m;                    /* OFFSET rows to skip */
+    TenzzaStream stream;                  /* Compute stream (NULL = default/pool) */
+    int32_t device_id;                    /* Target GPU device ordinal */
+    uint32_t num_out_cols;                /* Output column count (0 if row-IDs only) */
+    uint32_t *d_out_row_ids;              /* Optional device row-ID permutation output */
+    TenzzaColumnView *out_cols;           /* Optional [num_out_cols] materialized outputs */
+    uint64_t reserved[4];                 /* Reserved for future additive fields (0) */
+} TenzzaStagePostAggTopkDesc;             /* 152 bytes */
+
+typedef struct TenzzaStagePostAggTopkResult {
+    uint32_t struct_size;                 /* sizeof(TenzzaStagePostAggTopkResult) */
+    int32_t status;                       /* TenzzaExprStatus */
+    uint64_t rows_after_having;           /* Group count surviving HAVING predicate */
+    uint64_t out_row_count;               /* Final emitted row count after TopK/OFFSET */
+    uint32_t *d_out_row_ids;              /* Populated output row-ID permutation */
+    TenzzaColumnView *out_cols;           /* Populated output column views */
+    uint32_t num_out_cols;                /* Number of populated output columns */
+    uint32_t flags_out;                   /* Output telemetry flags */
+    uint64_t reserved[4];                 /* Reserved for future additive fields (0) */
+} TenzzaStagePostAggTopkResult;           /* 80 bytes */
+
+typedef struct TenzzaStageHashBuildDesc {
+    uint32_t struct_size;                 /* sizeof(TenzzaStageHashBuildDesc) */
+    uint32_t flags;                       /* TENZZA_STAGE_HASH_BUILD_FLAG_* bitmask */
+    uint64_t row_count;                   /* Input build-side row count */
+    uint32_t num_input_cols;              /* Input column count */
+    uint32_t num_key_cols;                /* Join build key column count */
+    uint32_t num_payload_cols;            /* Join build payload column count */
+    uint32_t _pad0;
+    const TenzzaColumnView *input_cols;   /* [num_input_cols] build-side columns */
+    const uint64_t *d_in_filter_bits_or_null; /* Optional active-row bitmask */
+    const TenzzaExprProgramDesc *filter_expr_or_null; /* Optional fused filter program */
+    const uint32_t *key_col_indices;      /* [num_key_cols] indices into input_cols */
+    const TenzzaExprProgramDesc *const *key_exprs_or_null; /* Optional [num_key_cols] key exprs */
+    const uint32_t *payload_col_indices;  /* [num_payload_cols] indices into input_cols */
+    uint64_t ht_capacity;                 /* Target hash table slot capacity (0 = auto) */
+    void *d_ht_keys_buf;                  /* Optional caller-provided keys buffer */
+    void *d_ht_vals_buf;                  /* Optional caller-provided row-ID/values buffer */
+    void *d_ht_next_buf;                  /* Optional caller-provided collision chain buffer */
+    void *d_bloom_bits_out;               /* Optional caller-provided SIP Bloom bitset */
+    uint64_t bloom_num_bits;              /* Bit count of d_bloom_bits_out (0 = none) */
+    uint64_t ht_handle_in;                /* Optional pre-allocated build table handle */
+    TenzzaStream stream;                  /* Compute stream (NULL = default/pool) */
+    int32_t device_id;                    /* Target GPU device ordinal */
+    uint32_t _pad1;
+    uint64_t reserved[4];                 /* Reserved for future additive fields (0) */
+} TenzzaStageHashBuildDesc;               /* 184 bytes */
+
+typedef struct TenzzaStageHashBuildResult {
+    uint32_t struct_size;                 /* sizeof(TenzzaStageHashBuildResult) */
+    int32_t status;                       /* TenzzaExprStatus */
+    uint64_t ht_handle_out;               /* Engine-managed hash table handle (if created) */
+    uint64_t inserted_rows_out;           /* Active rows inserted into hash table */
+    uint64_t unique_keys_out;             /* Distinct key count observed during build */
+    uint64_t ht_capacity_out;             /* Actual hash table slot capacity */
+    uint32_t max_chain_out;               /* Maximum collision chain length observed */
+    uint32_t flags_out;                   /* Output telemetry flags */
+    uint64_t reserved[4];                 /* Reserved for future additive fields (0) */
+} TenzzaStageHashBuildResult;             /* 80 bytes */
+
+typedef struct TenzzaStageMultiSinkItem {
+    uint32_t struct_size;                 /* sizeof(TenzzaStageMultiSinkItem) */
+    uint32_t flags;                       /* Per-sink flags */
+    uint64_t grouping_key_bitmask;        /* Bitmask over shared group keys for this sink */
+    uint64_t grouping_id;                 /* SQL GROUPING_ID value for this sink */
+    const void *sink_plan_desc;           /* Opaque per-sink agg plan descriptor */
+    uint64_t sink_plan_bytes;             /* Byte size of *sink_plan_desc */
+    void *sink_out_buf;                   /* Per-sink output result buffer / descriptor */
+    uint64_t sink_out_cap_bytes;          /* Byte capacity of *sink_out_buf */
+    uint64_t reserved[2];                 /* Reserved for future additive fields (0) */
+} TenzzaStageMultiSinkItem;               /* 72 bytes */
+
+typedef struct TenzzaStageMultiSinkDesc {
+    uint32_t struct_size;                 /* sizeof(TenzzaStageMultiSinkDesc) */
+    uint32_t flags;                       /* TENZZA_STAGE_MULTI_SINK_FLAG_* bitmask */
+    uint64_t row_count;                   /* Shared input row count */
+    uint32_t num_input_cols;              /* Shared input column count */
+    uint32_t num_sinks;                   /* Number of grouping-set sinks */
+    const TenzzaColumnView *input_cols;   /* [num_input_cols] shared scan/expr columns */
+    const uint64_t *d_in_filter_bits_or_null; /* Optional shared filter bitmask */
+    const TenzzaExprProgramDesc *filter_expr_or_null; /* Optional shared filter expr */
+    const TenzzaExprProgramDesc *const *shared_exprs_or_null; /* Optional shared pre-sink exprs */
+    uint32_t num_shared_exprs;            /* Count of shared_exprs_or_null */
+    uint32_t _pad0;
+    const TenzzaStageMultiSinkItem *sinks; /* [num_sinks] per-sink grouping sets & outputs */
+    TenzzaStream stream;                  /* Compute stream (NULL = default/pool) */
+    int32_t device_id;                    /* Target GPU device ordinal */
+    uint32_t _pad1;
+    uint64_t reserved[4];                 /* Reserved for future additive fields (0) */
+} TenzzaStageMultiSinkDesc;               /* 120 bytes */
+
+typedef struct TenzzaStageMultiSinkResult {
+    uint32_t struct_size;                 /* sizeof(TenzzaStageMultiSinkResult) */
+    int32_t status;                       /* TenzzaExprStatus */
+    uint64_t rows_processed;              /* Shared rows scanned in single pass */
+    uint64_t total_groups_out;            /* Sum of output groups across all sinks */
+    uint64_t *per_sink_groups_out_or_null; /* Optional host array [num_sinks] */
+    uint32_t completed_sinks;             /* Number of sinks finalized */
+    uint32_t flags_out;                   /* Output telemetry flags */
+    uint64_t reserved[4];                 /* Reserved for future additive fields (0) */
+} TenzzaStageMultiSinkResult;             /* 72 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaStagePostAggTopkDesc) == 152u,
+              "TenzzaStagePostAggTopkDesc must be 152 bytes");
+static_assert(sizeof(TenzzaStagePostAggTopkResult) == 80u,
+              "TenzzaStagePostAggTopkResult must be 80 bytes");
+static_assert(sizeof(TenzzaStageHashBuildDesc) == 184u,
+              "TenzzaStageHashBuildDesc must be 184 bytes");
+static_assert(sizeof(TenzzaStageHashBuildResult) == 80u,
+              "TenzzaStageHashBuildResult must be 80 bytes");
+static_assert(sizeof(TenzzaStageMultiSinkItem) == 72u,
+              "TenzzaStageMultiSinkItem must be 72 bytes");
+static_assert(sizeof(TenzzaStageMultiSinkDesc) == 120u,
+              "TenzzaStageMultiSinkDesc must be 120 bytes");
+static_assert(sizeof(TenzzaStageMultiSinkResult) == 72u,
+              "TenzzaStageMultiSinkResult must be 72 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaStagePostAggTopkDesc) == 152u,
+               "TenzzaStagePostAggTopkDesc must be 152 bytes");
+_Static_assert(sizeof(TenzzaStagePostAggTopkResult) == 80u,
+               "TenzzaStagePostAggTopkResult must be 80 bytes");
+_Static_assert(sizeof(TenzzaStageHashBuildDesc) == 184u,
+               "TenzzaStageHashBuildDesc must be 184 bytes");
+_Static_assert(sizeof(TenzzaStageHashBuildResult) == 80u,
+               "TenzzaStageHashBuildResult must be 80 bytes");
+_Static_assert(sizeof(TenzzaStageMultiSinkItem) == 72u,
+               "TenzzaStageMultiSinkItem must be 72 bytes");
+_Static_assert(sizeof(TenzzaStageMultiSinkDesc) == 120u,
+               "TenzzaStageMultiSinkDesc must be 120 bytes");
+_Static_assert(sizeof(TenzzaStageMultiSinkResult) == 72u,
+               "TenzzaStageMultiSinkResult must be 72 bytes");
+#endif
+
+/* Executes fused Post-Agg Finalize + optional HAVING expression + ORDER BY / bounded Top-K. */
+int32_t tenzza_stage_exec_post_agg_topk(const TenzzaStagePostAggTopkDesc *desc,
+                                        TenzzaStagePostAggTopkResult *result_out);
+
+/* Executes fused Scan/Filter/Expr -> HashBuildSink (+ optional SIP Bloom build). */
+int32_t tenzza_stage_exec_hash_build(const TenzzaStageHashBuildDesc *desc,
+                                     TenzzaStageHashBuildResult *result_out);
+
+/* Executes single-pass MultiSink aggregation (ROLLUP / CUBE / GROUPING SETS). */
+int32_t tenzza_stage_exec_multi_sink(const TenzzaStageMultiSinkDesc *desc,
+                                     TenzzaStageMultiSinkResult *result_out);
+
 #ifdef __cplusplus
 }
 #endif
