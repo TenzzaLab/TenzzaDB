@@ -212,17 +212,69 @@ def _run_and_verify(
     return actual, st
 
 
-def _bench_median_ms(gpu_con: Any, sql: str, warmup: int = 1, iters: int = 3) -> float:
-    w = 1 if _UNDER_SANITIZER else warmup
-    n = 1 if _UNDER_SANITIZER else iters
-    for _ in range(w):
+def _warm_gpu_boost(
+    gpu_con: Any,
+    sql: str,
+    *,
+    min_iters: int = 8,
+    min_ms: float = 450.0,
+    max_ms: float = 1200.0,
+    max_iters: int = 256,
+) -> None:
+    """Burst-warm the GPU out of idle/P8 clocks until WSL2/WDDM stabilizes at P0/P2 boost."""
+    if _UNDER_SANITIZER:
         gpu_con.execute(sql).fetchall()
-    ts: list[float] = []
-    for _ in range(n):
+        return
+    t_start = time.perf_counter()
+    recent: list[float] = []
+    iters = 0
+    while iters < max_iters:
         t0 = time.perf_counter()
         gpu_con.execute(sql).fetchall()
-        ts.append((time.perf_counter() - t0) * 1000.0)
-    return statistics.median(ts)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        iters += 1
+        recent.append(dt_ms)
+        if len(recent) > 4:
+            recent.pop(0)
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        if elapsed_ms >= max_ms:
+            break
+        if iters >= min_iters and elapsed_ms >= min_ms and len(recent) >= 3:
+            if max(recent[-3:]) <= min(recent[-3:]) * 1.25 and recent[-1] <= recent[0] * 1.15:
+                break
+
+
+def _bench_median_ms(
+    gpu_con: Any,
+    sql: str,
+    *,
+    warmup: int = 8,
+    iters: int = 5,
+    min_warmup_ms: float = 450.0,
+    toggle_profile: bool = True,
+) -> float:
+    if _UNDER_SANITIZER:
+        gpu_con.execute(sql).fetchall()
+        t0 = time.perf_counter()
+        gpu_con.execute(sql).fetchall()
+        return (time.perf_counter() - t0) * 1000.0
+    if toggle_profile:
+        gpu_con.execute("SET tenzza_profile = false")
+    try:
+        if min_warmup_ms > 0.0:
+            _warm_gpu_boost(gpu_con, sql, min_iters=warmup, min_ms=min_warmup_ms)
+        else:
+            for _ in range(warmup):
+                gpu_con.execute(sql).fetchall()
+        ts: list[float] = []
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            gpu_con.execute(sql).fetchall()
+            ts.append((time.perf_counter() - t0) * 1000.0)
+        return statistics.median(ts)
+    finally:
+        if toggle_profile:
+            gpu_con.execute("SET tenzza_profile = true")
 
 
 @pytest.fixture(scope="module")
@@ -513,19 +565,35 @@ def test_skew_resistant_string_gather_and_preds(skew_db_paths: tuple[Path, Path]
             ("flat_lower", "SELECT SUM(STRLEN(LOWER(SUBSTRING(s, 1, 100000)))) FROM {T}", not disabled),
         ]
 
-        for name, tmpl, check_ratio in skew_checks:
+        # Run GPU skew-ratio timing BEFORE heavy CPU oracle queries so GPU stays at boost clocks.
+        if not _UNDER_SANITIZER:
+            gpu.execute("SET tenzza_profile = false")
+            try:
+                _warm_gpu_boost(gpu, "SELECT SUM(STRLEN(SUBSTRING(s, 1, 100000))) FROM str_skew_1m")
+                for name, tmpl, check_ratio in skew_checks:
+                    if not check_ratio:
+                        continue
+                    q_pure = tmpl.format(T="str_pure_1m")
+                    q_skew = tmpl.format(T="str_skew_1m")
+                    t_pure = _bench_median_ms(
+                        gpu, q_pure, warmup=3, iters=5, min_warmup_ms=0.0, toggle_profile=False
+                    )
+                    t_skew = _bench_median_ms(
+                        gpu, q_skew, warmup=3, iters=5, min_warmup_ms=0.0, toggle_profile=False
+                    )
+                    ratio = t_skew / max(t_pure, 1e-6)
+                    assert ratio < 2.0, (
+                        f"{name} (DS={int(disabled)}): 64KB outlier skew penalty {ratio:.2f}x >= 2.0x "
+                        f"(pure={t_pure:.2f}ms, skew={t_skew:.2f}ms)"
+                    )
+            finally:
+                gpu.execute("SET tenzza_profile = true")
+
+        for name, tmpl, _ in skew_checks:
             q_pure = tmpl.format(T="str_pure_1m")
             q_skew = tmpl.format(T="str_skew_1m")
             _run_and_verify(gpu, oracle, q_pure, disabled=disabled, label=f"{name}_pure")
             _run_and_verify(gpu, oracle, q_skew, disabled=disabled, label=f"{name}_skew")
-            if check_ratio and not _UNDER_SANITIZER:
-                t_pure = _bench_median_ms(gpu, q_pure)
-                t_skew = _bench_median_ms(gpu, q_skew)
-                ratio = t_skew / max(t_pure, 1e-6)
-                assert ratio < 2.0, (
-                    f"{name} (DS={int(disabled)}): 64KB outlier skew penalty {ratio:.2f}x >= 2.0x "
-                    f"(pure={t_pure:.2f}ms, skew={t_skew:.2f}ms)"
-                )
 
         # Edge cases: sparse NULLs (>2600 consecutive NULLs), UTF-8 multi-byte, length-changing case fold,
         # empty strings, wildcard '_' over multi-byte UTF-8, and empty table.
@@ -570,15 +638,16 @@ def test_batched_segmented_radix_long_varchar_sort(skew_db_paths: tuple[Path, Pa
             ("url_1m_sample", "SELECT id, url FROM urls_1m ORDER BY url ASC, id ASC OFFSET 500000 LIMIT 16"),
             ("url_1m_desc_sample", "SELECT id, url FROM urls_1m ORDER BY url DESC, id DESC OFFSET 500000 LIMIT 16"),
         ]
-        for name, sql in url_queries:
-            _run_and_verify(gpu, oracle, sql, disabled=disabled, label=name)
-
+        # Measure GPU segmented radix latency BEFORE heavy CPU oracle queries (prevents P8 clock-down).
         if not _UNDER_SANITIZER:
             t_sort = _bench_median_ms(gpu, url_queries[0][1])
             # Batched Segmented Radix runs 1M shared-33B-prefix URLs in ~2.5-4ms vs >15ms MergeSortPairs
             assert t_sort < 15.0, (
                 f"url_1m_asc (DS={int(disabled)}): segmented radix sort too slow ({t_sort:.2f}ms >= 15ms)"
             )
+
+        for name, sql in url_queries:
+            _run_and_verify(gpu, oracle, sql, disabled=disabled, label=name)
 
         # Edge cases: multi-segment giant runs (8 distinct 36B prefixes -> Pass 2 seg_id sort),
         # NULLS FIRST/LAST, mixed <=12B/>12B/''/NULL, 350B shared prefix, 4200B residual fallback,
@@ -669,16 +738,17 @@ def test_two_pass_block_prefix_parallel_window(skew_db_paths: tuple[Path, Path],
                 0.0,
             ),
         ]
-        for name, sql, rtol in win_1m_queries:
-            _run_and_verify(
-                gpu, oracle, sql, disabled=disabled, label=name,
-                float_rtol=rtol, float_atol=1e-6 if rtol > 0 else 0.0,
-            )
-
+        # Measure GPU 2-pass window latency BEFORE heavy CPU oracle queries (prevents P8 clock-down).
         if not _UNDER_SANITIZER:
             t_win = _bench_median_ms(gpu, win_1m_queries[0][1])
             assert t_win < 15.0, (
                 f"win_1m_unb_sum_cnt_i64 (DS={int(disabled)}): too slow ({t_win:.2f}ms >= 15ms)"
+            )
+
+        for name, sql, rtol in win_1m_queries:
+            _run_and_verify(
+                gpu, oracle, sql, disabled=disabled, label=name,
+                float_rtol=rtol, float_atol=1e-6 if rtol > 0 else 0.0,
             )
 
         # Edge cases: tile-boundary partition sizes (1..4097), NULLs, DECIMAL(38,4)/I128,
@@ -756,14 +826,15 @@ def test_hash_union_intersect_except_wide_and_edges(skew_db_paths: tuple[Path, P
             ("set_1m_intersect_all", "SELECT COUNT(*), SUM(k1), SUM(STRLEN(s)) FROM (SELECT k1, k2, k3, s FROM set_l_1m INTERSECT ALL SELECT k1, k2, k3, s FROM set_r_1m)"),
             ("set_1m_except_all", "SELECT COUNT(*), SUM(k1), SUM(STRLEN(s)) FROM (SELECT k1, k2, k3, s FROM set_l_1m EXCEPT ALL SELECT k1, k2, k3, s FROM set_r_1m)"),
         ]
-        for name, sql in set_1m_queries:
-            _run_and_verify(gpu, oracle, sql, disabled=disabled, label=name)
-
+        # Measure GPU hash SetOp latency BEFORE 6 heavy 2M-row CPU oracle calls (prevents P8 clock-down).
         if not _UNDER_SANITIZER:
             t_union = _bench_median_ms(gpu, set_1m_queries[1][1])
             t_inter = _bench_median_ms(gpu, set_1m_queries[2][1])
             assert t_union < 15.0, f"set_1m_union_wide (DS={int(disabled)}): {t_union:.2f}ms >= 15ms"
             assert t_inter < 15.0, f"set_1m_intersect_wide (DS={int(disabled)}): {t_inter:.2f}ms >= 15ms"
+
+        for name, sql in set_1m_queries:
+            _run_and_verify(gpu, oracle, sql, disabled=disabled, label=name)
 
         # Edge cases: SQL IS NOT DISTINCT FROM (NULL==NULL, -0.0==+0.0, NaN==NaN), DECIMAL/I128,
         # 6-col wide keys, 4KB VARCHAR payloads, asymmetric multiplicities, empty LHS / empty RHS.

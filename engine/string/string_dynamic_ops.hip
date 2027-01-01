@@ -608,6 +608,7 @@ __global__ void DynamicBinaryStrPredLongCtaKernel(
         const uint32_t mid_len = (nlen >= 2u) ? (nlen - 2u) : 0u;
         const uint64_t splat0 = static_cast<uint64_t>(n0) * 0x0101010101010101ULL;
         constexpr uint32_t kChunkStride = kBlockThreads * 8u;
+        uint32_t hit = 0xFFFFFFFFu;
 
         for (uint32_t base = 0u; base < scan_end; base += kChunkStride) {
             const uint32_t p0 = base + tid * 8u;
@@ -641,10 +642,13 @@ __global__ void DynamicBinaryStrPredLongCtaKernel(
             }
             if (my_hit != 0xFFFFFFFFu) atomicMin(&s_min_pos, my_hit);
             __syncthreads();
-            if (s_min_pos != 0xFFFFFFFFu) break;
+            const uint32_t cur_min = s_min_pos;
+            __syncthreads();
+            if (cur_min != 0xFFFFFFFFu) {
+                hit = cur_min;
+                break;
+            }
         }
-
-        const uint32_t hit = s_min_pos;
         if (mode == TENZZA_STR_DYN_CONTAINS_2COL) {
             if (tid == 0u && dst_bool != nullptr) dst_bool[row] = (hit != 0xFFFFFFFFu) ? 1u : 0u;
             __syncthreads();

@@ -975,6 +975,7 @@ __global__ void CompareScalarOpKernel(const uint8_t *char_arr, const uint32_t *o
                     if (negated != 0u) res = !res;
                     dst_bool[lr] = res ? 1u : 0u;
                 }
+                __syncthreads();
             }
             __syncthreads();
         }
