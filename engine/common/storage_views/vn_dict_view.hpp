@@ -32,7 +32,8 @@ struct VarcharNativeSegDesc {
     uint32_t num_entries = 0;
     uint32_t empty_code = 0xFFFFFFFFu;
     uint32_t fsst_seg_id = 0xFFFFFFFFu;
-    uint32_t _pad0 = 0;
+    uint8_t is_sorted_lex = 0;
+    uint8_t _pad0[3] = {0, 0, 0};
     uint64_t packed_off = 0;
     uint32_t packed_bytes = 0;
     uint32_t _pad1 = 0;
@@ -56,6 +57,7 @@ struct GpuVarcharNativeCompCol {
     uint64_t empty_rows = 0;
     uint64_t null_rows = 0;
     bool has_null = false;
+    bool all_segs_sorted_lex = false;
 
     uint32_t num_segs = 0;
     uint32_t num_fsst_segs = 0;
@@ -94,8 +96,10 @@ struct VNativeColView {
     const uint64_t *d_fsst_syms = nullptr;
     const uint8_t *d_fsst_slens = nullptr;
     const uint64_t *d_valid_bits = nullptr;
+    const uint32_t *d_local_weights = nullptr;
     uint32_t num_segs = 0u;
-    uint32_t _pad = 0u;
+    uint8_t all_segs_sorted_lex = 0u;
+    uint8_t _pad[3] = {0u, 0u, 0u};
 };
 
 inline VNativeColView MakeVNativeColView(const GpuVarcharNativeCompCol &col) {
@@ -109,7 +113,9 @@ inline VNativeColView MakeVNativeColView(const GpuVarcharNativeCompCol &col) {
     v.d_fsst_syms = col.d_fsst_syms;
     v.d_fsst_slens = col.d_fsst_slens;
     v.d_valid_bits = col.d_valid_bits;
+    v.d_local_weights = col.d_local_weights;
     v.num_segs = col.num_segs;
+    v.all_segs_sorted_lex = col.all_segs_sorted_lex ? 1u : 0u;
     return v;
 }
 
@@ -272,6 +278,10 @@ TENZZA_HD TENZZA_FORCEINLINE bool IsLocalDictSeg(int32_t enc) {
 }
 TENZZA_HD TENZZA_FORCEINLINE bool IsLocalDictSeg(const VNativeSegDesc &s) {
     return IsLocalDictSeg(s.encoding);
+}
+TENZZA_HD TENZZA_FORCEINLINE bool IsSortedLexDictSeg(const VNativeSegDesc &s) {
+    return IsLocalDictSeg(s.encoding) && s.is_sorted_lex != 0u && s.has_symtable == 0u &&
+           s.num_entries > 0u;
 }
 TENZZA_HD TENZZA_FORCEINLINE bool IsDictFsstSeg(int32_t enc) {
     return enc == TENZZA_VNATIVE_SEG_DICT_FSST;

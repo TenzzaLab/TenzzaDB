@@ -11,6 +11,7 @@
 //      across integers, floats, bool, DATE, TIMESTAMP, and DECIMAL64.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "common/hash_and_keys/hash_primitives.hpp"
 #include "expr/expr_in_list_kernels.hpp"
 #define TENZZA_EXPR_FAST_ONLY_STRFTIME 1
 #include "expr/expr_fast_kernels.hpp"
@@ -153,12 +154,225 @@ struct BumpAlloc {
     }
 };
 
+
+struct VNativeInSegTile {
+    uint32_t seg_idx;
+    uint32_t row_off;
+    uint32_t row_cnt;
+    uint32_t _pad;
+};
+
+constexpr uint32_t kFsstInMaxSmemLits = 32u;
+constexpr uint32_t kFsstInMaxSmemBuf = 2048u;
+constexpr uint32_t kFsstInMaxPlainLit = 64u;
+constexpr uint32_t kFsstInRowTile = 4096u;
+
+__device__ __forceinline__ bool EncodeFsstInLitDev(
+    const uint64_t *s_sym, const uint8_t *s_slen, const uint8_t *pat, uint32_t plen,
+    uint8_t *dst, uint32_t dst_cap, uint32_t &out_len) {
+    uint32_t pos = 0u, elen = 0u;
+    while (pos < plen) {
+        const uint32_t rem = plen - pos;
+        uint32_t best_l = 0u;
+        uint8_t best_c = 0u;
+        for (uint32_t c = 0u; c < 255u; ++c) {
+            const uint32_t sl = static_cast<uint32_t>(s_slen[c]);
+            if (sl <= best_l || sl > rem || sl > 8u) continue;
+            const uint64_t sw = s_sym[c];
+            bool ok = true;
+            for (uint32_t j = 0u; j < sl; ++j) {
+                if (static_cast<uint8_t>((sw >> (j << 3u)) & 0xFFu) != pat[pos + j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                best_l = sl;
+                best_c = static_cast<uint8_t>(c);
+                if (best_l == 8u || best_l == rem) break;
+            }
+        }
+        if (best_l > 0u) {
+            if (elen + 1u > dst_cap) return false;
+            dst[elen++] = best_c;
+            pos += best_l;
+        } else {
+            if (elen + 2u > dst_cap) return false;
+            dst[elen++] = 255u;
+            dst[elen++] = pat[pos++];
+        }
+    }
+    out_len = elen;
+    return true;
+}
+
+__global__ __launch_bounds__(kBlockThreads) void EvalVarcharNativeFsstSegInListKernel(
+    tenzza::common::storage_views::VNativeColView vn, const VNativeInSegTile *__restrict__ tiles,
+    uint32_t num_tiles, uint64_t total_rows, const uint8_t *__restrict__ list_data,
+    const uint32_t *__restrict__ list_offsets, const uint32_t *__restrict__ list_lengths,
+    const uint64_t *__restrict__ list_valid, uint64_t list_count,
+    const uint32_t *__restrict__ d_ht_idx, const uint64_t *__restrict__ d_ht_hash, size_t cap_mask,
+    uint8_t list_has_null, uint8_t is_not_in, uint8_t *__restrict__ dst_bool,
+    uint64_t *__restrict__ dst_valid, uint32_t *__restrict__ d_any_null) {
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint64_t s_enc_hash[kFsstInMaxSmemLits];
+    __shared__ uint16_t s_enc_off[kFsstInMaxSmemLits];
+    __shared__ uint16_t s_enc_len[kFsstInMaxSmemLits];
+    __shared__ uint8_t s_enc_buf[kFsstInMaxSmemBuf];
+    __shared__ uint32_t s_enc_meta[5]; // cnt, all_enc, has_empty, min_plen, max_plen
+
+    const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    if (tid < 5u) s_enc_meta[tid] = 0u;
+    __syncthreads();
+
+    uint32_t local_null = 0u;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const VNativeInSegTile tile = tiles[t];
+        const auto seg = vn.d_segs[tile.seg_idx];
+        const bool has_fsst =
+            tenzza::common::storage_views::HasFsstSymtable(seg, vn.d_fsst_syms, vn.d_fsst_slens);
+        if (has_fsst) {
+            const bool reloaded =
+                s_fsst.Load(vn.d_fsst_syms, vn.d_fsst_slens, seg.fsst_seg_id, loaded_fseg);
+            if (reloaded) {
+                if (tid == 0u) {
+                    uint32_t cnt = 0u, buf_pos = 0u, all_enc = 1u, has_empty = 0u;
+                    uint32_t min_p = 0xFFFFFFFFu, max_p = 0u;
+                    if (list_count > 0ULL && list_count <= kFsstInMaxSmemLits) {
+                        for (uint32_t i = 0u; i < static_cast<uint32_t>(list_count); ++i) {
+                            if (list_valid != nullptr &&
+                                !tenzza::runtime::prim::BitmaskRowValid(list_valid, i)) {
+                                continue;
+                            }
+                            const uint32_t loff = list_offsets[i];
+                            const uint32_t llen =
+                                (list_lengths != nullptr)
+                                    ? list_lengths[i]
+                                    : ((list_offsets[i + 1u] >= loff)
+                                           ? (list_offsets[i + 1u] - loff)
+                                           : 0u);
+                            if (llen < min_p) min_p = llen;
+                            if (llen > max_p) max_p = llen;
+                            if (llen == 0u) {
+                                has_empty = 1u;
+                                continue;
+                            }
+                            if (llen > kFsstInMaxPlainLit || list_data == nullptr ||
+                                cnt >= kFsstInMaxSmemLits) {
+                                all_enc = 0u;
+                                continue;
+                            }
+                            uint32_t elen = 0u;
+                            if (EncodeFsstInLitDev(s_fsst.sym, s_fsst.slen, list_data + loff, llen,
+                                                   s_enc_buf + buf_pos, kFsstInMaxSmemBuf - buf_pos,
+                                                   elen)) {
+                                s_enc_off[cnt] = static_cast<uint16_t>(buf_pos);
+                                s_enc_len[cnt] = static_cast<uint16_t>(elen);
+                                s_enc_hash[cnt] = tenzza::common::hash::HashBytes64(
+                                    s_enc_buf + buf_pos, elen);
+                                buf_pos += elen;
+                                ++cnt;
+                            } else {
+                                all_enc = 0u;
+                            }
+                        }
+                    } else {
+                        all_enc = 0u;
+                    }
+                    s_enc_meta[0] = cnt;
+                    s_enc_meta[1] = all_enc;
+                    s_enc_meta[2] = has_empty;
+                    s_enc_meta[3] = (min_p == 0xFFFFFFFFu) ? 0u : min_p;
+                    s_enc_meta[4] = max_p;
+                }
+                __syncthreads();
+            }
+        }
+        const uint32_t enc_cnt = has_fsst ? s_enc_meta[0] : 0u;
+        const uint32_t all_enc = has_fsst ? s_enc_meta[1] : 0u;
+        const uint32_t has_empty = has_fsst ? s_enc_meta[2] : 0u;
+        const uint32_t min_p = has_fsst ? s_enc_meta[3] : 0u;
+        const uint32_t max_p = has_fsst ? s_enc_meta[4] : 0u;
+
+        for (uint32_t k = tid; k < tile.row_cnt; k += kBlockThreads) {
+            const uint32_t r = tile.row_off + k;
+            const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
+            if (abs_row >= total_rows) continue;
+            const uint64_t *sym = nullptr;
+            const uint8_t *slen = nullptr;
+            const auto sp = tenzza::storage::internal::ReadVNativeSegRowDev(vn, tile.seg_idx, r,
+                                                                            sym, slen);
+            if (has_fsst && sp.is_fsst != 0u) {
+                sym = s_fsst.sym;
+                slen = s_fsst.slen;
+            }
+            uint8_t out_b = 0u;
+            uint8_t out_v = 0u;
+            if (sp.is_null != 0u) {
+                local_null = 1u;
+            } else {
+                bool matched = false;
+                bool decided = false;
+                if (has_fsst && sp.is_fsst != 0u && (enc_cnt > 0u || has_empty != 0u || all_enc != 0u)) {
+                    if (sp.len == 0u) {
+                        matched = (has_empty != 0u);
+                        decided = (all_enc != 0u || matched);
+                    } else {
+                        const uint64_t ch = tenzza::common::hash::HashBytes64(sp.ptr, sp.len);
+                        for (uint32_t e = 0u; e < enc_cnt; ++e) {
+                            if (static_cast<uint32_t>(s_enc_len[e]) == sp.len &&
+                                s_enc_hash[e] == ch) {
+                                const uint8_t *ep = s_enc_buf + s_enc_off[e];
+                                bool eq = true;
+                                for (uint32_t b = 0u; b < sp.len; ++b) {
+                                    if (sp.ptr[b] != ep[b]) { eq = false; break; }
+                                }
+                                if (eq) {
+                                    matched = true;
+                                    decided = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!decided && all_enc != 0u &&
+                            ((static_cast<uint64_t>(sp.len) << 3u) < static_cast<uint64_t>(min_p) ||
+                             sp.len > (max_p << 1u))) {
+                            matched = false;
+                            decided = true;
+                        }
+                    }
+                }
+                if (!decided) {
+                    matched = ProbeVarcharInHashDev(sp, sym, slen, list_data, list_offsets,
+                                                    list_lengths, d_ht_idx, d_ht_hash, cap_mask);
+                }
+                if (!matched && list_has_null != 0u) {
+                    local_null = 1u;
+                } else {
+                    out_v = 1u;
+                    out_b = (matched != (is_not_in != 0u)) ? 1u : 0u;
+                }
+            }
+            dst_bool[abs_row] = out_b;
+            if (out_v != 0u && dst_valid != nullptr) {
+                atomicOr(reinterpret_cast<unsigned long long *>(&dst_valid[abs_row >> 6u]),
+                         static_cast<unsigned long long>(1ULL << (abs_row & 63u)));
+            }
+        }
+        __syncthreads();
+    }
+    if (local_null != 0u) atomicOr(d_any_null, 1u);
+}
+
 struct VarcharDictInMeta {
     bool eligible = false;
     bool col_known_non_null = false;
+    bool fsst_seg_eligible = false;
     uint8_t is_global_dict = 0u;
     uint32_t total_entries = 0u;
     std::vector<uint32_t> h_seg_entry_base;
+    std::vector<VNativeInSegTile> h_fsst_tiles;
 };
 
 __global__ __launch_bounds__(kBlockThreads) void ScanDictInAnyMatchKernel(
@@ -247,6 +461,24 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                         all_ld = false;
                         break;
                     }
+                }
+                if (!all_ld && v.d_indexed_row_ids == nullptr &&
+                    entry->vnative->num_fsst_segs > 0u &&
+                    entry->vnative->total_rows >= v.row_count) {
+                    dict_meta->h_fsst_tiles.reserve(
+                        static_cast<size_t>(v.row_count / kFsstInRowTile) +
+                        entry->vnative->num_segs + 8u);
+                    for (uint32_t s = 0u; s < entry->vnative->num_segs; ++s) {
+                        const auto &seg = entry->vnative->h_segs[s];
+                        if (seg.row_start >= v.row_count) break;
+                        const uint32_t seg_lim = static_cast<uint32_t>(
+                            std::min<uint64_t>(seg.row_count, v.row_count - seg.row_start));
+                        for (uint32_t o = 0u; o < seg_lim; o += kFsstInRowTile) {
+                            dict_meta->h_fsst_tiles.push_back(
+                                VNativeInSegTile{s, o, std::min(kFsstInRowTile, seg_lim - o), 0u});
+                        }
+                    }
+                    dict_meta->fsst_seg_eligible = !dict_meta->h_fsst_tiles.empty();
                 }
                 if (all_ld && total_ents > 0ULL && total_ents < v.row_count) {
                     dict_meta->h_seg_entry_base.resize(entry->vnative->num_segs + 1u, 0u);
@@ -773,7 +1005,9 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
             (dict_meta.eligible &&
              (!AddAlignedCount(need, dict_meta.total_entries, sizeof(uint8_t)) ||
               (!dict_meta.is_global_dict &&
-               !AddAlignedCount(need, dict_meta.h_seg_entry_base.size(), sizeof(uint32_t)))))) {
+               !AddAlignedCount(need, dict_meta.h_seg_entry_base.size(), sizeof(uint32_t))))) ||
+            (!dict_meta.eligible && dict_meta.fsst_seg_eligible &&
+             !AddAlignedCount(need, dict_meta.h_fsst_tiles.size(), sizeof(VNativeInSegTile)))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
 
@@ -791,8 +1025,12 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
         uint32_t *d_seg_base = (dict_meta.eligible && !dict_meta.is_global_dict)
                                    ? ba.Alloc<uint32_t>(dict_meta.h_seg_entry_base.size())
                                    : nullptr;
+        VNativeInSegTile *d_fsst_tiles = (!dict_meta.eligible && dict_meta.fsst_seg_eligible)
+                                             ? ba.Alloc<VNativeInSegTile>(dict_meta.h_fsst_tiles.size())
+                                             : nullptr;
         if (!d_ht_idx || !d_ht_hash || !d_meta || (dict_meta.eligible && !d_entry_res) ||
-            (dict_meta.eligible && !dict_meta.is_global_dict && !d_seg_base)) {
+            (dict_meta.eligible && !dict_meta.is_global_dict && !d_seg_base) ||
+            (!dict_meta.eligible && dict_meta.fsst_seg_eligible && !d_fsst_tiles)) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
 
@@ -871,6 +1109,24 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
             BroadcastDictInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 col_src, dict_meta.is_global_dict, dict_meta.total_entries, d_seg_base, d_entry_res,
                 row_count, eff_null, is_not_in, static_cast<uint8_t *>(dst_out->d_data),
+                dst_out->d_valid_bits, &d_meta[2]);
+        } else if (dict_meta.fsst_seg_eligible && d_fsst_tiles != nullptr) {
+            const size_t valid_words = static_cast<size_t>((row_count + 63ULL) >> 6u);
+            if ((dst_out->d_valid_bits != nullptr &&
+                 HipFail(hipMemsetAsync(dst_out->d_valid_bits, 0,
+                                        valid_words * sizeof(uint64_t), stream))) ||
+                HipFail(hipMemcpyAsync(d_fsst_tiles, dict_meta.h_fsst_tiles.data(),
+                                       dict_meta.h_fsst_tiles.size() * sizeof(VNativeInSegTile),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            const uint32_t nt = static_cast<uint32_t>(dict_meta.h_fsst_tiles.size());
+            const uint32_t tgrid = (nt > 65535u) ? 65535u : nt;
+            EvalVarcharNativeFsstSegInListKernel<<<tgrid, kBlockThreads, 0, stream>>>(
+                col_src.flex.vn, d_fsst_tiles, nt, row_count,
+                static_cast<const uint8_t *>(list_col->d_data), list_col->d_offs,
+                list_col->d_lens, list_col->d_valid_bits, list_count, d_ht_idx, d_ht_hash,
+                cap - 1u, eff_null, is_not_in, static_cast<uint8_t *>(dst_out->d_data),
                 dst_out->d_valid_bits, &d_meta[2]);
         } else {
             EvalVarcharInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(

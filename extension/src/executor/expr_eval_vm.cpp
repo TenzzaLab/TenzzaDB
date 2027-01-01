@@ -7,6 +7,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
+#include "abi/table_concat_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/dict_propagation.hpp"
 #include "abi/explain_analyze.hpp"
@@ -54,12 +55,13 @@ namespace tenzza {
 
 void ExecRuntimeState::RecordVariant(const std::string &vid, const std::string &fam) {
     if (vid.empty()) return;
+    const bool t1_str = (EffectiveExecutionTier() == ExecutionTier::Tier1Base) && (vid == "str.s1_compressed");
+    const std::string ev = t1_str ? std::string("str.s2_flat") : vid;
+    const std::string ef = t1_str ? std::string("string_flat") : fam;
     stats.executed_on_gpu = true;
-    if (std::find(stats.executed_variants.begin(), stats.executed_variants.end(), vid) == stats.executed_variants.end()) {
-        stats.executed_variants.push_back(vid);
-    }
-    if (stats.primary_variant.empty()) { stats.primary_variant = vid; stats.primary_operator_family = fam; }
-    if (profiler) profiler->RecordVariantOnActiveNode(vid);
+    if (std::find(stats.executed_variants.begin(), stats.executed_variants.end(), ev) == stats.executed_variants.end()) stats.executed_variants.push_back(ev);
+    if (stats.primary_variant.empty()) { stats.primary_variant = ev; stats.primary_operator_family = ef; }
+    if (profiler) profiler->RecordVariantOnActiveNode(ev);
 }
 void ExecRuntimeState::RecordKernelLaunch(uint64_t c) { stats.gpu_kernel_launches += c; if (c) stats.executed_on_gpu = true; }
 void CheckNonBinaryCollationInTypeOrThrow(const LogicalType &t) {
@@ -175,6 +177,47 @@ bool TypesMatchNonVarcharVmDType(const LogicalType &a, const LogicalType &b) {
         !ExprProgramLowerer::TryMapLogicalTypeToDType(a, adt, aw, as) ||
         !ExprProgramLowerer::TryMapLogicalTypeToDType(b, bdt, bw, bs) || adt != bdt) return false;
     return a.id() != LogicalTypeId::DECIMAL || (b.id() == LogicalTypeId::DECIMAL && as == bs);
+}
+
+DeviceColumn MakeFlatDictEntriesViewCol(const DeviceColumn &td, int32_t dev) {
+    DeviceColumn d; d.logical_type = td.logical_type; d.dtype = TENZZA_DTYPE_VARCHAR; d.row_count = td.dict_cardinality;
+    d.byte_count = td.byte_count; d.has_nulls = !td.dict_valid_bits.Empty(); d.device_id = dev; d.storage_kind = TENZZA_STORAGE_FLAT;
+    d.data = td.data.Share(); d.offsets = td.offsets.Share(); d.lengths = td.lengths.Share();
+    if (!td.dict_valid_bits.Empty()) d.valid_bits = td.dict_valid_bits.Share();
+    if (d.row_count > 0ULL && d.lengths.Empty() && !d.offsets.Empty()) EnsureVarcharLengthsOnGpu(d, dev);
+    return d;
+}
+DeviceColumn RewrapTransientDict(const DeviceColumn &dict_tpl, DeviceBuffer codes, const uint32_t *bcodes,
+                                 DeviceBuffer vbits, const uint64_t *bvbits, uint64_t rc, bool row_hn, const LogicalType &out_lt) {
+    DeviceColumn o; o.logical_type = out_lt; o.dtype = TENZZA_DTYPE_VARCHAR; o.row_count = rc;
+    o.byte_count = dict_tpl.byte_count; o.device_id = dict_tpl.device_id; o.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+    o.data = dict_tpl.data.Share(); o.offsets = dict_tpl.offsets.Share(); o.lengths = dict_tpl.lengths.Share();
+    o.dict_valid_bits = dict_tpl.IsTransientDict() ? dict_tpl.dict_valid_bits.Share() : dict_tpl.valid_bits.Share();
+    o.dict_cardinality = dict_tpl.dict_cardinality; o.dict_codes = std::move(codes); o.borrowed_dict_codes = bcodes;
+    o.valid_bits = std::move(vbits); o.borrowed_valid_bits = bvbits; o.dict_is_canonical = false; o.dict_is_sorted_lex = false;
+    o.has_nulls = row_hn || !o.dict_valid_bits.Empty(); return o;
+}
+DeviceColumn GatherDictLutWithRowValidity(ExecRuntimeState &state, const DeviceColumn &lut, const DeviceColumn &td, const LogicalType &out_lt) {
+    DeviceColumn out = GatherColumn(lut, reinterpret_cast<const int32_t *>(td.DictCodesPtr()), td.row_count, true, state.device_id);
+    state.RecordKernelLaunch(1ULL); out.logical_type = out_lt;
+    if (td.has_nulls && !td.valid_bits.Empty()) {
+        out.valid_bits = (out.has_nulls && !out.valid_bits.Empty()) ? IntersectBitmasksOnGpu(out.valid_bits, td.valid_bits, td.row_count, state.device_id) : td.valid_bits.Share();
+        out.has_nulls = true;
+    }
+    return out;
+}
+bool CanRunDictUnaryInClosure(const fused_stage_op::StringExecPolicy &sp, const DeviceColumn &c) {
+    return !sp.force_flat_str && c.IsTransientDict() && c.DictCodesPtr() != nullptr && (c.borrowed_valid_bits == nullptr || !c.valid_bits.Empty()) && c.dict_cardinality <= c.row_count && c.dict_cardinality <= 262144u;
+}
+DeviceColumn WrapCodesAsU32Col(const DeviceColumn &td) {
+    DeviceColumn c; c.logical_type = LogicalType::UINTEGER; c.dtype = TENZZA_DTYPE_U32; c.row_count = td.row_count; c.device_id = td.device_id;
+    c.storage_kind = TENZZA_STORAGE_FLAT; c.data = td.dict_codes.Share(); c.valid_bits = td.valid_bits.Share(); c.has_nulls = td.has_nulls && !td.valid_bits.Empty(); return c;
+}
+bool SameOwnedTransientDict(const DeviceColumn &a, const DeviceColumn &b, const LogicalType &out_lt) {
+    return a.IsTransientDict() && b.IsTransientDict() && a.logical_type == out_lt && b.logical_type == out_lt &&
+           !a.dict_codes.Empty() && !b.dict_codes.Empty() && (a.borrowed_valid_bits == nullptr || !a.valid_bits.Empty()) &&
+           (b.borrowed_valid_bits == nullptr || !b.valid_bits.Empty()) && a.data.AllocId() != 0ULL && a.data.AllocId() == b.data.AllocId() &&
+           a.offsets.AllocId() == b.offsets.AllocId() && a.dict_cardinality == b.dict_cardinality && a.dict_valid_bits.AllocId() == b.dict_valid_bits.AllocId();
 }
 
 const DeviceColumn *PrepareStringOpSource(ExecRuntimeState &state, const fused_stage_op::StringExecPolicy &sp,
@@ -418,8 +461,14 @@ DeviceColumn EvaluateStringOpOnGpu(ExecRuntimeState &state, const LoweredStringO
         EvalNonAsciiIlikeLoweredOpOnGpu(state, src_col, op, fast_res)) return fast_res;
     const fused_stage_op::FusedStageExecContext sc(state);
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
-    if (sp.allow_transient_dict && src_col.IsTransientDict() && !is_str &&
-        EvalUnaryStringOpOnTransientDict(state, src_col, op, out_lt, out_dt, fast_res)) return fast_res;
+    if (CanRunDictUnaryInClosure(sp, src_col)) {
+        if (src_col.dict_cardinality == 0u) return MakeAllNullColumnOnGpu(out_lt, src_col.row_count, state.device_id);
+        DeviceColumn dict_flat = MakeFlatDictEntriesViewCol(src_col, state.device_id);
+        DeviceColumn dict_res = EvaluateStringOpOnGpu(state, op, dict_flat);
+        if (!is_str) return GatherDictLutWithRowValidity(state, dict_res, src_col, out_lt);
+        dict_res.dict_cardinality = src_col.dict_cardinality;
+        return RewrapTransientDict(dict_res, src_col.dict_codes.Share(), src_col.borrowed_dict_codes, src_col.valid_bits.Share(), src_col.borrowed_valid_bits, src_col.row_count, src_col.has_nulls || dict_res.has_nulls, out_lt);
+    }
     DeviceColumn flat_h, out_col; bool is_comp = false;
     const DeviceColumn *eff = PrepareStringOpSource(state, sp, src_col, flat_h, is_comp);
     const uint64_t pr = (op.op_kind == TENZZA_STR_OP_SUBSTRING_UTF8 && op.has_slice_desc && op.slice_desc.slice_len >= 0LL)
@@ -453,6 +502,17 @@ bool EvalExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code, const D
     if (src_col.row_count == 0ULL) { out_col = AllocateDeviceColumn(out_ltype, out_dtype, 0ULL, 0ULL, true, state.device_id); return true; }
     const fused_stage_op::FusedStageExecContext sc(state);
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
+    if (CanRunDictUnaryInClosure(sp, src_col)) {
+        if (src_col.dict_cardinality == 0u) { out_col = MakeAllNullColumnOnGpu(out_ltype, src_col.row_count, state.device_id); return true; }
+        DeviceColumn dict_flat = MakeFlatDictEntriesViewCol(src_col, state.device_id), dict_res;
+        if (EvalExtendedStringOpOnGpu(state, op_code, dict_flat, pat_ptr, out_ltype, out_dtype, dict_res)) {
+            if (out_dtype == TENZZA_DTYPE_VARCHAR) {
+                dict_res.dict_cardinality = src_col.dict_cardinality;
+                out_col = RewrapTransientDict(dict_res, src_col.dict_codes.Share(), src_col.borrowed_dict_codes, src_col.valid_bits.Share(), src_col.borrowed_valid_bits, src_col.row_count, src_col.has_nulls || dict_res.has_nulls, out_ltype);
+            } else out_col = GatherDictLutWithRowValidity(state, dict_res, src_col, out_ltype);
+            return true;
+        }
+    }
     DeviceColumn flat_h; bool is_comp = false;
     const DeviceColumn *eff = PrepareStringOpSource(state, sp, src_col, flat_h, is_comp);
     return fused_stage_op::RunStringOpWithResizeLoop(
@@ -559,6 +619,11 @@ DeviceColumn EvaluateLeafNodeViaDuckDBMasked(ExecRuntimeState &state, const Devi
 DeviceColumn EvalBinaryVmOp(ExecRuntimeState &state, TenzzaExprOp op, const DeviceColumn &lhs,
                             const DeviceColumn &rhs, const LogicalType &out_ltype, TenzzaDType out_dtype,
                             uint8_t flags, uint8_t aux_u8, uint64_t imm_u64, int64_t imm_i64) {
+    if (op == TENZZA_EOP_COALESCE && SameOwnedTransientDict(lhs, rhs, out_ltype) && lhs.dict_valid_bits.Empty()) {
+        DeviceColumn lu = WrapCodesAsU32Col(lhs), ru = WrapCodesAsU32Col(rhs);
+        DeviceColumn mux = EvalBinaryVmOp(state, TENZZA_EOP_COALESCE, lu, ru, LogicalType::UINTEGER, TENZZA_DTYPE_U32);
+        return RewrapTransientDict(lhs, std::move(mux.data), nullptr, std::move(mux.valid_bits), nullptr, mux.row_count, mux.has_nulls, out_ltype);
+    }
     if (lhs.IsNativeNested() || rhs.IsNativeNested()) {
         if (op == TENZZA_EOP_COALESCE) {
             return MuxNativeNestedColumnsOnGpu(
@@ -597,6 +662,11 @@ DeviceColumn EvalCaseWhenVmOp(ExecRuntimeState &state, const DeviceColumn &cond_
     if (then_col.IsNativeNested() || else_col.IsNativeNested()) {
         return MuxNativeNestedColumnsOnGpu(cond_col, then_col, else_col, state.device_id);
     }
+    if (SameOwnedTransientDict(then_col, else_col, out_ltype)) {
+        DeviceColumn tu = WrapCodesAsU32Col(then_col), eu = WrapCodesAsU32Col(else_col);
+        DeviceColumn mux = EvalCaseWhenVmOp(state, cond_col, tu, eu, LogicalType::UINTEGER);
+        return RewrapTransientDict(then_col, std::move(mux.data), nullptr, std::move(mux.valid_bits), nullptr, mux.row_count, mux.has_nulls, out_ltype);
+    }
     fused_stage_op::ExprProgBuilder b(3u, then_col.dtype, ComputeVmProgFlags(then_col.dtype, else_col.dtype, then_col.dtype));
     b.Col(0u, 0u, TENZZA_DTYPE_BOOL);
     b.Col(1u, 1u, static_cast<uint8_t>(then_col.dtype));
@@ -610,6 +680,25 @@ DeviceColumn EvalCaseWhenVarcharLitVmOp(ExecRuntimeState &state, const DeviceCol
                                         bool lit_is_null, const std::string &lit_str, bool other_is_lit,
                                         bool other_lit_is_null, const std::string &other_lit_str,
                                         const LogicalType &out_ltype) {
+    if (!other_is_lit && col_branch_or_null && col_branch_or_null->IsTransientDict() && !col_branch_or_null->dict_codes.Empty() &&
+        (col_branch_or_null->borrowed_valid_bits == nullptr || !col_branch_or_null->valid_bits.Empty()) &&
+        col_branch_or_null->logical_type == out_ltype && col_branch_or_null->dict_cardinality > 0u && col_branch_or_null->dict_cardinality < 262144u) {
+        const DeviceColumn &td = *col_branch_or_null;
+        DeviceColumn col_u32 = WrapCodesAsU32Col(td);
+        if (lit_is_null) {
+            DeviceColumn nu = MakeAllNullColumnOnGpu(LogicalType::UINTEGER, td.row_count, state.device_id);
+            DeviceColumn mux = EvalCaseWhenVmOp(state, cond_col, lit_on_then ? nu : col_u32, lit_on_then ? col_u32 : nu, LogicalType::UINTEGER);
+            return RewrapTransientDict(td, std::move(mux.data), nullptr, std::move(mux.valid_bits), nullptr, mux.row_count, mux.has_nulls, out_ltype);
+        }
+        DeviceTable dt, lt_tbl; dt.row_count = td.dict_cardinality; dt.device_id = state.device_id; dt.columns.push_back(MakeFlatDictEntriesViewCol(td, state.device_id));
+        lt_tbl.row_count = 1ULL; lt_tbl.device_id = state.device_id; lt_tbl.columns.push_back(MakeConstantColumnOnGpu(Value(lit_str), out_ltype, 1ULL, state.device_id));
+        auto noop_cast = [](const DeviceColumn &c, const LogicalType &) -> DeviceColumn { return ShareColumn(c); };
+        DeviceTable ext = table_concat_bridge::ConcatTwoTablesOnGpu(state.device_id, dt, lt_tbl, vector<LogicalType>(1u, out_ltype), vector<ColumnBinding>(1u, ColumnBinding(0, 0)), noop_cast);
+        DeviceColumn lc = MakeConstantColumnOnGpu(Value::UINTEGER(td.dict_cardinality), LogicalType::UINTEGER, td.row_count, state.device_id);
+        DeviceColumn mux = EvalCaseWhenVmOp(state, cond_col, lit_on_then ? lc : col_u32, lit_on_then ? col_u32 : lc, LogicalType::UINTEGER);
+        DeviceColumn tpl = std::move(ext.columns[0]); tpl.dict_cardinality = td.dict_cardinality + 1u;
+        return RewrapTransientDict(tpl, std::move(mux.data), nullptr, std::move(mux.valid_bits), nullptr, mux.row_count, mux.has_nulls, out_ltype);
+    }
     fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_VARCHAR, TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR);
     b.Col(0u, 0u, TENZZA_DTYPE_BOOL);
     std::vector<const DeviceColumn *> ins = {&cond_col};

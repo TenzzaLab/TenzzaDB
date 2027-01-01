@@ -11,6 +11,8 @@
 #include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -220,6 +222,38 @@ void ClassifyFilterPredDictDemand(const Expression &expr,
     CollectChildRefMask(expr, child, non_dict_out, 0);
 }
 
+void ClassifyProjExprDictDemand(const Expression &expr, const ExecNode &child, bool want_d,
+                                uint64_t &dict_ok, uint64_t &non_dict, int depth) {
+    if (depth > 16) { CollectChildRefMask(expr, child, non_dict, 0); return; }
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONSTANT) return;
+    size_t slot = 0u;
+    if (ResolvePureChildColSlot(expr, child, slot) && slot < child.output_types.size() && child.output_types[slot] == expr.return_type) {
+        if (slot < 64u) (want_d ? dict_ok : non_dict) |= (1ULL << slot);
+        return;
+    }
+    if ((want_d || expr.return_type.id() == LogicalTypeId::BIGINT) && TryUnwrapDictUnaryStringArg(expr, child, slot, 0)) {
+        if (slot < 64u) dict_ok |= (1ULL << slot);
+        return;
+    }
+    if (!want_d && expr.return_type.id() == LogicalTypeId::BOOLEAN) { ClassifyFilterPredDictDemand(expr, child, dict_ok, non_dict, 0); return; }
+    if (want_d && cls == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+        const auto &op = expr.Cast<BoundOperatorExpression>();
+        for (size_t i = 0u; i < op.children.size(); ++i) if (op.children[i]) ClassifyProjExprDictDemand(*op.children[i], child, true, dict_ok, non_dict, depth + 1);
+        return;
+    }
+    if (want_d && cls == ExpressionClass::BOUND_CASE) {
+        const auto &ce = expr.Cast<BoundCaseExpression>();
+        for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
+            if (ce.case_checks[i].when_expr) ClassifyFilterPredDictDemand(*ce.case_checks[i].when_expr, child, dict_ok, non_dict, 0);
+            if (ce.case_checks[i].then_expr) ClassifyProjExprDictDemand(*ce.case_checks[i].then_expr, child, true, dict_ok, non_dict, depth + 1);
+        }
+        if (ce.else_expr) ClassifyProjExprDictDemand(*ce.else_expr, child, true, dict_ok, non_dict, depth + 1);
+        return;
+    }
+    CollectChildRefMask(expr, child, non_dict, 0);
+}
+
 void ClearDictMasksRecursive(ExecNode &node, int depth) {
     if (depth > kMaxDictWalkDepth) {
         return;
@@ -291,23 +325,9 @@ uint32_t PropagateDictDemandRecursive(ExecNode &node, uint64_t demand_mask, int 
         uint64_t dict_ok = 0ULL;
         uint64_t non_dict = 0ULL;
         for (size_t i = 0u; i < node.expressions.size(); ++i) {
-            if (!node.expressions[i]) {
-                continue;
-            }
-            size_t slot = 0u;
-            if (ResolvePureChildColSlot(*node.expressions[i], child, slot) &&
-                slot < child.output_types.size() &&
-                child.output_types[slot] == node.expressions[i]->return_type) {
-                if (slot < 64u) {
-                    if (i < 64u && (node.opt_dict_output_mask & (1ULL << i)) != 0ULL) {
-                        dict_ok |= (1ULL << slot);
-                    } else {
-                        non_dict |= (1ULL << slot);
-                    }
-                }
-            } else {
-                CollectChildRefMask(*node.expressions[i], child, non_dict, 0);
-            }
+            if (!node.expressions[i]) continue;
+            const bool want_d = (i < 64u) && ((node.opt_dict_output_mask & (1ULL << i)) != 0ULL);
+            ClassifyProjExprDictDemand(*node.expressions[i], child, want_d, dict_ok, non_dict, 0);
         }
         const uint64_t child_mask = (dict_ok & (~non_dict)) & BinaryVarcharOutputMask(child);
         node.phys_plan.dict_meta.dict_input_mask = child_mask;
@@ -508,6 +528,35 @@ uint32_t PropagateDictDemandRecursive(ExecNode &node, uint64_t demand_mask, int 
         node.phys_plan.dict_meta.dict_input_mask = child_mask;
         annotated += PropagateDictDemandRecursive(child, child_mask, depth + 1);
         return annotated;
+    }
+
+    case ExecNodeKind::SET_OP: {
+        const uint64_t cmask = node.setop_all ? node.opt_dict_output_mask : 0ULL;
+        node.phys_plan.dict_meta.dict_input_mask = cmask;
+        for (size_t c = 0u; c < node.children.size(); ++c) if (node.children[c]) annotated += PropagateDictDemandRecursive(*node.children[c], cmask, depth + 1);
+        return annotated;
+    }
+    case ExecNodeKind::WINDOW: {
+        if (node.children.size() != 1u || !node.children[0]) return annotated;
+        ExecNode &child = *node.children[0];
+        uint64_t dict_ok = node.opt_dict_output_mask & BinaryVarcharOutputMask(child), non_dict = 0ULL;
+        for (size_t i = 0u; i < node.expressions.size(); ++i) {
+            if (!node.expressions[i] || node.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) continue;
+            const auto &we = node.expressions[i]->Cast<BoundWindowExpression>();
+            for (size_t p = 0u; p < we.partitions.size(); ++p) {
+                size_t sl = 0u;
+                if (!we.partitions[p]) continue;
+                if (ResolvePureChildColSlot(*we.partitions[p], child, sl)) { if (sl < 64u) dict_ok |= (1ULL << sl); }
+                else CollectChildRefMask(*we.partitions[p], child, non_dict, 0);
+            }
+            for (size_t o = 0u; o < we.orders.size(); ++o) if (we.orders[o].expression) CollectChildRefMask(*we.orders[o].expression, child, non_dict, 0);
+            for (size_t a = 0u; a < we.children.size(); ++a) if (we.children[a]) CollectChildRefMask(*we.children[a], child, non_dict, 0);
+            const Expression *extra[5] = {we.filter_expr.get(), we.start_expr.get(), we.end_expr.get(), we.offset_expr.get(), we.default_expr.get()};
+            for (int k = 0; k < 5; ++k) if (extra[k]) CollectChildRefMask(*extra[k], child, non_dict, 0);
+        }
+        const uint64_t cm = (dict_ok & (~non_dict)) & BinaryVarcharOutputMask(child);
+        node.phys_plan.dict_meta.dict_input_mask = cm;
+        return annotated + PropagateDictDemandRecursive(child, cm, depth + 1);
     }
 
     case ExecNodeKind::MATERIALIZED_CTE: {

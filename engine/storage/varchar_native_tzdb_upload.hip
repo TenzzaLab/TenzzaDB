@@ -744,6 +744,7 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
     new_seg.num_entries = new_num_entries;
     new_seg.empty_code = has_empty ? 1u : 0xFFFFFFFFu;
     new_seg.fsst_seg_id = 0xFFFFFFFFu;
+    new_seg.is_sorted_lex = (new_num_entries <= 2u) ? 1u : 0u;
     new_seg.packed_off = 0ULL;
     new_seg.packed_bytes = static_cast<uint32_t>(new_packed_bytes_u64);
     new_seg.idx_off = 0ULL;
@@ -792,6 +793,7 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
     col.empty_rows = empty_w;
     col.null_rows = null_w;
     col.has_null = (null_w > 0ULL);
+    col.all_segs_sorted_lex = (new_seg.is_sorted_lex != 0u);
     col.vram_bytes = new_vram_bytes;
 }
 
@@ -1145,6 +1147,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
     if (batch_rows_off != total_rows) return nullptr;
 
     std::vector<uint8_t> h_is_raw(num_segs, 0u);
+    bool all_sorted_lex = (num_segs > 0u);
     uint64_t seg_row_cursor = 0ULL;
     for (uint32_t s = 0u; s < num_segs; ++s) {
         const auto &c = work_chunks[s];
@@ -1165,6 +1168,12 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
         d.num_entries = m.dict_entries;
         d.empty_code = m.empty_code;
         d.fsst_seg_id = 0xFFFFFFFFu;
+        d.is_sorted_lex = ((c.validity_mode == TZDB_VAL_ALL_NULL && m.dict_entries == 1u) ||
+                           (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT && m.dict_entries <= 2u) ||
+                           (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT))
+                              ? 1u
+                              : 0u;
+        if (d.is_sorted_lex == 0u) all_sorted_lex = false;
         d.packed_off = m.codes_off * sizeof(uint32_t);
         d.packed_bytes =
             static_cast<uint32_t>(static_cast<uint64_t>(m.row_count) * sizeof(uint32_t));
@@ -1182,6 +1191,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
         }
         seg_row_cursor += static_cast<uint64_t>(m.row_count);
     }
+    col->all_segs_sorted_lex = all_sorted_lex;
 
     if (!up.BeginTarget(col->d_segs) ||
         !up.Append(col->h_segs.data(), static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc),
@@ -2009,6 +2019,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     }
 
     std::vector<uint8_t> h_is_raw(num_segs, 0u);
+    bool all_sorted_lex = (num_segs > 0u);
     uint64_t seg_row_cursor = 0ULL;
     for (uint32_t s = 0u; s < num_segs; ++s) {
         const auto &c = chunks[s];
@@ -2029,6 +2040,12 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         d.num_entries = m.dict_entries;
         d.empty_code = m.empty_code;
         d.fsst_seg_id = 0xFFFFFFFFu;
+        d.is_sorted_lex = ((c.validity_mode == TZDB_VAL_ALL_NULL && m.dict_entries == 1u) ||
+                           (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT && m.dict_entries <= 2u) ||
+                           (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT))
+                              ? 1u
+                              : 0u;
+        if (d.is_sorted_lex == 0u) all_sorted_lex = false;
         d.packed_off = seg_packed_off[s];
         d.packed_bytes = seg_packed_bytes[s];
         d.idx_off = m.dict_ends_off;
@@ -2044,6 +2061,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         }
         seg_row_cursor += static_cast<uint64_t>(m.row_count);
     }
+    col->all_segs_sorted_lex = all_sorted_lex;
 
     // Ensure copy_stream finished reading lease.pinned before reusing lease.pinned for segs/stats.
     for (int s = 0; s < kVNativePipeRingSlots; ++s) {

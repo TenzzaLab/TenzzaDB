@@ -853,7 +853,6 @@ bool EvalChunkedFixedExprOnGpu(ExecRuntimeState &state, const DeviceTable &in, c
     const fused_stage_op::FusedStageExecContext sctx(state);
     const bool is_t1 = (sctx.EffectiveTier() == ExecutionTier::Tier1Base);
     const bool refs_vsr = ExprRefsVarcharStoreRef(in, expr, false);
-    if (is_t1 && refs_vsr) return EvalChunkedFixedExprCore(state, in, expr, site, out);
     if (refs_vsr && fused_stage_op::ResolveStringExecPolicy(sctx).allow_transient_dict && EvalDictCaseIn(state, in, expr, site, out)) return true;
     bool ax = false, np = false; (void)AnalyzeVarcharTransformShape(expr, ax, np, &in, is_t1);
     if (!refs_vsr && !ax) return false;

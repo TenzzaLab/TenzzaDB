@@ -6,6 +6,7 @@
 #include "runtime/primitives_internal.hpp"
 #include "runtime/prim_compat.hpp"
 #include "storage/column_store_internal.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/fixed_comp_cursor.hpp"
 #include "runtime/device_table.hpp"
 
@@ -1499,8 +1500,13 @@ __global__ void GatherStoreVarcharMetaKernel(tenzza::storage::internal::FlexStrC
                                              unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint32_t s_valid[8];
     __shared__ uint64_t s_bytes[kBlockThreads];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint32_t s_cand_fseg;
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const bool has_fsst_col =
+        (scol.kind == 1 && scol.vn.d_fsst_slens != nullptr && scol.vn.num_segs > 0u);
+    uint32_t loaded_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
 
     if (d_len_scratch != nullptr && blockIdx.x == 0u && tid == 0u) {
         d_len_scratch[out_count] = 0u;
@@ -1515,34 +1521,55 @@ __global__ void GatherStoreVarcharMetaKernel(tenzza::storage::internal::FlexStrC
         const uint64_t row = block_row + tid;
         uint8_t valid_flag = 0u;
         uint32_t len = 0u;
-        if (row < out_count) {
-            uint64_t uidx = row;
-            bool in_bounds = true;
+        uint64_t uidx = row;
+        bool active = (row < out_count);
+        bool in_bounds = active;
+        if (active) {
             if (indices_or_null != nullptr) {
                 const int32_t idx = indices_or_null[row];
-                if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
-                    in_bounds = false;
-                } else {
-                    uidx = static_cast<uint64_t>(idx);
-                }
+                if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) in_bounds = false;
+                else uidx = static_cast<uint64_t>(idx);
             } else if (uidx >= src_rows) {
                 in_bounds = false;
             }
+        }
+        ::tenzza::tl::VarcharNativeRowSpan sp{};
+        sp.is_null = 1u;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        uint32_t my_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+        if (active && in_bounds) {
+            sp = tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+            if (has_fsst_col && sp.is_null == 0u && sp.is_fsst != 0u && slen != nullptr) {
+                my_fseg = static_cast<uint32_t>((slen - scol.vn.d_fsst_slens) >> 8u);
+            }
+        }
+        if (has_fsst_col) {
+            if (tid == 0u) s_cand_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+            __syncthreads();
+            if (my_fseg < tenzza::storage::BlockFsstSymCache::kClearedSeg) {
+                atomicMin(&s_cand_fseg, my_fseg);
+            }
+            __syncthreads();
+            const uint32_t cand = s_cand_fseg;
+            if (cand < tenzza::storage::BlockFsstSymCache::kClearedSeg) {
+                s_fsst.LoadLenOnly(scol.vn.d_fsst_slens, cand, loaded_fseg);
+            }
+        }
+        if (active) {
             if (!in_bounds) {
                 if (allow_null_sentinel != 0u) local_null = 1u;
                 else local_oob = 1u;
+            } else if (sp.is_null != 0u) {
+                local_null = 1u;
             } else {
-                const uint64_t *sym = nullptr;
-                const uint8_t *slen = nullptr;
-                const auto sp =
-                    tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
-                if (sp.is_null != 0u) {
-                    local_null = 1u;
-                } else {
-                    len = tenzza::storage::internal::VNativeRowDecodedLenDev(sp, slen);
-                    valid_flag = 1u;
-                    thread_bytes += static_cast<uint64_t>(len);
-                }
+                const uint8_t *eff_slen =
+                    (sp.is_fsst != 0u && my_fseg == loaded_fseg &&
+                     loaded_fseg < tenzza::storage::BlockFsstSymCache::kClearedSeg)
+                        ? s_fsst.slen : slen;
+                len = tenzza::storage::internal::VNativeRowDecodedLenDev(sp, eff_slen);
+                valid_flag = 1u;
+                thread_bytes += static_cast<uint64_t>(len);
             }
             if (d_len_scratch != nullptr) d_len_scratch[row] = len;
             if (dst_lengths != nullptr) dst_lengths[row] = len;
@@ -1569,15 +1596,22 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
                                        const uint32_t *__restrict__ dst_offsets,
                                        const uint32_t *__restrict__ dst_lengths,
                                        uint64_t out_count, uint8_t *__restrict__ dst_chars) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint32_t s_cand_fseg;
+    const uint32_t tid = threadIdx.x;
+    const bool has_fsst_col = (scol.kind == 1 && scol.vn.d_fsst_syms != nullptr &&
+                               scol.vn.d_fsst_slens != nullptr && scol.vn.num_segs > 0u);
+    uint32_t loaded_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * blockDim.x;
          block_row < out_count; block_row += block_stride) {
-        const uint64_t row = block_row + threadIdx.x;
-        const uint8_t *flat_src = nullptr;
-        uint8_t *flat_dst = nullptr;
-        uint32_t flat_len = 0u;
-        bool need_warp_copy = false;
+        const uint64_t row = block_row + tid;
+        ::tenzza::tl::VarcharNativeRowSpan sp{};
+        sp.is_null = 1u;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        uint32_t my_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+        bool has_work = false;
         if (row < out_count) {
             const uint32_t len = (dst_lengths != nullptr)
                                      ? dst_lengths[row]
@@ -1587,51 +1621,65 @@ __global__ void CopyStoreVarcharKernel(tenzza::storage::internal::FlexStrColDev 
                                           ? static_cast<uint64_t>(indices_or_null[row])
                                           : row;
                 if (uidx < src_rows) {
-                    const uint64_t *sym = nullptr;
-                    const uint8_t *slen = nullptr;
-                    const auto sp =
-                        tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                    sp = tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
                     if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
-                        const uint32_t dst_off = dst_offsets[row];
-                        if (sp.is_fsst != 0u) {
-                            (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
-                                sp, sym, slen, dst_chars, dst_off);
-                        } else if (sp.len < 16u) {
-                            uint8_t *dp = dst_chars + dst_off;
-                            const uint8_t *src_p = sp.ptr;
-                            for (uint32_t j = 0u; j < sp.len; ++j) {
-                                dp[j] = __ldg(src_p + j);
-                            }
-                        } else {
-                            flat_src = sp.ptr;
-                            flat_dst = dst_chars + dst_off;
-                            flat_len = sp.len;
-                            need_warp_copy = true;
+                        has_work = true;
+                        if (has_fsst_col && sp.is_fsst != 0u && slen != nullptr) {
+                            my_fseg = static_cast<uint32_t>((slen - scol.vn.d_fsst_slens) >> 8u);
                         }
                     }
                 }
             }
         }
+        if (has_fsst_col) {
+            if (tid == 0u) s_cand_fseg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+            __syncthreads();
+            if (my_fseg < tenzza::storage::BlockFsstSymCache::kClearedSeg) {
+                atomicMin(&s_cand_fseg, my_fseg);
+            }
+            __syncthreads();
+            const uint32_t cand = s_cand_fseg;
+            if (cand < tenzza::storage::BlockFsstSymCache::kClearedSeg) {
+                s_fsst.Load(scol.vn.d_fsst_syms, scol.vn.d_fsst_slens, cand, loaded_fseg);
+            }
+        }
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        const uint8_t *flat_src = nullptr;
+        uint8_t *flat_dst = nullptr;
+        uint32_t flat_len = 0u;
+        bool need_warp_copy = false;
+        if (has_work) {
+            const uint32_t dst_off = dst_offsets[row];
+            if (sp.is_fsst != 0u) {
+                const bool use_smem =
+                    (my_fseg == loaded_fseg &&
+                     loaded_fseg < tenzza::storage::BlockFsstSymCache::kClearedSeg);
+                (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
+                    sp, use_smem ? s_fsst.sym : sym, use_smem ? s_fsst.slen : slen,
+                    dst_chars, dst_off);
+            } else if (sp.len < 16u) {
+                uint8_t *dp = dst_chars + dst_off;
+                const uint8_t *src_p = sp.ptr;
+                for (uint32_t j = 0u; j < sp.len; ++j) dp[j] = __ldg(src_p + j);
+            } else {
+                flat_src = sp.ptr;
+                flat_dst = dst_chars + dst_off;
+                flat_len = sp.len;
+                need_warp_copy = true;
+            }
+        }
         WarpCooperativeFlatCopy(flat_src, flat_dst, flat_len, need_warp_copy);
-    }
 #else
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         row < out_count; row += stride) {
-        const uint32_t len = (dst_lengths != nullptr)
-                                 ? dst_lengths[row]
-                                 : (dst_offsets[row + 1ULL] - dst_offsets[row]);
-        if (len == 0u) continue;
-        const uint64_t uidx =
-            (indices_or_null != nullptr) ? static_cast<uint64_t>(indices_or_null[row]) : row;
-        if (uidx >= src_rows) continue;
-        const uint64_t *sym = nullptr;
-        const uint8_t *slen = nullptr;
-        const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
-        (void)tenzza::storage::internal::VNativeRowCopyBytesDev(sp, sym, slen, dst_chars,
-                                                              dst_offsets[row]);
-    }
+        if (has_work) {
+            const bool use_smem =
+                (sp.is_fsst != 0u && my_fseg == loaded_fseg &&
+                 loaded_fseg < tenzza::storage::BlockFsstSymCache::kClearedSeg);
+            (void)tenzza::storage::internal::VNativeRowCopyBytesDev(
+                sp, use_smem ? s_fsst.sym : sym, use_smem ? s_fsst.slen : slen,
+                dst_chars, dst_offsets[row]);
+        }
 #endif
+    }
 }
 
 int32_t DispatchGatherVarcharFromStore(const TenzzaColumnView *src, const int32_t *d_indices,

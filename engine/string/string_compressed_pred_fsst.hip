@@ -4,11 +4,230 @@
 // multi-predicate bitmask evaluation.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "common/hash_and_keys/hash_primitives.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
 #include "string/string_compressed_fsst_dev.hpp"
 
 namespace tenzza::string::s1 {
 namespace {
+
+__host__ __device__ __forceinline__ bool IsSortedLexRangePred(int32_t op_kind,
+                                                              const CompiledPatternDev &cp) {
+    if (cp.case_insensitive != 0u || cp.has_wildcard != 0u) return false;
+    if (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE) {
+        return cp.total_len > 0u;
+    }
+    if (op_kind == TENZZA_STR_OP_PREFIX ||
+        (op_kind == TENZZA_STR_OP_LIKE_MULTI_PERCENT && cp.num_segments == 1u &&
+         cp.anchored_start != 0u && cp.anchored_end == 0u)) {
+        return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ int CompareBytesLex(const uint8_t *a, uint32_t la,
+                                               const uint8_t *b, uint32_t lb) {
+    const uint32_t m = (la < lb) ? la : lb;
+    for (uint32_t i = 0u; i < m; ++i) {
+        if (a[i] != b[i]) return (a[i] < b[i]) ? -1 : 1;
+    }
+    if (la != lb) return (la < lb) ? -1 : 1;
+    return 0;
+}
+
+__device__ __forceinline__ void ComputeSortedLexCodeRange(
+    const tenzza::storage::VNativeDictSegView &sv, uint32_t num_entries, int32_t op_kind,
+    const CompiledPatternDev &cp, uint32_t &lo_out, uint32_t &hi_out, uint32_t &inv_out) {
+    inv_out = 0u;
+    if (num_entries <= 1u) {
+        lo_out = 1u;
+        hi_out = 1u;
+        return;
+    }
+    const bool is_order = (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE);
+    const uint8_t *pat = (cp.d_pat != nullptr) ? (is_order ? cp.d_pat : (cp.d_pat + cp.seg_offsets[0])) : nullptr;
+    const uint32_t plen = is_order ? cp.total_len : cp.seg_lengths[0];
+    if (!is_order && plen == 0u) {
+        lo_out = 1u;
+        hi_out = num_entries;
+        inv_out = (cp.negated != 0u) ? 1u : 0u;
+        return;
+    }
+    // lower_bound: first code in [1, num_entries) with entry >= pat
+    uint32_t lo = 1u, hi = num_entries;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        const auto sp = sv.ReadEntryRaw(mid);
+        if (!sp.is_null && CompareBytesLex(sp.ptr, sp.len, pat, plen) < 0) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    const uint32_t lb = lo;
+    if (!is_order) {
+        // Monotone prefix upper bound on [lb, num_entries): entry >= pat && starts_with(pat)
+        uint32_t ulo = lb, uhi = num_entries;
+        while (ulo < uhi) {
+            const uint32_t mid = ulo + ((uhi - ulo) >> 1u);
+            const auto sp = sv.ReadEntryRaw(mid);
+            bool match_pref = (!sp.is_null && sp.len >= plen);
+            for (uint32_t i = 0u; match_pref && i < plen; ++i) {
+                if (sp.ptr[i] != pat[i]) match_pref = false;
+            }
+            if (match_pref) ulo = mid + 1u;
+            else uhi = mid;
+        }
+        lo_out = lb;
+        hi_out = ulo;
+        inv_out = (cp.negated != 0u) ? 1u : 0u;
+        return;
+    }
+    if (op_kind == TENZZA_STR_OP_LT) {
+        lo_out = 1u;
+        hi_out = lb;
+        return;
+    }
+    if (op_kind == TENZZA_STR_OP_GE) {
+        lo_out = lb;
+        hi_out = num_entries;
+        return;
+    }
+    // upper_bound: first code in [lb, num_entries) with entry > pat
+    uint32_t ulo = lb, uhi = num_entries;
+    while (ulo < uhi) {
+        const uint32_t mid = ulo + ((uhi - ulo) >> 1u);
+        const auto sp = sv.ReadEntryRaw(mid);
+        if (!sp.is_null && CompareBytesLex(sp.ptr, sp.len, pat, plen) <= 0) {
+            ulo = mid + 1u;
+        } else {
+            uhi = mid;
+        }
+    }
+    const uint32_t ub = ulo;
+    if (op_kind == TENZZA_STR_OP_EQ) {
+        lo_out = lb;
+        hi_out = ub;
+    } else if (op_kind == TENZZA_STR_OP_NEQ) {
+        lo_out = lb;
+        hi_out = ub;
+        inv_out = 1u;
+    } else if (op_kind == TENZZA_STR_OP_LE) {
+        lo_out = 1u;
+        hi_out = ub;
+    } else { // TENZZA_STR_OP_GT
+        lo_out = ub;
+        hi_out = num_entries;
+    }
+}
+
+constexpr uint32_t kFsstEncLitMaxPlain = 64u;
+constexpr uint32_t kFsstEncLitMaxCoded = 128u;
+
+__device__ __forceinline__ void BuildFsstLiteralEncInSmem(
+    const uint64_t *s_sym, const uint8_t *s_slen, int32_t op_kind, const CompiledPatternDev &cp,
+    uint8_t *out_enc, uint32_t &out_len, uint64_t &out_hash, uint32_t &out_plain_len,
+    uint8_t &out_mode) {
+    out_mode = 0u;
+    out_len = 0u;
+    out_hash = 0ULL;
+    out_plain_len = 0u;
+    if (cp.case_insensitive != 0u || cp.has_wildcard != 0u || cp.d_pat == nullptr) return;
+    uint8_t mode = 0u;
+    const uint8_t *pat = nullptr;
+    uint32_t plen = 0u;
+    if (op_kind == TENZZA_STR_OP_EQ || op_kind == TENZZA_STR_OP_NEQ) {
+        pat = cp.d_pat;
+        plen = cp.total_len;
+        mode = (op_kind == TENZZA_STR_OP_EQ) ? 1u : 2u;
+    } else if (op_kind == TENZZA_STR_OP_PREFIX ||
+               (op_kind == TENZZA_STR_OP_LIKE_MULTI_PERCENT && cp.num_segments == 1u &&
+                cp.anchored_start != 0u && cp.anchored_end == 0u)) {
+        pat = cp.d_pat + cp.seg_offsets[0];
+        plen = cp.seg_lengths[0];
+        mode = (cp.negated != 0u) ? 4u : 3u;
+    }
+    if (mode == 0u || plen == 0u || plen > kFsstEncLitMaxPlain) return;
+    uint32_t pos = 0u;
+    uint32_t elen = 0u;
+    while (pos < plen) {
+        const uint32_t rem = plen - pos;
+        uint32_t best_l = 0u;
+        uint8_t best_c = 0u;
+        for (uint32_t c = 0u; c < 255u; ++c) {
+            const uint32_t sl = static_cast<uint32_t>(s_slen[c]);
+            if (sl <= best_l || sl > rem || sl > 8u) continue;
+            const uint64_t sw = s_sym[c];
+            bool ok = true;
+            for (uint32_t j = 0u; j < sl; ++j) {
+                if (static_cast<uint8_t>((sw >> (j << 3u)) & 0xFFu) != pat[pos + j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                best_l = sl;
+                best_c = static_cast<uint8_t>(c);
+                if (best_l == 8u || best_l == rem) break;
+            }
+        }
+        if (best_l > 0u) {
+            if (elen + 1u > kFsstEncLitMaxCoded) return;
+            out_enc[elen++] = best_c;
+            pos += best_l;
+        } else {
+            if (elen + 2u > kFsstEncLitMaxCoded) return;
+            out_enc[elen++] = 255u;
+            out_enc[elen++] = pat[pos++];
+        }
+    }
+    out_len = elen;
+    out_hash = tenzza::common::hash::HashBytes64(out_enc, elen);
+    out_plain_len = plen;
+    out_mode = mode;
+}
+
+__device__ __forceinline__ bool EvalFsstEncodedFastPath(
+    const uint8_t *cptr, uint32_t clen, uint32_t plain_len, const uint8_t *enc_pat,
+    uint32_t enc_len, uint64_t enc_hash, uint8_t enc_mode, bool &res_out) {
+    if (enc_mode == 0u) return false;
+    if (enc_mode == 1u || enc_mode == 2u) {
+        if (clen == enc_len && clen > 0u &&
+            tenzza::common::hash::HashBytes64(cptr, clen) == enc_hash) {
+            bool eq = true;
+            for (uint32_t i = 0u; i < clen; ++i) {
+                if (cptr[i] != enc_pat[i]) { eq = false; break; }
+            }
+            if (eq) {
+                res_out = (enc_mode == 1u);
+                return true;
+            }
+        }
+        if ((static_cast<uint64_t>(clen) << 3u) < static_cast<uint64_t>(plain_len) ||
+            clen > (plain_len << 1u)) {
+            res_out = (enc_mode == 2u);
+            return true;
+        }
+        return false;
+    }
+    // PREFIX (3) / NOT PREFIX (4)
+    if (clen >= enc_len && enc_len > 0u &&
+        tenzza::common::hash::HashBytes64(cptr, enc_len) == enc_hash) {
+        bool eq = true;
+        for (uint32_t i = 0u; i < enc_len; ++i) {
+            if (cptr[i] != enc_pat[i]) { eq = false; break; }
+        }
+        if (eq) {
+            res_out = (enc_mode == 3u);
+            return true;
+        }
+    }
+    if ((static_cast<uint64_t>(clen) << 3u) < static_cast<uint64_t>(plain_len)) {
+        res_out = (enc_mode == 4u);
+        return true;
+    }
+    return false;
+}
 
 __global__ void PackValidBytesToBitmaskKernel(const uint8_t *__restrict__ d_vb, uint64_t n,
                                               uint64_t *__restrict__ dst_valid,
@@ -334,11 +553,14 @@ __global__ void LocalDictEntryKernel(NativeS1View v, const SegTile *__restrict__
                                      uint32_t *__restrict__ d_non_ascii) {
     using ExtraSmem = std::conditional_t<Mode == kModeXform, EmptySmem, FlatSmemPred>;
     __shared__ ExtraSmem smem;
+    __shared__ uint32_t s_lex[3];
     const uint32_t tid = threadIdx.x;
     const uint64_t *cm_ptr = nullptr;
     const bool is_empty_order_pred =
         (Mode == kModePred) && (cp.total_len == 0u) &&
         (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE);
+    const bool is_lex_range_pred =
+        (Mode == kModePred) && !is_empty_order_pred && IsSortedLexRangePred(op_kind, cp);
     if constexpr (Mode == kModePred || Mode == kModeLen) {
         if (((Mode == kModePred && !is_empty_order_pred) ||
              (Mode == kModeLen && op_kind == TENZZA_STR_OP_STRPOS)) &&
@@ -384,6 +606,26 @@ __global__ void LocalDictEntryKernel(NativeS1View v, const SegTile *__restrict__
                     }
                     d_epred[seg.weights_off + code] = res;
                 }
+                continue;
+            }
+            if (is_lex_range_pred && tenzza::storage::IsSortedLexDictSeg(seg) &&
+                tile.start == 0u && tile.count == seg.num_entries) {
+                if (tid == 0u) {
+                    if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
+                        s_lex[0] = 1u; s_lex[1] = 1u; s_lex[2] = 0u;
+                    } else {
+                        ComputeSortedLexCodeRange(sv, seg.num_entries, op_kind, cp,
+                                                  s_lex[0], s_lex[1], s_lex[2]);
+                    }
+                }
+                __syncthreads();
+                const uint32_t lo = s_lex[0], hi = s_lex[1], inv = s_lex[2];
+                for (uint32_t code = tid; code < tile.count; code += kBlockThreads) {
+                    const uint8_t m = (code != 0u && ((((code >= lo && code < hi) ? 1u : 0u) ^ inv) != 0u))
+                                          ? 1u : 0u;
+                    d_epred[seg.weights_off + code] = m;
+                }
+                __syncthreads();
                 continue;
             }
         }
@@ -505,6 +747,11 @@ struct FsstSmemPred {
         FsstSymNfaTrans nfa[256];
     };
     uint64_t cm[256];
+    uint64_t enc_hash;
+    uint32_t enc_len;
+    uint32_t enc_plain_len;
+    uint8_t enc_pat[kFsstEncLitMaxCoded];
+    uint8_t enc_mode;
 };
 struct FsstSmemLen {
     tenzza::storage::BlockFsstSymCache cache;
@@ -688,6 +935,9 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
             smem.cm[tid] = cp.d_char_mask[tid];
             cm_ptr = smem.cm;
         }
+        if constexpr (Mode == kModePred) {
+            if (tid == 0u) smem.enc_mode = 0u;
+        }
         __syncthreads();
     }
     const bool is_utf8 = (op_kind == TENZZA_STR_OP_LENGTH_UTF8);
@@ -699,7 +949,19 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
         const auto seg = v.d_segs[tile.seg_idx];
         if (seg.has_symtable) {
             if constexpr (Mode == kModePred) {
-                smem.cache.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
+                const bool reloaded = smem.cache.Load(v.d_fsst_syms, v.d_fsst_slens,
+                                                      seg.fsst_seg_id, loaded_fsst_seg);
+                if constexpr (!HasWildcard) {
+                    if (reloaded) {
+                        if (tid == 0u) {
+                            BuildFsstLiteralEncInSmem(
+                                smem.cache.sym, smem.cache.slen, op_kind, cp, smem.enc_pat,
+                                smem.enc_len, smem.enc_hash, smem.enc_plain_len,
+                                smem.enc_mode);
+                        }
+                        __syncthreads();
+                    }
+                }
             } else if constexpr (Mode == kModeLen) {
                 if (is_strpos) {
                     const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
@@ -771,8 +1033,17 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                         pred_ok = FsstEvalLikeWildcardUtf8(op_kind, seg_bytes, co, cl,
                                                            smem.cache.sym, smem.cache.slen, cp);
                     } else {
-                        pred_ok = FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.cache.sym,
-                                                    smem.cache.slen, cp, cm_ptr);
+                        const bool decided =
+                            (seg.has_symtable != 0u) &&
+                            EvalFsstEncodedFastPath(
+                                (cl > 0u) ? (seg_bytes + co) : nullptr, cl,
+                                smem.enc_plain_len, smem.enc_pat, smem.enc_len,
+                                smem.enc_hash, smem.enc_mode, pred_ok);
+                        if (!decided) {
+                            pred_ok = FsstEvalPredicate(op_kind, seg_bytes, co, cl,
+                                                        smem.cache.sym, smem.cache.slen,
+                                                        cp, cm_ptr);
+                        }
                     }
                 }
                 static_cast<uint8_t *>(dst_data)[abs_row] = pred_ok ? 1u : 0u;
@@ -1049,6 +1320,9 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
             smem.cm[tid] = cp.d_char_mask[tid];
             cm_ptr = smem.cm;
         }
+        if constexpr (Mode == kModePred) {
+            if (tid == 0u) smem.enc_mode = 0u;
+        }
         __syncthreads();
     }
     uint32_t l_non_ascii = 0u;
@@ -1090,8 +1364,19 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                             };
                         });
                 } else {
-                    smem.cache.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id,
-                                    loaded_fsst_seg);
+                    const bool reloaded = smem.cache.Load(v.d_fsst_syms, v.d_fsst_slens,
+                                                          seg.fsst_seg_id, loaded_fsst_seg);
+                    if constexpr (!HasWildcard) {
+                        if (reloaded) {
+                            if (tid == 0u) {
+                                BuildFsstLiteralEncInSmem(
+                                    smem.cache.sym, smem.cache.slen, op_kind, cp, smem.enc_pat,
+                                    smem.enc_len, smem.enc_hash, smem.enc_plain_len,
+                                    smem.enc_mode);
+                            }
+                            __syncthreads();
+                        }
+                    }
                 }
             } else if constexpr (Mode == kModeLen) {
                 if (is_strpos) {
@@ -1201,10 +1486,17 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                               ? 1u
                               : 0u;
                 } else {
-                    hit = FsstEvalPredicate(op_kind, bytes, co, cl, smem.cache.sym,
-                                            smem.cache.slen, cp, cm_ptr)
-                              ? 1u
-                              : 0u;
+                    bool ok = false;
+                    const bool decided =
+                        (seg.has_symtable != 0u) &&
+                        EvalFsstEncodedFastPath((cl > 0u) ? (bytes + co) : nullptr, cl,
+                                                smem.enc_plain_len, smem.enc_pat,
+                                                smem.enc_len, smem.enc_hash, smem.enc_mode, ok);
+                    if (!decided) {
+                        ok = FsstEvalPredicate(op_kind, bytes, co, cl, smem.cache.sym,
+                                               smem.cache.slen, cp, cm_ptr);
+                    }
+                    hit = ok ? 1u : 0u;
                 }
                 d_epred[seg.weights_off + code] = hit;
             } else if constexpr (Mode == kModeLen) {
@@ -1583,6 +1875,9 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                             {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
                     }
                 }
+            } else if (is_pred && tenzza::storage::IsSortedLexDictSeg(seg) &&
+                       IsSortedLexRangePred(op_kind, hp.dev)) {
+                dict_et.push_back({s, 0u, seg.num_entries, 0u});
             } else {
                 for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
                     dict_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
@@ -1983,6 +2278,9 @@ void BuildLocalDictPredPlan(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                             {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
                     }
                 }
+            } else if (tenzza::storage::IsSortedLexDictSeg(seg) &&
+                       IsSortedLexRangePred(op_kind, hp.dev)) {
+                plan.dict_et.push_back({s, 0u, seg.num_entries, 0u});
             } else {
                 for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
                     plan.dict_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});

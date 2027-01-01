@@ -1146,6 +1146,249 @@ bool TryBuildFixedCompDirectView(const std::shared_ptr<tenzza::storage::internal
 }
 
 
+
+// ---------------------------------------------------------------------------
+// 3b. Code-Level Per-RG Top-K Selector for Byte-Lex-Sorted VarcharNative Dicts
+// ---------------------------------------------------------------------------
+constexpr uint32_t kSortedLexTopKMaxFilteredDict = 4096u;
+
+__device__ __forceinline__ void ComputeSortedLexRgCutoff(
+    const uint32_t *w, bool w_is_filtered_hist, uint32_t num_entries, uint32_t seg_rows,
+    uint8_t valid_kind, uint8_t seg_has_null, uint8_t descending, uint8_t nulls_last,
+    uint32_t need, uint32_t &strict_lo_out, uint32_t &strict_hi_out, uint32_t &has_cut_out,
+    uint32_t &cut_code_out, uint32_t &rem_cut_out, uint32_t &rem_null_out,
+    uint32_t &seg_total_out) {
+    strict_lo_out = 1u;
+    strict_hi_out = 1u;
+    has_cut_out = 0u;
+    cut_code_out = 0u;
+    rem_cut_out = 0u;
+    rem_null_out = 0u;
+    seg_total_out = 0u;
+    if (need == 0u || seg_rows == 0u) return;
+
+    const uint32_t null_cnt =
+        (valid_kind == TENZZA_VALID_ALL_NULL)
+            ? (w_is_filtered_hist ? w[0] : seg_rows)
+            : ((seg_has_null != 0u && w != nullptr) ? w[0] : 0u);
+    if (valid_kind == TENZZA_VALID_ALL_NULL || num_entries <= 1u) {
+        rem_null_out = (null_cnt < need) ? null_cnt : need;
+        seg_total_out = rem_null_out;
+        return;
+    }
+
+    uint32_t rem_nn = need;
+    if (nulls_last == 0u) {
+        rem_null_out = (null_cnt < need) ? null_cnt : need;
+        rem_nn = need - rem_null_out;
+    }
+
+    uint32_t taken_nn = 0u;
+    if (rem_nn > 0u) {
+        if (descending == 0u) {
+            uint32_t last_strict = 0u;
+            for (uint32_t c = 1u; c < num_entries && rem_nn > 0u; ++c) {
+                const uint32_t wc = w[c];
+                if (wc == 0u) continue;
+                if (wc <= rem_nn) {
+                    rem_nn -= wc;
+                    taken_nn += wc;
+                    last_strict = c;
+                } else {
+                    has_cut_out = 1u;
+                    cut_code_out = c;
+                    rem_cut_out = rem_nn;
+                    taken_nn += rem_nn;
+                    rem_nn = 0u;
+                }
+            }
+            if (last_strict >= 1u) {
+                strict_lo_out = 1u;
+                strict_hi_out = last_strict + 1u;
+            }
+        } else {
+            uint32_t first_strict = num_entries;
+            for (uint32_t c = num_entries; c > 1u && rem_nn > 0u; --c) {
+                const uint32_t code = c - 1u;
+                const uint32_t wc = w[code];
+                if (wc == 0u) continue;
+                if (wc <= rem_nn) {
+                    rem_nn -= wc;
+                    taken_nn += wc;
+                    first_strict = code;
+                } else {
+                    has_cut_out = 1u;
+                    cut_code_out = code;
+                    rem_cut_out = rem_nn;
+                    taken_nn += rem_nn;
+                    rem_nn = 0u;
+                }
+            }
+            if (first_strict < num_entries) {
+                strict_lo_out = first_strict;
+                strict_hi_out = num_entries;
+            }
+        }
+    }
+
+    if (nulls_last != 0u && taken_nn < need) {
+        const uint32_t room = need - taken_nn;
+        rem_null_out = (null_cnt < room) ? null_cnt : room;
+    }
+    seg_total_out = taken_nn + rem_null_out;
+}
+
+template <bool kFiltered>
+__global__ void SortedLexCodeTopKSelectKernel(
+    tenzza::common::storage_views::VNativeColView vn, uint64_t n,
+    const uint64_t *__restrict__ d_filter_mask, uint8_t descending, uint8_t nulls_last,
+    uint32_t need, uint32_t *__restrict__ d_cand_rows, unsigned long long *__restrict__ d_counters) {
+    __shared__ uint32_t s_hist[kFiltered ? kSortedLexTopKMaxFilteredDict : 1u];
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_meta[9]; // abort, slo, shi, has_cut, cut, rem_cut, rem_null, seg_tot, base
+    __shared__ uint32_t s_emitted;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t s = blockIdx.x;
+    const auto seg = vn.d_segs[s];
+
+    if (tid == 0u) {
+        uint32_t abort_f = 0u;
+        if (seg.is_sorted_lex == 0u || seg.has_symtable != 0u || seg.num_entries == 0u ||
+            seg.row_start + static_cast<uint64_t>(seg.row_count) > n) {
+            abort_f = 1u;
+        }
+        if constexpr (kFiltered) {
+            if (seg.num_entries > kSortedLexTopKMaxFilteredDict) abort_f = 1u;
+        } else {
+            if (vn.d_local_weights == nullptr) abort_f = 1u;
+        }
+        s_meta[0] = abort_f;
+        if (abort_f != 0u) atomicAdd(&d_counters[2], 1ULL);
+    }
+    __syncthreads();
+    if (s_meta[0] != 0u) return;
+
+    const uint32_t seg_rows = seg.row_count;
+    const uint32_t num_entries = seg.num_entries;
+    const uint8_t *packed = vn.d_packed + seg.packed_off;
+
+    if constexpr (kFiltered) {
+        for (uint32_t c = tid; c < num_entries; c += kBlockThreads) s_hist[c] = 0u;
+        __syncthreads();
+        uint32_t local_act = 0u;
+        for (uint32_t r = tid; r < seg_rows; r += kBlockThreads) {
+            const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+            if (!tenzza::runtime::prim::BitmaskRowValid(d_filter_mask, abs_r)) continue;
+            ++local_act;
+            const uint32_t code =
+                (seg.valid_kind == TENZZA_VALID_ALL_NULL)
+                    ? 0u
+                    : tenzza::common::storage_views::UnpackBitpackedU32(packed, r, seg.bit_width);
+            if (code < num_entries) atomicAdd(&s_hist[code], 1u);
+        }
+        s_scan[tid] = local_act;
+        __syncthreads();
+        for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+            if (tid < st) s_scan[tid] += s_scan[tid + st];
+            __syncthreads();
+        }
+        if (tid == 0u && s_scan[0] > 0u) {
+            atomicAdd(&d_counters[0], static_cast<unsigned long long>(s_scan[0]));
+        }
+    }
+
+    if (tid == 0u) {
+        const uint32_t *w_ptr = kFiltered ? s_hist : (vn.d_local_weights + seg.weights_off);
+        uint32_t slo = 1u, shi = 1u, has_cut = 0u, cut = 0u, rcut = 0u, rnull = 0u, stot = 0u;
+        ComputeSortedLexRgCutoff(w_ptr, kFiltered, num_entries, seg_rows, seg.valid_kind,
+                                 seg.seg_has_null, descending, nulls_last, need, slo, shi,
+                                 has_cut, cut, rcut, rnull, stot);
+        s_meta[1] = slo;
+        s_meta[2] = shi;
+        s_meta[3] = has_cut;
+        s_meta[4] = cut;
+        s_meta[5] = rcut;
+        s_meta[6] = rnull;
+        s_meta[7] = stot;
+        s_meta[8] = (stot > 0u)
+                        ? static_cast<uint32_t>(
+                              atomicAdd(&d_counters[1], static_cast<unsigned long long>(stot)))
+                        : 0u;
+        s_emitted = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t slo = s_meta[1], shi = s_meta[2], has_cut = s_meta[3], cut_code = s_meta[4];
+    const uint32_t seg_tot = s_meta[7], out_base = s_meta[8];
+    if (seg_tot == 0u) return;
+
+    for (uint32_t tile = 0u; tile < seg_rows; tile += kBlockThreads) {
+        if (s_emitted >= seg_tot) break;
+        const uint32_t r = tile + tid;
+        uint32_t cls = 0u;
+        if (r < seg_rows) {
+            const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+            const bool active = !kFiltered ||
+                                tenzza::runtime::prim::BitmaskRowValid(d_filter_mask, abs_r);
+            if (active) {
+                const uint32_t code =
+                    (seg.valid_kind == TENZZA_VALID_ALL_NULL)
+                        ? 0u
+                        : tenzza::common::storage_views::UnpackBitpackedU32(packed, r,
+                                                                            seg.bit_width);
+                if (code == 0u) {
+                    if (s_meta[6] > 0u) cls = 3u;
+                } else if (code >= slo && code < shi) {
+                    cls = 1u;
+                } else if (has_cut != 0u && code == cut_code && s_meta[5] > 0u) {
+                    cls = 2u;
+                }
+            }
+        }
+        uint32_t pval = (cls == 1u) ? 1u : ((cls == 2u) ? (1u << 10u) : ((cls == 3u) ? (1u << 20u) : 0u));
+        s_scan[tid] = pval;
+        __syncthreads();
+        for (uint32_t off = 1u; off < kBlockThreads; off <<= 1u) {
+            const uint32_t add = (tid >= off) ? s_scan[tid - off] : 0u;
+            __syncthreads();
+            s_scan[tid] += add;
+            __syncthreads();
+        }
+        const uint32_t ex = (tid > 0u) ? s_scan[tid - 1u] : 0u;
+        const uint32_t tot = s_scan[kBlockThreads - 1u];
+        const uint32_t t1 = tot & 1023u;
+        const uint32_t t2 = (tot >> 10u) & 1023u;
+        const uint32_t t3 = (tot >> 20u) & 1023u;
+        const uint32_t rem_cut = s_meta[5];
+        const uint32_t rem_null = s_meta[6];
+        const uint32_t take2 = (t2 < rem_cut) ? t2 : rem_cut;
+        const uint32_t take3 = (t3 < rem_null) ? t3 : rem_null;
+        const uint32_t base_cur = out_base + s_emitted;
+        if (cls == 1u) {
+            d_cand_rows[base_cur + (ex & 1023u)] = static_cast<uint32_t>(seg.row_start + r);
+        } else if (cls == 2u) {
+            const uint32_t ex2 = (ex >> 10u) & 1023u;
+            if (ex2 < take2) {
+                d_cand_rows[base_cur + t1 + ex2] = static_cast<uint32_t>(seg.row_start + r);
+            }
+        } else if (cls == 3u) {
+            const uint32_t ex3 = (ex >> 20u) & 1023u;
+            if (ex3 < take3) {
+                d_cand_rows[base_cur + t1 + take2 + ex3] = static_cast<uint32_t>(seg.row_start + r);
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            s_emitted += t1 + take2 + take3;
+            s_meta[5] = rem_cut - take2;
+            s_meta[6] = rem_null - take3;
+        }
+        __syncthreads();
+    }
+}
+
+
 TopKFastResult TryTopKFastAndCascade(
     const SortKeyColDev *keys_host, uint32_t num_keys,
     const std::vector<PreparedSortExprKey> &expr_keys, const int32_t *key_to_expr_idx,
@@ -1419,6 +1662,43 @@ TopKFastResult TryTopKFastAndCascade(
             if (e_cnt > 0ULL && HipFail(hipMemcpyAsync(p.d_strict_rows + s_cnt, p.d_eq_rows, static_cast<size_t>(e_cnt) * sizeof(uint32_t), hipMemcpyDeviceToDevice, stream))) return false;
             return finalize_candidates(p.d_strict_rows, s_cnt + e_cnt, w_cnt);
         };
+
+        // Code-level per-RG Top-K for byte-lex-sorted VarcharNative dict columns (zero string-byte reads).
+        if (num_keys == 1u && expr_keys.empty() && keys_host[0].dtype == TENZZA_DTYPE_VARCHAR &&
+            keys_host[0].is_flex_str != 0u && keys_host[0].flex_str.kind == 1 &&
+            keys_host[0].flex_str.d_row_ids == nullptr &&
+            keys_host[0].flex_str.vn.all_segs_sorted_lex != 0u &&
+            keys_host[0].flex_str.vn.num_segs > 0u &&
+            keys_host[0].flex_str.vn.num_segs <= 4096u &&
+            target_window > 0ULL && target_window <= 4096ULL &&
+            static_cast<uint64_t>(keys_host[0].flex_str.vn.num_segs) * target_window <= compact_cap &&
+            (d_filter_mask != nullptr || keys_host[0].flex_str.vn.d_local_weights != nullptr)) {
+            const auto vn = keys_host[0].flex_str.vn;
+            if (!HipFail(hipMemsetAsync(p.d_counters, 0, sizeof(unsigned long long) * 3u, stream))) {
+                if (d_filter_mask != nullptr) {
+                    SortedLexCodeTopKSelectKernel<true><<<vn.num_segs, kBlockThreads, 0, stream>>>(
+                        vn, n, d_filter_mask, keys_host[0].descending, keys_host[0].nulls_last,
+                        static_cast<uint32_t>(target_window), p.d_strict_rows, p.d_counters);
+                } else {
+                    SortedLexCodeTopKSelectKernel<false><<<vn.num_segs, kBlockThreads, 0, stream>>>(
+                        vn, n, nullptr, keys_host[0].descending, keys_host[0].nulls_last,
+                        static_cast<uint32_t>(target_window), p.d_strict_rows, p.d_counters);
+                }
+                unsigned long long h_lex[3] = {0ULL, 0ULL, 0ULL};
+                if (d2h_sync(h_lex, p.d_counters, sizeof(h_lex)) && h_lex[2] == 0ULL) {
+                    res.has_active_cnt = true;
+                    res.active_cnt = (d_filter_mask != nullptr) ? h_lex[0] : n;
+                    if (res.active_cnt <= offset_m || h_lex[1] == 0ULL) {
+                        res.status = TopKFastStatus::kEmptyResult;
+                        guard.dirty = false;
+                        return;
+                    }
+                    if (h_lex[1] <= compact_cap && finalize_candidates(p.d_strict_rows, h_lex[1], 0ULL)) {
+                        return;
+                    }
+                }
+            }
+        }
 
         std::vector<CascadeEqPred> h_preds;
         std::vector<CascadeEqPred> h_all_preds;

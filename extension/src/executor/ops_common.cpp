@@ -193,19 +193,34 @@ bool PrepareWorkTableViews(ExecRuntimeState &state, const DeviceTable &wtbl, con
                            const std::vector<TenzzaAggExtSpec> *es_opt, bool allow_nested, bool force_flat_idx,
                            bool flat_all_dict, std::vector<DeviceColumn> &mh, std::vector<uint8_t> &enc,
                            std::vector<const DeviceColumn *> &ec, std::vector<TenzzaColumnView> &wv) {
-    const size_t n = wtbl.columns.size(); std::vector<uint8_t> nonkey(n, 0u);
-    for (size_t a = 0u; a < as.size(); ++a) if (as[a].agg_op != TENZZA_AGG_OP_COUNT_STAR && as[a].value_col_idx < n) nonkey[as[a].value_col_idx] = 1u;
+    const size_t n = wtbl.columns.size(); std::vector<uint8_t> nonkey(n, 0u), cnt_only(n, 0u);
+    for (size_t a = 0u; a < as.size(); ++a) {
+        if (as[a].agg_op == TENZZA_AGG_OP_COUNT_STAR || as[a].value_col_idx >= n) continue;
+        if (as[a].agg_op == TENZZA_AGG_OP_COUNT) cnt_only[as[a].value_col_idx] = 1u;
+        else nonkey[as[a].value_col_idx] = 1u;
+    }
     if (es_opt) for (size_t a = 0u; a < es_opt->size(); ++a) if ((*es_opt)[a].order_col_idx < n) nonkey[(*es_opt)[a].order_col_idx] = 1u;
+    auto mk_valid_u8 = [](const void *data_ptr, const uint64_t *vbits, uint64_t rc, bool hn) {
+        TenzzaColumnView v; std::memset(&v, 0, sizeof(v));
+        v.d_data = const_cast<void *>(data_ptr); v.d_valid_bits = const_cast<uint64_t *>(vbits);
+        v.row_count = rc; v.dtype = TENZZA_DTYPE_U8; v.storage_kind = TENZZA_STORAGE_FLAT; v.has_nulls = hn ? 1u : 0u;
+        return v;
+    };
     mh.clear(); mh.resize(n); enc.assign(n, 0u); ec.assign(n, nullptr); wv.clear(); wv.reserve(n);
     for (size_t c = 0u; c < n; ++c) {
         const DeviceColumn &col = wtbl.columns[c];
+        const bool is_cnt_only = (cnt_only[c] != 0u && nonkey[c] == 0u);
         if (col.IsNativeNested()) {
             if (!allow_nested) return false;
             mh[c] = EncodeNativeNestedSortKeyOnGpu(col, state.device_id); enc[c] = 1u; ec[c] = &mh[c]; wv.push_back(mh[c].MakeView());
         } else if (col.IsTransientDict()) {
-            if (nonkey[c] || (flat_all_dict && (force_flat_idx || !col.dict_is_canonical))) { mh[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView()); }
+            if (is_cnt_only && col.dict_valid_bits.Empty() && col.DictCodesPtr() != nullptr) {
+                ec[c] = &col; wv.push_back(mk_valid_u8(col.DictCodesPtr(), col.has_nulls ? col.ValidBitsPtr() : nullptr, col.row_count, col.has_nulls && col.ValidBitsPtr() != nullptr));
+            } else if (nonkey[c] || is_cnt_only || (flat_all_dict && (force_flat_idx || !col.dict_is_canonical))) { mh[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView()); }
             else if (!col.dict_is_canonical) { mh[c] = CanonicalizeTransientDictOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView()); }
             else { ec[c] = &col; wv.push_back(col.MakeView()); }
+        } else if (col.IsIndexedStoreRef() && is_cnt_only && !force_flat_idx && !col.has_nulls && !col.indexed_allow_null_sentinel && !col.indexed_row_ids.Empty()) {
+            ec[c] = &col; wv.push_back(mk_valid_u8(col.indexed_row_ids.Data(), nullptr, col.row_count, false));
         } else if (col.IsIndexedStoreRef() && (force_flat_idx || nonkey[c] || !col.CanUseIndexedFlexStr())) {
             mh[c] = MaterializeStoreRefToFlatOnGpu(col, state.device_id); ec[c] = &mh[c]; wv.push_back(mh[c].MakeView());
         } else { ec[c] = &col; wv.push_back(col.MakeViewAllowIndexed()); }
@@ -680,6 +695,15 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, co
     bool has_td = false; for (size_t c = 0u; c < wtbl.columns.size(); ++c) if (ec[c] && ec[c]->IsTransientDict()) { has_td = true; break; }
 
     std::vector<TenzzaAggSpec> eas = as; std::vector<TenzzaAggExtSpec> nes; std::vector<LogicalType> eot = oat; std::vector<TenzzaDType> eod = oad;
+    for (size_t a = 0u; a < eas.size(); ++a) {
+        if (eas[a].agg_op == TENZZA_AGG_OP_COUNT && eas[a].value_col_idx < wtbl.columns.size()) {
+            const DeviceColumn &vc = wtbl.columns[eas[a].value_col_idx];
+            if (!vc.has_nulls && (!vc.IsIndexedStoreRef() || !vc.indexed_allow_null_sentinel) &&
+                (!vc.IsTransientDict() || vc.dict_valid_bits.Empty())) {
+                eas[a].agg_op = TENZZA_AGG_OP_COUNT_STAR;
+            }
+        }
+    }
     std::vector<int32_t> norig; bool use_next = false;
     PrepareNestedExtAggRewrite(state, wtbl, enc, wv, eas, nes, eot, eod, norig, nrids, use_next);
     if (use_next) {
@@ -706,6 +730,8 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, co
     plan.order_by_agg_idx = ehlim ? opts.order_by_agg_idx : std::numeric_limits<uint32_t>::max(); plan.order_desc = (ehlim && opts.order_desc) ? 1u : 0u;
     plan._pad[0] = ehlim ? opts.sec_tiebreak_flags : 0u; plan._pad[1] = ehlim ? opts.sec_tiebreak_key_idx : 0u;
     plan.d_global_filter_bitmask_or_null = wtbl.has_filter_bitmask ? wtbl.filter_bitmask.As<uint64_t>() : nullptr;
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    if (agg_sink_detail::IsHeadroomKnown(live_hr)) plan.vram_budget_bytes = live_hr;
     plan.keys = eks.empty() ? nullptr : &eks[0]; plan.aggs = eas.empty() ? nullptr : &eas[0];
 
     const uint64_t eff_r = EffectiveTableRowsFast(wtbl), max_g = (!plan.num_keys || dummy_a4) ? 1ULL : std::max<uint64_t>(1ULL, eff_r);

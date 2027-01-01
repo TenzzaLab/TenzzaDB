@@ -1817,6 +1817,61 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
 }
 
 
+
+// Provided by agg_local_hash_agg.hip:
+int32_t TryAggregateLocalDictTwoLevelSmem(
+    hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx,
+    const uint32_t *d_row_ids_or_null, uint64_t num_rows, const uint64_t *global_filter_or_null,
+    uint64_t expected_ndv, uint64_t &out_groups, DeviceBuf &d_rep_rows_out,
+    DeviceBuf &d_soa_buf_out, AggSoaSet &soa_out, ScratchBudgetTracker &tracker,
+    DeviceBuf *d_row_gids_out, std::vector<DeviceBuf> *deferred_free_or_null, bool skip_distinct,
+    bool &handled_out);
+
+int32_t RunLocalDictTwoLevelSmemForVariant(
+    const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan, TenzzaAggResultDesc *result,
+    int32_t device_id, ScratchBudgetTracker &tracker, int32_t variant_tag, bool &handled_out) {
+    handled_out = false;
+    if (ctx.active_row_count == 0ULL || ctx.d_active_rows != nullptr ||
+        ctx.keys.num_keys != 1u || ctx.keys.cols[0].is_flex_varchar != 1u ||
+        ctx.key_host_vnative[0] == nullptr || ctx.has_any_var || ctx.has_any_distinct ||
+        (plan != nullptr && plan->has_limit != 0u)) {
+        return TENZZA_AGG_OK;
+    }
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        tenzza::runtime::arena_pool::ExecLane::FAST, 4096u, device_id);
+    if (!sc || !sc.Ensure(4096u, 4096u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+
+    uint64_t out_groups = 0ULL;
+    DeviceBuf d_rep_rows;
+    DeviceBuf d_soa_buf;
+    AggSoaSet soa{};
+    const uint64_t expected_ndv = (plan != nullptr) ? plan->ndv_hint : 0ULL;
+    const int32_t rc = TryAggregateLocalDictTwoLevelSmem(
+        stream, sc.h_meta(), ctx, nullptr, ctx.active_row_count, ctx.aggs.global_filter,
+        expected_ndv, out_groups, d_rep_rows, d_soa_buf, soa, tracker, nullptr, nullptr, false,
+        handled_out);
+    if (rc != TENZZA_AGG_OK || !handled_out) return rc;
+    if (out_groups == 0ULL) {
+        return FinalizeEmptyResult(stream, ctx, variant_tag, result);
+    }
+    if (out_groups > result->capacity_groups) {
+        result->out_num_groups = out_groups;
+        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
+    }
+    const int32_t mrc = MaterializeFinalOutputs(
+        stream, sc.h_meta(), ctx, out_groups, d_rep_rows.As<uint32_t>(), soa, nullptr, false,
+        result, tracker);
+    if (mrc != TENZZA_AGG_OK) return mrc;
+    result->executed_variant = variant_tag;
+    result->spill_triggered = 0u;
+    result->partitions_processed = 0u;
+    return TENZZA_AGG_OK;
+}
+
+
 int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                                 TenzzaAggResultDesc *result_inout, int32_t device_id,
                                 ScratchBudgetTracker &tracker) {
@@ -1860,15 +1915,29 @@ int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TenzzaAggP
     case TENZZA_AGG_VARIANT_A3_COMPRESSED_PREAGG: rc = RunA3CompressedPreAgg(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A4_GLOBAL_HASH: {
         bool ld_handled = false;
-        const int32_t ld_rc = TryRunLocalDictPureCountStar(
+        int32_t ld_rc = TryRunLocalDictPureCountStar(
             ctx, plan, result_inout, device_id, tracker, TENZZA_AGG_VARIANT_A4_GLOBAL_HASH,
             ld_handled);
+        if (ld_rc == TENZZA_AGG_OK && !ld_handled) {
+            ld_rc = RunLocalDictTwoLevelSmemForVariant(
+                ctx, plan, result_inout, device_id, tracker, TENZZA_AGG_VARIANT_A4_GLOBAL_HASH,
+                ld_handled);
+        }
         rc = (ld_rc != TENZZA_AGG_OK || ld_handled)
                  ? ld_rc
                  : RunA4GlobalHash(ctx, plan, result_inout, device_id, tracker);
         break;
     }
-    case TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED: rc = RunA5RadixPartitioned(ctx, plan, result_inout, device_id, tracker); break;
+    case TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED: {
+        bool ld_handled = false;
+        const int32_t ld_rc = RunLocalDictTwoLevelSmemForVariant(
+            ctx, plan, result_inout, device_id, tracker,
+            TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, ld_handled);
+        rc = (ld_rc != TENZZA_AGG_OK || ld_handled)
+                 ? ld_rc
+                 : RunA5RadixPartitioned(ctx, plan, result_inout, device_id, tracker);
+        break;
+    }
     case TENZZA_AGG_VARIANT_A6_SORT_RADIX257:     rc = RunA6SortRadix257(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A7_BLOOM_TOPK:        rc = RunA7BloomTopK(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT:   rc = RunA8UnorderedLimit(ctx, plan, result_inout, device_id, tracker); break;

@@ -97,7 +97,10 @@ inline DeviceTable ConcatTwoTablesOnGpu(int32_t device_id,
             lc.storage_kind == rc.storage_kind && lc.ref_table_hash != 0ULL &&
             lc.ref_table_hash == rc.ref_table_hash && lc.ref_table_rows == rc.ref_table_rows &&
             lc.ref_col_idx == rc.ref_col_idx &&
-            (lc.IsIndexedStoreRef() || rc.IsIndexedStoreRef() || lc.dtype == TENZZA_DTYPE_VARCHAR);
+            (lc.IsIndexedStoreRef() || rc.IsIndexedStoreRef() ||
+             lc.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF ||
+             lc.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+             lc.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF);
         if (same_store_ref) {
             DeviceColumn dst = MakeStoreRefColumn(
                 output_types[c], lc.dtype, lc.storage_kind, lc.ref_table_hash, lc.ref_table_rows,
@@ -117,6 +120,35 @@ inline DeviceTable ConcatTwoTablesOnGpu(int32_t device_id,
             };
             copy_ids(lc, n_lhs, 0ULL, "ConcatTwoTablesOnGpu:store_ref_cat_lhs");
             copy_ids(rc, n_rhs, n_lhs, "ConcatTwoTablesOnGpu:store_ref_cat_rhs");
+            out.columns.push_back(std::move(dst));
+            continue;
+        }
+        const bool same_tdict =
+            lc.logical_type == output_types[c] && rc.logical_type == output_types[c] &&
+            lc.IsTransientDict() && rc.IsTransientDict() &&
+            !lc.dict_codes.Empty() && !rc.dict_codes.Empty() &&
+            (lc.borrowed_valid_bits == nullptr || !lc.valid_bits.Empty()) &&
+            (rc.borrowed_valid_bits == nullptr || !rc.valid_bits.Empty()) &&
+            lc.data.AllocId() != 0ULL && lc.data.AllocId() == rc.data.AllocId() &&
+            lc.offsets.AllocId() == rc.offsets.AllocId() && lc.dict_cardinality == rc.dict_cardinality &&
+            lc.dict_valid_bits.AllocId() == rc.dict_valid_bits.AllocId();
+        if (same_tdict) {
+            const bool hn = (lc.has_nulls && !lc.valid_bits.Empty()) || (rc.has_nulls && !rc.valid_bits.Empty());
+            DeviceColumn cd = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, out_n, 0ULL, hn, device_id);
+            TenzzaColumnView lv = flat_v(lc.dict_codes.Data(), n_lhs, TENZZA_DTYPE_U32, lc.has_nulls ? lc.valid_bits.As<uint64_t>() : nullptr, lc.has_nulls && !lc.valid_bits.Empty());
+            TenzzaColumnView rv = flat_v(rc.dict_codes.Data(), n_rhs, TENZZA_DTYPE_U32, rc.has_nulls ? rc.valid_bits.As<uint64_t>() : nullptr, rc.has_nulls && !rc.valid_bits.Empty());
+            TenzzaColumnView dv = cd.MakeMutableView();
+            CheckPrimStatus(papi.elementwise_where(TENZZA_EW_CAT, nullptr, &lv, &rv, 0LL, 0LL, &dv, device_id),
+                            "ConcatTwoTablesOnGpu:tdict_codes_cat");
+            if (kernel_launches_out != nullptr) *kernel_launches_out += 1ULL;
+            DeviceColumn dst; dst.logical_type = output_types[c]; dst.dtype = TENZZA_DTYPE_VARCHAR;
+            dst.row_count = out_n; dst.byte_count = lc.byte_count; dst.device_id = device_id;
+            dst.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+            dst.data = lc.data.Share(); dst.offsets = lc.offsets.Share(); dst.lengths = lc.lengths.Share();
+            dst.dict_valid_bits = lc.dict_valid_bits.Share(); dst.dict_cardinality = lc.dict_cardinality;
+            dst.dict_codes = std::move(cd.data); dst.valid_bits = std::move(cd.valid_bits);
+            dst.dict_is_canonical = false; dst.dict_is_sorted_lex = false;
+            dst.has_nulls = (dv.has_nulls != 0u) || !dst.dict_valid_bits.Empty();
             out.columns.push_back(std::move(dst));
             continue;
         }
@@ -256,19 +288,30 @@ inline DeviceTable ConcatDeviceTablesOnGpu(int32_t device_id,
         out.columns.reserve(ncols);
         for (size_t c = 0u; c < ncols; ++c) {
             const DeviceColumn &c0 = ne[0].columns[c];
-            bool all_idx = c0.IsGpuColumnStoreRef() && c0.IsIndexedStoreRef() &&
-                           !c0.indexed_row_ids.Empty() && !c0.indexed_allow_null_sentinel &&
-                           c0.logical_type == output_types[c];
+            bool all_idx = c0.IsGpuColumnStoreRef() && c0.ref_table_hash != 0ULL &&
+                           !c0.indexed_allow_null_sentinel && c0.logical_type == output_types[c] &&
+                           (c0.IsIndexedStoreRef() ? !c0.indexed_row_ids.Empty() : true);
+            bool all_tdict = c0.IsTransientDict() && !c0.dict_codes.Empty() &&
+                             (!c0.has_nulls || (c0.valid_bits.Empty() && c0.borrowed_valid_bits == nullptr)) &&
+                             c0.data.AllocId() != 0ULL && c0.logical_type == output_types[c];
             bool all_fnn = c0.IsFlat() && !c0.IsNativeNested() && c0.dtype != TENZZA_DTYPE_VARCHAR &&
                            (!c0.has_nulls || c0.valid_bits.Empty()) && c0.logical_type == output_types[c];
             for (size_t i = 1u; i < ne.size(); ++i) {
                 const DeviceColumn &ci = ne[i].columns[c];
-                if (all_idx && (!ci.IsGpuColumnStoreRef() || !ci.IsIndexedStoreRef() ||
-                                ci.indexed_row_ids.Empty() || ci.indexed_allow_null_sentinel ||
+                if (all_idx && (!ci.IsGpuColumnStoreRef() || ci.indexed_allow_null_sentinel ||
+                                (ci.IsIndexedStoreRef() && ci.indexed_row_ids.Empty()) ||
                                 ci.logical_type != output_types[c] ||
                                 ci.storage_kind != c0.storage_kind || ci.ref_table_hash != c0.ref_table_hash ||
                                 ci.ref_table_rows != c0.ref_table_rows || ci.ref_col_idx != c0.ref_col_idx)) {
                     all_idx = false;
+                }
+                if (all_tdict && (!ci.IsTransientDict() || ci.dict_codes.Empty() ||
+                                  (ci.has_nulls && (!ci.valid_bits.Empty() || ci.borrowed_valid_bits != nullptr)) ||
+                                  ci.logical_type != output_types[c] ||
+                                  ci.data.AllocId() != c0.data.AllocId() || ci.offsets.AllocId() != c0.offsets.AllocId() ||
+                                  ci.dict_cardinality != c0.dict_cardinality ||
+                                  ci.dict_valid_bits.AllocId() != c0.dict_valid_bits.AllocId())) {
+                    all_tdict = false;
                 }
                 if (all_fnn && (!ci.IsFlat() || ci.IsNativeNested() || ci.dtype != c0.dtype ||
                                 (ci.has_nulls && !ci.valid_bits.Empty()) || ci.logical_type != output_types[c])) {
@@ -285,10 +328,32 @@ inline DeviceTable ConcatDeviceTablesOnGpu(int32_t device_id,
                 uint64_t off = 0ULL;
                 for (size_t i = 0u; i < ne.size(); ++i) {
                     dst.has_nulls = dst.has_nulls || ne[i].columns[c].has_nulls;
+                    DeviceBuffer ar;
+                    const void *sp = ne[i].columns[c].IsIndexedStoreRef()
+                                         ? ne[i].columns[c].indexed_row_ids.Data()
+                                         : (ar = MakeArangeI32OnGpu(0LL, ne[i].row_count, device_id), ar.Data());
                     CheckPrimStatus(DeviceMemcpyD2D(papi, dst.indexed_row_ids.As<int32_t>() + off,
-                                                    ne[i].columns[c].indexed_row_ids.Data(),
-                                                    ne[i].row_count * sizeof(int32_t), device_id),
+                                                    sp, ne[i].row_count * sizeof(int32_t), device_id),
                                     "ConcatDeviceTablesOnGpu:idx_d2d");
+                    off += ne[i].row_count;
+                    ne[i].columns[c] = DeviceColumn();
+                }
+                out.columns.push_back(std::move(dst));
+            } else if (all_tdict) {
+                DeviceColumn dst; dst.logical_type = output_types[c]; dst.dtype = TENZZA_DTYPE_VARCHAR;
+                dst.row_count = total_n; dst.byte_count = c0.byte_count; dst.device_id = device_id;
+                dst.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+                dst.data = c0.data.Share(); dst.offsets = c0.offsets.Share(); dst.lengths = c0.lengths.Share();
+                dst.dict_valid_bits = c0.dict_valid_bits.Share(); dst.dict_cardinality = c0.dict_cardinality;
+                dst.dict_is_canonical = false; dst.dict_is_sorted_lex = false;
+                dst.has_nulls = !dst.dict_valid_bits.Empty();
+                dst.dict_codes.Allocate(total_n * sizeof(uint32_t), device_id);
+                uint64_t off = 0ULL;
+                for (size_t i = 0u; i < ne.size(); ++i) {
+                    CheckPrimStatus(DeviceMemcpyD2D(papi, dst.dict_codes.As<uint32_t>() + off,
+                                                    ne[i].columns[c].dict_codes.Data(),
+                                                    ne[i].row_count * sizeof(uint32_t), device_id),
+                                    "ConcatDeviceTablesOnGpu:tdict_d2d");
                     off += ne[i].row_count;
                     ne[i].columns[c] = DeviceColumn();
                 }
