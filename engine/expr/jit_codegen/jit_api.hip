@@ -357,7 +357,7 @@ bool TryRunStageMultiSinkFast(const TenzzaStageMultiSinkDesc &desc, const std::v
         for (uint32_t k = 0u; k < pi->num_keys; ++k) {
             if (pi->keys[k].is_expr || pi->keys[k].collation_is_non_binary || pi->keys[k].col_idx >= work_cols.size()) return false;
             const auto &kv = work_cols[pi->keys[k].col_idx];
-            if (!IsScalarExprDType(kv.dtype) || ((kv.dtype == TENZZA_DTYPE_F32 || kv.dtype == TENZZA_DTYPE_F64) && kv.storage_kind != TENZZA_STORAGE_FLAT)) return false;
+            if (!IsScalarExprDType(kv.dtype) || ((kv.dtype == TENZZA_DTYPE_F32 || kv.dtype == TENZZA_DTYPE_F64) && kv.storage_kind != TENZZA_STORAGE_FLAT) || (ri->out_key_cols && ri->out_key_cols[k].dtype != kv.dtype)) return false;
         }
         for (uint32_t a = 0u; a < na; ++a) {
             const auto &a0 = p0->aggs[a], &ai = pi->aggs[a];
@@ -382,7 +382,7 @@ bool TryRunStageMultiSinkFast(const TenzzaStageMultiSinkDesc &desc, const std::v
             const uint32_t ci = pi->keys[k].col_idx; uint32_t pos = uk;
             for (uint32_t j = 0u; j < uk; ++j) if (u_cidx[j] == ci) { pos = j; break; }
             if (pos == uk) { uint32_t ridx = 0u; if (uk >= kStageMaxKeys || !col_tbl.ResolveScalarView(work_cols[ci], work_cols[ci].dtype, ridx)) return false; u_cidx[uk] = ci; bspec.key_resolved_idx[uk] = ridx; bspec.key_dtypes[uk] = work_cols[ci].dtype; ++uk; }
-            km |= static_cast<uint8_t>(1u << pos); sub_uord[si][k] = static_cast<uint8_t>(pos);
+            if (km & static_cast<uint8_t>(1u << pos)) { return false; } km |= static_cast<uint8_t>(1u << pos); sub_uord[si][k] = static_cast<uint8_t>(pos);
         }
         bspec.sub_sinks[si] = {km ? StageAggMode::GLOBAL_HASH : StageAggMode::UNGROUPED_A0, km, {0u, 0u}};
     }
@@ -552,8 +552,9 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_post_agg_topk(const TenzzaStage
     if (const int32_t hrc = EvalFilterMask(desc->having_expr_or_null, work.data(), desc->num_input_cols, n, desc->d_in_valid_bits_or_null, desc->device_id, stream, hbits, surv, hstage); hrc != TENZZA_EXPR_OK) return SetRc(res, hrc);
     const uint64_t *d_act = desc->having_expr_or_null ? hbits.As<uint64_t>() : desc->d_in_valid_bits_or_null;
     const bool hlim = (desc->flags & TENZZA_STAGE_POST_AGG_FLAG_HAS_LIMIT) != 0u;
-    if (!surv || (hlim && (!desc->limit_k || desc->offset_m >= surv))) return finish_empty(surv);
-    const uint64_t off_m = hlim ? desc->offset_m : 0ULL, exp_n = hlim ? std::min<uint64_t>(desc->limit_k, surv - off_m) : surv;
+    const uint64_t off_m = desc->offset_m;
+    if (!surv || off_m >= surv || (hlim && !desc->limit_k)) return finish_empty(surv);
+    const uint64_t exp_n = hlim ? std::min<uint64_t>(desc->limit_k, surv - off_m) : (surv - off_m);
     StreamScopedDeviceBuf ibuf(desc->device_id, stream); uint32_t *d_ids = desc->d_out_row_ids;
     if (!d_ids) { if (!ibuf.Alloc(exp_n * 4ULL, desc->device_id, stream)) return SetRc(res, TENZZA_EXPR_ERR_DEVICE_ALLOC); d_ids = ibuf.As<uint32_t>(); }
     uint64_t out_n = 0ULL; bool tstage = false;
@@ -571,9 +572,10 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_post_agg_topk(const TenzzaStage
     } else {
         TenzzaTableDesc td{desc->num_input_cols, 0u, n, work.data()}; TenzzaSortKeySpec sk[TENZZA_SORT_MAX_KEYS]{};
         for (uint32_t k = 0u; k < desc->num_order_keys; ++k) { sk[k].col_idx = desc->order_key_col_indices ? desc->order_key_col_indices[k] : 0u; sk[k].order_flags = desc->order_key_flags[k]; }
-        TenzzaSortPlanDesc sp{desc->num_order_keys, static_cast<uint8_t>((desc->flags & TENZZA_STAGE_POST_AGG_FLAG_STABLE_TIEBREAK) ? 1u : 0u), static_cast<uint8_t>(hlim ? 1u : 0u), {0u, 0u}, desc->limit_k, off_m, sk};
+        const bool lim_or_off = hlim || (off_m > 0ULL);
+        TenzzaSortPlanDesc sp{desc->num_order_keys, static_cast<uint8_t>((desc->flags & TENZZA_STAGE_POST_AGG_FLAG_STABLE_TIEBREAK) ? 1u : 0u), static_cast<uint8_t>(lim_or_off ? 1u : 0u), {0u, 0u}, hlim ? desc->limit_k : exp_n, off_m, sk};
         int32_t src = TENZZA_SORT_OK;
-        if (hlim && desc->num_order_keys <= tenzza::jit::kStageMaxTopKKeys && desc->limit_k <= tenzza::jit::kStageMaxTopKBound && off_m <= tenzza::jit::kStageMaxTopKBound - desc->limit_k)
+        if (lim_or_off && desc->num_order_keys <= tenzza::jit::kStageMaxTopKKeys && sp.limit_k <= tenzza::jit::kStageMaxTopKBound && off_m <= tenzza::jit::kStageMaxTopKBound - sp.limit_k)
             src = tenzza::jit::TryRunStageBlockTopK(&td, &sp, desc->order_key_exprs_or_null, d_act, d_ids, &out_n, desc->device_id, &tstage);
         if (!tstage) src = tenzza_sort_multi_key_expr_filtered(&td, &sp, desc->order_key_exprs_or_null, d_act, d_ids, &out_n, desc->device_id);
         if (src != TENZZA_SORT_OK) return SetRc(res, MapSortRc(src));
@@ -621,10 +623,11 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_hash_build(const TenzzaStageHas
             if (kv.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
                 const size_t eb = ElemBytes(kv.dtype); if (!eb) return SetRc(res, TENZZA_EXPR_ERR_UNSUPPORTED);
                 StreamScopedDeviceBuf fd(desc->device_id, stream), fv(desc->device_id, stream);
-                if (!fd.Alloc(n * eb, desc->device_id, stream) || (kv.has_nulls && !fv.Alloc(BitmaskWords(n) * 8ULL, desc->device_id, stream))) return SetRc(res, TENZZA_EXPR_ERR_DEVICE_ALLOC);
-                TenzzaColumnView dst{}; dst.d_data = fd.ptr; dst.d_valid_bits = kv.has_nulls ? fv.As<uint64_t>() : nullptr; dst.row_count = n; dst.dtype = kv.dtype; dst.storage_kind = TENZZA_STORAGE_FLAT; dst.has_nulls = kv.has_nulls;
-                if (const int32_t grc = tenzza_prim_gather(&kv, nullptr, n, 0u, &dst, desc->device_id); grc != TENZZA_PRIM_OK) return SetRc(res, MapPrimRc(grc));
-                owned.push_back(std::move(fd)); if (kv.has_nulls) owned.push_back(std::move(fv)); kv = dst;
+                const bool nv = (kv.has_nulls != 0u) || (kv.d_indexed_row_ids != nullptr && kv.indexed_allow_null_sentinel != 0u);
+                if (!fd.Alloc(n * eb, desc->device_id, stream) || (nv && !fv.Alloc(BitmaskWords(n) * 8ULL, desc->device_id, stream))) return SetRc(res, TENZZA_EXPR_ERR_DEVICE_ALLOC);
+                TenzzaColumnView dst{}; dst.d_data = fd.ptr; dst.d_valid_bits = nv ? fv.As<uint64_t>() : nullptr; dst.row_count = n; dst.dtype = kv.dtype; dst.storage_kind = TENZZA_STORAGE_FLAT; dst.has_nulls = nv ? 1u : 0u;
+                if (const int32_t grc = tenzza_prim_gather(&kv, kv.d_indexed_row_ids, n, kv.indexed_allow_null_sentinel, &dst, desc->device_id); grc != TENZZA_PRIM_OK) return SetRc(res, MapPrimRc(grc));
+                owned.push_back(std::move(fd)); if (nv) owned.push_back(std::move(fv)); kv = dst;
             }
         }
         if (kv.storage_kind != TENZZA_STORAGE_FLAT || !IsScalarExprDType(kv.dtype) || !kv.d_data) return SetRc(res, TENZZA_EXPR_ERR_UNSUPPORTED);
@@ -663,6 +666,10 @@ TENZZA_INTERNAL_EXPORT int32_t tenzza_stage_exec_multi_sink(const TenzzaStageMul
         if (it.struct_size != sizeof(TenzzaStageMultiSinkItem) || !it.sink_plan_desc || it.sink_plan_bytes < sizeof(TenzzaAggPlanDesc) || !it.sink_out_buf || it.sink_out_cap_bytes < sizeof(TenzzaAggResultDesc)) return SetRc(res, TENZZA_EXPR_ERR_INVALID_ARG);
         const auto *pi = static_cast<const TenzzaAggPlanDesc *>(it.sink_plan_desc); const auto *ri = static_cast<const TenzzaAggResultDesc *>(it.sink_out_buf);
         if (!pi->num_aggs || !pi->aggs || !ri->out_agg_cols || (pi->num_keys && !pi->keys)) return SetRc(res, TENZZA_EXPR_ERR_INVALID_ARG);
+        for (uint32_t a = 0u; a < pi->num_aggs; ++a)
+            if (ri->out_agg_cols[a].storage_kind != TENZZA_STORAGE_FLAT || (ri->capacity_groups && !ri->out_agg_cols[a].d_data)) return SetRc(res, TENZZA_EXPR_ERR_INVALID_ARG);
+        if (ri->out_key_cols) for (uint32_t k = 0u; k < pi->num_keys; ++k)
+            if (ri->out_key_cols[k].storage_kind != TENZZA_STORAGE_FLAT || (ri->capacity_groups && !ri->out_key_cols[k].d_data)) return SetRc(res, TENZZA_EXPR_ERR_INVALID_ARG);
     }
     int prev_dev = -1; (void)hipGetDevice(&prev_dev); if (HipFail(hipSetDevice(desc->device_id))) return SetRc(res, TENZZA_EXPR_ERR_KERNEL_LAUNCH);
     RestoreDev rdev{prev_dev, prev_dev >= 0 && prev_dev != desc->device_id}; hipStream_t stream = static_cast<hipStream_t>(desc->stream);

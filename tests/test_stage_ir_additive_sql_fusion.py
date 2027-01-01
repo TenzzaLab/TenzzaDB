@@ -701,7 +701,7 @@ def test_c_abi_post_agg_topk_and_having() -> None:
         assert _download_nullable_i32(gpu, out_views[0]) == [r[1] for r in exp_slice]
         assert _download_nullable_i64(gpu, out_views[1]) == [r[2] for r in exp_slice]
 
-        # 4. OFFSET >= surviving & LIMIT 0
+        # 4. OFFSET >= surviving, LIMIT 0, and OFFSET without HAS_LIMIT flag (P2-2)
         p_desc.offset_m = len(surviving) + 5
         assert lib.tenzza_stage_exec_post_agg_topk(ct.byref(p_desc), ct.byref(p_res)) == vm.TENZZA_EXPR_OK
         assert p_res.rows_after_having == len(surviving) and p_res.out_row_count == 0
@@ -709,6 +709,18 @@ def test_c_abi_post_agg_topk_and_having() -> None:
         p_desc.limit_k = 0
         assert lib.tenzza_stage_exec_post_agg_topk(ct.byref(p_desc), ct.byref(p_res)) == vm.TENZZA_EXPR_OK
         assert p_res.rows_after_having == len(surviving) and p_res.out_row_count == 0
+        off_only_out = (vm.TenzzaColumnView * 2)(
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I32, len(surviving), 4),
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I64, len(surviving), 8),
+        )
+        p_desc.flags = TENZZA_STAGE_POST_AGG_FLAG_STABLE_TIEBREAK
+        p_desc.offset_m = 5
+        p_desc.limit_k = 0
+        p_desc.out_cols = off_only_out
+        assert lib.tenzza_stage_exec_post_agg_topk(ct.byref(p_desc), ct.byref(p_res)) == vm.TENZZA_EXPR_OK
+        assert p_res.rows_after_having == len(surviving) and p_res.out_row_count == len(surviving) - 5
+        assert gpu.download(d_ids, int(p_res.out_row_count), np.uint32).tolist() == [r[0] for r in surviving[5:]]
+        assert _download_nullable_i64(gpu, off_only_out[1]) == [r[2] for r in surviving[5:]]
     finally:
         gpu.free_all()
 
@@ -966,6 +978,125 @@ def test_c_abi_multi_sink_rollup_cube_grouping_sets() -> None:
                 _assert_rows_eq(got_sinks[si], exp, f"c_abi_multi_sink[{si}]")
         finally:
             ora.close()
+    finally:
+        gpu.free_all()
+
+    live, pinned = _arb_live_and_pinned(lib)
+    assert live == 0 and pinned == 0
+
+
+def test_c_abi_multi_sink_r2_p0_regressions() -> None:
+    """R2 P0 regressions: duplicate key cols in a sub-sink fallback cleanly & invalid out_cols fail closed."""
+    lib = _load_engine()
+    gpu = EngineGpuMemory(lib, _DEV_ID)
+    try:
+        n = 64
+        a_col = np.array([(i % 7) - 3 for i in range(n)], dtype=np.int32)
+        a_val = np.array([i % 11 != 0 for i in range(n)], dtype=np.bool_)
+        v_col = np.array([((i * 13) % 100) - 40 for i in range(n)], dtype=np.int64)
+        in_views = (vm.TenzzaColumnView * 2)(
+            vm._upload_fixed_col(gpu, a_col, vm.TENZZA_DTYPE_I32, a_val),
+            vm._upload_fixed_col(gpu, v_col, vm.TENZZA_DTYPE_I64, None),
+        )
+        aggs = (_TenzzaAggSpec * 2)(
+            _TenzzaAggSpec(agg_op=TENZZA_AGG_OP_COUNT_STAR, value_col_idx=0),
+            _TenzzaAggSpec(agg_op=TENZZA_AGG_OP_SUM_I128, value_col_idx=1),
+        )
+
+        # P0-1: Duplicate key columns [0, 0] in sink 0 alongside ungrouped sink 1 -> clean fallback + exact parity
+        dup_ks = (_TenzzaAggKeySpec * 2)(_TenzzaAggKeySpec(col_idx=0), _TenzzaAggKeySpec(col_idx=0))
+        plans = (_TenzzaAggPlanDesc * 2)(
+            _TenzzaAggPlanDesc(num_keys=2, num_aggs=2, keys=dup_ks, aggs=aggs),
+            _TenzzaAggPlanDesc(num_keys=0, num_aggs=2, keys=None, aggs=aggs),
+        )
+        ok0 = (vm.TenzzaColumnView * 2)(
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I32, 32, 4),
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I32, 32, 4),
+        )
+        oa0 = (vm.TenzzaColumnView * 2)(
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I64, 32, 8),
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I128, 32, 16),
+        )
+        oa1 = (vm.TenzzaColumnView * 2)(
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I64, 1, 8),
+            _alloc_out_view(gpu, vm.TENZZA_DTYPE_I128, 1, 16),
+        )
+        sres = (_TenzzaAggResultDesc * 2)(
+            _TenzzaAggResultDesc(capacity_groups=32, out_key_cols=ok0, out_agg_cols=oa0),
+            _TenzzaAggResultDesc(capacity_groups=1, out_key_cols=None, out_agg_cols=oa1),
+        )
+        items = (TenzzaStageMultiSinkItem * 2)(
+            TenzzaStageMultiSinkItem(
+                struct_size=ct.sizeof(TenzzaStageMultiSinkItem),
+                grouping_key_bitmask=1,
+                sink_plan_desc=ct.addressof(plans[0]),
+                sink_plan_bytes=ct.sizeof(_TenzzaAggPlanDesc),
+                sink_out_buf=ct.addressof(sres[0]),
+                sink_out_cap_bytes=ct.sizeof(_TenzzaAggResultDesc),
+            ),
+            TenzzaStageMultiSinkItem(
+                struct_size=ct.sizeof(TenzzaStageMultiSinkItem),
+                grouping_key_bitmask=0,
+                sink_plan_desc=ct.addressof(plans[1]),
+                sink_plan_bytes=ct.sizeof(_TenzzaAggPlanDesc),
+                sink_out_buf=ct.addressof(sres[1]),
+                sink_out_cap_bytes=ct.sizeof(_TenzzaAggResultDesc),
+            ),
+        )
+        ps_groups = (ct.c_uint64 * 2)()
+        m_desc = TenzzaStageMultiSinkDesc(
+            struct_size=ct.sizeof(TenzzaStageMultiSinkDesc),
+            flags=TENZZA_STAGE_MULTI_SINK_FLAG_ROLLUP,
+            row_count=n,
+            num_input_cols=2,
+            num_sinks=2,
+            input_cols=in_views,
+            sinks=items,
+            device_id=_DEV_ID,
+        )
+        m_res = TenzzaStageMultiSinkResult(per_sink_groups_out_or_null=ps_groups)
+        assert lib.tenzza_stage_exec_multi_sink(ct.byref(m_desc), ct.byref(m_res)) == vm.TENZZA_EXPR_OK
+        assert m_res.completed_sinks == 2
+        got_dup = sorted(
+            zip(
+                _download_nullable_i32(gpu, ok0[0]),
+                _download_nullable_i32(gpu, ok0[1]),
+                _download_nullable_i64(gpu, oa0[0]),
+                _download_nullable_i128(gpu, oa0[1]),
+            ),
+            key=_norm_sort_key,
+        )
+        by_a: dict[int | None, list[int]] = {}
+        for i in range(n):
+            k = int(a_col[i]) if a_val[i] else None
+            by_a.setdefault(k, []).append(int(v_col[i]))
+        exp_dup = sorted([(k, k, len(vs), sum(vs)) for k, vs in by_a.items()], key=_norm_sort_key)
+        _assert_rows_eq(got_dup, exp_dup, "multi_sink_dup_key_cols")
+        assert _download_nullable_i64(gpu, oa1[0]) == [n]
+        assert _download_nullable_i128(gpu, oa1[1]) == [int(np.sum(v_col))]
+
+        # P0-2: Invalid out_agg_cols / out_key_cols (NULL d_data or non-FLAT storage_kind) -> INVALID_ARG fail-closed
+        saved_agg_ptr = oa0[0].d_data
+        oa0[0].d_data = None
+        assert lib.tenzza_stage_exec_multi_sink(ct.byref(m_desc), ct.byref(m_res)) == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        assert m_res.status == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        oa0[0].d_data = saved_agg_ptr
+
+        oa0[0].storage_kind = TENZZA_STORAGE_FIXED_DICT_TRANSIENT
+        assert lib.tenzza_stage_exec_multi_sink(ct.byref(m_desc), ct.byref(m_res)) == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        assert m_res.status == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        oa0[0].storage_kind = vm.TENZZA_STORAGE_FLAT
+
+        saved_key_ptr = ok0[1].d_data
+        ok0[1].d_data = None
+        assert lib.tenzza_stage_exec_multi_sink(ct.byref(m_desc), ct.byref(m_res)) == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        assert m_res.status == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        ok0[1].d_data = saved_key_ptr
+
+        ok0[1].storage_kind = TENZZA_STORAGE_TRANSIENT_RLE
+        assert lib.tenzza_stage_exec_multi_sink(ct.byref(m_desc), ct.byref(m_res)) == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        assert m_res.status == vm.TENZZA_EXPR_ERR_INVALID_ARG
+        ok0[1].storage_kind = vm.TENZZA_STORAGE_FLAT
     finally:
         gpu.free_all()
 
