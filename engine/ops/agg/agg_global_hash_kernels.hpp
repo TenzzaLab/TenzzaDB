@@ -370,24 +370,31 @@ __device__ inline void A4CountCombInit256(uint32_t *s_slot, uint64_t *s_cnt) {
 
 __device__ inline void A4CountCombAdd256(uint32_t *s_slot, uint64_t *s_cnt, uint64_t *d_slot_cnt,
                                          uint32_t slot, uint64_t delta) {
-    uint32_t cs = (slot ^ (slot >> 8u)) & (kA4CountCombSlots - 1u);
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
+    const uint64_t sum_delta = AggWarpPeerReduceSumU64(peer, delta);
+    if (!AggWarpPeerIsLeader(peer) || sum_delta == 0ULL) return;
+    constexpr uint32_t kSubSlots = kA4CountCombSlots / 8u;
+    const uint32_t sub_base = (threadIdx.x >> 5u) * kSubSlots;
+    uint32_t off = (slot ^ (slot >> 5u)) & (kSubSlots - 1u);
     #pragma unroll
     for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t cs = sub_base + off;
         const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
         if (cur == slot) {
-            AtomicAddU64(&s_cnt[cs], delta);
+            AtomicAddU64(&s_cnt[cs], sum_delta);
             return;
         }
         if (cur == kEmptyRowId) {
             const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
             if (prev == kEmptyRowId || prev == slot) {
-                AtomicAddU64(&s_cnt[cs], delta);
+                AtomicAddU64(&s_cnt[cs], sum_delta);
                 return;
             }
         }
-        cs = (cs + 1u) & (kA4CountCombSlots - 1u);
+        off = (off + 1u) & (kSubSlots - 1u);
     }
-    AtomicAddU64(&d_slot_cnt[slot], delta);
+    AtomicAddU64(&d_slot_cnt[slot], sum_delta);
 }
 
 __device__ inline void A4CountCombFlush256(const uint32_t *s_slot, const uint64_t *s_cnt,
@@ -1735,60 +1742,18 @@ __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
-    // High-group bypass (> 4096 groups): skip the 256-slot SMEM table completely and use
-    // barrier-free 1-entry per-thread register coalescing + direct inline typed atomics.
-    if (num_groups > static_cast<uint64_t>(kAggCombMaxGroups)) {
-        const RegCoalPlan rp = MakeRegCoalPlan(aggs);
-        VNativePrefCursor vn_pref_cur{};
-        uint32_t prev_gid = kInvalidGroupId;
-        uint64_t prev_cstar_run = 0ULL;
-        RegCoalSlot s0{};
-        RegCoalSlot s1{};
-        uint32_t vlen_seg_hint = 0xFFFFFFFFu;
-
-        for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
-            const uint32_t sl = d_row_slots[i];
-            if (sl == kEmptyRowId) continue;
-            const uint32_t r =
-                d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-            const uint32_t gid = d_slot_gid[sl];
-            if (gid != prev_gid) {
-                if (prev_gid != kInvalidGroupId) {
-                    RegCoalFlushToSoa(aggs, soa, rp, prev_gid, prev_cstar_run, s0, s1);
-                }
-                prev_gid = gid;
-            }
-            if (rp.cstar_mask != 0u) ++prev_cstar_run;
-            if (rp.num_coal >= 1u) {
-                RegCoalAccumSlot<2>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
-            }
-            if (rp.num_coal >= 2u) {
-                RegCoalAccumSlot<2>(aggs.aggs[rp.coal_idx[1]], s1, r, &vlen_seg_hint);
-            }
-            if (rp.direct_mask != 0u) {
-                uint32_t m = rp.direct_mask;
-                while (m != 0u) {
-                    const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
-                    AtomicAccumulateSingleAggToSoa(aggs.aggs[a], soa.ptrs[a], gid, r);
-                    m &= (m - 1u);
-                }
-            }
-            if (rp.has_varchar_mm != 0u) {
-                AccumulateVarcharMmWithCursor(aggs, soa, rp.first_vn_mm_agg, gid, r, vn_pref_cur);
-            }
-        }
-        if (prev_gid != kInvalidGroupId) {
-            RegCoalFlushToSoa(aggs, soa, rp, prev_gid, prev_cstar_run, s0, s1);
-        }
-        return;
-    }
-
     __shared__ uint32_t s_gid[kAggCombMaxSlots];
     __shared__ SmemWord64 s_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ uint32_t s_miss_cnt;
+    // Mandatory replicated SMEM combiner + warp pre-dedup across ALL group counts:
+    // direct 8x/4x replication for low G, 4x/8x replicated hot-key combiner for high G
+    // (zero reset barriers when G > kAggCombMaxGroups so uniform high-NDV stays barrier-free).
     const uint32_t comb_slots =
         SmemCombSetup(aggs, s_gid, s_pool, s_agg_off, false, num_groups);
+    const bool allow_reset =
+        (comb_slots != 0u && !SmemCombIsReplicated(comb_slots) &&
+         num_groups <= static_cast<uint64_t>(kAggCombMaxGroups));
     if (threadIdx.x == 0u) s_miss_cnt = 0u;
     __syncthreads();
 
@@ -1803,11 +1768,11 @@ __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids
                 const uint32_t gid = d_slot_gid[sl];
                 if (!SmemCombAccumulateRow(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, gid, r,
                                            false)) {
-                    if ((threadIdx.x & 7u) == 0u) atomicAdd(&s_miss_cnt, 1u);
+                    if (allow_reset && (threadIdx.x & 7u) == 0u) atomicAdd(&s_miss_cnt, 1u);
                 }
             }
         }
-        if (comb_slots != 0u && (tile_idx & 15u) == 15u) {
+        if (allow_reset && (tile_idx & 15u) == 15u) {
             __syncthreads();
             if (s_miss_cnt >= kAggCombResetMissThresh) {
                 SmemCombFlushToSoaNoSync(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, false);

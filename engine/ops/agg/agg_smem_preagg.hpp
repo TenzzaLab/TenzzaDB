@@ -92,41 +92,32 @@ inline PreAggLayout PlanPreAggLayoutCommon(uint32_t num_aggs, const uint8_t *mod
     };
 
     const uint32_t avail = max_dyn_bytes;
-    // Tier 1: 4x sub-block replicated table for low cardinality (est_ndv <= 32, <= 6 aggs).
-    if (est_ndv <= kPreAggTier1MaxNdv && num_aggs <= kPreAggTier1MaxAggs) {
-        uint32_t want_cap = static_cast<uint32_t>(NextPow2(std::max<uint64_t>(16ULL, est_ndv * 2ULL)));
-        if (want_cap > 64u) want_cap = 64u;
-        for (uint32_t cap = want_cap; cap >= 16u; cap >>= 1u) {
-            if (cap < est_ndv) break;
-            const uint32_t nb = bytes_for(kPreAggTier1Reps, cap);
+    // Dynamic-SMEM-bounded replication ladder (8x -> 4x -> 2x -> 1x): eliminates cross-warp
+    // SMEM atomic contention under heavy-hitter skew while degrading cleanly when SMEM-bound.
+    auto try_reps = [&](uint32_t reps, uint32_t max_ndv, uint32_t cap_lo, uint32_t cap_hi) -> bool {
+        if (est_ndv > max_ndv) return false;
+        uint32_t want = static_cast<uint32_t>(NextPow2(std::max<uint64_t>(cap_lo, est_ndv * 2ULL)));
+        if (want > cap_hi) want = cap_hi;
+        for (uint32_t cap = want; cap >= cap_lo; cap >>= 1u) {
+            if (reps > 1u && cap < est_ndv) break;
+            const uint32_t nb = bytes_for(reps, cap);
             if (nb <= avail) {
-                lay.num_reps = kPreAggTier1Reps;
+                lay.num_reps = reps;
                 lay.smem_cap = cap;
                 lay.stride_slots = cap + lay.extra_slots;
                 lay.total_slots = lay.num_reps * lay.stride_slots;
                 lay.dyn_smem_bytes = nb;
                 lay.valid = true;
-                return lay;
+                return true;
             }
         }
-    }
-
-    // Tier 2: single block-local open-addressed SMEM hash table (up to 2048 slots).
-    uint32_t want_cap = static_cast<uint32_t>(NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL)));
+        return false;
+    };
+    if (try_reps(8u, kPreAggTier1MaxNdv, 16u, 64u)) return lay;
+    if (try_reps(4u, 128u, 16u, 256u)) return lay;
+    if (try_reps(2u, 256u, 32u, 512u)) return lay;
     const uint32_t max_cap = (is_128 || generic_meta_bytes > 0u) ? 1024u : 2048u;
-    if (want_cap > max_cap) want_cap = max_cap;
-    for (uint32_t cap = want_cap; cap >= 64u; cap >>= 1u) {
-        const uint32_t nb = bytes_for(1u, cap);
-        if (nb <= avail) {
-            lay.num_reps = 1u;
-            lay.smem_cap = cap;
-            lay.stride_slots = cap + lay.extra_slots;
-            lay.total_slots = lay.stride_slots;
-            lay.dyn_smem_bytes = nb;
-            lay.valid = true;
-            return lay;
-        }
-    }
+    (void)try_reps(1u, kPreAggMaxNdv, 64u, max_cap);
     return lay;
 }
 
@@ -340,9 +331,10 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertGenericSmem(
 
 __device__ __forceinline__ void PreAggAccumScalarSmem(
     uint8_t op, uint8_t is_iavg, uint8_t mode, SmemWord64 *s_pool, uint32_t base, uint32_t idx,
-    uint32_t total_slots, uint64_t lo_ok, int64_t hi, double d_val, uint64_t mm_tag = 1ULL) {
+    uint32_t total_slots, uint64_t lo_ok, int64_t hi, double d_val, uint64_t mm_tag = 1ULL,
+    uint64_t cnt = 1ULL, uint64_t ext = 0ULL, bool has_ext = false) {
     if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-        AtomicAddU64(&s_pool[base + idx].u, 1ULL);
+        AtomicAddU64(&s_pool[base + idx].u, cnt);
         return;
     }
     if (mode == kLocalCombNarrowShareCstar) {
@@ -352,7 +344,7 @@ __device__ __forceinline__ void PreAggAccumScalarSmem(
     if (mode == kLocalCombNarrow2W) {
         if (lo_ok != 0ULL) AtomicAddU64(&s_pool[base + idx].u, lo_ok);
         uint64_t *cp = &s_pool[base + total_slots + idx].u;
-        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(cp, 1ULL);
+        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(cp, cnt);
         else if (*reinterpret_cast<const volatile uint64_t *>(cp) == 0ULL) AtomicAddU64(cp, 1ULL);
         return;
     }
@@ -364,13 +356,17 @@ __device__ __forceinline__ void PreAggAccumScalarSmem(
         AtomicAddI128Checked(&s_pool[base + idx].u, &s_pool[base + total_slots + idx].u,
                              &s_pool[base + 2u * total_slots + idx].u,
                              tenzza::runtime::semantics::SignedI128{lo_ok, hi});
+        if (has_ext) {
+            const uint64_t sgn = (hi < 0) ? ~0ULL : 0ULL;
+            if (ext != sgn) AtomicAddU64(&s_pool[base + 2u * total_slots + idx].u, ext - sgn);
+        }
         uint64_t *cp = &s_pool[base + 3u * total_slots + idx].u;
-        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(cp, 1ULL);
+        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(cp, cnt);
         else if (*reinterpret_cast<const volatile uint64_t *>(cp) == 0ULL) AtomicAddU64(cp, 1ULL);
     } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
         AtomicAddF64(&s_pool[base + idx].d, d_val);
         uint64_t *cp = &s_pool[base + total_slots + idx].u;
-        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(cp, 1ULL);
+        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(cp, cnt);
         else if (*reinterpret_cast<const volatile uint64_t *>(cp) == 0ULL) AtomicAddU64(cp, 1ULL);
     } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
         uint64_t *vp = &s_pool[base + idx].u;
@@ -383,19 +379,24 @@ __device__ __forceinline__ void PreAggAccumScalarSmem(
 
 __device__ __forceinline__ void PreAggAccumScalarGlobal(
     uint8_t op, uint8_t is_iavg, const AggSoaPtrs &p, uint32_t gslot,
-    uint64_t lo_ok, int64_t hi, double d_val, uint64_t mm_tag = 1ULL) {
+    uint64_t lo_ok, int64_t hi, double d_val, uint64_t mm_tag = 1ULL,
+    uint64_t cnt = 1ULL, uint64_t ext = 0ULL, bool has_ext = false) {
     if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-        AtomicAddU64(&p.u64_a[gslot], 1ULL);
+        AtomicAddU64(&p.u64_a[gslot], cnt);
     } else if (op == TENZZA_AGG_OP_SUM_I128 || (op == TENZZA_AGG_OP_AVG && is_iavg != 0u)) {
         AtomicAddI128Checked(&p.u64_a[gslot], &p.u64_b[gslot], &p.u64_c[gslot],
                              tenzza::runtime::semantics::SignedI128{lo_ok, hi});
-        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(&p.u64_d[gslot], 1ULL);
+        if (has_ext) {
+            const uint64_t sgn = (hi < 0) ? ~0ULL : 0ULL;
+            if (ext != sgn) AtomicAddU64(&p.u64_c[gslot], ext - sgn);
+        }
+        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(&p.u64_d[gslot], cnt);
         else if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_d[gslot]) == 0ULL) {
             AtomicAddU64(&p.u64_d[gslot], 1ULL);
         }
     } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
         AtomicAddF64(&p.f64_a[gslot], d_val);
-        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(&p.u64_b[gslot], 1ULL);
+        if (op == TENZZA_AGG_OP_AVG) AtomicAddU64(&p.u64_b[gslot], cnt);
         else if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gslot]) == 0ULL) {
             AtomicAddU64(&p.u64_b[gslot], 1ULL);
         }
@@ -489,54 +490,111 @@ __device__ __forceinline__ void PreAggAccumFlatRow(
     const uint16_t *s_agg_off, SmemWord64 *s_pool, uint32_t smem_idx, uint32_t total_slots,
     bool in_smem, uint32_t gslot, uint32_t row, uint32_t skip_cstar_mask,
     uint32_t &vlen_seg_hint) {
+    const AggWarpMask am = AggWarpActiveMask();
+    const uint32_t match_key = in_smem ? smem_idx : (0x80000000u | gslot);
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, match_key);
+    const bool is_leader = AggWarpPeerIsLeader(peer);
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         if (((skip_cstar_mask >> a) & 1u) != 0u) continue;
         const GaggAggDesc &ad = aggs.aggs[a];
-        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
+        const bool pass_filt = (ad.has_filter == 0u || RowIsValid(ad.filter_bits, row));
         const uint8_t op = static_cast<uint8_t>(ad.agg_op);
         if (op == TENZZA_AGG_OP_COUNT_STAR) {
-            if (in_smem) {
-                AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + smem_idx].u,
-                             1ULL);
-            } else {
-                AtomicAddU64(&slot_soa.ptrs[a].u64_a[gslot], 1ULL);
+            const uint64_t cnt = AggWarpPeerReduceSumU64(peer, pass_filt ? 1ULL : 0ULL);
+            if (is_leader && cnt != 0ULL) {
+                if (in_smem) {
+                    AtomicAddU64(
+                        &s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + smem_idx].u,
+                        cnt);
+                } else {
+                    AtomicAddU64(&slot_soa.ptrs[a].u64_a[gslot], cnt);
+                }
             }
             continue;
         }
+        bool has_val = pass_filt;
         bool has_vlen = false;
         int64_t vlen = 0LL;
-        if constexpr (kValXform) {
-            if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
-                vlen = LoadVarcharTransformedLenLeafDev(ad.val_col, row, vlen_seg_hint);
-                if (vlen < 0LL) continue;
-                has_vlen = true;
+        if (has_val) {
+            if constexpr (kValXform) {
+                if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+                    vlen = LoadVarcharTransformedLenLeafDev(ad.val_col, row, vlen_seg_hint);
+                    if (vlen < 0LL) has_val = false;
+                    else has_vlen = true;
+                }
             }
+            if (has_val && !has_vlen && !ColRowValidFixed(ad.val_col, row)) has_val = false;
         }
-        if (!has_vlen && !ColRowValidFixed(ad.val_col, row)) continue;
 
-        uint64_t lo_ok = 0ULL;
-        int64_t hi = 0LL;
-        double dv = 0.0;
-        uint64_t mm_tag = 1ULL;
-        if (op == TENZZA_AGG_OP_SUM_I128 || (op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
-            const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
-                                    : LoadNumericAsI128Fixed(ad.val_col, row);
-            lo_ok = v.lo;
-            hi = v.hi;
+        if (op == TENZZA_AGG_OP_COUNT) {
+            const uint64_t cnt = AggWarpPeerReduceSumU64(peer, has_val ? 1ULL : 0ULL);
+            if (is_leader && cnt != 0ULL) {
+                if (in_smem) {
+                    PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,
+                                          static_cast<uint32_t>(s_agg_off[a]) * total_slots,
+                                          smem_idx, total_slots, 0ULL, 0LL, 0.0, 1ULL, cnt);
+                } else {
+                    PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot,
+                                            0ULL, 0LL, 0.0, 1ULL, cnt);
+                }
+            }
+        } else if (op == TENZZA_AGG_OP_SUM_I128 || (op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
+            uint64_t lo = 0ULL, ext = 0ULL, cnt = 0ULL;
+            int64_t hi = 0LL;
+            if (has_val) {
+                const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
+                                        : LoadNumericAsI128Fixed(ad.val_col, row);
+                lo = v.lo; hi = v.hi; ext = (hi < 0) ? ~0ULL : 0ULL; cnt = 1ULL;
+            }
+            AggWarpPeerReduceSumI192(peer, lo, hi, ext, cnt);
+            if (is_leader && cnt != 0ULL) {
+                if (in_smem) {
+                    PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,
+                                          static_cast<uint32_t>(s_agg_off[a]) * total_slots,
+                                          smem_idx, total_slots, lo, hi, 0.0, 1ULL, cnt, ext, true);
+                } else {
+                    PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot,
+                                            lo, hi, 0.0, 1ULL, cnt, ext, true);
+                }
+            }
         } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
-            dv = has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
+            double dv = 0.0;
+            uint64_t cnt = 0ULL;
+            if (has_val) {
+                dv = has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
+                cnt = 1ULL;
+            }
+            AggWarpPeerReduceSumF64(peer, dv, cnt);
+            if (is_leader && cnt != 0ULL) {
+                if (in_smem) {
+                    PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,
+                                          static_cast<uint32_t>(s_agg_off[a]) * total_slots,
+                                          smem_idx, total_slots, 0ULL, 0LL, dv, 1ULL, cnt);
+                } else {
+                    PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot,
+                                            0ULL, 0LL, dv, 1ULL, cnt);
+                }
+            }
         } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
-            lo_ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                             : EncodeTotalOrderKey64Fixed(ad.val_col, row);
-            mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
-        }
-        if (in_smem) {
-            PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,
-                                  static_cast<uint32_t>(s_agg_off[a]) * total_slots, smem_idx,
-                                  total_slots, lo_ok, hi, dv, mm_tag);
-        } else {
-            PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot, lo_ok, hi, dv,
-                                    mm_tag);
+            const bool is_min = (op == TENZZA_AGG_OP_MIN);
+            uint64_t lo_ok = is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+            uint64_t mm_tag = 0ULL;
+            if (has_val) {
+                lo_ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                                 : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
+            }
+            AggWarpPeerReduceMinMaxU64(peer, lo_ok, mm_tag, is_min);
+            if (is_leader && mm_tag != 0ULL) {
+                if (in_smem) {
+                    PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,
+                                          static_cast<uint32_t>(s_agg_off[a]) * total_slots,
+                                          smem_idx, total_slots, lo_ok, 0LL, 0.0, mm_tag);
+                } else {
+                    PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot,
+                                            lo_ok, 0LL, 0.0, mm_tag);
+                }
+            }
         }
     }
 }
@@ -727,7 +785,7 @@ __global__ void A4SmemPreAggInline64Kernel(
         __syncthreads();
     }
 
-    const uint32_t my_rep = (num_reps > 1u) ? (tid >> 6u) : 0u;
+    const uint32_t my_rep = AggCombSubRepId(num_reps);
     uint64_t *my_keys = s_keys + my_rep * smem_cap;
     uint32_t *my_rep_arr = s_rep + my_rep * stride_slots;
     const uint32_t my_idx_base = my_rep * stride_slots;
@@ -744,16 +802,21 @@ __global__ void A4SmemPreAggInline64Kernel(
 
     auto flush_cstar = [&]() {
         if (prev_cstar_run == 0ULL) return;
+        const AggWarpMask am = AggWarpActiveMask();
+        const uint32_t mk = prev_in_smem ? prev_slot : (0x80000000u | prev_slot);
+        const AggWarpMask peer = AggWarpMatchAnyU32(am, mk);
+        const uint64_t sum_c = AggWarpPeerReduceSumU64(peer, prev_cstar_run);
+        prev_cstar_run = 0ULL;
+        if (!AggWarpPeerIsLeader(peer) || sum_c == 0ULL) return;
         for (uint32_t m = cstar_mask; m != 0u; m &= (m - 1u)) {
             const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
             if (prev_in_smem) {
                 AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + prev_slot].u,
-                             prev_cstar_run);
+                             sum_c);
             } else {
-                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], prev_cstar_run);
+                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], sum_c);
             }
         }
-        prev_cstar_run = 0ULL;
     };
 
     for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads, ++iter) {
@@ -908,7 +971,7 @@ __global__ void A4SmemPreAggInline128Kernel(
         __syncthreads();
     }
 
-    const uint32_t my_rep = (num_reps > 1u) ? (tid >> 6u) : 0u;
+    const uint32_t my_rep = AggCombSubRepId(num_reps);
     const uint32_t my_base = my_rep * smem_cap;
     uint64_t *my_ent = s_ent + my_base;
     uint64_t *my_k0 = s_k0 + my_base;
@@ -928,16 +991,21 @@ __global__ void A4SmemPreAggInline128Kernel(
 
     auto flush_cstar = [&]() {
         if (prev_cstar_run == 0ULL) return;
+        const AggWarpMask am = AggWarpActiveMask();
+        const uint32_t mk = prev_in_smem ? prev_slot : (0x80000000u | prev_slot);
+        const AggWarpMask peer = AggWarpMatchAnyU32(am, mk);
+        const uint64_t sum_c = AggWarpPeerReduceSumU64(peer, prev_cstar_run);
+        prev_cstar_run = 0ULL;
+        if (!AggWarpPeerIsLeader(peer) || sum_c == 0ULL) return;
         for (uint32_t m = cstar_mask; m != 0u; m &= (m - 1u)) {
             const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
             if (prev_in_smem) {
                 AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + prev_slot].u,
-                             prev_cstar_run);
+                             sum_c);
             } else {
-                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], prev_cstar_run);
+                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], sum_c);
             }
         }
-        prev_cstar_run = 0ULL;
     };
 
     for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads, ++iter) {
@@ -1076,7 +1144,7 @@ __global__ void A4SmemPreAggGenericKernel(
         __syncthreads();
     }
 
-    const uint32_t my_rep = (num_reps > 1u) ? (tid >> 6u) : 0u;
+    const uint32_t my_rep = AggCombSubRepId(num_reps);
     const uint32_t my_base = my_rep * smem_cap;
     uint64_t *my_ent = s_ent + my_base;
     uint64_t *my_h64 = s_h64 + my_base;
@@ -1095,16 +1163,21 @@ __global__ void A4SmemPreAggGenericKernel(
 
     auto flush_cstar = [&]() {
         if (prev_cstar_run == 0ULL) return;
+        const AggWarpMask am = AggWarpActiveMask();
+        const uint32_t mk = prev_in_smem ? prev_slot : (0x80000000u | prev_slot);
+        const AggWarpMask peer = AggWarpMatchAnyU32(am, mk);
+        const uint64_t sum_c = AggWarpPeerReduceSumU64(peer, prev_cstar_run);
+        prev_cstar_run = 0ULL;
+        if (!AggWarpPeerIsLeader(peer) || sum_c == 0ULL) return;
         for (uint32_t m = cstar_mask; m != 0u; m &= (m - 1u)) {
             const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
             if (prev_in_smem) {
                 AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + prev_slot].u,
-                             prev_cstar_run);
+                             sum_c);
             } else {
-                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], prev_cstar_run);
+                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], sum_c);
             }
         }
-        prev_cstar_run = 0ULL;
     };
 
     for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads, ++iter) {

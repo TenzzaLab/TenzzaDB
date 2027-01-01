@@ -29,6 +29,216 @@ __device__ inline void ComputeBlockRowChunk(uint64_t num_rows, uint64_t &row_beg
     row_end_out = (tile_end < tiles_total) ? (tile_end * kBlockThreads) : num_rows;
 }
 
+// ---------------------------------------------------------------------------
+// Portable Warp-Level Peer-Matching & Tree-Reduction Helpers
+// (CUDA wave32 __match_any_sync + AMD ROCm wave32/wave64 ballot fallback;
+//  always uses live active lane mask so divergent call sites stay synccheck-safe)
+// ---------------------------------------------------------------------------
+
+using AggWarpMask = uint64_t;
+
+__device__ __forceinline__ uint32_t AggWarpLaneId() {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint32_t>(threadIdx.x & (warpSize - 1));
+#else
+    return threadIdx.x & 31u;
+#endif
+}
+
+__device__ __forceinline__ AggWarpMask AggWarpActiveMask() {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<AggWarpMask>(__ballot(1));
+#else
+    return static_cast<AggWarpMask>(__activemask());
+#endif
+}
+
+__device__ __forceinline__ uint32_t AggWarpFirstLane(AggWarpMask m) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+#else
+    return static_cast<uint32_t>(__ffs(static_cast<int>(static_cast<uint32_t>(m))) - 1);
+#endif
+}
+
+__device__ __forceinline__ uint32_t AggWarpPopc(AggWarpMask m) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(m)));
+#else
+    return static_cast<uint32_t>(__popc(static_cast<unsigned int>(static_cast<uint32_t>(m))));
+#endif
+}
+
+__device__ __forceinline__ uint32_t AggWarpShflU32(AggWarpMask mask, uint32_t val, int src_lane) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    (void)mask;
+    return static_cast<uint32_t>(__shfl(val, src_lane));
+#else
+    return __shfl_sync(static_cast<uint32_t>(mask), val, src_lane);
+#endif
+}
+
+__device__ __forceinline__ uint64_t AggWarpShflU64(AggWarpMask mask, uint64_t val, int src_lane) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    (void)mask;
+    return static_cast<uint64_t>(__shfl(static_cast<unsigned long long>(val), src_lane));
+#else
+    return static_cast<uint64_t>(
+        __shfl_sync(static_cast<uint32_t>(mask), static_cast<unsigned long long>(val), src_lane));
+#endif
+}
+
+__device__ __forceinline__ AggWarpMask AggWarpBallot(AggWarpMask mask, int pred) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return static_cast<AggWarpMask>(__ballot(pred)) & mask;
+#else
+    return static_cast<AggWarpMask>(__ballot_sync(static_cast<uint32_t>(mask), pred));
+#endif
+}
+
+__device__ __forceinline__ AggWarpMask AggWarpMatchAnyU32(AggWarpMask active, uint32_t key) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    AggWarpMask rem = active;
+    AggWarpMask result = 0ULL;
+    const uint32_t lane = AggWarpLaneId();
+    while (rem != 0ULL) {
+        const int leader = static_cast<int>(AggWarpFirstLane(rem));
+        const uint32_t lk = AggWarpShflU32(active, key, leader);
+        const AggWarpMask eq = static_cast<AggWarpMask>(__ballot(key == lk)) & rem;
+        if (((eq >> lane) & 1ULL) != 0ULL) result = eq;
+        rem &= ~eq;
+    }
+    return result;
+#else
+    return static_cast<AggWarpMask>(__match_any_sync(static_cast<uint32_t>(active), key));
+#endif
+}
+
+__device__ __forceinline__ bool AggWarpPeerIsLeader(AggWarpMask peer) {
+    return AggWarpLaneId() == AggWarpFirstLane(peer);
+}
+
+__device__ __forceinline__ uint64_t AggWarpPeerReduceSumU64(AggWarpMask peer, uint64_t val) {
+    const uint32_t lane = AggWarpLaneId();
+    const AggWarpMask my_bit = 1ULL << lane;
+    if (peer == my_bit) return val;
+    const AggWarpMask above_mask = (~my_bit) & ~(my_bit - 1ULL);
+    AggWarpMask rem = peer;
+    while (rem != my_bit) {
+        const uint32_t rank = AggWarpPopc(rem & (my_bit - 1ULL));
+        const AggWarpMask above = rem & above_mask;
+        const bool take = ((rank & 1u) == 0u) && (above != 0ULL);
+        const int partner = take ? static_cast<int>(AggWarpFirstLane(above)) : static_cast<int>(lane);
+        const uint64_t pv = AggWarpShflU64(rem, val, partner);
+        if (take) val += pv;
+        rem = AggWarpBallot(rem, (rank & 1u) == 0u);
+        if (((rem >> lane) & 1ULL) == 0ULL) break;
+    }
+    return val;
+}
+
+__device__ __forceinline__ void AggWarpPeerReduceSumF64(AggWarpMask peer, double &dval,
+                                                        uint64_t &cnt) {
+    const uint32_t lane = AggWarpLaneId();
+    const AggWarpMask my_bit = 1ULL << lane;
+    if (peer == my_bit) return;
+    const AggWarpMask above_mask = (~my_bit) & ~(my_bit - 1ULL);
+    AggWarpMask rem = peer;
+    while (rem != my_bit) {
+        const uint32_t rank = AggWarpPopc(rem & (my_bit - 1ULL));
+        const AggWarpMask above = rem & above_mask;
+        const bool take = ((rank & 1u) == 0u) && (above != 0ULL);
+        const int partner = take ? static_cast<int>(AggWarpFirstLane(above)) : static_cast<int>(lane);
+        const uint64_t pbits = AggWarpShflU64(rem, __double_as_longlong(dval), partner);
+        const uint64_t pcnt = AggWarpShflU64(rem, cnt, partner);
+        if (take && pcnt != 0ULL) {
+            const double pd = __longlong_as_double(static_cast<long long>(pbits));
+            dval = (cnt == 0ULL) ? pd : (dval + pd);
+            cnt += pcnt;
+        }
+        rem = AggWarpBallot(rem, (rank & 1u) == 0u);
+        if (((rem >> lane) & 1ULL) == 0ULL) break;
+    }
+}
+
+__device__ __forceinline__ void AggWarpPeerReduceSumI192(AggWarpMask peer, uint64_t &lo,
+                                                         int64_t &hi, uint64_t &ext,
+                                                         uint64_t &cnt) {
+    const uint32_t lane = AggWarpLaneId();
+    const AggWarpMask my_bit = 1ULL << lane;
+    if (peer == my_bit) return;
+    const AggWarpMask above_mask = (~my_bit) & ~(my_bit - 1ULL);
+    AggWarpMask rem = peer;
+    while (rem != my_bit) {
+        const uint32_t rank = AggWarpPopc(rem & (my_bit - 1ULL));
+        const AggWarpMask above = rem & above_mask;
+        const bool take = ((rank & 1u) == 0u) && (above != 0ULL);
+        const int partner = take ? static_cast<int>(AggWarpFirstLane(above)) : static_cast<int>(lane);
+        const uint64_t plo = AggWarpShflU64(rem, lo, partner);
+        const uint64_t uphi = AggWarpShflU64(rem, static_cast<uint64_t>(hi), partner);
+        const uint64_t pext = AggWarpShflU64(rem, ext, partner);
+        const uint64_t pcnt = AggWarpShflU64(rem, cnt, partner);
+        if (take && pcnt != 0ULL) {
+            if (cnt == 0ULL) {
+                lo = plo;
+                hi = static_cast<int64_t>(uphi);
+                ext = pext;
+                cnt = pcnt;
+            } else {
+                const uint64_t nlo = lo + plo;
+                const uint64_t c0 = (nlo < lo) ? 1ULL : 0ULL;
+                const uint64_t uhi = static_cast<uint64_t>(hi);
+                const uint64_t nhi0 = uhi + uphi;
+                uint64_t c1 = (nhi0 < uhi) ? 1ULL : 0ULL;
+                const uint64_t nhi = nhi0 + c0;
+                if (nhi < nhi0) ++c1;
+                lo = nlo;
+                hi = static_cast<int64_t>(nhi);
+                ext = ext + pext + c1;
+                cnt += pcnt;
+            }
+        }
+        rem = AggWarpBallot(rem, (rank & 1u) == 0u);
+        if (((rem >> lane) & 1ULL) == 0ULL) break;
+    }
+}
+
+__device__ __forceinline__ void AggWarpPeerReduceMinMaxU64(AggWarpMask peer, uint64_t &ok,
+                                                           uint64_t &mm_tag, bool is_min) {
+    const uint32_t lane = AggWarpLaneId();
+    const AggWarpMask my_bit = 1ULL << lane;
+    if (peer == my_bit) return;
+    const AggWarpMask above_mask = (~my_bit) & ~(my_bit - 1ULL);
+    AggWarpMask rem = peer;
+    while (rem != my_bit) {
+        const uint32_t rank = AggWarpPopc(rem & (my_bit - 1ULL));
+        const AggWarpMask above = rem & above_mask;
+        const bool take = ((rank & 1u) == 0u) && (above != 0ULL);
+        const int partner = take ? static_cast<int>(AggWarpFirstLane(above)) : static_cast<int>(lane);
+        const uint64_t pok = AggWarpShflU64(rem, ok, partner);
+        const uint64_t ptag = AggWarpShflU64(rem, mm_tag, partner);
+        if (take && ptag != 0ULL) {
+            if (mm_tag == 0ULL || (is_min ? (pok < ok) : (pok > ok))) ok = pok;
+            if (ptag > mm_tag) mm_tag = ptag;
+        }
+        rem = AggWarpBallot(rem, (rank & 1u) == 0u);
+        if (((rem >> lane) & 1ULL) == 0ULL) break;
+    }
+}
+
+__device__ __forceinline__ uint32_t AggCombSubRepCount(uint32_t comb_slots) {
+    return (comb_slots >= 256u) ? 8u
+         : ((comb_slots >= 64u) ? 4u
+         : ((comb_slots >= 32u) ? 2u : 1u));
+}
+
+__device__ __forceinline__ uint32_t AggCombSubRepId(uint32_t reps) {
+    return (reps == 8u) ? (threadIdx.x >> 5u)
+         : ((reps == 4u) ? (threadIdx.x >> 6u)
+         : ((reps == 2u) ? (threadIdx.x >> 7u) : 0u));
+}
+
+
 __device__ __host__ inline uint32_t AggCombWordsPerSlot(const GaggAggDesc &ad,
                                                         bool bypass_varchar_mm = false) {
     switch (ad.agg_op) {
@@ -113,7 +323,7 @@ __device__ __forceinline__ void AtomicAddNumericToI192Fast(const GaggDeviceCol &
 }
 
 constexpr uint32_t kSmemCombRepFlag = 0x80000000u;
-constexpr uint32_t kSmemCombMaxRepGroups = 128u;
+constexpr uint32_t kSmemCombMaxRepGroups = 256u;
 
 __device__ __host__ __forceinline__ bool SmemCombIsReplicated(uint32_t comb_slots) {
     return (comb_slots & kSmemCombRepFlag) != 0u;
@@ -133,10 +343,10 @@ __device__ __host__ __forceinline__ uint32_t SmemCombTotalSlots(uint32_t comb_sl
                : comb_slots;
 }
 
-__device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid,
-                                         SmemWord64 *s_pool, uint16_t *s_agg_off,
-                                         bool bypass_varchar_mm = false,
-                                         uint64_t num_groups_hint = 0ULL) {
+__device__ inline uint32_t SmemCombSetupDyn(const GaggAggSet &aggs, uint32_t *s_gid,
+                                            SmemWord64 *s_pool, uint32_t pool_words,
+                                            uint16_t *s_agg_off, bool bypass_varchar_mm = false,
+                                            uint64_t num_groups_hint = 0ULL) {
     const uint32_t tid = threadIdx.x;
     uint32_t words_per_slot = 0u;
     bool has_nonzero_init = false;
@@ -152,7 +362,7 @@ __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid
             has_nonzero_init = true;
         }
     }
-    if (words_per_slot == 0u) {
+    if (words_per_slot == 0u || pool_words == 0u) {
         __syncthreads();
         return 0u;
     }
@@ -163,10 +373,10 @@ __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid
     if (num_groups_hint > 0ULL && num_groups_hint <= static_cast<uint64_t>(kSmemCombMaxRepGroups)) {
         const uint32_t stride = static_cast<uint32_t>(num_groups_hint);
         uint32_t reps = 0u;
-        if (8u * stride * words_per_slot <= kAggCombPoolWords) reps = 8u;
-        else if (4u * stride * words_per_slot <= kAggCombPoolWords) reps = 4u;
-        else if (2u * stride * words_per_slot <= kAggCombPoolWords) reps = 2u;
-        else if (stride * words_per_slot <= kAggCombPoolWords) reps = 1u;
+        if (8u * stride * words_per_slot <= pool_words) reps = 8u;
+        else if (4u * stride * words_per_slot <= pool_words) reps = 4u;
+        else if (2u * stride * words_per_slot <= pool_words) reps = 2u;
+        else if (stride * words_per_slot <= pool_words) reps = 1u;
         if (reps > 0u) {
             replicated = true;
             total_slots = reps * stride;
@@ -175,8 +385,12 @@ __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid
     }
     if (!replicated) {
         uint32_t comb_slots = kAggCombMaxSlots;
-        while (comb_slots > 16u && (comb_slots * words_per_slot) > kAggCombPoolWords) {
+        while (comb_slots > 16u && (comb_slots * words_per_slot) > pool_words) {
             comb_slots >>= 1u;
+        }
+        if ((comb_slots * words_per_slot) > pool_words) {
+            __syncthreads();
+            return 0u;
         }
         total_slots = comb_slots;
         handle = comb_slots;
@@ -218,6 +432,14 @@ __device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid
         __syncthreads();
     }
     return handle;
+}
+
+__device__ inline uint32_t SmemCombSetup(const GaggAggSet &aggs, uint32_t *s_gid,
+                                         SmemWord64 *s_pool, uint16_t *s_agg_off,
+                                         bool bypass_varchar_mm = false,
+                                         uint64_t num_groups_hint = 0ULL) {
+    return SmemCombSetupDyn(aggs, s_gid, s_pool, kAggCombPoolWords, s_agg_off,
+                            bypass_varchar_mm, num_groups_hint);
 }
 
 __device__ inline void SmemCombResetNoSync(const GaggAggSet &aggs, uint32_t *s_gid,
@@ -281,149 +503,190 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
                                              const uint16_t *s_agg_off, uint32_t comb_slots,
                                              uint32_t gid, uint32_t row,
                                              bool bypass_varchar_mm = false) {
-    if (comb_slots == 0u) {
-        AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
-        return false;
-    }
-    const bool replicated = SmemCombIsReplicated(comb_slots);
-    const uint32_t total_slots = SmemCombTotalSlots(comb_slots);
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, gid);
+    const bool is_leader = AggWarpPeerIsLeader(peer);
+    const uint32_t total_slots = (comb_slots == 0u) ? 0u : SmemCombTotalSlots(comb_slots);
     uint32_t cslot = total_slots;
-    if (replicated) {
-        const uint32_t stride = SmemCombRepStride(comb_slots);
-        if (gid >= stride) {
-            AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
-            return false;
-        }
-        const uint32_t reps = SmemCombRepCount(comb_slots);
-        const uint32_t rep_id = (reps == 8u)
-                                    ? (threadIdx.x >> 5u)
-                                    : ((reps == 4u) ? (threadIdx.x >> 6u)
-                                                    : ((reps == 2u) ? (threadIdx.x >> 7u) : 0u));
-        cslot = rep_id * stride + gid;
-    } else {
-        const uint32_t comb_mask = total_slots - 1u;
-        const uint32_t base_slot = (gid ^ (gid >> 8u)) & comb_mask;
-        for (uint32_t probe = 0u; probe < 4u; ++probe) {
-            const uint32_t cand = (base_slot + probe) & comb_mask;
-            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cand]);
-            if (owner == gid) {
-                cslot = cand;
-                break;
+    bool hit_smem = false;
+    if (comb_slots != 0u) {
+        if (SmemCombIsReplicated(comb_slots)) {
+            const uint32_t stride = SmemCombRepStride(comb_slots);
+            if (gid < stride) {
+                const uint32_t reps = SmemCombRepCount(comb_slots);
+                const uint32_t rep_id = AggCombSubRepId(reps);
+                cslot = rep_id * stride + gid;
+                hit_smem = true;
             }
-            if (owner == kInvalidGroupId) {
-                const uint32_t prev = atomicCAS(&s_gid[cand], kInvalidGroupId, gid);
-                if (prev == kInvalidGroupId || prev == gid) {
-                    cslot = cand;
-                    break;
+        } else if (is_leader) {
+            const uint32_t reps = AggCombSubRepCount(total_slots);
+            const uint32_t sub_slots = total_slots / reps;
+            const uint32_t sub_base = AggCombSubRepId(reps) * sub_slots;
+            const uint32_t sub_mask = sub_slots - 1u;
+            const uint32_t base_slot = (gid ^ (gid >> 6u)) & sub_mask;
+            for (uint32_t probe = 0u; probe < 4u; ++probe) {
+                const uint32_t cand = sub_base + ((base_slot + probe) & sub_mask);
+                uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cand]);
+                if (owner == gid) { cslot = cand; break; }
+                if (owner == kInvalidGroupId) {
+                    const uint32_t prev = atomicCAS(&s_gid[cand], kInvalidGroupId, gid);
+                    if (prev == kInvalidGroupId || prev == gid) { cslot = cand; break; }
                 }
             }
+            hit_smem = (cslot < total_slots);
         }
-        if (cslot >= total_slots) {
-            AtomicAccumulateRowToSoa(aggs, soa, gid, row, bypass_varchar_mm);
-            return false;
+        if (!SmemCombIsReplicated(comb_slots)) {
+            const int leader_lane = static_cast<int>(AggWarpFirstLane(peer));
+            cslot = AggWarpShflU32(peer, cslot, leader_lane);
+            hit_smem = (cslot < total_slots);
         }
     }
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = aggs.aggs[a];
         if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) continue;
-        if (bypass_varchar_mm && IsVarcharMinMaxAgg(ad)) {
-            continue;
-        }
-        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
+        if (bypass_varchar_mm && IsVarcharMinMaxAgg(ad)) continue;
+        const bool pass_filt = (ad.has_filter == 0u || RowIsValid(ad.filter_bits, row));
+        const AggSoaPtrs &p = soa.ptrs[a];
+        const uint32_t base = hit_smem ? (static_cast<uint32_t>(s_agg_off[a]) * total_slots) : 0u;
         if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-            const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
-            AtomicAddU64(&s_pool[base + cslot].u, 1ULL);
+            const uint64_t cnt = AggWarpPeerReduceSumU64(peer, pass_filt ? 1ULL : 0ULL);
+            if (is_leader && cnt != 0ULL) {
+                AtomicAddU64(hit_smem ? &s_pool[base + cslot].u : &p.u64_a[gid], cnt);
+            }
             continue;
         }
         if (IsVarcharMinMaxAgg(ad)) {
-            uint64_t p0 = 0ULL;
-            uint64_t p1 = 0ULL;
-            if (ReadVarcharBe128PrefixAndValid(ad.val_col, row, p0, p1)) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
-                const uint64_t *g_p0 = soa.ptrs[a].u64_a ? &soa.ptrs[a].u64_a[gid] : nullptr;
-                const uint64_t *g_p1 = soa.ptrs[a].u64_b ? &soa.ptrs[a].u64_b[gid] : nullptr;
-                const uint64_t *g_sp0 = soa.ptrs[a].u64_c ? &soa.ptrs[a].u64_c[gid] : nullptr;
-                const uint64_t *g_seq = soa.ptrs[a].u64_d ? &soa.ptrs[a].u64_d[gid] : nullptr;
-                AtomicMinMaxVarcharRowIdSmem(&s_pool[base + cslot].u,
-                                             &s_pool[base + total_slots + cslot].u, g_p0, g_p1,
-                                             g_sp0, g_seq, row, p0, p1, ad.val_col,
-                                             ad.agg_op == TENZZA_AGG_OP_MIN);
+            if (pass_filt) {
+                uint64_t p0 = 0ULL, p1 = 0ULL;
+                if (ReadVarcharBe128PrefixAndValid(ad.val_col, row, p0, p1)) {
+                    if (hit_smem) {
+                        const uint64_t *g_p0 = p.u64_a ? &p.u64_a[gid] : nullptr;
+                        const uint64_t *g_p1 = p.u64_b ? &p.u64_b[gid] : nullptr;
+                        const uint64_t *g_sp0 = p.u64_c ? &p.u64_c[gid] : nullptr;
+                        const uint64_t *g_seq = p.u64_d ? &p.u64_d[gid] : nullptr;
+                        AtomicMinMaxVarcharRowIdSmem(&s_pool[base + cslot].u,
+                                                     &s_pool[base + total_slots + cslot].u, g_p0,
+                                                     g_p1, g_sp0, g_seq, row, p0, p1, ad.val_col,
+                                                     ad.agg_op == TENZZA_AGG_OP_MIN);
+                    } else {
+                        AtomicMinMaxVarcharRowId(&p.row_id[gid],
+                                                 p.u64_a ? &p.u64_a[gid] : nullptr,
+                                                 p.u64_b ? &p.u64_b[gid] : nullptr,
+                                                 p.u64_c ? &p.u64_c[gid] : nullptr,
+                                                 p.u64_d ? &p.u64_d[gid] : nullptr, row, p0, p1,
+                                                 ad.val_col, ad.agg_op == TENZZA_AGG_OP_MIN);
+                    }
+                }
             }
             continue;
         }
+        if (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col)) {
+            if (pass_filt && ColRowValid(ad.val_col, row)) {
+                if (hit_smem) {
+                    AtomicMinMaxRowIdSmem(&s_pool[base + cslot].u, row, ad.val_col,
+                                          ad.agg_op == TENZZA_AGG_OP_MIN);
+                } else {
+                    AtomicMinMaxRowId(&p.row_id[gid], row, ad.val_col,
+                                      ad.agg_op == TENZZA_AGG_OP_MIN);
+                }
+            }
+            continue;
+        }
+        bool has_val = pass_filt;
         bool has_vlen = false;
         int64_t vlen = 0LL;
-        if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
-            uint32_t seg_hint = 0xFFFFFFFFu;
-            vlen = LoadVarcharTransformedLenDevWithHint(ad.val_col, row, seg_hint);
-            if (vlen < 0LL) continue;
-            has_vlen = true;
-        } else if (!ColRowValid(ad.val_col, row)) {
-            continue;
+        if (has_val) {
+            if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+                uint32_t seg_hint = 0xFFFFFFFFu;
+                vlen = LoadVarcharTransformedLenDevWithHint(ad.val_col, row, seg_hint);
+                if (vlen < 0LL) has_val = false;
+                else has_vlen = true;
+            } else if (!ColRowValid(ad.val_col, row)) {
+                has_val = false;
+            }
         }
-        const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
         switch (ad.agg_op) {
-        case TENZZA_AGG_OP_COUNT:
-            AtomicAddU64(&s_pool[base + cslot].u, 1ULL);
-            break;
-        case TENZZA_AGG_OP_SUM_I128: {
-            AtomicAddNumericToI192Fast(ad.val_col, row, has_vlen, vlen,
-                                       &s_pool[base + cslot].u,
-                                       &s_pool[base + total_slots + cslot].u,
-                                       &s_pool[base + 2u * total_slots + cslot].u);
-            if (*reinterpret_cast<const volatile uint64_t *>(
-                    &s_pool[base + 3u * total_slots + cslot].u) == 0ULL) {
-                AtomicAddU64(&s_pool[base + 3u * total_slots + cslot].u, 1ULL);
+        case TENZZA_AGG_OP_COUNT: {
+            const uint64_t cnt = AggWarpPeerReduceSumU64(peer, has_val ? 1ULL : 0ULL);
+            if (is_leader && cnt != 0ULL) {
+                AtomicAddU64(hit_smem ? &s_pool[base + cslot].u : &p.u64_a[gid], cnt);
             }
             break;
         }
-        case TENZZA_AGG_OP_SUM_F64:
-            AtomicAddF64(&s_pool[base + cslot].d, has_vlen ? static_cast<double>(vlen)
-                                                           : LoadNumericAsDouble(ad.val_col, row));
-            if (*reinterpret_cast<const volatile uint64_t *>(
-                    &s_pool[base + total_slots + cslot].u) == 0ULL) {
-                AtomicAddU64(&s_pool[base + total_slots + cslot].u, 1ULL);
+        case TENZZA_AGG_OP_SUM_I128:
+        case TENZZA_AGG_OP_AVG:
+            if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 || ad.is_int_avg != 0u) {
+                uint64_t lo = 0ULL, ext = 0ULL, cnt = 0ULL;
+                int64_t hi = 0LL;
+                if (has_val) {
+                    const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
+                                            : LoadNumericAsI128(ad.val_col, row);
+                    lo = v.lo;
+                    hi = v.hi;
+                    ext = (hi < 0) ? ~0ULL : 0ULL;
+                    cnt = 1ULL;
+                }
+                AggWarpPeerReduceSumI192(peer, lo, hi, ext, cnt);
+                if (is_leader && cnt != 0ULL) {
+                    uint64_t *lo_p = hit_smem ? &s_pool[base + cslot].u : &p.u64_a[gid];
+                    uint64_t *hi_p = hit_smem ? &s_pool[base + total_slots + cslot].u : &p.u64_b[gid];
+                    uint64_t *ex_p = hit_smem ? &s_pool[base + 2u * total_slots + cslot].u : &p.u64_c[gid];
+                    uint64_t *cn_p = hit_smem ? &s_pool[base + 3u * total_slots + cslot].u : &p.u64_d[gid];
+                    AtomicAddI128Checked(lo_p, hi_p, ex_p,
+                                         tenzza::runtime::semantics::SignedI128{lo, hi});
+                    const uint64_t sgn = (hi < 0) ? ~0ULL : 0ULL;
+                    if (ext != sgn) AtomicAddU64(ex_p, ext - sgn);
+                    if (ad.agg_op == TENZZA_AGG_OP_AVG) {
+                        AtomicAddU64(cn_p, cnt);
+                    } else if (*reinterpret_cast<const volatile uint64_t *>(cn_p) == 0ULL) {
+                        AtomicAddU64(cn_p, 1ULL);
+                    }
+                }
+                break;
             }
-            break;
+            [[fallthrough]];
+        case TENZZA_AGG_OP_SUM_F64:
         case TENZZA_AGG_OP_VAR_SAMP:
         case TENZZA_AGG_OP_VAR_POP:
         case TENZZA_AGG_OP_STDDEV_SAMP:
-        case TENZZA_AGG_OP_STDDEV_POP:
-            AtomicAddF64(&s_pool[base + cslot].d, has_vlen ? static_cast<double>(vlen)
-                                                           : LoadNumericAsDouble(ad.val_col, row));
-            AtomicAddU64(&s_pool[base + total_slots + cslot].u, 1ULL);
-            break;
-        case TENZZA_AGG_OP_AVG:
-            if (ad.is_int_avg != 0u) {
-                AtomicAddNumericToI192Fast(ad.val_col, row, has_vlen, vlen,
-                                           &s_pool[base + cslot].u,
-                                           &s_pool[base + total_slots + cslot].u,
-                                           &s_pool[base + 2u * total_slots + cslot].u);
-                AtomicAddU64(&s_pool[base + 3u * total_slots + cslot].u, 1ULL);
-            } else {
-                AtomicAddF64(&s_pool[base + cslot].d,
-                             has_vlen ? static_cast<double>(vlen)
-                                      : LoadNumericAsDouble(ad.val_col, row));
-                AtomicAddU64(&s_pool[base + total_slots + cslot].u, 1ULL);
+        case TENZZA_AGG_OP_STDDEV_POP: {
+            double dv = 0.0;
+            uint64_t cnt = 0ULL;
+            if (has_val) {
+                dv = has_vlen ? static_cast<double>(vlen) : LoadNumericAsDouble(ad.val_col, row);
+                cnt = 1ULL;
+            }
+            AggWarpPeerReduceSumF64(peer, dv, cnt);
+            if (is_leader && cnt != 0ULL) {
+                double *dp = hit_smem ? &s_pool[base + cslot].d : &p.f64_a[gid];
+                uint64_t *cp = hit_smem ? &s_pool[base + total_slots + cslot].u : &p.u64_b[gid];
+                AtomicAddF64(dp, dv);
+                if (ad.agg_op == TENZZA_AGG_OP_SUM_F64) {
+                    if (*reinterpret_cast<const volatile uint64_t *>(cp) == 0ULL) AtomicAddU64(cp, 1ULL);
+                } else {
+                    AtomicAddU64(cp, cnt);
+                }
             }
             break;
+        }
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX: {
             const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
-            if (IsRowIdMinMaxCol(ad.val_col)) {
-                AtomicMinMaxRowIdSmem(&s_pool[base + cslot].u, row, ad.val_col, is_min);
-            } else {
-                const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeTotalOrderKey64(ad.val_col, row);
-                const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, row);
-                const uint64_t cur =
-                    *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + cslot].u);
-                if (is_min) {
-                    if (ok < cur) AtomicMinU64(&s_pool[base + cslot].u, ok);
-                } else {
-                    if (ok > cur) AtomicMaxU64(&s_pool[base + cslot].u, ok);
-                }
-                AtomicUpdateMinMaxTag(&s_pool[base + total_slots + cslot].u, mm_tag);
+            uint64_t ok = is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+            uint64_t mm_tag = 0ULL;
+            if (has_val) {
+                ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                              : EncodeTotalOrderKey64(ad.val_col, row);
+                mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, row);
+            }
+            AggWarpPeerReduceMinMaxU64(peer, ok, mm_tag, is_min);
+            if (is_leader && mm_tag != 0ULL) {
+                uint64_t *vp = hit_smem ? &s_pool[base + cslot].u : &p.u64_a[gid];
+                uint64_t *cp = hit_smem ? &s_pool[base + total_slots + cslot].u : &p.u64_b[gid];
+                const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(vp);
+                if (is_min) { if (ok < cur) AtomicMinU64(vp, ok); }
+                else { if (ok > cur) AtomicMaxU64(vp, ok); }
+                AtomicUpdateMinMaxTag(cp, mm_tag);
             }
             break;
         }
@@ -431,7 +694,7 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
             break;
         }
     }
-    return true;
+    return hit_smem;
 }
 
 [[maybe_unused]] static __device__ __noinline__ void SmemCombFlushToSoaNoSync(
@@ -699,17 +962,31 @@ __device__ inline void FusedCountCombInit(uint32_t *s_slot, uint64_t *s_cnt) {
 
 __device__ inline void FusedCountCombAdd(uint32_t *s_slot, uint64_t *s_cnt, uint64_t *d_slot_cnt,
                                          uint32_t slot, uint64_t delta) {
-    const uint32_t cs = (slot ^ (slot >> 6u)) & (kFusedCountCombSlots - 1u);
-    uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
-    if (cur == kEmptyRowId) {
-        const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
-        cur = (prev == kEmptyRowId) ? slot : prev;
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
+    const uint64_t sum_delta = AggWarpPeerReduceSumU64(peer, delta);
+    if (!AggWarpPeerIsLeader(peer) || sum_delta == 0ULL) return;
+    constexpr uint32_t kSubSlots = kFusedCountCombSlots / 4u;
+    const uint32_t sub_base = (threadIdx.x >> 6u) * kSubSlots;
+    uint32_t off = (slot ^ (slot >> 4u)) & (kSubSlots - 1u);
+    #pragma unroll
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t cs = sub_base + off;
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
+        if (cur == slot) {
+            AtomicAddU64(&s_cnt[cs], sum_delta);
+            return;
+        }
+        if (cur == kEmptyRowId) {
+            const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
+            if (prev == kEmptyRowId || prev == slot) {
+                AtomicAddU64(&s_cnt[cs], sum_delta);
+                return;
+            }
+        }
+        off = (off + 1u) & (kSubSlots - 1u);
     }
-    if (cur == slot) {
-        AtomicAddU64(&s_cnt[cs], delta);
-    } else {
-        AtomicAddU64(&d_slot_cnt[slot], delta);
-    }
+    AtomicAddU64(&d_slot_cnt[slot], sum_delta);
 }
 
 __device__ inline void FusedCountCombFlush(const uint32_t *s_slot, const uint64_t *s_cnt,
@@ -912,13 +1189,26 @@ __device__ inline void AccumulateVarcharMmWithCursor(const GaggAggSet &aggs, con
         } else {
             ok = ReadVarcharBe128PrefixAndValid(ad.val_col, r, p0, p1);
         }
-        if (ok) {
+        const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
+        const AggWarpMask am = AggWarpActiveMask();
+        const AggWarpMask peer = AggWarpMatchAnyU32(am, dst_idx);
+        uint64_t bp0 = ok ? p0 : (is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL);
+        uint64_t btag = ok ? 1ULL : 0ULL;
+        AggWarpPeerReduceMinMaxU64(peer, bp0, btag, is_min);
+        const int leader = static_cast<int>(AggWarpFirstLane(peer));
+        const uint64_t win_p0 = AggWarpShflU64(peer, bp0, leader);
+        const bool cand_p0 = ok && (p0 == win_p0);
+        uint64_t bp1 = cand_p0 ? p1 : (is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL);
+        uint64_t btag1 = cand_p0 ? 1ULL : 0ULL;
+        AggWarpPeerReduceMinMaxU64(peer, bp1, btag1, is_min);
+        const uint64_t win_p1 = AggWarpShflU64(peer, bp1, leader);
+        if (cand_p0 && p1 == win_p1) {
             const AggSoaPtrs &ap = soa.ptrs[a];
             AtomicMinMaxVarcharRowId(&ap.row_id[dst_idx], ap.u64_a ? &ap.u64_a[dst_idx] : nullptr,
                                      ap.u64_b ? &ap.u64_b[dst_idx] : nullptr,
                                      ap.u64_c ? &ap.u64_c[dst_idx] : nullptr,
                                      ap.u64_d ? &ap.u64_d[dst_idx] : nullptr, r, p0, p1, ad.val_col,
-                                     ad.agg_op == TENZZA_AGG_OP_MIN);
+                                     is_min);
         }
     }
 }
@@ -972,20 +1262,48 @@ __device__ inline uint32_t FusedMultiCombSetup(const GaggAggSet &aggs, uint32_t 
 
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
 __device__ inline uint32_t FusedMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
+    constexpr uint32_t kReps =
+        (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 64u) ? 4u : ((kCombSlots >= 32u) ? 2u : 1u));
+    constexpr uint32_t kSubSlots = kCombSlots / kReps;
     constexpr uint32_t kShift =
-        (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 128u) ? 7u : ((kCombSlots >= 64u) ? 6u : 5u));
-    uint32_t cs = (slot ^ (slot >> kShift)) & (kCombSlots - 1u);
+        (kSubSlots >= 64u) ? 6u : ((kSubSlots >= 32u) ? 5u : 4u);
+    const uint32_t sub_base = AggCombSubRepId(kReps) * kSubSlots;
+    uint32_t off = (slot ^ (slot >> kShift)) & (kSubSlots - 1u);
     #pragma unroll
     for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t cs = sub_base + off;
         const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
         if (cur == slot) return cs;
         if (cur == kEmptyRowId) {
             const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
             if (prev == kEmptyRowId || prev == slot) return cs;
         }
-        cs = (cs + 1u) & (kCombSlots - 1u);
+        off = (off + 1u) & (kSubSlots - 1u);
     }
     return kCombSlots;
+}
+
+__device__ __forceinline__ void WarpReduceRegCoalSlot(AggWarpMask peer, const GaggAggDesc &ad,
+                                                      RegCoalSlot &st) {
+    if (ad.agg_op == TENZZA_AGG_OP_COUNT) {
+        st.cnt = AggWarpPeerReduceSumU64(peer, st.cnt);
+    } else if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 ||
+               (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
+        uint64_t lo = (st.cnt != 0ULL) ? st.a.u : 0ULL;
+        int64_t hi = (st.cnt != 0ULL) ? st.hi : 0LL;
+        uint64_t ext = (hi < 0) ? ~0ULL : 0ULL;
+        uint64_t cnt = st.cnt;
+        AggWarpPeerReduceSumI192(peer, lo, hi, ext, cnt);
+        st.a.u = lo;
+        st.hi = hi;
+        st.cnt = cnt;
+    } else {
+        double dv = (st.cnt != 0ULL) ? st.a.d : 0.0;
+        uint64_t cnt = st.cnt;
+        AggWarpPeerReduceSumF64(peer, dv, cnt);
+        st.a.d = dv;
+        st.cnt = cnt;
+    }
 }
 
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
@@ -1031,6 +1349,16 @@ __device__ inline void FusedMultiCombFlushRegSingle(
     SmemWord64 *s_pool, const uint16_t *s_agg_off, bool comb_on, uint32_t slot, uint64_t &cstar_run,
     RegCoalSlot &s0) {
     if (cstar_run == 0ULL && s0.cnt == 0ULL) return;
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
+    const bool is_leader = AggWarpPeerIsLeader(peer);
+    if (rp.cstar_mask != 0u) cstar_run = AggWarpPeerReduceSumU64(peer, cstar_run);
+    if (rp.num_coal >= 1u) WarpReduceRegCoalSlot(peer, aggs.aggs[rp.coal_idx[0]], s0);
+    if (!is_leader) {
+        cstar_run = 0ULL;
+        s0.a.u = 0ULL; s0.hi = 0LL; s0.cnt = 0ULL;
+        return;
+    }
     const uint32_t cs = comb_on ? FusedMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
     if (cs < kCombSlots) {
         if (cstar_run != 0ULL) {
@@ -1071,6 +1399,18 @@ __device__ inline void FusedMultiCombFlushReg(const GaggAggSet &aggs, const AggS
                                               bool comb_on, uint32_t slot, uint64_t &cstar_run,
                                               RegCoalSlot &s0, RegCoalSlot &s1) {
     if (cstar_run == 0ULL && s0.cnt == 0ULL && s1.cnt == 0ULL) return;
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
+    const bool is_leader = AggWarpPeerIsLeader(peer);
+    if (rp.cstar_mask != 0u) cstar_run = AggWarpPeerReduceSumU64(peer, cstar_run);
+    if (rp.num_coal >= 1u) WarpReduceRegCoalSlot(peer, aggs.aggs[rp.coal_idx[0]], s0);
+    if (rp.num_coal >= 2u) WarpReduceRegCoalSlot(peer, aggs.aggs[rp.coal_idx[1]], s1);
+    if (!is_leader) {
+        cstar_run = 0ULL;
+        s0.a.u = 0ULL; s0.hi = 0LL; s0.cnt = 0ULL;
+        s1.a.u = 0ULL; s1.hi = 0LL; s1.cnt = 0ULL;
+        return;
+    }
     const uint32_t cs = comb_on ? FusedMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
     if (cs < kCombSlots) {
         if (cstar_run != 0ULL) {
@@ -1096,144 +1436,130 @@ __device__ inline void FusedMultiCombFlushReg(const GaggAggSet &aggs, const AggS
     }
 }
 
-// Inline fixed-agg direct accumulator (zero __noinline__ calls taking &aggs/&slot_soa, keeping
-// GaggAggSet/AggSoaSet 100% in constant cache with STACK=0 bytes/thread!).
+// Inline fixed-agg direct accumulator with warp-level peer pre-dedup and replicated SMEM combiner.
 template <int kValXformMode = 0, uint32_t kCombSlots = kFusedMultiCombSlots>
 __device__ inline void FusedMultiCombAccumDirectMask(
     const GaggAggSet &aggs, const AggSoaSet &slot_soa, uint16_t direct_mask, uint32_t *s_slot,
     SmemWord64 *s_pool, const uint16_t *s_agg_off, bool comb_on, uint32_t slot, uint32_t row,
     uint32_t *seg_hint = nullptr) {
-    const uint32_t cs = comb_on ? FusedMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
+    const AggWarpMask am = AggWarpActiveMask();
+    const AggWarpMask peer = AggWarpMatchAnyU32(am, slot);
+    const bool is_leader = AggWarpPeerIsLeader(peer);
+    const uint32_t cs =
+        (is_leader && comb_on) ? FusedMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
+    const bool hit = (cs < kCombSlots);
     uint32_t m = direct_mask;
     while (m != 0u) {
         const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
         m &= (m - 1u);
         const GaggAggDesc &ad = aggs.aggs[a];
-        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
+        const bool pass_filt = (ad.has_filter == 0u || RowIsValid(ad.filter_bits, row));
         const AggSoaPtrs &p = slot_soa.ptrs[a];
-        const bool hit = (cs < kCombSlots);
+        const uint32_t base = hit ? (static_cast<uint32_t>(s_agg_off[a]) * kCombSlots) : 0u;
         if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-            if (hit) {
-                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
-                AtomicAddU64(&s_pool[base + cs].u, 1ULL);
-            } else {
-                AtomicAddU64(&p.u64_a[slot], 1ULL);
+            const uint64_t cnt = AggWarpPeerReduceSumU64(peer, pass_filt ? 1ULL : 0ULL);
+            if (is_leader && cnt != 0ULL) {
+                AtomicAddU64(hit ? &s_pool[base + cs].u : &p.u64_a[slot], cnt);
             }
             continue;
         }
+        bool has_val = pass_filt;
         bool has_vlen = false;
         int64_t vlen = 0LL;
-        if constexpr (kValXformMode != 0) {
-            if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
-                uint32_t local_seg = (seg_hint != nullptr) ? *seg_hint : 0xFFFFFFFFu;
-                vlen = (kValXformMode == 1)
-                           ? LoadVarcharTransformedLenLeafDev(ad.val_col, row, local_seg)
-                           : LoadVarcharTransformedLenDevWithHint(ad.val_col, row, local_seg);
-                if (seg_hint != nullptr) *seg_hint = local_seg;
-                if (vlen < 0LL) continue;
-                has_vlen = true;
+        if (has_val) {
+            if constexpr (kValXformMode != 0) {
+                if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+                    uint32_t local_seg = (seg_hint != nullptr) ? *seg_hint : 0xFFFFFFFFu;
+                    vlen = (kValXformMode == 1)
+                               ? LoadVarcharTransformedLenLeafDev(ad.val_col, row, local_seg)
+                               : LoadVarcharTransformedLenDevWithHint(ad.val_col, row, local_seg);
+                    if (seg_hint != nullptr) *seg_hint = local_seg;
+                    if (vlen < 0LL) has_val = false;
+                    else has_vlen = true;
+                }
             }
+            if (has_val && !has_vlen && !ColRowValidFixed(ad.val_col, row)) has_val = false;
         }
-        if (!has_vlen && !ColRowValidFixed(ad.val_col, row)) {
-            continue;
-        }
-        const uint32_t base =
-            hit ? (static_cast<uint32_t>(s_agg_off[a]) * kCombSlots) : 0u;
         switch (ad.agg_op) {
-        case TENZZA_AGG_OP_COUNT:
-            AtomicAddU64(hit ? &s_pool[base + cs].u : &p.u64_a[slot], 1ULL);
-            break;
-        case TENZZA_AGG_OP_SUM_I128: {
-            const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
-                                    : LoadNumericAsI128Fixed(ad.val_col, row);
-            if (hit) {
-                AtomicAddI128Checked(&s_pool[base + cs].u,
-                                     &s_pool[base + kCombSlots + cs].u,
-                                     &s_pool[base + 2u * kCombSlots + cs].u, v);
-                if (*reinterpret_cast<const volatile uint64_t *>(
-                        &s_pool[base + 3u * kCombSlots + cs].u) == 0ULL) {
-                    AtomicAddU64(&s_pool[base + 3u * kCombSlots + cs].u, 1ULL);
-                }
-            } else {
-                AtomicAddI128Checked(&p.u64_a[slot], &p.u64_b[slot], &p.u64_c[slot], v);
-                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_d[slot]) == 0ULL) {
-                    AtomicAddU64(&p.u64_d[slot], 1ULL);
-                }
+        case TENZZA_AGG_OP_COUNT: {
+            const uint64_t cnt = AggWarpPeerReduceSumU64(peer, has_val ? 1ULL : 0ULL);
+            if (is_leader && cnt != 0ULL) {
+                AtomicAddU64(hit ? &s_pool[base + cs].u : &p.u64_a[slot], cnt);
             }
             break;
         }
-        case TENZZA_AGG_OP_SUM_F64: {
-            const double x =
-                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
-            if (hit) {
-                AtomicAddF64(&s_pool[base + cs].d, x);
-                if (*reinterpret_cast<const volatile uint64_t *>(
-                        &s_pool[base + kCombSlots + cs].u) == 0ULL) {
-                    AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+        case TENZZA_AGG_OP_SUM_I128:
+        case TENZZA_AGG_OP_AVG:
+            if (ad.agg_op == TENZZA_AGG_OP_SUM_I128 || ad.is_int_avg != 0u) {
+                uint64_t lo = 0ULL, ext = 0ULL, cnt = 0ULL;
+                int64_t hi = 0LL;
+                if (has_val) {
+                    const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
+                                            : LoadNumericAsI128Fixed(ad.val_col, row);
+                    lo = v.lo; hi = v.hi; ext = (hi < 0) ? ~0ULL : 0ULL; cnt = 1ULL;
                 }
-            } else {
-                AtomicAddF64(&p.f64_a[slot], x);
-                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[slot]) == 0ULL) {
-                    AtomicAddU64(&p.u64_b[slot], 1ULL);
+                AggWarpPeerReduceSumI192(peer, lo, hi, ext, cnt);
+                if (is_leader && cnt != 0ULL) {
+                    uint64_t *lo_p = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
+                    uint64_t *hi_p = hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
+                    uint64_t *ex_p = hit ? &s_pool[base + 2u * kCombSlots + cs].u : &p.u64_c[slot];
+                    uint64_t *cn_p = hit ? &s_pool[base + 3u * kCombSlots + cs].u : &p.u64_d[slot];
+                    AtomicAddI128Checked(lo_p, hi_p, ex_p,
+                                         tenzza::runtime::semantics::SignedI128{lo, hi});
+                    const uint64_t sgn = (hi < 0) ? ~0ULL : 0ULL;
+                    if (ext != sgn) AtomicAddU64(ex_p, ext - sgn);
+                    if (ad.agg_op == TENZZA_AGG_OP_AVG) {
+                        AtomicAddU64(cn_p, cnt);
+                    } else if (*reinterpret_cast<const volatile uint64_t *>(cn_p) == 0ULL) {
+                        AtomicAddU64(cn_p, 1ULL);
+                    }
                 }
+                break;
             }
-            break;
-        }
+            [[fallthrough]];
+        case TENZZA_AGG_OP_SUM_F64:
         case TENZZA_AGG_OP_VAR_SAMP:
         case TENZZA_AGG_OP_VAR_POP:
         case TENZZA_AGG_OP_STDDEV_SAMP:
         case TENZZA_AGG_OP_STDDEV_POP: {
-            const double x =
-                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
-            if (hit) {
-                AtomicAddF64(&s_pool[base + cs].d, x);
-                AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
-            } else {
-                AtomicAddF64(&p.f64_a[slot], x);
-                AtomicAddU64(&p.u64_b[slot], 1ULL);
+            double x = 0.0;
+            uint64_t cnt = 0ULL;
+            if (has_val) {
+                x = has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
+                cnt = 1ULL;
+            }
+            AggWarpPeerReduceSumF64(peer, x, cnt);
+            if (is_leader && cnt != 0ULL) {
+                double *dp = hit ? &s_pool[base + cs].d : &p.f64_a[slot];
+                uint64_t *cp = hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
+                AtomicAddF64(dp, x);
+                if (ad.agg_op == TENZZA_AGG_OP_SUM_F64) {
+                    if (*reinterpret_cast<const volatile uint64_t *>(cp) == 0ULL) AtomicAddU64(cp, 1ULL);
+                } else {
+                    AtomicAddU64(cp, cnt);
+                }
             }
             break;
         }
-        case TENZZA_AGG_OP_AVG:
-            if (ad.is_int_avg != 0u) {
-                const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
-                                        : LoadNumericAsI128Fixed(ad.val_col, row);
-                if (hit) {
-                    AtomicAddI128Checked(&s_pool[base + cs].u,
-                                         &s_pool[base + kCombSlots + cs].u,
-                                         &s_pool[base + 2u * kCombSlots + cs].u, v);
-                    AtomicAddU64(&s_pool[base + 3u * kCombSlots + cs].u, 1ULL);
-                } else {
-                    AtomicAddI128Checked(&p.u64_a[slot], &p.u64_b[slot], &p.u64_c[slot], v);
-                    AtomicAddU64(&p.u64_d[slot], 1ULL);
-                }
-            } else {
-                const double x =
-                    has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
-                if (hit) {
-                    AtomicAddF64(&s_pool[base + cs].d, x);
-                    AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
-                } else {
-                    AtomicAddF64(&p.f64_a[slot], x);
-                    AtomicAddU64(&p.u64_b[slot], 1ULL);
-                }
-            }
-            break;
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX: {
-            const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64Fixed(ad.val_col, row);
-            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
-            uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
-            uint64_t *cnt_ptr =
-                hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
-            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(val_ptr);
-            if (ad.agg_op == TENZZA_AGG_OP_MIN) {
-                if (ok < cur) AtomicMinU64(val_ptr, ok);
-            } else {
-                if (ok > cur) AtomicMaxU64(val_ptr, ok);
+            const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
+            uint64_t ok = is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+            uint64_t mm_tag = 0ULL;
+            if (has_val) {
+                ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                              : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
             }
-            AtomicUpdateMinMaxTag(cnt_ptr, mm_tag);
+            AggWarpPeerReduceMinMaxU64(peer, ok, mm_tag, is_min);
+            if (is_leader && mm_tag != 0ULL) {
+                uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
+                uint64_t *cnt_ptr = hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
+                const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(val_ptr);
+                if (is_min) { if (ok < cur) AtomicMinU64(val_ptr, ok); }
+                else { if (ok > cur) AtomicMaxU64(val_ptr, ok); }
+                AtomicUpdateMinMaxTag(cnt_ptr, mm_tag);
+            }
             break;
         }
         default:

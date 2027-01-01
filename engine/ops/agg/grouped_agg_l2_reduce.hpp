@@ -780,8 +780,12 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             stream, h_meta, ctx, eff_gfilter, d_act_rows, n, use_inline_key_expr, tracker);
         if (sampled > 0ULL) {
             est_ndv = std::min<uint64_t>(n, sampled);
-            if (est_ndv <= 4096ULL) {
+            if (est_ndv <= 4096ULL && plan->variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
                 return TENZZA_AGG_OK;
+            }
+            if (plan->variant_hint == TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED &&
+                plan->ndv_hint > est_ndv) {
+                est_ndv = std::min<uint64_t>(n, plan->ndv_hint);
             }
         }
     }
@@ -859,6 +863,10 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     if (plan->partition_bits >= 4u && plan->partition_bits <= 9u) {
         num_parts = 1u << plan->partition_bits;
     } else {
+        if (n >= 1000000ULL && plan->variant_hint == TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED &&
+            num_parts < 64u) {
+            num_parts = 64u;
+        }
         while (num_parts < max_parts_for_n) {
             const uint64_t est_p_ndv =
                 std::max<uint64_t>(64ULL, (est_ndv + num_parts - 1ULL) / num_parts);
@@ -1120,9 +1128,28 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     DeviceBuf d_meta;
     if (!d_meta.Alloc(meta_count * sizeof(uint32_t), &tracker)) return TENZZA_AGG_OK;
 
-    const uint64_t est_p_ndv =
+    const uint32_t avg_part_rows = std::max<uint32_t>(1u, total_passing / num_parts);
+    const bool has_heavy_skew = (max_np >= 65536u && max_np > avg_part_rows * 2u);
+    uint64_t est_p_ndv =
         std::min<uint64_t>(static_cast<uint64_t>(max_np),
                            std::max<uint64_t>(64ULL, (est_ndv + num_parts - 1ULL) / num_parts));
+    if (has_heavy_skew) {
+        // Under heavy single-key skew, uniform NDV sampling underestimates the tail's cardinality.
+        // Bound per-partition NDV from live non-heavy partition density to avoid 4x HT retries.
+        uint64_t tail_rows = 0ULL;
+        uint32_t tail_parts = 0u;
+        for (uint32_t p = 0u; p < num_parts; ++p) {
+            const uint32_t np = h_part_off[p + 1u] - h_part_off[p];
+            if (!(np >= 65536u && np > avg_part_rows * 2u)) {
+                tail_rows += static_cast<uint64_t>(np);
+                ++tail_parts;
+            }
+        }
+        const uint64_t tail_avg = (tail_parts > 0u) ? (tail_rows / static_cast<uint64_t>(tail_parts)) : 0ULL;
+        if (tail_avg > est_p_ndv) {
+            est_p_ndv = std::min<uint64_t>(tail_avg, 4096ULL);
+        }
+    }
     const uint64_t max_part_ht_cap =
         NextPow2(std::max<uint64_t>(256ULL, static_cast<uint64_t>(max_np) * 2ULL));
     // Size initial per-partition HT directly from estimated per-partition NDV (~57% target load)
@@ -1138,8 +1165,8 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     uint32_t final_groups = 0u;
     std::vector<uint32_t> h_meta_vals(meta_count, 0u);
     bool pass2_ok = false;
-
-    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+    const uint32_t max_attempts = has_heavy_skew ? 6u : 4u;
+    for (uint32_t attempt = 0u; attempt < max_attempts; ++attempt) {
         if (part_ht_cap >= 0x7FFFFFFFULL) break;
         const uint64_t slot_stride = (key_mode == 1) ? (part_ht_cap + 1ULL) : part_ht_cap;
         const uint64_t ht_bytes_1 =
@@ -1255,15 +1282,29 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                 !d_compact_args.Alloc(sizeof(L2CompactArgs), &tracker) ||
                 HipFail(hipMemcpyAsync(d_compact_args.ptr, &h_compact_args, sizeof(L2CompactArgs),
                                        hipMemcpyHostToDevice, stream))) {
-                return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                return TENZZA_AGG_OK;
             }
         }
 
-        // Launch all partition batches asynchronously on stream (zero per-partition host syncs).
+        // Launch partition batches asynchronously on stream; isolate heavily skewed partitions
+        // onto full-GPU multi-CTA launches instead of throttling them to 2-4 CTAs inside a 64-part batch.
         StreamSyncGuard batch_guard;
         batch_guard.Arm(stream);
-        for (uint32_t p_start = 0u; p_start < num_parts; p_start += batch_cnt) {
-            const uint32_t cur_b = std::min<uint32_t>(batch_cnt, num_parts - p_start);
+        auto is_heavy_part = [&](uint32_t pidx) -> bool {
+            const uint32_t p_np = h_part_off[pidx + 1u] - h_part_off[pidx];
+            return p_np >= 65536u && p_np > avg_part_rows * 2u;
+        };
+        uint32_t p_start = 0u;
+        bool first_batch = true;
+        while (p_start < num_parts) {
+            const bool heavy_solo = is_heavy_part(p_start);
+            uint32_t cur_b = 1u;
+            if (!heavy_solo) {
+                while (cur_b < batch_cnt && p_start + cur_b < num_parts &&
+                       !is_heavy_part(p_start + cur_b)) {
+                    ++cur_b;
+                }
+            }
             const uint64_t cur_ht_slots = static_cast<uint64_t>(cur_b) * part_ht_cap;
             const uint64_t cur_soa_slots = static_cast<uint64_t>(cur_b) * slot_stride;
             if (HipFail(hipMemsetAsync(d_batch_main.ptr, 0xFF,
@@ -1275,7 +1316,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                                         stream)))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            if (p_start > 0u) {
+            if (!first_batch) {
                 AggSoaSet batch_soa{};
                 BumpAlloc sba(d_batch_soa.As<uint8_t>(), d_batch_soa.bytes);
                 if (!AllocAndInitAggSoa(part_aggs, total_soa_slots_all, sba, stream, batch_soa,
@@ -1283,11 +1324,17 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                     return TENZZA_AGG_ERR_DEVICE_ALLOC;
                 }
             }
+            first_batch = false;
 
+            const uint32_t cur_blocks = heavy_solo
+                ? std::min<uint32_t>(kAggCombMaxBlocks,
+                                     std::max<uint32_t>(sm_cnt * 4u,
+                                                        GridBlocksFor(h_part_off[p_start + 1u] - h_part_off[p_start])))
+                : blocks_per_part;
             const uint32_t cur_compact_blocks = std::min<uint32_t>(
                 max_compact_blocks,
                 std::max<uint32_t>(compact_blocks, (sm_cnt * 2u + cur_b - 1u) / cur_b));
-            const dim3 bgrid(blocks_per_part, cur_b, 1u);
+            const dim3 bgrid(cur_blocks, cur_b, 1u);
             const dim3 cgrid(cur_compact_blocks, cur_b, 1u);
             const uint64_t *pk0 = d_part_k0.ptr ? d_part_k0.As<uint64_t>() : nullptr;
             const uint64_t *pk1 =
@@ -1319,6 +1366,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                     d_cargs, bmain, brep, bk0, bk1, part_ht_cap, meta_p);
             });
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            p_start += cur_b;
         }
 
         if (HipFail(hipMemcpyAsync(h_meta, d_meta.ptr, meta_count * sizeof(uint32_t),
@@ -1334,9 +1382,10 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             break;
         }
         if (part_ht_cap >= max_part_ht_cap) break;
-        part_ht_cap = (attempt >= 2u)
+        part_ht_cap = (!has_heavy_skew && attempt >= 2u)
                           ? max_part_ht_cap
-                          : std::min<uint64_t>(max_part_ht_cap, part_ht_cap << 1u);
+                          : std::min<uint64_t>(max_part_ht_cap,
+                                               part_ht_cap << (has_heavy_skew ? 2u : 1u));
     }
 
     if (!pass2_ok) return TENZZA_AGG_OK;
