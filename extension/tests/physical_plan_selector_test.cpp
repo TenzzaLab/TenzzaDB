@@ -22,6 +22,7 @@
 #include "plan/pipeline_ir.hpp"
 #include "plan/plan_json_serializer.hpp"
 #include "tenzza_extension.hpp"
+#include "tenzza_optimizer_hook.hpp"
 #include "scan_stats_test.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"
@@ -95,6 +96,7 @@ unique_ptr<BoundAggregateExpression> MakeAggExpr(const std::string &name, const 
 }
 
 shared_ptr<ExecNode> LowerSqlToExecTree(Connection &con, const std::string &sql) {
+    TenzzaInternalPlanningGuard internal_planning(GetOrCreateTenzzaState(*con.context));
     con.BeginTransaction();
     Parser parser; parser.ParseQuery(sql);
     CHECK_TRUE(!parser.statements.empty(), "parsed SQL statement: " + sql);
@@ -144,7 +146,7 @@ bool ContainsRule(const std::vector<std::string> &rules, const std::string &targ
 void TestColumnStatsProviderAndCostHelpers() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
-    Connection con(db);
+    Connection con(db); con.Query("SET tenzza_execution_mode = 'duckdb'");
 
     CHECK_TRUE(!con.Query(
                        "CREATE TABLE stats_tbl("
@@ -281,7 +283,7 @@ void TestColumnStatsProviderAndCostHelpers() {
 void TestPropagatePlanStatsAllOperators() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
-    Connection con(db);
+    Connection con(db); con.Query("SET tenzza_execution_mode = 'duckdb'");
 
     CHECK_TRUE(!con.Query(
                        "CREATE TABLE fact_t(k INT NOT NULL, grp INT NOT NULL, x INT, s VARCHAR)")
@@ -794,7 +796,7 @@ void TestRuntimeStatsCacheAndAqeOverride() {
 void TestPhysicalPassManagerAndThreeRules() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
-    Connection con(db);
+    Connection con(db); con.Query("SET tenzza_execution_mode = 'duckdb'");
 
     GpuHardwareCostProfile hw;
     hw.total_vram_bytes = 16ULL << 30;
@@ -1797,7 +1799,7 @@ void TestAqePolicyOptimizerPipelineAndWhiteBoxJson() {
     }
     // 2. OptimizerPipeline::RunFull end-to-end orchestration + RuntimeStatsCache feedback sink
     {
-        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db);
+        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db); con.Query("SET tenzza_execution_mode = 'duckdb'");
         CHECK_TRUE(!con.Query("CREATE TABLE pipe_tbl AS SELECT i::BIGINT AS id, (i % 16)::INTEGER AS grp, "
                               "(i * 3)::BIGINT AS val, 'tag_' || (i % 8)::VARCHAR AS lbl FROM range(2000) t(i)")->HasError(),
                    "create pipe_tbl");
@@ -1867,7 +1869,7 @@ void TestReviewRegressionsP1AndP2() {
 
     // P1-1: Explicit ExecutionTier::Tier1Base preserved even when client_ctx has DS=false
     {
-        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db);
+        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db); con.Query("SET tenzza_execution_mode = 'duckdb'");
         CHECK_TRUE(!con.Query("SET tenzza_disable_specializations = false")->HasError(), "P1-1: set DS=false");
         shared_ptr<ExecNode> scan = MakeSyntheticScan(600, 10000ULL, kv_types);
         shared_ptr<ExecNode> tn = MakeSyntheticTopN(scan, 0u, 20);
@@ -1977,7 +1979,7 @@ void TestReviewRegressionsP1AndP2() {
     // S-4F1b-1: Default OptimizerPipeline wires RuntimeStatsCache::Instance() for BOTH write & read
     {
         RuntimeStatsCache::Instance().Clear();
-        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db);
+        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db); con.Query("SET tenzza_execution_mode = 'duckdb'");
         CHECK_TRUE(!con.Query("CREATE TABLE aqe_fb_t(k INT, v BIGINT)")->HasError(), "aqe_fb create");
         CHECK_TRUE(!con.Query("INSERT INTO aqe_fb_t SELECT (i % 16)::INT, i::BIGINT FROM range(0, 2000) t(i)")->HasError(), "aqe_fb insert");
         auto run_once = [&](shared_ptr<ExecNode> &out_root, OptimizerPipelineResult &out_res) {

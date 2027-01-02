@@ -164,20 +164,21 @@ static void RegisterTenzzaPlanFunctions(const Connection &con) {
 }
 
 static void ValidateMorselRows(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)context;
 	(void)scope;
 	if (!parameter.IsNull() && parameter.GetValue<int64_t>() < 0LL) {
 		throw InvalidInputException("tenzza_morsel_rows must be >= 0 (0 = auto)");
 	}
-	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 static void ValidateDisableSpecializations(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)context;
 	(void)scope;
 	(void)parameter;
-	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 static void ValidateDisableRule(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)context;
 	(void)scope;
 	const std::string raw = parameter.IsNull() ? std::string() : parameter.ToString();
 	std::vector<std::string> parsed;
@@ -186,13 +187,12 @@ static void ValidateDisableRule(ClientContext &context, SetScope scope, Value &p
 	if (parameter.IsNull() || raw != canonical) {
 		parameter = Value(canonical);
 	}
-	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 static void ValidateVerifyPlanInvariants(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)context;
 	(void)scope;
 	(void)parameter;
-	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 struct TenzzaAdmissionStatsBindData : public TableFunctionData {
@@ -306,7 +306,8 @@ static void LoadTenzza(DatabaseInstance &database) {
         "Enable strict logical/physical plan invariant verification after each optimizer rule",
         LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateVerifyPlanInvariants);
     Connection con(database);
-    tenzza::RegisterTenzzaOptimizerHook(con);
+    tenzza::TenzzaInternalPlanningGuard internal_planning(
+        tenzza::GetOrCreateTenzzaState(*con.context));
     con.BeginTransaction();
     RegisterTenzzaPlanFunctions(con);
     tenzza::RegisterTenzzaStatusFunction(con);
@@ -320,6 +321,9 @@ static void LoadTenzza(DatabaseInstance &database) {
     tenzza::RegisterReadIcebergTableFunction(con);
     tenzza::RegisterM6LongTailFunctions(con);
     con.Commit();
+    // Register OptimizerExtension last under internal planning guard so all options and
+    // catalog table functions are visible before any user connection activates the hook.
+    tenzza::RegisterTenzzaOptimizerHook(con);
     // Keep extension LOAD fast and strictly lazy: initialize the GPU runtime on demand
     // on the first query that uses the GPU (opt-in eager warmup via BENCH_TENZZA_EAGER_WARMUP=1).
     const char *eager_env = std::getenv("BENCH_TENZZA_EAGER_WARMUP");

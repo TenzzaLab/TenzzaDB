@@ -36,6 +36,16 @@ const char *TenzzaSupportCodeName(TenzzaSupportCode code) {
         return "GPU_IMPLEMENTATION_UNAVAILABLE";
     case TenzzaSupportCode::BACKEND_UNAVAILABLE:
         return "BACKEND_UNAVAILABLE";
+    case TenzzaSupportCode::NO_GPU_DEVICE:
+        return "NO_GPU_DEVICE";
+    case TenzzaSupportCode::ENGINE_NOT_INSTALLED:
+        return "ENGINE_NOT_INSTALLED";
+    case TenzzaSupportCode::ENGINE_DOWNLOAD_FAILED:
+        return "ENGINE_DOWNLOAD_FAILED";
+    case TenzzaSupportCode::ENGINE_ABI_MISMATCH:
+        return "ENGINE_ABI_MISMATCH";
+    case TenzzaSupportCode::DRIVER_UNSUPPORTED:
+        return "DRIVER_UNSUPPORTED";
     case TenzzaSupportCode::EXECUTION_NOT_WIRED:
         return "EXECUTION_NOT_WIRED";
     case TenzzaSupportCode::MEMORY_ADMISSION_REJECTED:

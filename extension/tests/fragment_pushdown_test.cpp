@@ -512,6 +512,7 @@ void TestLeafSourcePushdownAndEnvControls() {
     base_cfg.options.maximum_threads = 2;
     DuckDB base_db(nullptr, &base_cfg);
     Connection base_con(base_db);
+    base_con.Query("SET tenzza_execution_mode = 'duckdb'");
     SeedStandardTables(base_con);
 
     // Target DuckDB instance with mixed-mode FragmentPushdown optimizer extension.
@@ -520,6 +521,7 @@ void TestLeafSourcePushdownAndEnvControls() {
     frag_cfg.options.maximum_threads = 2;
     DuckDB frag_db(nullptr, &frag_cfg);
     Connection frag_con(frag_db);
+    frag_con.Query("SET tenzza_execution_mode = 'duckdb'");
     SeedStandardTables(frag_con);
     test_state->hook_state = GetOrCreateTenzzaState(*frag_con.context);
     OptimizerExtension ext;
@@ -636,6 +638,7 @@ void TestStreamingOperatorIngestionAndOutput() {
     base_cfg.options.maximum_threads = 2;
     DuckDB base_db(nullptr, &base_cfg);
     Connection base_con(base_db);
+    base_con.Query("SET tenzza_execution_mode = 'duckdb'");
     SeedStandardTables(base_con);
 
     shared_ptr<TestOptimizerHookState> test_state(new TestOptimizerHookState());
@@ -643,6 +646,7 @@ void TestStreamingOperatorIngestionAndOutput() {
     frag_cfg.options.maximum_threads = 2;
     DuckDB frag_db(nullptr, &frag_cfg);
     Connection frag_con(frag_db);
+    frag_con.Query("SET tenzza_execution_mode = 'duckdb'");
     SeedStandardTables(frag_con);
     test_state->hook_state = GetOrCreateTenzzaState(*frag_con.context);
     OptimizerExtension ext;

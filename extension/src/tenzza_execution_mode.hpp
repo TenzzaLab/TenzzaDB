@@ -35,6 +35,8 @@ TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context);
 TenzzaSchedulerPolicy GetTenzzaSchedulerPolicy(ClientContext &context);
 bool IsTenzzaProfileEnvEnabled();
 bool IsTenzzaProfileEnabled(ClientContext &context);
+bool IsTenzzaOfflineEnvEnabled();
+bool IsTenzzaAutoDownloadEnabled(ClientContext &context);
 ExecutionTier ResolveTenzzaEnvExecutionTier();
 ExecutionTier ResolveTenzzaExecutionTier(const ClientContext &client);
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database);

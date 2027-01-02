@@ -9,6 +9,7 @@
 #include "common/telemetry_and_profile.hpp"
 #include "optimizer/logical/logical_pass_manager.hpp"
 #include "tenzza_extension.hpp"
+#include "tenzza_optimizer_hook.hpp"
 
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/exception.hpp"
@@ -140,6 +141,7 @@ unique_ptr<BoundAggregateExpression> MakeAggExpr(const std::string &name,
 }
 
 unique_ptr<LogicalOperator> PlanSql(Connection &con, const std::string &sql, bool run_duckdb_opt) {
+    TenzzaInternalPlanningGuard internal_planning(GetOrCreateTenzzaState(*con.context));
     con.BeginTransaction();
     Parser parser;
     parser.ParseQuery(sql);
@@ -268,6 +270,7 @@ void TestPassManagerOnceAndFixedPoint() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
+    con.Query("SET tenzza_execution_mode = 'duckdb'");
     unique_ptr<LogicalOperator> plan = MakeBaseChunkScan(*con.context, 1u, {LogicalType::INTEGER});
 
     // 1a. Once runs strictly once even when returning true.
@@ -321,6 +324,7 @@ void TestDisableRuleOptionAndTelemetry() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
+    con.Query("SET tenzza_execution_mode = 'duckdb'");
     unique_ptr<LogicalOperator> plan = MakeBaseChunkScan(*con.context, 1u, {LogicalType::INTEGER});
 
     // Invalid rule name throws InvalidInputException listing all 13 valid rules.
@@ -392,6 +396,7 @@ void TestVerifyLogicalPlanInvariants() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
+    con.Query("SET tenzza_execution_mode = 'duckdb'");
 
     // 3a. Broken ColumnBinding (table_index=9999)
     {
@@ -481,6 +486,7 @@ void TestStripCompressShellsZeroOrphanProjections() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
+    con.Query("SET tenzza_execution_mode = 'duckdb'");
     con.Query("SET tenzza_verify_plan_invariants = true");
 
     auto make_int_compress = [](unique_ptr<Expression> inner, int64_t min_val) {
@@ -869,6 +875,7 @@ void TestFailClosedThrowSafetyRegressions() {
     DuckDB db(nullptr);
     LoadTenzzaStatic(db);
     Connection con(db);
+    con.Query("SET tenzza_execution_mode = 'duckdb'");
     con.Query("SET tenzza_verify_plan_invariants = true");
 
     // 7a. InlineLogicalCse refuses to inline throwing regexp_extract_all across LOGICAL_FILTER.

@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -221,8 +222,11 @@ public:
     TenzzaSupportDecision TakePlanDecision(bool &reject_duckdb_fallback,
                                            bool &epoch_matched);
     void InvalidateOptimizerPlanning();
-    void MarkHookOptIn();
-    bool IsHookOptedIn();
+    void CaptureLazyPrepareDeferred(const TenzzaOptimizerEpoch &epoch);
+    bool TakeLazyPrepareDeferred();
+    void MarkLazyPrepareDeferred(const void *prepared_key);
+    void UnmarkLazyPrepareDeferred(const void *prepared_key);
+    bool IsLazyDeferredPrepare(const void *prepared_key);
     void BeginInternalPlanning();
     void EndInternalPlanning();
     bool IsInternalPlanningActive();
@@ -287,7 +291,9 @@ private:
     TenzzaOptimizerEpoch pending_plan_decision_epoch;
     bool optimizer_epoch_armed = false;
     bool optimizer_post_completed = false;
-    bool hook_opted_in = false;
+    TenzzaOptimizerEpoch pending_lazy_prepare_epoch;
+    bool pending_lazy_prepare_deferred_ = false;
+    std::unordered_set<const void *> lazy_deferred_prepares_;
     uint64_t last_plan_fingerprint = 0;
     bool plan_json_fingerprint_valid = false;
     string last_logical_plan_json;

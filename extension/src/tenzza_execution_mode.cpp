@@ -12,36 +12,41 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#ifndef TENZZA_DEFAULT_AUTO_DOWNLOAD
+#define TENZZA_DEFAULT_AUTO_DOWNLOAD 1
+#endif
+
 namespace duckdb {
 namespace tenzza {
 
 namespace {
 
 void ValidateExecutionMode(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
     (void)scope;
     ParseTenzzaExecutionMode(parameter.ToString());
-    GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 void ValidateRequired(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
     (void)scope;
     (void)parameter;
-    GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 void ValidateDevice(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
     (void)scope;
     NormalizeTenzzaDevice(parameter.ToString());
-    GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
     (void)scope;
     ParseTenzzaFusionPolicy(parameter.ToString());
-    GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 void ValidateSchedulerPolicy(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
     (void)scope;
     if (parameter.IsNull()) {
         throw InvalidInputException(
@@ -52,13 +57,12 @@ void ValidateSchedulerPolicy(ClientContext &context, SetScope scope, Value &para
     if (parameter.ToString() != canonical) {
         parameter = Value(canonical);
     }
-    GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
 void ValidateProfile(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
     (void)scope;
     const bool enable = !parameter.IsNull() && BooleanValue::Get(parameter);
-    GetOrCreateTenzzaState(context)->MarkHookOptIn();
     // Preserve strict lazy GPU init: only sync engine switch if engine is already loaded.
     if (IsPrimitivesEngineLoadedNow()) {
         const PrimitivesApiTable &papi = GetPrimitivesApi();
@@ -66,6 +70,12 @@ void ValidateProfile(ClientContext &context, SetScope scope, Value &parameter) {
             (void)papi.profiler_set_enabled((enable || IsTenzzaProfileEnvEnabled()) ? 1 : 0);
         }
     }
+}
+
+void ValidateAutoDownload(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)context;
+    (void)scope;
+    (void)parameter;
 }
 
 string ParseIndexedDevice(const string &raw, const string &normalized, const string &prefix) {
@@ -218,6 +228,29 @@ bool IsTenzzaProfileEnabled(ClientContext &context) {
            BooleanValue::Get(value);
 }
 
+bool IsTenzzaOfflineEnvEnabled() {
+    const char *raw = std::getenv("TENZZA_OFFLINE");
+    if (raw == nullptr || raw[0] == '\0') {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string lowered = StringUtil::Lower(string(raw));
+    return lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+bool IsTenzzaAutoDownloadEnabled(ClientContext &context) {
+    if (IsTenzzaOfflineEnvEnabled()) {
+        return false;
+    }
+    Value value;
+    if (context.TryGetCurrentSetting("tenzza_auto_download", value) && !value.IsNull()) {
+        return BooleanValue::Get(value);
+    }
+    return TENZZA_DEFAULT_AUTO_DOWNLOAD != 0;
+}
+
 ExecutionTier ResolveTenzzaEnvExecutionTier() {
     return ResolveEnvExecutionTier();
 }
@@ -254,6 +287,11 @@ void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {
     config.AddExtensionOption("tenzza_profile",
                               "Enable per-operator GPU execution profiling (EXPLAIN ANALYZE / JSON)",
                               LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateProfile);
+    config.AddExtensionOption(
+        "tenzza_auto_download",
+        "Automatically download and verify the GPU compute engine on first eligible query",
+        LogicalType::BOOLEAN, Value::BOOLEAN(TENZZA_DEFAULT_AUTO_DOWNLOAD != 0),
+        ValidateAutoDownload);
 }
 
 } // namespace tenzza

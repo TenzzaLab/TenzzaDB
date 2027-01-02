@@ -154,7 +154,6 @@ unique_ptr<FunctionData> TenzzaStatusBind(ClientContext &context,
         "last_error",
     };
     auto state = GetOrCreateTenzzaState(context);
-    state->MarkHookOptIn();
     return make_uniq<TenzzaStatusBindData>(std::move(state));
 }
 
@@ -278,7 +277,6 @@ unique_ptr<FunctionData> TenzzaSchedulerStatsBind(ClientContext &context,
         "vram_pool_bytes",
     };
     auto state = GetOrCreateTenzzaState(context);
-    state->MarkHookOptIn();
     return make_uniq<TenzzaSchedulerStatsBindData>(std::move(state));
 }
 
@@ -696,8 +694,10 @@ void TenzzaClientContextState::InvalidateOptimizerPlanningLocked() {
     active_optimizer_epoch = TenzzaOptimizerEpoch();
     pending_semantic_filters_epoch = TenzzaOptimizerEpoch();
     pending_plan_decision_epoch = TenzzaOptimizerEpoch();
+    pending_lazy_prepare_epoch = TenzzaOptimizerEpoch();
     optimizer_epoch_armed = false;
     optimizer_post_completed = false;
+    pending_lazy_prepare_deferred_ = false;
     pending_plan_decision = TenzzaSupportDecision();
     pending_reject_duckdb_fallback = false;
     pending_semantic_filters = TenzzaSemanticFilterCapture();
@@ -809,14 +809,51 @@ void TenzzaClientContextState::InvalidateOptimizerPlanning() {
     InvalidateOptimizerPlanningLocked();
 }
 
-void TenzzaClientContextState::MarkHookOptIn() {
+void TenzzaClientContextState::CaptureLazyPrepareDeferred(const TenzzaOptimizerEpoch &epoch) {
     lock_guard<mutex> guard(state_lock);
-    hook_opted_in = true;
+    if (!IsActiveOptimizerEpochLocked(epoch)) {
+        return;
+    }
+    pending_lazy_prepare_epoch = epoch;
+    pending_lazy_prepare_deferred_ = true;
 }
 
-bool TenzzaClientContextState::IsHookOptedIn() {
+bool TenzzaClientContextState::TakeLazyPrepareDeferred() {
     lock_guard<mutex> guard(state_lock);
-    return hook_opted_in;
+    const bool matched = pending_lazy_prepare_deferred_ && optimizer_epoch_armed &&
+                         pending_lazy_prepare_epoch.IsValid() &&
+                         pending_lazy_prepare_epoch == active_optimizer_epoch &&
+                         active_optimizer_epoch.query == current_query_epoch;
+    pending_lazy_prepare_deferred_ = false;
+    pending_lazy_prepare_epoch = TenzzaOptimizerEpoch();
+    return matched;
+}
+
+void TenzzaClientContextState::MarkLazyPrepareDeferred(const void *prepared_key) {
+    if (!prepared_key) {
+        return;
+    }
+    lock_guard<mutex> guard(state_lock);
+    if (lazy_deferred_prepares_.size() >= 256u) {
+        lazy_deferred_prepares_.clear();
+    }
+    lazy_deferred_prepares_.insert(prepared_key);
+}
+
+void TenzzaClientContextState::UnmarkLazyPrepareDeferred(const void *prepared_key) {
+    if (!prepared_key) {
+        return;
+    }
+    lock_guard<mutex> guard(state_lock);
+    lazy_deferred_prepares_.erase(prepared_key);
+}
+
+bool TenzzaClientContextState::IsLazyDeferredPrepare(const void *prepared_key) {
+    if (!prepared_key) {
+        return false;
+    }
+    lock_guard<mutex> guard(state_lock);
+    return lazy_deferred_prepares_.find(prepared_key) != lazy_deferred_prepares_.end();
 }
 
 void TenzzaClientContextState::BeginInternalPlanning() {
