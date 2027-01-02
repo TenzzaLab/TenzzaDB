@@ -5,6 +5,7 @@
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 
+#include "compat/duckdb_host_cast.hpp"
 #include "storage/table_cache_invalidation.hpp"
 #include "storage/storage_workers.hpp"
 #include "tenzza_storage_api.h"
@@ -234,9 +235,11 @@ public:
         if (!attached.IsReadOnly()) {
             return std::shared_ptr<DirectReadOnlyFileView>();
         }
+        if (!IsPersistentSingleFileStorage(attached)) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
         StorageManager &manager = attached.GetStorageManager();
-        if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-            manager.InMemory() || manager.GetWALSize() != 0) {
+        if (manager.GetWALSize() != 0) {
             return std::shared_ptr<DirectReadOnlyFileView>();
         }
         BlockManager &bm = manager.GetBlockManager();

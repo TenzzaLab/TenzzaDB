@@ -8,7 +8,9 @@
 #include "optimizer/cost/column_stats_provider.hpp"
 
 #include "common/duckdb_type_bridge.hpp"
+#include "compat/duckdb_host_cast.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "storage/direct_storage_plan_capture.hpp"
 #include "storage/local_file_metadata_cache.hpp"
 #include "storage/parquet_skip_index.hpp"
 #include "storage/table_cache_invalidation.hpp"
@@ -18,8 +20,6 @@
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
-#include "duckdb/common/multi_file/multi_file_list.hpp"
-#include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -335,19 +335,21 @@ const FunctionData *ActiveScanBindData(const ExecNode &scan) {
                : scan.bind_data.get();
 }
 
-bool TryExtractLocalFilePathFromMultiFileBind(const FunctionData *bind_data,
+bool TryExtractLocalFilePathFromMultiFileBind(const ExecNode &scan, const FunctionData *bind_data,
                                               std::string &local_path_out) {
-    const MultiFileBindData *mf = dynamic_cast<const MultiFileBindData *>(bind_data);
-    if (mf == nullptr || !mf->file_list || mf->file_list->GetTotalFileCount() != 1u) return false;
-    const OpenFileInfo first = mf->file_list->GetFirstFile();
-    if (first.path.empty()) return false;
-    if (first.path.find("://") != std::string::npos) {
-        if (first.path.compare(0u, 7u, "file://") != 0) return false;
-        local_path_out = first.path.substr(7u);
-        return !local_path_out.empty();
+    if (const auto *cap = dynamic_cast<const CapturedDirectStorageBindData *>(bind_data)) {
+        if (NormalizeLocalFilePath(cap->local_path_hint, local_path_out)) return true;
+        if (cap->backend != StorageBackendKind::PARQUET) return false;
+        return TryExtractSingleLocalPathFromMultiFileBind(
+            TryAsParquetMultiFileBindData(cap->function_name, cap->inner_bind_data.get()),
+            local_path_out);
     }
-    local_path_out = first.path;
-    return true;
+    const MultiFileBindData *mf =
+        (scan.kind == ExecNodeKind::DIRECT_STORAGE_SCAN &&
+         scan.direct_storage.expected_backend == StorageBackendKind::PARQUET)
+            ? TryAsParquetMultiFileBindData("parquet_scan", bind_data)
+            : TryAsParquetMultiFileBindData(scan.table_function.name, bind_data);
+    return TryExtractSingleLocalPathFromMultiFileBind(mf, local_path_out);
 }
 
 bool ExtractNumericValueAsDouble(const Value &val, double &out_val) {
@@ -844,8 +846,8 @@ bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
             bs.reset();
         }
     } else {
-        TableScanBindData *ts = dynamic_cast<TableScanBindData *>(scan.bind_data.get());
-        DuckTableEntry *dt = (ts != nullptr) ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
+        TableScanBindData *ts = TryAsTableScanBindData(scan.table_function, scan.bind_data.get());
+        DuckTableEntry *dt = ts ? TryAsDuckTableEntry(&ts->table) : nullptr;
         if (dt != nullptr && !HasUncommittedLocalStorage(ctx, *dt)) {
             try {
                 bs = dt->GetStatistics(*ctx, phys_col);
@@ -2285,8 +2287,10 @@ BoundScanStats::BoundScanStats(const ColumnStatsProvider &source, ClientContext 
     const bool identify = request == Request::Columns || request == Request::Identity;
     const FunctionData *bind = ActiveScanBindData(scan);
     tz = GetTzdbHandleFromBindData(bind);
-    const auto *ts = !tz ? dynamic_cast<const TableScanBindData *>(bind) : nullptr;
-    auto *dt = ts ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
+    const auto *ts = (!tz && scan.kind == ExecNodeKind::SEQ_SCAN)
+                         ? TryAsTableScanBindData(scan.table_function, bind)
+                         : nullptr;
+    auto *dt = ts ? TryAsDuckTableEntry(&const_cast<TableCatalogEntry &>(ts->table)) : nullptr;
     if (!tz && dt && !HasUncommittedLocalStorage(ctx, *dt)) {
         tz = ctx ? TzdbRegistry::Instance().FindForDuckTable(*ctx, *dt)
                  : TzdbRegistry::Instance().FindForDuckTable(*dt);
@@ -2317,7 +2321,7 @@ BoundScanStats::BoundScanStats(const ColumnStatsProvider &source, ClientContext 
     }
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     std::string local_path;
-    if (!dt && TryExtractLocalFilePathFromMultiFileBind(bind, local_path)) {
+    if (!dt && TryExtractLocalFilePathFromMultiFileBind(scan, bind, local_path)) {
         struct stat st;
         if (identify) {
             table_hash = kFnvOffsetBasis;

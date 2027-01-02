@@ -6,6 +6,7 @@
 
 #include "storage/storage_source_factory.hpp"
 
+#include "compat/duckdb_host_cast.hpp"
 #include "storage/duckdb_130_adapter.hpp"
 #include "storage/parquet_direct_adapter.hpp"
 #include "storage/parquet_multi_file_adapter.hpp"
@@ -200,11 +201,12 @@ unique_ptr<CompressedStorageSource> CreateForDuckDBScan(ClientContext &ctx, cons
     if (!get.bind_data) {
         return FailPtr(fail_reason, "seq_scan LogicalGet missing bind_data");
     }
-    TableScanBindData *scan_bind = dynamic_cast<TableScanBindData *>(get.bind_data.get());
+    TableScanBindData *scan_bind = TryAsTableScanBindData(get.function, get.bind_data.get());
     if (!scan_bind) {
         return FailPtr(fail_reason, "seq_scan LogicalGet bind_data is not TableScanBindData");
     }
-    if (!scan_bind->table.IsDuckTable()) {
+    DuckTableEntry *dt = TryAsDuckTableEntry(&scan_bind->table);
+    if (!dt) {
         return FailPtr(fail_reason, "seq_scan target table is not a DuckTableEntry");
     }
     const vector<ColumnIndex> &col_ids = get.GetColumnIds();
@@ -214,9 +216,8 @@ unique_ptr<CompressedStorageSource> CreateForDuckDBScan(ClientContext &ctx, cons
                            "nested subfield projection on seq_scan is ineligible");
         }
     }
-    DuckTableEntry &dt = scan_bind->table.Cast<DuckTableEntry>();
     std::shared_ptr<DuckDBSegmentAdapter> adapter =
-        DuckDBSegmentAdapter::Create(ctx, dt, fail_reason);
+        DuckDBSegmentAdapter::Create(ctx, *dt, fail_reason);
     if (!adapter) {
         if (fail_reason && fail_reason->empty()) {
             *fail_reason = "DuckDBSegmentAdapter::Create failed";
@@ -240,7 +241,7 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
     if (!get.bind_data) {
         return FailPtr(fail_reason, "parquet LogicalGet missing bind_data");
     }
-    MultiFileBindData *mf_bind = dynamic_cast<MultiFileBindData *>(get.bind_data.get());
+    MultiFileBindData *mf_bind = TryAsParquetMultiFileBindData(get.function.name, get.bind_data.get());
     if (!mf_bind) {
         return FailPtr(fail_reason, "parquet LogicalGet bind_data is not MultiFileBindData");
     }
@@ -300,8 +301,7 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
         (mf_bind->reader_bind.filename_idx.IsValid() &&
          mf_bind->reader_bind.filename_idx.GetIndex() < VIRTUAL_COLUMN_START);
     if (mf_bind->initial_reader) {
-        const ParquetReader *pr =
-            dynamic_cast<const ParquetReader *>(mf_bind->initial_reader.get());
+        const ParquetReader *pr = TryAsParquetReader(mf_bind->initial_reader.get());
         if (pr) {
             if (pr->parquet_options.encryption_config != nullptr) {
                 req.encrypted = true;

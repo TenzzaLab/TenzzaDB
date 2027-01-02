@@ -6,6 +6,7 @@
 #include "storage/direct_storage_plan_capture.hpp"
 
 #include "abi/primitives_loader.hpp"
+#include "compat/duckdb_host_cast.hpp"
 #include "storage/direct_storage_cpu_decode.hpp"
 #include "storage/parquet_gpu_page_decoder.hpp"
 #include "storage/storage_source_factory.hpp"
@@ -106,7 +107,7 @@ bool CaptureDirectStorageScanSpec(const LogicalGet &get, DirectStorageScanSpec &
     cap->total_files = get.extra_info.total_files;
 
     if (backend == StorageBackendKind::PARQUET) {
-        const auto *mf = get.bind_data ? dynamic_cast<const MultiFileBindData *>(get.bind_data.get()) : nullptr;
+        const auto *mf = TryAsParquetMultiFileBindData(get.function.name, get.bind_data.get());
         if (!mf) { return FailReason(fail_reason, "parquet LogicalGet missing MultiFileBindData"); }
         if (mf->file_list) {
             const vector<OpenFileInfo> files = mf->file_list->GetAllFiles();

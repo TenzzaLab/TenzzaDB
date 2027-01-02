@@ -6,6 +6,7 @@
 
 #include "storage/direct_storage_scan.hpp"
 
+#include "compat/duckdb_host_cast.hpp"
 #include "storage/direct_storage_cpu_decode.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/parquet_direct_adapter.hpp"
@@ -378,7 +379,9 @@ unique_ptr<CompressedStorageSource> OpenSourceFromSpec(ClientContext &context,
             catch (const std::exception &ex) { fail_reason = std::string("clone inner bind_data: ") + ex.what(); return nullptr; }
         }
     } else if (backend == StorageBackendKind::PARQUET && spec.bind_data != nullptr) {
-        const auto *mf = dynamic_cast<const MultiFileBindData *>(spec.bind_data.get());
+        const auto *mf = TryAsParquetMultiFileBindData(
+            spec.function_name.empty() ? std::string("parquet_scan") : spec.function_name,
+            spec.bind_data.get());
         if (!mf) { fail_reason = "parquet DirectStorageScanSpec bind_data invalid"; return nullptr; }
         if (mf->file_list) {
             const vector<OpenFileInfo> files = mf->file_list->GetAllFiles();
@@ -527,7 +530,9 @@ bool OpenDirectStorageAdapters(ClientContext &context, const DirectStorageScanSp
 
     if (cap && !CheckParquetNamedParamsDirect(cap->named_parameters, fail_reason)) { return false; }
     const FunctionData *inner_bd = cap ? cap->inner_bind_data.get() : spec.bind_data.get();
-    const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(inner_bd);
+    const std::string &pq_fn = cap ? cap->function_name : spec.function_name;
+    const auto *mf_bind = TryAsParquetMultiFileBindData(
+        pq_fn.empty() ? std::string("parquet_scan") : pq_fn, inner_bd);
     if (!mf_bind || !mf_bind->file_list) {
         return FailReason(fail_reason, "parquet DirectStorageScanSpec missing MultiFileBindData");
     }
@@ -544,7 +549,7 @@ bool OpenDirectStorageAdapters(ClientContext &context, const DirectStorageScanSp
         (mf_bind->reader_bind.filename_idx.IsValid() &&
          mf_bind->reader_bind.filename_idx.GetIndex() < VIRTUAL_COLUMN_START);
     if (mf_bind->initial_reader) {
-        const auto *pr = dynamic_cast<const ParquetReader *>(mf_bind->initial_reader.get());
+        const auto *pr = TryAsParquetReader(mf_bind->initial_reader.get());
         if (pr) {
             if (pr->parquet_options.encryption_config != nullptr) { req.encrypted = true; }
             if (pr->parquet_options.file_row_number) { req.has_file_row_number_column = true; }

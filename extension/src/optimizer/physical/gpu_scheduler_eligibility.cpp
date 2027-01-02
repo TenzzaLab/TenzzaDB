@@ -6,6 +6,7 @@
 
 #include "optimizer/physical/gpu_scheduler_eligibility.hpp"
 
+#include "compat/duckdb_host_cast.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_ast_analysis.hpp"
@@ -362,8 +363,8 @@ std::shared_ptr<TzdbTableHandle> ResolveTzdbHandleForScan(ClientContext *ctx, co
     }
     if (scan.kind != ExecNodeKind::SEQ_SCAN || !scan.bind_data) return {};
     if (auto tz = GetTzdbHandleFromBindData(scan.bind_data.get())) return tz;
-    const auto *ts = dynamic_cast<const TableScanBindData *>(scan.bind_data.get());
-    auto *dt = ts ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
+    const auto *ts = TryAsTableScanBindData(scan.table_function, scan.bind_data.get());
+    auto *dt = ts ? TryAsDuckTableEntry(&const_cast<TableCatalogEntry &>(ts->table)) : nullptr;
     if (!dt || HasUncommittedLocalStorageSafe(ctx, *dt)) return {};
     try {
         return (ctx && ctx->transaction.HasActiveTransaction()) ? TzdbRegistry::Instance().FindForDuckTable(*ctx, *dt)

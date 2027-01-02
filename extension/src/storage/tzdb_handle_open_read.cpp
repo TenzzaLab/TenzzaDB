@@ -4,6 +4,7 @@
 // Strict -std=c++11; zero patches to third_party/duckdb.
 #include "storage/tzdb_store_internal.hpp"
 #include "storage/tzdb_delta_compactor.hpp"
+#include "compat/duckdb_host_cast.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
 
 namespace duckdb {
@@ -1439,7 +1440,7 @@ bool IsUniqueCompanionOwner(ClientContext *ctx, DuckTableEntry &table,
     bool seen = false, ambiguous = false;
     auto inspect = [&](CatalogEntry &entry) {
         if (ambiguous || entry.internal || entry.type != CatalogType::TABLE_ENTRY) return;
-        auto *other = dynamic_cast<DuckTableEntry *>(&entry);
+        auto *other = TryAsDuckTableEntry(entry);
         if (!other) return;
         if (other == &table) {
             seen = true;
@@ -1459,7 +1460,7 @@ bool IsUniqueCompanionOwner(ClientContext *ctx, DuckTableEntry &table,
             if (ambiguous) break;
         }
     } else {
-        auto *duck_catalog = dynamic_cast<DuckCatalog *>(&catalog);
+        auto *duck_catalog = TryAsDuckCatalog(catalog);
         if (!duck_catalog) return false;
         duck_catalog->ScanSchemas([&](SchemaCatalogEntry &schema) {
             if (!ambiguous) schema.Scan(CatalogType::TABLE_ENTRY, inspect);
@@ -2091,7 +2092,7 @@ uint32_t PreopenCompanionTzdbMetadata(ClientContext &ctx) {
             std::vector<DuckTableEntry *> tables;
             schema.Scan(ctx, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
                 if (entry.type != CatalogType::TABLE_ENTRY || entry.internal) return;
-                if (auto *dt = dynamic_cast<DuckTableEntry *>(&entry)) tables.push_back(dt);
+                if (auto *dt = TryAsDuckTableEntry(entry)) tables.push_back(dt);
             });
             for (auto *dt : tables) {
                 if (TzdbRegistry::Instance().FindForDuckTable(ctx, *dt)) ++opened;

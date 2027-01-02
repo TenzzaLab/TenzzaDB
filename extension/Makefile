@@ -10,11 +10,11 @@ DUCKDB_SRCDIR ?= ${PROJ_DIR}../third_party/duckdb
 
 # Skip DuckDB's own unittest runner, CLI shell, and SQLite API wrapper while
 # keeping libduckdb.so, tenzza.duckdb_extension, tpch.duckdb_extension, and
-# all 9 tenzza_*_test CTest targets.
-# On Linux, the Python wheel supplies the DuckDB runtime; a private static copy
-# gives builtin scalar callbacks a second identity and defeats exact provider checks.
+# all 12 tenzza_*_test CTest targets.
+# On Linux, build tenzza.duckdb_extension self-contained (EXTENSION_STATIC_BUILD=ON)
+# so plain stock DuckDB CLI and Python load it without RTLD_GLOBAL symbol export.
 ifeq ($(shell uname -s),Linux)
-EXT_FLAGS ?= -DEXTENSION_STATIC_BUILD=OFF -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE
+EXT_FLAGS ?= -DEXTENSION_STATIC_BUILD=ON -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE
 else
 EXT_FLAGS ?= -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE
 endif

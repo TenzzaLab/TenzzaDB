@@ -5,6 +5,7 @@
 
 #include "planner/gpu_scheduler_lowerer.hpp"
 
+#include "compat/duckdb_host_cast.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "storage/row_group_pruner.hpp"
@@ -168,8 +169,8 @@ std::shared_ptr<TzdbTableHandle> ResolveTzdbHandle(ClientContext &ctx, const Exe
     }
     if (scan.kind != ExecNodeKind::SEQ_SCAN || !scan.bind_data) return {};
     if (auto tz = GetTzdbHandleFromBindData(scan.bind_data.get())) return tz;
-    const auto *ts = dynamic_cast<const TableScanBindData *>(scan.bind_data.get());
-    auto *dt = ts ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
+    const auto *ts = TryAsTableScanBindData(scan.table_function, scan.bind_data.get());
+    auto *dt = ts ? TryAsDuckTableEntry(&const_cast<TableCatalogEntry &>(ts->table)) : nullptr;
     if (!dt) return {};
     try {
         if (ctx.transaction.HasActiveTransaction() && LocalStorage::Get(ctx, dt->catalog).Find(dt->GetStorage())) return {};

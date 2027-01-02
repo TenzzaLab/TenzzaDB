@@ -6,6 +6,7 @@
 #include "storage/table_cache_invalidation.hpp"
 
 #include "abi/engine_loader.hpp"
+#include "compat/duckdb_host_cast.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
 #include "tenzza_storage_api.h"
@@ -185,8 +186,7 @@ bool ReadDuckDbCheckpointHeaderIteration(StorageManager &manager, uint64_t &iter
     (void)manager;
     return false;
 #else
-    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-        manager.InMemory()) {
+    if (!IsPersistentSingleFileStorage(manager.GetAttached())) {
         return false;
     }
     BlockManager &bm = manager.GetBlockManager();
@@ -405,36 +405,53 @@ bool InspectWritableTableStorageClean(ClientContext *ctx_or_null, DuckTableEntry
 }
 
 void RecordTableKey(const TableCatalogEntry &tbl, std::vector<TableKey> &out) {
-    if (!tbl.IsDuckTable()) {
+    DuckTableEntry *dt = TryAsDuckTableEntry(&const_cast<TableCatalogEntry &>(tbl));
+    if (!dt) {
         return;
     }
-    auto &dt = const_cast<TableCatalogEntry &>(tbl).Cast<DuckTableEntry>();
+    std::string db_path;
+    if (!TryGetDuckStorageDbPath(dt->ParentCatalog().GetAttached(), db_path)) {
+        return;
+    }
     TableKey k;
-    k.db_path = dt.ParentCatalog().GetAttached().GetStorageManager().GetDBPath();
-    k.schema = dt.schema.name;
-    k.table = dt.name;
+    k.db_path = std::move(db_path);
+    k.schema = dt->schema.name;
+    k.table = dt->name;
+    out.push_back(std::move(k));
+}
+
+void RecordSchemaTableKey(const SchemaCatalogEntry &schema, const std::string &table_name,
+                          std::vector<TableKey> &out, bool *unresolved_out = nullptr) {
+    std::string db_path;
+    if (!TryGetDuckStorageDbPath(
+            const_cast<AttachedDatabase &>(schema.ParentCatalog().GetAttached()), db_path)) {
+        if (unresolved_out) {
+            *unresolved_out = true;
+        }
+        return;
+    }
+    TableKey k;
+    k.db_path = std::move(db_path);
+    k.schema = schema.name;
+    k.table = table_name;
     out.push_back(std::move(k));
 }
 
 void CollectDmlTargetTables(const LogicalOperator &op, std::vector<TableKey> &out) {
     switch (op.type) {
     case LogicalOperatorType::LOGICAL_INSERT:
-        RecordTableKey(op.Cast<LogicalInsert>().table, out);
+        RecordTableKey(static_cast<const LogicalInsert &>(op).table, out);
         break;
     case LogicalOperatorType::LOGICAL_UPDATE:
-        RecordTableKey(op.Cast<LogicalUpdate>().table, out);
+        RecordTableKey(static_cast<const LogicalUpdate &>(op).table, out);
         break;
     case LogicalOperatorType::LOGICAL_DELETE:
-        RecordTableKey(op.Cast<LogicalDelete>().table, out);
+        RecordTableKey(static_cast<const LogicalDelete &>(op).table, out);
         break;
     case LogicalOperatorType::LOGICAL_CREATE_TABLE: {
-        const auto &ct = op.Cast<LogicalCreateTable>();
+        const auto &ct = static_cast<const LogicalCreateTable &>(op);
         if (ct.info) {
-            TableKey k;
-            k.db_path = ct.schema.ParentCatalog().GetAttached().GetStorageManager().GetDBPath();
-            k.schema = ct.schema.name;
-            k.table = ct.info->Base().table;
-            out.push_back(std::move(k));
+            RecordSchemaTableKey(ct.schema, ct.info->Base().table, out);
         }
         break;
     }
@@ -449,55 +466,71 @@ void CollectDmlTargetTables(const LogicalOperator &op, std::vector<TableKey> &ou
     }
 }
 
-void CollectPhysicalDmlTargetTables(const PhysicalOperator &op, std::vector<TableKey> &out) {
+void CollectPhysicalDmlTargetTables(ClientContext &context, const PhysicalOperator &op,
+                                    int &all_duck_catalogs_state, std::vector<TableKey> &out,
+                                    bool &saw_unresolved_dml) {
+    auto ensure_all_duck_catalogs = [&]() -> bool {
+        if (all_duck_catalogs_state < 0) {
+            all_duck_catalogs_state = AllAttachedCatalogsAreDuckCatalogs(context) ? 1 : 0;
+        }
+        return all_duck_catalogs_state == 1;
+    };
     switch (op.type) {
     case PhysicalOperatorType::INSERT:
     case PhysicalOperatorType::CREATE_TABLE_AS: {
-        const auto *ins = dynamic_cast<const PhysicalInsert *>(&op);
-        if (ins != nullptr) {
-            if (ins->insert_table) {
-                RecordTableKey(*ins->insert_table, out);
-            } else if (ins->schema && ins->info) {
-                TableKey k;
-                k.db_path =
-                    const_cast<AttachedDatabase &>(ins->schema->ParentCatalog().GetAttached()).GetStorageManager().GetDBPath();
-                k.schema = ins->schema->name;
-                k.table = ins->info->Base().table;
-                out.push_back(std::move(k));
-            }
+        if (!ensure_all_duck_catalogs()) {
+            saw_unresolved_dml = true;
+            break;
+        }
+        const auto &ins = static_cast<const PhysicalInsert &>(op);
+        if (ins.insert_table) {
+            RecordTableKey(*ins.insert_table, out);
+        } else if (ins.schema && ins.info) {
+            RecordSchemaTableKey(*ins.schema, ins.info->Base().table, out, &saw_unresolved_dml);
+        } else {
+            saw_unresolved_dml = true;
         }
         break;
     }
     case PhysicalOperatorType::BATCH_INSERT:
     case PhysicalOperatorType::BATCH_CREATE_TABLE_AS: {
-        const auto *bins = dynamic_cast<const PhysicalBatchInsert *>(&op);
-        if (bins != nullptr) {
-            if (bins->insert_table) {
-                RecordTableKey(*bins->insert_table, out);
-            } else if (bins->schema && bins->info) {
-                TableKey k;
-                k.db_path =
-                    const_cast<AttachedDatabase &>(bins->schema->ParentCatalog().GetAttached()).GetStorageManager().GetDBPath();
-                k.schema = bins->schema->name;
-                k.table = bins->info->Base().table;
-                out.push_back(std::move(k));
-            }
+        if (!ensure_all_duck_catalogs()) {
+            saw_unresolved_dml = true;
+            break;
+        }
+        const auto &bins = static_cast<const PhysicalBatchInsert &>(op);
+        if (bins.insert_table) {
+            RecordTableKey(*bins.insert_table, out);
+        } else if (bins.schema && bins.info) {
+            RecordSchemaTableKey(*bins.schema, bins.info->Base().table, out, &saw_unresolved_dml);
+        } else {
+            saw_unresolved_dml = true;
         }
         break;
     }
     case PhysicalOperatorType::UPDATE:
-        RecordTableKey(op.Cast<PhysicalUpdate>().tableref, out);
+        if (!ensure_all_duck_catalogs()) {
+            saw_unresolved_dml = true;
+        } else {
+            RecordTableKey(static_cast<const PhysicalUpdate &>(op).tableref, out);
+        }
         break;
     case PhysicalOperatorType::DELETE_OPERATOR:
-        RecordTableKey(op.Cast<PhysicalDelete>().tableref, out);
+        if (!ensure_all_duck_catalogs()) {
+            saw_unresolved_dml = true;
+        } else {
+            RecordTableKey(static_cast<const PhysicalDelete &>(op).tableref, out);
+        }
         break;
     case PhysicalOperatorType::EXECUTE:
-        CollectPhysicalDmlTargetTables(op.Cast<PhysicalExecute>().plan, out);
+        CollectPhysicalDmlTargetTables(context, static_cast<const PhysicalExecute &>(op).plan,
+                                       all_duck_catalogs_state, out, saw_unresolved_dml);
         return;
     case PhysicalOperatorType::PREPARE: {
-        const auto &prep = op.Cast<PhysicalPrepare>();
+        const auto &prep = static_cast<const PhysicalPrepare &>(op);
         if (prep.prepared && prep.prepared->physical_plan) {
-            CollectPhysicalDmlTargetTables(prep.prepared->physical_plan->Root(), out);
+            CollectPhysicalDmlTargetTables(context, prep.prepared->physical_plan->Root(),
+                                           all_duck_catalogs_state, out, saw_unresolved_dml);
         }
         return;
     }
@@ -506,7 +539,8 @@ void CollectPhysicalDmlTargetTables(const PhysicalOperator &op, std::vector<Tabl
     }
     const auto kids = op.GetChildren();
     for (size_t i = 0; i < kids.size(); ++i) {
-        CollectPhysicalDmlTargetTables(kids[i].get(), out);
+        CollectPhysicalDmlTargetTables(context, kids[i].get(), all_duck_catalogs_state, out,
+                                       saw_unresolved_dml);
     }
 }
 
@@ -583,11 +617,10 @@ bool IsTableEligibleForFastGpuStorePlan(DuckTableEntry &dt) {
     if (!WritableResidentCacheEnabled()) {
         return false;
     }
-    auto &manager = attached.GetStorageManager();
-    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-        manager.InMemory()) {
+    if (!IsPersistentSingleFileStorage(attached)) {
         return false;
     }
+    auto &manager = attached.GetStorageManager();
     DataTable &storage = dt.GetStorage();
     const std::string db_path = manager.GetDBPath();
     const TableKey k{db_path, dt.schema.name, dt.name};
@@ -640,9 +673,12 @@ TableMvccSnapshot CheckTableMvccForResidentCache(ClientContext &ctx, DuckTableEn
     }
 
     auto &attached = dt.ParentCatalog().GetAttached();
+    const bool is_sf = HasSingleFileStorageManager(attached);
+    if (!is_sf) {
+        return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
+    }
     auto &manager = attached.GetStorageManager();
-    const bool is_sf = (dynamic_cast<SingleFileStorageManager *>(&manager) != nullptr);
-    const bool persistent_loaded = is_sf && manager.IsLoaded() && !manager.InMemory();
+    const bool persistent_loaded = IsPersistentSingleFileStorage(attached);
     const idx_t wal_size = persistent_loaded ? manager.GetWALSize() : 0;
     const std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt);
     const uint64_t total_rows = static_cast<uint64_t>(storage.GetTotalRows());
@@ -693,8 +729,7 @@ TableMvccSnapshot CheckTableMvccForResidentCache(ClientContext &ctx, DuckTableEn
         return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
     }
 
-    DuckTransactionManager *tx_mgr =
-        dynamic_cast<DuckTransactionManager *>(&TransactionManager::Get(attached));
+    DuckTransactionManager *tx_mgr = TryAsDuckTransactionManager(TransactionManager::Get(attached));
     const idx_t wal_before = wal_size;
     const uint64_t total_rows_before = total_rows;
     const idx_t cat_ver_before = tx_mgr ? tx_mgr->GetCatalogVersion(tx) : 0;
@@ -966,8 +1001,8 @@ void HandleDmlOrDdlCacheBarrier(ClientContext &context, const LogicalOperator *p
         stmt_type == StatementType::DETACH_STATEMENT) {
         std::string active_db_path;
         try {
-            active_db_path =
-                Catalog::GetCatalog(context, INVALID_CATALOG).GetAttached().GetStorageManager().GetDBPath();
+            auto &attached = Catalog::GetCatalog(context, INVALID_CATALOG).GetAttached();
+            TryGetDuckStorageDbPath(attached, active_db_path);
         } catch (...) {
             active_db_path.clear();
         }
@@ -977,8 +1012,15 @@ void HandleDmlOrDdlCacheBarrier(ClientContext &context, const LogicalOperator *p
 
 void HandlePreparedDmlCacheBarrier(ClientContext &context, const PhysicalOperator &root,
                                    StatementType stmt_type) {
+    int all_duck_catalogs_state = -1;
     std::vector<TableKey> targets;
-    CollectPhysicalDmlTargetTables(root, targets);
+    bool saw_unresolved_dml = false;
+    CollectPhysicalDmlTargetTables(context, root, all_duck_catalogs_state, targets,
+                                   saw_unresolved_dml);
+    if (saw_unresolved_dml) {
+        InvalidateGpuDatabaseCache(std::string());
+        return;
+    }
     if (!targets.empty()) {
         for (size_t i = 0; i < targets.size(); ++i) {
             InvalidateGpuTableCache(targets[i].db_path, targets[i].schema, targets[i].table);
@@ -988,6 +1030,7 @@ void HandlePreparedDmlCacheBarrier(ClientContext &context, const PhysicalOperato
     if (stmt_type == StatementType::INSERT_STATEMENT ||
         stmt_type == StatementType::UPDATE_STATEMENT ||
         stmt_type == StatementType::DELETE_STATEMENT ||
+        stmt_type == StatementType::CREATE_STATEMENT ||
         stmt_type == StatementType::ALTER_STATEMENT ||
         stmt_type == StatementType::DROP_STATEMENT ||
         stmt_type == StatementType::COPY_STATEMENT ||

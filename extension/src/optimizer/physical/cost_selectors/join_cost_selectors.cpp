@@ -9,6 +9,7 @@
 #include "optimizer/physical/physical_plan_selector.hpp"
 
 #include "common/duckdb_type_bridge.hpp"
+#include "compat/duckdb_host_cast.hpp"
 #include "optimizer/cost/gpu_cost_profile.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/gpu_cost_model.hpp"
@@ -48,11 +49,12 @@ std::shared_ptr<TzdbTableHandle> ResolveMultiRgTzdbForScan(const ExecNode *scan,
     }
     std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan->bind_data.get());
     if (!tz) {
-        const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(scan->bind_data.get());
-        if (ts != nullptr && ts->table.IsDuckTable()) {
-            DuckTableEntry &dt = const_cast<TableCatalogEntry &>(ts->table).Cast<DuckTableEntry>();
-            tz = client_ctx ? TzdbRegistry::Instance().FindForDuckTable(*client_ctx, dt)
-                            : TzdbRegistry::Instance().FindForDuckTable(dt);
+        const TableScanBindData *ts =
+            TryAsTableScanBindData(scan->table_function, scan->bind_data.get());
+        if (DuckTableEntry *dt =
+                ts ? TryAsDuckTableEntry(&const_cast<TableCatalogEntry &>(ts->table)) : nullptr) {
+            tz = client_ctx ? TzdbRegistry::Instance().FindForDuckTable(*client_ctx, *dt)
+                            : TzdbRegistry::Instance().FindForDuckTable(*dt);
         }
     }
     if (!tz || tz->rg_count() < 2u || tz->total_rows() == 0ULL) {

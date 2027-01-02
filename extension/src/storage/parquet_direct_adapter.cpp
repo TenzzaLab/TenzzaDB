@@ -7,6 +7,7 @@
 
 #include "storage/parquet_direct_adapter.hpp"
 
+#include "compat/duckdb_host_cast.hpp"
 #include "storage/local_file_metadata_cache.hpp"
 #include "storage/parquet_skip_index.hpp"
 
@@ -1200,8 +1201,7 @@ bool ParquetBindEligibilityCheck(const MultiFileBindData &bind_data,
          bind_data.reader_bind.filename_idx.GetIndex() < VIRTUAL_COLUMN_START);
 
     if (bind_data.initial_reader) {
-        const ParquetReader *pr =
-            dynamic_cast<const ParquetReader *>(bind_data.initial_reader.get());
+        const ParquetReader *pr = TryAsParquetReader(bind_data.initial_reader.get());
         if (pr) {
             if (pr->parquet_options.encryption_config != nullptr) { req.encrypted = true; }
             if (pr->parquet_options.file_row_number) { req.has_file_row_number_column = true; }

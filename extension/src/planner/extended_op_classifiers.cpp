@@ -10,6 +10,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "abi/m6_longtail_loader.hpp"
+#include "compat/duckdb_host_cast.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_ast_analysis.hpp"
@@ -1660,11 +1661,10 @@ std::shared_ptr<TzdbTableHandle> ResolvePlannerTzdbForScan(const ExecNode &scan_
     std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan_node.bind_data.get());
     if (!tz) {
         const TableScanBindData *ts =
-            dynamic_cast<const TableScanBindData *>(scan_node.bind_data.get());
-        if (ts != nullptr && ts->table.IsDuckTable()) {
-            DuckTableEntry &dt =
-                const_cast<TableCatalogEntry &>(ts->table).Cast<DuckTableEntry>();
-            tz = TzdbRegistry::Instance().FindForDuckTable(dt);
+            TryAsTableScanBindData(scan_node.table_function, scan_node.bind_data.get());
+        if (DuckTableEntry *dt =
+                ts ? TryAsDuckTableEntry(&const_cast<TableCatalogEntry &>(ts->table)) : nullptr) {
+            tz = TzdbRegistry::Instance().FindForDuckTable(*dt);
         }
     }
     return tz;
