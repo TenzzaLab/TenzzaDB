@@ -183,6 +183,8 @@ struct EngineSingletonState {
     std::atomic<const TenzzaLocalDictWeightsAPI *> cached_local_dict_api;
     std::atomic<bool> local_dict_api_resolved;
     uint64_t reset_epoch;
+    bool has_cached_device_info;
+    TenzzaDeviceInfo cached_device_info;
 
     EngineSingletonState()
         : handle(nullptr),
@@ -210,7 +212,10 @@ struct EngineSingletonState {
           tzdb_api_resolved(false),
           cached_local_dict_api(nullptr),
           local_dict_api_resolved(false),
-          reset_epoch(0u) {}
+          reset_epoch(0u),
+          has_cached_device_info(false) {
+        std::memset(&cached_device_info, 0, sizeof(cached_device_info));
+    }
 
     ~EngineSingletonState() {
         std::shared_future<bool> fut;
@@ -353,17 +358,10 @@ bool EnsureEngineLibraryLoadedUnderExecLock(EngineSingletonState &ws) {
             }
             continue;
         }
-        EngineDeviceProbeFn probe_fn =
-            ResolveSymFromHandle<EngineDeviceProbeFn>(loaded, "tenzza_device_available");
         EnginePrimAbiVersionFn abi_fn =
             ResolveSymFromHandle<EnginePrimAbiVersionFn>(loaded, "tenzza_prim_abi_version");
-        if (probe_fn == nullptr) {
-            saw_abi_mismatch = true;
-            mismatch_err = "Engine library at '" + lib_path +
-                           "' is missing required core symbol 'tenzza_device_available'";
-            dlclose(loaded);
-            continue;
-        }
+        EngineDeviceProbeFn probe_fn =
+            ResolveSymFromHandle<EngineDeviceProbeFn>(loaded, "tenzza_device_available");
         if (abi_fn == nullptr) {
             saw_abi_mismatch = true;
             mismatch_err = "Engine library at '" + lib_path +
@@ -378,6 +376,14 @@ bool EnsureEngineLibraryLoadedUnderExecLock(EngineSingletonState &ws) {
             mismatch_err = "Engine library ABI mismatch at '" + lib_path + "': expected v" +
                            std::to_string(TENZZA_ABI_VERSION) + ", found v" +
                            std::to_string(found_abi);
+            dlclose(loaded);
+            continue;
+        }
+        if (probe_fn == nullptr) {
+            saw_abi_mismatch = true;
+            mismatch_abi = found_abi;
+            mismatch_err = "Engine library at '" + lib_path +
+                           "' is missing required core symbol 'tenzza_device_available'";
             dlclose(loaded);
             continue;
         }
@@ -467,6 +473,7 @@ bool RunWarmEngineSyncImpl(int32_t device_index, string &error) {
 
     EngineDeviceProbeFn probe_fn = nullptr;
     EngineDeviceCountFn count_fn = nullptr;
+    EngineDeviceInfoFn info_fn = nullptr;
     EngineColumnStoreGetterFn store_getter_fn = nullptr;
     {
         std::lock_guard<std::mutex> guard(ws.lock);
@@ -476,6 +483,7 @@ bool RunWarmEngineSyncImpl(int32_t device_index, string &error) {
         }
         probe_fn = ws.probe_fn;
         count_fn = ws.count_fn;
+        info_fn = ws.info_fn;
         store_getter_fn = ws.store_getter_fn;
     }
 
@@ -498,6 +506,14 @@ bool RunWarmEngineSyncImpl(int32_t device_index, string &error) {
             dev_count = queried;
         }
     }
+    TenzzaDeviceInfo queried_info;
+    std::memset(&queried_info, 0, sizeof(queried_info));
+    bool got_device_info = false;
+    if (ok && info_fn != nullptr) {
+        if (info_fn(device_index, &queried_info) == TENZZA_OK) {
+            got_device_info = true;
+        }
+    }
     const TenzzaColumnStoreAPI *sapi =
         (ok && store_getter_fn != nullptr) ? store_getter_fn() : nullptr;
 
@@ -506,6 +522,10 @@ bool RunWarmEngineSyncImpl(int32_t device_index, string &error) {
         if (!ws.store_api_resolved && sapi != nullptr) {
             ws.cached_store_api.store(sapi, std::memory_order_release);
             ws.store_api_resolved = true;
+        }
+        if (got_device_info) {
+            ws.cached_device_info = queried_info;
+            ws.has_cached_device_info = true;
         }
         ws.warm_probed = true;
         ws.warm_ok = true;
@@ -558,7 +578,33 @@ std::string ResolveTenzzaEngineCacheDir() {
             return cand;
         }
     }
-    return "/tmp/tenzza-" + std::to_string(static_cast<unsigned long>(::geteuid())) + "/engines";
+    const std::string tmp_root =
+        "/tmp/tenzza-" + std::to_string(static_cast<unsigned long>(::geteuid()));
+    struct stat lst;
+    if (::lstat(tmp_root.c_str(), &lst) == 0) {
+        // Fail closed if /tmp/tenzza-<uid> is a symlink, owned by another user,
+        // or group/world-writable.
+        if (!S_ISDIR(lst.st_mode) || lst.st_uid != ::geteuid() || (lst.st_mode & 0022) != 0 ||
+            ::access(tmp_root.c_str(), W_OK | X_OK) != 0) {
+            return std::string();
+        }
+        const std::string tmp_engines = tmp_root + "/engines";
+        struct stat eng_lst;
+        if (::lstat(tmp_engines.c_str(), &eng_lst) == 0) {
+            if (!S_ISDIR(eng_lst.st_mode) || eng_lst.st_uid != ::geteuid() ||
+                (eng_lst.st_mode & 0022) != 0 ||
+                ::access(tmp_engines.c_str(), W_OK | X_OK) != 0) {
+                return std::string();
+            }
+        } else if (errno != ENOENT) {
+            return std::string();
+        }
+        return tmp_engines;
+    }
+    if (errno == ENOENT && ::access("/tmp", W_OK | X_OK) == 0) {
+        return tmp_root + "/engines";
+    }
+    return std::string();
 #else
     return std::string();
 #endif
@@ -751,6 +797,8 @@ void ResetFailedEngineLoaders() {
             ws.tzdb_api_resolved.store(false, std::memory_order_release);
             ws.cached_local_dict_api.store(nullptr, std::memory_order_release);
             ws.local_dict_api_resolved.store(false, std::memory_order_release);
+            ws.has_cached_device_info = false;
+            std::memset(&ws.cached_device_info, 0, sizeof(ws.cached_device_info));
         } else {
             if (!ws.warm_ok) {
                 ws.warm_probed = false;
@@ -810,6 +858,8 @@ void ReloadEngineLoaderForTesting() {
         ws.tzdb_api_resolved.store(false, std::memory_order_release);
         ws.cached_local_dict_api.store(nullptr, std::memory_order_release);
         ws.local_dict_api_resolved.store(false, std::memory_order_release);
+        ws.has_cached_device_info = false;
+        std::memset(&ws.cached_device_info, 0, sizeof(ws.cached_device_info));
     }
 #endif
     InvokeRegisteredResetCallbacks();
@@ -823,10 +873,16 @@ EngineLoadDiagnostics GetEngineLoadDiagnostics() {
     std::lock_guard<std::mutex> guard(ws.lock);
     diag.state = ws.load_state;
     diag.library_loaded = ws.library_loaded;
+    diag.has_device_info = ws.has_cached_device_info;
     diag.loaded_abi_major = ws.loaded_abi_major;
     diag.loaded_abi_minor = ws.loaded_abi_minor;
     diag.loaded_path = ws.path;
     diag.error_message = !ws.load_error.empty() ? ws.load_error : ws.warm_error;
+    if (ws.has_cached_device_info) {
+        diag.backend_kind = ws.cached_device_info.backend_kind;
+        diag.total_vram_bytes = ws.cached_device_info.total_vram_bytes;
+        diag.device_name = std::string(ws.cached_device_info.name);
+    }
 #endif
     return diag;
 }
@@ -836,6 +892,66 @@ std::string GetLoadedEngineLibraryPath() {
     auto &ws = GetEngineSingleton();
     std::lock_guard<std::mutex> guard(ws.lock);
     return ws.library_loaded ? ws.path : std::string();
+#else
+    return std::string();
+#endif
+}
+
+bool TryGetCachedEngineDeviceInfo(TenzzaDeviceInfo &out) {
+    std::memset(&out, 0, sizeof(out));
+#if defined(__linux__) || defined(__APPLE__)
+    auto &ws = GetEngineSingleton();
+    std::lock_guard<std::mutex> guard(ws.lock);
+    if (!ws.has_cached_device_info) {
+        return false;
+    }
+    out = ws.cached_device_info;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void CacheEngineDeviceInfoIfLoaded(int32_t device_index) {
+#if defined(__linux__) || defined(__APPLE__)
+    auto &ws = GetEngineSingleton();
+    EngineDeviceInfoFn fn = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(ws.lock);
+        if (!ws.library_loaded || ws.has_cached_device_info || ws.info_fn == nullptr) {
+            return;
+        }
+        fn = ws.info_fn;
+    }
+    TenzzaDeviceInfo info;
+    std::memset(&info, 0, sizeof(info));
+    if (fn(device_index, &info) == TENZZA_OK) {
+        std::lock_guard<std::mutex> guard(ws.lock);
+        if (ws.library_loaded) {
+            ws.cached_device_info = info;
+            ws.has_cached_device_info = true;
+        }
+    }
+#else
+    (void)device_index;
+#endif
+}
+
+std::string FindExistingLocalEngineLibrary() {
+#if defined(__linux__) || defined(__APPLE__)
+#ifdef TENZZA_EMBEDDED_ENGINE
+    return std::string("<embedded>");
+#else
+    const std::vector<std::string> candidates = EngineLibraryCandidates(false);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        struct stat st;
+        if (::stat(candidates[i].c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+            ::access(candidates[i].c_str(), R_OK) == 0) {
+            return candidates[i];
+        }
+    }
+    return std::string();
+#endif
 #else
     return std::string();
 #endif
@@ -1015,7 +1131,18 @@ bool NativeEngineBackend::QueryDeviceInfo(int32_t device_index, TenzzaDeviceInfo
     if (fn == nullptr) {
         return false;
     }
-    return fn(device_index, &info_out) == TENZZA_OK;
+    if (fn(device_index, &info_out) != TENZZA_OK) {
+        return false;
+    }
+    {
+        auto &ws = GetEngineSingleton();
+        std::lock_guard<std::mutex> guard(ws.lock);
+        if (ws.library_loaded) {
+            ws.cached_device_info = info_out;
+            ws.has_cached_device_info = true;
+        }
+    }
+    return true;
 #else
     (void)device_index;
     return false;

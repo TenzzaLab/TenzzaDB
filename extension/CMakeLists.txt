@@ -10,6 +10,7 @@ if(NOT "${TENZZA_EXTENSION_NAME}" MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")
 endif()
 
 option(TENZZA_EMBED_ENGINE "Statically embed libtenzza_engine inside the loadable extension" OFF)
+option(TENZZA_DEFAULT_AUTO_DOWNLOAD "Automatically download and verify the GPU compute engine by default" ON)
 set(TENZZA_ENGINE_STATIC_LIB "" CACHE FILEPATH "Path to libtenzza_engine_static.a")
 set(TENZZA_EMBED_BACKEND "AUTO" CACHE STRING "Embedded backend: AUTO|CUDA|ROCM|METAL")
 set_property(CACHE TENZZA_EMBED_BACKEND PROPERTY STRINGS AUTO CUDA ROCM HIP METAL)
@@ -80,12 +81,19 @@ if((DUCKDB_MAJOR_VERSION GREATER 1) OR
   set(_tenzza_is_duckdb_15_plus ON)
 endif()
 
+set(_tenzza_default_auto_download_def 0)
+if(TENZZA_DEFAULT_AUTO_DOWNLOAD)
+  set(_tenzza_default_auto_download_def 1)
+endif()
+
 # Compile all core translation units once into a PIC OBJECT library shared by
 # tenzza_extension (static) and ${TENZZA_EXTENSION_NAME}_loadable_extension (.duckdb_extension).
 # On POSIX, only src/tenzza_extension.cpp differs between static and loadable builds.
 if(NOT WIN32)
   add_library(tenzza_core_objs OBJECT ${TENZZA_CORE_SOURCES})
   set_target_properties(tenzza_core_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(tenzza_core_objs PRIVATE
+      TENZZA_DEFAULT_AUTO_DOWNLOAD=${_tenzza_default_auto_download_def})
   if(_tenzza_is_duckdb_130)
     target_compile_definitions(tenzza_core_objs PRIVATE TENZZA_PACKED_VARCHAR_130=1)
   endif()
@@ -101,6 +109,8 @@ else()
 endif()
 
 add_library(${EXTENSION_NAME} STATIC ${_tenzza_target_sources})
+target_compile_definitions(${EXTENSION_NAME} PRIVATE
+    TENZZA_DEFAULT_AUTO_DOWNLOAD=${_tenzza_default_auto_download_def})
 
 if(_tenzza_is_duckdb_130)
   target_compile_definitions(${EXTENSION_NAME} PRIVATE TENZZA_PACKED_VARCHAR_130=1)
@@ -137,6 +147,7 @@ if(TENZZA_EMBED_ENGINE)
   target_compile_definitions(${_tenzza_loadable_target} PRIVATE TENZZA_EMBEDDED_ENGINE=1)
 endif()
 target_compile_definitions(${_tenzza_loadable_target} PRIVATE
+    TENZZA_DEFAULT_AUTO_DOWNLOAD=${_tenzza_default_auto_download_def}
     TENZZA_EXTENSION_NAME_IDENT=${TENZZA_EXTENSION_NAME}
     TENZZA_EXTENSION_NAME_STR="${TENZZA_EXTENSION_NAME}")
 target_link_libraries(${_tenzza_loadable_target} duckdb_mbedtls)

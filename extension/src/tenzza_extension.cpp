@@ -4,6 +4,7 @@
 #include "tenzza_extension.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_optimizer_hook.hpp"
+#include "abi/engine_installer.hpp"
 #include "abi/engine_loader.hpp"
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -311,6 +312,7 @@ static void LoadTenzza(DatabaseInstance &database) {
     con.BeginTransaction();
     RegisterTenzzaPlanFunctions(con);
     tenzza::RegisterTenzzaStatusFunction(con);
+    tenzza::RegisterTenzzaEngineInstallerFunctions(con);
     tenzza::RegisterTenzzaSchedulerStatsFunction(con);
     tenzza::RegisterTenzzaStorageStatsFunction(con);
     tenzza::RegisterTenzzaExplainAnalyzeFunctions(con);

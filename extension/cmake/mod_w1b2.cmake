@@ -3,6 +3,7 @@
 
 set(TENZZA_ENGINE_LOADER_SOURCES
   src/abi/engine_loader.cpp
+  src/abi/engine_installer.cpp
   src/abi/embedded_symbol_table.cpp
   src/abi/local_dict_weights_bridge.cpp
 )

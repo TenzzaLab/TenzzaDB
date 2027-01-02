@@ -34,17 +34,22 @@ enum class EngineLoadState : uint8_t {
     NO_GPU_DEVICE = 2,
     ENGINE_NOT_INSTALLED = 3,
     ENGINE_ABI_MISMATCH = 4,
-    DRIVER_UNSUPPORTED = 5
+    DRIVER_UNSUPPORTED = 5,
+    ENGINE_DOWNLOAD_FAILED = 6
 };
 
 struct EngineLoadDiagnostics {
     EngineLoadState state;
     bool embedded_mode;
     bool library_loaded;
+    bool has_device_info;
     uint32_t expected_abi_major;
     uint32_t expected_abi_minor;
     uint32_t loaded_abi_major;
     uint32_t loaded_abi_minor;
+    int32_t backend_kind;
+    uint64_t total_vram_bytes;
+    std::string device_name;
     std::string loaded_path;
     std::string error_message;
 
@@ -52,10 +57,13 @@ struct EngineLoadDiagnostics {
         : state(EngineLoadState::UNPROBED),
           embedded_mode(false),
           library_loaded(false),
+          has_device_info(false),
           expected_abi_major(TENZZA_ABI_VERSION),
           expected_abi_minor(TENZZA_ABI_MINOR),
           loaded_abi_major(0u),
-          loaded_abi_minor(0u) {}
+          loaded_abi_minor(0u),
+          backend_kind(TENZZA_BACKEND_UNKNOWN),
+          total_vram_bytes(0u) {}
 };
 
 // Returns true iff this extension was compiled with TENZZA_EMBEDDED_ENGINE.
@@ -125,6 +133,18 @@ EngineLoadDiagnostics GetEngineLoadDiagnostics();
 // Observer-safe path of the currently loaded engine library (empty if not loaded;
 // "<embedded>" when activated in embedded mode). NEVER triggers dlopen.
 std::string GetLoadedEngineLibraryPath();
+
+// Strictly observer-safe read of cached TenzzaDeviceInfo from the last successful device probe.
+// NEVER triggers dlopen or GPU driver initialization.
+bool TryGetCachedEngineDeviceInfo(TenzzaDeviceInfo &out);
+
+// Populates the cached TenzzaDeviceInfo ONLY if the engine library is already loaded in-process.
+// NEVER triggers dlopen when the engine is not loaded.
+void CacheEngineDeviceInfoIfLoaded(int32_t device_index);
+
+// Passive filesystem check (::access R_OK only; ZERO dlopen / GPU / network) returning the first
+// existing readable sidecar library path along the discovery order, or empty string if none exists.
+std::string FindExistingLocalEngineLibrary();
 
 // Resolves the writable per-user engine cache directory in order:
 //   1. $TENZZA_CACHE_DIR/engines

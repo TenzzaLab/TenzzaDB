@@ -2,6 +2,7 @@
 // Original code: Apache-2.0. Prepared companion rebinding: MITNAR-1.0, TenzzaLab 2026.
 #include "tenzza_optimizer_hook.hpp"
 
+#include "abi/engine_installer.hpp"
 #include "abi/engine_loader.hpp"
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -86,6 +87,8 @@ constexpr const char *TENZZA_LAST_PROFILE_JSON_FUNCTION = "tenzza_last_profile_j
 constexpr const char *TENZZA_LAST_PROFILE_TEXT_FUNCTION = "tenzza_last_profile_text";
 constexpr const char *TENZZA_MEMORY_STATS_FUNCTION = "tenzza_memory_stats";
 constexpr const char *TENZZA_ADMISSION_STATS_FUNCTION = "tenzza_admission_stats";
+constexpr const char *TENZZA_INSTALL_ENGINE_FUNCTION = "tenzza_install_engine";
+constexpr const char *TENZZA_ENGINE_INFO_FUNCTION = "tenzza_engine_info";
 
 bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op);
 
@@ -239,57 +242,6 @@ bool PlanHasGpuEligibleCandidate(const LogicalOperator &op, bool strict_gpu_requ
     return scan.has_data_scan || (scan.has_inline_rows && scan.has_analytical_op);
 }
 
-bool HasGpuHardwareNode() {
-#if defined(__linux__)
-    return (::access("/dev/kfd", F_OK) == 0) ||
-           (::access("/dev/nvidiactl", F_OK) == 0) ||
-           (::access("/dev/nvidia0", F_OK) == 0) ||
-           (::access("/dev/dxg", F_OK) == 0);
-#elif defined(__APPLE__) && defined(__aarch64__)
-    return true;
-#else
-    return false;
-#endif
-}
-
-TenzzaSupportDecision ClassifyGpuUnavailableDecision(const string &norm_device,
-                                                     bool allow_auto_download) {
-    if (norm_device == "cpu") {
-        return TenzzaSupportDecision(false, TenzzaSupportCode::BACKEND_UNAVAILABLE,
-                                     "requested GPU device is unavailable (cpu)");
-    }
-    if (!HasGpuHardwareNode()) {
-        return TenzzaSupportDecision(false, TenzzaSupportCode::NO_GPU_DEVICE,
-                                     "no GPU hardware device detected (" + norm_device + ")");
-    }
-    const EngineLoadDiagnostics load_diag = GetEngineLoadDiagnostics();
-    if (load_diag.state == EngineLoadState::ENGINE_ABI_MISMATCH) {
-        string msg = load_diag.error_message.empty()
-                         ? ("loaded engine library has an incompatible ABI (" + norm_device + ")")
-                         : load_diag.error_message;
-        return TenzzaSupportDecision(false, TenzzaSupportCode::ENGINE_ABI_MISMATCH,
-                                     std::move(msg));
-    }
-    if (!IsAnalyticalEngineLoadedNow() && !NativeEngineBackend::IsEngineLoadedNow()) {
-        string msg = string("GPU device detected, but ") + TenzzaEngineLibraryFileName() +
-                     " is not installed (" + norm_device + ")";
-        if (!allow_auto_download) {
-            msg += " (auto-download disabled)";
-        }
-        return TenzzaSupportDecision(false, TenzzaSupportCode::ENGINE_NOT_INSTALLED,
-                                     std::move(msg));
-    }
-    const auto &api = GetNativeAnalyticalApi();
-    if (!api.HasAllNativeAnalyticalSymbols()) {
-        return TenzzaSupportDecision(
-            false, TenzzaSupportCode::ENGINE_ABI_MISMATCH,
-            "loaded engine library is missing required analytical ABI symbols (" + norm_device +
-                ")");
-    }
-    return TenzzaSupportDecision(false, TenzzaSupportCode::DRIVER_UNSUPPORTED,
-                                 "GPU driver or device probe failed (" + norm_device + ")");
-}
-
 bool IsPreparedPolicyBarrier(StatementType type) {
     return type != StatementType::SELECT_STATEMENT && type != StatementType::PREPARE_STATEMENT &&
            type != StatementType::EXECUTE_STATEMENT && type != StatementType::EXPLAIN_STATEMENT;
@@ -341,6 +293,8 @@ bool PlanContainsStatusFunction(const LogicalOperator &op) {
             get.function.name == TENZZA_PLAN_JSON_FUNCTION ||
             get.function.name == TENZZA_MEMORY_STATS_FUNCTION ||
             get.function.name == TENZZA_ADMISSION_STATS_FUNCTION ||
+            get.function.name == TENZZA_INSTALL_ENGINE_FUNCTION ||
+            get.function.name == TENZZA_ENGINE_INFO_FUNCTION ||
             IsAdminUtilityTableFunction(get.function.name)) {
             return true;
         }
@@ -386,6 +340,8 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
             scan.function.name == TENZZA_PLAN_JSON_FUNCTION ||
             scan.function.name == TENZZA_MEMORY_STATS_FUNCTION ||
             scan.function.name == TENZZA_ADMISSION_STATS_FUNCTION ||
+            scan.function.name == TENZZA_INSTALL_ENGINE_FUNCTION ||
+            scan.function.name == TENZZA_ENGINE_INFO_FUNCTION ||
             IsAdminUtilityTableFunction(scan.function.name) ||
             (scan.function.name == TENZZA_SCAN_TZDB_FUNCTION &&
              !IsCompanionFallbackTzdbBindData(scan.bind_data.get()))) {
@@ -713,7 +669,8 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
         SanitizeTzdbShellScanStatistics(input.context, target, saw_tzdb_scan, saw_non_tzdb_scan,
                                         first_tzdb);
     }
-    if (!TenzzaHookEnabledForConnection(input.context)) {
+    if (!TenzzaHookEnabledForConnection(input.context) ||
+        IsEngineInstallerActiveOnCurrentThread()) {
         return;
     }
     auto state = GetOrCreateTenzzaState(input.context);
@@ -767,38 +724,6 @@ void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &
     for (size_t i = 0; i < op->children.size(); ++i) {
         RewriteRemainingTzdbScans(ctx, op->children[i]);
     }
-}
-
-bool TryParseValidGpuDeviceId(const string &norm_device, int32_t &dev_id_out) {
-    dev_id_out = 0;
-    if (norm_device == "cpu") {
-        return false;
-    }
-    if (norm_device == "auto" || norm_device == "gpu") {
-        int32_t count = 0;
-        const auto &api = GetNativeAnalyticalApi();
-        if (!api.device_count || api.device_count(&count) != 0 || count <= 0) {
-            return false;
-        }
-        dev_id_out = 0;
-        return true;
-    }
-    const size_t colon = norm_device.find(':');
-    if (colon == string::npos || colon + 1 >= norm_device.size()) {
-        return false;
-    }
-    char *end = nullptr;
-    const long parsed = std::strtol(norm_device.c_str() + colon + 1, &end, 10);
-    if (!end || *end != '\0' || parsed < 0 || parsed > 1024) {
-        return false;
-    }
-    int32_t count = 0;
-    const auto &api = GetNativeAnalyticalApi();
-    if (!api.device_count || api.device_count(&count) != 0 || parsed >= count) {
-        return false;
-    }
-    dev_id_out = static_cast<int32_t>(parsed);
-    return true;
 }
 
 KernelRegistry &EnsureAllKernelVariantsRegisteredOnce() {
@@ -892,7 +817,8 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         }
     } tzdb_rewrite_guard{input.context, active_plan};
 
-    if (!active_plan || !TenzzaHookEnabledForConnection(input.context)) {
+    if (!active_plan || !TenzzaHookEnabledForConnection(input.context) ||
+        IsEngineInstallerActiveOnCurrentThread()) {
         return;
     }
     auto state = GetOrCreateTenzzaState(input.context);
@@ -926,18 +852,16 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         (active_plan->type == LogicalOperatorType::LOGICAL_PREPARE) || out_of_query_prepare;
     const bool allow_auto_download = !is_prepare && IsTenzzaAutoDownloadEnabled(input.context);
     int32_t gpu_dev_id = 0;
-    bool fast_gpu_checked = false;
-    bool fast_gpu_cached = false;
-    auto get_fast_gpu_ready = [&]() -> bool {
-        if (!fast_gpu_checked) {
-            fast_gpu_checked = true;
-            fast_gpu_cached = (norm_device != "cpu") && HasGpuHardwareNode() &&
-                              IsEngineRuntimeReady() &&
-                              ((norm_device == "auto" || norm_device == "gpu")
-                                   ? (gpu_dev_id = 0, true)
-                                   : TryParseValidGpuDeviceId(norm_device, gpu_dev_id));
+    bool readiness_checked = false;
+    bool readiness_ok = false;
+    EngineReadinessResult readiness;
+    auto ensure_engine_ready = [&]() -> bool {
+        if (!readiness_checked) {
+            readiness_checked = true;
+            readiness_ok = EnsureEngineReady(input.context, norm_device, allow_auto_download,
+                                             gpu_dev_id, readiness);
         }
-        return fast_gpu_cached;
+        return readiness_ok;
     };
     const bool require_native = IsTenzzaRequired(input.context);
     const bool strict_gpu_requested = (exec_mode == TenzzaExecutionMode::GPU || require_native);
@@ -1048,7 +972,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                                  !defer_out_of_query_prepare &&
                                                  !(is_prepare && !strict_gpu_requested &&
                                                    !is_engine_loaded_now()) &&
-                                                 get_fast_gpu_ready())) {
+                                                 ensure_engine_ready())) {
                                         claim_cpu_plan = true;
                                     }
                                 } else if (forced_known) {
@@ -1104,6 +1028,8 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                     }
                 }
             }
+        } catch (const InterruptException &) {
+            throw;
         } catch (const InternalException &ex) {
             if (ShouldRethrowInvariantViolation(input.context, ex)) {
                 throw;
@@ -1141,7 +1067,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         return;
     }
 
-    if (!get_fast_gpu_ready()) {
+    if (!ensure_engine_ready()) {
         if (!is_explain) {
             if (forced_known && !forced_variant.empty() && norm_device == "cpu") {
                 state->CapturePlanDecision(
@@ -1150,7 +1076,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                           "INELIGIBLE_FORCED_VARIANT: " + forced_variant));
             } else {
                 state->CapturePlanDecision(
-                    epoch, ClassifyGpuUnavailableDecision(norm_device, allow_auto_download));
+                    epoch, TenzzaSupportDecision(false, readiness.code, readiness.message));
             }
         }
         return;
