@@ -61,7 +61,7 @@ JIT_SEED_DIR ?= $(REPO_ROOT)/share/tenzza/jit_seed
 JIT_PREWARM_ARCH ?= auto
 JIT_PREWARM_JOBS ?= 4
 
-.PHONY: all configure build build-release-fatbin prewarm-jit test canary-cxx23 clean
+.PHONY: all configure build build-static build-release-fatbin prewarm-jit test canary-cxx23 clean
 
 all: build
 
@@ -85,6 +85,10 @@ ifeq ($(GPU_BACKEND),METAL)
 else
 	$(CMAKE) --build $(CURDIR)/build --target tenzza_engine tenzza_jit_prewarm --config Release --parallel $(BUILD_JOBS)
 endif
+
+build-static: configure
+	$(CMAKE) --build $(CURDIR)/build --target tenzza_engine_static --config Release --parallel $(BUILD_JOBS)
+	test -f $(CURDIR)/build/libtenzza_engine_static.a
 
 prewarm-jit: configure
 ifeq ($(GPU_BACKEND),METAL)

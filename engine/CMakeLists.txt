@@ -130,6 +130,15 @@ else()
     else()
         set(CMAKE_CUDA_ARCHITECTURES "${_tenzza_cuda_archs}" CACHE STRING "CUDA target architectures" FORCE)
     endif()
+    if(NOT DEFINED CUDAToolkit_ROOT OR "${CUDAToolkit_ROOT}" STREQUAL "")
+        if(DEFINED ENV{CUDA_HOME} AND EXISTS "$ENV{CUDA_HOME}/bin/nvcc")
+            set(CUDAToolkit_ROOT "$ENV{CUDA_HOME}")
+        elseif(DEFINED ENV{CUDA_PATH} AND EXISTS "$ENV{CUDA_PATH}/bin/nvcc")
+            set(CUDAToolkit_ROOT "$ENV{CUDA_PATH}")
+        elseif(EXISTS "/usr/local/cuda/bin/nvcc")
+            set(CUDAToolkit_ROOT "/usr/local/cuda")
+        endif()
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
 endif()
@@ -137,6 +146,7 @@ endif()
 set(_tenzza_core_gpu_sources "")
 set(_tenzza_mod_gpu_sources "")
 set(_tenzza_mod_shared_gpu_sources "")
+set(_tenzza_mod_host_sources "")
 set(_tenzza_mod_compile_defs "")
 set(_tenzza_mod_shared_compile_defs "")
 
@@ -207,7 +217,22 @@ else()
     set(_tenzza_rpath "$ORIGIN")
 endif()
 
-add_library(tenzza_engine SHARED ${_tenzza_engine_gpu_sources})
+add_library(tenzza_engine_objs OBJECT ${_tenzza_engine_gpu_sources})
+target_include_directories(tenzza_engine_objs PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(tenzza_engine_objs PRIVATE
+    ${_tenzza_mod_shared_compile_defs}
+    ${_tenzza_mod_compile_defs})
+set_target_properties(tenzza_engine_objs PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD ${TENZZA_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+
+# Shared engine library (libtenzza_engine.so). Note: mod_jit.cmake appends
+# _tenzza_mod_host_sources to tenzza_engine via cmake_language(DEFER ...).
+add_library(tenzza_engine SHARED $<TARGET_OBJECTS:tenzza_engine_objs>)
 target_include_directories(tenzza_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR})
@@ -222,6 +247,25 @@ set_target_properties(tenzza_engine PROPERTIES
     BUILD_RPATH "${_tenzza_rpath}"
     INSTALL_RPATH "${_tenzza_rpath}")
 
+# Static PIC engine archive (libtenzza_engine_static.a) for TENZZA_EMBED_ENGINE=ON builds.
+# Reuses tenzza_engine_objs so heavy GPU TUs are compiled once across build + build-static.
+add_library(tenzza_engine_static STATIC
+    $<TARGET_OBJECTS:tenzza_engine_objs>
+    ${_tenzza_mod_host_sources})
+target_include_directories(tenzza_engine_static PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(tenzza_engine_static PRIVATE
+    ${_tenzza_mod_shared_compile_defs}
+    ${_tenzza_mod_compile_defs})
+
+set_target_properties(tenzza_engine_static PROPERTIES
+    OUTPUT_NAME "tenzza_engine_static"
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD ${TENZZA_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+
 if(_tenzza_gpu_is_rocm)
     set(_tenzza_hip_archs "")
     if(NOT "${TENZZA_HIP_ARCHITECTURES}" STREQUAL "")
@@ -231,18 +275,23 @@ if(_tenzza_gpu_is_rocm)
     elseif(DEFINED ENV{AMDGPU_TARGETS} AND NOT "$ENV{AMDGPU_TARGETS}" STREQUAL "")
         set(_tenzza_hip_archs "$ENV{AMDGPU_TARGETS}")
     endif()
+    target_link_libraries(tenzza_engine_objs PRIVATE hip::host)
     target_link_libraries(tenzza_engine PRIVATE hip::host ${CMAKE_DL_LIBS} Threads::Threads)
+    target_link_libraries(tenzza_engine_static PRIVATE hip::host ${CMAKE_DL_LIBS} Threads::Threads)
+    target_compile_definitions(tenzza_engine_objs PRIVATE TENZZA_GPU_BACKEND_ROCM=1)
     target_compile_definitions(tenzza_engine PRIVATE TENZZA_GPU_BACKEND_ROCM=1)
-    target_compile_options(tenzza_engine PRIVATE
+    target_compile_definitions(tenzza_engine_static PRIVATE TENZZA_GPU_BACKEND_ROCM=1)
+    target_compile_options(tenzza_engine_objs PRIVATE
         $<$<COMPILE_LANGUAGE:HIP>:-Wall;-Wextra;-Werror>)
     set_source_files_properties(${_tenzza_tl_generated_src} PROPERTIES
         COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-parameter>")
-    set_target_properties(tenzza_engine PROPERTIES
+    set_target_properties(tenzza_engine_objs tenzza_engine tenzza_engine_static PROPERTIES
         HIP_STANDARD 20
         HIP_STANDARD_REQUIRED ON)
     if(NOT "${_tenzza_hip_archs}" STREQUAL "")
         message(STATUS "Tenzza HIP_ARCHITECTURES: ${_tenzza_hip_archs}")
-        set_target_properties(tenzza_engine PROPERTIES HIP_ARCHITECTURES "${_tenzza_hip_archs}")
+        set_target_properties(tenzza_engine_objs tenzza_engine tenzza_engine_static PROPERTIES
+            HIP_ARCHITECTURES "${_tenzza_hip_archs}")
     endif()
 
     # Compress embedded .hip_fatbin bundles when supported by the ROCm clang/HIP toolchain
@@ -277,7 +326,7 @@ __global__ void _tenzza_oc_k(int *x){if(x)*x=1;}
     endif()
     if(TENZZA_HIP_OFFLOAD_COMPRESS)
         message(STATUS "Tenzza HIP --offload-compress: enabled")
-        target_compile_options(tenzza_engine PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--offload-compress>)
+        target_compile_options(tenzza_engine_objs PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--offload-compress>)
         target_link_options(tenzza_engine PRIVATE --offload-compress)
     endif()
 
@@ -290,14 +339,81 @@ __global__ void _tenzza_oc_k(int *x){if(x)*x=1;}
     endif()
 else()
     message(STATUS "Tenzza CUDA_ARCHITECTURES: ${_tenzza_cuda_archs}")
+
+    # Probe nvcc fatbin compression support (-Xfatbin=-compress-all or --fatbin-options -compress-all)
+    # to shrink .nv_fatbin storage and cold-load I/O with zero runtime semantics change.
+    if(NOT DEFINED TENZZA_CUDA_FATBIN_COMPRESS)
+        set(_tenzza_fc_src "${CMAKE_CURRENT_BINARY_DIR}/_tenzza_check_fatbin_compress.cu")
+        set(_tenzza_fc_obj "${CMAKE_CURRENT_BINARY_DIR}/_tenzza_check_fatbin_compress.o")
+        file(WRITE "${_tenzza_fc_src}"
+            "__global__ void _tenzza_fc_k(int *x){if(x)*x=1;}\n")
+        set(_tenzza_fc_arch_flag "")
+        if(NOT "${_tenzza_cuda_archs}" STREQUAL "")
+            list(GET _tenzza_cuda_archs 0 _tenzza_fc_first_arch)
+            string(REGEX REPLACE "-(real|virtual)$" "" _tenzza_fc_arch_num "${_tenzza_fc_first_arch}")
+            if(_tenzza_fc_arch_num MATCHES "^[0-9]+$")
+                set(_tenzza_fc_arch_flag "-arch=sm_${_tenzza_fc_arch_num}")
+            endif()
+        endif()
+        set(_tenzza_fc_ccbin_flag "")
+        if(DEFINED CMAKE_CUDA_HOST_COMPILER AND NOT "${CMAKE_CUDA_HOST_COMPILER}" STREQUAL "")
+            set(_tenzza_fc_ccbin_flag "-ccbin=${CMAKE_CUDA_HOST_COMPILER}")
+        endif()
+        execute_process(
+            COMMAND "${CMAKE_CUDA_COMPILER}" ${_tenzza_fc_ccbin_flag} ${_tenzza_fc_arch_flag}
+                    -Xfatbin=-compress-all -Xcompiler=-fPIC -c "${_tenzza_fc_src}" -o "${_tenzza_fc_obj}"
+            RESULT_VARIABLE _tenzza_fc_rc1
+            OUTPUT_QUIET
+            ERROR_QUIET)
+        if(_tenzza_fc_rc1 EQUAL 0)
+            set(TENZZA_CUDA_FATBIN_COMPRESS ON CACHE BOOL "Enable nvcc fatbin compression")
+            set(TENZZA_CUDA_FATBIN_COMPRESS_FLAGS "-Xfatbin=-compress-all" CACHE STRING "Probed nvcc fatbin compression flags")
+        else()
+            execute_process(
+                COMMAND "${CMAKE_CUDA_COMPILER}" ${_tenzza_fc_ccbin_flag} ${_tenzza_fc_arch_flag}
+                        --fatbin-options -compress-all -Xcompiler=-fPIC -c "${_tenzza_fc_src}" -o "${_tenzza_fc_obj}"
+                RESULT_VARIABLE _tenzza_fc_rc2
+                OUTPUT_QUIET
+                ERROR_QUIET)
+            if(_tenzza_fc_rc2 EQUAL 0)
+                set(TENZZA_CUDA_FATBIN_COMPRESS ON CACHE BOOL "Enable nvcc fatbin compression")
+                set(TENZZA_CUDA_FATBIN_COMPRESS_FLAGS "SHELL:--fatbin-options -compress-all" CACHE STRING "Probed nvcc fatbin compression flags")
+            else()
+                set(TENZZA_CUDA_FATBIN_COMPRESS OFF CACHE BOOL "Enable nvcc fatbin compression")
+                set(TENZZA_CUDA_FATBIN_COMPRESS_FLAGS "" CACHE STRING "Probed nvcc fatbin compression flags")
+            endif()
+        endif()
+        file(REMOVE "${_tenzza_fc_src}" "${_tenzza_fc_obj}")
+    endif()
+
+    target_include_directories(tenzza_engine_objs SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     target_include_directories(tenzza_engine SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_include_directories(tenzza_engine_static SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(tenzza_engine PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS} Threads::Threads rt)
+    target_link_libraries(tenzza_engine_static PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS} Threads::Threads rt)
+    target_compile_definitions(tenzza_engine_objs PRIVATE TENZZA_GPU_BACKEND_CUDA=1)
     target_compile_definitions(tenzza_engine PRIVATE TENZZA_GPU_BACKEND_CUDA=1)
-    target_compile_options(tenzza_engine PRIVATE
+    target_compile_definitions(tenzza_engine_static PRIVATE TENZZA_GPU_BACKEND_CUDA=1)
+    target_compile_options(tenzza_engine_objs PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
-    set_target_properties(tenzza_engine PROPERTIES
+    if(TENZZA_CUDA_FATBIN_COMPRESS AND NOT "${TENZZA_CUDA_FATBIN_COMPRESS_FLAGS}" STREQUAL "")
+        message(STATUS "Tenzza CUDA fatbin compression: enabled (${TENZZA_CUDA_FATBIN_COMPRESS_FLAGS})")
+        target_compile_options(tenzza_engine_objs PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:${TENZZA_CUDA_FATBIN_COMPRESS_FLAGS}>)
+    endif()
+    set_target_properties(tenzza_engine_objs tenzza_engine tenzza_engine_static PROPERTIES
         CUDA_STANDARD 20
         CUDA_STANDARD_REQUIRED ON
         CUDA_RUNTIME_LIBRARY Static
         CUDA_ARCHITECTURES "${_tenzza_cuda_archs}")
+    set_target_properties(tenzza_engine_static PROPERTIES
+        CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+
+    # Strip non-dynamic symbol/string tables (.symtab/.strtab) in Release builds while
+    # preserving all 199 .dynsym exports and SHF_ALLOC .nv_fatbin sections.
+    if(CMAKE_STRIP AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+        add_custom_command(TARGET tenzza_engine POST_BUILD
+            COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:tenzza_engine>"
+            COMMENT "Stripping non-dynamic symbols from libtenzza_engine.so")
+    endif()
 endif()

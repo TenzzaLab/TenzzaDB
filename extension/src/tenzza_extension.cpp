@@ -333,6 +333,18 @@ static void LoadTenzza(DatabaseInstance &database) {
     }
 }
 
+#ifndef TENZZA_EXTENSION_NAME_IDENT
+#define TENZZA_EXTENSION_NAME_IDENT tenzza
+#endif
+#ifndef TENZZA_EXTENSION_NAME_STR
+#define TENZZA_EXTENSION_NAME_STR "tenzza"
+#endif
+
+#define TENZZA_CAT2(a, b) a##b
+#define TENZZA_CAT(a, b) TENZZA_CAT2(a, b)
+#define TENZZA_CPP_EXTENSION_ENTRY_IMPL(name, loader) DUCKDB_CPP_EXTENSION_ENTRY(name, loader)
+#define TENZZA_CPP_EXTENSION_ENTRY(name, loader) TENZZA_CPP_EXTENSION_ENTRY_IMPL(name, loader)
+
 #ifdef TENZZA_DUCKDB_EXTENSION_LOADER_API
 void TenzzaExtension::Load(ExtensionLoader &loader) {
     LoadTenzza(loader.GetDatabaseInstance());
@@ -344,7 +356,7 @@ void TenzzaExtension::Load(DuckDB &db) {
 #endif
 
 std::string TenzzaExtension::Name() {
-	return "tenzza";
+	return TENZZA_EXTENSION_NAME_STR;
 }
 
 } // namespace duckdb
@@ -352,16 +364,16 @@ std::string TenzzaExtension::Name() {
 extern "C" {
 
 #ifdef TENZZA_DUCKDB_EXTENSION_LOADER_API
-DUCKDB_CPP_EXTENSION_ENTRY(tenzza, loader) {
+TENZZA_CPP_EXTENSION_ENTRY(TENZZA_EXTENSION_NAME_IDENT, loader) {
 	duckdb::LoadTenzza(loader.GetDatabaseInstance());
 }
 #else
-DUCKDB_EXTENSION_API void tenzza_init(duckdb::DatabaseInstance &db) {
+DUCKDB_EXTENSION_API void TENZZA_CAT(TENZZA_EXTENSION_NAME_IDENT, _init)(duckdb::DatabaseInstance &db) {
 	duckdb::DuckDB db_wrapper(db);
 	db_wrapper.LoadExtension<duckdb::TenzzaExtension>();
 }
 
-DUCKDB_EXTENSION_API const char *tenzza_version() {
+DUCKDB_EXTENSION_API const char *TENZZA_CAT(TENZZA_EXTENSION_NAME_IDENT, _version)() {
 	return duckdb::DuckDB::LibraryVersion();
 }
 #endif
