@@ -256,6 +256,7 @@ class LocalRepoServer:
         throttle_gz_delay_sec: float = 0.0,
         fake_gz_content_length: int | None = None,
         fail_500_flag_file: Path | None = None,
+        gz_first_chunk_marker: Path | None = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.use_tls = use_tls
@@ -265,6 +266,7 @@ class LocalRepoServer:
         self._throttle_delay = throttle_gz_delay_sec
         self._fake_gz_content_length = fake_gz_content_length
         self._fail_500_flag_file = fail_500_flag_file
+        self._gz_first_chunk_marker = gz_first_chunk_marker
 
         parent = self
 
@@ -313,6 +315,7 @@ class LocalRepoServer:
                     else 131072
                 )
                 try:
+                    marker_written = False
                     with target.open("rb") as fh:
                         while True:
                             chunk = fh.read(chunk_size)
@@ -320,6 +323,13 @@ class LocalRepoServer:
                                 break
                             self.wfile.write(chunk)
                             self.wfile.flush()
+                            if (
+                                is_gz
+                                and not marker_written
+                                and parent._gz_first_chunk_marker is not None
+                            ):
+                                parent._gz_first_chunk_marker.write_text("1", encoding="utf-8")
+                                marker_written = True
                             if is_gz and parent._throttle_delay > 0.0:
                                 time.sleep(parent._throttle_delay)
                 except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1359,6 +1369,7 @@ def test_context_interrupted_aborts_throttled_download_and_cleans_temp_files(
     cache_dir = tmp_path / "cache_interrupt"
     work = tmp_path / "work_interrupt"
     work.mkdir(parents=True, exist_ok=True)
+    gz_marker = work / "gz_started.marker"
 
     # Throttle .gz chunks to 8 KiB / 40 ms so full download would take >> 60 s unless interrupted!
     with LocalRepoServer(
@@ -1366,15 +1377,39 @@ def test_context_interrupted_aborts_throttled_download_and_cleans_temp_files(
         use_tls=False,
         throttle_gz_chunk_bytes=8192,
         throttle_gz_delay_sec=0.04,
+        gz_first_chunk_marker=gz_marker,
     ) as srv:
-        script = """
+        script = f"""
 import threading
-con = duckdb.connect(config={"allow_unsigned_extensions": "true", "threads": "2"})
-con.execute(f"LOAD '{EXT_PATH}'")
+con = duckdb.connect(config={{"allow_unsigned_extensions": "true", "threads": "2"}})
+con.execute(f"LOAD '{{EXT_PATH}}'")
 con.execute("CREATE TABLE t AS SELECT i::BIGINT AS i FROM range(2000) s(i)")
 
+gz_marker = pathlib.Path({str(gz_marker)!r})
+cache_root = pathlib.Path({str(cache_dir)!r})
+cancel_t0 = [None]
+
+def _tmp_gz_has_bytes() -> bool:
+    if not cache_root.exists():
+        return False
+    for p in cache_root.rglob("*"):
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+    return False
+
 def _cancel_soon():
-    time.sleep(0.25)
+    # Wait deterministically until the throttled .gz stream has delivered its first
+    # chunk into the temp file (guaranteeing response_handler announced progress on
+    # stderr before con.interrupt() fires), with a bounded fallback timeout.
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if gz_marker.exists() and _tmp_gz_has_bytes():
+            break
+        time.sleep(0.01)
+    cancel_t0[0] = time.monotonic()
     con.interrupt()
 
 t = threading.Thread(target=_cancel_soon, daemon=True)
@@ -1385,11 +1420,15 @@ try:
     con.execute("SELECT SUM(i) FROM t").fetchall()
 except duckdb.InterruptException:
     interrupted = True
-elapsed = time.monotonic() - t0
+t1 = time.monotonic()
+elapsed = t1 - t0
 t.join(timeout=2.0)
-assert interrupted, f"expected duckdb.InterruptException (elapsed={elapsed:.2f}s)"
-assert elapsed < 5.0, f"interrupt stalled too long (retries=0 expected): {elapsed:.2f}s"
-print(f"INTERRUPT_ABORT_OK elapsed={elapsed:.3f}s")
+abort_latency = (t1 - cancel_t0[0]) if cancel_t0[0] is not None else elapsed
+assert interrupted, f"expected duckdb.InterruptException (elapsed={{elapsed:.2f}}s)"
+assert abort_latency < 5.0, (
+    f"interrupt stalled too long (retries=0 expected): abort_latency={{abort_latency:.2f}}s elapsed={{elapsed:.2f}}s"
+)
+print(f"INTERRUPT_ABORT_OK elapsed={{elapsed:.3f}}s abort_latency={{abort_latency:.3f}}s")
 """
         proc = _run_isolated_python(
             work,

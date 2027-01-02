@@ -561,7 +561,9 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
     GpuSchedulerLoweredPlan plan; std::string err;
     if (!papi.HasGpuSchedulerStageApi() || !LowerExecTreeForGpuScheduler(exec_ctx.client, root, effective_route, sin.supports_spill, true, plan, err, !is_tier1))
         return MarkFallback(policy, err.empty() ? "[OWNER:AQE_RUNTIME] stage_api_unavailable" : err, out);
-    if ((regime == ExecRegimeKind::AutoFitWarm || regime == ExecRegimeKind::AutoFitColdPopulate) &&
+    if (!is_tier1 &&
+        (regime == ExecRegimeKind::AutoFitWarm || regime == ExecRegimeKind::AutoFitColdPopulate) &&
+        !plan.has_having_expr && plan.offset_m == 0ULL &&
         plan.has_varchar_dict_group_key && plan.limit_k > 0u && plan.has_topn_order) return false;
 
     TenzzaGpuSchedulerConfig cfg{}; cfg.sq_ring_capacity = 1024u; cfg.wave_budget_ms = 3u; cfg.max_in_flight_ios = 64u; cfg.enable_coalescing = 1u; cfg.prefer_o_direct = 1u;
