@@ -1,7 +1,7 @@
 # TenzzaDB Engineering & Architectural Constitution
 
 Authoritative repository guidelines for **TenzzaDB** (v2 Clean-Cut Architecture). Read this file first, then read the nearest owner guide before modifying a subsystem:
-- Extension (`common/`, `plan/`, `optimizer/`, `planner/`, `executor/`, `storage/`, `abi/`): `extension/AGENTS.md`
+- Extension (`common/`, `compat/`, `plan/`, `optimizer/`, `planner/`, `executor/`, `storage/`, `abi/`): `extension/AGENTS.md`
 - GPU/Metal Compute Engine (`include/`, `common/`, `runtime/`, `storage/`, `pipeline/`, `expr/`, `string/`, `ops/`, `metal/`, `tilelang/`): `engine/AGENTS.md`
 - Public Architecture Guide (always present in tracked checkouts & CI): `docs/architecture.md`
 - Optional Local Target Blueprint (`Arch.md` at repo root): local-only end-to-end target architecture blueprint excluded from git via `.git/info/exclude` (never commit or track `Arch.md`). Local git worktrees may symlink repo-root `Arch.md` from the primary checkout when present; clean clones and CI checkouts without `Arch.md` gracefully skip it and rely on tracked `docs/architecture.md`.
@@ -53,13 +53,22 @@ Every error, fallback, and AQE transition MUST expose its owner tag and decision
 ## 3. Project Layout
 
 - `Makefile`: `setup`, `build`, `build-release-fatbin`, `build-server`, `verify-packaging`, `lint`, 4-tier verification pyramid (`verify-quick`, `verify-full`, `verify-nightly`, `verify-weekly`), `bench-clickbench`, `clean`.
-- `engine/`: native C++20 CUDA / ROCm HIP / Apple Metal compute library (`libtenzza_engine.so` / `.dylib`) + `engine/server/` (`tenzza_server`) + `engine/tests/` (C++23 canary). Details in `engine/AGENTS.md`.
-- `extension/`: DuckDB 1.3.0 extension (`tenzza.duckdb_extension`, strict `-std=c++11`, zero patches to `third_party/duckdb/`), structured as `extension/src/{common,plan,optimizer,planner,executor,storage,abi}/` + 12 `ctest` targets in `extension/tests/`. Details in `extension/AGENTS.md`.
+- `extension_config.cmake`: root DuckDB extension load config (`duckdb_extension_load(tenzza ...)`) supporting both DuckDB `v1.3.0` (C++11) and `v2.0.1` (C++17) builds.
+- `engine/`: native C++20 CUDA / ROCm HIP / Apple Metal compute library (`libtenzza_engine.so` / `.dylib` + `make -C engine build-static` -> `libtenzza_engine_static.a`) + `engine/server/` (`tenzza_server`) + `engine/tests/` (C++23 canary). Details in `engine/AGENTS.md`.
+- `extension/`: DuckDB `v1.3.0` (C++11) / `v2.0.1` (C++17) extension (`tenzza.duckdb_extension`, strict `-std=c++11` source floor, `EXTENSION_STATIC_BUILD=ON` Linux default, `TENZZA_BUILD_TESTS` gate, zero patches to `third_party/duckdb/`), structured as `extension/src/{common,compat,plan,optimizer,planner,executor,storage,abi}/` + 12 `ctest` targets in `extension/tests/`. Details in `extension/AGENTS.md`.
 - `python/tenzza/`: pure-Python DuckDB-first package (`tenzza.enable`, `load`, `connect`, `status`, `storage_stats`, `scheduler_stats`, `pin`, `unpin`, `tenzza sql` CLI; zero external Python tensor runtimes).
 - `verification/`: 7-pillar verification suite + `workloads/general_bank/` (Red-Team owned — Blue-Team read-only).
 - `tests/`: core Python contract, CLI, permanent static architecture invariants (`tests/test_arch_invariants.py`, enforcing `SC-01..SC-19d`: `SC-01` 12-header / 27-slot / 199-export C ABI freeze, `SC-02` RAII & FSST smem, `SC-04` SSOT semantics & `VarcharNative` allowlist, `SC-07` `disable_specializations` containment, `SC-08` canonical function aliases, `SC-09` `45,000` `executor/**` & `112,000` 5-dir LOC caps, `SC-12` acyclic include DAG & pure-host `engine/common/` C++20 `-Werror`, `SC-18c` stream-0/TLS hygiene & pinned `aqe_runtime.*`, `SC-19a/b/c/d` zero `Try*` / zero static estimates / conservative AOT / engine SSOT & `MemoryArbitrator` VRAM truth), runtime invariants (`tests/test_arch_runtime_invariants.py`), Poison Corpus differential fuzzer, C ABI tests (`tests/c_abi/`), TileLang tests, and doc lockstep (`tests/test_documentation.py`).
-- `scripts/`: CI guards (`scripts/ci/{check_anti_hack,check_rocm_portability,check_code_hygiene,check_tilelang_codegen}.py`), packaging verifier (`scripts/build/verify_packaging.py`), and evolution/chart scripts.
+- `scripts/` & `docker/`: CI guards (`scripts/ci/{check_anti_hack,check_rocm_portability,check_code_hygiene,check_tilelang_codegen}.py`), packaging/signing scripts (`scripts/build/verify_packaging.py --mode split|embedded`, `scripts/build/sign_and_publish_repo.py`), AlmaLinux 8 release builder (`docker/Dockerfile.manylinux_2_28`, `GLIBC <= 2.28`, `GLIBCXX <= 3.4.25`), and evolution/chart scripts.
 - `benchmarks/clickbench/` & `docs/`: drop-in benchmark harness, oracle verifier, and project documentation.
+
+### Native `LOAD tenzza;` & Packaging Entrypoints (Program C)
+
+- **Central ABI Engine Loader (`extension/src/abi/engine_loader.{hpp,cpp}`)**: sole owner of `libtenzza_engine.{so,dylib}` handle lifecycle and symbol dispatch (`ResolveEngineSymbol`, `ResolveEngineSymbolIfLoaded`, `ResetFailedEngineLoaders`, never `dlclose()` an active GPU handle) — zero ad-hoc engine `dlopen`/`dlsym`/`RTLD_DEFAULT` elsewhere in `extension/src/`.
+- **199-Symbol Static Embedded Table (`extension/src/abi/embedded_symbol_table.cpp`)**: exact 199-symbol ASCII-sorted static dispatch table (`LookupEmbeddedEngineSymbol` / cold-safe `LookupEmbeddedEngineSymbolColdSafe`) for `TENZZA_EMBED_ENGINE=ON` single-file builds linking `libtenzza_engine_static.a`.
+- **Verified Engine Auto-Fetcher (`extension/src/abi/engine_installer.{hpp,cpp}`)**: default-on lazy `LOAD tenzza;` (`tenzza_execution_mode = 'auto'`, `tenzza_auto_download = true`, zero eager GPU load), hardware/driver pre-probe (`ProbeGpuHardware`), single-flight `flock`-serialized SHA-256 + RSA-2048 verified download (`EnsureEngineReady`), `CALL tenzza_install_engine(...)`, and observer-safe 10-column `tenzza_engine_info()`.
+- **RTTI-Free Cross-DSO Host Casts (`extension/src/compat/duckdb_host_cast.hpp`)**: pure-leaf checked downcasts for DuckDB host types under Linux `EXTENSION_STATIC_BUILD=ON` (`-fvisibility=hidden -Wl,--exclude-libs,ALL`).
+- **Dual DuckDB `v1.3.0` / `v2.0.1` & Signed Repo Tooling**: root `extension_config.cmake` + `extension/CMakeLists.txt` C++11/17 standard floor + `TENZZA_BUILD_TESTS`; verify split/embedded artifacts with `scripts/build/verify_packaging.py --mode split|embedded`, sign/publish repos with `scripts/build/sign_and_publish_repo.py`, and build portable Linux releases with `docker/Dockerfile.manylinux_2_28`.
 
 ---
 

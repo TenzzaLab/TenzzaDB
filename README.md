@@ -11,7 +11,7 @@
 **GPU acceleration for DuckDB on your Mac, NVIDIA, and AMD.**
 
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
-[![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
+[![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0%20%7C%202.0.1-facc15.svg)](extension_config.cmake)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
 [![GPUs](https://img.shields.io/badge/GPU-Apple%20Silicon%20%7C%20NVIDIA%20%7C%20AMD-10b981.svg)](#supported-platforms)
 [![License](https://img.shields.io/badge/license-MITNAR--1.0-0ea5e9.svg)](LICENSE)
@@ -20,7 +20,13 @@
 
 </div>
 
-TenzzaDB turns the GPU you already have into a DuckDB accelerator. Keep your SQL, your files, and your tools. Add one line of Python, and your analytics run 10×+ faster with exactly the same results.
+TenzzaDB turns the GPU you already have into a DuckDB accelerator. Keep your SQL, your files, and your tools. Load the native DuckDB extension (`LOAD tenzza;`) or add one line of Python, and your analytics run 10×+ faster with exactly the same results.
+
+```sql
+LOAD tenzza;  -- default-on lazy tenzza_execution_mode = 'auto' (zero eager GPU load until first eligible query)
+
+SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id;
+```
 
 ```python
 import duckdb
@@ -68,7 +74,27 @@ make build   # picks Metal on macOS, CUDA or ROCm on Linux
 
 No supported GPU? `make setup CPU=1` builds a CPU-only package that runs everything on DuckDB.
 
+### Packaging, Dual DuckDB & Custom Repo Publishing
+
+- **Split vs embedded builds**: By default, `tenzza.duckdb_extension` stays thin and lazily loads `libtenzza_engine.{so,dylib}` at runtime (with verified auto-download on first eligible GPU query, or explicit `CALL tenzza_install_engine(...)`). Build a single-file embedded extension with `make -C engine build-static` and `-DTENZZA_EMBED_ENGINE=ON`.
+- **Self-contained Linux extension**: `extension/Makefile` defaults to `-DEXTENSION_STATIC_BUILD=ON` on Linux so stock DuckDB CLI and Python load `tenzza.duckdb_extension` directly without `RTLD_GLOBAL`.
+- **Dual DuckDB `v1.3.0` / `v2.0.1` support**: Root `extension_config.cmake` builds `tenzza` cleanly against both DuckDB `v1.3.0` (C++11) and `v2.0.1` (C++17).
+- **Signed custom repository publishing**: `scripts/build/sign_and_publish_repo.py` signs `.duckdb_extension` binaries in place (RSA-2048), generates `/.well-known/duckdb-extension-repo.json`, and publishes signed sidecar engine archives.
+
 ## Usage
+
+### Native DuckDB SQL (`LOAD tenzza;`)
+
+```sql
+LOAD tenzza;  -- activates lazy tenzza_execution_mode = 'auto' (0 eager GPU load)
+
+SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
+FROM events WHERE url LIKE '%checkout%'
+GROUP BY url ORDER BY hits DESC LIMIT 5;
+
+SELECT * FROM tenzza_engine_info();      -- observer-safe engine/ABI/GPU status (0 dlopen)
+CALL tenzza_install_engine();            -- explicit verified download (or local_path := '/path/to/libtenzza_engine.so')
+```
 
 ### Python
 
@@ -93,11 +119,14 @@ print(tenzza.status(con))  # what ran on the GPU, and why anything fell back
 duckdb.sql("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY status").show()
 ```
 
-### Command line
+### Command line & HTTP server
 
 ```bash
 .venv/bin/tenzza sql --database analytics.duckdb --read-only --show-status \
   --query "SELECT url, COUNT(*) AS hits FROM events GROUP BY url ORDER BY hits DESC LIMIT 5"
+
+# Optional minimal zero-GIL C++ HTTP/1.1 TSV server (configured via TENZZA_SERVER_* env vars)
+make build-server && TENZZA_SERVER_DB=analytics.duckdb TENZZA_SERVER_PORT=8000 ./engine/server/build/tenzza_server
 ```
 
 ### Execution modes
@@ -218,10 +247,10 @@ Columns stay compressed on the GPU, so far more data fits than its raw size sugg
 `tenzza.status(con)` and `EXPLAIN ANALYZE` show each operator, its timing, and the reason for any fallback. Use `mode="gpu"` to turn any fallback into an error.
 
 **Which DuckDB version does it support?**
-DuckDB 1.3.0. `make setup` installs it for you.
+DuckDB `v1.3.0` (pinned by `make setup`) and DuckDB `v2.0.1` via root `extension_config.cmake`.
 
 **How do I use it outside Python?**
-Use the `tenzza sql` command shown above, or connect through Python and hand results to anything that speaks Arrow.
+Run `LOAD tenzza;` directly in stock DuckDB CLI/C++/SQL, use the `tenzza sql` command or `tenzza_server` (`make build-server`), or connect through Python and hand results to anything that speaks Arrow.
 
 ## Roadmap
 

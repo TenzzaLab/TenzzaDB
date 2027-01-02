@@ -1,6 +1,6 @@
 # Operator Support Matrix
 
-This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **199 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **8-column** `tenzza_admission_stats()`, `SET tenzza_morsel_rows`, `SET tenzza_disable_specializations` / `TENZZA_DISABLE_SPECIALIZATIONS=1`, and `--require-native` fail-closed support codes in **TenzzaDB**.
+This matrix is the 1-to-1 reference for every execution tier, DuckDB `v1.3.0` / `v2.0.1` / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **199 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), diagnostic/utility SQL table functions (**26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **16-column** `tenzza_scheduler_stats()`, **8-column** `tenzza_admission_stats()`, **10-column** `tenzza_engine_info()`, and **5-column** `tenzza_install_engine(...)`), `SET tenzza_morsel_rows`, `SET tenzza_disable_specializations` / `TENZZA_DISABLE_SPECIALIZATIONS=1`, and `--require-native` fail-closed support codes in **TenzzaDB**.
 
 For architectural context, see [Architecture](architecture.md). For CLI/Python API usage, see [SQL Interface](sql-interface.md).
 
@@ -18,12 +18,15 @@ TenzzaDB executes SQL across a **4-Tier Performance Architecture** compiled clea
 | **Tier 4** | `jit` *(M7)* | Runtime pure-C++ async Whole-Stage JIT (`dlopen` `libnvrtc`/`libhiprtc`, 0 ms cold fallback, literal-free structural signature). |
 | **Fallback** | `duckdb_fallback` | Unmodified DuckDB 1.3.0 CPU execution (`selected_engine = "duckdb"`, `physical_variant = "duckdb"`). |
 
-### 26-Column `tenzza_status()`, 9-Column `tenzza_storage_stats()`, 8-Column `tenzza_admission_stats()` & `tenzza_morsel_rows`
+### Diagnostic & Utility SQL Table Functions (`tenzza_status()`, `tenzza_storage_stats()`, `tenzza_scheduler_stats()`, `tenzza_admission_stats()`, `tenzza_engine_info()`, `tenzza_install_engine(...)`)
 
-All inspection table functions are strictly **read-only / non-mutating**:
+All inspection table functions are strictly **read-only / non-mutating** and hook-exempt (`0` `dlopen` before engine initialization):
 - **`tenzza_status()` (26 columns)**: `extension_version`, `execution_mode`, `required`, `device`, `engine_loaded`, `gpu_available`, `gpu_device_count`, `active_cpu_threads`, `max_cpu_cores` (dynamic `std::thread::hardware_concurrency()`, respecting `TENZZA_MAX_CPU_THREADS`), `native_query_executions`, `cpu_fallback_executions`, `native_physical_children`, `selected_engine` (`"tenzza"` or `"duckdb"`), `physical_variant`, `kernel_tier`, `operator_family`, `support_code`, `support_message`, `expression_fusion_policy`, `expression_fusion_selected`, `captured_plans`, `last_plan_json`, `native_scan_time_ns`, `native_append_time_ns`, `native_compute_time_ns`, `last_error`.
 - **`tenzza_storage_stats()` (9 columns)**: `rg_pruned`, `rg_loaded`, `col_layout`, `compressed_segs_loaded`, `rg_scan_fallback_count`, `eviction_count`, `resident_bytes`, `storage_backend` (`duckdb`/`tzdb`/`parquet`/`vortex`), `io_transport` (`gds`/`io_uring`/`pread`).
+- **`tenzza_scheduler_stats()` (16 columns)**: `scheduler_policy`, `active_scheduler`, `gpu_scheduler_available`, `io_transport`, `gpu_queries_executed`, `cpu_queries_executed`, `gpu_fallback_to_cpu_count`, `last_fallback_reason`, `waves_executed`, `subpages_read`, `subpages_skipped`, `coalesced_ios`, `ring_wait_us`, `spill_bytes`, `unspill_bytes`, `vram_pool_bytes`.
 - **`tenzza_admission_stats()` (8 columns)**: `fast_lane_admitted`, `heavy_lane_admitted`, `morsel_spill_admitted`, `queued_waiters`, `total_wait_events`, `cancelled_while_waiting`, `active_grants`, `reserved_vram_bytes` (live per-device VRAM-aware `GpuAdmissionGate` telemetry).
+- **`tenzza_engine_info()` (10 columns)**: `engine_mode`, `backend`, `readiness_code`, `engine_loaded`, `engine_path`, `expected_abi`, `loaded_abi`, `device_name`, `total_vram_bytes`, `install_hint` (strictly observer-safe packaging, ABI, and readiness view).
+- **`CALL tenzza_install_engine([backend := 'auto', local_path := NULL, force := false, verify_checksum := true])` (5 columns)**: `status`, `backend`, `abi_version`, `installed_path`, `active_in_session` (hook-exempt explicit online SHA-256 + RSA-2048 verified or offline `local_path` GPU engine installer).
 - **`SET tenzza_morsel_rows = <N>`**: Controls adaptive vs explicit MorselPipeline streaming (`0` = automatic adaptive VRAM-resident whole-table fast path when the working set fits in VRAM, `> 0` = explicit morsel row size override for multi-stream MorselPipeline execution).
 - **`SET tenzza_disable_specializations = true` / `TENZZA_DISABLE_SPECIALIZATIONS=1` (`AC-M4.5` Red-Line Switch)**: Forces every relational operator to bypass all Tier-2 specialized fast paths (`res_fixed_*`, `A0`–`A3`/`A7`/`A8`, `LocalDict`/ZeroMat/Bloom/SIP, `J1`/`J4`, `E0`/`E1`/`E2`, `S1`/`S4`/`S5`, storage metadata shortcuts, fused string chains, and QUALIFY Top-K shortcut) and execute purely on Tier-1 general GPU engines (`A4`/`A5`, `J2`/`J3`/`J7`/`J8`, `E3`/`E4`, `S2`/`str.regex_nfa`/`str.unicode_case_2pass`, `window.general_t1`). Executed Tier-1 variants are recorded transparently in `tenzza_status()` and `tenzza_last_profile_json()`.
 
@@ -46,7 +49,7 @@ All inspection table functions are strictly **read-only / non-mutating**:
 All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstrict-prototypes -Wpedantic`, `g++ -std=c++11`, `g++ -std=c++20`, and `g++ -std=c++23`, with zero vendor CUDA/HIP/CUB/rocPRIM/DuckDB C++ types (`typedef void *TenzzaStream;`).
 
 ### 3.1 `tenzza_version.h` (4 exports)
-- Types: `TENZZA_ABI_VERSION` (`1u`), `TENZZA_ABI_MINOR` (`3u`), `TenzzaStatus` (incl. `TENZZA_ERR_CANCELLED = -11`), `TenzzaBackendKind` (`TENZZA_BACKEND_UNKNOWN=0`, `TENZZA_BACKEND_CUDA=1`, `TENZZA_BACKEND_ROCM=2`, `TENZZA_BACKEND_METAL=3`), `TenzzaDeviceInfo` (incl. `uint8_t unified_memory`).
+- Types: `TENZZA_ABI_VERSION` (`1u`), `TENZZA_ABI_MINOR` (`6u`), `TenzzaStatus` (incl. `TENZZA_ERR_CANCELLED = -11`), `TenzzaBackendKind` (`TENZZA_BACKEND_UNKNOWN=0`, `TENZZA_BACKEND_CUDA=1`, `TENZZA_BACKEND_ROCM=2`, `TENZZA_BACKEND_METAL=3`), `TenzzaDeviceInfo` (incl. `uint8_t unified_memory`).
 - Exports: `tenzza_device_count`, `tenzza_device_available`, `tenzza_device_info`, `tenzza_warmup_runtime`.
 
 ### 3.2 `tenzza_types.h` (core pure-C data model)
@@ -126,7 +129,12 @@ Defined in `extension/src/tenzza_support.hpp`:
 | `UNSUPPORTED_TYPE` | Column or expression type unsupported natively | DuckDB CPU fallback | Fails closed (exit `1`) |
 | `NATIVE_OPERATOR_UNAVAILABLE` | Required native C ABI symbol missing | DuckDB CPU fallback | Fails closed (exit `1`) |
 | `GPU_IMPLEMENTATION_UNAVAILABLE` | `mode="gpu"` requested with no available GPU | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
-| `BACKEND_UNAVAILABLE` | `libtenzza_engine.{so,dylib}` unavailable or invalid device index | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
+| `BACKEND_UNAVAILABLE` | Requested CPU device or backend unavailable | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
+| `NO_GPU_DEVICE` | No compatible GPU hardware detected (or device index out of range) | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
+| `ENGINE_NOT_INSTALLED` | Supported GPU detected, but `libtenzza_engine.{so,dylib}` is missing and auto-download is disabled/skipped | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
+| `ENGINE_DOWNLOAD_FAILED` | Verified remote engine auto-download failed (network, HTTP, checksum, or RSA-2048 signature) | DuckDB CPU fallback under `auto` (latched per session) | Fails closed (exit `1`) |
+| `ENGINE_ABI_MISMATCH` | Loaded sidecar/embedded engine ABI version or required symbols do not match extension | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
+| `DRIVER_UNSUPPORTED` | GPU driver too old (CUDA < 12.0), unsupported ROCm arch, or runtime device probe failure | DuckDB CPU fallback under `auto` | Fails closed (exit `1`) |
 | `EXECUTION_NOT_WIRED` | Lowered shape not wired to physical executor | DuckDB CPU fallback | Fails closed (exit `1`) |
 | `MEMORY_ADMISSION_REJECTED` | VRAM budget/admission exceeded even after eviction | In-transaction DuckDB CPU fallback | Fails closed (`OutOfMemoryException`) |
 | `UNSUPPORTED_OPERATION` | `TENZZA_FORCE_VARIANT` requested unknown/ineligible variant | Fails closed | Fails closed (exit `1`) |

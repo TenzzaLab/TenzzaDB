@@ -1,6 +1,6 @@
 # Extension Owner Guidelines (`extension/`)
 
-Subsystem contract for the DuckDB 1.3.0 C++11 extension (`extension/src/` and `extension/tests/`). Complements root `AGENTS.md`.
+Subsystem contract for the DuckDB `v1.3.0` (C++11) / `v2.0.1` (C++17) extension (`extension/src/` and `extension/tests/`). Complements root `AGENTS.md`.
 
 ---
 
@@ -11,17 +11,18 @@ Data and control flow strictly top-down — **zero reverse includes** (enforced 
 ```text
 DuckDB LogicalPlan
   -> extension/src/common/     Pure leaf flags (`ExecutionTier`, `TenzzaSchedulerPolicy` + `TENZZA_SCHEDULER` `SettingScope::LOCAL`)
+  -> extension/src/compat/     Pure leaf RTTI-free cross-DSO DuckDB host casts (`duckdb_host_cast.hpp` for `EXTENSION_STATIC_BUILD=ON`)
   -> extension/src/plan/       [OWNER:PLAN_ADMIT]      Capability admission & pure Physical IR (`GpuSchedulerRouteKind`)
   -> extension/src/optimizer/  [OWNER:OPTIMIZER_ROUTE] Static route, cost, conservative AOT, `gpu_scheduler_eligibility.*` (`DS=0`/`DS=1` symmetric + `skip_gpu_over_vram` suppression)
   -> extension/src/planner/    [OWNER:PLANNER_LOWER]   One-time `PhysicalExprPlan`, `GpuPipelineGraph`, & stateless `gpu_scheduler_lowerer.*`
   -> extension/src/executor/   [OWNER:EXECUTOR_EXEC]   Dual-Scheduler (`CpuScheduler` + `gpu_scheduler_adapter.*`) + AQE + 3-Facet Operators + ExprOp Table
        |-> aqe_runtime.*       [OWNER:AQE_RUNTIME]     ONLY runtime adaptive & dual-scheduler decision maker (`SelectActiveScheduler`)
-       |-> abi/                Pure-C11 dynamic loader bridge to libtenzza_engine (199 symbols, exact 12 headers, 27 ColumnStore slots)
+       |-> abi/                Central engine loader (`engine_loader.{hpp,cpp}`), 199-symbol static table (`embedded_symbol_table.cpp`), & verified auto-fetcher (`engine_installer.{hpp,cpp}`) over 12 headers / 27 ColumnStore slots
        `-> storage/            [OWNER:STORAGE_IO]      .tzdb vNext (`tzdb_subpage.*` 16-way Sub-Page index) / DuckDB / Parquet / Vortex adapters
 ```
 
-- **Hard Include Rules**: `common/` has 0 upward includes. `plan/` never includes `optimizer/`, `planner/`, or `executor/`. Neither `plan/`, `optimizer/`, nor `planner/` ever includes `executor/`. `executor/` NEVER includes `optimizer/`.
-- **Compiler Standard**: Strict `-std=c++11`, `0` warnings on modified lines, **0 patches to `third_party/duckdb/`**.
+- **Hard Include Rules**: `common/` and `compat/` have 0 upward includes (`compat/duckdb_host_cast.hpp` has zero includes from `plan/`, `optimizer/`, `planner/`, `executor/`, `storage/`, `abi/`). `plan/` never includes `optimizer/`, `planner/`, or `executor/`. Neither `plan/`, `optimizer/`, nor `planner/` ever includes `executor/`. `executor/` NEVER includes `optimizer/`.
+- **Compiler Standard & Dual DuckDB Build**: Source remains strictly `-std=c++11` clean; `extension/CMakeLists.txt` compiles with C++11 on DuckDB `v1.3.0` and C++17+ (`TENZZA_DUCKDB_EXTENSION_LOADER_API`) on DuckDB `v2.0.1`+ via root `extension_config.cmake` (`TENZZA_BUILD_TESTS` defaults `OFF` in CMake, `ON` in `extension/Makefile`), `EXTENSION_STATIC_BUILD=ON` Linux default in `extension/Makefile`, `0` warnings on modified lines, **0 patches to `third_party/duckdb/`**.
 - **LOC Budget (`SC-09`)**: `extension/src/executor/` recursive total `.cpp` + `.hpp` MUST remain **`<= 45,000` LOC** (combined 5-dir `common`+`plan`+`optimizer`+`planner`+`executor` **`<= 112,000` LOC**); every file `<= 2,500` LOC (soft target `<= 1,500`), pure LF (`0` CR).
 
 ---
@@ -64,6 +65,12 @@ Inside `extension/src/executor/`, **nothing except clean scheduler dispatch, AQE
    - `tenzza_scheduler_stats()` (16 columns, `extension/src/tenzza_status.cpp`) MUST remain observer-safe, hook-exempt in BOTH `PlanContainsStatusFunction` and `PhysicalPlanContainsStatusFunction` (`tenzza_optimizer_hook.cpp`), and strictly **0 `dlopen`** before engine initialization (`IsGpuSchedulerAvailableNow()`), leaving 26-column `tenzza_status()` untouched.
    - `ClassifyGpuSchedulerEligibility` (`extension/src/optimizer/physical/gpu_scheduler_eligibility.{hpp,cpp}`) MUST classify identically under `DS=0` (`Tier2Spec`) and `DS=1` (`Tier1Base`), and `physical_plan_selector.cpp` suppresses `skip_gpu_over_vram` on `GpuScheduler`-routed nodes only when `ResolveTenzzaSchedulerPolicy != CPU`.
    - `.tzdb` vNext Sub-Page metadata (`extension/src/storage/tzdb_subpage.{hpp,cpp}`) uses `TZDB_FOOTER_FLAG_SUBPAGE_INDEX = 16u` at footer tail #7, enforces the per-RG `<= +2%` size-inflation gate across all 6 `TzdbSubPageLayoutKind`s (`0..5`), exposes column 8 `has_subpage_index` in `tenzza_tzdb_info()`, and preserves legacy flags across `tenzza_append_tzdb` and `PinDeltaView()`.
+6. **Program C ABI Loader, Auto-Fetcher, Cross-DSO Casts, & Packaging Contracts**:
+   - **Central ABI Engine Loader (`extension/src/abi/engine_loader.{hpp,cpp}`)**: sole owner of `libtenzza_engine.{so,dylib}` handle lifecycle (`ResolveEngineSymbol`, `ResolveEngineSymbolIfLoaded`, `ResetFailedEngineLoaders`, never `dlclose()` an active CUDA/HIP handle) — **zero** ad-hoc engine `dlopen`/`dlsym`/`RTLD_DEFAULT` elsewhere in `extension/src/`.
+   - **199-Symbol Static Embedded Table (`extension/src/abi/embedded_symbol_table.cpp`)**: ASCII-sorted binary-search table covering all 199 frozen C ABI exports (`LookupEmbeddedEngineSymbol`, cold-safe `LookupEmbeddedEngineSymbolColdSafe`) for `TENZZA_EMBED_ENGINE=ON` builds linking `libtenzza_engine_static.a`.
+   - **Verified Engine Auto-Fetcher & Observer Safety (`extension/src/abi/engine_installer.{hpp,cpp}`)**: `LOAD tenzza;` defaults `tenzza_execution_mode = 'auto'` and `tenzza_auto_download = true` (`TENZZA_OFFLINE=1` disables) with zero eager GPU init until the first eligible analytical query (`PlanHasGpuEligibleCandidate`). `tenzza_engine_info()` (10 cols, 0 `dlopen`) and `CALL tenzza_install_engine(...)` (5 cols) are hook-exempt in both `PlanContainsStatusFunction` and `PhysicalPlanContainsStatusFunction`; remote downloads probe GPU hardware first and verify SHA-256 + RSA-2048 over `.gz` bytes before decompression or `dlopen()`.
+   - **RTTI-Free Cross-DSO Host Casts (`extension/src/compat/duckdb_host_cast.hpp`)**: under `EXTENSION_STATIC_BUILD=ON` (`-fvisibility=hidden -Wl,--exclude-libs,ALL`), never use cross-DSO `dynamic_cast` / `DynamicCastCheck` on DuckDB host types (`DuckTableEntry`, `DuckCatalog`, `DuckTransactionManager`, `TableScanBindData`, `MultiFileBindData`, `ParquetReader`); always use `compat/duckdb_host_cast.hpp`.
+   - **Packaging & Publishing Verification**: validate split or embedded artifacts with `scripts/build/verify_packaging.py --mode split|embedded` (and `--max-glibc 2.28 --max-glibcxx 3.4.25` in `docker/Dockerfile.manylinux_2_28`), and sign/publish custom repos via `scripts/build/sign_and_publish_repo.py`.
 
 ---
 

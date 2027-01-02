@@ -8,7 +8,7 @@
 </picture>
 </div>
 
-**TenzzaDB** is a general-purpose, in-process single-GPU analytical SQL engine built as a native **DuckDB 1.3.0** extension (`tenzza.duckdb_extension`) paired with a pure-native C++20 / CUDA / AMD ROCm HIP / Apple Silicon Metal 4 compute engine (`libtenzza_engine.so` on Linux, `libtenzza_engine.dylib` on macOS — zero third-party tensor runtime dependencies / zero runtime Python / zero TVM).
+**TenzzaDB** is a general-purpose, in-process single-GPU analytical SQL engine built as a native **DuckDB `v1.3.0` / `v2.0.1`** extension (`tenzza.duckdb_extension`) paired with a pure-native C++20 / CUDA / AMD ROCm HIP / Apple Silicon Metal 4 compute engine (`libtenzza_engine.so` on Linux, `libtenzza_engine.dylib` on macOS — or statically embedded via `TENZZA_EMBED_ENGINE=ON` — zero third-party tensor runtime dependencies / zero runtime Python / zero TVM).
 
 TenzzaDB v2 is structured around five engineering moats:
 1. **In-Process DuckDB Extension (7-Directory Acyclic Architecture)**: Runs inside standard `duckdb.connect()` sessions (`tenzza.enable()`) while reusing DuckDB 1.3.0's full native protocol and client ecosystem (`.arrow()`, Polars, ADBC, CLI, Parquet, Vortex, Iceberg) without patching `third_party/duckdb/`.
@@ -28,9 +28,9 @@ flowchart TD
     SQL["Standard SQL (tenzza.enable() / tenzza sql CLI / minimal tenzza_server)"]
     DUCK_FE["DuckDB 1.3.0 Frontend (Parser, Binder, Catalog, Logical Optimizer)"]
     HOOK["Optimizer Hook & Prepared Policy Guard (tenzza_optimizer_hook.cpp)"]
-    LOG_OPT["extension/src/optimizer/logical/: LogicalPassManager (9 Rules) + VerifyLogicalPlanInvariants"]
+    LOG_OPT["extension/src/optimizer/logical/: LogicalPassManager (10 Rules) + VerifyLogicalPlanInvariants"]
     PLANNER["extension/src/planner/: GpuAdmission + FragmentPushdown + ExprCompiler + PipelineBuilder + GpuSchedulerLowerer"]
-    PHYS_OPT["extension/src/optimizer/physical/ & cost/: ColumnStatsProvider + 6 O(N) Cost Selectors (<300us) + 4 Physical Rules + GpuSchedulerEligibility + RuntimeStatsCache AQE"]
+    PHYS_OPT["extension/src/optimizer/physical/ & cost/: ColumnStatsProvider + 6 O(N) Cost Selectors (<300us) + 3 Physical Rules + GpuSchedulerEligibility + RuntimeStatsCache AQE"]
     DECISION{"GPU Native Lowering & VRAM Pre-Check (<500us)?"}
     FALLBACK["DuckDB 1.3.0 CPU Plan (selected_engine: duckdb, kernel_tier: duckdb_fallback)"]
     EXEC["extension/src/executor/: AqeRuntimeDriver::SelectActiveScheduler -> CpuScheduler (GpuPipelineExecutor + GpuMorsel) OR GpuSchedulerAdapter (Pooled C ABI Bridge)"]
@@ -94,8 +94,8 @@ The strict `-std=c++11` DuckDB 1.3.0 extension is decomposed into **7 acyclic la
    - Zero-allocation `< 500 us` VRAM pre-check for giant indivisible breakers, typed `GpuVramBudgetExceeded` (0-leak CPU fallback in `auto` mode; clear `OutOfMemoryException` + clean recovery in strict `gpu` mode), and capped direct DuckDB `DictionaryVector` emission (`abi/result_emit.{hpp,cpp}`, `<= 65,536` entries and `<= 4 MiB`, falling back cleanly to flat vectors when over cap).
 6. **`extension/src/storage/` (`[OWNER:STORAGE_IO]`)**:
    - MVCC-gated DuckDB 1.3.0 segment adapter (`CheckTableMvccForResidentCache`: `CLEAN_COMMITTED` -> `RESIDENT_STORE`, dirty/uncommitted transactions -> `DUCKDB_MVCC_STREAM`), immutable & delta `.tzdb` (`TZDB0001` vNext with `tzdb_subpage.{hpp,cpp}` 16-way Sub-Page indexing, per-RG `<= +2%` size-inflation gate, and legacy O(1) span resolver), Parquet direct GPU page decoder, Vortex direct adapter, and Apache Iceberg table function.
-7. **`extension/src/abi/`**:
-   - Dynamic C11 ABI loaders (`engine_loader`, `primitives_loader` [including the 7 `tenzza_gpu_scheduler_*` symbols and lock-free `IsGpuSchedulerAvailableNow()` probe], `string_expr_loader`, `lakehouse_gpu_loader`, `m6_longtail_loader`, `ops_dispatch`), morsel/emit bridges (`gpu_morsel.hpp`, `result_emit.{hpp,cpp}`), and column/nested upload-download bridges resolving `libtenzza_engine.so` (Linux) or `libtenzza_engine.dylib` (macOS).
+7. **`extension/src/abi/` & `extension/src/compat/`**:
+   - Central ABI engine loader (`engine_loader.{hpp,cpp}` — sole owner of `libtenzza_engine.{so,dylib}` handle lifecycle, zero ad-hoc engine `dlopen`/`dlsym`/`RTLD_DEFAULT`), exact 199-symbol compile-time static table (`embedded_symbol_table.cpp`), verified engine auto-fetcher (`engine_installer.{hpp,cpp}`), domain loaders (`primitives_loader` [including the 7 `tenzza_gpu_scheduler_*` symbols and lock-free `IsGpuSchedulerAvailableNow()` probe], `string_expr_loader`, `lakehouse_gpu_loader`, `m6_longtail_loader`, `ops_dispatch`), morsel/emit bridges (`gpu_morsel.hpp`, `result_emit.{hpp,cpp}`), column/nested upload-download bridges, and pure-leaf RTTI-free cross-DSO host casts (`compat/duckdb_host_cast.hpp` for `EXTENSION_STATIC_BUILD=ON`).
 
 ### 1.1 Dual-Scheduler Architecture (`CpuScheduler` vs `GpuScheduler`) & `.tzdb` vNext Sub-Page Format
 
@@ -172,12 +172,13 @@ All GPU compute compiles into a single self-contained native library (`libtenzza
 - For wide `COUNT(DISTINCT expression)`, measured key bytes determine when to split a partition. A hash selects candidate rows. Exact key equality determines the result. The executor remaps selected rows through any preceding filter.
 - Inspect `host_scalar_rows` in the status message when checking residency. Masked DuckDB evaluation includes connection-local random generators when volatile evaluation is permitted. A native fragment can contain host scalar work.
 
-### 5. Observability & White-Box `EXPLAIN`: `tenzza_status()`, `tenzza_storage_stats()`, `tenzza_scheduler_stats()`, `tenzza_last_profile_json()`
+### 5. Observability & White-Box `EXPLAIN`: `tenzza_status()`, `tenzza_storage_stats()`, `tenzza_scheduler_stats()`, `tenzza_engine_info()`, `tenzza_last_profile_json()`
 
 All telemetry functions are strictly **read-only / non-mutating** and hook-exempt under strict `--mode gpu --require-native`:
 - **`tenzza_status()` (26 columns)**: `extension_version`, `execution_mode`, `required`, `device`, `engine_loaded`, `gpu_available`, `gpu_device_count`, `active_cpu_threads`, `max_cpu_cores`, `native_query_executions`, `cpu_fallback_executions`, `native_physical_children`, `selected_engine`, `physical_variant`, `kernel_tier`, `operator_family`, `support_code`, `support_message`, `expression_fusion_policy`, `expression_fusion_selected`, `captured_plans`, `last_plan_json`, `native_scan_time_ns`, `native_append_time_ns`, `native_compute_time_ns`, `last_error`.
 - **`tenzza_storage_stats()` (9 columns)**: `rg_pruned`, `rg_loaded`, `col_layout`, `compressed_segs_loaded`, `rg_scan_fallback_count`, `eviction_count`, `resident_bytes`, `storage_backend`, `io_transport`.
 - **`tenzza_scheduler_stats()` (16 columns, 0 `dlopen`)**: `scheduler_policy`, `active_scheduler`, `gpu_scheduler_available`, `io_transport`, `gpu_queries_executed`, `cpu_queries_executed`, `gpu_fallback_to_cpu_count`, `last_fallback_reason`, `waves_executed`, `subpages_read`, `subpages_skipped`, `coalesced_ios`, `ring_wait_us`, `spill_bytes`, `unspill_bytes`, `vram_pool_bytes`.
+- **`tenzza_engine_info()` (10 columns, 0 `dlopen`, 0 network)**: `engine_mode`, `backend`, `readiness_code`, `engine_loaded`, `engine_path`, `expected_abi`, `loaded_abi`, `device_name`, `total_vram_bytes`, `install_hint` (paired with explicit `CALL tenzza_install_engine(...)`).
 - **White-Box `EXPLAIN` & `tenzza_last_profile_json()`**: Exposes `execution_tier`, `planning_us`, `fired_rules`, `disabled_rules`, `stages`, `physical_strategies`, `shape_encoding_policy`, `distribution_policy`, `unified_cost_selected_ms`, `unified_cost_alt_ms`, `unified_cost_alt_strategy`, `aqe_triggers`, `vram_precheck_skipped`, `dict_vector_cols_emitted`, and `dict_vector_overcap_fallbacks`.
 
 ### 6. Permanent Static & Runtime Architectural Invariant Gates + 7-Pillar `verification/`
@@ -195,6 +196,23 @@ All telemetry functions are strictly **read-only / non-mutating** and hook-exemp
   6. `verification/workloads/` — Canonical TPC-H (22Q), ClickBench (43Q), and `general_bank/` regression harnesses
   7. `verification/perf_gate/` — `tenzza`-native 100M 43Q / 39Q-vs-ClickHouse / Random-30Q regression gates
 
+### 7. Packaging, Cross-DSO Linkage & Distribution
+
+- **Split Sidecar vs Single-File Embedded Engine (`TENZZA_EMBED_ENGINE=ON`)**:
+  - Default **split** packaging keeps `tenzza.duckdb_extension` thin (zero CUDA/ROCm SDK build requirement) and discovers `libtenzza_engine.{so,dylib}` lazily through `extension/src/abi/engine_loader.{hpp,cpp}` (`$TENZZA_ENGINE_LIBRARY` fail-closed override -> extension dir -> `<cache_dir>/v1.6/<backend>/` -> dev `engine/build/` -> bare soname).
+  - **Embedded** builds (`-DTENZZA_EMBED_ENGINE=ON`, optional `-DTENZZA_EXTENSION_NAME=tenzza_rocm`, `-DTENZZA_EMBED_BACKEND=AUTO|CUDA|ROCM|METAL`) compile `libtenzza_engine_static.a` (`make -C engine build-static`, reusing `tenzza_engine_objs`), link it with `--whole-archive` / `-force_load`, and resolve all 199 frozen C ABI exports through the ASCII-sorted static table in `extension/src/abi/embedded_symbol_table.cpp` (`LookupEmbeddedEngineSymbol` and cold-safe `LookupEmbeddedEngineSymbolColdSafe`).
+- **Self-Contained Static Linkage (`EXTENSION_STATIC_BUILD=ON`) & RTTI-Free Host Casts**:
+  - `extension/Makefile` defaults to `-DEXTENSION_STATIC_BUILD=ON` on Linux so stock DuckDB CLI and Python load `tenzza.duckdb_extension` cleanly without `RTLD_GLOBAL`.
+  - Under hidden symbol visibility (`-fvisibility=hidden -Wl,--exclude-libs,ALL`), `extension/src/compat/duckdb_host_cast.hpp` replaces cross-DSO `dynamic_cast` / `DynamicCastCheck` on DuckDB host types (`DuckTableEntry`, `DuckCatalog`, `DuckTransactionManager`, `TableScanBindData`, `MultiFileBindData`, `ParquetReader`) with pure-leaf RTTI-free checked downcasts.
+- **Dual DuckDB `v1.3.0` / `v2.0.1` Build (`extension_config.cmake` & C++11/17 Floor)**:
+  - Root `extension_config.cmake` registers `duckdb_extension_load(tenzza ...)` for standard DuckDB CMake integration.
+  - `extension/CMakeLists.txt` preserves a strict `-std=c++11` source floor while matching DuckDB's standard (`-std=c++11` on `v1.3.0`, `-std=c++17`+ on `v2.0.1`+ with `TENZZA_DUCKDB_EXTENSION_LOADER_API` for `ExtensionLoader`), and gates internal C++ CTest executables via `TENZZA_BUILD_TESTS` (`OFF` default in CMake, `ON` in `extension/Makefile`).
+- **Verified Engine Auto-Fetch (`extension/src/abi/engine_installer.{hpp,cpp}`)**:
+  - Default-on lazy `LOAD tenzza;` (`tenzza_execution_mode = 'auto'`, `tenzza_auto_download = true`) never loads GPU drivers until the first eligible analytical query. On a cold cache, `EnsureEngineReady` probes GPU hardware (`ProbeGpuHardware`) strictly before network I/O, downloads compressed `.gz` engine sidecars via DuckDB `HTTPUtil` (+ in-mutex `httpfs` autoload for `https://`) under a single-flight mutex and POSIX `flock`, verifies both SHA-256 and 256-byte RSA-2048 signatures before streaming `GZipFileSystem` decompression and atomic `rename`, and exposes `tenzza_engine_info()` and `CALL tenzza_install_engine(...)`.
+- **Signed Custom Repository Publishing & `manylinux_2_28` Portability**:
+  - `scripts/build/sign_and_publish_repo.py` performs in-place RSA-2048 PKCS#1 v1.5 signing over DuckDB's exact two-level 1 MiB chunked SHA-256 (`534`-byte `duckdb_signature` custom section), writes DuckDB v2.0+ `/.well-known/duckdb-extension-repo.json`, publishes extension `.gz` paths plus signed `/engines/v<release>/v<abi>/<platform>/<backend>/` archives and `manifest.json`, and verifies entire repository trees.
+  - `docker/Dockerfile.manylinux_2_28` builds both `engine/` and `extension/` on AlmaLinux 8 with aligned `gcc-toolset` (`CC`/`CXX`/`CUDAHOSTCXX`, shared `libgcc_s.so.1`, hidden `libstdc++_nonshared.a`) and enforces `GLIBC <= 2.28` and `GLIBCXX <= 3.4.25` via `scripts/build/verify_packaging.py --mode split|embedded --max-glibc 2.28 --max-glibcxx 3.4.25`.
+
 ---
 
 ## Source Map
@@ -211,9 +229,9 @@ All telemetry functions are strictly **read-only / non-mutating** and hook-exemp
 | `engine/ops/{agg,join,sort,window,setop}/` | GroupBy (`A0`–`A8` + 3 relocated resident fast paths), Hash Join (`J1`–`J6` + SIP Bloom), multi-key Sort/Top-N, Window & QUALIFY, SetOps |
 | `engine/tilelang/` | 5 active TileLang PrimFuncs (`fused_ops.py`) + vector PrimFuncs (`vector_ops.py`), offline generator (`generate_kernels.py`), `tl_runtime.hpp`, and committed `generated_kernels.{hpp,cu,hip}` and `generated_vector_kernels.{hpp,cu,hip}` |
 | `engine/server/` | Minimal zero-GIL C++17 HTTP/1.1 TSV server (`tenzza_server.cpp`, header `X-Tenzza-Elapsed`) |
-| `extension/src/{common,plan,optimizer,planner,executor,storage,abi}/` | 7-directory acyclic strict `-std=c++11` DuckDB 1.3.0 extension (`tenzza.duckdb_extension`): `TenzzaSchedulerPolicy` (`common/`), `GpuSchedulerRouteKind` (`plan/`), `LogicalPassManager` (9 rules), `PhysicalPassManager` (4 rules), `ColumnStatsProvider` + 6 O(N) Cost Selectors + `gpu_scheduler_eligibility.*` (`optimizer/`), `gpu_scheduler_lowerer.*` (`planner/`), `GpuPipelineExecutor` + `AqeRuntimeDriver::SelectActiveScheduler` + `GpuSchedulerAdapter` (`executor/`), MVCC-gated + `.tzdb` vNext `tzdb_subpage.*` storage adapters (`storage/`), 26-col `tenzza_status()`, 9-col `tenzza_storage_stats()`, 16-col `tenzza_scheduler_stats()`, and C++ `ctest` suite (`extension/tests/`) |
+| `extension/src/{common,compat,plan,optimizer,planner,executor,storage,abi}/` | Acyclic strict `-std=c++11` DuckDB `v1.3.0` / `v2.0.1` extension (`tenzza.duckdb_extension`, root `extension_config.cmake`): `TenzzaSchedulerPolicy` (`common/`), RTTI-free cross-DSO host casts (`compat/duckdb_host_cast.hpp`), `GpuSchedulerRouteKind` (`plan/`), `LogicalPassManager` (10 rules), `PhysicalPassManager` (3 rules), `ColumnStatsProvider` + 6 O(N) Cost Selectors + `gpu_scheduler_eligibility.*` (`optimizer/`), `gpu_scheduler_lowerer.*` (`planner/`), `GpuPipelineExecutor` + `AqeRuntimeDriver::SelectActiveScheduler` + `GpuSchedulerAdapter` (`executor/`), MVCC-gated + `.tzdb` vNext `tzdb_subpage.*` storage adapters (`storage/`), central `abi/{engine_loader,embedded_symbol_table,engine_installer}.*`, 26-col `tenzza_status()`, 9-col `tenzza_storage_stats()`, 16-col `tenzza_scheduler_stats()`, 10-col `tenzza_engine_info()`, `tenzza_install_engine(...)`, and C++ `ctest` suite (`extension/tests/`) |
 | `python/tenzza/` | Pure-Python public package with zero external tensor runtime dependencies (`tenzza.enable/load/connect/status/storage_stats/scheduler_stats/pin/unpin`, `SCHEDULER_VALUES`, `SCHEDULER_STATS_COLUMNS`, `TenzzaSchedulerStats`, `_probe.py`, `tenzza sql --scheduler` CLI) |
 | `verification/` | 7-pillar verification platform (`core/`, `differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/`, `perf_gate/`) |
 | `tests/` | Permanent static (`test_arch_invariants.py`) & runtime (`test_arch_runtime_invariants.py`) architectural invariant suites, `.tzdb` Sub-Page format & GPU-Scheduler contract/E2E/diff-corpus suites, poison fuzzer, Shape-First AQE/No-Cliff, MVCC boundary, C ABI tests (`tests/c_abi/`), and TileLang kernel tests |
-| `scripts/` | Static CI guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_code_hygiene.py`, `check_tilelang_codegen.py`), `verify_packaging.py`, `bench/bench_gpu_scheduler_ooc.py`, `evolve/`, and `render_readme_charts.py` |
+| `scripts/` & `docker/` | Static CI guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_code_hygiene.py`, `check_tilelang_codegen.py`), `scripts/build/verify_packaging.py`, `scripts/build/sign_and_publish_repo.py`, `docker/Dockerfile.manylinux_2_28`, `bench/bench_gpu_scheduler_ooc.py`, `evolve/`, and `render_readme_charts.py` |
 | `benchmarks/clickbench/` | Upstream `ClickHouse/ClickBench` drop-in suite, 3-stage tie-aware oracle (`verify_oracle.py`), random widening harness (`run_random_vs_clickhouse.py`), and archived results (`results/`) |

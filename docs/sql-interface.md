@@ -1,8 +1,72 @@
 # SQL Interface
 
-Standard SQL is the only public query language in **TenzzaDB**. The **`tenzza`** Python package (`python/tenzza/`, zero external Python tensor runtime dependencies) hooks directly into standard `duckdb.connect()` calls (`tenzza.enable()`) or attaches per connection (`tenzza.load(con)` / `tenzza.connect(...)`) returning a genuine `duckdb.DuckDBPyConnection`, alongside the `tenzza sql` CLI.
+Standard SQL is the only public query language in **TenzzaDB**. You can load TenzzaDB directly in any stock DuckDB CLI, C++, or Python session via `LOAD tenzza;` (supporting DuckDB `v1.3.0` and `v2.0.1`), or use the **`tenzza`** Python package (`python/tenzza/`, zero external Python tensor runtime dependencies) via `tenzza.enable()`, `tenzza.load(con)`, `tenzza.connect(...)`, and the `tenzza sql` CLI.
 
-Build the pure-native GPU engine (`engine/build/libtenzza_engine.so`) and DuckDB 1.3.0 extension (`extension/build/release/extension/tenzza/tenzza.duckdb_extension`) with `make setup && make build`. `tenzza.enable()` / `tenzza.connect()` auto-discover the built artifacts via `$ORIGIN`/package paths with zero manual `LD_LIBRARY_PATH`, or you can override paths with `TENZZA_EXTENSION_PATH`, `TENZZA_ENGINE_LIBRARY`, or `extension_path=`.
+Build the pure-native GPU engine (`engine/build/libtenzza_engine.{so,dylib}`) and DuckDB extension (`extension/build/release/extension/tenzza/tenzza.duckdb_extension`) with `make setup && make build` (or single-file embedded builds via `-DTENZZA_EMBED_ENGINE=ON`). `LOAD tenzza;` and `tenzza.enable()` auto-discover the engine via `$TENZZA_ENGINE_LIBRARY`, the extension directory, the user engine cache (`~/.tenzza/engines/v1.6/<backend>/`), and repo paths with zero manual `LD_LIBRARY_PATH`.
+
+---
+
+## Native DuckDB `LOAD tenzza;` (Default-On Lazy Mode)
+
+```sql
+LOAD tenzza;  -- defaults to tenzza_execution_mode = 'auto', tenzza_auto_download = true
+
+SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id;
+SELECT * FROM tenzza_engine_info();
+```
+
+- **Strict lazy initialization**: `LOAD tenzza;` registers extension options and SQL functions with **zero eager `dlopen()` and zero GPU driver initialization** (opt-in eager warmup is available via `BENCH_TENZZA_EAGER_WARMUP=1`).
+- **Zero-overhead non-analytical paths**: DDL/DML/admin statements, catalog queries (`pragma_*`, `duckdb_*`), scalar-only queries (`SELECT 1`), cold `PREPARE` in `auto` mode, and read-only observer functions (`tenzza_status()`, `tenzza_engine_info()`, `tenzza_storage_stats()`, `tenzza_scheduler_stats()`, `tenzza_admission_stats()`) stay strictly 0-`dlopen` on CPU.
+- **First eligible analytical query & structured `support_code` diagnostics**: On the first eligible analytical query, TenzzaDB probes local sidecar libraries (or, if none exist and `tenzza_auto_download = true` with supported GPU hardware, runs a verified single-flight download). Under `tenzza_execution_mode = 'auto'`, any engine/hardware unavailability falls back cleanly to DuckDB CPU and records a structured `support_code` in `tenzza_status()`: `NO_GPU_DEVICE`, `DRIVER_UNSUPPORTED`, `ENGINE_NOT_INSTALLED`, `ENGINE_DOWNLOAD_FAILED`, or `ENGINE_ABI_MISMATCH`.
+
+---
+
+## Engine Discovery & Auto-Installer (`tenzza_engine_info()` & `tenzza_install_engine(...)`)
+
+Both functions are hook-exempt in logical and physical optimizer stages. `tenzza_engine_info()` is strictly **observer-safe** (`0` `dlopen`, `0` GPU driver init, `0` network I/O).
+
+### 1. `SELECT * FROM tenzza_engine_info()` (10 Columns)
+
+| Idx | Column | SQL Type | Meaning |
+|---:|---|---|---|
+| `0` | `engine_mode` | `VARCHAR` | `"embedded"`, `"sidecar"`, or `"not_installed"` |
+| `1` | `backend` | `VARCHAR` | Active or passively detected backend (`"cuda"`, `"rocm"`, `"metal"`, or `"none"`) |
+| `2` | `readiness_code` | `VARCHAR` | `"UNPROBED"`, `"READY"`, `"NO_GPU_DEVICE"`, `"ENGINE_NOT_INSTALLED"`, `"ENGINE_DOWNLOAD_FAILED"`, `"ENGINE_ABI_MISMATCH"`, or `"DRIVER_UNSUPPORTED"` |
+| `3` | `engine_loaded` | `BOOLEAN` | `true` iff the native engine is loaded (or embedded engine activated) |
+| `4` | `engine_path` | `VARCHAR` | Loaded or locally discovered sidecar path, `"<embedded>"`, or `""` |
+| `5` | `expected_abi` | `VARCHAR` | Extension expected C ABI version (`"<major>.<minor>"`, e.g. `"1.6"`) |
+| `6` | `loaded_abi` | `VARCHAR` | Loaded engine C ABI version (`""` if not yet loaded) |
+| `7` | `device_name` | `VARCHAR` | Cached GPU device name (empty until engine probed) |
+| `8` | `total_vram_bytes` | `UBIGINT` | Cached total GPU VRAM in bytes (`0` until engine probed) |
+| `9` | `install_hint` | `VARCHAR` | Actionable install or recovery hint (empty when ready or unprobed embedded) |
+
+### 2. `CALL tenzza_install_engine(...)` (4 Named Parameters, 5 Return Columns)
+
+```sql
+CALL tenzza_install_engine();
+CALL tenzza_install_engine(backend := 'cuda', force := true);
+CALL tenzza_install_engine(local_path := '/path/to/libtenzza_engine.so.gz', verify_checksum := true);
+```
+
+- **Named parameters** (all optional):
+  - `backend` (`VARCHAR`, default `'auto'`): `'auto'`, `'cuda'`, `'rocm'`, or `'metal'`.
+  - `local_path` (`VARCHAR`, default `NULL`): local `.so`/`.dylib` or `.gz` path for strictly offline installation (zero network I/O).
+  - `force` (`BOOLEAN`, default `false`): reinstall/overwrite an existing cached sidecar. If a sidecar library is already loaded in-process, TenzzaDB never calls `dlclose()` on active CUDA/HIP handles and returns `status = 'INSTALLED_RESTART_REQUIRED'` with `active_in_session = false`.
+  - `verify_checksum` (`BOOLEAN`, default `true`): when `local_path` is set, verifies optional adjacent `.sha256` and 256-byte `.sig` sidecars if present. Passing `verify_checksum := false` without `local_path` raises `InvalidInputException` — remote downloads always enforce both SHA-256 and RSA-2048 signature verification.
+- **Return columns**:
+
+| Idx | Column | SQL Type | Values / Meaning |
+|---:|---|---|---|
+| `0` | `status` | `VARCHAR` | `"INSTALLED"`, `"ALREADY_INSTALLED"`, `"ALREADY_EMBEDDED"`, `"INSTALLED_RESTART_REQUIRED"`, or `"NO_GPU_DEVICE"` |
+| `1` | `backend` | `VARCHAR` | Target backend (`"cuda"`, `"rocm"`, `"metal"`, `"embedded"`, or `""`) |
+| `2` | `abi_version` | `VARCHAR` | Expected C ABI version (e.g. `"1.6"`) |
+| `3` | `installed_path` | `VARCHAR` | Installed cache path, `"<embedded>"`, or `""` |
+| `4` | `active_in_session` | `BOOLEAN` | `true` iff the engine is active in the current session without restart |
+
+- **Security & Fail-Closed Guarantees**:
+  - **Hardware pre-probe before network**: `ProbeGpuHardware()` checks NVIDIA CUDA >= 12.0 (`libcuda.so.1`), AMD ROCm (`libamdhip64.so` on `{gfx90a, gfx942, gfx1100}`), or Apple Silicon `arm64` strictly before any HTTP request; CPU-only hosts return `NO_GPU_DEVICE` with zero network traffic.
+  - **Cryptographic verification before decompression or `dlopen()`**: remote fetches use DuckDB `HTTPUtil` (autoloading `httpfs` for `https://` when `autoload_known_extensions = true`, respecting `enable_external_access`), enforce capped byte limits (`512 MiB` compressed / `2 GiB` decompressed defaults) and `120 s` timeout, verify **both SHA-256 and a 256-byte RSA-2048 signature** over the compressed `.gz` bytes (embedded release key or `TENZZA_ENGINE_PUBKEY_PATH`), validate ELF/Mach-O magic bytes during streaming `GZipFileSystem` decompression, and commit via `O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync`, and atomic `rename` under an in-process mutex + cross-process POSIX `flock` (`.install.lock`).
+  - **Safe cache & override rules**: cache path resolves `$TENZZA_CACHE_DIR/engines` -> `~/.tenzza/engines` -> `$XDG_CACHE_HOME/tenzza/engines` -> UID-owned private `/tmp/tenzza-<uid>/engines` (rejecting symlinks or group/world-writable directories). Explicit `TENZZA_ENGINE_LIBRARY` fails closed without falling back to cached libraries; ABI mismatch (`tenzza_prim_abi_version() != TENZZA_ABI_VERSION`) fails closed with `ENGINE_ABI_MISMATCH`. Session auto-download failures latch per connection until cleared by `CALL tenzza_install_engine(...)`; `Ctrl-C` / `context.interrupted` cancels immediately.
 
 ---
 
@@ -107,10 +171,19 @@ For per-connection attach without patching global `duckdb.connect`, use `tenzza.
   - `tenzza_device`: `'auto'` (default) | `'cpu'` | `'gpu'` | `'cuda:N'` | `'gpu:N'`
   - `tenzza_expression_fusion`: `'auto'` (default) | `'on'` | `'off'`
   - `tenzza_scheduler`: `'auto'` (default) | `'cpu'` | `'gpu'` (case-insensitive; session `SET` at `SettingScope::LOCAL` overrides `TENZZA_SCHEDULER`; invalid values throw `InvalidInputException` with clean same-session recovery; dynamically re-evaluated on every `PREPARE`/`EXECUTE`)
+  - `tenzza_auto_download`: `true` (default, controlled at build time by `TENZZA_DEFAULT_AUTO_DOWNLOAD`; overridden to `false` by `TENZZA_OFFLINE=1`) | `false`
+  - `tenzza_profile`: `false` (default) | `true`
+  - `tenzza_morsel_rows`: `0` (default = auto) | `> 0`
+  - `tenzza_disable_specializations`: `false` (default) | `true`
+  - `tenzza_disable_rule`: `''` (default = all enabled) | comma-separated canonical optimizer rule names
+  - `tenzza_verify_plan_invariants`: `false` (default) | `true`
 - **SQL Scalar, Table & Copy Functions**:
   - `tenzza_status()` — read-only 26-column execution telemetry (untouched)
   - `tenzza_storage_stats()` — read-only 9-column storage & VRAM cache telemetry
   - `tenzza_scheduler_stats()` — read-only, observer-safe, hook-exempt 16-column dual-scheduler telemetry (0 `dlopen`)
+  - `tenzza_engine_info()` — read-only, observer-safe, hook-exempt 10-column engine mode/readiness/ABI/VRAM status (0 `dlopen`, 0 network)
+  - `CALL tenzza_install_engine([backend := 'auto', local_path := NULL, force := false, verify_checksum := true])` — hook-exempt explicit online/offline verified GPU engine installer (5 columns)
+  - `tenzza_admission_stats()` — read-only, observer-safe 8-column GPU admission telemetry (0 `dlopen`)
   - `SELECT tenzza_warmup()` — **scalar** SQL function (not a table function) for idempotent zero-table-scan GPU runtime pre-warm
   - `CALL tenzza_pin(table_name [, ['col1', 'col2']])` / `CALL tenzza_unpin(table_name [, ['col1', 'col2']])` — explicit VRAM pinning (`col_list` is a `VARCHAR[]` list; `<= 80%` VRAM store budget, auto-invalidated on DML)
   - `tenzza_scan_tzdb(path)` — direct DuckDB/CPU table-function reader (hook-exempt; does not dispatch to GPU or `GpuScheduler`). To query `.tzdb` files on GPU / `GpuScheduler`, attach them as companion sidecars (`<db_stem>.<table_name>.tzdb` alongside a checkpointed DuckDB shell table opened `read_only=True`).
@@ -204,7 +277,7 @@ All three telemetry functions are strictly **read-only / non-mutating** and exem
 | `13` | `physical_variant` | `VARCHAR` | Selected `KernelRegistry` physical variant (e.g. `agg.l2_radix`, `gpu_fragment`) |
 | `14` | `kernel_tier` | `VARCHAR` | Executed tier (`tier1`, `tier2`, `tilelang`, `fused`, `duckdb_fallback`, `none`) |
 | `15` | `operator_family` | `VARCHAR` | Executed operator family |
-| `16` | `support_code` | `VARCHAR` | Support classification (`SUPPORTED`, `NATIVE_PLAN_UNAVAILABLE`, etc.) |
+| `16` | `support_code` | `VARCHAR` | Support classification (`SUPPORTED`, `NATIVE_PLAN_UNAVAILABLE`, `NO_GPU_DEVICE`, `ENGINE_NOT_INSTALLED`, `ENGINE_DOWNLOAD_FAILED`, `ENGINE_ABI_MISMATCH`, `DRIVER_UNSUPPORTED`, etc.) |
 | `17` | `support_message` | `VARCHAR` | Human-readable support / fallback diagnostic |
 | `18` | `expression_fusion_policy` | `VARCHAR` | Active `tenzza_expression_fusion` policy (`auto`, `on`, `off`) |
 | `19` | `expression_fusion_selected` | `BOOLEAN` | `true` iff expression fusion was selected on last query |
@@ -246,6 +319,6 @@ Stored per connection in `TenzzaClientContextState` (zero cross-connection data 
 
 ## Environment Variables (`TENZZA_*`)
 
-- **Discovery, Scheduler & Runtime**: `TENZZA_ENGINE_LIBRARY`, `TENZZA_EXTENSION_PATH`, `TENZZA_DEVICE`, `TENZZA_SCHEDULER` (`auto`/`cpu`/`gpu`, overridden by session `SET tenzza_scheduler`), `TENZZA_TZDB_EMIT_SUBPAGE_INDEX` (`0`/`1`, default `1`), `TENZZA_PROFILE`, `TENZZA_MAX_CPU_THREADS`, `TENZZA_IO_TRANSPORT`, `TENZZA_PROJECT_ROOT`, `TENZZA_DATA_DIR`, `TENZZA_PYTHON`.
+- **Discovery, Auto-Installer, Scheduler & Runtime**: `TENZZA_ENGINE_LIBRARY`, `TENZZA_EXTENSION_PATH`, `TENZZA_CACHE_DIR`, `TENZZA_OFFLINE` (`1`/`true` disables auto-download), `TENZZA_ENGINE_REPO_URL`, `TENZZA_ENGINE_RELEASE`, `TENZZA_ENGINE_PUBKEY_PATH`, `TENZZA_DOWNLOAD_TIMEOUT_SEC`, `TENZZA_MAX_COMPRESSED_ENGINE_BYTES`, `TENZZA_MAX_DECOMPRESSED_ENGINE_BYTES`, `TENZZA_QUIET`, `BENCH_TENZZA_EAGER_WARMUP`, `TENZZA_DEVICE`, `TENZZA_SCHEDULER` (`auto`/`cpu`/`gpu`, overridden by session `SET tenzza_scheduler`), `TENZZA_TZDB_EMIT_SUBPAGE_INDEX` (`0`/`1`, default `1`), `TENZZA_PROFILE`, `TENZZA_MAX_CPU_THREADS`, `TENZZA_IO_TRANSPORT`, `TENZZA_PROJECT_ROOT`, `TENZZA_DATA_DIR`, `TENZZA_PYTHON`.
 - **VRAM & Concurrency**: `TENZZA_VRAM_BUDGET_MB`, `TENZZA_GPU_STORE_BUDGET_BYTES`, `TENZZA_GPU_PIN_BUDGET_BYTES`, `TENZZA_GPU_VRAM_LIMIT_MB`, `TENZZA_GPU_EXEC_SLOTS`, `TENZZA_NATIVE_GROUPED_MAX_GROUPS`.
 - **Diagnostics & Testing**: `TENZZA_FORCE_VARIANT` (Level-1 oracle forcing), `TENZZA_DIRECT_VERIFY_ALL_BLOCKS=1` (strict lock-free per-block DuckDB checksum check), `TENZZA_GPU_SUBTREE_PUSHDOWN`, `TENZZA_GPU_SUBTREE_MIN_ROWS`, `TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK`, `TENZZA_TEST_FORCE_GPU_OOM_BYTES`, `TENZZA_LOCK_ORDER_STRICT`, `TENZZA_TEST_DEVICE`.

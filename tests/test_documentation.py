@@ -465,6 +465,7 @@ def test_documented_local_cli_entrypoints_have_working_help():
         [sys.executable, "scripts/evolve/verify_candidate.py", "--help"],
         [sys.executable, "scripts/ci/check_code_hygiene.py", "--help"],
         [sys.executable, "scripts/build/verify_packaging.py", "--help"],
+        [sys.executable, "scripts/build/sign_and_publish_repo.py", "--help"],
         [sys.executable, "scripts/bench/bench_gpu_scheduler_ooc.py", "--help"],
     ]
     for candidate in (
@@ -479,6 +480,126 @@ def test_documented_local_cli_entrypoints_have_working_help():
         result = subprocess.run(command, cwd=PROJECT_ROOT, env=env, capture_output=True, text=True)
         assert result.returncode == 0, f"{command}: {result.stderr}"
         assert "usage:" in result.stdout.lower()
+
+
+def test_program_c_native_load_and_packaging_docs_stay_in_sync():
+    required_artifacts = (
+        "extension_config.cmake",
+        "extension/src/abi/engine_loader.hpp",
+        "extension/src/abi/engine_loader.cpp",
+        "extension/src/abi/embedded_symbol_table.cpp",
+        "extension/src/abi/engine_installer.hpp",
+        "extension/src/abi/engine_installer.cpp",
+        "extension/src/compat/duckdb_host_cast.hpp",
+        "scripts/build/verify_packaging.py",
+        "scripts/build/sign_and_publish_repo.py",
+        "docker/Dockerfile.manylinux_2_28",
+    )
+    missing_artifacts = [p for p in required_artifacts if not (PROJECT_ROOT / p).is_file()]
+    assert not missing_artifacts, f"Missing Program C artifacts: {missing_artifacts}"
+
+    doc_paths = (
+        "README.md",
+        "AGENTS.md",
+        "extension/AGENTS.md",
+        "docs/architecture.md",
+        "docs/sql-interface.md",
+        "docs/operator-support-matrix.md",
+    )
+    docs: dict[str, str] = {}
+    for rel_path in doc_paths:
+        raw = (PROJECT_ROOT / rel_path).read_bytes()
+        assert b"\r" not in raw, f"{rel_path} contains CR byte"
+        docs[rel_path] = raw.decode("utf-8")
+
+    # Arch.md must stay explicitly optional for clean clones.
+    assert "Optional Local Target Blueprint (`Arch.md`" in docs["AGENTS.md"]
+    assert "clean clones" in docs["AGENTS.md"]
+
+    for token in (
+        "LOAD tenzza;",
+        "tenzza_engine_info()",
+        "tenzza_install_engine(",
+        "TENZZA_EMBED_ENGINE=ON",
+        "EXTENSION_STATIC_BUILD=ON",
+        "extension_config.cmake",
+        "sign_and_publish_repo.py",
+        "v2.0.1",
+    ):
+        assert token in docs["README.md"], f"README.md missing Program C token {token!r}"
+
+    for rel_path in ("AGENTS.md", "extension/AGENTS.md"):
+        for token in (
+            "engine_loader",
+            "embedded_symbol_table.cpp",
+            "engine_installer",
+            "duckdb_host_cast.hpp",
+            "EXTENSION_STATIC_BUILD=ON",
+            "extension_config.cmake",
+            "TENZZA_BUILD_TESTS",
+            "verify_packaging.py",
+            "sign_and_publish_repo.py",
+            "Dockerfile.manylinux_2_28",
+            "v2.0.1",
+        ):
+            assert token in docs[rel_path], f"{rel_path} missing Program C token {token!r}"
+
+    for token in (
+        "libtenzza_engine_static.a",
+        "embedded_symbol_table.cpp",
+        "EXTENSION_STATIC_BUILD=ON",
+        "duckdb_host_cast.hpp",
+        "extension_config.cmake",
+        "engine_installer",
+        "tenzza_engine_info()",
+        "tenzza_install_engine(",
+        "sign_and_publish_repo.py",
+        "Dockerfile.manylinux_2_28",
+        "v2.0.1",
+    ):
+        assert token in docs["docs/architecture.md"], (
+            f"docs/architecture.md missing Program C token {token!r}"
+        )
+
+    for token in (
+        "LOAD tenzza;",
+        "tenzza_auto_download",
+        "tenzza_engine_info()",
+        "tenzza_install_engine(",
+        "engine_mode",
+        "readiness_code",
+        "engine_path",
+        "expected_abi",
+        "loaded_abi",
+        "device_name",
+        "total_vram_bytes",
+        "install_hint",
+        "local_path",
+        "verify_checksum",
+        "active_in_session",
+        "NO_GPU_DEVICE",
+        "ENGINE_NOT_INSTALLED",
+        "ENGINE_DOWNLOAD_FAILED",
+        "ENGINE_ABI_MISMATCH",
+        "DRIVER_UNSUPPORTED",
+    ):
+        assert token in docs["docs/sql-interface.md"], (
+            f"docs/sql-interface.md missing Program C token {token!r}"
+        )
+
+    for token in (
+        "tenzza_engine_info()",
+        "tenzza_install_engine(",
+        "tenzza_scheduler_stats()",
+        "NO_GPU_DEVICE",
+        "ENGINE_NOT_INSTALLED",
+        "ENGINE_DOWNLOAD_FAILED",
+        "ENGINE_ABI_MISMATCH",
+        "DRIVER_UNSUPPORTED",
+    ):
+        assert token in docs["docs/operator-support-matrix.md"], (
+            f"docs/operator-support-matrix.md missing Program C token {token!r}"
+        )
 
 
 def test_all_machine_readable_benchmark_artifacts_are_valid_json():
