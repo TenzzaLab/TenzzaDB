@@ -14,9 +14,9 @@ DUCKDB_SRCDIR ?= ${PROJ_DIR}../third_party/duckdb
 # On Linux, build tenzza.duckdb_extension self-contained (EXTENSION_STATIC_BUILD=ON)
 # so plain stock DuckDB CLI and Python load it without RTLD_GLOBAL symbol export.
 ifeq ($(shell uname -s),Linux)
-EXT_FLAGS ?= -DEXTENSION_STATIC_BUILD=ON -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE
+EXT_FLAGS ?= -DEXTENSION_STATIC_BUILD=ON -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE -DTENZZA_BUILD_TESTS=ON
 else
-EXT_FLAGS ?= -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE
+EXT_FLAGS ?= -DBUILD_UNITTESTS=FALSE -DBUILD_SHELL=FALSE -DTENZZA_BUILD_TESTS=ON
 endif
 
 include ${PROJ_DIR}../third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile

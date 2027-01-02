@@ -16,38 +16,40 @@ list(
   src/optimizer/physical/physical_plan_selector.cpp
   src/optimizer/optimizer_pipeline.cpp)
 
-add_executable(
-  tenzza_physical_plan_selector_test
-  tests/physical_plan_selector_test.cpp)
-
-target_include_directories(
-  tenzza_physical_plan_selector_test
-  PRIVATE src
-          ../engine/include
-          ${_tenzza_duckdb_root}/extension/parquet/include
-          ${_tenzza_duckdb_root}/third_party/parquet
-          ${_tenzza_duckdb_root}/third_party/thrift
-          ${_tenzza_duckdb_root}/third_party/snappy
-          ${_tenzza_duckdb_root}/third_party/lz4
-          ${_tenzza_duckdb_root}/third_party/zstd/include)
-
-if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
-  target_compile_definitions(
+if(TENZZA_BUILD_TESTS)
+  add_executable(
     tenzza_physical_plan_selector_test
-    PRIVATE TENZZA_PACKED_VARCHAR_130=1)
+    tests/physical_plan_selector_test.cpp)
+
+  target_include_directories(
+    tenzza_physical_plan_selector_test
+    PRIVATE src
+            ../engine/include
+            ${_tenzza_duckdb_include_dirs})
+
+  if(_tenzza_is_duckdb_130)
+    target_compile_definitions(
+      tenzza_physical_plan_selector_test
+      PRIVATE TENZZA_PACKED_VARCHAR_130=1)
+  endif()
+  if(_tenzza_is_duckdb_15_plus)
+    target_compile_definitions(
+      tenzza_physical_plan_selector_test
+      PRIVATE TENZZA_DUCKDB_EXTENSION_LOADER_API=1)
+  endif()
+
+  find_package(Threads REQUIRED)
+  target_link_libraries(
+    tenzza_physical_plan_selector_test
+    PRIVATE ${EXTENSION_NAME} duckdb ${CMAKE_DL_LIBS} Threads::Threads)
+
+  set_target_properties(
+    tenzza_physical_plan_selector_test
+    PROPERTIES CXX_STANDARD ${TENZZA_EXT_CXX_STANDARD}
+               CXX_STANDARD_REQUIRED YES
+               CXX_EXTENSIONS NO)
+
+  add_test(
+    NAME tenzza_physical_plan_selector
+    COMMAND tenzza_physical_plan_selector_test)
 endif()
-
-find_package(Threads REQUIRED)
-target_link_libraries(
-  tenzza_physical_plan_selector_test
-  PRIVATE ${EXTENSION_NAME} duckdb ${CMAKE_DL_LIBS} Threads::Threads)
-
-set_target_properties(
-  tenzza_physical_plan_selector_test
-  PROPERTIES CXX_STANDARD 11
-             CXX_STANDARD_REQUIRED YES
-             CXX_EXTENSIONS NO)
-
-add_test(
-  NAME tenzza_physical_plan_selector
-  COMMAND tenzza_physical_plan_selector_test)

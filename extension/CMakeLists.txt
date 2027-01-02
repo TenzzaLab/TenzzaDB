@@ -11,6 +11,7 @@ endif()
 
 option(TENZZA_EMBED_ENGINE "Statically embed libtenzza_engine inside the loadable extension" OFF)
 option(TENZZA_DEFAULT_AUTO_DOWNLOAD "Automatically download and verify the GPU compute engine by default" ON)
+option(TENZZA_BUILD_TESTS "Build internal Tenzza C++ unit/CTest executables" OFF)
 set(TENZZA_ENGINE_STATIC_LIB "" CACHE FILEPATH "Path to libtenzza_engine_static.a")
 set(TENZZA_EMBED_BACKEND "AUTO" CACHE STRING "Embedded backend: AUTO|CUDA|ROCM|METAL")
 set_property(CACHE TENZZA_EMBED_BACKEND PROPERTY STRINGS AUTO CUDA ROCM HIP METAL)
@@ -27,26 +28,79 @@ endif()
 
 project(${TARGET_NAME})
 
+if(DEFINED DUCKDB_MODULE_BASE_DIR AND EXISTS "${DUCKDB_MODULE_BASE_DIR}/src/include/duckdb.hpp")
+  set(_tenzza_duckdb_root "${DUCKDB_MODULE_BASE_DIR}")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/src/include/duckdb.hpp")
+  set(_tenzza_duckdb_root "${CMAKE_SOURCE_DIR}")
+else()
+  set(_tenzza_duckdb_root "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/duckdb")
+endif()
+
 set(_tenzza_is_duckdb_130 OFF)
-if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
+if(DEFINED DUCKDB_MAJOR_VERSION AND DUCKDB_MAJOR_VERSION MATCHES "^[0-9]+$" AND
+   DEFINED DUCKDB_MINOR_VERSION AND DUCKDB_MINOR_VERSION MATCHES "^[0-9]+$" AND
+   DEFINED DUCKDB_PATCH_VERSION AND DUCKDB_PATCH_VERSION MATCHES "^[0-9]+$" AND
+   DUCKDB_MAJOR_VERSION EQUAL 1 AND
+   DUCKDB_MINOR_VERSION EQUAL 3 AND
+   DUCKDB_PATCH_VERSION EQUAL 0)
   set(_tenzza_is_duckdb_130 ON)
 endif()
 
-set(_tenzza_duckdb_root "${CMAKE_SOURCE_DIR}")
-if(NOT EXISTS "${_tenzza_duckdb_root}/extension/parquet/include")
-  set(_tenzza_duckdb_root "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/duckdb")
+# DuckDB 1.5 replaced the C++ extension Load(DuckDB &) contract and the
+# loadable-extension entrypoint with ExtensionLoader.  Keep the distinction at
+# the extension boundary so the migration can still be regression-tested with
+# the repository's previous 1.3 checkout.
+set(_tenzza_is_duckdb_15_plus OFF)
+if(DEFINED DUCKDB_MAJOR_VERSION AND DUCKDB_MAJOR_VERSION MATCHES "^[0-9]+$" AND
+   ((DUCKDB_MAJOR_VERSION GREATER 1) OR
+    ((DUCKDB_MAJOR_VERSION EQUAL 1) AND DEFINED DUCKDB_MINOR_VERSION AND
+     DUCKDB_MINOR_VERSION MATCHES "^[0-9]+$" AND DUCKDB_MINOR_VERSION GREATER_EQUAL 5)))
+  set(_tenzza_is_duckdb_15_plus ON)
+elseif((NOT DEFINED DUCKDB_MAJOR_VERSION OR NOT DUCKDB_MAJOR_VERSION MATCHES "^[0-9]+$") AND
+       EXISTS "${_tenzza_duckdb_root}/src/include/duckdb/main/extension/extension_loader.hpp")
+  set(_tenzza_is_duckdb_15_plus ON)
 endif()
+
+# Match DuckDB's C++ language standard without ever downgrading CMAKE_CXX_STANDARD:
+# - DuckDB v1.3.0 (CMAKE_CXX_STANDARD=11): strict C++11 (-std=c++11)
+# - DuckDB >= 2.0 (or any build with CMAKE_CXX_STANDARD >= 17): C++17+
+set(_tenzza_modern_cxx_standards 11 14 17 20 23 26)
+set(_tenzza_cxx17_plus_standards 17 20 23 26)
+set(_tenzza_needs_cxx17 OFF)
+if(DEFINED DUCKDB_MAJOR_VERSION AND DUCKDB_MAJOR_VERSION MATCHES "^[0-9]+$" AND
+   DUCKDB_MAJOR_VERSION GREATER_EQUAL 2)
+  set(_tenzza_needs_cxx17 ON)
+endif()
+if(DEFINED CMAKE_CXX_STANDARD AND CMAKE_CXX_STANDARD IN_LIST _tenzza_modern_cxx_standards)
+  if(_tenzza_needs_cxx17 AND NOT CMAKE_CXX_STANDARD IN_LIST _tenzza_cxx17_plus_standards)
+    set(TENZZA_EXT_CXX_STANDARD 17)
+  else()
+    set(TENZZA_EXT_CXX_STANDARD "${CMAKE_CXX_STANDARD}")
+  endif()
+elseif(_tenzza_needs_cxx17)
+  set(TENZZA_EXT_CXX_STANDARD 17)
+else()
+  set(TENZZA_EXT_CXX_STANDARD 11)
+endif()
+
+set(_tenzza_duckdb_include_dirs "")
+foreach(_tenzza_inc_dir
+    "${_tenzza_duckdb_root}/extension/parquet/include"
+    "${_tenzza_duckdb_root}/third_party/mbedtls/include"
+    "${_tenzza_duckdb_root}/third_party/parquet"
+    "${_tenzza_duckdb_root}/third_party/thrift"
+    "${_tenzza_duckdb_root}/third_party/snappy"
+    "${_tenzza_duckdb_root}/third_party/lz4"
+    "${_tenzza_duckdb_root}/third_party/zstd/include")
+  if(EXISTS "${_tenzza_inc_dir}")
+    list(APPEND _tenzza_duckdb_include_dirs "${_tenzza_inc_dir}")
+  endif()
+endforeach()
 
 include_directories(
     src
     ../engine/include
-    ${_tenzza_duckdb_root}/extension/parquet/include
-    ${_tenzza_duckdb_root}/third_party/mbedtls/include
-    ${_tenzza_duckdb_root}/third_party/parquet
-    ${_tenzza_duckdb_root}/third_party/thrift
-    ${_tenzza_duckdb_root}/third_party/snappy
-    ${_tenzza_duckdb_root}/third_party/lz4
-    ${_tenzza_duckdb_root}/third_party/zstd/include)
+    ${_tenzza_duckdb_include_dirs})
 
 set(TENZZA_ENTRY_SOURCE
     src/tenzza_extension.cpp)
@@ -61,7 +115,9 @@ set(EXTENSION_SOURCES
     src/plan/plan_json_serializer.cpp
     src/tenzza_optimizer_hook.cpp)
 
-enable_testing()
+if(TENZZA_BUILD_TESTS)
+  enable_testing()
+endif()
 
 file(GLOB _tenzza_ext_mod_cmakes CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mod_*.cmake")
 list(SORT _tenzza_ext_mod_cmakes)
@@ -70,16 +126,6 @@ foreach(_tenzza_ext_mod_cmake ${_tenzza_ext_mod_cmakes})
 endforeach()
 
 set(TENZZA_CORE_SOURCES ${EXTENSION_SOURCES})
-
-# DuckDB 1.5 replaced the C++ extension Load(DuckDB &) contract and the
-# loadable-extension entrypoint with ExtensionLoader.  Keep the distinction at
-# the extension boundary so the migration can still be regression-tested with
-# the repository's previous 1.3 checkout.
-set(_tenzza_is_duckdb_15_plus OFF)
-if((DUCKDB_MAJOR_VERSION GREATER 1) OR
-   ((DUCKDB_MAJOR_VERSION EQUAL 1) AND (DUCKDB_MINOR_VERSION GREATER_EQUAL 5)))
-  set(_tenzza_is_duckdb_15_plus ON)
-endif()
 
 set(_tenzza_default_auto_download_def 0)
 if(TENZZA_DEFAULT_AUTO_DOWNLOAD)
@@ -91,7 +137,11 @@ endif()
 # On POSIX, only src/tenzza_extension.cpp differs between static and loadable builds.
 if(NOT WIN32)
   add_library(tenzza_core_objs OBJECT ${TENZZA_CORE_SOURCES})
-  set_target_properties(tenzza_core_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  set_target_properties(tenzza_core_objs PROPERTIES
+      POSITION_INDEPENDENT_CODE ON
+      CXX_STANDARD ${TENZZA_EXT_CXX_STANDARD}
+      CXX_STANDARD_REQUIRED YES
+      CXX_EXTENSIONS NO)
   target_compile_definitions(tenzza_core_objs PRIVATE
       TENZZA_DEFAULT_AUTO_DOWNLOAD=${_tenzza_default_auto_download_def})
   if(_tenzza_is_duckdb_130)
@@ -109,6 +159,10 @@ else()
 endif()
 
 add_library(${EXTENSION_NAME} STATIC ${_tenzza_target_sources})
+set_target_properties(${EXTENSION_NAME} PROPERTIES
+    CXX_STANDARD ${TENZZA_EXT_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO)
 target_compile_definitions(${EXTENSION_NAME} PRIVATE
     TENZZA_DEFAULT_AUTO_DOWNLOAD=${_tenzza_default_auto_download_def})
 
@@ -136,6 +190,10 @@ endif()
 set(PARAMETERS "-warnings")
 build_loadable_extension(${TENZZA_EXTENSION_NAME} ${PARAMETERS} ${_tenzza_target_sources})
 set(_tenzza_loadable_target "${TENZZA_EXTENSION_NAME}_loadable_extension")
+set_target_properties(${_tenzza_loadable_target} PROPERTIES
+    CXX_STANDARD ${TENZZA_EXT_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO)
 
 if(_tenzza_is_duckdb_130)
   target_compile_definitions(${_tenzza_loadable_target} PRIVATE TENZZA_PACKED_VARCHAR_130=1)
