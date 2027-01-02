@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Original code: Apache-2.0. Local-dict weights API probe changes: MITNAR-1.0, TenzzaLab 2026.
-// Slim native engine C ABI loader & cross-platform library discovery (strict -std=c++11).
-// Supports Linux (.so), macOS Apple Silicon (.dylib), and lazy initialization.
+// Central native engine C ABI handle, symbol resolution, and cross-platform library
+// discovery manager (strict -std=c++11).
+// Supports sidecar (.so/.dylib) and compile-time embedded (TENZZA_EMBEDDED_ENGINE) builds
+// with strict lazy GPU initialization and observer-safe probes.
 #pragma once
 
 #include "duckdb/common/common.hpp"
@@ -21,6 +23,116 @@
 
 namespace duckdb {
 namespace tenzza {
+
+// Erased C ABI function pointer type (function-pointer type rather than void* so
+// casts remain strictly ISO C++11 / Apple Clang -Wpedantic clean).
+typedef void (*ErasedEngineFn)();
+
+enum class EngineLoadState : uint8_t {
+    UNPROBED = 0,
+    LOADED = 1,
+    NO_GPU_DEVICE = 2,
+    ENGINE_NOT_INSTALLED = 3,
+    ENGINE_ABI_MISMATCH = 4,
+    DRIVER_UNSUPPORTED = 5
+};
+
+struct EngineLoadDiagnostics {
+    EngineLoadState state;
+    bool embedded_mode;
+    bool library_loaded;
+    uint32_t expected_abi_major;
+    uint32_t expected_abi_minor;
+    uint32_t loaded_abi_major;
+    uint32_t loaded_abi_minor;
+    std::string loaded_path;
+    std::string error_message;
+
+    EngineLoadDiagnostics()
+        : state(EngineLoadState::UNPROBED),
+          embedded_mode(false),
+          library_loaded(false),
+          expected_abi_major(TENZZA_ABI_VERSION),
+          expected_abi_minor(TENZZA_ABI_MINOR),
+          loaded_abi_major(0u),
+          loaded_abi_minor(0u) {}
+};
+
+// Returns true iff this extension was compiled with TENZZA_EMBEDDED_ENGINE.
+bool IsEmbeddedEngineBuild();
+
+// Compile-time static symbol table lookup over all 199 frozen C ABI exports
+// (defined in embedded_symbol_table.cpp; returns nullptr in sidecar builds).
+ErasedEngineFn LookupEmbeddedEngineSymbol(const char *name);
+
+// Observer-safe embedded lookup restricted to pure non-GPU-initializing getters
+// (e.g. ABI version and thread-local runtime state accessors) before first GPU init.
+ErasedEngineFn LookupEmbeddedEngineSymbolColdSafe(const char *name);
+
+// Central symbol resolver: loads the singleton engine library lazily on first call in
+// sidecar mode (verifying tenzza_prim_abi_version() == TENZZA_ABI_VERSION and core
+// symbol tenzza_device_available), or resolves from the compile-time static table in
+// embedded mode (flipping IsEngineLoadedNow() to true on first lazy resolution).
+ErasedEngineFn ResolveEngineSymbolRaw(const char *name);
+
+template <typename Fn>
+inline Fn ResolveEngineSymbol(const char *name) {
+    static_assert(sizeof(Fn) == sizeof(ErasedEngineFn),
+                  "Function pointer size mismatch in ResolveEngineSymbol");
+    ErasedEngineFn raw = ResolveEngineSymbolRaw(name);
+    Fn out = nullptr;
+    if (raw != nullptr) {
+        std::memcpy(&out, &raw, sizeof(out));
+    }
+    return out;
+}
+
+// Strictly observer-safe symbol resolver: NEVER maps an unmapped library and NEVER
+// initializes GPU state. In sidecar mode, resolves from the singleton handle if loaded,
+// otherwise performs an RTLD_NOLOAD check against candidate paths for already-mapped
+// engine libraries. In embedded mode, resolves from the static table without activating
+// or initializing the GPU (restricted to cold-safe getters while IsEngineLoadedNow() is false).
+ErasedEngineFn ResolveEngineSymbolIfLoadedRaw(const char *name);
+
+template <typename Fn>
+inline Fn ResolveEngineSymbolIfLoaded(const char *name) {
+    static_assert(sizeof(Fn) == sizeof(ErasedEngineFn),
+                  "Function pointer size mismatch in ResolveEngineSymbolIfLoaded");
+    ErasedEngineFn raw = ResolveEngineSymbolIfLoadedRaw(name);
+    Fn out = nullptr;
+    if (raw != nullptr) {
+        std::memcpy(&out, &raw, sizeof(out));
+    }
+    return out;
+}
+
+// Registers an idempotent reset callback invoked by ResetFailedEngineLoaders() to clear
+// negative/unloaded caches across ABI, storage, and executor loaders after runtime install.
+void RegisterEngineLoaderResetCallback(void (*cb)());
+
+// Invalidates negative/unloaded engine loader caches across the central handle manager and
+// all registered subsystem loaders. NEVER calls dlclose() on an already-loaded CUDA/HIP handle.
+void ResetFailedEngineLoaders();
+
+// Test-only helper: detaches the central singleton state (retiring any prior handle without
+// dlclose) so unit tests exercising $TENZZA_ENGINE_LIBRARY overrides can cleanly re-probe.
+void ReloadEngineLoaderForTesting();
+
+// Observer-safe snapshot of structured load state, loaded path, ABI, and last error.
+// NEVER triggers dlopen or GPU initialization.
+EngineLoadDiagnostics GetEngineLoadDiagnostics();
+
+// Observer-safe path of the currently loaded engine library (empty if not loaded;
+// "<embedded>" when activated in embedded mode). NEVER triggers dlopen.
+std::string GetLoadedEngineLibraryPath();
+
+// Resolves the writable per-user engine cache directory in order:
+//   1. $TENZZA_CACHE_DIR/engines
+//   2. ~/.tenzza/engines
+//   3. $XDG_CACHE_HOME/tenzza/engines
+//   4. /tmp/tenzza-<uid>/engines
+// Checking directory writability / unset $HOME without mutating the filesystem.
+std::string ResolveTenzzaEngineCacheDir();
 
 inline const char *TenzzaEngineLibraryFileName() {
 #if defined(__APPLE__)
@@ -44,32 +156,14 @@ inline std::string ResolveModuleDirectoryFromAnchor(const void *anchor_addr) {
     return (sep == std::string::npos) ? std::string() : module_path.substr(0, sep);
 }
 
-inline std::vector<std::string> BuildEngineLibraryCandidates(const void *anchor_addr,
-                                                             bool include_bare_soname) {
-    std::vector<std::string> out;
-    const char *explicit_lib = std::getenv("TENZZA_ENGINE_LIBRARY");
-    if (explicit_lib != nullptr && explicit_lib[0] != '\0') {
-        out.push_back(std::string(explicit_lib));
-        return out;
-    }
-    const std::string lib_name(TenzzaEngineLibraryFileName());
-    const std::string mod_dir = ResolveModuleDirectoryFromAnchor(anchor_addr);
-    if (!mod_dir.empty()) {
-        out.push_back(mod_dir + "/" + lib_name);
-        out.push_back(mod_dir + "/../../../../../engine/build/" + lib_name);
-        out.push_back(mod_dir + "/../../../../engine/build/" + lib_name);
-        out.push_back(mod_dir + "/../../../engine/build/" + lib_name);
-        out.push_back(mod_dir + "/../../engine/build/" + lib_name);
-    }
-    out.push_back("engine/build/" + lib_name);
-    if (include_bare_soname) {
-        out.push_back(lib_name);
-#ifdef __APPLE__
-        out.push_back("@loader_path/" + lib_name);
-#endif
-    }
-    return out;
-}
+// Deterministic sidecar discovery order:
+//   1. $TENZZA_ENGINE_LIBRARY (explicit fail-closed override: returns ONLY this path)
+//   2. Same directory as tenzza.duckdb_extension (ResolveModuleDirectoryFromAnchor)
+//   3. User engine cache <cache_dir>/v<major>.<minor>/<backend>/libtenzza_engine.{so,dylib}
+//   4. Dev build relative paths (engine/build/...)
+//   5. Bare soname / @loader_path/ (when include_bare_soname is true)
+std::vector<std::string> BuildEngineLibraryCandidates(const void *anchor_addr,
+                                                      bool include_bare_soname);
 #endif
 
 struct TenzzaTzdbCodecAPI {
@@ -157,8 +251,9 @@ public:
     NativeEngineBackend &operator=(const NativeEngineBackend &) = delete;
 
     // Fast (<0.01 ms) driver-free check: on Linux verifies GPU device node
-    // (/dev/kfd, /dev/nvidiactl, /dev/nvidia0, /dev/dxg) AND readable libtenzza_engine.so;
-    // on macOS verifies readable libtenzza_engine.dylib. NEVER calls dlopen or GPU drivers.
+    // (/dev/kfd, /dev/nvidiactl, /dev/nvidia0, /dev/dxg); on macOS verifies Apple Silicon.
+    // In sidecar builds also verifies readable libtenzza_engine.{so,dylib}; in embedded
+    // builds checks hardware availability only. NEVER calls dlopen or GPU drivers.
     static bool HasFastGpuDeviceNode();
 
     // Lock-free atomic read returning true iff libtenzza_engine.{so,dylib} is loaded.

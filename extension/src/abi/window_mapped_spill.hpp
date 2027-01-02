@@ -1,10 +1,12 @@
 #pragma once
 
 #include "abi/column_bridge.hpp"
+#include "abi/engine_loader.hpp"
 #include "duckdb/common/exception.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <unistd.h>
@@ -78,17 +80,68 @@ public:
         typedef int (*AllocateHost)(void **, size_t, unsigned);
         typedef int (*GetMapping)(void **, void *, unsigned);
         const int flags = RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD;
-        void *engine = dlopen(api.library_path.c_str(), flags);
-        const bool hip = engine && dlsym(engine, "hipHostMalloc");
-        void *driver = hip ? engine : dlopen("libcuda.so.1", flags);
-        if (!hip && engine) dlclose(engine);
-        if (!driver) throw OutOfMemoryException("Window spill driver unavailable");
-        lease->handle.reset(driver, dlclose);
-        auto alloc = reinterpret_cast<AllocateHost>(dlsym(driver, hip ? "hipHostMalloc" : "cuMemHostAlloc"));
-        auto map = reinterpret_cast<GetMapping>(dlsym(driver, hip ? "hipHostGetDevicePointer" : "cuMemHostGetDevicePointer_v2"));
-        lease->release = reinterpret_cast<Release>(dlsym(driver, hip ? "hipHostFree" : "cuMemFreeHost"));
+        AllocateHost alloc = nullptr;
+        GetMapping map = nullptr;
+        Release rel = nullptr;
+
+        auto load_driver_syms = [&](void *h, bool is_hip) -> bool {
+            if (!h) return false;
+            void *raw_alloc = dlsym(h, is_hip ? "hipHostMalloc" : "cuMemHostAlloc");
+            void *raw_map =
+                dlsym(h, is_hip ? "hipHostGetDevicePointer" : "cuMemHostGetDevicePointer_v2");
+            void *raw_rel = dlsym(h, is_hip ? "hipHostFree" : "cuMemFreeHost");
+            if (!raw_alloc || !raw_map || !raw_rel) return false;
+            std::memcpy(&alloc, &raw_alloc, sizeof(alloc));
+            std::memcpy(&map, &raw_map, sizeof(map));
+            std::memcpy(&rel, &raw_rel, sizeof(rel));
+            return true;
+        };
+
+        // 1. Probe already-mapped AMD ROCm HIP runtime library (embedded & sidecar ROCm).
+        //    Never attach dlclose() to the central singleton engine handle.
+        static const char *const kHipLibs[] = {
+            "libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5", "libamdhip64.so.7"
+        };
+        for (size_t i = 0; i < sizeof(kHipLibs) / sizeof(kHipLibs[0]); ++i) {
+            void *hip_h = dlopen(kHipLibs[i], flags);
+            if (!hip_h) continue;
+            if (load_driver_syms(hip_h, true)) {
+                lease->handle.reset(hip_h, dlclose);
+                break;
+            }
+            dlclose(hip_h);
+        }
+
+        // 2. Sidecar non-owning fallback via central singleton engine handle (NEVER dlclose).
+        if (!alloc) {
+            AllocateHost h_alloc = ResolveEngineSymbolIfLoaded<AllocateHost>("hipHostMalloc");
+            GetMapping h_map = ResolveEngineSymbolIfLoaded<GetMapping>("hipHostGetDevicePointer");
+            Release h_rel = ResolveEngineSymbolIfLoaded<Release>("hipHostFree");
+            if (h_alloc && h_map && h_rel) {
+                alloc = h_alloc;
+                map = h_map;
+                rel = h_rel;
+            }
+        }
+
+        // 3. Probe already-mapped NVIDIA CUDA driver library (embedded & sidecar CUDA).
+        if (!alloc) {
+            void *cuda_h = dlopen("libcuda.so.1", flags);
+            if (cuda_h) {
+                if (load_driver_syms(cuda_h, false)) {
+                    lease->handle.reset(cuda_h, dlclose);
+                } else {
+                    dlclose(cuda_h);
+                }
+            }
+        }
+
+        if (!alloc || !map || !rel) {
+            throw OutOfMemoryException("Window spill driver unavailable");
+        }
+        lease->release = rel;
         void *mapped = nullptr;
-        if (!alloc || !map || !lease->release || alloc(&lease->host, bytes, 3u) ||
+        if (alloc(&lease->host, bytes, 3u) ||
             map(&mapped, lease->host, 0u) || mapped != lease->host)
             throw OutOfMemoryException("Window spill requires unified mapped host memory");
         return lease;

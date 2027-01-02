@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lazy runtime dlsym bridge for GPU String Engine (S1..S5) and Expr Engine (E1..E4)
-// symbols in libtenzza_engine.{so,dylib}, plus idempotent KernelRegistry variant wiring.
+// Lazy runtime bridge for GPU String Engine (S1..S5) and Expr Engine (E1..E4)
+// symbols via the central engine_loader manager, plus idempotent KernelRegistry wiring.
 // Strict -std=c++11; gracefully reports unavailable on CPU-only environments.
 
 #include "abi/engine_loader.hpp"
@@ -15,10 +15,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -158,10 +154,11 @@ void RegisterIfMissing(KernelRegistry &reg,
     }
 }
 
+void ResetFailedStringExprLoader();
+
 struct ApiLoaderState {
     std::mutex mu;
     bool initialized;
-    void *handle;
     StringExprEngineApiTable table;
     TenzzaStringRegexpReplaceFn string_regexp_replace;
     TenzzaStringFusedChainFn string_fused_chain;
@@ -178,7 +175,6 @@ struct ApiLoaderState {
 
     ApiLoaderState()
         : initialized(false),
-          handle(nullptr),
           string_regexp_replace(nullptr),
           string_fused_chain(nullptr),
           string_eval_pred_bitmask(nullptr),
@@ -190,7 +186,9 @@ struct ApiLoaderState {
           stage_exec_post_agg_topk(nullptr),
           stage_exec_hash_build(nullptr),
           stage_exec_multi_sink(nullptr),
-          string_pack_short_key128(nullptr) {}
+          string_pack_short_key128(nullptr) {
+        RegisterEngineLoaderResetCallback(&ResetFailedStringExprLoader);
+    }
 };
 
 ApiLoaderState &GetApiLoaderState() {
@@ -198,160 +196,131 @@ ApiLoaderState &GetApiLoaderState() {
     return state;
 }
 
-#if !defined(_WIN32)
-template <typename FnPtr>
-FnPtr ResolveSym(void *handle, const char *name) {
-    if (handle == nullptr || name == nullptr) {
-        return nullptr;
+void ResetFailedStringExprLoader() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.table.library_loaded) {
+        state.initialized = false;
+        g_string_expr_engine_loaded.store(false, std::memory_order_release);
     }
-    void *raw = dlsym(handle, name);
-    FnPtr out = nullptr;
-    if (raw != nullptr) {
-        std::memcpy(&out, &raw, sizeof(out));
-    }
-    return out;
 }
-#endif
 
 void LoadApiLocked(ApiLoaderState &state) {
-    state.table = StringExprEngineApiTable();
-    state.string_regexp_replace = nullptr;
-    state.string_fused_chain = nullptr;
-    state.string_eval_pred_bitmask = nullptr;
-    state.expr_eval_tiny_alu = nullptr;
-    state.expr_eval_bitmask_sip = nullptr;
-    state.expr_jit_eval = nullptr;
-    state.expr_jit_stats = nullptr;
-    state.expr_jit_clear_cache = nullptr;
-    state.stage_exec_post_agg_topk = nullptr;
-    state.stage_exec_hash_build = nullptr;
-    state.stage_exec_multi_sink = nullptr;
-    state.string_pack_short_key128 = nullptr;
     state.initialized = true;
-    g_string_expr_engine_loaded.store(false, std::memory_order_release);
-
-#if !defined(_WIN32)
-    const std::vector<std::string> candidates = BuildEngineLibraryCandidates(
-        reinterpret_cast<const void *>(&RegisterStringExprEngineVariants), true);
-    void *loaded = nullptr;
-    std::string loaded_path;
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        void *h = dlopen(candidates[i].c_str(), RTLD_LAZY | RTLD_LOCAL);
-        if (h != nullptr) {
-            loaded = h;
-            loaded_path = candidates[i];
-            break;
-        }
-    }
-    if (loaded == nullptr) {
+    if (ResolveEngineSymbolRaw("tenzza_device_available") == nullptr) {
+        g_string_expr_engine_loaded.store(false, std::memory_order_release);
         return;
     }
 
-    state.handle = loaded;
-    state.table.library_loaded = true;
-    state.table.library_path = loaded_path;
-    g_string_expr_engine_loaded.store(true, std::memory_order_release);
+    StringExprEngineApiTable tmp;
+    tmp.library_loaded = true;
+    tmp.library_path = GetLoadedEngineLibraryPath();
 
     // String Engine C ABI symbols (S1..S5)
-    state.table.string_abi_version_fn =
-        ResolveSym<TenzzaStringAbiVersionFn>(loaded, "tenzza_string_abi_version");
-    state.table.string_eval_compressed =
-        ResolveSym<TenzzaStringEvalCompressedFn>(loaded, "tenzza_string_eval_compressed");
-    state.table.string_eval_flat =
-        ResolveSym<TenzzaStringEvalFlatFn>(loaded, "tenzza_string_eval_flat");
-    state.table.string_radix257_keys =
-        ResolveSym<TenzzaStringRadix257KeysFn>(loaded, "tenzza_string_radix257_keys");
-    state.table.string_radix257_compare =
-        ResolveSym<TenzzaStringRadix257CompareFn>(loaded, "tenzza_string_radix257_compare");
-    state.table.string_lex_dict_eval =
-        ResolveSym<TenzzaStringLexDictEvalFn>(loaded, "tenzza_string_lex_dict_eval");
-    state.table.string_bloom_topk =
-        ResolveSym<TenzzaStringBloomTopKFn>(loaded, "tenzza_string_bloom_topk");
-    state.table.string_eval_compressed_capture =
-        ResolveSym<TenzzaStringEvalCompressedCaptureFn>(
-            loaded, "tenzza_string_eval_compressed_capture");
-    state.table.string_eval_flat_capture =
-        ResolveSym<TenzzaStringEvalFlatCaptureFn>(loaded, "tenzza_string_eval_flat_capture");
-    state.table.string_lex_dict_eval_capture =
-        ResolveSym<TenzzaStringLexDictEvalCaptureFn>(
-            loaded, "tenzza_string_lex_dict_eval_capture");
-    state.table.string_concat =
-        ResolveSym<TenzzaStringConcatFn>(loaded, "tenzza_string_concat");
-    state.table.string_replace_split =
-        ResolveSym<TenzzaStringReplaceSplitFn>(loaded, "tenzza_string_replace_split");
-    state.table.string_regexp =
-        ResolveSym<TenzzaStringRegexpFn>(loaded, "tenzza_string_regexp");
-    state.table.string_case_when =
-        ResolveSym<TenzzaStringCaseWhenFn>(loaded, "tenzza_string_case_when");
-    state.table.string_cast_int_to_varchar =
-        ResolveSym<TenzzaStringCastIntToVarcharFn>(loaded, "tenzza_string_cast_int_to_varchar");
-    state.table.string_cast_typed_to_varchar =
-        ResolveSym<TenzzaStringCastTypedToVarcharFn>(
-            loaded, "tenzza_string_cast_typed_to_varchar");
-    state.string_regexp_replace =
-        ResolveSym<TenzzaStringRegexpReplaceFn>(loaded, "tenzza_string_regexp_replace");
-    state.string_fused_chain =
-        ResolveSym<TenzzaStringFusedChainFn>(loaded, "tenzza_string_fused_chain");
-    state.string_eval_pred_bitmask =
-        ResolveSym<TenzzaStringEvalPredBitmaskFn>(loaded, "tenzza_string_eval_pred_bitmask");
-    state.table.string_unicode_case_2pass = ResolveSym<TenzzaStringUnicodeCase2PassFn>(
-        loaded, "tenzza_string_unicode_case_2pass");
-    state.table.string_regex_nfa_validate = ResolveSym<TenzzaStringRegexNfaValidateFn>(
-        loaded, "tenzza_string_regex_nfa_validate");
-    state.table.string_regex_nfa_eval = ResolveSym<TenzzaStringRegexNfaEvalFn>(
-        loaded, "tenzza_string_regex_nfa_eval");
-    state.string_pack_short_key128 = ResolveSym<TenzzaStringPackShortKey128AccessorFn>(
-        loaded, "tenzza_string_pack_short_key128");
+    tmp.string_abi_version_fn =
+        ResolveEngineSymbol<TenzzaStringAbiVersionFn>("tenzza_string_abi_version");
+    tmp.string_eval_compressed =
+        ResolveEngineSymbol<TenzzaStringEvalCompressedFn>("tenzza_string_eval_compressed");
+    tmp.string_eval_flat = ResolveEngineSymbol<TenzzaStringEvalFlatFn>("tenzza_string_eval_flat");
+    tmp.string_radix257_keys =
+        ResolveEngineSymbol<TenzzaStringRadix257KeysFn>("tenzza_string_radix257_keys");
+    tmp.string_radix257_compare =
+        ResolveEngineSymbol<TenzzaStringRadix257CompareFn>("tenzza_string_radix257_compare");
+    tmp.string_lex_dict_eval =
+        ResolveEngineSymbol<TenzzaStringLexDictEvalFn>("tenzza_string_lex_dict_eval");
+    tmp.string_bloom_topk =
+        ResolveEngineSymbol<TenzzaStringBloomTopKFn>("tenzza_string_bloom_topk");
+    tmp.string_eval_compressed_capture = ResolveEngineSymbol<TenzzaStringEvalCompressedCaptureFn>(
+        "tenzza_string_eval_compressed_capture");
+    tmp.string_eval_flat_capture =
+        ResolveEngineSymbol<TenzzaStringEvalFlatCaptureFn>("tenzza_string_eval_flat_capture");
+    tmp.string_lex_dict_eval_capture = ResolveEngineSymbol<TenzzaStringLexDictEvalCaptureFn>(
+        "tenzza_string_lex_dict_eval_capture");
+    tmp.string_concat = ResolveEngineSymbol<TenzzaStringConcatFn>("tenzza_string_concat");
+    tmp.string_replace_split =
+        ResolveEngineSymbol<TenzzaStringReplaceSplitFn>("tenzza_string_replace_split");
+    tmp.string_regexp = ResolveEngineSymbol<TenzzaStringRegexpFn>("tenzza_string_regexp");
+    tmp.string_case_when = ResolveEngineSymbol<TenzzaStringCaseWhenFn>("tenzza_string_case_when");
+    tmp.string_cast_int_to_varchar =
+        ResolveEngineSymbol<TenzzaStringCastIntToVarcharFn>("tenzza_string_cast_int_to_varchar");
+    tmp.string_cast_typed_to_varchar = ResolveEngineSymbol<TenzzaStringCastTypedToVarcharFn>(
+        "tenzza_string_cast_typed_to_varchar");
+    TenzzaStringRegexpReplaceFn regexp_replace =
+        ResolveEngineSymbol<TenzzaStringRegexpReplaceFn>("tenzza_string_regexp_replace");
+    TenzzaStringFusedChainFn fused_chain =
+        ResolveEngineSymbol<TenzzaStringFusedChainFn>("tenzza_string_fused_chain");
+    TenzzaStringEvalPredBitmaskFn eval_pred_bitmask =
+        ResolveEngineSymbol<TenzzaStringEvalPredBitmaskFn>("tenzza_string_eval_pred_bitmask");
+    tmp.string_unicode_case_2pass = ResolveEngineSymbol<TenzzaStringUnicodeCase2PassFn>(
+        "tenzza_string_unicode_case_2pass");
+    tmp.string_regex_nfa_validate = ResolveEngineSymbol<TenzzaStringRegexNfaValidateFn>(
+        "tenzza_string_regex_nfa_validate");
+    tmp.string_regex_nfa_eval =
+        ResolveEngineSymbol<TenzzaStringRegexNfaEvalFn>("tenzza_string_regex_nfa_eval");
+    TenzzaStringPackShortKey128AccessorFn pack_short_key128 =
+        ResolveEngineSymbol<TenzzaStringPackShortKey128AccessorFn>(
+            "tenzza_string_pack_short_key128");
 
-    if (state.table.string_abi_version_fn != nullptr) {
-        state.table.string_abi_version = state.table.string_abi_version_fn();
+    if (tmp.string_abi_version_fn != nullptr) {
+        tmp.string_abi_version = tmp.string_abi_version_fn();
     }
 
     // Expr Engine C ABI symbols (E1..E4)
-    state.table.expr_abi_version_fn =
-        ResolveSym<TenzzaExprAbiVersionFn>(loaded, "tenzza_expr_abi_version");
-    state.table.expr_eval_lift =
-        ResolveSym<TenzzaExprEvalLiftFn>(loaded, "tenzza_expr_eval_lift");
-    state.table.expr_eval_aot =
-        ResolveSym<TenzzaExprEvalAotFn>(loaded, "tenzza_expr_eval_aot");
-    state.table.expr_eval_vm =
-        ResolveSym<TenzzaExprEvalVmFn>(loaded, "tenzza_expr_eval_vm");
-    state.table.expr_eval_microtile =
-        ResolveSym<TenzzaExprEvalMicrotileFn>(loaded, "tenzza_expr_eval_microtile");
-    state.table.expr_eval_in_list =
-        ResolveSym<TenzzaExprEvalInListFn>(loaded, "tenzza_expr_eval_in_list");
-    state.table.expr_eval_strftime =
-        ResolveSym<TenzzaExprEvalStrftimeFn>(loaded, "tenzza_expr_eval_strftime");
-    state.table.expr_eval_try_cast_varchar =
-        ResolveSym<TenzzaExprEvalTryCastVarcharFn>(loaded, "tenzza_expr_eval_try_cast_varchar");
-    state.table.expr_eval_transient_dict_string =
-        ResolveSym<TenzzaExprEvalTransientDictStringFn>(
-            loaded, "tenzza_expr_eval_transient_dict_string");
-    state.table.dict_canonicalize =
-        ResolveSym<TenzzaDictCanonicalizeFn>(loaded, "tenzza_dict_canonicalize");
-    state.table.dict_materialize_flat =
-        ResolveSym<TenzzaDictMaterializeFlatFn>(loaded, "tenzza_dict_materialize_flat");
-    state.expr_eval_tiny_alu = ResolveSym<TenzzaExprEvalTinyAluAccessorFn>(
-        loaded, "tenzza_expr_eval_tiny_alu");
-    state.expr_eval_bitmask_sip = ResolveSym<TenzzaExprEvalBitmaskSipFn>(
-        loaded, "tenzza_expr_eval_bitmask_sip");
-    state.expr_jit_eval = ResolveSym<TenzzaExprJitEvalAccessorFn>(
-        loaded, "tenzza_expr_jit_eval");
-    state.expr_jit_stats = ResolveSym<TenzzaExprJitStatsAccessorFn>(
-        loaded, "tenzza_expr_jit_stats");
-    state.expr_jit_clear_cache = ResolveSym<TenzzaExprJitClearCacheAccessorFn>(
-        loaded, "tenzza_expr_jit_clear_cache");
-    state.stage_exec_post_agg_topk = ResolveSym<TenzzaStageExecPostAggTopkAccessorFn>(
-        loaded, "tenzza_stage_exec_post_agg_topk");
-    state.stage_exec_hash_build = ResolveSym<TenzzaStageExecHashBuildAccessorFn>(
-        loaded, "tenzza_stage_exec_hash_build");
-    state.stage_exec_multi_sink = ResolveSym<TenzzaStageExecMultiSinkAccessorFn>(
-        loaded, "tenzza_stage_exec_multi_sink");
+    tmp.expr_abi_version_fn =
+        ResolveEngineSymbol<TenzzaExprAbiVersionFn>("tenzza_expr_abi_version");
+    tmp.expr_eval_lift = ResolveEngineSymbol<TenzzaExprEvalLiftFn>("tenzza_expr_eval_lift");
+    tmp.expr_eval_aot = ResolveEngineSymbol<TenzzaExprEvalAotFn>("tenzza_expr_eval_aot");
+    tmp.expr_eval_vm = ResolveEngineSymbol<TenzzaExprEvalVmFn>("tenzza_expr_eval_vm");
+    tmp.expr_eval_microtile =
+        ResolveEngineSymbol<TenzzaExprEvalMicrotileFn>("tenzza_expr_eval_microtile");
+    tmp.expr_eval_in_list =
+        ResolveEngineSymbol<TenzzaExprEvalInListFn>("tenzza_expr_eval_in_list");
+    tmp.expr_eval_strftime =
+        ResolveEngineSymbol<TenzzaExprEvalStrftimeFn>("tenzza_expr_eval_strftime");
+    tmp.expr_eval_try_cast_varchar =
+        ResolveEngineSymbol<TenzzaExprEvalTryCastVarcharFn>("tenzza_expr_eval_try_cast_varchar");
+    tmp.expr_eval_transient_dict_string = ResolveEngineSymbol<TenzzaExprEvalTransientDictStringFn>(
+        "tenzza_expr_eval_transient_dict_string");
+    tmp.dict_canonicalize =
+        ResolveEngineSymbol<TenzzaDictCanonicalizeFn>("tenzza_dict_canonicalize");
+    tmp.dict_materialize_flat =
+        ResolveEngineSymbol<TenzzaDictMaterializeFlatFn>("tenzza_dict_materialize_flat");
+    TenzzaExprEvalTinyAluAccessorFn eval_tiny_alu =
+        ResolveEngineSymbol<TenzzaExprEvalTinyAluAccessorFn>("tenzza_expr_eval_tiny_alu");
+    TenzzaExprEvalBitmaskSipFn eval_bitmask_sip =
+        ResolveEngineSymbol<TenzzaExprEvalBitmaskSipFn>("tenzza_expr_eval_bitmask_sip");
+    TenzzaExprJitEvalAccessorFn jit_eval =
+        ResolveEngineSymbol<TenzzaExprJitEvalAccessorFn>("tenzza_expr_jit_eval");
+    TenzzaExprJitStatsAccessorFn jit_stats =
+        ResolveEngineSymbol<TenzzaExprJitStatsAccessorFn>("tenzza_expr_jit_stats");
+    TenzzaExprJitClearCacheAccessorFn jit_clear_cache =
+        ResolveEngineSymbol<TenzzaExprJitClearCacheAccessorFn>("tenzza_expr_jit_clear_cache");
+    TenzzaStageExecPostAggTopkAccessorFn stage_post_agg_topk =
+        ResolveEngineSymbol<TenzzaStageExecPostAggTopkAccessorFn>(
+            "tenzza_stage_exec_post_agg_topk");
+    TenzzaStageExecHashBuildAccessorFn stage_hash_build =
+        ResolveEngineSymbol<TenzzaStageExecHashBuildAccessorFn>("tenzza_stage_exec_hash_build");
+    TenzzaStageExecMultiSinkAccessorFn stage_multi_sink =
+        ResolveEngineSymbol<TenzzaStageExecMultiSinkAccessorFn>("tenzza_stage_exec_multi_sink");
 
-    if (state.table.expr_abi_version_fn != nullptr) {
-        state.table.expr_abi_version = state.table.expr_abi_version_fn();
+    if (tmp.expr_abi_version_fn != nullptr) {
+        tmp.expr_abi_version = tmp.expr_abi_version_fn();
     }
-#endif
+
+    state.table = tmp;
+    state.string_regexp_replace = regexp_replace;
+    state.string_fused_chain = fused_chain;
+    state.string_eval_pred_bitmask = eval_pred_bitmask;
+    state.expr_eval_tiny_alu = eval_tiny_alu;
+    state.expr_eval_bitmask_sip = eval_bitmask_sip;
+    state.expr_jit_eval = jit_eval;
+    state.expr_jit_stats = jit_stats;
+    state.expr_jit_clear_cache = jit_clear_cache;
+    state.stage_exec_post_agg_topk = stage_post_agg_topk;
+    state.stage_exec_hash_build = stage_hash_build;
+    state.stage_exec_multi_sink = stage_multi_sink;
+    state.string_pack_short_key128 = pack_short_key128;
+    g_string_expr_engine_loaded.store(true, std::memory_order_release);
 }
 
 struct StringExprVariantAutoRegistrar {
@@ -462,12 +431,13 @@ void RegisterStringExprEngineVariants() {
 }
 
 const StringExprEngineApiTable &GetStringExprEngineApi() {
+    static const StringExprEngineApiTable kEmptyTable;
     ApiLoaderState &state = GetApiLoaderState();
     std::lock_guard<std::mutex> guard(state.mu);
     if (!state.initialized) {
         LoadApiLocked(state);
     }
-    return state.table;
+    return state.table.library_loaded ? state.table : kEmptyTable;
 }
 
 TenzzaStringRegexpReplaceFn GetStringRegexpReplaceFn() {
@@ -618,8 +588,24 @@ int32_t DispatchExprEvalBitmaskSip(const TenzzaExprProgramDesc &program,
 }
 
 void ReloadStringExprEngineApiForTesting() {
+    ReloadEngineLoaderForTesting();
     ApiLoaderState &state = GetApiLoaderState();
     std::lock_guard<std::mutex> guard(state.mu);
+    state.table = StringExprEngineApiTable();
+    state.string_regexp_replace = nullptr;
+    state.string_fused_chain = nullptr;
+    state.string_eval_pred_bitmask = nullptr;
+    state.expr_eval_tiny_alu = nullptr;
+    state.expr_eval_bitmask_sip = nullptr;
+    state.expr_jit_eval = nullptr;
+    state.expr_jit_stats = nullptr;
+    state.expr_jit_clear_cache = nullptr;
+    state.stage_exec_post_agg_topk = nullptr;
+    state.stage_exec_hash_build = nullptr;
+    state.stage_exec_multi_sink = nullptr;
+    state.string_pack_short_key128 = nullptr;
+    state.initialized = false;
+    g_string_expr_engine_loaded.store(false, std::memory_order_release);
     LoadApiLocked(state);
 }
 

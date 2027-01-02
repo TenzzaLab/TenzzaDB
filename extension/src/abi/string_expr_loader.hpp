@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Extended dlsym accessors for GPU String Engine symbols resolved by string_expr_loader.cpp
-// (`tenzza_string_regexp_replace`, `tenzza_string_fused_chain`, `tenzza_string_eval_pred_bitmask`).
-// Strict -std=c++11.
+// Extended accessors for GPU String Engine symbols resolved by string_expr_loader.cpp
+// (`tenzza_string_regexp_replace`, `tenzza_string_fused_chain`, `tenzza_string_eval_pred_bitmask`)
+// via the central engine_loader manager. Strict -std=c++11.
 #pragma once
 
 #include "tenzza_expr_api.h"

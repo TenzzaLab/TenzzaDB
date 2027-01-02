@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lazy runtime dlsym bridge for native GPU primitives, device buffer management
-// helpers, and batched GPU block decompression codecs inside libtenzza_engine.{so,dylib}
-// (strict -std=c++11).
+// Lazy runtime bridge for native GPU primitives, device buffer management
+// helpers, and batched GPU block codecs via the central engine_loader
+// manager (strict -std=c++11).
 #pragma once
 
 #include "tenzza_primitives_api.h"
@@ -358,8 +358,9 @@ bool IsPrimitivesEngineLoadedNow();
 bool IsGpuSchedulerAvailableNow();
 
 // Non-loading thread-local check for tenzza_runtime_get_disable_specializations_thread().
-// Uses the cached PrimitivesApiTable fast path when already loaded; otherwise probes
-// already-mapped engine libraries via RTLD_NOLOAD (never loads libtenzza_engine).
+// Uses the cached PrimitivesApiTable fast path when already loaded; otherwise delegates to
+// ResolveEngineSymbolIfLoaded() (observer-safe RTLD_NOLOAD in sidecar mode or cold-safe
+// static lookup in embedded mode; never loads or initializes GPU).
 bool IsNativeDisableSpecializationsThreadActive();
 
 // Tier-oriented wrapper over IsNativeDisableSpecializationsThreadActive() for callers

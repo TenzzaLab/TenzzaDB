@@ -5,6 +5,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "abi/column_bridge_internal.hpp"
+#include "abi/engine_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
@@ -30,10 +31,6 @@
 #include <mutex>
 #include <unordered_map>
 
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
-
 namespace duckdb {
 namespace tenzza {
 
@@ -41,61 +38,59 @@ namespace {
 
 typedef int32_t (*TenzzaPrimCompressStringFn)(const TenzzaColumnView *, TenzzaColumnView *, int32_t);
 typedef int32_t (*TenzzaPrimScatterBoolFn)(const TenzzaColumnView *, const uint32_t *, uint64_t,
-                                        uint64_t, TenzzaColumnView *, int32_t);
+                                           uint64_t, TenzzaColumnView *, int32_t);
+
+void ResetFailedExtendedPrimitivesLoader();
 
 struct ExtendedPrimitivesLoader {
     std::mutex mu;
-    std::string cached_path;
-    void *handle;
+    bool initialized;
+    bool loaded;
     TenzzaPrimCompressStringFn compress_string;
     TenzzaPrimScatterBoolFn scatter_bool;
 
     ExtendedPrimitivesLoader()
-        : handle(nullptr), compress_string(nullptr), scatter_bool(nullptr) {}
+        : initialized(false), loaded(false), compress_string(nullptr), scatter_bool(nullptr) {
+        RegisterEngineLoaderResetCallback(&ResetFailedExtendedPrimitivesLoader);
+    }
 };
 
-#if !defined(_WIN32)
-template <typename FnPtr>
-FnPtr ResolveBridgeSym(void *handle, const char *name) {
-    if (handle == nullptr || name == nullptr) {
-        return nullptr;
-    }
-    void *raw = dlsym(handle, name);
-    FnPtr out = nullptr;
-    if (raw != nullptr) {
-        std::memcpy(&out, &raw, sizeof(out));
-    }
-    return out;
+ExtendedPrimitivesLoader &GetExtendedPrimitivesLoader() {
+    static ExtendedPrimitivesLoader loader;
+    return loader;
 }
-#endif
+
+void ResetFailedExtendedPrimitivesLoader() {
+    ExtendedPrimitivesLoader &loader = GetExtendedPrimitivesLoader();
+    std::lock_guard<std::mutex> guard(loader.mu);
+    if (!loader.loaded) {
+        loader.initialized = false;
+        loader.compress_string = nullptr;
+        loader.scatter_bool = nullptr;
+    }
+}
 
 void ResolveExtendedPrimitives(TenzzaPrimCompressStringFn &compress_out,
-                                  TenzzaPrimScatterBoolFn &scatter_out) {
+                               TenzzaPrimScatterBoolFn &scatter_out) {
     compress_out = nullptr;
     scatter_out = nullptr;
     const PrimitivesApiTable &api = GetPrimitivesApi();
-    if (!api.library_loaded || api.library_path.empty()) {
+    if (!api.library_loaded) {
         return;
     }
-#if !defined(_WIN32)
-    static ExtendedPrimitivesLoader loader;
+    ExtendedPrimitivesLoader &loader = GetExtendedPrimitivesLoader();
     std::lock_guard<std::mutex> guard(loader.mu);
-    if (loader.cached_path != api.library_path) {
-        loader.cached_path = api.library_path;
-        loader.compress_string = nullptr;
-        loader.scatter_bool = nullptr;
-        void *h = dlopen(api.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-        if (h != nullptr) {
-            loader.handle = h;
-            loader.compress_string =
-                ResolveBridgeSym<TenzzaPrimCompressStringFn>(h, "tenzza_prim_compress_string");
-            loader.scatter_bool =
-                ResolveBridgeSym<TenzzaPrimScatterBoolFn>(h, "tenzza_prim_scatter_bool");
-        }
+    if (!loader.initialized) {
+        loader.initialized = true;
+        loader.compress_string =
+            ResolveEngineSymbol<TenzzaPrimCompressStringFn>("tenzza_prim_compress_string");
+        loader.scatter_bool =
+            ResolveEngineSymbol<TenzzaPrimScatterBoolFn>("tenzza_prim_scatter_bool");
+        loader.loaded =
+            (loader.compress_string != nullptr || loader.scatter_bool != nullptr);
     }
     compress_out = loader.compress_string;
     scatter_out = loader.scatter_bool;
-#endif
 }
 
 OrderModifiers NestedKeyOrder() {

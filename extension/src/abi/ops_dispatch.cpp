@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Original code: Apache-2.0. Window status handling: MITNAR-1.0, TenzzaLab 2026.
-// Lazy runtime dlsym bridge for native GPU Grouped Aggregation (A0..A8),
+// Lazy runtime bridge for native GPU Grouped Aggregation (A0..A8),
 // Hash/Range/NLJ Join (J1..J6), Multi-Key Sort/TopN, and Window/SetOps C ABIs
-// in libtenzza_engine.{so,dylib}, plus idempotent KernelRegistry variant registration
-// and DuckDB exception status mapping (strict -std=c++11).
+// via the central engine_loader manager, plus idempotent KernelRegistry variant
+// registration and DuckDB exception status mapping (strict -std=c++11).
 
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -20,10 +20,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -324,13 +320,16 @@ void RegisterIfMissing(KernelRegistry &reg, const PhysicalKernelDescriptor &desc
     }
 }
 
+void ResetFailedAnalyticalLoader();
+
 struct AnalyticalApiLoaderState {
     std::mutex mu;
     bool initialized;
-    void *handle;
     NativeAnalyticalApiTable table;
 
-    AnalyticalApiLoaderState() : initialized(false), handle(nullptr) {}
+    AnalyticalApiLoaderState() : initialized(false) {
+        RegisterEngineLoaderResetCallback(&ResetFailedAnalyticalLoader);
+    }
 };
 
 AnalyticalApiLoaderState &GetAnalyticalLoaderState() {
@@ -338,161 +337,123 @@ AnalyticalApiLoaderState &GetAnalyticalLoaderState() {
     return state;
 }
 
-#if !defined(_WIN32)
-template <typename FnPtr>
-FnPtr ResolveSym(void *handle, const char *name) {
-    if (handle == nullptr || name == nullptr) {
-        return nullptr;
+void ResetFailedAnalyticalLoader() {
+    AnalyticalApiLoaderState &state = GetAnalyticalLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.table.library_loaded) {
+        state.initialized = false;
+        g_analytical_engine_loaded.store(false, std::memory_order_release);
+        g_analytical_gpu_available.store(false, std::memory_order_release);
+        g_analytical_gpu_device_count.store(0u, std::memory_order_release);
     }
-    void *raw = dlsym(handle, name);
-    FnPtr out = nullptr;
-    if (raw != nullptr) {
-        std::memcpy(&out, &raw, sizeof(out));
-    }
-    return out;
 }
-#endif
 
 void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
-    state.table = NativeAnalyticalApiTable();
     state.initialized = true;
-    g_analytical_engine_loaded.store(false, std::memory_order_release);
-    g_analytical_gpu_available.store(false, std::memory_order_release);
-    g_analytical_gpu_device_count.store(0u, std::memory_order_release);
-
-#if !defined(_WIN32)
-    const std::vector<std::string> candidates = BuildEngineLibraryCandidates(
-        reinterpret_cast<const void *>(&EnsureAnalyticalKernelVariantsRegistered), true);
-    void *loaded = nullptr;
-    std::string loaded_path;
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        void *h = dlopen(candidates[i].c_str(), RTLD_LAZY | RTLD_LOCAL);
-        if (h != nullptr) {
-            loaded = h;
-            loaded_path = candidates[i];
-            break;
-        }
-    }
-    if (loaded == nullptr) {
+    TenzzaDeviceAvailableFn dev_avail =
+        ResolveEngineSymbol<TenzzaDeviceAvailableFn>("tenzza_device_available");
+    if (dev_avail == nullptr) {
+        g_analytical_engine_loaded.store(false, std::memory_order_release);
+        g_analytical_gpu_available.store(false, std::memory_order_release);
+        g_analytical_gpu_device_count.store(0u, std::memory_order_release);
         return;
     }
 
-    state.handle = loaded;
-    state.table.library_loaded = true;
-    state.table.library_path = loaded_path;
-    g_analytical_engine_loaded.store(true, std::memory_order_release);
-
-    state.table.device_available =
-        ResolveSym<TenzzaDeviceAvailableFn>(loaded, "tenzza_device_available");
-    state.table.device_count =
-        ResolveSym<TenzzaDeviceCountFn>(loaded, "tenzza_device_count");
-    if (state.table.device_count == nullptr) {
-        state.table.device_count =
-            ResolveSym<TenzzaDeviceCountFn>(loaded, "hipGetDeviceCount");
-    }
-    if (state.table.device_count == nullptr) {
-        state.table.device_count =
-            ResolveSym<TenzzaDeviceCountFn>(loaded, "cudaGetDeviceCount");
-    }
+    NativeAnalyticalApiTable tmp;
+    tmp.library_loaded = true;
+    tmp.library_path = GetLoadedEngineLibraryPath();
+    tmp.device_available = dev_avail;
+    tmp.device_count = ResolveEngineSymbol<TenzzaDeviceCountFn>("tenzza_device_count");
 
     // 1. Grouped Aggregation C ABI (A0..A8 + fused + ext + resident fast paths)
-    state.table.agg_abi_version_fn =
-        ResolveSym<TenzzaAggAbiVersionFn>(loaded, "tenzza_agg_abi_version");
-    state.table.agg_eval =
-        ResolveSym<TenzzaAggEvalFn>(loaded, "tenzza_agg_eval");
-    state.table.agg_eval_fused =
-        ResolveSym<TenzzaAggEvalFusedFn>(loaded, "tenzza_agg_eval_fused");
-    state.table.agg_eval_fused_sip =
-        ResolveSym<TenzzaAggEvalFusedSipFn>(loaded, "tenzza_agg_eval_fused_sip");
-    state.table.agg_eval_ext =
-        ResolveSym<TenzzaAggEvalExtFn>(loaded, "tenzza_agg_eval_ext");
-    state.table.agg_res_fixed_multi =
-        ResolveSym<TenzzaAggResFixedMultiFn>(loaded, "tenzza_agg_res_fixed_multi");
-    state.table.agg_res_fixed_count_topn =
-        ResolveSym<TenzzaAggResFixedCountTopNFn>(loaded, "tenzza_agg_res_fixed_count_topn");
-    state.table.agg_res_distinct_i64 =
-        ResolveSym<TenzzaAggResDistinctI64Fn>(loaded, "tenzza_agg_res_distinct_i64");
-    state.table.agg_string_list_eval =
-        ResolveSym<TenzzaAggStringListEvalFn>(loaded, "tenzza_agg_string_list_eval");
-    state.table.agg_multi_quantile_mode_eval = ResolveSym<TenzzaAggMultiQuantileModeEvalFn>(
-        loaded, "tenzza_agg_multi_quantile_mode_eval");
-    state.table.agg_free_nested_output =
-        ResolveSym<TenzzaAggFreeNestedOutputFn>(loaded, "tenzza_agg_free_nested_output");
-    state.table.agg_l2_radix_bitmask_eval =
-        ResolveSym<TenzzaAggL2RadixBitmaskEvalFn>(loaded, "tenzza_agg_l2_radix_bitmask_eval");
-    if (state.table.agg_abi_version_fn != nullptr) {
-        state.table.agg_abi_version = state.table.agg_abi_version_fn();
+    tmp.agg_abi_version_fn = ResolveEngineSymbol<TenzzaAggAbiVersionFn>("tenzza_agg_abi_version");
+    tmp.agg_eval = ResolveEngineSymbol<TenzzaAggEvalFn>("tenzza_agg_eval");
+    tmp.agg_eval_fused = ResolveEngineSymbol<TenzzaAggEvalFusedFn>("tenzza_agg_eval_fused");
+    tmp.agg_eval_fused_sip =
+        ResolveEngineSymbol<TenzzaAggEvalFusedSipFn>("tenzza_agg_eval_fused_sip");
+    tmp.agg_eval_ext = ResolveEngineSymbol<TenzzaAggEvalExtFn>("tenzza_agg_eval_ext");
+    tmp.agg_res_fixed_multi =
+        ResolveEngineSymbol<TenzzaAggResFixedMultiFn>("tenzza_agg_res_fixed_multi");
+    tmp.agg_res_fixed_count_topn =
+        ResolveEngineSymbol<TenzzaAggResFixedCountTopNFn>("tenzza_agg_res_fixed_count_topn");
+    tmp.agg_res_distinct_i64 =
+        ResolveEngineSymbol<TenzzaAggResDistinctI64Fn>("tenzza_agg_res_distinct_i64");
+    tmp.agg_string_list_eval =
+        ResolveEngineSymbol<TenzzaAggStringListEvalFn>("tenzza_agg_string_list_eval");
+    tmp.agg_multi_quantile_mode_eval = ResolveEngineSymbol<TenzzaAggMultiQuantileModeEvalFn>(
+        "tenzza_agg_multi_quantile_mode_eval");
+    tmp.agg_free_nested_output =
+        ResolveEngineSymbol<TenzzaAggFreeNestedOutputFn>("tenzza_agg_free_nested_output");
+    tmp.agg_l2_radix_bitmask_eval =
+        ResolveEngineSymbol<TenzzaAggL2RadixBitmaskEvalFn>("tenzza_agg_l2_radix_bitmask_eval");
+    if (tmp.agg_abi_version_fn != nullptr) {
+        tmp.agg_abi_version = tmp.agg_abi_version_fn();
     }
 
     // 2. Hash / Range / NLJ / ASOF Join C ABI (J1..J8 + SIP Bloom + Skew Expand + M5 ZeroMat)
-    state.table.join_abi_version_fn =
-        ResolveSym<TenzzaJoinAbiVersionFn>(loaded, "tenzza_join_abi_version");
-    state.table.join_core_eval =
-        ResolveSym<TenzzaJoinCoreEvalFn>(loaded, "tenzza_join_core_eval");
-    state.table.join_chained_probe =
-        ResolveSym<TenzzaJoinChainedProbeFn>(loaded, "tenzza_join_chained_probe");
-    state.table.join_spec_eval =
-        ResolveSym<TenzzaJoinSpecEvalFn>(loaded, "tenzza_join_spec_eval");
-    state.table.join_bloom_build =
-        ResolveSym<TenzzaJoinBloomBuildFn>(loaded, "tenzza_join_bloom_build");
-    state.table.join_bloom_destroy =
-        ResolveSym<TenzzaJoinBloomDestroyFn>(loaded, "tenzza_join_bloom_destroy");
-    state.table.join_bloom_probe_bitmask =
-        ResolveSym<TenzzaJoinBloomProbeBitmaskFn>(loaded, "tenzza_join_bloom_probe_bitmask");
-    state.table.join_range_sort_merge =
-        ResolveSym<TenzzaJoinRangeSortMergeFn>(loaded, "tenzza_join_range_sort_merge");
-    state.table.join_asof_eval =
-        ResolveSym<TenzzaJoinAsofEvalFn>(loaded, "tenzza_join_asof_eval");
-    state.table.join_skew_expand_eval =
-        ResolveSym<TenzzaJoinSkewExpandEvalFn>(loaded, "tenzza_join_skew_expand_eval");
-    state.table.join_partitioned_zeromat_eval = ResolveSym<TenzzaJoinPartitionedZeroMatEvalFn>(
-        loaded, "tenzza_join_partitioned_zeromat_eval");
-    if (state.table.join_abi_version_fn != nullptr) {
-        state.table.join_abi_version = state.table.join_abi_version_fn();
+    tmp.join_abi_version_fn =
+        ResolveEngineSymbol<TenzzaJoinAbiVersionFn>("tenzza_join_abi_version");
+    tmp.join_core_eval = ResolveEngineSymbol<TenzzaJoinCoreEvalFn>("tenzza_join_core_eval");
+    tmp.join_chained_probe =
+        ResolveEngineSymbol<TenzzaJoinChainedProbeFn>("tenzza_join_chained_probe");
+    tmp.join_spec_eval = ResolveEngineSymbol<TenzzaJoinSpecEvalFn>("tenzza_join_spec_eval");
+    tmp.join_bloom_build = ResolveEngineSymbol<TenzzaJoinBloomBuildFn>("tenzza_join_bloom_build");
+    tmp.join_bloom_destroy =
+        ResolveEngineSymbol<TenzzaJoinBloomDestroyFn>("tenzza_join_bloom_destroy");
+    tmp.join_bloom_probe_bitmask =
+        ResolveEngineSymbol<TenzzaJoinBloomProbeBitmaskFn>("tenzza_join_bloom_probe_bitmask");
+    tmp.join_range_sort_merge =
+        ResolveEngineSymbol<TenzzaJoinRangeSortMergeFn>("tenzza_join_range_sort_merge");
+    tmp.join_asof_eval = ResolveEngineSymbol<TenzzaJoinAsofEvalFn>("tenzza_join_asof_eval");
+    tmp.join_skew_expand_eval =
+        ResolveEngineSymbol<TenzzaJoinSkewExpandEvalFn>("tenzza_join_skew_expand_eval");
+    tmp.join_partitioned_zeromat_eval = ResolveEngineSymbol<TenzzaJoinPartitionedZeroMatEvalFn>(
+        "tenzza_join_partitioned_zeromat_eval");
+    if (tmp.join_abi_version_fn != nullptr) {
+        tmp.join_abi_version = tmp.join_abi_version_fn();
     }
 
     // 3. Multi-Key Mixed-Type Sort / Bounded TopN C ABI
-    state.table.sort_abi_version_fn =
-        ResolveSym<TenzzaSortAbiVersionFn>(loaded, "tenzza_sort_abi_version");
-    state.table.sort_multi_key =
-        ResolveSym<TenzzaSortMultiKeyFn>(loaded, "tenzza_sort_multi_key");
-    state.table.sort_multi_key_expr_filtered = ResolveSym<TenzzaSortMultiKeyExprFilteredFn>(
-        loaded, "tenzza_sort_multi_key_expr_filtered");
-    state.table.sort_tiny_alu_topn =
-        ResolveSym<TenzzaSortTinyAluTopNFn>(loaded, "tenzza_sort_tiny_alu_topn");
-    if (state.table.sort_abi_version_fn != nullptr) {
-        state.table.sort_abi_version = state.table.sort_abi_version_fn();
+    tmp.sort_abi_version_fn =
+        ResolveEngineSymbol<TenzzaSortAbiVersionFn>("tenzza_sort_abi_version");
+    tmp.sort_multi_key = ResolveEngineSymbol<TenzzaSortMultiKeyFn>("tenzza_sort_multi_key");
+    tmp.sort_multi_key_expr_filtered = ResolveEngineSymbol<TenzzaSortMultiKeyExprFilteredFn>(
+        "tenzza_sort_multi_key_expr_filtered");
+    tmp.sort_tiny_alu_topn =
+        ResolveEngineSymbol<TenzzaSortTinyAluTopNFn>("tenzza_sort_tiny_alu_topn");
+    if (tmp.sort_abi_version_fn != nullptr) {
+        tmp.sort_abi_version = tmp.sort_abi_version_fn();
     }
 
     // 4. Native Relational Algebra (Window + Bounded/QUALIFY, SetOps, Filter/Project) C ABI
-    state.table.window_abi_version_fn =
-        ResolveSym<TenzzaWindowAbiVersionFn>(loaded, "tenzza_window_abi_version");
-    state.table.window_eval =
-        ResolveSym<TenzzaWindowEvalFn>(loaded, "tenzza_window_eval");
-    state.table.window_eval_batch =
-        ResolveSym<TenzzaWindowEvalBatchFn>(loaded, "tenzza_window_eval_batch");
-    state.table.window_eval_frames =
-        ResolveSym<TenzzaWindowEvalFramesFn>(loaded, "tenzza_window_eval_frames");
-    state.table.window_eval_bounded =
-        ResolveSym<TenzzaWindowEvalBoundedFn>(loaded, "tenzza_window_eval_bounded");
-    state.table.window_qualify_topk =
-        ResolveSym<TenzzaWindowQualifyTopKFn>(loaded, "tenzza_window_qualify_topk");
-    state.table.window_eval_general =
-        ResolveSym<TenzzaWindowEvalGeneralFn>(loaded, "tenzza_window_eval_general");
-    if (state.table.window_abi_version_fn != nullptr) {
-        state.table.window_abi_version = state.table.window_abi_version_fn();
+    tmp.window_abi_version_fn =
+        ResolveEngineSymbol<TenzzaWindowAbiVersionFn>("tenzza_window_abi_version");
+    tmp.window_eval = ResolveEngineSymbol<TenzzaWindowEvalFn>("tenzza_window_eval");
+    tmp.window_eval_batch =
+        ResolveEngineSymbol<TenzzaWindowEvalBatchFn>("tenzza_window_eval_batch");
+    tmp.window_eval_frames =
+        ResolveEngineSymbol<TenzzaWindowEvalFramesFn>("tenzza_window_eval_frames");
+    tmp.window_eval_bounded =
+        ResolveEngineSymbol<TenzzaWindowEvalBoundedFn>("tenzza_window_eval_bounded");
+    tmp.window_qualify_topk =
+        ResolveEngineSymbol<TenzzaWindowQualifyTopKFn>("tenzza_window_qualify_topk");
+    tmp.window_eval_general =
+        ResolveEngineSymbol<TenzzaWindowEvalGeneralFn>("tenzza_window_eval_general");
+    if (tmp.window_abi_version_fn != nullptr) {
+        tmp.window_abi_version = tmp.window_abi_version_fn();
     }
 
-    state.table.setop_abi_version_fn =
-        ResolveSym<TenzzaSetOpAbiVersionFn>(loaded, "tenzza_setop_abi_version");
-    state.table.setop_eval =
-        ResolveSym<TenzzaSetOpEvalFn>(loaded, "tenzza_setop_eval");
-    state.table.ra_filter_project =
-        ResolveSym<TenzzaRaFilterProjectFn>(loaded, "tenzza_ra_filter_project");
-    if (state.table.setop_abi_version_fn != nullptr) {
-        state.table.setop_abi_version = state.table.setop_abi_version_fn();
+    tmp.setop_abi_version_fn =
+        ResolveEngineSymbol<TenzzaSetOpAbiVersionFn>("tenzza_setop_abi_version");
+    tmp.setop_eval = ResolveEngineSymbol<TenzzaSetOpEvalFn>("tenzza_setop_eval");
+    tmp.ra_filter_project =
+        ResolveEngineSymbol<TenzzaRaFilterProjectFn>("tenzza_ra_filter_project");
+    if (tmp.setop_abi_version_fn != nullptr) {
+        tmp.setop_abi_version = tmp.setop_abi_version_fn();
     }
-#endif
+
+    state.table = tmp;
+    g_analytical_engine_loaded.store(true, std::memory_order_release);
 }
 
 struct NativeAnalyticalVariantAutoRegistrar {
@@ -720,17 +681,24 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
 }
 
 const NativeAnalyticalApiTable &GetNativeAnalyticalApi() {
+    static const NativeAnalyticalApiTable kEmptyTable;
     AnalyticalApiLoaderState &state = GetAnalyticalLoaderState();
     std::lock_guard<std::mutex> guard(state.mu);
     if (!state.initialized) {
         LoadAnalyticalApiLocked(state);
     }
-    return state.table;
+    return state.table.library_loaded ? state.table : kEmptyTable;
 }
 
 void ReloadNativeAnalyticalApiForTesting() {
+    ReloadEngineLoaderForTesting();
     AnalyticalApiLoaderState &state = GetAnalyticalLoaderState();
     std::lock_guard<std::mutex> guard(state.mu);
+    state.table = NativeAnalyticalApiTable();
+    state.initialized = false;
+    g_analytical_engine_loaded.store(false, std::memory_order_release);
+    g_analytical_gpu_available.store(false, std::memory_order_release);
+    g_analytical_gpu_device_count.store(0u, std::memory_order_release);
     LoadAnalyticalApiLocked(state);
 }
 

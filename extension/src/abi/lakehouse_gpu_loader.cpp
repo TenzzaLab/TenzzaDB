@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Lazy runtime dlsym loader & C++11 RAII wrappers for open lakehouse direct GPU I/O
-// and GPU-native Parquet inner page decoding in libtenzza_engine (strict -std=c++11).
+// Lazy runtime loader & C++11 RAII wrappers for open lakehouse direct GPU I/O
+// and GPU-native Parquet inner page decoding via the central engine_loader manager
+// (strict -std=c++11).
 
 #include "abi/lakehouse_gpu_loader.hpp"
 
@@ -12,10 +13,8 @@
 #include <limits>
 #include <mutex>
 #include <string>
-#include <vector>
 
 #if !defined(_WIN32)
-#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -28,13 +27,16 @@ typedef uint32_t (*AbiVersionFn)(void);
 
 std::atomic<bool> g_lakehouse_gpu_loaded(false);
 
+void ResetFailedLakehouseLoader();
+
 struct LakehouseLoaderState {
     std::mutex mu;
     bool initialized;
-    void *handle;
     LakehouseGpuApiTable table;
 
-    LakehouseLoaderState() : initialized(false), handle(nullptr) {}
+    LakehouseLoaderState() : initialized(false) {
+        RegisterEngineLoaderResetCallback(&ResetFailedLakehouseLoader);
+    }
 };
 
 LakehouseLoaderState &GetLakehouseLoaderState() {
@@ -42,20 +44,14 @@ LakehouseLoaderState &GetLakehouseLoaderState() {
     return state;
 }
 
-#if !defined(_WIN32)
-template <typename FnPtr>
-FnPtr ResolveSym(void *handle, const char *name) {
-    if (handle == nullptr || name == nullptr) {
-        return nullptr;
+void ResetFailedLakehouseLoader() {
+    LakehouseLoaderState &state = GetLakehouseLoaderState();
+    std::lock_guard<std::mutex> lock(state.mu);
+    if (!state.table.library_loaded) {
+        state.initialized = false;
+        g_lakehouse_gpu_loaded.store(false, std::memory_order_release);
     }
-    void *raw = dlsym(handle, name);
-    FnPtr out = nullptr;
-    if (raw != nullptr) {
-        std::memcpy(&out, &raw, sizeof(out));
-    }
-    return out;
 }
-#endif
 
 bool SetFail(std::string *out, const std::string &msg) {
     if (out != nullptr) {
@@ -65,48 +61,34 @@ bool SetFail(std::string *out, const std::string &msg) {
 }
 
 void LoadLakehouseGpuApiLocked(LakehouseLoaderState &state) {
-    state.table = LakehouseGpuApiTable();
     state.initialized = true;
-    g_lakehouse_gpu_loaded.store(false, std::memory_order_release);
 
-#if !defined(_WIN32)
-    const std::vector<std::string> candidates = BuildEngineLibraryCandidates(
-        reinterpret_cast<const void *>(&GetLakehouseGpuApi), true);
-    void *loaded = nullptr;
-    std::string loaded_path;
-    for (size_t i = 0u; i < candidates.size(); ++i) {
-        void *h = dlopen(candidates[i].c_str(), RTLD_LAZY | RTLD_LOCAL);
-        if (h != nullptr) {
-            loaded = h;
-            loaded_path = candidates[i];
-            break;
-        }
+    AbiVersionFn ver_fn = ResolveEngineSymbol<AbiVersionFn>("tenzza_prim_abi_version");
+    if (ver_fn == nullptr) {
+        g_lakehouse_gpu_loaded.store(false, std::memory_order_release);
+        return;
     }
-    if (loaded == nullptr) {
+    const uint32_t abi_ver = ver_fn();
+    if (abi_ver != TENZZA_PRIMITIVES_ABI_VERSION) {
+        g_lakehouse_gpu_loaded.store(false, std::memory_order_release);
         return;
     }
 
-    AbiVersionFn ver_fn = ResolveSym<AbiVersionFn>(loaded, "tenzza_prim_abi_version");
-    const uint32_t abi_ver = (ver_fn != nullptr) ? ver_fn() : 0u;
-    if (ver_fn != nullptr && abi_ver != TENZZA_PRIMITIVES_ABI_VERSION) {
-        return;
-    }
+    LakehouseGpuApiTable tmp;
+    tmp.library_loaded = true;
+    tmp.abi_version = abi_ver;
+    tmp.library_path = GetLoadedEngineLibraryPath();
+    tmp.io_probe_transport = ResolveEngineSymbol<TenzzaLakehouseIoProbeTransportFn>(
+        "tenzza_lakehouse_io_probe_transport");
+    tmp.io_read_batch =
+        ResolveEngineSymbol<TenzzaLakehouseIoReadBatchFn>("tenzza_lakehouse_io_read_batch");
+    tmp.io_release_fd =
+        ResolveEngineSymbol<TenzzaLakehouseIoReleaseFdFn>("tenzza_lakehouse_io_release_fd");
+    tmp.parquet_decode_page_batch = ResolveEngineSymbol<TenzzaParquetDecodePageBatchFn>(
+        "tenzza_parquet_decode_page_batch");
 
-    state.handle = loaded;
-    state.table.library_loaded = true;
-    state.table.abi_version = abi_ver;
-    state.table.library_path = loaded_path;
+    state.table = tmp;
     g_lakehouse_gpu_loaded.store(true, std::memory_order_release);
-
-    state.table.io_probe_transport = ResolveSym<TenzzaLakehouseIoProbeTransportFn>(
-        loaded, "tenzza_lakehouse_io_probe_transport");
-    state.table.io_read_batch = ResolveSym<TenzzaLakehouseIoReadBatchFn>(
-        loaded, "tenzza_lakehouse_io_read_batch");
-    state.table.io_release_fd = ResolveSym<TenzzaLakehouseIoReleaseFdFn>(
-        loaded, "tenzza_lakehouse_io_release_fd");
-    state.table.parquet_decode_page_batch = ResolveSym<TenzzaParquetDecodePageBatchFn>(
-        loaded, "tenzza_parquet_decode_page_batch");
-#endif
 }
 
 } // namespace
@@ -116,17 +98,22 @@ bool IsLakehouseGpuEngineLoadedNow() {
 }
 
 const LakehouseGpuApiTable &GetLakehouseGpuApi() {
+    static const LakehouseGpuApiTable kEmptyTable;
     LakehouseLoaderState &state = GetLakehouseLoaderState();
     std::lock_guard<std::mutex> lock(state.mu);
     if (!state.initialized) {
         LoadLakehouseGpuApiLocked(state);
     }
-    return state.table;
+    return state.table.library_loaded ? state.table : kEmptyTable;
 }
 
 void ReloadLakehouseGpuApiForTesting() {
+    ReloadEngineLoaderForTesting();
     LakehouseLoaderState &state = GetLakehouseLoaderState();
     std::lock_guard<std::mutex> lock(state.mu);
+    state.table = LakehouseGpuApiTable();
+    state.initialized = false;
+    g_lakehouse_gpu_loaded.store(false, std::memory_order_release);
     LoadLakehouseGpuApiLocked(state);
 }
 

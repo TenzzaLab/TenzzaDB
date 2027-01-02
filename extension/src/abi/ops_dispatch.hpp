@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Original code: Apache-2.0. Window status handling: MITNAR-1.0, TenzzaLab 2026.
-// Lazy dlsym runtime bridge for native GPU Grouped Aggregation (A0..A8),
+// Lazy runtime bridge for native GPU Grouped Aggregation (A0..A8),
 // Hash/Range/NLJ Join (J1..J6), Multi-Key Sort/TopN, and Window/SetOps C ABIs
-// in libtenzza_engine.{so,dylib}, plus idempotent KernelRegistry variant registration
-// and DuckDB exception status mapping (strict -std=c++11).
+// via the central engine_loader manager, plus idempotent KernelRegistry variant
+// registration and DuckDB exception status mapping (strict -std=c++11).
 #pragma once
 
 #include "planner/kernel_registry.hpp"
