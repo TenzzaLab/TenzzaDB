@@ -26,9 +26,6 @@
 #include <limits>
 #include <mutex>
 #include <vector>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -54,33 +51,29 @@ uint64_t EstimateBuildHashTableBytes(uint64_t build_rows, uint32_t num_keys) {
 }
 typedef int32_t (*TenzzaExprEvalBitmaskSipFn)(const TenzzaExprProgramDesc *, const TenzzaColumnView *, uint32_t, uint64_t, const uint64_t *,
     const struct TenzzaJoinBloomFilterHandle *, uint32_t, uint64_t *, uint64_t *, int32_t);
-TenzzaExprEvalBitmaskSipFn GetExprEvalBitmaskSipFn() {
-    static std::mutex mu; static bool resolved = false; static TenzzaExprEvalBitmaskSipFn fn = nullptr; std::lock_guard<std::mutex> lk(mu);
-    if (resolved) return fn;
-#if !defined(_WIN32)
-    auto open_lib = [](const std::string &path) -> void * {
-        if (path.empty()) return nullptr;
-        void *handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
-        return handle ? handle : dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    };
-    void *h = nullptr;
-    const StringExprEngineApiTable &sapi = GetStringExprEngineApi(); if (sapi.library_loaded) h = open_lib(sapi.library_path);
-    if (!h && GetNativeAnalyticalApi().library_loaded) h = open_lib(GetNativeAnalyticalApi().library_path);
-    if (!h && GetPrimitivesApi().library_loaded) h = open_lib(GetPrimitivesApi().library_path);
-#ifdef TENZZA_PACKED_VARCHAR_130
-    if (!h) {
-        const TenzzaColumnStoreAPI *store_api = NativeEngineBackend::FastGpuColumnStoreAPI();
-        if (store_api && store_api->has_col) {
-            Dl_info info{}; void *fn_addr = nullptr; std::memcpy(&fn_addr, &store_api->has_col, sizeof(fn_addr));
-            if (dladdr(fn_addr, &info) && info.dli_fname != nullptr) h = open_lib(info.dli_fname);
-        }
+void ResetFailedBitmaskSipLoader();
+struct BitmaskSipLoaderState {
+    std::mutex mu;
+    bool initialized;
+    TenzzaExprEvalBitmaskSipFn fn;
+    BitmaskSipLoaderState() : initialized(false), fn(nullptr) {
+        RegisterEngineLoaderResetCallback(&ResetFailedBitmaskSipLoader);
     }
-#endif
-    if (h) { void *raw = dlsym(h, "tenzza_expr_eval_bitmask_sip"); if (raw) std::memcpy(&fn, &raw, sizeof(fn)); resolved = true; }
-#else
-    resolved = true;
-#endif
-    return fn;
+};
+BitmaskSipLoaderState &GetBitmaskSipLoaderState() { static BitmaskSipLoaderState state; return state; }
+void ResetFailedBitmaskSipLoader() {
+    auto &state = GetBitmaskSipLoaderState();
+    std::lock_guard<std::mutex> lk(state.mu);
+    if (state.fn == nullptr) state.initialized = false;
+}
+TenzzaExprEvalBitmaskSipFn GetExprEvalBitmaskSipFn() {
+    auto &state = GetBitmaskSipLoaderState();
+    std::lock_guard<std::mutex> lk(state.mu);
+    if (!state.initialized) {
+        state.initialized = true;
+        state.fn = ResolveEngineSymbol<TenzzaExprEvalBitmaskSipFn>("tenzza_expr_eval_bitmask_sip");
+    }
+    return state.fn;
 }
 uint64_t PackBindingKeyAqe(const ColumnBinding &b) {
     return (static_cast<uint64_t>(b.table_index) << 32u) | static_cast<uint64_t>(static_cast<uint32_t>(b.column_index));

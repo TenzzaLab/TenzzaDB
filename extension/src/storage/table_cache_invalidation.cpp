@@ -6,7 +6,6 @@
 #include "storage/table_cache_invalidation.hpp"
 
 #include "abi/engine_loader.hpp"
-#include "abi/primitives_loader.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
 #include "tenzza_storage_api.h"
@@ -54,7 +53,6 @@
 #include <vector>
 
 #if !defined(_WIN32)
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -73,33 +71,9 @@ const TenzzaColumnStoreAPI *ResolveFastGpuColumnStoreApi() {
             return api;
         }
     }
-#if !defined(_WIN32)
-    static std::mutex mu;
-    static const TenzzaColumnStoreAPI *cached = nullptr;
-    std::lock_guard<std::mutex> lk(mu);
-    if (cached != nullptr) {
-        return cached;
-    }
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (!papi.library_loaded || papi.library_path.empty()) {
-        return nullptr;
-    }
-    void *h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    if (!h) {
-        return nullptr;
-    }
-    void *raw = dlsym(h, "tenzza_storage_column_store_api");
-    if (raw) {
-        GpuColumnStoreApiFn fn = nullptr;
-        std::memcpy(&fn, &raw, sizeof(fn));
-        if (fn) {
-            cached = fn();
-        }
-    }
-    return cached;
-#else
-    return nullptr;
-#endif
+    GpuColumnStoreApiFn fn =
+        ResolveEngineSymbolIfLoaded<GpuColumnStoreApiFn>("tenzza_storage_column_store_api");
+    return (fn != nullptr) ? fn() : nullptr;
 }
 
 bool WritableResidentCacheEnabled() {

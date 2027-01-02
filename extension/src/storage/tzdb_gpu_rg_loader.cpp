@@ -43,16 +43,11 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace duckdb {
 namespace tenzza {
 
 namespace {
-
-typedef int (*TenzzaMemGetInfoFn)(size_t *, size_t *);
 
 // Internal non-ABI budget-source metadata carried in TenzzaMemoryArbitratorStats::_pad[0]
 // (mirrors engine/runtime/memory_arbitrator.hip; 0 = legacy engine / Metal / unknown).
@@ -60,40 +55,6 @@ static const uint8_t kArbBudgetMetaKnownFlag = 0x01u;
 static const uint8_t kArbBudgetMetaApiOverrideFlag = 0x02u;
 static const uint8_t kArbBudgetMetaEnvVramOnlyFlag = 0x04u;
 static const uint8_t kArbBudgetMetaEnvBaseBorrowPermittedFlag = 0x08u;
-
-TenzzaMemGetInfoFn ResolveGpuMemGetInfoFn() {
-#if !defined(_WIN32)
-    static std::mutex mu;
-    static TenzzaMemGetInfoFn fn = nullptr;
-    std::lock_guard<std::mutex> lk(mu);
-    if (fn != nullptr) return fn;
-    auto lookup = [](void *h) -> void * {
-        if (!h) return nullptr;
-        void *s = dlsym(h, "hipMemGetInfo");
-        return s ? s : dlsym(h, "cudaMemGetInfo");
-    };
-    void *sym = lookup(RTLD_DEFAULT);
-    if (!sym) {
-        const PrimitivesApiTable &papi = GetPrimitivesApi();
-        if (!papi.library_path.empty()) sym = lookup(dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD));
-    }
-    if (!sym) {
-        const TenzzaColumnStoreAPI *store = NativeEngineBackend::FastGpuColumnStoreAPI();
-        Dl_info info;
-        if (store && store->has_col && dladdr(reinterpret_cast<const void *>(store->has_col), &info) != 0 && info.dli_fname) {
-            sym = lookup(dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD));
-        }
-    }
-    if (!sym) {
-        const char *libs[] = {"libamdhip64.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so"};
-        for (size_t i = 0u; i < 4u && !sym; ++i) sym = lookup(dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD));
-    }
-    if (sym) std::memcpy(&fn, &sym, sizeof(fn));
-    return fn;
-#else
-    return nullptr;
-#endif
-}
 
 inline uint64_t SatAddU64(uint64_t a, uint64_t b) {
     return (a <= std::numeric_limits<uint64_t>::max() - b)
@@ -603,7 +564,7 @@ uint64_t QueryEnvVramBudgetBytesStorage() {
 
 bool QueryArbitratorStatsStorage(TenzzaMemoryArbitratorStats &st_out, int32_t device_id = 0) {
     std::memset(&st_out, 0, sizeof(st_out));
-    if (!IsPrimitivesEngineLoadedNow()) return false;
+    if (!IsPrimitivesEngineLoadedNow() && !NativeEngineBackend::IsEngineLoadedNow()) return false;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (!papi.mem_arbitrator_stats) return false;
     return papi.mem_arbitrator_stats(device_id, &st_out) == TENZZA_PRIM_OK &&
@@ -611,27 +572,44 @@ bool QueryArbitratorStatsStorage(TenzzaMemoryArbitratorStats &st_out, int32_t de
 }
 
 uint64_t QueryGpuTotalVramBytesCached() {
-    static std::mutex mu; static uint64_t cached = 0ULL;
+    static std::mutex mu;
+    static uint64_t cached = 0ULL;
     std::lock_guard<std::mutex> lk(mu);
     if (cached > 0ULL) return cached;
-    TenzzaDeviceInfo di; std::memset(&di, 0, sizeof(di));
-    if (NativeEngineBackend::QueryDeviceInfo(0, di) && di.total_vram_bytes > 0ULL) { cached = di.total_vram_bytes; return cached; }
-    TenzzaMemGetInfoFn fn = ResolveGpuMemGetInfoFn();
-    size_t fb = 0u, tb = 0u;
-    if (fn && fn(&fb, &tb) == 0 && tb > 0u) cached = tb;
-    return cached;
+    TenzzaDeviceInfo di;
+    std::memset(&di, 0, sizeof(di));
+    if (NativeEngineBackend::QueryDeviceInfo(0, di) && di.total_vram_bytes > 0ULL) {
+        cached = di.total_vram_bytes;
+        return cached;
+    }
+    TenzzaMemoryArbitratorStats st;
+    if (QueryArbitratorStatsStorage(st, 0) && st.total_vram_bytes > 0ULL) {
+        cached = st.total_vram_bytes;
+        return cached;
+    }
+    return 0ULL;
 }
 
-uint64_t QueryGpuFreeVramBytesLive() {
+bool QueryGpuFreeVramBytesLive(uint64_t &free_out) {
+    free_out = 0ULL;
     TenzzaMemoryArbitratorStats st;
     if (QueryArbitratorStatsStorage(st, 0)) {
         const uint64_t live = SatAddU64(SatAddU64(st.store_live_bytes, st.query_live_bytes),
                                         st.scratch_live_bytes);
-        return (st.effective_budget_bytes > live) ? (st.effective_budget_bytes - live) : 0ULL;
+        free_out = (st.effective_budget_bytes > live) ? (st.effective_budget_bytes - live) : 0ULL;
+        return true;
     }
-    TenzzaMemGetInfoFn fn = ResolveGpuMemGetInfoFn();
-    size_t fb = 0u, tb = 0u;
-    return (fn && fn(&fb, &tb) == 0 && tb > 0u) ? static_cast<uint64_t>(fb) : 0ULL;
+    if (!IsPrimitivesEngineLoadedNow() && !NativeEngineBackend::IsEngineLoadedNow()) return false;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.device_vram_stats) return false;
+    uint64_t live_bytes = 0ULL;
+    uint64_t peak_bytes = 0ULL;
+    if (papi.device_vram_stats(&live_bytes, &peak_bytes) != TENZZA_PRIM_OK) return false;
+    (void)peak_bytes;
+    const uint64_t total_b = QueryGpuTotalVramBytesCached();
+    if (total_b == 0ULL) return false;
+    free_out = (total_b > live_bytes) ? (total_b - live_bytes) : 0ULL;
+    return true;
 }
 
 ColdStoreBudgetInput CollectColdStoreBudgetInputStorage(int32_t device_id,
@@ -647,7 +625,10 @@ ColdStoreBudgetInput CollectColdStoreBudgetInputStorage(int32_t device_id,
     } else {
         in.fallback_total_vram_bytes = QueryGpuTotalVramBytesCached();
         if (in.fallback_total_vram_bytes > 0ULL) {
-            in.fallback_free_vram_bytes = QueryGpuFreeVramBytesLive();
+            uint64_t free_b = 0ULL;
+            if (QueryGpuFreeVramBytesLive(free_b)) {
+                in.fallback_free_vram_bytes = free_b;
+            }
         }
     }
     return in;

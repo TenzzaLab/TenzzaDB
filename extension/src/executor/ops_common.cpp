@@ -9,6 +9,7 @@
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/engine_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
@@ -50,10 +51,6 @@
 #include <unordered_set>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
-
 namespace duckdb {
 namespace tenzza {
 
@@ -63,25 +60,28 @@ namespace {
 
 static const uint64_t kMaxFlatVarcharOutCap = 0xF0000000ULL;
 
-void *OpenEngineSharedLibHandle() {
-#if !defined(_WIN32)
-    auto try_open = [](const std::string &p) -> void * {
-        if (p.empty()) return nullptr;
-        void *h = dlopen(p.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
-        return h ? h : dlopen(p.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    };
-    const auto &ana = GetNativeAnalyticalApi(); if (ana.library_loaded) if (void *h = try_open(ana.library_path)) return h;
-    const auto &sapi = GetStringExprEngineApi(); if (sapi.library_loaded) if (void *h = try_open(sapi.library_path)) return h;
-    const auto &papi = GetPrimitivesApi(); if (papi.library_loaded) if (void *h = try_open(papi.library_path)) return h;
-#ifdef TENZZA_PACKED_VARCHAR_130
-    const TenzzaColumnStoreAPI *store_api = NativeEngineBackend::FastGpuColumnStoreAPI();
-    if (store_api && store_api->has_col) {
-        Dl_info info{}; void *fa = nullptr; std::memcpy(&fa, &store_api->has_col, sizeof(fa));
-        if (dladdr(fa, &info) && info.dli_fname) if (void *h = try_open(info.dli_fname)) return h;
+void ResetFailedOpsCommonLoaders();
+
+struct OpsCommonLoaderState {
+    std::mutex mu;
+    bool sort_initialized;
+    bool sort_loaded;
+    SortV2FilteredApi sort_api;
+    bool s1_initialized;
+    bool s1_loaded;
+    S1LocalDictAggApi s1_api;
+    OpsCommonLoaderState() : sort_initialized(false), sort_loaded(false), s1_initialized(false), s1_loaded(false) {
+        RegisterEngineLoaderResetCallback(&ResetFailedOpsCommonLoaders);
     }
-#endif
-#endif
-    return nullptr;
+};
+
+OpsCommonLoaderState &GetOpsCommonLoaderState() { static OpsCommonLoaderState st; return st; }
+
+void ResetFailedOpsCommonLoaders() {
+    auto &st = GetOpsCommonLoaderState();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.sort_loaded) st.sort_initialized = false;
+    if (!st.s1_loaded) st.s1_initialized = false;
 }
 
 uint64_t EstimateFixedDTypeOutBytes(TenzzaDType dt) {
@@ -538,31 +538,29 @@ bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct
 namespace ops_detail {
 
 const SortV2FilteredApi &GetSortV2FilteredApi() {
-    static std::mutex mu; static SortV2FilteredApi api; std::lock_guard<std::mutex> lk(mu);
-    if (api.resolved) return api;
-#if !defined(_WIN32)
-    if (void *h = OpenEngineSharedLibHandle()) {
-        if (void *p = dlsym(h, "tenzza_sort_multi_key_filtered")) std::memcpy(&api.multi_key_filtered, &p, sizeof(api.multi_key_filtered));
-        api.resolved = true;
+    static const SortV2FilteredApi kEmpty;
+    auto &st = GetOpsCommonLoaderState();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.sort_initialized) {
+        st.sort_initialized = true;
+        SortV2FilteredApi tmp;
+        tmp.multi_key_filtered = ResolveEngineSymbol<TenzzaSortMultiKeyFilteredFn>("tenzza_sort_multi_key_filtered");
+        if (tmp.Available()) { tmp.resolved = true; st.sort_api = tmp; st.sort_loaded = true; }
     }
-#else
-    api.resolved = true;
-#endif
-    return api;
+    return st.sort_loaded ? st.sort_api : kEmpty;
 }
 
 const S1LocalDictAggApi &GetS1LocalDictAggApi() {
-    static std::mutex mu; static S1LocalDictAggApi api; std::lock_guard<std::mutex> lk(mu);
-    if (api.resolved) return api;
-#if !defined(_WIN32)
-    if (void *h = OpenEngineSharedLibHandle()) {
-        if (void *p1 = dlsym(h, "tenzza_string_local_dict_count_pred")) std::memcpy(&api.count_pred, &p1, sizeof(api.count_pred));
-        api.resolved = true;
+    static const S1LocalDictAggApi kEmpty;
+    auto &st = GetOpsCommonLoaderState();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.s1_initialized) {
+        st.s1_initialized = true;
+        S1LocalDictAggApi tmp;
+        tmp.count_pred = ResolveEngineSymbol<TenzzaLocalDictCountPredFn>("tenzza_string_local_dict_count_pred");
+        if (tmp.HasCountPred()) { tmp.resolved = true; st.s1_api = tmp; st.s1_loaded = true; }
     }
-#else
-    api.resolved = true;
-#endif
-    return api;
+    return st.s1_loaded ? st.s1_api : kEmpty;
 }
 
 DeviceTable MakeEmptyTableFromSchema(const vector<LogicalType> &types, const vector<ColumnBinding> &bindings, int32_t device_id) {

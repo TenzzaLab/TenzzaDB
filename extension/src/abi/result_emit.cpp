@@ -6,6 +6,7 @@
 
 #include "abi/result_emit.hpp"
 
+#include "abi/engine_loader.hpp"
 #include "abi/native_backend.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
@@ -28,10 +29,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -202,34 +199,40 @@ typedef int32_t (*TenzzaEmitTransientDictFn)(const TenzzaColumnView *,
                                              const TenzzaTransientDictOpDesc *, uint32_t, uint8_t,
                                              TenzzaColumnView *, uint8_t *, int32_t);
 
-TenzzaEmitTransientDictFn ResolveEmitTransientDictFn() {
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (!papi.library_loaded || papi.library_path.empty()) return nullptr;
-#if !defined(_WIN32)
-    static std::mutex mu;
-    static std::string cached_path;
-    static TenzzaEmitTransientDictFn cached_fn = nullptr;
-    std::lock_guard<std::mutex> guard(mu);
-    if (cached_path != papi.library_path) {
-        cached_path = papi.library_path;
-        cached_fn = nullptr;
-        void *h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
-        if (h != nullptr) {
-            void *raw = dlsym(h, "tenzza_expr_eval_transient_dict_string");
-            if (raw != nullptr) std::memcpy(&cached_fn, &raw, sizeof(cached_fn));
-            (void)dlclose(h);
-        } else {
-            h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-            if (h != nullptr) {
-                void *raw = dlsym(h, "tenzza_expr_eval_transient_dict_string");
-                if (raw != nullptr) std::memcpy(&cached_fn, &raw, sizeof(cached_fn));
-            }
-        }
+void ResetFailedEmitTransientDictLoader();
+
+struct EmitTransientDictLoaderState {
+    std::mutex mu;
+    bool initialized;
+    TenzzaEmitTransientDictFn fn;
+
+    EmitTransientDictLoaderState() : initialized(false), fn(nullptr) {
+        RegisterEngineLoaderResetCallback(&ResetFailedEmitTransientDictLoader);
     }
-    return cached_fn;
-#else
-    return nullptr;
-#endif
+};
+
+EmitTransientDictLoaderState &GetEmitTransientDictLoaderState() {
+    static EmitTransientDictLoaderState state;
+    return state;
+}
+
+void ResetFailedEmitTransientDictLoader() {
+    auto &state = GetEmitTransientDictLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (state.fn == nullptr) {
+        state.initialized = false;
+    }
+}
+
+TenzzaEmitTransientDictFn ResolveEmitTransientDictFn() {
+    auto &state = GetEmitTransientDictLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        state.initialized = true;
+        state.fn = ResolveEngineSymbol<TenzzaEmitTransientDictFn>(
+            "tenzza_expr_eval_transient_dict_string");
+    }
+    return state.fn;
 }
 
 bool LiftStoreRefSlabToTransientDict(const DeviceColumn &col, const int32_t *d_ids,

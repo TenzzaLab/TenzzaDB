@@ -31,41 +31,80 @@ namespace duckdb {
 namespace tenzza {
 namespace {
 
-struct LakehouseEngine {
-    decltype(&tenzza_lakehouse_io_read_batch) read_batch = nullptr;
-    void *library = nullptr;
+typedef uint32_t (*LakehouseAbiVersionFn)(void);
+typedef decltype(&tenzza_lakehouse_io_read_batch) LakehouseReadBatchFn;
 
-    LakehouseEngine() {
-        static const int anchor = 0;
-        const std::vector<std::string> candidates = BuildEngineLibraryCandidates(&anchor, true);
-        for (size_t i = 0u; i < candidates.size(); ++i) {
-            const std::string &candidate = candidates[i];
-            library = dlopen(candidate.c_str(), RTLD_LOCAL | RTLD_NOW);
-            if (!library) {
-                continue;
-            }
-            auto version = reinterpret_cast<decltype(&tenzza_prim_abi_version)>(
-                dlsym(library, "tenzza_prim_abi_version"));
-            read_batch = reinterpret_cast<decltype(read_batch)>(
-                dlsym(library, "tenzza_lakehouse_io_read_batch"));
-            if (version && version() == TENZZA_PRIMITIVES_ABI_VERSION && read_batch) {
-                return;
-            }
-            dlclose(library);
-            library = nullptr;
-            throw IOException("Incompatible lakehouse engine: %s", candidate);
-        }
-        throw IOException("Unable to load the lakehouse GPU engine");
-    }
+struct LakehouseEngineApi {
+    bool loaded;
+    LakehouseReadBatchFn read_batch;
 
-    // Keep loaded native engine resident until process exit to avoid static
-    // teardown ordering hazards with CUDA/HIP/cuFile runtime destructors.
-    ~LakehouseEngine() = default;
+    LakehouseEngineApi() : loaded(false), read_batch(nullptr) {}
 };
 
-const LakehouseEngine &Engine() {
-    static const LakehouseEngine engine;
-    return engine;
+void ResetFailedLakehouseEngineLoader();
+
+struct LakehouseEngineLoaderState {
+    std::mutex mu;
+    bool initialized;
+    bool loaded;
+    bool abi_incompatible;
+    LakehouseEngineApi api;
+
+    LakehouseEngineLoaderState()
+        : initialized(false), loaded(false), abi_incompatible(false), api() {
+        RegisterEngineLoaderResetCallback(&ResetFailedLakehouseEngineLoader);
+    }
+};
+
+LakehouseEngineLoaderState &GetLakehouseEngineLoaderState() {
+    static LakehouseEngineLoaderState state;
+    return state;
+}
+
+void ResetFailedLakehouseEngineLoader() {
+    auto &state = GetLakehouseEngineLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.loaded) {
+        state.initialized = false;
+        state.abi_incompatible = false;
+    }
+}
+
+void LoadLakehouseEngineApiLocked(LakehouseEngineLoaderState &state) {
+    state.initialized = true;
+    state.abi_incompatible = false;
+    LakehouseAbiVersionFn version_fn =
+        ResolveEngineSymbol<LakehouseAbiVersionFn>("tenzza_prim_abi_version");
+    if (version_fn == nullptr) {
+        if (GetEngineLoadDiagnostics().state == EngineLoadState::ENGINE_ABI_MISMATCH) {
+            state.abi_incompatible = true;
+        }
+        return;
+    }
+    LakehouseReadBatchFn read_batch_fn =
+        ResolveEngineSymbol<LakehouseReadBatchFn>("tenzza_lakehouse_io_read_batch");
+    if (version_fn() != TENZZA_PRIMITIVES_ABI_VERSION || read_batch_fn == nullptr) {
+        state.abi_incompatible = true;
+        return;
+    }
+    LakehouseEngineApi tmp;
+    tmp.loaded = true;
+    tmp.read_batch = read_batch_fn;
+    state.api = tmp;
+    state.loaded = true;
+}
+
+const LakehouseEngineApi &GetLakehouseEngineApi(bool *abi_incompatible_out) {
+    static const LakehouseEngineApi kEmptyApi;
+    auto &state = GetLakehouseEngineLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadLakehouseEngineApiLocked(state);
+    }
+    if (abi_incompatible_out != nullptr) {
+        *abi_incompatible_out = state.abi_incompatible;
+    }
+    return state.loaded ? state.api : kEmptyApi;
 }
 
 const char prefix[] = "tenzza-lakehouse://";
@@ -105,8 +144,21 @@ const char *ReadStorageRangesToGpu(const TenzzaLakehouseIoReadReq *ranges, uint3
             throw IOException("Invalid lakehouse GPU range %u", index);
         }
     }
+    bool abi_incompatible = false;
+    const LakehouseEngineApi &engine = GetLakehouseEngineApi(&abi_incompatible);
+    if (!engine.loaded || engine.read_batch == nullptr) {
+        if (abi_incompatible) {
+            const EngineLoadDiagnostics diag = GetEngineLoadDiagnostics();
+            const std::string detail =
+                !diag.loaded_path.empty()
+                    ? diag.loaded_path
+                    : (!diag.error_message.empty() ? diag.error_message : std::string("<unknown>"));
+            throw IOException("Incompatible lakehouse engine: %s", detail);
+        }
+        throw IOException("Unable to load the lakehouse GPU engine");
+    }
     int32_t used = -1;
-    const int32_t status = Engine().read_batch(ranges, count, stream, &used, device_id);
+    const int32_t status = engine.read_batch(ranges, count, stream, &used, device_id);
     if (status != 0) {
         throw IOException("Lakehouse GPU batch read failed (status %d)", status);
     }
