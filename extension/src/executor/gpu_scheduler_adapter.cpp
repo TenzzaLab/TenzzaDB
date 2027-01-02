@@ -547,7 +547,9 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
         if (sdec.active == ActiveSchedulerKind::GpuScheduler) regime = ExecRegimeKind::AutoOoc;
         else if (avail && !sin.has_forced_variant && has_probe && sin.static_route != GpuSchedulerRouteKind::CpuOnly && dev_i32 == 0 && probe.total_rows > 0ULL && papi.HasGpuSchedulerStageApi()) {
             effective_route = (sin.static_route == GpuSchedulerRouteKind::GpuSpillAgg) ? GpuSchedulerRouteKind::GpuScanAgg : sin.static_route;
-            if (effective_route == GpuSchedulerRouteKind::GpuSipProbe) regime = ExecRegimeKind::AutoOoc;
+            if (effective_route == GpuSchedulerRouteKind::GpuSipProbe) {
+                if (!sin.all_cols_resident_in_store) regime = ExecRegimeKind::AutoOoc;
+            }
             else if (sin.all_cols_resident_in_store) regime = ExecRegimeKind::AutoFitWarm;
             else if (!sin.has_explicit_tight_budget && papi.HasStorageRgIngestApi() && (sin.live_effective_budget_bytes == 0ULL || sin.cold_col_bytes <= sin.live_store_headroom_bytes))
                 regime = (probe.total_rows >= 1000000ULL && probe.has_preds && !probe.has_varchar_dict_group_key) ? ExecRegimeKind::AutoFitColdFilteredGate : ExecRegimeKind::AutoFitColdPopulate;
@@ -559,6 +561,8 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
     GpuSchedulerLoweredPlan plan; std::string err;
     if (!papi.HasGpuSchedulerStageApi() || !LowerExecTreeForGpuScheduler(exec_ctx.client, root, effective_route, sin.supports_spill, true, plan, err, !is_tier1))
         return MarkFallback(policy, err.empty() ? "[OWNER:AQE_RUNTIME] stage_api_unavailable" : err, out);
+    if ((regime == ExecRegimeKind::AutoFitWarm || regime == ExecRegimeKind::AutoFitColdPopulate) &&
+        plan.has_varchar_dict_group_key && plan.limit_k > 0u && plan.has_topn_order) return false;
 
     TenzzaGpuSchedulerConfig cfg{}; cfg.sq_ring_capacity = 1024u; cfg.wave_budget_ms = 3u; cfg.max_in_flight_ios = 64u; cfg.enable_coalescing = 1u; cfg.prefer_o_direct = 1u;
     const PoolKey pkey{dev_i32, 0ULL, 0ULL, 1024u, 3u, 64u, 1u, 1u};
@@ -652,7 +656,36 @@ bool ExecuteViaGpuSchedulerIfSelected(ExecutionContext &exec_ctx, const GpuPipel
         d_bloom.Reset(); d_keys.Reset(); d_occ.Reset(); d_pay.Reset();
         if (!ran) return MarkFallback(policy, "[OWNER:AQE_RUNTIME] scheduler_create_failed", out);
         if (rc != TENZZA_PRIM_OK) return MarkFallback(policy, FormatGpuSchedRcReason(plan.sip_pair_mode ? "sip_pair" : "sip_agg", rc), out);
-        if (plan.tz_handle) SetTzdbStorageStatsMeta(*plan.tz_handle);
+        if (plan.tz_handle) {
+            SetTzdbStorageStatsMeta(*plan.tz_handle);
+            if (sres.stats.subpages_skipped > 0ULL && plan.tz_handle->rg_count() > 0u) {
+                const uint64_t nrg = static_cast<uint64_t>(plan.tz_handle->rg_count());
+                uint64_t sp_tot = 0ULL;
+                if (plan.num_rgs > 0u && plan.filter_chunks.size() >= plan.num_rgs) {
+                    const size_t np = plan.payload_tzdb_cols.size();
+                    for (uint32_t rg = 0u; rg < plan.num_rgs; ++rg) {
+                        const auto &ref_m = plan.filter_chunks[rg];
+                        const TenzzaGpuSchedColChunkMeta *sp_ref = &ref_m;
+                        uint32_t best_nsp = (ref_m.subpage_entry.num_subpages <= TZDB_SUBPAGES_PER_RG) ? ref_m.subpage_entry.num_subpages : 0u;
+                        for (size_t pc = 0u; pc < np && pc * plan.num_rgs + rg < plan.payload_chunks.size(); ++pc) {
+                            const auto &cand = plan.payload_chunks[pc * plan.num_rgs + rg];
+                            if (cand.subpage_entry.num_subpages > best_nsp && cand.subpage_entry.num_subpages <= TZDB_SUBPAGES_PER_RG) {
+                                best_nsp = cand.subpage_entry.num_subpages; sp_ref = &cand;
+                            }
+                        }
+                        const uint32_t rg_rows = ref_m.row_count;
+                        const uint32_t rps = sp_ref->subpage_entry.rows_per_sp ? sp_ref->subpage_entry.rows_per_sp : TZDB_SUBPAGE_ROWS;
+                        const uint32_t nsp = (sp_ref->subpage_entry.num_subpages > 0u && sp_ref->subpage_entry.num_subpages <= TZDB_SUBPAGES_PER_RG)
+                                                 ? sp_ref->subpage_entry.num_subpages
+                                                 : (rg_rows == 0u ? 1u : std::min<uint32_t>(TZDB_SUBPAGES_PER_RG, (rg_rows + rps - 1u) / rps));
+                        sp_tot += nsp;
+                    }
+                }
+                const uint64_t sp_per_rg = (sp_tot > 0ULL) ? std::max<uint64_t>(1ULL, (sp_tot + nrg - 1ULL) / nrg) : static_cast<uint64_t>(TZDB_SUBPAGES_PER_RG);
+                const uint64_t rg_eq = (sp_tot > 0ULL && sres.stats.subpages_skipped >= sp_tot) ? nrg : (sres.stats.subpages_skipped / sp_per_rg);
+                if (rg_eq > 0ULL) AddStorageRgPruned(static_cast<int64_t>(std::min<uint64_t>(nrg, rg_eq)));
+            }
+        }
         if (plan.sip_pair_mode) {
             if (!EmitGpuSchedSipPairsToCollection(exec_ctx.client, plan, build_coll, sres.out_num_groups, rids, bidx, bval, out_collection, err)) return MarkFallback(policy, err, out);
             out.executed_on_gpu_scheduler = true; out.stats = sres.stats; out.variant_id = "gpu_scheduler.sip_probe"; out.operator_family = "gpu_scheduler_sip_probe";

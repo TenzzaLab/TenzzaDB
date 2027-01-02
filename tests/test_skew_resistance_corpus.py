@@ -353,19 +353,13 @@ def corpus_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path
 # ===========================================================================
 
 
-@pytest.mark.parametrize("disabled", [False, True], ids=["DS0", "DS1"])
-def test_corpus_1_agg_skew_a4_a5_stageir(
-    corpus_dbs: dict[str, tuple[Path, Path]],
-    monkeypatch: pytest.MonkeyPatch,
-    disabled: bool,
-) -> None:
-    """AC-6.1: Uniform vs Zipf s=1.5 vs 90% single heavy-hitter (low-NDV 16/512 & high-NDV 50K)
-    across StageIR (DS=0), A4, and A5 with heavy-hitter <= 1.5x Uniform and bit-exact parity."""
-    gpu_db, oracle_db = corpus_dbs["agg"]
-    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disabled)))
-    monkeypatch.setenv("TENZZA_STAGE_FORCE_SYNC", "1")
-    monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
-    monkeypatch.delenv("TENZZA_VRAM_BUDGET_MB", raising=False)
+def _run_corpus_1_agg_skew_worker(gpu_db_str: str, oracle_db_str: str, disabled: bool) -> None:
+    gpu_db = Path(gpu_db_str)
+    oracle_db = Path(oracle_db_str)
+    os.environ["TENZZA_DISABLE_SPECIALIZATIONS"] = str(int(disabled))
+    os.environ["TENZZA_STAGE_FORCE_SYNC"] = "1"
+    os.environ.pop("TENZZA_FORCE_VARIANT", None)
+    os.environ.pop("TENZZA_VRAM_BUDGET_MB", None)
 
     oracle = duckdb.connect(str(oracle_db), read_only=True, config={"threads": 4})
     gpu = _open_gpu(gpu_db, disabled)
@@ -418,7 +412,7 @@ def test_corpus_1_agg_skew_a4_a5_stageir(
                     ("agg.a5_radix_partitioned", "a5_200k_hh", "k_u200k", "k_h200k"),
                     ("agg.a5_radix_partitioned", "a5_200k_zipf", "k_u200k", "k_z200k"),
                 ):
-                    monkeypatch.setenv("TENZZA_FORCE_VARIANT", variant)
+                    os.environ["TENZZA_FORCE_VARIANT"] = variant
                     ev0 = int(tenzza.storage_stats(gpu).get("eviction_count", 0))
                     tu = _bench_median_ms(gpu, plain_tmpl.format(col=cu))
                     _assert_gpu_clean(gpu, ev0, disabled, f"{label}_unif")
@@ -428,7 +422,7 @@ def test_corpus_1_agg_skew_a4_a5_stageir(
                     assert ratio <= 1.5, (
                         f"[DS={int(disabled)}] {label}: skew={ts:.2f}ms vs unif={tu:.2f}ms (ratio={ratio:.2f}x > 1.5x)"
                     )
-                monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+                os.environ.pop("TENZZA_FORCE_VARIANT", None)
             finally:
                 gpu.execute("SET tenzza_profile = true")
 
@@ -446,6 +440,45 @@ def test_corpus_1_agg_skew_a4_a5_stageir(
     finally:
         gpu.close()
         oracle.close()
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["DS0", "DS1"])
+def test_corpus_1_agg_skew_a4_a5_stageir(
+    corpus_dbs: dict[str, tuple[Path, Path]],
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: bool,
+) -> None:
+    """AC-6.1: Uniform vs Zipf s=1.5 vs 90% single heavy-hitter (low-NDV 16/512 & high-NDV 50K)
+    across StageIR (DS=0), A4, and A5 with heavy-hitter <= 1.5x Uniform and bit-exact parity."""
+    gpu_db, oracle_db = corpus_dbs["agg"]
+    _ = monkeypatch
+    sub_env = os.environ.copy()
+    sub_env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT), str(PROJECT_ROOT / "python")])
+    sub_env["TENZZA_DISABLE_SPECIALIZATIONS"] = str(int(disabled))
+    sub_env["TENZZA_STAGE_FORCE_SYNC"] = "1"
+    sub_env.pop("TENZZA_FORCE_VARIANT", None)
+    sub_env.pop("TENZZA_VRAM_BUDGET_MB", None)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from tests.test_skew_resistance_corpus import _run_corpus_1_agg_skew_worker; "
+                "_run_corpus_1_agg_skew_worker(sys.argv[1], sys.argv[2], sys.argv[3] == '1')"
+            ),
+            str(gpu_db),
+            str(oracle_db),
+            str(int(disabled)),
+        ],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"test_corpus_1_agg_skew_a4_a5_stageir[DS={int(disabled)}] subprocess failed "
+        f"(rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 # ===========================================================================

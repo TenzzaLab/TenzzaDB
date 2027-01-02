@@ -109,6 +109,15 @@ def _read_jit_counters() -> dict[str, int]:
     }
 
 
+def _quiesce_pending_jit_compiles(timeout_s: float = 5.0) -> dict[str, int]:
+    deadline = time.monotonic() + timeout_s
+    st = _read_jit_counters()
+    while st["jit_compile"] < st["jit_enqueue"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+        st = _read_jit_counters()
+    return st
+
+
 def _extract_host_scalar_rows(status: dict[str, Any]) -> int:
     msg = str(status.get("support_message") or "")
     m = re.search(r"host_scalar_rows=(\d+)", msg)
@@ -343,7 +352,7 @@ def test_native_gpu_matrix_under_fail_loud_zero_host_scalar(
         if disable_spec:
             con_gpu.execute("SET tenzza_disable_specializations = true")
         ev_before = int(tenzza.storage_stats(con_gpu).get("eviction_count", 0))
-        jit_before = _read_jit_counters()
+        jit_before = _quiesce_pending_jit_compiles() if disable_spec else _read_jit_counters()
         for name, sql in queries:
             actual = con_gpu.execute(sql).fetchall()
             st = tenzza.status(con_gpu)
@@ -541,7 +550,7 @@ def test_always_on_ds1_base_fixed_comp_and_qualify_zero_evict(
         if disable_spec:
             con_gpu.execute("SET tenzza_disable_specializations = true")
         ev_before = int(tenzza.storage_stats(con_gpu).get("eviction_count", 0))
-        jit_before = _read_jit_counters()
+        jit_before = _quiesce_pending_jit_compiles() if disable_spec else _read_jit_counters()
         for name, sql in queries:
             actual = con_gpu.execute(sql).fetchall()
             st = tenzza.status(con_gpu)

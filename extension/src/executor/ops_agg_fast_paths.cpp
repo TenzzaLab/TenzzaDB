@@ -292,7 +292,14 @@ bool ExecuteVerifiedBitmaskDistinctAgg(ExecRuntimeState &state, const DeviceTabl
     std::vector<DeviceColumn> mh; std::vector<uint8_t> enc; std::vector<const DeviceColumn *> ec; std::vector<TenzzaColumnView> wv;
     agg_sink_detail::PrepareWorkTableViews(state, wt, as, nullptr, true, false, false, mh, enc, ec, wv);
     if (!DispatchBitmaskDistinctAbi(wv, wt.row_count, wt.has_filter_bitmask ? wt.filter_bitmask.As<uint64_t>() : nullptr, ks, as, okt, oat, oad, hints, ndv, state.device_id, okc, oac, res)) return false;
-    agg_sink_detail::RecordExecutedAggVariantCode(state, res.executed_variant); state.RecordKernelLaunch(1ULL); return true;
+    if (ks.empty()) {
+        const bool t1 = agg_sink_detail::IsAggTier1Base(state, state.active_node_plan);
+        state.RecordVariant(t1 ? "agg.a4_global_hash" : "agg.a0_tree_rle",
+                            t1 ? "grouped_aggregate_scan" : "ungrouped_fixed_aggregate");
+    } else {
+        agg_sink_detail::RecordExecutedAggVariantCode(state, res.executed_variant);
+    }
+    state.RecordKernelLaunch(1ULL); return true;
 }
 
 } // namespace ops_detail

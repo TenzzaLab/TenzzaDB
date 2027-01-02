@@ -621,6 +621,7 @@ barrier = threading.Barrier(10)
 def _thread_work(tid: int) -> None:
     try:
         with tenzza.connect(db_path, mode="gpu", device=device, read_only=True, cpu_threads=2) as tc:
+            tc.execute("SET tenzza_scheduler = 'cpu'")
             barrier.wait(timeout=30)
             for _ in range(3):
                 tc.execute(
@@ -643,6 +644,7 @@ assert not errors, f"Concurrent warmup failed: {errors}"
 budget_256m = 256 * 1024 * 1024
 try:
     with tenzza.connect(db_path, mode="gpu", device=device, read_only=True, cpu_threads=2) as con:
+        con.execute("SET tenzza_scheduler = 'cpu'")
         before_stats = _mem_stats(con)
         _set_budget(budget_256m)
         after_drop_stats = _mem_stats(con)

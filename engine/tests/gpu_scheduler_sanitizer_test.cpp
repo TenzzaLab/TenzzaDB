@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <string>
@@ -76,6 +77,29 @@ void WriteU32Le(uint8_t *p, uint32_t v) {
 void WriteU64Le(uint8_t *p, uint64_t v) {
     WriteU32Le(p, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
     WriteU32Le(p + 4u, static_cast<uint32_t>(v >> 32u));
+}
+
+bool RunningUnderGpuSanitizer() {
+    if (const char *s = std::getenv("TENZZA_UNDER_SANITIZER")) {
+        if (s[0] != '\0' && std::strcmp(s, "0") != 0) return true;
+    }
+    for (const char *env_name : {"CUDA_INJECTION64_PATH", "NVTX_INJECTION64_PATH",
+                                 "NV_SANITIZER_INJECTION_PORT_BASE"}) {
+        if (const char *v = std::getenv(env_name)) {
+            if (v[0] != '\0') return true;
+        }
+    }
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.find("libsanitizer") != std::string::npos ||
+            line.find("compute-sanitizer/") != std::string::npos ||
+            line.find("libcuda-injection") != std::string::npos ||
+            line.find("libInterceptorInjectionTarget") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void PackBitsU32(std::vector<uint8_t> &out, const std::vector<uint64_t> &deltas, uint32_t bw) {
@@ -949,9 +973,10 @@ int main() {
     CHECK(caps.abi_version == 1u, "abi_version != 1");
     CHECK(caps.available == 1u && caps.mapped_ring_ok == 1u, "scheduler unavailable");
     CHECK(caps.transport_kind != TENZZA_GPUSCHED_TRANSPORT_NONE, "transport_kind NONE");
-    std::printf("[TEST] probe OK (transport=%u, io_uring=%u, rec_pool=%llu MiB)\n",
+    std::printf("[TEST] probe OK (transport=%u, io_uring=%u, rec_pool=%llu MiB, sanitizer=%u)\n",
                 caps.transport_kind, caps.io_uring_ok,
-                static_cast<unsigned long long>(caps.recommended_pool_bytes >> 20));
+                static_cast<unsigned long long>(caps.recommended_pool_bytes >> 20),
+                RunningUnderGpuSanitizer() ? 1u : 0u);
 
     // 2. Create -> verify 0 bytes idle GPU VRAM!
     CHECK(QueryLiveBytes(dev) == 0ULL, "pre-create query_live_bytes != 0");
@@ -1272,7 +1297,8 @@ int main() {
         const auto t0 = std::chrono::steady_clock::now();
         const int32_t rc = tenzza_gpu_scheduler_exec_scan_agg(sched, &desc, &res);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        CHECK(rc == TENZZA_PRIM_ERR_IO && res.status == TENZZA_PRIM_ERR_IO && ms < 100.0 && QueryLiveBytes(dev) == 0ULL, "bad fd abort");
+        const double io_abort_limit_ms = RunningUnderGpuSanitizer() ? 10000.0 : 100.0;
+        CHECK(rc == TENZZA_PRIM_ERR_IO && res.status == TENZZA_PRIM_ERR_IO && ms < io_abort_limit_ms && QueryLiveBytes(dev) == 0ULL, "bad fd abort");
         desc.filter_chunks = raw_flt.data();
         CHECK(tenzza_gpu_scheduler_exec_scan_agg(sched, &desc, &rec_res) == TENZZA_PRIM_OK &&
               out_cnt == static_cast<uint64_t>(kRGs) * kRgRows && QueryLiveBytes(dev) == 0ULL, "bad fd recovery");
@@ -1307,16 +1333,17 @@ int main() {
         const int32_t rc = tenzza_gpu_scheduler_exec_scan_agg(sched, &desc, &res);
         const int64_t done_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         cancel_thr.join();
+        const double cancel_limit_ms = RunningUnderGpuSanitizer() ? 10000.0 : 10.0;
         if (rc == TENZZA_PRIM_ERR_CANCELLED) {
             const double after_ms = static_cast<double>(done_ns - trigger_ns.load(std::memory_order_acquire)) / 1e6;
-            CHECK(after_ms < 10.0, "mid-wave cancel >= 10 ms");
+            CHECK(after_ms < cancel_limit_ms, "mid-wave cancel >= 10 ms");
             std::printf("[TEST] Mid-wave Cancellation PASS (abort=%.2f ms, waves=%llu)\n", after_ms, static_cast<unsigned long long>(res.stats.waves_executed));
         } else {
             CHECK(rc == TENZZA_PRIM_OK, "unexpected cancel race");
             const auto ct0 = std::chrono::steady_clock::now();
             const int32_t crc = tenzza_gpu_scheduler_exec_scan_agg(sched, &desc, &res);
             const double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ct0).count();
-            CHECK(crc == TENZZA_PRIM_ERR_CANCELLED && cms < 10.0, "pre-triggered cancel >= 10 ms");
+            CHECK(crc == TENZZA_PRIM_ERR_CANCELLED && cms < cancel_limit_ms, "pre-triggered cancel >= 10 ms");
             std::printf("[TEST] Pre-triggered Cancellation PASS (abort=%.2f ms)\n", cms);
         }
         CHECK(QueryLiveBytes(dev) == 0ULL && tenzza_cancel_token_destroy(tok) == TENZZA_PRIM_OK, "cancel cleanup");
@@ -2154,8 +2181,9 @@ int main() {
         TenzzaGpuSchedulerConfig bcfg = scfg; bcfg.host_spill_cap_bytes = 1ULL; bcfg.spill_temp_dir = "/nonexistent_tenzza_spill_dir_xyz";
         uint64_t bsched = 0ULL; CHECK(tenzza_gpu_scheduler_create(dev, &bcfg, &bsched) == TENZZA_PRIM_OK, "R3 bad");
         const auto bt0 = std::chrono::steady_clock::now();
+        const int64_t r3_limit_ms = RunningUnderGpuSanitizer() ? 10000LL : 100LL;
         CHECK(tenzza_gpu_scheduler_exec_spill_agg(bsched, &spd, &spr) == TENZZA_PRIM_ERR_IO &&
-              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - bt0).count() < 100 &&
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - bt0).count() < r3_limit_ms &&
               tenzza_gpu_scheduler_destroy(bsched) == TENZZA_PRIM_OK && QueryLiveBytes(dev) == 0ULL, "R3 IO err");
         uint64_t rtok = 0ULL;
         CHECK(tenzza_cancel_token_create(dev, &rtok) == TENZZA_PRIM_OK && tenzza_cancel_token_trigger(rtok) == TENZZA_PRIM_OK, "R3 tok");

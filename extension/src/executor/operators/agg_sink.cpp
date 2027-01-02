@@ -2003,7 +2003,9 @@ bool ExecuteFixedCompRleWeightedAgg(ExecRuntimeState &state, const ExecNode &agg
     rplan.variant_hint = (state.forced_variant == "agg.a0_tree_rle") ? TENZZA_AGG_VARIANT_A0_TREE_RLE : ((state.forced_variant == "agg.a4_global_hash") ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : TENZZA_AGG_VARIANT_AUTO);
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(dev);
     if (agg_sink_detail::IsHeadroomKnown(live_hr)) rplan.vram_budget_bytes = live_hr;
-    uint64_t cap_g = (nk == 0u) ? 1ULL : std::min<uint64_t>(btbl.row_count, std::max<uint64_t>(256ULL, EstimateGroupedAggNdv(state, agg_node, btbl.row_count) + 64ULL));
+    const uint64_t key_ndv = (nk == 0u) ? 0ULL : EstimateGroupedAggNdv(state, agg_node, btbl.row_count);
+    rplan.ndv_hint = key_ndv;
+    uint64_t cap_g = (nk == 0u) ? 1ULL : std::min<uint64_t>(btbl.row_count, std::max<uint64_t>(256ULL, key_ndv + 64ULL));
     std::vector<DeviceColumn> okc, oac; std::vector<TenzzaColumnView> okv, oav; TenzzaAggResultDesc res; bool ran_ok = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
         bool any_v = false; uint64_t max_vc = 0ULL;

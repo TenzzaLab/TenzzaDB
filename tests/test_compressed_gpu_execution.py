@@ -1235,7 +1235,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_tie <> '' ORDER BY ts_tie ASC, s_tie ASC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family=("sort_v2_topn", "filtered_order_topn"),
+                expect_family=("sort_v2_topn", "filtered_order_topn", "sort_tiny_alu_topn"),
                 expect_zero_fallback=True,
             )
             _run_checked(
@@ -1245,7 +1245,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_tie <> '' ORDER BY ts_tie ASC, s_tie DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family=("sort_v2_topn", "filtered_order_topn"),
+                expect_family=("sort_v2_topn", "filtered_order_topn", "sort_tiny_alu_topn"),
                 expect_zero_fallback=True,
             )
             # DESC Top-K over partial final RG 2 (54240 rows)
@@ -1256,7 +1256,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_key <> '' ORDER BY ts_sorted DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family=("sort_v2_topn", "filtered_order_topn", "hash_join_semi_bloom", "hash_join_smem_broadcast"),
+                expect_family=("sort_v2_topn", "filtered_order_topn", "sort_tiny_alu_topn", "hash_join_semi_bloom", "hash_join_smem_broadcast"),
                 expect_zero_fallback=True,
             )
     finally:

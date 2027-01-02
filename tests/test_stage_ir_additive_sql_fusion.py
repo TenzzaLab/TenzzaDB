@@ -953,7 +953,7 @@ def test_c_abi_multi_sink_rollup_cube_grouping_sets() -> None:
         assert rc_ok == vm.TENZZA_EXPR_OK
 
         # Verify against DuckDB 1.3.0 in-memory oracle
-        ora = duckdb.connect(":memory:")
+        ora = duckdb.connect(":memory:", config={"threads": "2"})
         try:
             ora.execute("CREATE TABLE t (a INTEGER, b INTEGER, v BIGINT)")
             ora.executemany(

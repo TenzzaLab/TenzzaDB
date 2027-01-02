@@ -16,12 +16,14 @@
 #include "executor/dict_propagation.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/join_runtime_aqe.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/column_type.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "planner/gpu_cost_model.hpp"
 #include "storage/tzdb_store.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -501,7 +503,9 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     }
     for (size_t s = 0u; s < P; ++s) {
         const ExecNode &jn = *stages[s].join_node;
-        if (IsJoinTier1Base(state, &jn.phys_plan) || jn.join_conditions.size() != 1u ||
+        if (IsJoinTier1Base(state, &jn.phys_plan) ||
+            jn.phys_plan.join_dispatch == JoinDispatchKind::PartitionedHash ||
+            jn.join_conditions.size() != 1u ||
             (jn.join_conditions[0].comparison != ExpressionType::COMPARE_EQUAL &&
              jn.join_conditions[0].comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
             (P > 1u && stages[s].join_kind == TENZZA_JOIN_MARK)) return false;
@@ -523,9 +527,9 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         for (size_t p = 0u; p < pprojs.size(); ++p) if (!ast_analysis::InlineSingleProjLayer(kexprs[g], *pprojs[p])) return false;
         if (!ast_analysis::NormalizeBoundRefsToColRefs(kexprs[g], top_jn.output_types, top_jn.output_bindings)) return false;
         CheckNonBinaryCollationOrThrow(*kexprs[g]);
-        if (!TryMapLogicalTypeToBridgeDType(kexprs[g]->return_type, kdtypes[g]) || kdtypes[g] == TENZZA_DTYPE_I128 ||
-            !ast_analysis::CanLowerStarAggExpr(*kexprs[g], ExprLoweringSite::GROUP_BY_KEY) ||
-            (kexprs[g]->return_type.id() == LogicalTypeId::VARCHAR && kexprs[g]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF)) return false;
+        if (!TryMapLogicalTypeToBridgeDType(kexprs[g]->return_type, kdtypes[g]) ||
+            kdtypes[g] == TENZZA_DTYPE_I128 || kdtypes[g] == TENZZA_DTYPE_VARCHAR ||
+            !ast_analysis::CanLowerStarAggExpr(*kexprs[g], ExprLoweringSite::GROUP_BY_KEY)) return false;
     }
     std::unordered_set<uint64_t> avail_b, ref_b;
     for (const auto &b : probe_node->output_bindings) avail_b.insert(PackBindingKey(b));
@@ -631,6 +635,54 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
     }
     if (P == 1u && stages[0].join_kind == TENZZA_JOIN_INNER && btbls[0].row_count > probe_tbl.row_count) { std::swap(btbls[0], probe_tbl); stages[0].build_is_left = !stages[0].build_is_left; std::swap(orig_b_cols[0], orig_p_cols); swapped_p1 = true; sum_br = btbls[0].row_count; }
     if (probe_tbl.row_count < 4096ULL) return finish_standard();
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+    for (size_t s = 0u; s < P; ++s) {
+        if (ExceedsHardwareL2JoinBuildThreshold(hw, btbls[s].row_count, 1u)) return finish_standard();
+    }
+    if (ExceedsHardwareL2JoinBuildThreshold(hw, sum_br, 1u)) return finish_standard();
+    if (nk > 0u) {
+        const uint64_t l2 = (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : (4ULL << 20);
+        const uint64_t l2_half = std::max<uint64_t>(1ULL, l2 / 2ULL);
+        const uint64_t build_ht_bytes = (sum_br <= (UINT64_MAX / 40ULL)) ? (sum_br * 40ULL) : UINT64_MAX;
+        if (build_ht_bytes > l2_half || sum_br >= probe_tbl.row_count) return finish_standard();
+        std::unordered_map<uint64_t, size_t> build_stage_of;
+        for (size_t s = 0u; s < P; ++s) {
+            for (const auto &b : btbls[s].bindings) build_stage_of[PackBindingKey(b)] = s;
+        }
+        const ExecNode *probe_exec = swapped_p1 ? stages[0].build_node : probe_node;
+        uint64_t verified_group_ub = 1ULL;
+        bool verified_ok = true;
+        for (size_t g = 0u; g < nk && verified_ok; ++g) {
+            std::unordered_set<uint64_t> kb;
+            if (!CollectJoinColRefBindings(*kexprs[g], kb) || kb.empty()) { verified_ok = false; break; }
+            bool key_all_dim = true;
+            std::unordered_set<size_t> key_dim_stages;
+            for (uint64_t bk : kb) {
+                auto it = build_stage_of.find(bk);
+                if (it == build_stage_of.end()) { key_all_dim = false; break; }
+                key_dim_stages.insert(it->second);
+            }
+            uint64_t ub_g = 0ULL;
+            if (key_all_dim) {
+                ub_g = 1ULL;
+                for (size_t ds : key_dim_stages) {
+                    const uint64_t dcap = btbls[ds].row_count + ((stages[ds].join_kind == TENZZA_JOIN_LEFT) ? 1ULL : 0ULL);
+                    if (!dcap || ub_g > (16384ULL / dcap) + 1ULL) { ub_g = 16385ULL; break; }
+                    ub_g *= dcap;
+                }
+            } else {
+                std::vector<const Expression *> sk(1u, kexprs[g].get());
+                ub_g = ops_detail::EstimateKeyExprsExactDomainUpperBound(state, probe_exec, sk, probe_tbl.row_count);
+            }
+            if (ub_g == 0ULL || ub_g > 16384ULL || verified_group_ub > (16384ULL / ub_g)) { verified_ok = false; break; }
+            verified_group_ub *= ub_g;
+        }
+        if (!verified_ok || verified_group_ub == 0ULL || verified_group_ub > 16384ULL) return finish_standard();
+        const uint32_t agg_slot_b = std::max<uint32_t>(8u, static_cast<uint32_t>(nk * 8u)) + static_cast<uint32_t>(na) * 16u;
+        const uint64_t ht_slot_b = 48ULL + static_cast<uint64_t>(std::max<uint32_t>(32u, agg_slot_b));
+        const uint64_t agg_ht_bytes = verified_group_ub * 2ULL * ht_slot_b;
+        if (agg_ht_bytes > l2_half || ShouldUseL2RadixAgg(hw, verified_group_ub, static_cast<uint32_t>(ht_slot_b))) return finish_standard();
+    }
     obs_brows_out = sum_br;
     auto flat_noncomp = [&](DeviceColumn &col) {
         if ((col.IsStoreRef() || col.IsTransientDict()) && !(col.IsDirectStoreRef() && col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF)) EnsureFlatOnGpu(col, state.device_id);
@@ -734,11 +786,19 @@ bool ExecuteStarJoinAggStageProbe(ExecRuntimeState &state, const ExecNode &root_
         return finish_standard();
     }
     if (!ok_run) return finish_standard();
-    for (size_t s = 0u; s < P; ++s) rec_brk(*stages[s].join_node, PipelineBreakerKind::HashJoinBuild, btbls[s].row_count, btbls[s].row_count * static_cast<uint64_t>(EstimateObservedRowBytes(btbls[s])));
-    state.RecordVariant("join.partitioned_zeromat", "hash_join_partitioned_zeromat");
-    if (state.stats.executed_variants.size() > 1u) std::swap(state.stats.executed_variants.front(), state.stats.executed_variants.back());
-    state.RecordKernelLaunch(1ULL);
+    for (size_t s = 0u; s < P; ++s) {
+        ScopedGpuProfileNode jp(state.profiler, "COMPARISON_JOIN", *stages[s].join_node);
+        jp.SetRowsOut(probe_tbl.row_count);
+        rec_brk(*stages[s].join_node, PipelineBreakerKind::HashJoinBuild, btbls[s].row_count, btbls[s].row_count * static_cast<uint64_t>(EstimateObservedRowBytes(btbls[s])));
+    }
     const uint64_t on = ares.out_num_groups; DeviceTable res;
+    {
+        ScopedGpuProfileNode ap(state.profiler, "AGGREGATE", agg);
+        state.RecordVariant("join.partitioned_zeromat", "hash_join_partitioned_zeromat");
+        if (state.stats.executed_variants.size() > 1u) std::swap(state.stats.executed_variants.front(), state.stats.executed_variants.back());
+        state.RecordKernelLaunch(1ULL);
+        ap.SetRowsOut(on);
+    }
     rec_brk(agg, PipelineBreakerKind::HashAggregate, on, on * static_cast<uint64_t>((nk + na) * 16u));
     if (!on) { res = MakeEmptyTableFromSchema(agg.output_types, agg.output_bindings, state.device_id); }
     else {

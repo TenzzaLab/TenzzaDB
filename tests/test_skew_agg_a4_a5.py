@@ -23,6 +23,8 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -458,20 +460,7 @@ def test_skew_parity_a4_and_a5(
                 _assert_rows_equal(actual, expected, f"{name}[DS={disabled}]")
 
 
-@pytest.mark.parametrize("disabled", [0, 1], ids=["DS0", "DS1"])
-def test_a5_tight_vram_and_varchar_gather_graceful(
-    parity_dataset: tuple[str, Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    disabled: int,
-) -> None:
-    """Verify A5 handles tight TENZZA_VRAM_BUDGET_MB on both 90% single-key heavy skew and
-    high-NDV VARCHAR gather (A5StreamGatherVarchar) with 0 OOM crash, 0 leaks, and exact parity.
-    """
-    dev, src, shell = parity_dataset
-    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
-    monkeypatch.setenv("TENZZA_FORCE_VARIANT", "agg.a5_radix_partitioned")
-    monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", "64")
-
+def _run_a5_tight_vram_worker(dev: str, src_str: str, shell_str: str, disabled: int) -> None:
     sql_heavy_int = """
         SELECT COUNT(*) AS ng, SUM(c) AS total_rows, SUM(sb) AS total_sum
         FROM (
@@ -495,12 +484,12 @@ def test_a5_tight_vram_and_varchar_gather_graceful(
         ) sub
     """
 
-    with duckdb.connect(str(src), read_only=True, config={"threads": 4}) as cpu:
+    with duckdb.connect(src_str, read_only=True, config={"threads": 4}) as cpu:
         exp_hi = cpu.execute(sql_heavy_int).fetchall()
         exp_vg = cpu.execute(sql_varchar_gather).fetchall()
         exp_vh = cpu.execute(sql_varchar_heavy).fetchall()
 
-    with tenzza.connect(str(shell), device=dev, mode="gpu", require_native=True, read_only=True, cpu_threads=4) as gpu:
+    with tenzza.connect(shell_str, device=dev, mode="gpu", require_native=True, read_only=True, cpu_threads=4) as gpu:
         for name, sql, expected in (
             ("tight_a5_heavy_int", sql_heavy_int, exp_hi),
             ("tight_a5_varchar_gather", sql_varchar_gather, exp_vg),
@@ -511,6 +500,46 @@ def test_a5_tight_vram_and_varchar_gather_graceful(
             # Outer query is a small ungrouped agg over inner A5 grouped agg; verify 0 CPU fallback & 0 leaks.
             _assert_gpu_clean(gpu, ev0, disabled, None, f"{name}[DS={disabled}]")
             _assert_rows_equal(actual, expected, f"{name}[DS={disabled}]")
+
+
+@pytest.mark.parametrize("disabled", [0, 1], ids=["DS0", "DS1"])
+def test_a5_tight_vram_and_varchar_gather_graceful(
+    parity_dataset: tuple[str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: int,
+) -> None:
+    """Verify A5 handles tight TENZZA_VRAM_BUDGET_MB on both 90% single-key heavy skew and
+    high-NDV VARCHAR gather (A5StreamGatherVarchar) with 0 OOM crash, 0 leaks, and exact parity.
+    """
+    dev, src, shell = parity_dataset
+    _ = monkeypatch
+    sub_env = os.environ.copy()
+    sub_env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), str(REPO_ROOT / "python")])
+    sub_env["TENZZA_DISABLE_SPECIALIZATIONS"] = str(disabled)
+    sub_env["TENZZA_FORCE_VARIANT"] = "agg.a5_radix_partitioned"
+    sub_env["TENZZA_VRAM_BUDGET_MB"] = "64"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from tests.test_skew_agg_a4_a5 import _run_a5_tight_vram_worker; "
+                "_run_a5_tight_vram_worker(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]))"
+            ),
+            dev,
+            str(src),
+            str(shell),
+            str(disabled),
+        ],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"test_a5_tight_vram_and_varchar_gather_graceful[DS={disabled}] subprocess failed "
+        f"(rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 @pytest.mark.parametrize("disabled", [0, 1], ids=["DS0", "DS1"])
 def test_varchar_minmax_filtered_and_long_its_stress(
     tmp_path_factory: pytest.TempPathFactory,

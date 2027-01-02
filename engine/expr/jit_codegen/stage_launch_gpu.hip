@@ -1098,7 +1098,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
     }
     if (out_groups == 0u) return set_empty_grouped(peak_bytes);
     if (static_cast<uint64_t>(out_groups) > result_inout->capacity_groups) {
-        result_inout->out_num_groups = out_groups; result_inout->executed_variant = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+        result_inout->out_num_groups = out_groups; result_inout->executed_variant = (is_direct && c.direct_range <= 32ULL) ? TENZZA_AGG_VARIANT_A1_SMEM_DIRECT : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
         result_inout->spill_triggered = 0u; result_inout->partitions_processed = 0u;
         result_inout->peak_scratch_bytes = std::max<uint64_t>(result_inout->peak_scratch_bytes, peak_bytes);
         *out_handled = true; return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
@@ -1155,7 +1155,7 @@ TenzzaAggStatus RunCompiledStageAgg(const StageCompiledAggRun &c, TenzzaAggResul
         c.shared_ht->ht_cap = ht_cap; c.shared_ht->direct_min_key = c.direct_min_key; c.shared_ht->direct_range = c.direct_range;
         c.shared_ht->out_groups = out_groups; c.shared_ht->d_ht_k0 = d_ht_k0; c.shared_ht->d_ht_k1 = d_ht_k1; c.shared_ht->d_ht_k2 = d_ht_k2; c.shared_ht->d_ht_rep = d_ht_rep;
     }
-    result_inout->out_num_groups = out_groups; result_inout->executed_variant = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+    result_inout->out_num_groups = out_groups; result_inout->executed_variant = (is_direct && c.direct_range <= 32ULL) ? TENZZA_AGG_VARIANT_A1_SMEM_DIRECT : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
     result_inout->spill_triggered = 0u; result_inout->partitions_processed = 0u;
     result_inout->peak_scratch_bytes = std::max<uint64_t>(result_inout->peak_scratch_bytes, peak_bytes);
     for (uint32_t a = 0u; a < sink.num_aggs; ++a) { result_inout->out_agg_cols[a].row_count = out_groups; result_inout->out_agg_cols[a].has_nulls = (h_fin[12u + a] != 0u) ? 1u : 0u; }

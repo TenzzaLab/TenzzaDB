@@ -1191,7 +1191,7 @@ def test_exec_stage_spill_radix_agg_where_having_topn_limit_offset_c_api(tmp_pat
     flt = ((r // 48) % (g0 + 50)).astype(np.int64)
     val = (((r * 17) % 1001) - 300).astype(np.int64)
 
-    con = duckdb.connect(":memory:")
+    con = duckdb.connect(":memory:", config={"threads": "2"})
     try:
         con.register("sp_df", {"g0": g0, "g1": g1, "flt": flt, "val": val})
         exp_where_having_topn = con.execute(

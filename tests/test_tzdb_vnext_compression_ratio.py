@@ -296,7 +296,7 @@ def _assert_table_exact_parity(
 ) -> None:
     """Verify exact bit-for-bit row equality across CPU, GPU, and GpuScheduler (auto/cpu/gpu)."""
     float_cols = float_cols or set()
-    ref_con = duckdb.connect(str(ref_db), read_only=True)
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
     try:
         col_list = ", ".join(cols)
         ref_rows = ref_con.execute(f"SELECT {col_list} FROM {table_name}").fetchall()
@@ -353,7 +353,7 @@ def test_vnext_decimal128_hugeint_roundtrip(
     tzdb_path = tmp_path / f"dec128_{outer_codec}_{subpage_index}.tzdb"
     n = 4096
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         base_hi = (1 << 100) + 123456789
         wide_hi = (1 << 110) + 999
@@ -408,7 +408,7 @@ def test_vnext_float_double_alp_and_dict_roundtrip(
     tzdb_path = tmp_path / f"flt_{outer_codec}_{subpage_index}.tzdb"
     n = 4096
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             f"""
@@ -492,7 +492,7 @@ def test_vnext_exact_for_delta_scales_and_u32_rle(tmp_path: Path, outer_codec: s
     tzdb_path = tmp_path / f"int_codecs_{outer_codec}.tzdb"
     n = 100_050  # > 65535 so single RLE run MUST use uint32_t run length!
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             f"""
@@ -535,7 +535,7 @@ def test_vnext_exact_for_delta_scales_and_u32_rle(tmp_path: Path, outer_codec: s
     modes = [("duckdb", None, None)]
     if device is not None:
         modes.extend([("auto", device, "auto"), ("auto", device, "cpu"), ("auto", device, "gpu")])
-    ref_con = duckdb.connect(str(db_path), read_only=True)
+    ref_con = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
     try:
         q = (
             "SELECT COUNT(*), SUM(rle_u32), SUM(for_9bit), COUNT(null_delta), "
@@ -564,7 +564,7 @@ def test_vnext_varchar_fsst_and_sorted_fc_dict(
     tzdb_path = tmp_path / f"vc_{outer_codec}_{subpage_index}.tzdb"
     n = 4096
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         long_tail = "segment/alpha/beta/gamma/" * 50  # > 1200 bytes
         con.execute(
@@ -628,7 +628,7 @@ def test_vnext_order_independent_depth1_ref_dag_forward_and_nullable(tmp_path: P
     tzdb_path = tmp_path / "ref_dag.tzdb"
     n = 8192
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             f"""
@@ -690,7 +690,7 @@ def test_vnext_sorted_unique_metadata_and_legacy_fail_closed(tmp_path: Path) -> 
     tzdb_path = tmp_path / "meta.tzdb"
     n = 2048
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             f"""
@@ -786,7 +786,7 @@ def test_vnext_compression_ratio_ge_15pct_zstd(tmp_path: Path) -> None:
     tzdb_none = tmp_path / "bench_ratio_none.tzdb"
     n = 122_880
 
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             f"""
@@ -841,7 +841,7 @@ def test_vnext_compression_ratio_ge_15pct_zstd(tmp_path: Path) -> None:
         TZDB_INNER_VARCHAR_SORTED_FC_DICT,
     )
 
-    ref_con = duckdb.connect(str(db_path), read_only=True)
+    ref_con = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
     try:
         q = (
             "SELECT COUNT(*), SUM(sold_date_sk), SUM(ticket_num), SUM(promo_sk), "
@@ -933,7 +933,7 @@ def test_vnext_constant_nan_not_marked_sorted(tmp_path: Path, outer_codec: str) 
     """R1 P1-1 regression: constant NaN FLOAT/DOUBLE must NOT set SORTED_ASC or SORTED_DESC."""
     db_path = tmp_path / f"nan_const_{outer_codec}.db"
     tzdb_path = tmp_path / f"nan_const_{outer_codec}.tzdb"
-    con = duckdb.connect(str(db_path))
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             """
@@ -1162,7 +1162,7 @@ def test_vnext_gpu_rle_u32_overflow_fail_closed(tmp_path: Path) -> None:
     # launches ConvertTzdbRleBatchKernel on GPU with crafted uint32 overflow run_lens.
     n_rows = 16384
     src_db = tmp_path / "rle_src.db"
-    con = duckdb.connect(str(src_db))
+    con = duckdb.connect(str(src_db), config={"threads": "2"})
     try:
         con.execute(
             f"""
@@ -1178,7 +1178,7 @@ def test_vnext_gpu_rle_u32_overflow_fail_closed(tmp_path: Path) -> None:
     good_dir = tmp_path / "good"
     good_dir.mkdir()
     good_shell = good_dir / "rle_good.db"
-    scon = duckdb.connect(str(good_shell))
+    scon = duckdb.connect(str(good_shell), config={"threads": "2"})
     try:
         scon.execute("CREATE TABLE rle_tbl_good (v INTEGER NOT NULL)")
         scon.execute("CHECKPOINT")
@@ -1225,7 +1225,7 @@ def test_vnext_gpu_rle_u32_overflow_fail_closed(tmp_path: Path) -> None:
         bad_dir = tmp_path / f"bad_{case_idx}"
         bad_dir.mkdir()
         bad_shell = bad_dir / f"{tbl}.db"
-        bscon = duckdb.connect(str(bad_shell))
+        bscon = duckdb.connect(str(bad_shell), config={"threads": "2"})
         try:
             bscon.execute(f"CREATE TABLE {tbl} (v INTEGER NOT NULL)")
             bscon.execute("CHECKPOINT")
