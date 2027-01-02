@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: Apache-2.0
+# TenzzaDB manylinux_2_28 (AlmaLinux 8) release builder image.
+#
+# Portability contract:
+#   - Base OS: AlmaLinux 8 (GLIBC 2.28, system libstdc++ GLIBCXX_3.4.25).
+#   - Toolchain: gcc-toolset-13 (or gcc-toolset-12 for CUDA 12.0-12.3) with
+#     aligned CC / CXX / CUDAHOSTCXX and libstdc++_nonshared.a.
+#   - C++ ABI safety:
+#       * NEVER pass -static-libgcc to shared libraries (breaks cross-DSO
+#         unwinding against shared libgcc_s.so.1).
+#       * NEVER pass -static-libstdc++ to C++ ABI extension/ (must share
+#         libstdc++.so.6 + libgcc_s.so.1 with DuckDB host for std::exception
+#         unwinding; rely on gcc-toolset's native libstdc++.so linker script
+#         which links libstdc++.so.6 <= GLIBCXX_3.4.25 + libstdc++_nonshared.a).
+#       * Pure-C11-ABI engine/ keeps libgcc_s.so.1 shared and uses
+#         -static-libstdc++ -Wl,--exclude-libs,libstdc++.a:libstdc++_nonshared.a.
+#   - BOTH engine/ (libtenzza_engine.so & libtenzza_engine_static.a) AND
+#     extension/ (tenzza.duckdb_extension / tenzza_rocm.duckdb_extension)
+#     MUST be compiled and linked with the EXACT SAME gcc-toolset inside this
+#     container so every shipped ELF satisfies:
+#       GLIBC   <= 2.28
+#       GLIBCXX <= 3.4.25
+#     verified fail-closed by:
+#       scripts/build/verify_packaging.py --max-glibc 2.28 --max-glibcxx 3.4.25
+
+FROM almalinux:8
+
+# Use GCC_TOOLSET_VERSION=13 with CUDA 12.4+ (default CUDA 12-6),
+# or GCC_TOOLSET_VERSION=12 when building against CUDA 12.0-12.3.
+ARG GCC_TOOLSET_VERSION=13
+ARG INSTALL_CUDA=1
+ARG CUDA_VERSION=12-6
+ARG CUDA_REPO_URL=https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+ARG CMAKE_VERSION=3.29.6
+ARG NINJA_VERSION=1.12.1
+
+LABEL org.opencontainers.image.title="tenzzadb-manylinux-2-28-builder" \
+      org.opencontainers.image.description="AlmaLinux 8 manylinux_2_28 release builder for TenzzaDB engine and DuckDB extension" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# 1. Core build dependencies, gcc-toolset (incl. libstdc++_nonshared.a), Python 3.12, OpenSSL.
+RUN dnf -y install dnf-plugins-core && \
+    dnf config-manager --set-enabled powertools && \
+    dnf -y install \
+        "gcc-toolset-${GCC_TOOLSET_VERSION}" \
+        "gcc-toolset-${GCC_TOOLSET_VERSION}-gcc" \
+        "gcc-toolset-${GCC_TOOLSET_VERSION}-gcc-c++" \
+        "gcc-toolset-${GCC_TOOLSET_VERSION}-binutils" \
+        "gcc-toolset-${GCC_TOOLSET_VERSION}-libstdc++-devel" \
+        python3.12 \
+        python3.12-devel \
+        python3.12-pip \
+        openssl \
+        openssl-devel \
+        git \
+        make \
+        patch \
+        gzip \
+        tar \
+        which \
+        findutils \
+        diffutils \
+        file \
+        ca-certificates && \
+    dnf clean all
+
+# 2. Optional NVIDIA CUDA Toolkit (RHEL 8 repository) for Linux x86_64 CUDA engine & embedded builds.
+RUN if [ "${INSTALL_CUDA}" = "1" ]; then \
+        dnf config-manager --add-repo "${CUDA_REPO_URL}" && \
+        dnf -y install \
+            "cuda-nvcc-${CUDA_VERSION}" \
+            "cuda-cudart-devel-${CUDA_VERSION}" \
+            "cuda-cccl-${CUDA_VERSION}" \
+            "cuda-driver-devel-${CUDA_VERSION}" \
+            "cuda-cuobjdump-${CUDA_VERSION}" && \
+        dnf clean all; \
+    fi
+
+# 3. Deterministic CMake + Ninja tooling under /opt/tenzza-tools (Python 3.12).
+RUN python3.12 -m venv /opt/tenzza-tools && \
+    /opt/tenzza-tools/bin/pip install --no-cache-dir --upgrade pip && \
+    /opt/tenzza-tools/bin/pip install --no-cache-dir \
+        "cmake==${CMAKE_VERSION}" \
+        "ninja==${NINJA_VERSION}"
+
+# 4. Align host C/C++, nvcc host compiler (CUDAHOSTCXX), and toolset paths for BOTH engine/ and extension/.
+ENV GCC_TOOLSET_VERSION="${GCC_TOOLSET_VERSION}" \
+    GCC_TOOLSET_ROOT="/opt/rh/gcc-toolset-${GCC_TOOLSET_VERSION}/root/usr" \
+    CUDA_HOME="/usr/local/cuda" \
+    CUDA_PATH="/usr/local/cuda" \
+    TENZZA_MAX_GLIBC="2.28" \
+    TENZZA_MAX_GLIBCXX="3.4.25"
+
+ENV CC="${GCC_TOOLSET_ROOT}/bin/gcc" \
+    CXX="${GCC_TOOLSET_ROOT}/bin/g++" \
+    CUDAHOSTCXX="${GCC_TOOLSET_ROOT}/bin/g++" \
+    AR="${GCC_TOOLSET_ROOT}/bin/ar" \
+    RANLIB="${GCC_TOOLSET_ROOT}/bin/ranlib" \
+    STRIP="${GCC_TOOLSET_ROOT}/bin/strip" \
+    LD_LIBRARY_PATH="${GCC_TOOLSET_ROOT}/lib64:${GCC_TOOLSET_ROOT}/lib" \
+    PATH="/opt/tenzza-tools/bin:${GCC_TOOLSET_ROOT}/bin:${CUDA_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Linker flags enforcing GLIBCXX <= 3.4.25 while preserving cross-DSO C++ exception unwinding:
+#   - extension/ (C++ ABI against DuckDB host): dynamically links system libstdc++.so.6 (<= 3.4.25)
+#     and shared libgcc_s.so.1 via gcc-toolset's native libstdc++.so linker script, statically
+#     folding newer C++ symbols from libstdc++_nonshared.a and hiding them with --exclude-libs.
+#   - engine/ (pure-C11 ABI): keeps libgcc_s.so.1 shared and statically folds libstdc++.a /
+#     libstdc++_nonshared.a with --exclude-libs so zero newer GLIBCXX symbols escape.
+ENV TENZZA_EXTENSION_LINK_FLAGS="-Wl,--exclude-libs,libstdc++_nonshared.a" \
+    TENZZA_ENGINE_LINK_FLAGS="-static-libstdc++ -Wl,--exclude-libs,libstdc++.a:libstdc++_nonshared.a"
+
+# 5. Toolchain and glibc 2.28 floor sanity checks baked into image build.
+RUN set -euo pipefail && \
+    ldd --version | head -n 1 | grep -q "2.28" && \
+    find "${GCC_TOOLSET_ROOT}/lib/gcc" -name "libstdc++_nonshared.a" | grep -q "libstdc++_nonshared.a" && \
+    "${CC}" --version && \
+    "${CXX}" --version && \
+    test "${CUDAHOSTCXX}" = "${CXX}" && \
+    cmake --version && \
+    ninja --version && \
+    python3.12 --version && \
+    openssl version && \
+    readelf --version | head -n 1 && \
+    if [ "${INSTALL_CUDA}" = "1" ]; then \
+        nvcc --version && \
+        cuobjdump --version; \
+    fi
+
+# 6. Unified release build helper compiling BOTH engine/ and extension/ with the same gcc-toolset
+#    and enforcing scripts/build/verify_packaging.py --max-glibc 2.28 --max-glibcxx 3.4.25.
+RUN cat <<'EOF' > /usr/local/bin/tenzza-manylinux-build
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="${TENZZA_REPO_ROOT:-/workspace}"
+BUILD_MODE="${TENZZA_BUILD_MODE:-split}"
+BUILD_JOBS="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
+EXTENSION_NAME="${TENZZA_EXTENSION_NAME:-tenzza}"
+DUCKDB_SRCDIR="${DUCKDB_SRCDIR:-${REPO_ROOT}/third_party/duckdb}"
+ENGINE_BUILD_DIR="${TENZZA_ENGINE_BUILD_DIR:-${REPO_ROOT}/engine/build-manylinux}"
+EXT_BUILD_DIR="${TENZZA_EXT_BUILD_DIR:-${REPO_ROOT}/extension/build-manylinux}"
+RELEASE_FATBIN="${TENZZA_RELEASE_FATBIN:-ON}"
+EMBED_ENGINE="${TENZZA_EMBED_ENGINE:-OFF}"
+
+case "${BUILD_MODE}" in
+    split|embedded) ;;
+    *)
+        echo "[manylinux_2_28] ERROR: unknown TENZZA_BUILD_MODE='${BUILD_MODE}' (expected 'split' or 'embedded')" >&2
+        exit 1
+        ;;
+esac
+case "${EMBED_ENGINE}" in
+    ON|OFF) ;;
+    *)
+        echo "[manylinux_2_28] ERROR: unknown TENZZA_EMBED_ENGINE='${EMBED_ENGINE}' (expected 'ON' or 'OFF')" >&2
+        exit 1
+        ;;
+esac
+if [ "${BUILD_MODE}" = "embedded" ] || [ "${EMBED_ENGINE}" = "ON" ]; then
+    BUILD_MODE="embedded"
+    EMBED_ENGINE="ON"
+fi
+
+ENGINE_LINK_FLAGS="${TENZZA_ENGINE_LINK_FLAGS}"
+EXT_LINK_FLAGS="${TENZZA_EXTENSION_LINK_FLAGS}"
+
+echo "[manylinux_2_28] Toolchain: CC=${CC} CXX=${CXX} CUDAHOSTCXX=${CUDAHOSTCXX}"
+echo "[manylinux_2_28] Mode=${BUILD_MODE} TENZZA_EMBED_ENGINE=${EMBED_ENGINE} TENZZA_EXTENSION_NAME=${EXTENSION_NAME}"
+
+# Step 1: Build engine/ (shared libtenzza_engine.so or static libtenzza_engine_static.a)
+# using the exact same gcc-toolset + CUDAHOSTCXX (shared libgcc_s.so.1, hidden static libstdc++).
+if [ "${TENZZA_SKIP_ENGINE_BUILD:-0}" != "1" ]; then
+    ENGINE_EXTRA_ARGS=()
+    if [ -n "${TENZZA_CUDA_ARCHITECTURES:-}" ]; then
+        ENGINE_EXTRA_ARGS+=(-DTENZZA_CUDA_ARCHITECTURES="${TENZZA_CUDA_ARCHITECTURES}")
+    fi
+
+    cmake -S "${REPO_ROOT}/engine" -B "${ENGINE_BUILD_DIR}" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="${CC}" \
+        -DCMAKE_CXX_COMPILER="${CXX}" \
+        -DCMAKE_CUDA_HOST_COMPILER="${CUDAHOSTCXX}" \
+        -DCMAKE_SHARED_LINKER_FLAGS="${ENGINE_LINK_FLAGS}" \
+        -DCMAKE_MODULE_LINKER_FLAGS="${ENGINE_LINK_FLAGS}" \
+        -DTENZZA_GPU_BACKEND="${TENZZA_GPU_BACKEND:-CUDA}" \
+        -DTENZZA_RELEASE_FATBIN="${RELEASE_FATBIN}" \
+        "${ENGINE_EXTRA_ARGS[@]}"
+
+    if [ "${EMBED_ENGINE}" = "ON" ]; then
+        cmake --build "${ENGINE_BUILD_DIR}" --target tenzza_engine_static --parallel "${BUILD_JOBS}"
+    else
+        cmake --build "${ENGINE_BUILD_DIR}" --target tenzza_engine --parallel "${BUILD_JOBS}"
+    fi
+fi
+
+# Step 2: Build extension/ with the EXACT SAME gcc-toolset (shared libstdc++.so.6 <= 3.4.25 +
+# libstdc++_nonshared.a + shared libgcc_s.so.1 for safe cross-DSO C++ exception unwinding).
+if [ "${TENZZA_SKIP_EXTENSION_BUILD:-0}" != "1" ]; then
+    EXT_EMBED_ARGS=()
+    if [ "${EMBED_ENGINE}" = "ON" ]; then
+        EXT_EMBED_ARGS+=(
+            -DTENZZA_EMBED_ENGINE=ON
+            -DTENZZA_ENGINE_STATIC_LIB="${TENZZA_ENGINE_STATIC_LIB:-${ENGINE_BUILD_DIR}/libtenzza_engine_static.a}"
+        )
+    else
+        EXT_EMBED_ARGS+=(-DTENZZA_EMBED_ENGINE=OFF)
+    fi
+
+    cmake -S "${DUCKDB_SRCDIR}" -B "${EXT_BUILD_DIR}" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="${CC}" \
+        -DCMAKE_CXX_COMPILER="${CXX}" \
+        -DCMAKE_SHARED_LINKER_FLAGS="${EXT_LINK_FLAGS}" \
+        -DCMAKE_MODULE_LINKER_FLAGS="${EXT_LINK_FLAGS}" \
+        -DEXTENSION_STATIC_BUILD=ON \
+        -DBUILD_UNITTESTS=FALSE \
+        -DBUILD_SHELL=FALSE \
+        -DTENZZA_BUILD_TESTS=OFF \
+        -DTENZZA_EXTENSION_NAME="${EXTENSION_NAME}" \
+        -DDUCKDB_EXTENSION_CONFIGS="${TENZZA_EXTENSION_CONFIG:-${REPO_ROOT}/extension_config.cmake}" \
+        "${EXT_EMBED_ARGS[@]}"
+
+    cmake --build "${EXT_BUILD_DIR}" --target "${EXTENSION_NAME}_loadable_extension" --parallel "${BUILD_JOBS}"
+fi
+
+# Step 3: Fail-closed packaging & manylinux_2_28 portability verification.
+if [ "${TENZZA_SKIP_VERIFY:-0}" != "1" ]; then
+    EXT_BIN="${EXT_BUILD_DIR}/extension/${EXTENSION_NAME}/${EXTENSION_NAME}.duckdb_extension"
+    if [ ! -f "${EXT_BIN}" ] && [ -f "${EXT_BUILD_DIR}/extension/tenzza/${EXTENSION_NAME}.duckdb_extension" ]; then
+        EXT_BIN="${EXT_BUILD_DIR}/extension/tenzza/${EXTENSION_NAME}.duckdb_extension"
+    fi
+    VERIFY_ARGS=(
+        --mode "${BUILD_MODE}"
+        --extension "${EXT_BIN}"
+        --extension-name "${EXTENSION_NAME}"
+        --max-glibc "${TENZZA_MAX_GLIBC:-2.28}"
+        --max-glibcxx "${TENZZA_MAX_GLIBCXX:-3.4.25}"
+    )
+    if [ "${BUILD_MODE}" = "split" ]; then
+        VERIFY_ARGS+=(--lib "${ENGINE_BUILD_DIR}/libtenzza_engine.so")
+    fi
+    if [ "${RELEASE_FATBIN}" = "ON" ]; then
+        VERIFY_ARGS+=(--require-fatbin)
+    fi
+    python3.12 "${REPO_ROOT}/scripts/build/verify_packaging.py" "${VERIFY_ARGS[@]}"
+fi
+EOF
+RUN chmod +x /usr/local/bin/tenzza-manylinux-build
+
+WORKDIR /workspace
+CMD ["/bin/bash"]
